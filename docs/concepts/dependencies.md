@@ -338,9 +338,13 @@ directory holding the `.pvt`.
 and `pivot run` check that each tracked file exists. With `--checkout-missing`,
 they first restore the files that the cache holds. A missing file stops the run
 with the error `The following tracked files are missing`.
-`pivot repro --all --keep-going` without `--watch` is the exception: it
-excludes each stage that reads the missing file, and every stage downstream of
-it, and runs the other stages.
+There are two exceptions. A run given target stages without `--watch`
+(`pivot repro <stage>`, `pivot run <stage>`) stops only on a missing file that a
+loaded stage reads: a missing file that no loaded stage reads, such as an input
+of a pipeline the run does not load, does not stop it. And
+`pivot repro --all --keep-going` without `--watch` excludes each stage that
+reads the missing file, and every stage downstream of it, and runs the other
+stages.
 
 A stage reads the file when one of its dependencies is the file, lies inside
 it, or is an input directory that holds it, also when the path reaches the file
