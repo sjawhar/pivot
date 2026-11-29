@@ -1653,6 +1653,9 @@ class Engine:
                 project_root, all_stages, config.get_state_dir(), cache_dir / "files"
             ),
             tolerate_missing=tolerate_missing,
+            # A targeted run keeps the restore that stops on a failure and replaces a socket or
+            # FIFO in a tracked file's place, as outside leave-out mode
+            tolerate_failed_restore=leave_out,
             outputs=(
                 ownership.stage_output_paths(project_root, all_stages) if tolerate_missing else None
             ),

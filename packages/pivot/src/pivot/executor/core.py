@@ -701,6 +701,7 @@ def verify_tracked_files(
     skip: track.PvtSkip | None = None,
     tolerate_missing: bool = False,
     outputs: Mapping[pathlib.Path, str] | None = None,
+    tolerate_failed_restore: bool | None = None,
 ) -> ownership.MissingTracked:
     """Verify all .pvt tracked files exist and warn on hash mismatches. A tracked path is
     missing unless it holds a regular file or a directory, symlinks followed
@@ -713,15 +714,17 @@ def verify_tracked_files(
         skip: Leaves a .pvt out of the tracked files (``track.discover_pvt_files``): a stage's
             own member of its output (``member_skip.own_member_skip``).
         tolerate_missing: If True, return the tracked files that are still missing after the
-            restore, unless one of them overlaps a path of ``outputs``. A restore that fails
-            then leaves its path missing, with a warning
-            (``tracked_restore.restore_tracked``): a directory whose listing is unavailable
-            (``exceptions.ListingUnavailableError``), an entry the restore does not replace
-            in its place (a socket, a FIFO or a device, or a symlink to one), or a read or
-            write that fails with ``OSError``.
+            restore, unless one of them overlaps a path of ``outputs``.
         outputs: The ``ownership.normalized`` path of each output of the loaded stages, with
             the stage that writes it (``ownership.stage_output_paths``); an empty mapping for
             none. Read only with ``tolerate_missing``, which requires it.
+        tolerate_failed_restore: Whether a restore that fails leaves its path missing, with a
+            warning (``tracked_restore.restore_tracked``), instead of stopping: a directory
+            whose listing is unavailable (``exceptions.ListingUnavailableError``), an entry the
+            restore does not replace in its place (a socket, a FIFO or a device, or a symlink
+            to one), or a read or write that fails with ``OSError``. None: as
+            ``tolerate_missing``. Leave-out mode tolerates both; a run given target stages
+            tolerates a missing file and keeps the stopping restore (``Engine``).
 
     Returns:
         With ``tolerate_missing``, the tracked files still missing (the absolute normalized
@@ -736,8 +739,9 @@ def verify_tracked_files(
             ``outputs`` (``ownership.tracked_output_refusal``), and for no other file; a file
             whose restore failed is named as one.
         CorruptListingError: A missing directory's listing is corrupt; with
-            ``tolerate_missing``, only when it is not unavailable (``ListingUnavailableError``).
-        OSError: Without ``tolerate_missing``, a restore that fails.
+            ``tolerate_failed_restore``, only when it is not unavailable
+            (``ListingUnavailableError``).
+        OSError: Without ``tolerate_failed_restore``, a restore that fails.
     """
     from pivot import metrics
 
@@ -793,7 +797,11 @@ def verify_tracked_files(
                         project_root,
                         state_dir,
                         pending,
-                        tolerate_missing=tolerate_missing,
+                        tolerate_missing=(
+                            tolerate_missing
+                            if tolerate_failed_restore is None
+                            else tolerate_failed_restore
+                        ),
                     )
                     if outcome is tracked_restore.Outcome.RESTORED:
                         logger.info(f"Restored tracked file: {data_path}")

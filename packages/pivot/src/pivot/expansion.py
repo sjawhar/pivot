@@ -102,7 +102,8 @@ class InstanceChecks(NamedTuple):
     missing_tracked: ownership.MissingTracked
     """The tracked files the run start left missing for the stages that read them, with those
     whose ``--checkout-missing`` restore failed (``executor.core.verify_tracked_files``'
-    ``tolerate_missing``); none in any other run, which stops on a missing tracked file."""
+    ``tolerate_missing``): in leave-out mode, and in a run given target stages, where no loaded
+    stage reads them; none in any other run, which stops on a missing tracked file."""
     allow_uncached_incremental: bool
     force: bool
 
