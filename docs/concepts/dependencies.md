@@ -338,9 +338,15 @@ directory holding the `.pvt`.
 and `pivot run` check that each tracked file exists. With `--checkout-missing`,
 they first restore the files that the cache holds. A missing file stops the run
 with the error `The following tracked files are missing`.
-`pivot repro --all --keep-going` without `--watch` is the exception: it
-excludes each stage that reads the missing file, and every stage downstream of
-it, and runs the other stages.
+There are two exceptions. A run given target stages without `--watch`
+(`pivot repro <stage>`, `pivot run <stage>`) stops only on a missing file that a
+loaded stage reads or that is, lies inside or holds a loaded stage's output: a
+missing file that no loaded stage reads, such as an input of a pipeline the run
+does not load, does not stop it. Its `--checkout-missing` restore still stops on
+a failure. And
+`pivot repro --all --keep-going` without `--watch` excludes each stage that
+reads the missing file, and every stage downstream of it, and runs the other
+stages.
 
 A stage reads the file when one of its dependencies is the file, lies inside
 it, or is an input directory that holds it, also when the path reaches the file
@@ -350,8 +356,9 @@ the other targets run.
 
 A missing tracked file that is, lies inside or holds a stage output still
 stops the run before any stage runs, also under `--all --keep-going`. The error
-names the output and its stage. Under `--all --keep-going`, a mapped stage
-whose instance output overlaps such a file fails instead and adds no instance.
+names the output and its stage. Under `--all --keep-going`, and in a run given
+target stages, a mapped stage whose instance output overlaps such a file fails
+instead and adds no instance.
 
 **A `.pvt` restores its file only inside the project.** A sidecar whose `path:`
 names no file (`.`, `./` or empty), holds `..`, is absolute, or names a file

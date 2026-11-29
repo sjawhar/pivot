@@ -32,6 +32,7 @@ __all__ = [
     "is_leave_out_mode",
     "RunnableStages",
     "get_runnable_stages",
+    "read_tracked_files",
     "tracked_overlap",
     "get_consumers",
     "get_producer",
@@ -508,6 +509,25 @@ def _tracked_file_errors(
                 )
             )
     return kept
+
+
+def read_tracked_files(
+    errors: Collection[DependencyNotFoundError], missing_tracked: Collection[str]
+) -> list[str]:
+    """Each tracked file of ``missing_tracked`` that a stage reads, sorted: one that an error of
+    ``get_runnable_stages`` names, its ``input_path`` being the file or lying inside it, by either
+    form, as ``_tracked_file_errors`` counts it (a directory dependency that holds the file names
+    the file itself). A run given target stages stops on these alone
+    (``Engine._orchestrate_execution``)."""
+    missing = path_forms.forms_trie(missing_tracked)
+    read = set[str]()
+    for error in errors:
+        if error.input_path is None:
+            continue
+        forms = path_forms.forms(project.normalize_path(error.input_path))
+        if (tracked := path_forms.enclosing(missing, *forms)) is not None:
+            read.add(tracked)
+    return sorted(read)
 
 
 def _restore_creates(

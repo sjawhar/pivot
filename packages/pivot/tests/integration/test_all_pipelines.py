@@ -2115,3 +2115,164 @@ def test_keep_going_without_all_still_raises(runner: CliRunner, tmp_path: pathli
         assert "data/raw/missing.txt" in result.output, result.output
         assert "Skipping:" not in result.output, result.output
         assert not (cwd / "data" / "broken" / "read_0.txt").exists()
+
+
+@pytest.mark.parametrize("command", ["repro", "run"])
+def test_a_targeted_run_ignores_a_missing_tracked_file_no_loaded_stage_reads(
+    runner: CliRunner, tmp_path: pathlib.Path, command: str
+) -> None:
+    """A run given target stages checks only the tracked files its loaded stages read: from
+    alpha/, where discovery loads alpha alone, ``repro alpha/stage_a`` and ``run alpha/stage_a``
+    run, though data/raw/missing.txt, which only broken/read_0 reads, is missing."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        _helper_reader_project(cwd)
+
+        with contextlib.chdir(cwd / "alpha"):
+            result = runner.invoke(cli.cli, [command, "alpha/stage_a"])
+
+        assert result.exit_code == 0, result.output
+        assert "tracked files are missing" not in result.output, result.output
+        assert (cwd / "data" / "alpha" / "stage_a.txt").read_text() == "stage_a output"
+        assert (cwd / "data" / "raw" / "missing.txt.pvt").is_file(), "the run keeps the sidecar"
+
+
+def test_a_run_with_no_target_still_stops_on_every_missing_tracked_file(
+    runner: CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """The negative control of the targeted run: ``repro`` from alpha/ with no target stops on
+    data/raw/missing.txt before any stage runs, though no loaded stage reads it, as before."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        _helper_reader_project(cwd)
+
+        with contextlib.chdir(cwd / "alpha"):
+            result = runner.invoke(cli.cli, ["repro"])
+
+        assert result.exit_code == 1, result.output
+        assert "The following tracked files are missing:\n" in result.output, result.output
+        assert "data/raw/missing.txt" in result.output, result.output
+        assert not (cwd / "data" / "alpha" / "stage_a.txt").exists(), "no stage runs"
+
+
+@pytest.mark.parametrize(
+    ("where", "argv"),
+    [
+        pytest.param("broken", ["repro", "broken/read_0"], id="the-target-reads-it"),
+        pytest.param("broken", ["repro", "broken/after"], id="a-target-downstream-of-the-reader"),
+        pytest.param("broken", ["run", "broken/read_0"], id="run-the-reader"),
+        pytest.param(".", ["repro", "--all", "alpha/stage_a"], id="a-loaded-stage-reads-it"),
+    ],
+)
+def test_a_targeted_run_still_stops_on_a_missing_tracked_file_a_loaded_stage_reads(
+    runner: CliRunner, tmp_path: pathlib.Path, where: str, argv: list[str]
+) -> None:
+    """A run given target stages stops on a missing tracked file that a loaded stage reads, with
+    the error that names it and how to restore it, before any stage runs: the target itself, a
+    stage upstream of the target, or another loaded stage (``--all`` loads broken/ too) reads
+    data/raw/missing.txt."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        _helper_reader_project(cwd)
+
+        with contextlib.chdir(cwd / where):
+            result = runner.invoke(cli.cli, argv)
+
+        assert result.exit_code == 1, result.output
+        assert (
+            f"The following tracked files are missing:\n  - {cwd / 'data' / 'raw' / 'missing.txt'}\n"
+            in result.output
+        ), result.output
+        assert "pivot checkout" in result.output, result.output
+        assert "Skipping:" not in result.output, result.output
+        assert not (cwd / "data" / "alpha" / "stage_a.txt").exists(), "no stage runs"
+        assert not (cwd / "data" / "broken" / "read_0.txt").exists(), "no stage runs"
+
+
+def test_a_targeted_run_s_checkout_missing_restore_still_replaces_a_fifo_at_a_tracked_path(
+    runner: CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A run given target stages keeps the ``--checkout-missing`` restore of a run outside
+    leave-out mode: it replaces a FIFO in a tracked file's place with the cache's object, and the
+    stage that reads it runs (``tolerate_failed_restore``; the review of #567)."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        tracked = _helper_fifo_producer_project(runner, cwd)
+        with contextlib.chdir(cwd / "p"):
+            ran = helpers.call_without_waiting(
+                lambda: runner.invoke(
+                    cli.cli, ["repro", "p/plan", "--checkout-missing", "--force"]
+                ),
+                lambda: helpers.free_fifo(tracked),
+            )
+
+        assert ran.exit_code == 0, ran.output
+        assert "Cannot restore" not in ran.output, ran.output
+        assert tracked.is_file() and tracked.read_text() == "raw", "the restore replaced the FIFO"
+
+
+def test_a_targeted_run_s_checkout_missing_restore_still_stops_on_a_failure(
+    runner: CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A restore that fails with ``OSError`` stops a run given target stages, as outside
+    leave-out mode, even for a tracked file no loaded stage reads: here its directory cannot be
+    written. Nothing runs (the review of #567)."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes into a directory of mode 0o555")
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        _helper_reader_project(cwd, tracked=False)
+        locked = cwd / "data" / "raw" / "locked"
+        locked.mkdir(parents=True)
+        (locked / "cached.txt").write_text("cached bytes")
+        assert runner.invoke(cli.cli, ["track", "data/raw/locked/cached.txt"]).exit_code == 0
+        (locked / "cached.txt").unlink()
+        locked.chmod(0o555)
+        try:
+            with contextlib.chdir(cwd / "alpha"):
+                result = runner.invoke(cli.cli, ["repro", "alpha/stage_a", "--checkout-missing"])
+        finally:
+            locked.chmod(0o755)
+
+        assert result.exit_code == 1, result.output
+        assert "Permission denied" in result.output, result.output
+        assert "Cannot restore" not in result.output, result.output
+        assert not (cwd / "data" / "alpha" / "stage_a.txt").exists(), "no stage runs"
+
+
+def test_a_targeted_run_names_only_the_missing_tracked_files_a_loaded_stage_reads(
+    runner: CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """Of two missing tracked files, the targeted run's error names the one broken/read_0 reads,
+    and not data/raw/other.txt, which no loaded stage reads."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        _helper_reader_project(cwd)
+        helpers.track_without_data(cwd / "data" / "raw" / "other.txt")
+
+        with contextlib.chdir(cwd / "broken"):
+            result = runner.invoke(cli.cli, ["repro", "broken/read_0"])
+
+        assert result.exit_code == 1, result.output
+        assert (
+            f"The following tracked files are missing:\n  - {cwd / 'data' / 'raw' / 'missing.txt'}\n\n"
+            in result.output
+        ), result.output
+        assert "other.txt" not in result.output, result.output
+
+
+def test_a_targeted_run_refuses_a_missing_tracked_file_over_an_instance_output_at_expansion(
+    runner: CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A missing tracked file over a mapped stage's instance output is no output of a loaded
+    stage at the pre-flight, so a run given target stages refuses it when it expands the mapped
+    stage, as leave-out mode does: the producer may run first, and the refusal names the
+    instance's output; the sidecar stays and no instance is written (the review of #567)."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        helpers.write_pipeline(cwd, "p", helpers.MAPPED_FILE_PIPELINE)
+        sidecar = helpers.track_without_data(cwd / "data" / "p" / "cut@a.txt")
+
+        with contextlib.chdir(cwd / "p"):
+            result = runner.invoke(cli.cli, ["repro", "p/cut"])
+
+        assert result.exit_code == 1, result.output
+        assert "cannot expand over the files of 'p/plan'" in result.output, result.output
+        assert "data/p/cut@a.txt: it is output 'data/p/cut@a.txt' of stage 'p/cut@a'" in (
+            result.output
+        ), result.output
+        assert sidecar.is_file(), "the refused run keeps the sidecar"
+        assert not (cwd / "data" / "p" / "cut@a.txt").exists(), "no instance is written"

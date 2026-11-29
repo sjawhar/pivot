@@ -1633,22 +1633,32 @@ class Engine:
             stages, wanted = expansion.mapped_targets(stages, templates)
         # A run across all pipelines that keeps going past failures, outside a watch or serve
         # session, leaves out only the stages that read a tracked file still missing after the
-        # restore, as it leaves out those with any other missing input (leave-out mode). It
-        # still stops on one that is, lies inside or contains an output of a loaded stage, whose
+        # restore, as it leaves out those with any other missing input (leave-out mode). A run
+        # given target stages, outside a watch or serve session, checks the tracked files by the
+        # same rule and stops on those a loaded stage reads (``scoped``): a missing tracked file
+        # that no loaded stage reads, such as another pipeline's input, does not stop it. Both
+        # still stop on one that is, lies inside or contains an output of a loaded stage, whose
         # write would delete its sidecar. Any other run stops on every missing tracked file.
         leave_out = engine_graph.is_leave_out_mode(
             all_pipelines=self._all_pipelines,
             on_error=on_error,
             watching=self._watches_filesystem(),
         )
+        scoped = bool(stages) and not leave_out and not self._watches_filesystem()
+        tolerate_missing = leave_out or scoped
         missing_tracked = executor_core.verify_tracked_files(
             project_root,
             checkout_missing=checkout_missing,
             skip=member_skip.own_member_skip(
                 project_root, all_stages, config.get_state_dir(), cache_dir / "files"
             ),
-            tolerate_missing=leave_out,
-            outputs=ownership.stage_output_paths(project_root, all_stages) if leave_out else None,
+            tolerate_missing=tolerate_missing,
+            # A targeted run keeps the restore that stops on a failure and replaces a socket or
+            # FIFO in a tracked file's place, as outside leave-out mode
+            tolerate_failed_restore=leave_out,
+            outputs=(
+                ownership.stage_output_paths(project_root, all_stages) if tolerate_missing else None
+            ),
         )
 
         # Build bipartite graph (single source of truth). A template is a node of it, reading
@@ -1673,6 +1683,18 @@ class Engine:
             on_error=on_error,
             missing_tracked=missing_tracked.paths,
         )
+        if scoped and missing_tracked.paths:
+            read = engine_graph.read_tracked_files(dep_errors, missing_tracked.paths)
+            if read:
+                raise pivot_exceptions.TrackedFileMissingError(
+                    read,
+                    checkout_attempted=missing_tracked.checkout_attempted,
+                    restore_failed=missing_tracked.failed,
+                )
+            _logger.debug(
+                "Tracked files missing that no loaded stage reads: %s",
+                ", ".join(missing_tracked.paths),
+            )
         if runnable is not None:
             # Skip broken stages but continue with healthy pipelines
             for err in dep_errors:
