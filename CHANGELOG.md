@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.11.3 (2026-11-29)
+
+### Bug Fixes
+
+- **repro**: A run given target stages stops only on missing tracked files a loaded stage reads
+  ([#567](https://github.com/sjawhar/pivot/pull/567),
+  [`f438ac2`](https://github.com/sjawhar/pivot/commit/f438ac2718de799e97448e605e4f55b06e608b29))
+
+- **repro**: A targeted run keeps the --checkout-missing restore that stops on a failure
+  ([#567](https://github.com/sjawhar/pivot/pull/567),
+  [`f438ac2`](https://github.com/sjawhar/pivot/commit/f438ac2718de799e97448e605e4f55b06e608b29))
+
+
 ## v0.11.2 (2026-11-21)
 
 ### Bug Fixes
