@@ -400,7 +400,9 @@ with Pipeline("demo") as pipeline:
     ("files", "written"),
     [
         pytest.param(
-            {"pipeline.py": _SUBCLASS_REGISTRY}, "2.0", id="base-registers-its-subclasses"
+            {"pipeline.py": _SUBCLASS_REGISTRY, "params.yaml": "demo/compute:\n  rate: 3.04\n"},
+            "3.0",
+            id="base-registers-its-subclasses",
         ),
         pytest.param(
             {
