@@ -172,6 +172,7 @@ async def test_a_replace_at_the_read_version_writes(backend: _Backend) -> None:
     assert replaced is True
     assert await backend.read(_key(backend)) == second
     assert after == protocol.RowVersion(second, await backend.version(_key(backend)))
+    assert after is not None
     assert after.version != read.version
 
 

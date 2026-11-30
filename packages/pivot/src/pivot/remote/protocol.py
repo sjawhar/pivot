@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from pivot.remote import config as remote_config
-from pivot.remote import storage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from pivot.types import TransferResult
+
+
+class RowVersion(NamedTuple):
+    """A run-cache row's bytes as a backend read them, with the version they were read at.
+
+    The version is never newer than the bytes, so a replace at it never overwrites a row the
+    read did not see.
+    """
+
+    body: bytes
+    version: str  # S3: the ETag as S3 returns it; GCS: str(generation)
 
 
 class RemoteStorage(Protocol):
@@ -52,12 +62,31 @@ class RemoteStorage(Protocol):
         readonly: bool = False,
     ) -> list[TransferResult]: ...
 
+    async def put_run_cache_entry(self, stage_name: str, run_key: str, body: bytes) -> bool:
+        """Create ``stage_name``'s row for ``run_key`` (``keys.run_cache_key``) holding ``body``,
+        only where no row is: True when created, False when a row is already there."""
+        ...
+
+    async def get_run_cache_entry(self, stage_name: str, run_key: str) -> RowVersion | None:
+        """The row's bytes with the version they were read at, or None when there is no row."""
+        ...
+
+    async def replace_run_cache_entry(
+        self, stage_name: str, run_key: str, body: bytes, version: str
+    ) -> bool:
+        """Replace the row with ``body`` only while it is at ``version`` (a ``RowVersion``'s):
+        True when replaced, False when the row was rewritten or deleted since. Never creates."""
+        ...
+
 
 def open_remote(url: str) -> RemoteStorage:
     """Open the remote backend for ``url``'s scheme (s3:// or gs://)."""
     scheme, _, _ = remote_config.validate_remote_url(url)
     match scheme:
         case remote_config.RemoteScheme.S3:
+            # Imported here: each backend imports this module (RowVersion)
+            from pivot.remote import storage
+
             return storage.S3Remote(url)
         case remote_config.RemoteScheme.GS:
             # Imported here so importing this module loads neither the GCS backend nor aiohttp

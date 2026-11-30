@@ -2,7 +2,8 @@
 
 A cache object with hash ``abcdef1234567890`` lives at ``<prefix>files/ab/cdef1234567890`` on
 every remote, and every backend verifies downloaded bytes with the same streaming digest before
-they reach the cache. Changing the hash algorithm or the key layout changes this module only.
+they reach the cache. A run-cache row lives at ``<prefix>ac/<stage name>/<run key>.json``, outside
+``files/``. Changing the hash algorithm or the key layout changes this module only.
 """
 
 from __future__ import annotations
@@ -18,13 +19,14 @@ import xxhash
 
 from pivot import exceptions, project
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache
+from pivot.storage import cache, lock
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
 _HEX_PATTERN = re.compile(r"^[a-f0-9]{16}$")
+_RUN_KEY_PATTERN = re.compile(r"[a-f0-9]{64}")
 
 
 def validate_hash(cache_hash: str) -> None:
@@ -56,6 +58,28 @@ def key_to_hash(prefix: str, key: str) -> str | None:
     if not _HEX_PATTERN.match(hash_):
         return None
     return hash_
+
+
+def validate_run_key(run_key: str) -> None:
+    """Refuse ``run_key`` with ValueError unless it is 64 lowercase hex characters, the whole
+    SHA-256 a run key is (``run_history.compute_run_key``)."""
+    if not _RUN_KEY_PATTERN.fullmatch(run_key):
+        raise ValueError(f"Invalid run key {run_key!r}: expected 64 lowercase hex characters")
+
+
+def run_cache_key(prefix: str, stage_name: str, run_key: str) -> str:
+    """The remote object key of ``stage_name``'s run-cache row for ``run_key``.
+
+    A row lives at ``<prefix>ac/<stage name>/<run key>.json``. A stage name holds only the
+    characters a lock file's name may (``lock.stage_name_error``), and the run key is fixed-width
+    hex, so the key needs no escaping. Raises ValueError, before any request, for a stage name no
+    lock file could have or a run key ``validate_run_key`` refuses.
+    """
+    reason = lock.stage_name_error(stage_name)
+    if reason is not None:
+        raise ValueError(f"Invalid stage name {stage_name!r}: {reason}")
+    validate_run_key(run_key)
+    return f"{prefix}ac/{stage_name}/{run_key}.json"
 
 
 async def _write_all_async(fd: int, data: bytes) -> None:

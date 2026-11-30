@@ -185,7 +185,13 @@ def generate_run_id() -> str:
     return f"{timestamp}_{short_uuid}"
 
 
-def compute_input_hash(
+# The run id of a run-cache row restored from the remote. No run has it; no prune of run history
+# drops a row whose run id starts with ``__`` (``StateDB.prune_run_cache``), and ``pivot gc``
+# keeps such a row's objects (``gc._run_cache_keys``).
+REMOTE_RUN_ID = "__remote__"
+
+
+def compute_run_key(
     code_manifest: dict[str, str],
     params: dict[str, object],
     deps: list[DepEntry],
@@ -193,12 +199,14 @@ def compute_input_hash(
     *,
     marked: bool = True,
 ) -> str:
-    """Compute input hash for run cache key.
+    """Compute the run key: the SHA-256, 64 lower-case hex characters, of a stage's inputs.
 
-    Hash is computed from code manifest, params, dependency hashes, and output specs.
+    The key is computed from code manifest, params, dependency hashes, and output specs.
     Output specs include both path and cache flag to ensure cache invalidation when
     an output's cache property changes (e.g., Out -> Metric). Unless ``marked`` is False, the
     key also holds ``_DIRECTORY_RECORD``; unmarked, it is the key an older pivot files under.
+    The remote names a run-cache row by the whole key; the local run cache by its first 16
+    characters (``compute_input_hash``).
     """
     data: dict[str, object] = {
         "code_manifest": code_manifest,
@@ -209,7 +217,41 @@ def compute_input_hash(
     if marked:
         data["directories"] = _DIRECTORY_RECORD
     content = json.dumps(data, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(content.encode()).hexdigest()[:16]
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
+def compute_input_hash(
+    code_manifest: dict[str, str],
+    params: dict[str, object],
+    deps: list[DepEntry],
+    out_specs: list[tuple[str, bool]],
+    *,
+    marked: bool = True,
+) -> str:
+    """Compute the local run-cache key: the first 16 characters of ``compute_run_key``."""
+    return compute_run_key(code_manifest, params, deps, out_specs, marked=marked)[:16]
+
+
+def stage_run_key(
+    code_manifest: dict[str, str],
+    params: dict[str, object],
+    deps: Iterable[ArtifactRef],
+    dep_hashes: Mapping[ArtifactIdentity, HashInfo],
+    outs: Iterable[ArtifactRef],
+    *,
+    marked: bool = True,
+) -> str:
+    """Compute a stage's run key from its registered deps and outs (``compute_run_key``).
+
+    One entry per distinct dependency artifact, so a stage that reads one artifact through
+    several parameters gets the same key from every caller (worker, coordinator, commit).
+    """
+    dep_entries = [
+        DepEntry(producer=identity.producer, key=identity.key, hash=dep_hashes[identity]["hash"])
+        for identity in {ref.identity for ref in deps}
+    ]
+    out_specs = [(identity_key(ref.identity), ref.tag is not ArtifactTag.METRIC) for ref in outs]
+    return compute_run_key(code_manifest, params, dep_entries, out_specs, marked=marked)
 
 
 def stage_input_hash(
@@ -221,17 +263,8 @@ def stage_input_hash(
     *,
     marked: bool = True,
 ) -> str:
-    """Compute a stage's run-cache key from its registered deps and outs (``compute_input_hash``).
-
-    One entry per distinct dependency artifact, so a stage that reads one artifact through
-    several parameters gets the same key from every caller (worker, coordinator, commit).
-    """
-    dep_entries = [
-        DepEntry(producer=identity.producer, key=identity.key, hash=dep_hashes[identity]["hash"])
-        for identity in {ref.identity for ref in deps}
-    ]
-    out_specs = [(identity_key(ref.identity), ref.tag is not ArtifactTag.METRIC) for ref in outs]
-    return compute_input_hash(code_manifest, params, dep_entries, out_specs, marked=marked)
+    """Compute a stage's local run-cache key: the first 16 characters of ``stage_run_key``."""
+    return stage_run_key(code_manifest, params, deps, dep_hashes, outs, marked=marked)[:16]
 
 
 def serialize_to_bytes(data: RunManifest | RunCacheEntry) -> bytes:

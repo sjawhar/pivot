@@ -31,6 +31,18 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   digest and the atomic download in `keys.py`; the existence strategy, which object names are
   cache objects, and a failed transfer as `TransferResult(success=False)` in `batch.py`. A check
   on one object belongs in the backend's per-object coroutine.
+- A run-cache row lives at `<prefix>ac/<stage name>/<64-hex run key>.json` (`keys.run_cache_key`,
+  which refuses a stage name no lock file could have and a run key that is not 64 lower-case hex
+  before any request), beside the cache objects under `<prefix>files/`. Every listing reads
+  `files/` alone, so no object count sees a row. A row's bytes are the local row's
+  (`run_history.serialize_to_bytes`).
+- A row is never written unconditionally. `put_run_cache_entry` creates it only where none is (S3
+  `IfNoneMatch="*"`, GCS `ifGenerationMatch=0`; a 412 returns `False`); `replace_run_cache_entry`
+  replaces it only at the version `get_run_cache_entry` read (S3 `IfMatch=<ETag>`, GCS
+  `ifGenerationMatch=<generation>`; a 412, or S3's 404 for a row deleted since, returns `False`).
+  Each attempt is one S3 `put_object` or one GCS simple media upload, never a multipart or
+  resumable upload. GCS reads the generation before the bytes, so a version is never newer than
+  the bytes it comes with.
 - Raise `RemoteUnreachableError` only when no connection could be made after the retries (DNS,
   refused, connect timeout, TLS, proxy connect; on S3 also a connection reset, which botocore
   reports as `ConnectionError`): `get` then stops using the remote for the rest of the command.

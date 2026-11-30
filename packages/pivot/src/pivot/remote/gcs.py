@@ -19,12 +19,13 @@ import json
 import logging
 import os
 import random
+import re
 from typing import TYPE_CHECKING, cast
 
 import aiohttp
 
 from pivot import config, exceptions
-from pivot.remote import batch, keys
+from pivot.remote import batch, keys, protocol
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
@@ -47,6 +48,9 @@ _RETRY_BASE_DELAY = 0.5
 _RETRY_MAX_DELAY = 20.0
 
 _OCTET_STREAM = "application/octet-stream"
+_JSON = "application/json"
+# A generation as Cloud Storage reports one: a positive integer, in decimal
+_GENERATION = re.compile(r"[1-9][0-9]*")
 
 _AUTH_ERROR_MESSAGE = (
     "Google Cloud credentials are missing, expired, or invalid. Run "
@@ -130,8 +134,14 @@ def _md5_base64(path: Path) -> str:
     return base64.b64encode(digest).decode()
 
 
-def _not_stored(stored: object, key: str, size: int, md5: str) -> str | None:
-    """Why the object resource an upload returned is not ``size`` bytes with ``md5`` at ``key``."""
+def _md5_base64_of(body: bytes) -> str:
+    """``body``'s MD5 as Cloud Storage reports it in ``md5Hash`` (base64 of the digest)."""
+    return base64.b64encode(hashlib.md5(body, usedforsecurity=False).digest()).decode()
+
+
+def _not_stored(stored: object, key: str, size: int, md5: str, sent: str) -> str | None:
+    """Why the object resource an upload of ``sent`` returned is not ``size`` bytes with ``md5``
+    at ``key``."""
     if not isinstance(stored, dict):
         return "the server returned no object"
     resource = cast("dict[str, object]", stored)
@@ -140,7 +150,7 @@ def _not_stored(stored: object, key: str, size: int, md5: str) -> str | None:
     if str(resource.get("size")) != str(size):
         return f"the server stored {resource.get('size')} of {size} bytes"
     if resource.get("md5Hash") != md5:
-        return "the stored object's MD5 does not match the local file"
+        return f"the stored object's MD5 does not match {sent}"
     return None
 
 
@@ -316,6 +326,21 @@ class GCSRemote:
                 return
             params["pageToken"] = str(token)
 
+    async def _upload_checked(
+        self, send: Callable[[], Awaitable[object]], key: str, size: int, md5: str, sent: str
+    ) -> None:
+        """Run ``send``, one simple upload of ``sent`` (``size`` bytes, ``md5``) to ``key``,
+        through ``_with_retries``. An attempt counts only when the object resource it returns
+        is that object (``_not_stored``); any other reply is retried as a new upload, then
+        raises ``_UploadNotStoredError``."""
+
+        async def attempt() -> None:
+            problem = _not_stored(await send(), key, size, md5, sent)
+            if problem is not None:
+                raise _UploadNotStoredError(problem)
+
+        await self._with_retries(attempt)
+
     async def _upload(self, client: Storage, hash_: str, local_path: Path) -> None:
         """Upload one file in one simple upload (``uploadType=media``), at any size.
 
@@ -334,9 +359,9 @@ class GCSRemote:
         size = local_path.stat().st_size
         md5 = await asyncio.to_thread(_md5_base64, local_path)
 
-        async def attempt() -> None:
+        async def send() -> object:
             with local_path.open("rb") as f:
-                stored: object = await client.upload(
+                return await client.upload(
                     self._bucket,
                     key,
                     f,
@@ -344,12 +369,9 @@ class GCSRemote:
                     force_resumable_upload=False,
                     timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
                 )
-            problem = _not_stored(stored, key, size, md5)
-            if problem is not None:
-                raise _UploadNotStoredError(problem)
 
         try:
-            await self._with_retries(attempt)
+            await self._upload_checked(send, key, size, md5, "the local file")
         except _UploadNotStoredError as e:
             raise exceptions.RemoteConnectionError(
                 f"Upload to {self._location(key)} did not complete: {e}"
@@ -504,3 +526,101 @@ class GCSRemote:
             transfer_one=download_one,
             metric="gcs.download_batch",
         )
+
+    async def _write_row(self, stage_name: str, run_key: str, body: bytes, generation: str) -> bool:
+        """Write the row with ``body`` in one simple upload on the condition
+        ``ifGenerationMatch=<generation>`` (``0``: no object is there): True when stored, False
+        on 412 (the condition failed).
+
+        ``_with_retries`` sends a transient failure again with the same condition and does not
+        retry a 412, so a retried write whose first attempt was stored finds its own row and
+        returns False. The write counts only when the object resource returned is this row
+        (``_upload_checked``).
+        """
+        key = keys.run_cache_key(self._prefix, stage_name, run_key)
+        location = self._location(key)
+        md5 = _md5_base64_of(body)
+        async with self._client() as client:
+            try:
+                await self._upload_checked(
+                    lambda: client.upload(
+                        self._bucket,
+                        key,
+                        body,
+                        content_type=_JSON,
+                        parameters={"ifGenerationMatch": generation},
+                        force_resumable_upload=False,
+                        timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
+                    ),
+                    key,
+                    len(body),
+                    md5,
+                    "the row sent",
+                )
+            except _UploadNotStoredError as e:
+                raise exceptions.RemoteConnectionError(
+                    f"Write of the run-cache row {location} did not complete: {e} "
+                    + f"(the row sent: {len(body)} bytes, MD5 {md5})"
+                ) from None
+            except aiohttp.ClientResponseError as e:
+                if e.status == 412:
+                    return False
+                raise _remote_error(e, "write", location) from None
+            except (aiohttp.ClientError, TimeoutError) as e:
+                raise _remote_error(e, "write", location) from None
+        return True
+
+    async def put_run_cache_entry(self, stage_name: str, run_key: str, body: bytes) -> bool:
+        """Create the row with ``body`` only where no object is (``ifGenerationMatch=0``): True
+        when created, False on 412 (a row is already there)."""
+        return await self._write_row(stage_name, run_key, body, "0")
+
+    async def get_run_cache_entry(
+        self, stage_name: str, run_key: str
+    ) -> protocol.RowVersion | None:
+        """The row's bytes with the generation they were read at; None on 404 (no row).
+
+        The generation is read first (``download_metadata``), then the bytes (``download``): a
+        row rewritten between the two reads pairs the newer bytes with the older generation, so
+        a replace at it answers 412 and keeps the newer row. Read the other way round, older
+        bytes could pair with a newer generation, and a replace at it would overwrite a row
+        this read never saw.
+        """
+        key = keys.run_cache_key(self._prefix, stage_name, run_key)
+        location = self._location(key)
+        async with self._client() as client:
+            try:
+                metadata = await self._with_retries(
+                    lambda: client.download_metadata(
+                        self._bucket,
+                        key,
+                        timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
+                    )
+                )
+                body = await self._with_retries(
+                    lambda: client.download(
+                        self._bucket,
+                        key,
+                        timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
+                    )
+                )
+            except aiohttp.ClientResponseError as e:
+                if e.status == 404:
+                    return None
+                raise _remote_error(e, "read", location) from None
+            except (aiohttp.ClientError, TimeoutError) as e:
+                raise _remote_error(e, "read", location) from None
+        generation = str(metadata.get("generation"))
+        if not _GENERATION.fullmatch(generation):
+            raise exceptions.RemoteConnectionError(
+                f"GCS read error for {location}: its metadata holds no generation"
+            )
+        return protocol.RowVersion(body, generation)
+
+    async def replace_run_cache_entry(
+        self, stage_name: str, run_key: str, body: bytes, version: str
+    ) -> bool:
+        """Replace the row with ``body`` only while its generation is ``version``
+        (``ifGenerationMatch``): True when replaced, False on 412 (the row was rewritten or
+        deleted since; nothing is created)."""
+        return await self._write_row(stage_name, run_key, body, version)
