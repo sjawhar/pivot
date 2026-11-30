@@ -59,14 +59,40 @@ class Shape:
     SIDES = 4
     TONE = Color.RED
 
+    @property
+    def area(self) -> int:
+        return self.SIDES * SCALE
+
+    @functools.cached_property
+    def perimeter(self) -> int:
+        return self.SIDES * 4
+
 
 @dataclasses.dataclass(frozen=True)
 class Part:
     owner: int = 7
 
 
+@dataclasses.dataclass(frozen=True)
+class Bolt(Part):
+    length: int = 2
+
+
 class Opts(stage_def.StageParams):
     n: int = 1
+
+
+def mark(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+
+    return wrapper
+
+
+@mark
+def decorated(x, scale=SCALE):
+    return x * scale
 
 
 def helper(x, scale=SCALE, names=NAMES, opts=Opts(), listed=[1], literal=("x", "y")):
@@ -87,6 +113,10 @@ def use(x):
         + Shape.SIDES
         + (Shape.TONE is Color.RED)
         + Part().owner
+        + Bolt().length
+        + Shape().area
+        + Shape().perimeter
+        + decorated(x)
         + floor(1.5)
         + cached(x)
     )
@@ -189,6 +219,10 @@ def test_manifest_value_gives_each_object_key_as_the_walk_records_it(
         f"default:{_MODULE}.helper.names",  # a tuple parameter default: its text
         f"default:{_MODULE}.helper.opts",  # a StageParams default: its form's digest
         f"default:{_MODULE}.Part.owner",  # a dataclass field: its form's digest, not a repr
+        f"default:{_MODULE}.Bolt.length",  # the field a subclass declares itself
+        f"func:{_MODULE}.Shape.area",  # a property: its getter's hash
+        f"func:{_MODULE}.Shape.perimeter",  # a cached_property: its function's hash
+        f"func:{_MODULE}.decorated",  # a decorated function: the wrapped function's hash
         f"ext:{_MODULE}.floor",
         f"schema:{_MODULE}.Opts",
     ):
@@ -207,6 +241,10 @@ def test_manifest_value_is_none_where_pivot_records_no_text(
     for parameter in ("listed", "literal"):
         assert api.manifest_value(f"default:{_MODULE}.helper.{parameter}", module.helper) is None
         assert f"default:{_MODULE}.helper.{parameter}" not in manifest
+    # A field a base class declares: its key is that base's, so the subclass records none.
+    assert api.manifest_value(f"default:{_MODULE}.Bolt.owner", module.Bolt) is None
+    assert f"default:{_MODULE}.Bolt.owner" not in manifest
+    assert f"default:{_MODULE}.Part.owner" in manifest
 
 
 def test_manifest_value_raises_lookup_error_for_a_default_its_owner_lacks(
@@ -216,8 +254,19 @@ def test_manifest_value_raises_lookup_error_for_a_default_its_owner_lacks(
 
     with pytest.raises(LookupError, match="has no default 'x'"):
         api.manifest_value(f"default:{_MODULE}.helper.x", module.helper)
-    with pytest.raises(LookupError, match="has no default 'gone'"):
+    with pytest.raises(LookupError, match="has no field 'gone'"):
         api.manifest_value(f"default:{_MODULE}.Part.gone", module.Part)
+
+
+def test_manifest_value_reads_a_decorated_functions_default_through_its_wrapper(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _keys_module(tmp_path, monkeypatch)
+    manifest = fingerprint.get_stage_fingerprint(module.use)
+    key = f"default:{_MODULE}.decorated.scale"
+
+    assert manifest[key] == "3"
+    assert api.manifest_value(key, module.decorated) == "3"
 
 
 @pytest.mark.parametrize(
@@ -463,12 +512,14 @@ from pivot import api
 LOG = pathlib.Path("hooks.log")
 ALL = ["demo/first", "demo/second", "demo/third"]
 # Each plan: (kept, refused). `hooked` refuses `second`; `overlap` keeps and refuses `first`;
-# `dependency` keeps `third` and refuses `first`, which `third` reads; `all` refuses everything.
+# `dependency` keeps `third` and refuses `first`, which `third` reads; `all` refuses everything;
+# `tuple` is `hooked` with its targets as a tuple, which is no list and no "whole pipeline".
 PLANS = {
     "hooked": (["demo/first", "demo/third"], ["demo/second"]),
     "overlap": (ALL, ["demo/first"]),
     "dependency": (["demo/third"], ["demo/first"]),
     "all": ([], ALL),
+    "tuple": (("demo/first", "demo/third"), ["demo/second"]),
 }
 
 
@@ -492,7 +543,7 @@ def before_run(request):
     note("before-run", json.dumps(request, sort_keys=True))
     kept, refused = PLANS[MODE]
     if request["targets"] is not None:
-        kept = [target for target in kept if target in request["targets"]]
+        kept = type(kept)(target for target in kept if target in request["targets"])
     return api.RunPlan(targets=kept, refused={name: "it would build here" for name in refused})
 
 
@@ -670,3 +721,209 @@ def test_hooks_are_set_only_for_the_cli_run_main_starts(
 
     assert discovery.discover_pipeline(root) is not None
     assert loads == ["load"]
+
+
+def test_a_plan_whose_targets_are_a_tuple_still_runs_only_what_it_kept(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A hook may return any sequence; a tuple must not read as "the whole pipeline"."""
+    root, home = _driven_project(tmp_path)
+
+    code, stdout, stderr, _ = _drive(root, home, "tuple", "repro")
+
+    assert code == 1, stdout + stderr
+    assert "demo/second: refused: it would build here" in stderr, stderr
+    assert _outputs(root) == {"first", "third"}, sorted(_outputs(root))
+
+
+# A pipeline mapped over a producer's files: `p/cut@a` and `p/cut@b` are siblings, and a run of
+# one runs neither the other nor its chain.
+_MAPPED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def cut(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 2}
+
+
+with Pipeline("p") as pipeline:
+    cut(pipeline.map(plan(pipeline.input("plan.yaml", t=dict[str, int]))))
+"""
+
+# Modes: `instance` keeps `p/cut@a` and refuses its sibling `p/cut@b`, which is a valid plan;
+# `template` keeps the mapped stage, which does run every instance, and refuses one.
+_MAPPED_DRIVE = """\
+import sys
+
+from pivot import api
+
+PLANS = {
+    "instance": ["p/cut@a"],
+    "template": ["p/cut"],
+}
+
+
+def before_run(request):
+    return api.RunPlan(targets=PLANS[MODE], refused={"p/cut@b": "it would build here"})
+
+
+if __name__ == "__main__":
+    MODE = sys.argv.pop(1)
+    sys.argv[0] = "pivot"
+    api.main(None if MODE == "plain" else api.Hooks(before_run=before_run))
+"""
+
+
+def _mapped_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    root, home = tmp_path / "project", tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    assert helpers.run_cli(root, home, "git", "init", "-q").returncode == 0
+    assert helpers.run_pivot(root, home, "init").returncode == 0
+    (root / "pipeline.py").write_text(_MAPPED_PIPELINE)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "plan.yaml").write_text(yaml.safe_dump({"a": 1, "b": 2}))
+    (root / "drive.py").write_text(_MAPPED_DRIVE)
+    return root, home
+
+
+def test_a_plan_may_refuse_one_instance_of_a_mapped_stage_and_keep_its_sibling(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A run of `p/cut@a` runs no other instance, so refusing `p/cut@b` beside it is valid.
+    Its control: keeping the mapped stage itself runs every instance, so the same refusal is
+    a plan that would run what it refused."""
+    root, home = _mapped_project(tmp_path)
+    assert helpers.run_cli(root, home, sys.executable, "drive.py", "plain", "repro").returncode == 0
+
+    code, stdout, stderr, _ = _drive(root, home, "instance", "repro", "--force")
+
+    assert code == 1, stdout + stderr
+    assert "p/cut@b: refused: it would build here" in stderr, stderr
+    # `p/plan` and the kept instance ran; the refused sibling did not, and is counted failed
+    assert "✓ p/cut@a" in stdout and "p/cut@b done" not in stdout, stdout
+    assert "2 ran, 0 cached, 0 blocked, 1 failed" in stdout + stderr, stdout + stderr
+
+    code, stdout, stderr, _ = _drive(root, home, "template", "repro", "--force")
+
+    assert code == 1, stdout + stderr
+    assert "refused ['p/cut@b'], which a target it kept depends on" in stderr, stderr
+
+
+# A pipeline a command names by its path and whose own stages are empty, beside the project's
+# `demo` pipeline: without hooks it runs the project, as it did before `pivot.api`.
+_EMPTY_PIPELINE = 'from pivot import Pipeline\n\nwith Pipeline("sub") as pipeline:\n    pass\n'
+
+
+def test_a_pipeline_file_target_with_no_stages_runs_the_project_without_hooks(
+    tmp_path: pathlib.Path,
+) -> None:
+    root, home = _driven_project(tmp_path)
+    (root / "sub").mkdir()
+    (root / "sub" / "pipeline.py").write_text(_EMPTY_PIPELINE)
+
+    code, stdout, stderr, log = _drive(root, home, "plain", "repro", "sub/pipeline.py")
+
+    assert code == 0, stdout + stderr
+    assert _outputs(root) == {"first", "second", "third"}, sorted(_outputs(root))
+    assert log == []
+
+
+# A stage of several outputs, written by a user loader whose `save` reads a helper and a
+# constant: each of its loader's keys is recorded under `out:<producer>:<key>:`.
+_KEYED_OUTPUT_PIPELINE = """\
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, loaders, stage
+
+SHOUT = "!"
+
+
+def decorate(text: str) -> str:
+    return text + SHOUT
+
+
+class Shout(loaders.Loader[str, str]):
+    extension = ".txt"
+
+    def save(self, value: str, path) -> None:
+        path.write_text(decorate(value))
+
+    def load(self, path) -> str:
+        return path.read_text()
+
+
+class Both(TypedDict):
+    left: Annotated[str, Shout()]
+    right: Annotated[str, Shout()]
+
+
+@stage
+def make() -> Both:
+    return {"left": "l", "right": "r"}
+
+
+with Pipeline("keyed") as pipeline:
+    make()
+"""
+
+
+def test_manifest_value_reads_every_loader_key_of_a_stage_with_several_outputs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An output of such a stage carries its own name in the key
+    (`out:keyed/make:left:func:...`), and each of those keys is read against the real lock."""
+    root, home = tmp_path / "project", tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    assert helpers.run_cli(root, home, "git", "init", "-q").returncode == 0
+    assert helpers.run_pivot(root, home, "init").returncode == 0
+    (root / "pipeline.py").write_text(_KEYED_OUTPUT_PIPELINE)
+    done = helpers.run_pivot(root, home, "repro")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    sys.path.insert(0, str(root))
+    monkeypatch.setattr(sys, "path", sys.path)
+    module = importlib.import_module("pipeline")
+    (lock,) = (root / ".pivot" / "stages").rglob("make.lock")
+    recorded = yaml.safe_load(lock.read_text())["code_manifest"]
+    objects = {
+        "func:pipeline.decorate": module.decorate,
+        "const:pipeline.SHOUT": module.SHOUT,
+        "func:pipeline.Shout.save": module.Shout.save,
+        "func:pipeline.Shout.load": module.Shout.load,
+    }
+
+    checked = dict[str, str]()
+    for key, value in recorded.items():
+        inner = next((tail for tail in objects if key.endswith(tail)), None)
+        if inner is None or not key.startswith("out:keyed/make:"):
+            continue
+        assert api.manifest_value(key, objects[inner]) == value, key
+        checked[key] = value
+
+    assert sorted(checked) == [
+        "out:keyed/make:left:const:pipeline.SHOUT",
+        "out:keyed/make:left:func:pipeline.Shout.load",
+        "out:keyed/make:left:func:pipeline.Shout.save",
+        "out:keyed/make:left:func:pipeline.decorate",
+        "out:keyed/make:right:const:pipeline.SHOUT",
+        "out:keyed/make:right:func:pipeline.Shout.load",
+        "out:keyed/make:right:func:pipeline.Shout.save",
+        "out:keyed/make:right:func:pipeline.decorate",
+    ], sorted(recorded)
+    # The anchored loader-method form still reads the method itself
+    method_key = "out:keyed/make:left:loader:pipeline.Shout:save"
+    assert api.manifest_value(method_key, module.Shout.save) == recorded[method_key]

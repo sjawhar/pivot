@@ -81,11 +81,14 @@ def main(hooks: Hooks | None = None) -> None:
     - ``before_run(request)``: each ``repro`` and ``run`` command, once, before its first run
       (``RunRequest``); it returns what to run (``RunPlan``). Pivot prints each refused target on
       stderr as ``<target>: refused: <why>``, counts it failed in the run's summary and its
-      ``--jsonl`` events, and exits 1. A plan that would still run a refused target (kept and
-      refused, refused beside the whole pipeline, or a dependency of a kept target) or adds a
-      target the command did not name is an error. ``--dry-run`` and ``--explain`` start no run
-      and ask no hook; a watch session asks it for its first run only, and neither its later
-      runs nor runs a client requests over its RPC socket; a TUI quit early exits as it quits.
+      ``--jsonl`` events, and exits 1; its ``stage_complete`` event carries a ``timestamp`` in
+      place of the run's ``index`` and ``total`` (``docs/architecture/watch.md``). A plan that
+      would still run a refused target (kept and refused, refused beside the whole pipeline, or
+      a dependency of a kept target, an instance of a mapped stage the run expands included)
+      or adds a target the command did not name is an error. ``--dry-run`` and ``--explain``
+      start no run and ask no hook; a watch session asks it for its first run only, and neither
+      its later runs nor runs a client requests over its RPC socket count a refusal, so such a
+      session ends as it would without one; a TUI quit early exits as it quits.
 
     Pivot's workers start by importing the main module, so a script calls this under
     ``if __name__ == "__main__":``, with its hooks defined at module level.
@@ -127,27 +130,32 @@ def manifest_value(key: str, obj: Any) -> str | None:
     """The value a lock written now would record under code-manifest key ``key``, computed from
     ``obj`` in this process, without walking a stage. ``obj`` is what the key's reference names:
 
-    - ``func:``, ``class:``: the function or class; its code hash. For a decorated function,
-      pass the object the walk keyed: the wrapper for a ``<binding>.<wrapper>`` key, else the
-      function the decorator wraps.
-    - ``dep:``/``out:`` ``<name>:loader:<class>:<load|save|empty>``: the loader method; its hash.
-      A loader's own key under ``dep:<name>:`` or ``out:<key>:`` is read as that key.
+    - ``func:``, ``class:``: the function or class; its code hash. A decorated function's
+      wrapper will do: the hash is the wrapped function's, which is what the walk records,
+      unless the key is the wrapper's own (``<binding>.<wrapper>``). A property or a
+      cached_property is its getter's hash, and the descriptor itself may be passed.
+    - ``dep:``/``out:``: a loader's key under the dependency or the output it belongs to; the
+      object its inner kind names (a loader method for ``:loader:<class>:<load|save|empty>``).
+      An output of a stage with several outputs carries its own name in the key, which is read.
     - ``schema:``: the pydantic model; its schema hash.
     - ``const:``: the constant's value: a scalar's repr, the form of a tuple or frozenset of
       scalars or of a compiled regex, or a user Enum member's class, name and value.
     - ``ext:``: the library object; where it is defined, ``<module>.<qualname>``.
     - ``default:<owner>.<name>``: the OWNER of the default, the function whose parameter
-      ``name`` it is or the dataclass whose field ``name`` it is. A parameter's scalar default
-      is its repr, a ``StageParams`` default the digest of its form, a tuple, frozenset or regex
-      its form; a dataclass field's default is the digest of its form.
+      ``name`` it is (its wrapper will do: the defaults are read through it) or the dataclass
+      whose field ``name`` it is. A parameter's scalar default is its repr, a ``StageParams``
+      default the digest of its form, a tuple, frozenset or regex its form; a dataclass field's
+      default is the digest of its form.
 
     None where Pivot records no such text for ``obj``: a list as a constant, a dataclass field
-    with a default factory, a parameter default the source spells as a literal (the code hash
-    covers it). Raises ``LookupError`` for a ``default:`` key whose owner has no default
-    ``name``, and ``ValueError`` for a key no single object gives: ``self:``, ``wire:``,
-    ``dist:``, ``module:``, ``byname:``, ``partial:``, a loader's ``config``, an output's
-    ``tag``, and the ``default:`` keys of an lru_cache's ``cache_parameters``, a wrapper's
-    ``__wrapped__`` and a pydantic model's ``model_config``, which only a walk computes.
+    with a default factory or one a base class declares (its key is that base's), a parameter
+    default the source spells as a literal (the code hash covers it). Raises ``LookupError``
+    for a ``default:`` key whose owner has no such default or field, and ``ValueError`` for a
+    key no single object gives: ``self:``, ``wire:``, ``dist:``, ``module:``, ``byname:``,
+    ``partial:``, ``file:``, a loader's ``config``, an output's ``tag``, and the ``default:``
+    keys of an lru_cache's ``cache_parameters``, a wrapper's ``__wrapped__`` and a pydantic
+    model's ``model_config``, whose values the walk computes from the stage's own objects and
+    not from the owner this function is given.
 
     The ``const:`` and ``default:`` texts of tuples, frozensets and regexes may change when Pivot
     narrows module constants and defaults to scalars (a ``feat!`` to this module).
@@ -159,9 +167,11 @@ def distribution_key_values(name: str) -> list[str | None]:
     """For each install of the distribution ``name`` (normalised as PEP 503 names it, as a
     ``dist:<name>`` key does) that lies in a library location on ``sys.path``, in the order
     ``sys.path`` finds them: the value of ``dist:<name>`` when a stage reaches that install
-    alone, or None when Pivot gives that install no key (installed from a package index or
-    editable, or with no RECORD it can read). Empty when no such install is on the path. A stage
-    that reaches two installs of one name records one value for both."""
+    alone, or None when Pivot gives that install no key. It gives none to an install from a
+    package index, an editable install, one from a remote archive, one whose
+    ``direct_url.json`` it cannot classify, and one with no RECORD it can read. Empty when no
+    such install is on the path. A stage that reaches two installs of one name records one
+    value for both."""
     return installed_distributions.install_key_values(name, sys.path)
 
 

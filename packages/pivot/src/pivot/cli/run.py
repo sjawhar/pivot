@@ -74,6 +74,8 @@ def _configure_oneshot_source(
 
 def _run_with_tui(
     stages_list: list[str],
+    *,
+    refused: Mapping[str, str],
     force: bool = False,
     tui_log: pathlib.Path | None = None,
     no_commit: bool = False,
@@ -81,8 +83,7 @@ def _run_with_tui(
     resource_capacity: dict[str, int] | None = None,
     allow_uncached_incremental: bool = False,
     checkout_missing: bool = False,
-    refused: Mapping[str, str] | None = None,
-) -> dict[str, ExecutionSummary] | None:
+) -> dict[str, ExecutionSummary]:
     """Run pipeline with TUI display; each ``refused`` target joins the results as failed.
 
     Uses run_tui_with_engine helper: background thread for engine,
@@ -160,7 +161,7 @@ def _run_with_tui(
     )
 
     # Return results (re-raises if engine raised an exception)
-    refused_results = _run_common.refused_results(refused or {})
+    refused_results = _run_common.refused_results(refused)
     if result_future.done():
         return result_future.result() | refused_results
     return refused_results
@@ -255,7 +256,7 @@ def _run_plain_mode(
     checkout_missing: bool,
     quiet: bool,
     show_output: bool = False,
-    refused: Mapping[str, str] | None = None,
+    refused: Mapping[str, str],
 ) -> dict[str, ExecutionSummary]:
     """Run pipeline in plain (non-TUI) mode with optional console output. Each ``refused``
     target joins the results as failed before the summary counts them; an empty
@@ -295,9 +296,7 @@ def _run_plain_mode(
             stage_results = await result_sink.get_results()
             return _run_common.convert_results(stage_results)
 
-    results = (anyio.run(plain_main) if stages_list else {}) | _run_common.refused_results(
-        refused or {}
-    )
+    results = (anyio.run(plain_main) if stages_list else {}) | _run_common.refused_results(refused)
 
     if console and results:
         ran, cached, blocked, cancelled, failed = executor_core.count_results(results)
@@ -428,10 +427,10 @@ def run(
     tui_log = _run_common.validate_tui_log(tui_log, as_json, tui_flag)
     on_error = _run_common.resolve_on_error(fail_fast, keep_going)
 
-    planned, refused = _run_common.planned_run(stages_list, force=force, single_stage=True)
+    plan = _run_common.planned_run(stages_list, force=force, single_stage=True)
     # A hook's plan for `run` names its targets (`planned_run`); an empty list runs nothing
-    targets = planned or []
-    results: dict[str, ExecutionSummary] | None
+    targets, refused = plan.targets or [], plan.refused
+    results: dict[str, ExecutionSummary]
     if tui_flag and targets:
         results = _run_with_tui(
             targets,
@@ -444,9 +443,6 @@ def run(
             checkout_missing=checkout_missing,
             refused=refused,
         )
-        # TUI returns None if user quit early - don't show "No stages" message
-        if results is None:
-            return
     elif as_json:
         results = _run_json_mode(
             targets,

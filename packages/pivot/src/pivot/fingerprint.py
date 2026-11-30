@@ -4059,14 +4059,27 @@ def manifest_value(key: str, obj: Any) -> str | None:
     if kind in ("dep", "out"):
         if _LOADER_METHOD_KEY.search(key):
             return hash_function_ast(_method_function(obj))
-        # A loader's own keys, under `dep:<name>:` or `out:<key>:` (`merge_loader_fingerprint`)
-        inner = ref.partition(":")[2]
-        if inner.partition(":")[0] in _OBJECT_KEY_KINDS:
+        # A loader's own keys, under `dep:<name>:` or `out:<key>:`
+        # (`merge_loader_fingerprint`). An output key holds the producer and, for a stage of
+        # several outputs, the output's own name (`types.identity_key`), and neither is a kind,
+        # so the inner key starts at the first segment that is one.
+        parts = ref.split(":")
+        inner = next(
+            (":".join(parts[at:]) for at, part in enumerate(parts) if part in _OBJECT_KEY_KINDS),
+            None,
+        )
+        if inner is not None:
             return manifest_value(inner, obj)
     if kind not in _OBJECT_KEY_KINDS:
         raise ValueError(f"{key!r}: no object gives the value of a {kind!r} key")
     if kind in ("func", "class"):
-        return hash_function_ast(obj)
+        # A property or a cached_property is recorded by the code of its getter
+        # (`_process_user_methods`, `_class_member_parts`), not of the descriptor; a decorated
+        # function by the code of the function it wraps, unless the key is the wrapper's own
+        # (`<binding>.<wrapper>`, `_callable_ref`).
+        member = _class_member_parts("", obj)[0][1]
+        wrapper_key = ref.endswith(".<wrapper>")
+        return hash_function_ast(member if wrapper_key else unwrap(member))
     if kind == "schema":
         return _schema_hash(obj)
     if kind == "ext":
@@ -4075,30 +4088,34 @@ def manifest_value(key: str, obj: Any) -> str | None:
         return _enum_member_text(obj) if _is_user_enum_member(obj) else _immutable_value_text(obj)
     name = ref.rpartition(".")[2]
     if isinstance(obj, type) and "__dataclass_fields__" in _class_namespace(obj):
-        # `_process_dataclass_defaults`: a field's default by the digest of its form; a default
-        # factory is walked as code, and its key is not `default:`.
-        field = _own_dataclass_fields(obj)[0].get(name)
-        if field is not None and field.default is not dataclasses.MISSING:
-            return xxhash.xxh64(_form(field.default).text.encode()).hexdigest()
-        if field is not None and field.default_factory is not dataclasses.MISSING:
+        # `_process_dataclass_defaults`: each field the class itself declares, by the digest of
+        # its default's form; a default factory is walked as code, and its key is not
+        # `default:`. A field a base declares is that base's key, so this class records none.
+        fields, own = _own_dataclass_fields(obj)
+        field = fields.get(name)
+        if field is None:
+            raise LookupError(f"{_class_qualname(obj)} has no field {name!r}")
+        if name not in own or field.default is dataclasses.MISSING:
             return None
+        return xxhash.xxh64(_form(field.default).text.encode()).hexdigest()
     # `_process_default_values`: a scalar by its repr, a formed default by the digest of its
     # form, handles and a literal the code hash records by nothing, anything else by its
-    # immutable text.
-    defaults = dict(_function_defaults(obj))
+    # immutable text. A decorated function's defaults are the wrapped function's, which is
+    # what the walk keyed.
+    owner = obj if name in dict(_function_defaults(obj)) else unwrap(obj)
+    defaults = dict(_function_defaults(owner))
     if name not in defaults:
         if name in _WALK_ONLY_DEFAULTS:
             raise ValueError(f"{key!r}: no object gives the value of a {name!r} default")
         raise LookupError(f"{getattr(obj, '__qualname__', obj)!r} has no default {name!r}")
     value = defaults[name]
-    scalar = issubclass(type(value), _SCALAR_TYPES)
-    if scalar:
+    if issubclass(type(value), _SCALAR_TYPES):
         return repr(value)
     if _is_formed_default(value):
         return xxhash.xxh64(_form(value).text.encode()).hexdigest()
     if _is_artifact_handles(value, compose.ArtifactHandle):
         return None
-    expression = _default_expressions(obj).get(name)
+    expression = _default_expressions(owner).get(name)
     if expression is not None and _is_literal(expression):
         return None
     return _immutable_value_text(value)

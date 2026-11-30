@@ -95,6 +95,28 @@ print(json.dumps(_is_user_module_name("x")))
 """
 '''
 
+# The same program, written indented inside a function, as a file that runs it elsewhere
+# writes it.
+_INDENTED_PROBE = '''\
+def run():
+    program = """
+    import json
+    from pivot.registry import _compute_fingerprint
+    print(json.dumps(bool(_compute_fingerprint)))
+    """
+    return program
+'''
+
+# A program a placeholder keeps from parsing, holding a private pivot name.
+_UNPARSABLE_PROBE = '''\
+TEMPLATE = """
+from pivot import fingerprint
+
+ARGV = @ARGV@
+print(fingerprint._admit)
+"""
+'''
+
 # An alias of a pivot module, a module imported by name and used at once, and a NamedTuple's
 # public `_asdict`/`_replace`, which are no private names.
 _ALIAS = """\
@@ -168,6 +190,7 @@ def test_each_form_of_private_use_is_listed_and_test_files_are_not(
             "app/alias.py": _ALIAS,
             "app/wrap.py": _WRAP,
             "app/probe.py": _PROBE,
+            "app/indented.py": _INDENTED_PROBE,
             "app/clean.py": _PUBLIC_ONLY,
             "app/tests/test_run.py": _PRIVATE_IN_TESTS,
             "app/test_watch.py": _PRIVATE_IN_TESTS,
@@ -178,7 +201,7 @@ def test_each_form_of_private_use_is_listed_and_test_files_are_not(
     result = _scan(root)
 
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "Scanned 8 tracked Python files outside tests; 8 import pivot." in result.stdout
+    assert "Scanned 9 tracked Python files outside tests; 9 import pivot." in result.stdout
     walk, other = _lists(result.stdout)
     # Only a file that patches the walk's private functions watches it, and only its uses of
     # them; a public assignment there, and a private read in any other file, are other uses.
@@ -192,6 +215,8 @@ def test_each_form_of_private_use_is_listed_and_test_files_are_not(
         ("app/fresh.py:2", "assign", "pivot.fingerprint.get_stage_fingerprint_cached"),
         ("app/fresh.py:3", "read", "pivot.fingerprint._form"),
         ("app/handle.py:5", "read", "pivot.compose.ArtifactHandle._pipeline"),
+        ("app/indented.py:4", "import", "pivot.registry._compute_fingerprint"),
+        ("app/indented.py:5", "read", "pivot.registry._compute_fingerprint"),
         ("app/probe.py:3", "import", "pivot.fingerprint._is_user_module_name"),
         ("app/probe.py:4", "read", "pivot.fingerprint._is_user_module_name"),
         ("app/run.py:6", "import", "pivot.registry._compute_fingerprint"),
@@ -262,3 +287,22 @@ def test_a_scan_that_cannot_read_the_repository_is_unknown_not_clean(
     assert gone.returncode == 2, gone.stdout + gone.stderr
     assert "UNKNOWN: these files could not be read or parsed" in gone.stdout
     assert "app/gone.py" in gone.stdout
+
+
+def test_a_program_in_a_string_that_cannot_be_parsed_is_unknown_not_clean(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A string that imports pivot, holds a private name and does not parse could hide a use,
+    so the scan says so. One with no private name in it (a template of public uses) cannot."""
+    clean = _UNPARSABLE_PROBE.replace("print(fingerprint._admit)", "print(123)")
+    private = _repository(
+        tmp_path / "private", {"app/tmpl.py": _UNPARSABLE_PROBE, "app/clean.py": _PUBLIC_ONLY}
+    )
+    public = _repository(tmp_path / "public", {"app/tmpl.py": clean, "app/clean.py": _PUBLIC_ONLY})
+
+    unreadable = _scan(private)
+    readable = _scan(public)
+
+    assert unreadable.returncode == 2, unreadable.stdout + unreadable.stderr
+    assert "a string that imports pivot" in unreadable.stdout, unreadable.stdout
+    assert readable.returncode == 0, readable.stdout + readable.stderr

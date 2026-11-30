@@ -15,7 +15,16 @@ from collections.abc import (  # noqa: TC003 - used in function signatures
     Coroutine,
     Mapping,
 )
-from typing import TYPE_CHECKING, Any, NotRequired, TextIO, TypedDict, cast, override
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+    NotRequired,
+    TextIO,
+    TypedDict,
+    cast,
+    override,
+)
 
 import anyio
 import click
@@ -349,16 +358,25 @@ def resolve_on_error(fail_fast: bool, keep_going: bool) -> OnError:
     return OnError.KEEP_GOING if keep_going else OnError.FAIL
 
 
+class PlannedRun(NamedTuple):
+    """What a ``repro`` or ``run`` command runs after its ``before_run`` hook (``planned_run``)."""
+
+    targets: list[str] | None  # None runs the whole pipeline; an empty list runs nothing
+    refused: dict[str, str]  # each refused target, with why
+    planned: bool  # a ``before_run`` hook made this plan
+
+
 def planned_run(
     stages_list: list[str] | None,
     *,
     force: bool,
     single_stage: bool,
     refused_dependencies: Callable[[list[str], Collection[str]], list[str]] | None = None,
-) -> tuple[list[str] | None, dict[str, str]]:
-    """The targets a ``repro`` (``single_stage`` False) or ``run`` starts its run with, and each
+) -> PlannedRun:
+    """The targets a ``repro`` (``single_stage`` False) or ``run`` starts its run with, each
     target an embedder's ``before_run`` hook refused (``pivot.api.Hooks``), with why, printed on
-    stderr. With no hook, ``stages_list`` runs and nothing is refused.
+    stderr, and whether a hook planned the run. With no hook, ``stages_list`` runs and nothing
+    is refused.
 
     A plan that would still run a refused target is refused itself (``click.ClickException``):
     a target both kept and refused, refusals beside ``targets=None`` (the whole pipeline), a
@@ -366,12 +384,14 @@ def planned_run(
     a refused target that a kept target depends on (``refused_dependencies``)."""
     current = hooks.current()
     if "before_run" not in current:
-        return stages_list, {}
+        return PlannedRun(stages_list, {}, planned=False)
     request_targets = None if stages_list is None else list(stages_list)
     plan = current["before_run"](
         hooks.RunRequest(targets=request_targets, force=force, single_stage=single_stage)
     )
-    targets, refused = plan["targets"], plan["refused"]
+    # A hook may give any sequence; the commands read an empty list as "run nothing"
+    targets = None if plan["targets"] is None else list(plan["targets"])
+    refused = dict(plan["refused"])
     if targets is None and (single_stage or refused):
         raise click.ClickException(
             "The before_run hook's plan names no targets"
@@ -393,7 +413,7 @@ def planned_run(
             )
     for target, reason in refused.items():
         click.echo(display.escape_control(f"{target}: refused: {reason}"), err=True)
-    return targets, refused
+    return PlannedRun(targets, refused, planned=True)
 
 
 def emit_refused(refused: Mapping[str, str]) -> None:

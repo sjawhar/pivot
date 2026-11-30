@@ -346,18 +346,27 @@ def _dry_run(
 
 
 def _refused_dependencies(targets: list[str], refused: Collection[str]) -> list[str]:
-    """Each of ``refused`` that a run of ``targets`` would still run, as a dependency: the run's
-    DAG holds a mapped stage, not its instances, so an instance counts by its mapped stage."""
-    from pivot.engine import graph as engine_graph
-
-    templates = cli_helpers.get_pipeline().list_templates()
-    graph_targets = list(dict.fromkeys(registry.template_of(t, templates) or t for t in targets))
+    """Each of ``refused`` that a run of ``targets`` would still run, as a dependency, reached
+    as the run reaches it (``expansion.mapped_targets``): an instance of a mapped stage runs
+    when its mapped stage is reached for every key (no entry in the keys the expansion wants)
+    or for the instance's own key."""
+    pipeline = cli_helpers.get_pipeline()
+    templates = {name: pipeline.get_template(name) for name in pipeline.list_templates()}
+    graph_targets, wanted = expansion.mapped_targets(targets, templates)
     reached = set(
         engine_graph.get_execution_order(cli_helpers.build_dag(), graph_targets, single_stage=False)
     )
-    return sorted(
-        name for name in refused if (registry.template_of(name, templates) or name) in reached
-    )
+    names = list[str]()
+    for name in refused:
+        template = registry.template_of(name, templates)
+        if template is None:
+            if name in reached:
+                names.append(name)
+        elif template in reached and (
+            template not in wanted or name.removeprefix(f"{template}@") in wanted[template]
+        ):
+            names.append(name)
+    return sorted(names)
 
 
 def _run_pipeline(
@@ -378,13 +387,16 @@ def _run_pipeline(
     allow_uncached_incremental: bool,
     checkout_missing: bool,
     refused: Mapping[str, str],
+    planned: bool,
 ) -> dict[str, ExecutionSummary] | None:
     """Run pipeline with unified watch/non-watch execution.
 
     Returns execution results for non-watch mode, None for watch mode. ``refused`` holds the
     targets an embedder's ``before_run`` hook refused: each is a failed result (and, under
-    ``--jsonl``, a failed ``stage_complete`` event right after the schema version), and an empty
-    ``stages_list`` beside them runs nothing.
+    ``--jsonl``, a failed ``stage_complete`` event right after the schema version). With
+    ``planned``, a hook planned this run, and an empty ``stages_list`` is its refusal of every
+    target, which runs nothing; without one, an empty list is the command's own, which runs the
+    whole pipeline as it did before.
     """
     from pivot.cli import console as tui_console_mod
     from pivot.engine import graph as engine_graph
@@ -405,14 +417,14 @@ def _run_pipeline(
         if stages_list is None
         else list(dict.fromkeys(registry.template_of(s, templates) or s for s in stages_list))
     )
-    # An empty target list is a hook's refusal of every target, not the whole pipeline
+    nothing_planned = planned and stages_list == []
     execution_order = (
         []
-        if stages_list == []
+        if nothing_planned
         else engine_graph.get_execution_order(graph, graph_targets, single_stage=False)
     )
 
-    if stages_list == [] or (not execution_order and not watch):
+    if nothing_planned or (not execution_order and not watch):
         # Emit execution result for JSONL mode
         if as_json:
             cli_helpers.emit_jsonl(
@@ -426,6 +438,11 @@ def _run_pipeline(
                     timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
                 )
             )
+        elif refused and not quiet and not tui:
+            # The refused targets are this run's whole result, so they get its summary
+            console = tui_console_mod.Console()
+            console.summary(0, 0, 0, 0, len(refused), 0.0)
+            console.failed_stages(sorted(refused))
         return _run_common.refused_results(refused)
 
     # Set up run_id if using TUI
@@ -1272,9 +1289,10 @@ def repro(
         )
         return
 
-    stages_list, refused = _run_common.planned_run(
+    plan = _run_common.planned_run(
         stages_list, force=force, single_stage=False, refused_dependencies=_refused_dependencies
     )
+    stages_list, refused = plan.targets, plan.refused
     try:
         results = _run_pipeline(
             stages_list,
@@ -1293,6 +1311,7 @@ def repro(
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
             refused=refused,
+            planned=plan.planned,
         )
     except KeyboardInterrupt:
         if show_human_output:

@@ -57,8 +57,10 @@ import argparse
 import ast
 import dataclasses
 import pathlib
+import re
 import subprocess
 import sys
+import textwrap
 import warnings
 from typing import TYPE_CHECKING
 
@@ -68,6 +70,10 @@ if TYPE_CHECKING:
 _PACKAGE = "pivot"
 _WALK_MODULE = "pivot.fingerprint"
 _TEST_DIRECTORIES = frozenset({"tests", "test"})
+# A line that imports pivot, which makes a string worth reading as a program.
+_PIVOT_IMPORT_LINE = re.compile(rf"^[ \t]*(?:import|from)[ \t]+{_PACKAGE}\b", re.MULTILINE)
+# A name that could be a private use, as a token of a program this scan could not parse.
+_PRIVATE_NAME = re.compile(r"(?<!\w)_(?!_)\w+")
 # A NamedTuple's public methods and fields, which start with `_` so as not to clash with fields.
 _NAMED_TUPLE_API = frozenset({"_asdict", "_replace", "_make", "_fields", "_field_defaults"})
 
@@ -297,9 +303,16 @@ def _bindings(call: ast.Call, function: _Function, scope: _Scope) -> _Scope | No
     return scope.overlaid(objects, strings)
 
 
-def _programs(tree: ast.Module) -> Iterator[tuple[ast.Module, int]]:
-    """The file's program and each program a string literal of it holds, with its line offset."""
-    yield tree, 0
+def _programs(tree: ast.Module) -> tuple[list[tuple[ast.Module, int]], list[str]]:
+    """The file's program and each program a string literal of it holds, each with its line
+    offset, and the line and reason of each string this scan cannot read, whose private uses
+    would go unlisted. A string indented in its source is read with that indentation removed
+    (``textwrap.dedent``), as the file that writes it elsewhere writes it. A string that
+    imports pivot and does not parse is reported when it holds a name that could be a private
+    use (``_PRIVATE_NAME``); one that holds none (a template with a placeholder, say) can hide
+    no private use, so it is passed over."""
+    programs = [(tree, 0)]
+    unparsed = list[str]()
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
             continue
@@ -308,12 +321,16 @@ def _programs(tree: ast.Module) -> Iterator[tuple[ast.Module, int]]:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
-                inner = ast.parse(node.value)
-        except SyntaxError:
+                inner = ast.parse(textwrap.dedent(node.value))
+        except SyntaxError as error:
+            if _PIVOT_IMPORT_LINE.search(node.value) and _PRIVATE_NAME.search(node.value):
+                unparsed.append(f"line {node.lineno}: a string that imports pivot: {error}")
             continue
         if _imports_pivot(inner):
-            for program, offset in _programs(inner):
-                yield program, offset + node.lineno - 1
+            held, held_unparsed = _programs(inner)
+            programs += [(program, offset + node.lineno - 1) for program, offset in held]
+            unparsed += held_unparsed
+    return programs, unparsed
 
 
 def _imports_pivot(tree: ast.Module) -> bool:
@@ -405,7 +422,8 @@ def main(argv: list[str] | None = None) -> int:
         except (SyntaxError, ValueError, OSError) as error:
             unparsed.append(f"{path}: {error}")
             continue
-        programs = list(_programs(tree))
+        programs, unparsed_strings = _programs(tree)
+        unparsed += [f"{path}: {reason}" for reason in unparsed_strings]
         if any(_imports_pivot(program) for program, _ in programs):
             importing += 1
             uses += scan_file(path, programs)
