@@ -739,6 +739,7 @@ def test_diff_resolves_a_symlinked_cache_directory(tmp_path: pathlib.Path) -> No
         is_directory=True,
         changed_kind=None,
         state_dir=proj / ".pivot",
+        data_format=None,
     )
 
     members = selection._workspace_members(output, None, proj, cache_dir, None, [])

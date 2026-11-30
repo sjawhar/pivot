@@ -805,6 +805,21 @@ pivot diff TARGETS... [OPTIONS]
   path that holds a file at git HEAD and a directory in the workspace, or the reverse, is named
   in a warning with both kinds and not compared.
 
+A file output of `CSV()`, `JSON()`, `JSONL()` or `DataFrameJSONL()` is compared in that loader's
+format (CSV, JSON or JSON Lines), so a plain `JSONL()` output, which Pivot writes as `.dat`, is
+compared as JSON Lines; any other file, including each file of a directory output and the git
+HEAD path of an output that moved, is read in the format its extension names, so the old `.dat`
+path of a moved plain `JSONL()` output is not compared. JSON and JSON Lines keys and values are
+compared as the file holds them: `"0042"` stays text, a number in a field named like a date stays
+a number, keys such as `"007"` or `"2023-01-01"` keep their text, and floats are read exactly. A
+JSON object that holds at least one plain value, such as a summary, or lists of different
+lengths, such as a training history, is one row, its lists and objects kept as values; an object
+whose values are all objects, or all lists of one length, is a table of columns. Each value keeps
+its own type: an int beside a float stays an int, and an int above 2**53 is not rounded; a column
+that holds an int beside a float or a null is shown with the dtype `object`. A bool and a number
+are different values (`true` is not `1`), while an int and a float of the same number are equal
+(`1` and `1.0`). A `DataFrameJSONL()` file Pivot wrote is read as its loader restores it.
+
 Each `--json` entry carries `change_type`: `added`, `removed` or `modified`. A kind change has
 no entry, only its warning. When git HEAD's side of an entry is not in the local cache, as in a
 fresh clone, the entry keeps its change type with that side's rows and columns `null`. A warning

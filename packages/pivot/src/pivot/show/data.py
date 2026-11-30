@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import collections
 import csv
+import io
+import json
 import logging
 import os
 import pathlib
@@ -100,43 +102,130 @@ def detect_format(path: pathlib.Path) -> DataFileFormat:
     return _DATA_EXTENSIONS.get(suffix, DataFileFormat.UNKNOWN)
 
 
-def load_dataframe(path: pathlib.Path) -> pandas.DataFrame:
-    """Load data file as pandas DataFrame."""
-    import pandas
+def _parsed_frame(data: list[object] | dict[str, object]) -> pandas.DataFrame:
+    """A frame of parsed JSON values, each value as parsed.
 
-    match detect_format(path):
-        case DataFileFormat.CSV:
-            return pandas.read_csv(path)  # pyright: ignore[reportUnknownMemberType] - pandas-stubs incomplete
-        case DataFileFormat.JSON:
-            return pandas.read_json(path)
-        case DataFileFormat.JSONL:
-            return loaders.DataFrameJSONL().load(path)
-        case _:
-            raise DataError(f"Unsupported data format: {path.suffix}")
-
-
-def get_schema(path: pathlib.Path) -> dict[str, str]:
-    """Get column name -> dtype mapping without loading full data.
-
-    For large files, reads only the first few rows to infer schema.
+    Each column takes the dtype its values infer, except a column that holds an int beside
+    a null or a float: float64 would turn its ints into floats, and round those above 2**53.
     """
     import pandas
 
-    match detect_format(path):
+    frame = pandas.DataFrame(data, dtype=object)
+    for column in frame.columns:
+        values = frame[column]
+        ints = [isinstance(item, int) and not isinstance(item, bool) for item in values]
+        if any(ints) and not all(ints):
+            continue
+        frame[column] = values.infer_objects()
+    return frame
+
+
+def _json_frame(value: object) -> pandas.DataFrame | None:
+    """The table a parsed JSON value holds, or None for one that holds no table.
+
+    A list is its records. An object whose values are all objects, or all lists of one length,
+    is a table of columns, as pandas reads it; any other object, such as a summary or a
+    training history of lists of different lengths, is one record, its lists and objects kept
+    as values.
+    """
+    if isinstance(value, list):
+        return _parsed_frame(cast("list[object]", value))
+    if not isinstance(value, dict):
+        return None
+    fields = cast("dict[str, object]", value)
+    items = list(fields.values())
+    if all(isinstance(item, dict) for item in items) or (
+        all(isinstance(item, list) for item in items)
+        and len({len(cast("list[object]", item)) for item in items}) == 1
+    ):
+        return _parsed_frame(fields)
+    return _parsed_frame([fields])
+
+
+def _read_json(path: pathlib.Path) -> pandas.DataFrame:
+    """Read a JSON data file with its keys and values as the file holds them.
+
+    pandas' defaults would guess: "0042" read as 42, an int in a field named like a date read
+    as a timestamp, a key such as "007" or "2023-01-01" read as a number or a date, and a float
+    rounded in its last digit, which hides a change. The file is parsed once; a file that holds
+    no table is left to pandas, for its own error.
+    """
+    import pandas
+
+    text = path.read_text(encoding="utf-8")
+    try:
+        frame = _json_frame(json.loads(text))
+    except (json.JSONDecodeError, RecursionError):
+        frame = None
+    if frame is not None:
+        return frame
+    return pandas.read_json(
+        io.StringIO(text), dtype=False, convert_axes=False, convert_dates=False, precise_float=True
+    )
+
+
+def _read_jsonl(path: pathlib.Path, max_rows: int | None = None) -> pandas.DataFrame:
+    """Read a JSONL data file: one with Pivot's metadata header as its loader restores it, any
+    other line by line with its keys and values as the file holds them (see ``_read_json``),
+    at most ``max_rows`` records."""
+    records = list[object]()
+    with path.open(encoding="utf-8") as f:
+        for line_num, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                record = cast("object", json.loads(line))
+            except json.JSONDecodeError as e:
+                raise ValueError(f"Invalid JSON at {path}:{line_num}: {e}") from e
+            if line_num == 1 and loaders._parse_jsonl_header(record, path) is not None:  # pyright: ignore[reportPrivateUsage] - the loader's own header rule, without changing loaders.py
+                return loaders.DataFrameJSONL().load(path, max_rows=max_rows)
+            records.append(record)
+            if max_rows is not None and len(records) >= max_rows:
+                break
+    return _parsed_frame(records)
+
+
+def load_dataframe(path: pathlib.Path, data_format: DataFileFormat) -> pandas.DataFrame:
+    """Load a data file of ``data_format`` as a pandas DataFrame whose column labels are text."""
+    import pandas
+
+    match data_format:
+        case DataFileFormat.CSV:
+            df = pandas.read_csv(path)  # pyright: ignore[reportUnknownMemberType] - pandas-stubs incomplete
+        case DataFileFormat.JSON:
+            df = _read_json(path)
+        case DataFileFormat.JSONL:
+            df = _read_jsonl(path)
+        case _:
+            raise DataError(f"Unsupported data format: {path.suffix}")
+    # The diff names and reads each column by its text: a DataFrameJSONL output may have int
+    # labels, and a list of lists or of plain values has positional ones
+    df.columns = df.columns.map(str)
+    return df
+
+
+def get_schema(path: pathlib.Path, data_format: DataFileFormat) -> dict[str, str]:
+    """Get column name -> dtype mapping without loading full data.
+
+    A CSV or JSONL file gives its first rows; a JSON file is read whole, as one value.
+    """
+    import pandas
+
+    match data_format:
         case DataFileFormat.CSV:
             df = pandas.read_csv(path, nrows=100)  # pyright: ignore[reportUnknownMemberType]
         case DataFileFormat.JSON:
-            df = pandas.read_json(path)
+            df = _read_json(path)
         case DataFileFormat.JSONL:
-            df = loaders.DataFrameJSONL().load(path, max_rows=100)
+            df = _read_jsonl(path, max_rows=100)
         case _:
             raise DataError(f"Unsupported data format: {path.suffix}")
     return {str(col): str(dtype) for col, dtype in df.dtypes.items()}
 
 
-def get_row_count(path: pathlib.Path) -> int:
+def get_row_count(path: pathlib.Path, data_format: DataFileFormat) -> int:
     """Get row count without loading full data."""
-    match detect_format(path):
+    match data_format:
         case DataFileFormat.CSV:
             # Use csv.reader to handle embedded newlines in quoted fields
             with open(path, newline="") as f:
@@ -148,8 +237,36 @@ def get_row_count(path: pathlib.Path) -> int:
             return loaders.DataFrameJSONL().row_count(path)
         case _:
             # For JSON, we need to load it
-            df = load_dataframe(path)
+            df = load_dataframe(path, data_format)
             return len(df)
+
+
+def _comparable(value: object) -> object:
+    """``value`` in a hashable form that compares as the file's values do.
+
+    Python's ``True == 1``, so a bool is tagged apart from the numbers, inside list and object
+    cells too; ``1 == 1.0`` stays, as JSON and a column that gains a null do not separate them.
+    A missing value is None.
+    """
+    import numpy
+    import pandas
+
+    if isinstance(value, (bool, numpy.bool_)):
+        return ("bool", bool(value))
+    if isinstance(value, list):
+        return ("list", tuple(_comparable(item) for item in cast("list[object]", value)))
+    if isinstance(value, dict):
+        items = cast("dict[object, object]", value).items()
+        return (
+            "dict",
+            tuple(
+                (str(key), _comparable(item))
+                for key, item in sorted(items, key=lambda entry: str(entry[0]))
+            ),
+        )
+    if pandas.api.types.is_scalar(value) and pandas.isna(cast("Any", value)):
+        return None
+    return value
 
 
 def check_reorder_only(old_df: pandas.DataFrame, new_df: pandas.DataFrame) -> bool:
@@ -159,22 +276,20 @@ def check_reorder_only(old_df: pandas.DataFrame, new_df: pandas.DataFrame) -> bo
     if list(old_df.columns) != list(new_df.columns):
         return False
 
-    # Sort both by all columns and compare
-    sort_cols = list(old_df.columns)
+    # Compare the rows as multisets (Counter keeps duplicate counts) of comparable values
     try:
-        old_sorted = old_df.sort_values(by=sort_cols, ignore_index=True)
-        new_sorted = new_df.sort_values(by=sort_cols, ignore_index=True)
-        return old_sorted.equals(new_sorted)
-    except TypeError:  # pragma: no cover
-        # Some columns may not be sortable (e.g., mixed types)
-        # Fall back to comparing multisets (Counter preserves duplicate counts)
-        try:
-            old_counter = collections.Counter(tuple(row) for row in old_df.itertuples(index=False))
-            new_counter = collections.Counter(tuple(row) for row in new_df.itertuples(index=False))
-            return old_counter == new_counter
-        except TypeError:
-            # Rows contain unhashable types (list, dict) - can't determine reorder
-            return False
+        old_counter = collections.Counter(
+            tuple(_comparable(value) for value in row)
+            for row in old_df.astype(object).itertuples(index=False)
+        )
+        new_counter = collections.Counter(
+            tuple(_comparable(value) for value in row)
+            for row in new_df.astype(object).itertuples(index=False)
+        )
+    except TypeError:
+        # A cell no comparable form can hash, such as an array: can't determine reorder
+        return False
+    return old_counter == new_counter
 
 
 def _diff_schema(
@@ -226,8 +341,8 @@ def _row_to_dict(row: pandas.Series[Any], columns: list[str]) -> dict[str, Any]:
     result = dict[str, Any]()
     for col in columns:
         val = row[col]
-        # Convert NaN to None for cleaner output
-        if pandas.isna(val):
+        # Convert NaN to None for cleaner output; a list or object cell (from JSON) is a value
+        if pandas.api.types.is_scalar(val) and pandas.isna(val):
             result[col] = None
         else:
             result[col] = val
@@ -239,7 +354,10 @@ def _make_row_key(row: pandas.Series[Any], key_columns: list[str]) -> str:
     import pandas
 
     # Convert to list, handling NaN values explicitly
-    vals = [None if pandas.isna(row[k]) else row[k] for k in key_columns]
+    vals = [
+        None if pandas.api.types.is_scalar(row[k]) and pandas.isna(row[k]) else row[k]
+        for k in key_columns
+    ]
     return display.to_json(vals, default=str, sort_keys=True)
 
 
@@ -252,6 +370,10 @@ def _diff_rows_by_key(
 ) -> tuple[list[RowChange], bool]:
     """Diff rows using key columns for matching. Returns (changes, truncated)."""
     changes = list[RowChange]()
+    # A row taken from a typed frame has one dtype, so an int beside a float would read as a
+    # float (rounded above 2**53); an object copy keeps each value's own type
+    old_df = old_df.astype(object)
+    new_df = new_df.astype(object)
 
     # Build key -> row index mapping, checking for duplicates
     old_keys = dict[str, int]()
@@ -308,7 +430,7 @@ def _diff_rows_by_key(
             new_row = new_df.iloc[new_keys[key]]
             old_dict = _row_to_dict(old_row, common_cols)
             new_dict = _row_to_dict(new_row, common_cols)
-            if old_dict != new_dict:
+            if _comparable(old_dict) != _comparable(new_dict):
                 changes.append(
                     RowChange(
                         key=key,
@@ -329,6 +451,9 @@ def _diff_rows_positional(
 ) -> tuple[list[RowChange], bool]:
     """Diff rows by position (row-by-row). Returns (changes, truncated)."""
     changes = list[RowChange]()
+    # Each value keeps its own type (see _diff_rows_by_key)
+    old_df = old_df.astype(object)
+    new_df = new_df.astype(object)
     truncated = False
 
     max_len = max(len(old_df), len(new_df))
@@ -365,7 +490,7 @@ def _diff_rows_positional(
             new_row = new_df.iloc[i]
             old_dict = _row_to_dict(old_row, common_cols)
             new_dict = _row_to_dict(new_row, common_cols)
-            if old_dict != new_dict:
+            if _comparable(old_dict) != _comparable(new_dict):
                 changes.append(
                     RowChange(
                         key=i,
@@ -383,19 +508,20 @@ def diff_data_files(
     new_path: pathlib.Path | None,
     path_display: str,
     *,
+    data_format: DataFileFormat,
     change_type: ChangeType,
     key_columns: list[str] | None = None,
     max_rows: int = 10000,
 ) -> DataDiffResult:
-    """Compare two data files and return detailed diff result.
+    """Compare two data files, both read as ``data_format``, and return detailed diff result.
 
     A None path is a side that does not exist, or one that ``change_type`` says exists but
     could not be read, such as a git HEAD object missing from the local cache; that side's
     rows and columns are None.
     """
     if old_path is None or new_path is None:
-        old_df = None if old_path is None else load_dataframe(old_path)
-        new_df = None if new_path is None else load_dataframe(new_path)
+        old_df = None if old_path is None else load_dataframe(old_path, data_format)
+        new_df = None if new_path is None else load_dataframe(new_path, data_format)
         schema_changes = list[SchemaChange]()
         if change_type == ChangeType.ADDED and new_df is not None:
             new_dtypes = {col: str(dtype) for col, dtype in new_df.dtypes.items()}
@@ -440,16 +566,16 @@ def diff_data_files(
 
     # For large files without key columns, return summary only without loading full data
     if total_size > _MAX_IN_MEMORY_SIZE and not key_columns:
-        old_dtypes = get_schema(old_path)
-        new_dtypes = get_schema(new_path)
+        old_dtypes = get_schema(old_path, data_format)
+        new_dtypes = get_schema(new_path, data_format)
         old_cols = list(old_dtypes.keys())
         new_cols = list(new_dtypes.keys())
         schema_changes = _diff_schema(old_cols, new_cols, old_dtypes, new_dtypes)
         return DataDiffResult(
             path=path_display,
             change_type=change_type,
-            old_rows=get_row_count(old_path),
-            new_rows=get_row_count(new_path),
+            old_rows=get_row_count(old_path, data_format),
+            new_rows=get_row_count(new_path, data_format),
             old_cols=old_cols,
             new_cols=new_cols,
             schema_changes=schema_changes,
@@ -460,8 +586,8 @@ def diff_data_files(
         )
 
     # Load dataframes for full comparison
-    old_df = load_dataframe(old_path)
-    new_df = load_dataframe(new_path)
+    old_df = load_dataframe(old_path, data_format)
+    new_df = load_dataframe(new_path, data_format)
 
     old_cols = [str(col) for col in old_df.columns]
     new_cols = [str(col) for col in new_df.columns]

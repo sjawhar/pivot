@@ -99,6 +99,9 @@ def test_format_extension_known_formats() -> None:
 
 def test_format_extension_fallback() -> None:
     assert _format_extension(loaders.PathOnly()) == "dat"
+    assert _format_extension(loaders.JSONL()) == "dat", (
+        "docs/concepts/loaders.md documents .dat; pivot diff reads the format from the loader"
+    )
 
 
 def test_artifact_handle_suboutput() -> None:

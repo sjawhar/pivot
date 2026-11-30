@@ -253,3 +253,6 @@ def test_select_data_files_reads_a_path_directory_output_as_a_directory_from_its
     assert selection is not None
     assert selection["head_hashes"] == {"data/train.dat/rows.csv": "abcd123400000000"}
     assert selection["workspace_paths"] == {}
+    assert selection["formats"] == {"data/train.dat/rows.csv": DataFileFormat.CSV}, (
+        "a member only git HEAD holds takes its extension's format"
+    )

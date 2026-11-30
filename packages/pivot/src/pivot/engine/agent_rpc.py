@@ -4,6 +4,7 @@ import contextlib
 import enum
 import json
 import logging
+import pathlib
 import threading
 from collections import deque
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
@@ -18,8 +19,6 @@ from pivot.engine.types import CancelRequested, EngineState, OutputEvent, RunReq
 from pivot.types import DataDiffResult, OnError, StageExplanation
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from anyio.abc import SocketListener, SocketStream
 
     from pivot.engine.engine import Engine
@@ -410,13 +409,19 @@ class AgentRpcHandler:
                             change_type = types.ChangeType.REMOVED
                         else:
                             change_type = types.ChangeType.MODIFIED
-                        return data_mod.diff_data_files(
-                            old_path_file,
-                            new_path_file,
-                            _path,
-                            change_type=change_type,
-                            max_rows=_max_rows,
-                        )
+                        try:
+                            return data_mod.diff_data_files(
+                                old_path_file,
+                                new_path_file,
+                                _path,
+                                data_format=data_mod.detect_format(pathlib.Path(_path)),
+                                change_type=change_type,
+                                max_rows=_max_rows,
+                            )
+                        except data_mod.DataError as e:
+                            # A file the diff cannot read gets an error reply, as a bad param
+                            # does, not a dropped connection
+                            raise ValueError(str(e)) from e
                     finally:
                         if old_path_file:
                             old_path_file.unlink(missing_ok=True)
@@ -435,14 +440,14 @@ class AgentRpcSource:
     input events. Queries are handled directly and return responses.
     """
 
-    _socket_path: Path
+    _socket_path: pathlib.Path
     _handler: AgentRpcHandler | None
     _ready: threading.Event | None
 
     def __init__(
         self,
         *,
-        socket_path: Path,
+        socket_path: pathlib.Path,
         handler: AgentRpcHandler | None = None,
         ready: threading.Event | None = None,
     ) -> None:

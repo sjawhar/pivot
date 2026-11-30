@@ -121,6 +121,7 @@ def diff(
                 old_path=old_path,
                 new_path=selection["workspace_paths"].get(rel_path),
                 path_display=rel_path,
+                data_format=selection["formats"][rel_path],
                 change_type=diff_entry["change_type"],
                 key_columns=effective_keys,
                 max_rows=max_rows,
