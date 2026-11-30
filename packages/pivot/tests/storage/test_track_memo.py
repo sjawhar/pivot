@@ -86,6 +86,7 @@ def _helper_write_mountinfo(
     decoy = _helper_mount_line(90, os.makedev(0, 4242), "/mnt/other", "nfs4")
     path.write_text("\n".join([decoy, *lines]) + "\n")
     monkeypatch.setattr(mounts, "_MOUNTINFO", path)
+    monkeypatch.setattr(mounts, "_MOUNTS_MEMO", mounts._MountsMemo())
 
 
 def _helper_mountinfo(
@@ -966,6 +967,7 @@ def test_without_mountinfo_no_directory_is_trusted(
 ) -> None:
     """No /proc/self/mountinfo (not Linux, or /proc not mounted): every directory is listed."""
     monkeypatch.setattr(mounts, "_MOUNTINFO", tmp_path / "no-such-mountinfo")
+    monkeypatch.setattr(mounts, "_MOUNTS_MEMO", mounts._MountsMemo())
     _helper_build_tree(memo_project)
     _helper_settle(monkeypatch)
     _helper_record(memo_project)

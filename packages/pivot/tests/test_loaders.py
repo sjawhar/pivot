@@ -11,6 +11,8 @@ import math
 import os
 import pathlib
 import pickle
+import subprocess
+import sys
 import tempfile
 import typing
 from typing import Any
@@ -23,7 +25,7 @@ import pytz
 import yaml
 from dateutil import tz as dateutil_tz
 
-from pivot import loaders, stage_io
+from pivot import fingerprint, loaders, stage_io
 
 # ==============================================================================
 # Loader base class tests
@@ -1636,3 +1638,70 @@ def test_putting_the_written_file_in_place_is_pivots_own_io(
 
     assert stage_io.raised_by_pivot(raised.value) is True
     stage_io.clear()
+
+
+# ==============================================================================
+# pandas and numpy are imported at their first use
+# ==============================================================================
+
+
+def _helper_run_fresh(source: str, cwd: pathlib.Path) -> str:
+    """Run ``source`` in a fresh interpreter, where nothing has imported pandas yet."""
+    result = subprocess.run(
+        [sys.executable, "-c", source], cwd=cwd, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_the_first_table_read_binds_the_real_modules(tmp_path: pathlib.Path) -> None:
+    """Importing the loaders imports no pandas or numpy; the first read of either through a
+    loader imports it and puts the module itself in the loaders' globals, so later reads cost
+    no import call."""
+    source = (
+        "import pathlib, sys\n"
+        "from pivot import loaders\n"
+        "print('pandas' in sys.modules, 'numpy' in sys.modules)\n"
+        "loaders.YAML().save({'n': 1}, pathlib.Path('out.yaml'))\n"
+        "print(loaders.pandas is sys.modules['pandas'], loaders.numpy is sys.modules['numpy'])\n"
+    )
+
+    assert _helper_run_fresh(source, tmp_path).splitlines() == ["False False", "True True"]
+    assert yaml.safe_load((tmp_path / "out.yaml").read_text()) == {"n": 1}
+
+
+def test_a_star_import_of_the_loaders_binds_no_table_module(tmp_path: pathlib.Path) -> None:
+    """`from pivot.loaders import *` gives the public loaders and no `pandas` or `numpy`
+    placeholder: a stage that read one would be refused as a captured instance."""
+    source = (
+        "from pivot.loaders import *\n"
+        "print(sorted({'pandas', 'numpy'} & set(dir())), YAML.__name__, CSV.__name__)\n"
+    )
+
+    assert _helper_run_fresh(source, tmp_path) == "[] YAML CSV"
+
+
+# Each lock records these hashes (`loader:pivot.loaders.<Class>:load` and so on). A change to the
+# source of one of these methods, such as an import of pandas moved into it, reruns every stage
+# that reads or writes that format once after an upgrade.
+_TABLE_LOADER_METHOD_HASHES = {
+    ("CSV", "load"): "ee3b00265a52745b",
+    ("CSV", "save"): "64c0e273d4a1ac63",
+    ("CSV", "empty"): "19c38d56e50f437a",
+    ("DataFrameJSONL", "load"): "4d2daa642e240c51",
+    ("DataFrameJSONL", "save"): "2ca617eabaa0b088",
+    ("DataFrameJSONL", "empty"): "964f948471ad38ca",
+    ("YAML", "load"): "4a31bd3a307ad2f0",
+    ("YAML", "save"): "c6f24c0f671b1819",
+    ("YAML", "empty"): "a66d45b00a1a3a57",
+}
+
+
+@pytest.mark.usefixtures("set_project_root")
+@pytest.mark.parametrize(("loader", "method"), sorted(_TABLE_LOADER_METHOD_HASHES))
+def test_the_table_loaders_keep_the_method_hashes_locks_record(loader: str, method: str) -> None:
+    """The loaders whose methods read pandas or numpy (CSV, DataFrameJSONL and YAML) keep the
+    `load`, `save` and `empty` hashes a project's locks record, so the locks stay valid."""
+    function = getattr(getattr(loaders, loader), method)
+
+    assert fingerprint.hash_function_ast(function) == _TABLE_LOADER_METHOD_HASHES[loader, method]

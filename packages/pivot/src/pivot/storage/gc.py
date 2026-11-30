@@ -41,6 +41,7 @@ import yaml
 from pivot import exceptions, project, run_history, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, member_skip, naming, state, track
+from pivot.storage import mounts as mounts_mod
 from pivot.types import is_dir_hash
 
 if TYPE_CHECKING:
@@ -563,7 +564,7 @@ def read_register(
     """
     register = snapshot.layout.register_root / naming.REGISTER_DIR
     live = list[ProjectScope]()
-    points = naming.mount_points(naming.read_mount_table())  # always read now; never the memo
+    points = naming.mount_points(mounts_mod.read_mount_table())  # always read now; never the memo
     unreadable = _cache_mount_reasons(snapshot, points)
     try:
         with os.scandir(register) as entries:

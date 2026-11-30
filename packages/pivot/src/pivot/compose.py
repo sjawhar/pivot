@@ -6,12 +6,12 @@ import copy
 import dataclasses
 import enum
 import functools
-import importlib
 import inspect
 import json
 import logging
 import os
 import pathlib
+import sys
 import types as _stdlib_types
 import typing
 from typing import (
@@ -1480,24 +1480,18 @@ _DEFAULT_FORMATS: dict[str, str] = {
     "builtins.str": "Text",
     "pathlib.Path": "PathOnly",
 }
-_default_formats_resolved: dict[type, str] | None = None
 
 
 def _resolve_default_formats() -> dict[type, str]:
-    global _default_formats_resolved
-    if _default_formats_resolved is not None:
-        return _default_formats_resolved
-
+    """Each default format's class, taken from the modules already imported: no value or
+    annotation can be a class whose module nobody imported, so defining a pipeline that has no
+    DataFrame does not import pandas."""
     resolved = dict[type, str]()
     for qualname, loader_name in _DEFAULT_FORMATS.items():
         mod_name, cls_name = qualname.rsplit(".", 1)
-        try:
-            module = importlib.import_module(mod_name)
-            resolved[getattr(module, cls_name)] = loader_name
-        except (ImportError, AttributeError):
-            continue
-
-    _default_formats_resolved = resolved
+        cls = getattr(sys.modules.get(mod_name), cls_name, None)
+        if isinstance(cls, type):
+            resolved[cls] = loader_name
     return resolved
 
 
