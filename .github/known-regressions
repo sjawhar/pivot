@@ -1,4 +1,5 @@
 # Known regressions on main, one line each: what breaks, the PR that caused it, and the fix's PR once one is open.
 # While any line is here, the known-regressions job fails on every push to main, so main's Tests run
-# is red, and scripts/release_gate.py holds every release, also of a commit whose Tests run passed
-# before the line landed. The fix's PR deletes the line; its release contains the held commits.
+# is red, and scripts/release_gate.py holds every release. It also holds a commit tested before
+# this file last changed, even if its Tests run passed. The fix's PR deletes the line; its release
+# contains the held commits.

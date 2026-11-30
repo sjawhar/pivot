@@ -163,7 +163,6 @@ pivot-tui = { workspace = true }
 
 [tool.semantic_release]
 version_toml = [
-  "pyproject.toml:project.version",
   "packages/pivot/pyproject.toml:project.version",
   "packages/pivot-tui/pyproject.toml:project.version",
 ]

@@ -26,7 +26,6 @@ jobs:
     # when another arrives, and a cancelled run leaves its commit for a later release.
     concurrency:
       group: release
-      cancel-in-progress: false
       queue: max
     permissions:
       contents: write
@@ -58,11 +57,16 @@ jobs:
         with:
           python-version-file: pyproject.toml
 
-      - name: Skip a released commit and hold while main records a known regression
+      # The gate comes from the workflow's own commit, not from the tested tree: GitHub runs this
+      # file from main's head on a checkout of the tested commit, which can predate the gate.
+      - name: Skip a released commit and hold one that main has changed past
         id: gate
         env:
           TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: python3 scripts/release_gate.py "$TESTED_SHA"
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          git show "$WORKFLOW_SHA:scripts/release_gate.py" >"$RUNNER_TEMP/release_gate.py"
+          python3 "$RUNNER_TEMP/release_gate.py" "$TESTED_SHA"
 
       # --no-commit: semantic-release writes the version into the working tree for the build,
       # tags the tested commit and pushes only the tag. With a commit it pushes that commit to
@@ -85,10 +89,10 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: uvx --from="python-semantic-release==10.5.3" semantic-release publish --tag "$TAG"
 
+      # Publishes all distributions in dist/ (pivot and pivot-tui sdists and wheels) through
+      # PyPI trusted publishing (OIDC). --check-url skips the files PyPI already has, so a re-run
+      # after a partial upload uploads the rest.
       - name: Publish to PyPI
         id: pypi
         if: steps.version.outputs.released == 'true'
-        run: |
-          # Publishes all distributions in dist/ (pivot and pivot-tui sdists + wheels)
-          # via PyPI trusted publishing (OIDC).
-          uv publish
+        run: uv publish --check-url https://pypi.org/simple/

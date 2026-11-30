@@ -3,10 +3,9 @@
 ``scripts/set_tui_pivot_bound.py`` runs from ``[tool.semantic_release] build_command``, after
 semantic-release writes the version into the working tree and before the wheels are built, so a
 published pivot-tui vX requires the pivot released beside it. A hand-written bound is wrong as
-soon as another pull request releases first: ``pivot>=0.5.12`` was true when it was written and
-false once #522 took 0.5.12 without ``pivot.display``, which gives a user ``ImportError: cannot
-import name 'display' from 'pivot'``. ``test_release_workflow.py`` reads the bound in the wheels
-a release builds.
+soon as another pull request releases first: it then names a pivot without the modules pivot-tui
+imports, which gives a user ``ImportError: cannot import name 'display' from 'pivot'``.
+``test_release_workflow.py`` reads the bound in the wheels a release builds.
 """
 
 from __future__ import annotations

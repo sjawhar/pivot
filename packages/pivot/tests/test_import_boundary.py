@@ -71,8 +71,8 @@ def test_pivot_tui_requires_a_released_pivot() -> None:
     The release writes that bound into the wheels: ``[tool.semantic_release] build_command``
     runs ``scripts/set_tui_pivot_bound.py``, so a published pivot-tui vX requires pivot>=vX
     (``test_release_workflow.py``). The release commits neither the version nor the bound, so
-    the tree keeps the last committed values, 0.11.4, and this test keeps the bound from naming
-    a pivot newer than the tree's version — which is what a hand-written ``pivot>=0.5.12`` in a
+    the tree keeps the last values a commit wrote, and this test keeps the bound from naming a
+    pivot newer than the tree's version — which is what a hand-written ``pivot>=0.5.12`` in a
     0.5.11 tree did. ``[tool.uv.sources] pivot = { workspace = true }`` makes such a bound inert
     in the workspace, so ``uv lock --check`` and every CI job stay green while a wheel of that
     tree is unresolvable.

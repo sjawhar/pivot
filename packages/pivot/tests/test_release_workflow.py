@@ -276,6 +276,94 @@ def test_the_gate_holds_a_commit_while_main_records_a_regression_it_records_too(
     assert _REGRESSIONS in ran.stdout, ran.stdout
 
 
+def test_the_gate_holds_a_commit_tested_before_a_line_that_main_has_since_deleted(
+    tmp_path: pathlib.Path, git_env: dict[str, str]
+) -> None:
+    """During the tested commit's ``Tests`` run a regression line lands on main, and the fix's
+    pull request deletes it again, so main's copy equals the tested commit's byte for byte. The
+    commit was tested before the line and before its removal, and it does not contain the fix:
+    it waits, and the release of the fix contains it."""
+    moved = _main_moved_past_the_tested_commit(tmp_path, git_env, head_regressions=_A_REGRESSION)
+    fix = _commit(moved["work"], git_env, "fix: the regression's fix deletes its line")
+    _git(moved["work"], git_env, "push", "--quiet", "origin", "main")
+    checkout = _release_checkout(tmp_path, git_env, moved["origin"], moved["tested"])
+    copies = {
+        _git(checkout, git_env, "rev-parse", f"{commit}:{_REGRESSIONS}")
+        for commit in (moved["tested"], fix)
+    }
+    assert len(copies) == 1, "the fix must restore the tested commit's copy byte for byte"
+
+    ran, outputs = _run_gate(checkout, git_env, moved["tested"])
+
+    assert outputs == {"release": "false"}, ran.stdout
+    assert _REGRESSIONS in ran.stdout, ran.stdout
+
+
+def _commit_without_regressions_file(
+    work: pathlib.Path, env: Mapping[str, str], message: str, *, remove: bool = False
+) -> str:
+    """Commit a change to an unrelated file, after ``git rm``-ing ``.github/known-regressions``
+    when ``remove`` is set; ``_commit`` writes that file on every commit."""
+    if remove:
+        _git(work, env, "rm", "--quiet", _REGRESSIONS)
+    (work / "unrelated.txt").write_text(message, encoding="utf-8")
+    _git(work, env, "add", "--all")
+    _git(work, env, "commit", "--quiet", "-m", message)
+    return _git(work, env, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(
+    ("tested", "released"),
+    [("before", False), ("after", True)],
+    ids=["tested_before_the_change", "tested_after_the_change"],
+)
+def test_the_gate_holds_a_commit_tested_before_main_changed_a_workflow(
+    tmp_path: pathlib.Path, git_env: dict[str, str], tested: str, released: bool
+) -> None:
+    """GitHub refuses a ``GITHUB_TOKEN`` push of a tag whose commit carries workflow files that
+    no branch carries, so a commit tested before main changed ``.github/workflows`` waits for a
+    later release. A commit tested after the change, with main moved past it too, is the
+    control: it releases."""
+    moved = _main_moved_past_the_tested_commit(tmp_path, git_env)
+    _commit(
+        moved["work"],
+        git_env,
+        "ci: change a workflow",
+        files={".github/workflows/ci.yaml": "on: push\n"},
+    )
+    after = _commit_without_regressions_file(moved["work"], git_env, "fix: after the change")
+    _commit_without_regressions_file(moved["work"], git_env, "fix: main moved past it")
+    _git(moved["work"], git_env, "push", "--quiet", "origin", "main")
+    commit = moved["tested"] if tested == "before" else after
+    checkout = _release_checkout(tmp_path, git_env, moved["origin"], commit)
+
+    ran, outputs = _run_gate(checkout, git_env, commit)
+
+    assert outputs == {"release": "true" if released else "false"}, ran.stdout
+    if not released:
+        assert ".github/workflows" in ran.stdout, ran.stdout
+
+
+def test_the_gate_holds_a_commit_while_main_has_no_known_regressions_file(
+    tmp_path: pathlib.Path, git_env: dict[str, str]
+) -> None:
+    """Without main's copy the gate cannot tell whether main records a regression: it holds the
+    commit and names the missing file. The tested commit is the one that deleted it, so no other
+    rule holds it."""
+    moved = _main_moved_past_the_tested_commit(tmp_path, git_env)
+    removal = _commit_without_regressions_file(
+        moved["work"], git_env, "chore: delete the file", remove=True
+    )
+    _commit_without_regressions_file(moved["work"], git_env, "fix: main moved past it")
+    _git(moved["work"], git_env, "push", "--quiet", "origin", "main")
+    checkout = _release_checkout(tmp_path, git_env, moved["origin"], removal)
+
+    ran, outputs = _run_gate(checkout, git_env, removal)
+
+    assert outputs == {"release": "false"}, ran.stdout
+    assert _REGRESSIONS in ran.stdout, ran.stdout
+
+
 # =============================================================================
 # The workflow
 # =============================================================================
@@ -290,30 +378,79 @@ def _step(step_id: str) -> dict[str, Any]:
 
 
 def test_the_release_job_tags_and_publishes_only_what_the_gate_lets_through() -> None:
-    """The gate's rules hold only if the job runs it on the tested commit before it tags, and
-    publishes only the tag it made. A ``Tests`` run that did not pass on a push to main of this
-    repository releases nothing."""
+    """The gate's rules hold only if the job runs it before it tags, and publishes only the tag
+    it made. Only a ``Tests`` run that passed on a push to main of this repository releases: the
+    three conditions must all hold. A re-run of the PyPI upload skips the files PyPI already
+    has."""
     job = _release_job()
-    for clause in (
-        "github.event.workflow_run.conclusion == 'success'",
-        "github.event.workflow_run.event == 'push'",
-        "github.event.workflow_run.head_repository.full_name == github.repository",
-    ):
-        assert clause in job["if"], job["if"]
+    assert job["if"] == (
+        "github.event.workflow_run.conclusion == 'success' && "
+        "github.event.workflow_run.event == 'push' && "
+        "github.event.workflow_run.head_repository.full_name == github.repository"
+    ), job["if"]
     steps = job["steps"]
     order = [step.get("id") for step in steps]
     assert steps[0]["with"]["ref"] == _HEAD_SHA, steps[0]
     assert order.index("gate") < order.index("version") < order.index("publish")
     assert order.index("version") < order.index("pypi")
 
-    gate, version, publish, pypi = (_step(name) for name in ("gate", "version", "publish", "pypi"))
-    assert gate["env"]["TESTED_SHA"] == _HEAD_SHA, gate
-    assert shlex.split(gate["run"]) == ["python3", "scripts/release_gate.py", "$TESTED_SHA"]
+    version, publish, pypi = (_step(name) for name in ("version", "publish", "pypi"))
     assert version["if"] == "steps.gate.outputs.release == 'true'", version
     released = "steps.version.outputs.released == 'true'"
     assert publish["if"] == released and pypi["if"] == released, (publish, pypi)
     assert publish["env"]["TAG"] == "${{ steps.version.outputs.tag }}", publish
     assert shlex.split(publish["run"])[-3:] == ["publish", "--tag", "$TAG"], publish
+    assert shlex.split(pypi["run"]) == [
+        "uv",
+        "publish",
+        "--check-url",
+        "https://pypi.org/simple/",
+    ], pypi
+
+
+def test_the_gate_step_runs_the_gate_of_the_workflows_own_commit(
+    tmp_path: pathlib.Path, git_env: dict[str, str]
+) -> None:
+    """GitHub runs the workflow file of main's head on a checkout of the tested commit, which can
+    predate the gate script: here, a release commit of the release flow before this one, already
+    tagged. The gate step, run as the workflow writes it, must run the gate of the workflow's own
+    commit, and skip the tagged commit."""
+    moved = _main_moved_past_the_tested_commit(tmp_path, git_env)
+    _git(moved["work"], git_env, "tag", "v0.1.1", moved["tested"])
+    workflow_commit = _commit(
+        moved["work"],
+        git_env,
+        "ci: add the release gate",
+        files={"scripts/release_gate.py": _GATE.read_text("utf-8")},
+    )
+    _git(moved["work"], git_env, "push", "--quiet", "origin", "main", "v0.1.1")
+    checkout = _release_checkout(tmp_path, git_env, moved["origin"], moved["tested"])
+    assert not (checkout / "scripts" / "release_gate.py").exists()
+    step = _step("gate")
+    expressions = {_HEAD_SHA: moved["tested"], "${{ github.workflow_sha }}": workflow_commit}
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    output = tmp_path / "gate-step-output"
+    output.write_text("", encoding="utf-8")
+
+    ran = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],  # GitHub runs a `run` with `bash -e {0}`
+        cwd=checkout,
+        env={
+            **git_env,
+            **{name: expressions[value] for name, value in step["env"].items()},
+            "GITHUB_OUTPUT": str(output),
+            "RUNNER_TEMP": str(runner_temp),
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert _outputs(output) == {"release": "false"}
+    assert "v0.1.1" in ran.stdout, ran.stdout
 
 
 # =============================================================================
@@ -413,8 +550,7 @@ def test_the_command_it_replaced_fails_when_main_moved(
     tmp_path: pathlib.Path, git_env: dict[str, str]
 ) -> None:
     """The control for the test below: committing the version and pushing it to main fails once
-    a pull request merged during the ``Tests`` run, and tags nothing (Release runs 41172500563,
-    46426981954 and 46433845279)."""
+    a pull request merged during the ``Tests`` run, and tags nothing."""
     release = _release_after_main_moved(
         tmp_path, git_env, _semantic_release("version", "--skip-build", "--no-vcs-release")
     )
