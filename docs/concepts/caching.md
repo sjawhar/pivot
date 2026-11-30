@@ -514,13 +514,30 @@ $ pivot checkout --checkout-mode copy
 
 ### `pivot status --explain`
 
-Shows *why* each stage would run or skip, breaking down the three-tier
-decision:
+Shows, for each stage, whether `pivot repro` would run it and why. It compares
+the stage's code, params and input hashes with its lock file (tier 2). It does
+not read generations (tier 1) or look up the run cache (tier 3), so a stage that
+`pivot repro` would restore from the run cache shows as `WILL RUN`. Here
+`params.yaml` sets `min_value: 150`, a value an earlier run used:
 
 ```
 $ pivot status --explain
-train: stale (params changed: learning_rate 0.01 → 0.005)
-clean: up to date (generation match)
+Stage: accept/clean
+  Status: WILL RUN
+  Reason: Params changed
+
+  Param Changes:
+    min_value
+      Old: 0.0
+      New: 150.0
+
+Stage: accept/summarize
+  Status: WILL RUN
+  Reason: Upstream stale (accept/clean)
+
+Summary: 2 will run, 0 unchanged
+$ pivot repro
+  [1–2/2] ○ 2 cached
 ```
 
 ### `pivot checkout`

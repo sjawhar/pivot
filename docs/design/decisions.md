@@ -18,9 +18,10 @@ only by the maintainer's decision, and the pull request that changes a rule says
 - Invalidation is content-addressed: Pivot reuses a stage's stored outputs while its code,
   params and inputs are unchanged, and reruns the stage when any of them changes. No option
   skips a stage whose code, params or inputs changed; a pipeline that wants such a skip changes
-  its stages instead, for example so the stage no longer reads that input. The one exception is
-  `pivot commit`, which records the outputs on disk as current without running the stage
-  (outputs a `--no-commit` run wrote, unchanged since, keep that run's code).
+  its stages instead, for example so the stage no longer reads that input. `pivot commit`
+  records the outputs on disk as current without running the stage. Today it records them
+  against the inputs on disk now, also when a `--no-commit` run wrote those outputs from other
+  inputs; no rule here approves that.
 - One skip decision: the code that runs stages and the commands that report whether a stage
   would run (`pivot status`, `--explain`, `--dry-run`) use one skip-decision implementation. It
   checks generations, then the lock file, then the run cache
@@ -40,23 +41,27 @@ only by the maintainer's decision, and the pull request that changes a rule says
 
 ## Configuration and fingerprinting
 
-- Configuration goes in the stage's `StageParams`. A module-level constant or a default value
-  that a stage reads is a scalar: `bool`, `int`, `float`, `str`, `bytes` or `None`. Every other
-  value, a container or an instance, is refused, whether the stage reads it at module level or
-  through a default argument, a `functools.partial`, an enum member, or a dataclass or model
-  field default.
+- Configuration goes in the stage's `StageParams`. Its fields may hold containers and nested
+  models, defaults included, because the lock file records their values. Any other value a
+  stage reads, at module level or through a default argument, a `functools.partial`, an enum
+  member, or a dataclass or model field default, is a scalar: `bool`, `int`, `float`, `str`,
+  `bytes` or `None`. Every other such value, a container or an instance, is refused.
 - The checks fingerprinting makes on a captured value are cheap: O(1) shallow or static checks,
   no deep recursive traversal of the value.
 - Pivot does not follow these two rules in full yet. Besides scalars, it accepts module-level
   tuples and frozensets of scalars, compiled regular expressions, and containers written as
   literal default arguments. It also walks, and hashes, the value of an enum member that a stage
   reads through its class; a `StageParams` instance, an `IntEnum` or `StrEnum` member, or a
-  `functools.partial` given as a default argument; and the objects that a `functools.partial`,
-  a loader's configuration, or a dataclass or `StageParams` field default holds
+  `functools.partial` given as a default argument; and the user-class instances that a
+  `functools.partial` or a dataclass or `StageParams` field default holds
   ([Fingerprinting](../concepts/fingerprinting.md) describes what it accepts today). That object
-  walk is deleted once the pipelines that use these forms pass those values as plain
-  `StageParams` fields, which the lock file records by value. No change widens what
-  fingerprinting accepts.
+  walk is deleted once the pipelines that use these forms pass those values as scalars,
+  containers or nested models in `StageParams` fields. No change widens what fingerprinting
+  accepts.
+- Pivot also walks a loader's configuration (the fields of a loader named in an input or output
+  annotation, and a loader that one holds), against the cheap-checks rule
+  ([Writing custom loaders](../concepts/loaders.md#writing-custom-loaders)). The configuration
+  rule does not cover it.
 - A soundness risk (a change could go undetected) is an error; a noise risk (only spurious
   reruns) is a warning. Collect every fingerprinting error before reporting; each message names
   the captured variable or type and suggests `StageParams`.
@@ -64,10 +69,6 @@ only by the maintainer's decision, and the pull request that changes a rule says
   `PIVOT_UNSAFE_FINGERPRINTING=1`); the default is strict. The only other ways out of AST
   fingerprinting are two decorators: `@no_fingerprint` on a stage, and `@fingerprint_by_name`
   only on a helper that cannot change a stage's output. No change adds another.
-- Lock files and run-cache keys hold no digest of the environment (interpreter or library
-  versions). A library installed from a package index is recorded by name, so upgrading it
-  reruns nothing; a library installed from git or a local path is hashed by its installed files
-  ([What Triggers a Re-Run](../concepts/fingerprinting.md#what-triggers-a-re-run)).
 - The manifest cache (`sm:`) is best-effort: correctness never depends on it.
 
 ## Execution
@@ -77,14 +78,17 @@ only by the maintainer's decision, and the pull request that changes a rule says
 - Workers stay warm: Pivot reuses its worker processes within one `pivot repro`, and across the
   runs of one long-lived engine such as a `pivot repro --watch` session, so imports made for one
   stage serve the next ([Warm Workers](../architecture/execution.md#warm-workers)).
-- One writer: the coordinator, the process that schedules stages, is the only writer of lock
-  files, the state database and the run cache, and one code path writes into the workspace
-  (stage outputs, restores and checkouts). Pivot does not work this way yet: workers write their
-  own stage's outputs, cache objects, lock and listing files and some state records, and several
-  code paths write into the workspace. No change adds another writer.
+- One writer: workers write into a staging area, and only the coordinator, the process that
+  schedules stages, updates outputs, lock files and listing files. A command that runs no stage
+  in a worker, such as `pivot commit`, writes lock and listing files in its own process.
+  `pivot repro` and `pivot run` do not work this way yet: each worker writes its own stage's
+  outputs, lock file and listing files.
+- One implementation writes into the workspace for every command, keeping each command's
+  behaviour. Pivot does not work this way yet: several code paths write into the workspace.
 - Pivot starts no background session on its own. A background session, one long-lived process
-  per project that runs the project's `pivot` commands, runs only when a person starts it or the
-  project's configuration turns it on. Pivot has no such session yet.
+  per project that runs the project's `pivot` commands, runs only when a person or an agent
+  starts it, or when a setting in the project's configuration starts it on demand. Pivot has no
+  such session yet.
 
 ## Outputs and formats
 
@@ -103,7 +107,7 @@ only by the maintainer's decision, and the pull request that changes a rule says
   remote execution. Today the remote holds cache objects only; sharing run-cache entries
   through it is not built yet.
 - Any machine with write access to the remote may publish results to it. Pivot reuses a shared
-  result without checking which machine built it.
+  result with no sharing check: it trusts the result as it trusts a committed lock file.
 
 ## Planned features
 

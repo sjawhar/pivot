@@ -65,8 +65,9 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
 - Before a pull request merges, an agent that did not write it reviews its final head against
   `docs/design/decisions.md` and this file, and posts the verdict on the pull request as a review
   (`gh pr review <n> --comment --body-file <file>`) whose first line is `Design review: approve` or
-  `Design review: changes requested`, so a count over merged pull requests can find it. Fix or answer each
-  finding; a head with fixes gets a new verdict before the merge.
+  `Design review: changes requested`, so a count over merged pull requests can find it. The pull request
+  merges only when the latest verdict on its final head is `Design review: approve`. Fix each finding; an
+  answer in place of a fix stands only when the reviewer then approves.
 - A draft pull request runs no suite, and a skipped job reads as passed: `draft-marker.yml` sets
   `ci/untested-draft` to failure on a draft's head. Mark it ready (`gh pr ready <n>`) to run Tests. If a ready
   head still reads untested and no Tests run of it is going, push again or run
