@@ -2,6 +2,209 @@
 
 <!-- version list -->
 
+## v0.11.5 (2026-11-30)
+
+### Bug Fixes
+
+- **commit**: Keep a record's rerun marks over an unmarked lock of the same code
+  ([#573](https://github.com/sjawhar/pivot/pull/573),
+  [`db3c10c`](https://github.com/sjawhar/pivot/commit/db3c10c1dc12fff68a12ddfee69c63d72435ad88))
+
+- **commit**: Refuse a --no-commit record without inputs; let the lock certify a stale record
+  ([#573](https://github.com/sjawhar/pivot/pull/573),
+  [`db3c10c`](https://github.com/sjawhar/pivot/commit/db3c10c1dc12fff68a12ddfee69c63d72435ad88))
+
+- **commit**: Refuse a --no-commit run whose inputs changed since
+  ([#573](https://github.com/sjawhar/pivot/pull/573),
+  [`db3c10c`](https://github.com/sjawhar/pivot/commit/db3c10c1dc12fff68a12ddfee69c63d72435ad88))
+
+- **engine**: Hold restarts while the pipeline is invalid, and prune them after every reload
+  ([#576](https://github.com/sjawhar/pivot/pull/576),
+  [`b7988db`](https://github.com/sjawhar/pivot/commit/b7988db57960bc4f689d2f3b11a6c85eef743fa7))
+
+- **engine**: Keep a session's run options across RPC runs and restarts
+  ([#576](https://github.com/sjawhar/pivot/pull/576),
+  [`b7988db`](https://github.com/sjawhar/pivot/commit/b7988db57960bc4f689d2f3b11a6c85eef743fa7))
+
+- **engine**: Prune restarts before a reload's re-run starts, and correct the queue docs
+  ([#576](https://github.com/sjawhar/pivot/pull/576),
+  [`b7988db`](https://github.com/sjawhar/pivot/commit/b7988db57960bc4f689d2f3b11a6c85eef743fa7))
+
+- **engine**: Trim the cancelled run's request when it is queued to replay
+  ([#576](https://github.com/sjawhar/pivot/pull/576),
+  [`b7988db`](https://github.com/sjawhar/pivot/commit/b7988db57960bc4f689d2f3b11a6c85eef743fa7))
+
+- **executor**: Annotate _no_commit_run with WorkspaceStore
+  ([#582](https://github.com/sjawhar/pivot/pull/582),
+  [`700a654`](https://github.com/sjawhar/pivot/commit/700a654eaa52dcf9bf1cb565d7fca674337e5a23))
+
+- **executor**: Give a returned path back when a later output writer fails
+  ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+- **executor**: Keep a returned path whose move into staging stopped part way
+  ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+- **executor**: Keep what a failed write cannot clean up under the kept name
+  ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+- **executor**: Name only where a kept copy is now in its warning
+  ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+- **executor**: Pickle bound methods of classes built at run time as cloudpickle does
+  ([#570](https://github.com/sjawhar/pivot/pull/570),
+  [`78ff9f3`](https://github.com/sjawhar/pivot/commit/78ff9f329288cfecf79b11e3510d893b83d2bbb6))
+
+- **executor**: Run StageParams with classmethod validators from flat-layout projects
+  ([#570](https://github.com/sjawhar/pivot/pull/570),
+  [`78ff9f3`](https://github.com/sjawhar/pivot/commit/78ff9f329288cfecf79b11e3510d893b83d2bbb6))
+
+- **executor**: Trust a base only when the worker imports it whole
+  ([#570](https://github.com/sjawhar/pivot/pull/570),
+  [`78ff9f3`](https://github.com/sjawhar/pivot/commit/78ff9f329288cfecf79b11e3510d893b83d2bbb6))
+
+- **executor**: Write every stage output beside its path before replacing any
+  ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+### Continuous Integration
+
+- A draft docs run cannot cancel the build of the head
+  ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- Boundary scans read the package, the benchmark times status, verify and dry run, and a red weekly
+  run opens an issue ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- Build the docs strictly on pull requests and fail on a broken anchor; check every scenario has
+  limits ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- Chain-100 limits for status, verify and dry run; the report names each project
+  ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- Chain-1000 limits for status, verify and dry run
+  ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- The weekly issue opens for a cancelled job and names only the projects it has
+  ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+### Documentation
+
+- A labelled benchmark run costs about 130 job-minutes
+  ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- What the read-only benchmark kinds write, and what the docs check does not block
+  ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- **commit**: Say the commit keeps the run's marks over the lock it uses
+  ([#573](https://github.com/sjawhar/pivot/pull/573),
+  [`db3c10c`](https://github.com/sjawhar/pivot/commit/db3c10c1dc12fff68a12ddfee69c63d72435ad88))
+
+- **gc**: Drop the cache ref from the help and three stale comments
+  ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+- **outputs**: Say where a kept copy stays when its kept name is too long
+  ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+- **outputs**: Say where a returned path stays when it cannot go back
+  ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+### Refactoring
+
+- Simplify commit read lookups ([#573](https://github.com/sjawhar/pivot/pull/573),
+  [`db3c10c`](https://github.com/sjawhar/pivot/commit/db3c10c1dc12fff68a12ddfee69c63d72435ad88))
+
+- Simplify staged output writes ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+- Simplify the engine restart replay ([#576](https://github.com/sjawhar/pivot/pull/576),
+  [`b7988db`](https://github.com/sjawhar/pivot/commit/b7988db57960bc4f689d2f3b11a6c85eef743fa7))
+
+- **executor**: Correct the by-value docstring on bound methods of builtins
+  ([#570](https://github.com/sjawhar/pivot/pull/570),
+  [`78ff9f3`](https://github.com/sjawhar/pivot/commit/78ff9f329288cfecf79b11e3510d893b83d2bbb6))
+
+- **executor**: Decide which classes cloudpickle sends by value without its private API
+  ([#570](https://github.com/sjawhar/pivot/pull/570),
+  [`78ff9f3`](https://github.com/sjawhar/pivot/commit/78ff9f329288cfecf79b11e3510d893b83d2bbb6))
+
+- **executor**: Drop the non-workspace staged-write branches and fix two tests
+  ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+- **skip**: Compare static code on both sides when carrying rerun marks
+  ([#573](https://github.com/sjawhar/pivot/pull/573),
+  [`db3c10c`](https://github.com/sjawhar/pivot/commit/db3c10c1dc12fff68a12ddfee69c63d72435ad88))
+
+- **storage**: Remove the cache store kind ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+- **storage**: Remove the presentation layer and gc's cache refs
+  ([#575](https://github.com/sjawhar/pivot/pull/575),
+  [`b992fe3`](https://github.com/sjawhar/pivot/commit/b992fe3d612239211e2192e404d703e94254fb2d))
+
+### Testing
+
+- Plant a broken docs anchor to show the docs build fails (removed in the next commit)
+  ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- Remove the planted docs anchor ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- The job-condition model applies GitHub's default success()
+  ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- The lazy-import check reads every CLI module ([#568](https://github.com/sjawhar/pivot/pull/568),
+  [`ecab9f9`](https://github.com/sjawhar/pivot/commit/ecab9f9a7ec712e9fc0e3bb568eeb399557b6abd))
+
+- **cli**: A --no-commit watch or TUI session writes no lock
+  ([#576](https://github.com/sjawhar/pivot/pull/576),
+  [`b7988db`](https://github.com/sjawhar/pivot/commit/b7988db57960bc4f689d2f3b11a6c85eef743fa7))
+
+- **commit**: Cover a changed dependency set; state what a lock skip leaves
+  ([#573](https://github.com/sjawhar/pivot/pull/573),
+  [`db3c10c`](https://github.com/sjawhar/pivot/commit/db3c10c1dc12fff68a12ddfee69c63d72435ad88))
+
+- **commit**: Cover restored directory outputs, upstream and mapped inputs, and RPC commit
+  ([#573](https://github.com/sjawhar/pivot/pull/573),
+  [`db3c10c`](https://github.com/sjawhar/pivot/commit/db3c10c1dc12fff68a12ddfee69c63d72435ad88))
+
+- **commit**: Cover the stale-only skip of a stage that holds a record
+  ([#573](https://github.com/sjawhar/pivot/pull/573),
+  [`db3c10c`](https://github.com/sjawhar/pivot/commit/db3c10c1dc12fff68a12ddfee69c63d72435ad88))
+
+- **engine**: Pin the reload's queue prune before its first await
+  ([#576](https://github.com/sjawhar/pivot/pull/576),
+  [`b7988db`](https://github.com/sjawhar/pivot/commit/b7988db57960bc4f689d2f3b11a6c85eef743fa7))
+
+- **executor**: Check the inherited validator runs in the worker in the registry case
+  ([#570](https://github.com/sjawhar/pivot/pull/570),
+  [`78ff9f3`](https://github.com/sjawhar/pivot/commit/78ff9f329288cfecf79b11e3510d893b83d2bbb6))
+
+- **executor**: Pin the reducer's by-value test to what cloudpickle sends
+  ([#570](https://github.com/sjawhar/pivot/pull/570),
+  [`78ff9f3`](https://github.com/sjawhar/pivot/commit/78ff9f329288cfecf79b11e3510d893b83d2bbb6))
+
+- **warm-workers**: Read each process's stat as bytes
+  ([#570](https://github.com/sjawhar/pivot/pull/570),
+  [`78ff9f3`](https://github.com/sjawhar/pivot/commit/78ff9f329288cfecf79b11e3510d893b83d2bbb6))
+
+
 ## v0.11.4 (2026-11-30)
 
 ### Bug Fixes
