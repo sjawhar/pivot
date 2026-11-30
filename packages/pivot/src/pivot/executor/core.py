@@ -17,7 +17,6 @@ from multiprocessing import managers
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, TypedDict, cast
 
 import cloudpickle
-import cloudpickle.cloudpickle
 import loky
 import loky.backend.resource_tracker
 import loky.reusable_executor
@@ -147,6 +146,22 @@ def is_executor_usable(
     )
 
 
+def _sent_by_value(cls: type) -> bool:
+    """Whether cloudpickle sends ``cls`` by value, as its ``_should_pickle_by_reference``
+    decides, through public interfaces only: no module in ``sys.modules`` holds the class by its
+    qualified name (one defined in ``__main__``, or built at run time by a class statement in a
+    function or by ``pydantic.create_model``), or its module is registered by value (discovery
+    registers the project's modules, ``discovery._track_root_modules``)."""
+    module_name = cls.__module__
+    module = None if module_name == "__main__" else sys.modules.get(module_name)
+    found: object = module
+    for part in cls.__qualname__.split("."):
+        found = getattr(found, part, None)
+    return found is not cls or loaded_source.pickled_by_value(
+        module_name, cloudpickle.list_registry_pickle_by_value()
+    )
+
+
 def _reduce_bound_method(
     method: _stdlib_types.MethodType,
 ) -> tuple[typing.Callable[..., object], tuple[object, object]]:
@@ -155,24 +170,17 @@ def _reduce_bound_method(
     method by that name; then as cloudpickle does, as the function and the object.
 
     loky's pickler replaces cloudpickle's reducer for bound methods with ``getattr(obj, name)``.
-    cloudpickle sends a class by value when it cannot import it by name: one defined in
-    ``__main__``, in a registered module (discovery registers the project's modules,
-    ``discovery._track_root_modules``), or built at run time (a class statement in a function,
-    ``pydantic.create_model``), as its own ``_should_pickle_by_reference`` decides. The worker
-    rebuilds such a class empty and sets its attributes only after its whole dictionary unpickles.
-    A bound method of the class held in that dictionary, as a pydantic model holds each
-    classmethod validator in its schema, would read an attribute the class does not have yet,
-    unless its bases, which the worker holds whole, already give it. cloudpickle's form for every
-    bound method would fail elsewhere: pickle finds a Cython function, such as the one behind
-    ``pd.Timestamp.now``, only through its class.
+    The worker rebuilds a class cloudpickle sends by value (``_sent_by_value``) empty and sets its
+    attributes only after its whole dictionary unpickles. A bound method of the class held in that
+    dictionary, as a pydantic model holds each classmethod validator in its schema, would read an
+    attribute the class does not have yet, unless its bases, which the worker holds whole, already
+    give it. cloudpickle's form for every bound method would fail elsewhere: pickle finds a Cython
+    function, such as the one behind ``pd.Timestamp.now``, only through its class.
     """
     owner = method.__self__
     owner_class: type = owner if isinstance(owner, type) else type(owner)
     bases = cast("object", super(owner_class, owner))
-    if (
-        not cloudpickle.cloudpickle._should_pickle_by_reference(owner_class)  # pyright: ignore[reportPrivateUsage] - the by-value test cloudpickle applies to this class
-        and getattr(bases, method.__name__, None) != method
-    ):
+    if _sent_by_value(owner_class) and getattr(bases, method.__name__, None) != method:
         return _stdlib_types.MethodType, (method.__func__, owner)
     return getattr, (owner, method.__name__)
 

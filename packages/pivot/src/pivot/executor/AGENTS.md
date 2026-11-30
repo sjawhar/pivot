@@ -17,10 +17,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   pydantic model's classmethod validator, held in its own schema, is not there yet. The
   executor's `job_reducers` (`core._reduce_bound_method`), which loky also uses for results,
   pickle a bound method as cloudpickle does only when cloudpickle sends its class by value
-  (`__main__`, a registered module, or a class built at run time, as cloudpickle's own
-  `_should_pickle_by_reference` decides) and the class's bases do not give the method by that
-  name; every other keeps loky's form, since a Cython classmethod such as `pd.Timestamp.now`
-  pickles no other way.
+  (`core._sent_by_value`: `__main__`, a registered module, or a class no module holds by its
+  qualified name) and the class's bases do not give the method by that name; every other keeps
+  loky's form, since a Cython classmethod such as `pd.Timestamp.now` pickles no other way.
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker
@@ -41,10 +40,6 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 - `core.py` reads loky internals (`_executor` on 3.5.6 and 3.6, `_executor_storage` on 3.7,
   `_max_workers`, `_flags`, `queue_size`). Check them against a new loky release before
   widening `loky>=3.5.6,<3.8` in `packages/pivot/pyproject.toml`.
-- `core._reduce_bound_method` calls cloudpickle's private
-  `cloudpickle.cloudpickle._should_pickle_by_reference` (stubbed in
-  `typings/cloudpickle/cloudpickle.pyi`). Check it against a new cloudpickle release before
-  `uv.lock` takes it.
 
 ## Nested parallelism
 
