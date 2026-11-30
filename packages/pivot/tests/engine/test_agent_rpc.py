@@ -31,9 +31,9 @@ from pivot.engine.agent_rpc import (
     QueryStatusResult,
 )
 from pivot.engine.engine import Engine
-from pivot.engine.types import EventSource, InputEvent, OutputEvent, StageStarted
+from pivot.engine.types import EventSource, InputEvent, OutputEvent, RunRequested, StageStarted
 from pivot.storage import cache, state
-from pivot.types import ChangeType, DataDiffResult, StageExplanation
+from pivot.types import ChangeType, DataDiffResult, OnError, StageExplanation
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -292,30 +292,54 @@ async def test_agent_rpc_source_run_with_params(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_agent_rpc_source_carries_configured_resource_capacity(tmp_path: Path) -> None:
-    """An RPC-triggered run keeps the capacity supplied by serve mode."""
-    socket_path = tmp_path / "agent.sock"
-    send, recv = anyio.create_memory_object_stream[InputEvent](10)
-    event: InputEvent | None = None
+@pytest.mark.parametrize(
+    ("set_on_error", "on_error"),
+    [
+        pytest.param([], OnError.KEEP_GOING, id="session-mode"),
+        pytest.param(["fail"], OnError.FAIL, id="set-on-error-mode"),
+    ],
+)
+async def test_agent_rpc_run_takes_the_session_run_options(
+    set_on_error: list[str], on_error: OnError
+) -> None:
+    """An RPC run takes the run options of the engine's session (`repro --watch --serve
+    --no-commit --keep-going --resources gpu=2`), and the error mode `set_on_error` chose."""
+    async with Engine(
+        parallel=False,
+        max_workers=3,
+        resource_capacity={"gpu": 2},
+        no_commit=True,
+        on_error=OnError.KEEP_GOING,
+    ) as engine:
+        source = AgentRpcSource(
+            socket_path=Path("/tmp/unused.sock"), handler=AgentRpcHandler(engine=engine)
+        )
+        send, recv = anyio.create_memory_object_stream[InputEvent](16)
+        for mode in set_on_error:
+            response = await source._handle_request(
+                {"jsonrpc": "2.0", "method": "set_on_error", "params": {"mode": mode}, "id": 1},
+                send,
+            )
+            assert response is not None and response.get("result") is True, response
+        response = await source._handle_request({"jsonrpc": "2.0", "method": "run", "id": 2}, send)
+        assert response is not None and response.get("result") == "accepted", response
+        event = recv.receive_nowait()
 
-    async with anyio.create_task_group() as tg:
-        source = AgentRpcSource(socket_path=socket_path, resource_capacity={"gpu": 2})
-        tg.start_soon(source.run, send)
-        await helpers.wait_for_socket(socket_path)
-
-        async with await anyio.connect_unix(str(socket_path)) as conn:
-            request = {"jsonrpc": "2.0", "method": "run", "id": 4}
-            await conn.send(json.dumps(request).encode() + b"\n")
-            response = json.loads((await conn.receive(4096)).decode())
-            assert response.get("result") == "accepted"
-
-        event = await recv.receive()
-        tg.cancel_scope.cancel()
-
-    assert event is not None
-    assert event["type"] == "run_requested"
-    if event["type"] == "run_requested":
-        assert event["resource_capacity"] == {"gpu": 2}
+    assert event == RunRequested(
+        type="run_requested",
+        stages=None,
+        force=False,
+        reason="agent",
+        single_stage=False,
+        parallel=False,
+        max_workers=3,
+        resource_capacity={"gpu": 2},
+        no_commit=True,
+        on_error=on_error,
+        cache_dir=None,
+        allow_uncached_incremental=False,
+        checkout_missing=False,
+    )
 
 
 @pytest.mark.anyio
@@ -1133,7 +1157,6 @@ def test_a_run_waits_for_an_rpc_commit_reading_the_stages(
     (`reset_expansions`) and an expansion adds them (`expand_template`): the run makes neither
     change until the commit has read every stage it listed."""
     from pivot.executor import commit as commit_mod
-    from pivot.types import OnError
 
     monkeypatch.chdir(set_project_root)
     (set_project_root / ".git").mkdir(exist_ok=True)
@@ -1358,6 +1381,9 @@ async def test_agent_rpc_source_accepts_new_connections_after_handler_exception(
 
         def validate_stages(self, stages: list[str] | None) -> str | None:
             return None
+
+        def run_request(self, stages: list[str] | None, *, force: bool) -> RunRequested:
+            return AgentRpcHandler(engine=Engine()).run_request(stages, force=force)
 
         async def handle_query(
             self, method: str, params: dict[str, object] | None = None

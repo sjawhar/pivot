@@ -30,7 +30,7 @@ Example response:
 ```json
 {
   "jsonrpc": "2.0",
-  "result": {"run_id": "abc123def456", "status": "started", "stages_queued": ["train"]},
+  "result": "accepted",
   "id": 1
 }
 ```
@@ -43,7 +43,7 @@ Example response:
 |--------|------|--------|-------------|
 | `run` | Command | `stages?`, `force?` | Queue execution request |
 | `cancel` | Command | - | Request cancellation of current execution |
-| `set_on_error` | Command | `mode` | Set error handling (`"fail"` or `"keep_going"`) |
+| `set_on_error` | Command | `mode` | Set the error handling of later `run` calls (`"fail"` or `"keep_going"`) |
 | `status` | Query | - | Get current execution state |
 | `stages` | Query | - | List the registered stages and the mapped stages' templates |
 | `stage_info` | Query | `stage` | Get detailed info for a specific stage |
@@ -54,18 +54,14 @@ Example response:
 
 ### run
 
-Queue stages for execution.
+Queue stages for execution. The run takes the options of the session that serves the socket, as its command line gives them (`--no-commit`, `--keep-going` or `--fail-fast`, `--resources`), with the error handling `set_on_error` chose, if it was called. A run that arrives while another runs cancels it, and both replay: merged into one run when their options are the same, else one after the other (see [Watch mode](watch.md)).
 
 **Parameters:**
 
 - `stages` (optional): List of stage names to run. If omitted, runs all stages.
 - `force` (optional): If true, ignore cache and force re-execution.
 
-**Returns:**
-
-- `run_id`: Unique identifier for this execution (12-character UUID prefix)
-- `status`: Always `"started"` on success
-- `stages_queued`: List of stage names that will execute
+**Returns:** `"accepted"` once the request is queued. The engine's events report the run (`events_since`).
 
 **Example:**
 
@@ -74,7 +70,7 @@ Queue stages for execution.
 {"jsonrpc": "2.0", "method": "run", "params": {"stages": ["preprocess", "train"]}, "id": 1}
 
 // Response
-{"jsonrpc": "2.0", "result": {"run_id": "abc123def456", "status": "started", "stages_queued": ["preprocess", "train"]}, "id": 1}
+{"jsonrpc": "2.0", "result": "accepted", "id": 1}
 ```
 
 ### status
@@ -193,7 +189,7 @@ After `COMPLETED` or `FAILED`, the state returns to `WATCHING` to await further 
 
 ## Thread Safety
 
-The Engine uses locks to protect atomic state transitions. When a `run` request arrives during execution, it returns an error (`-32001 EXECUTION_IN_PROGRESS`) rather than queuing.
+Input events are handled one at a time on the engine's event loop, and a run's end (its restart and a deferred reload) runs on the same loop, so they need no locks between them. A `run` request that arrives during execution is accepted: it cancels the running run, which replays with it once it ends, merged into one run when their options are the same and one after the other when they differ (see [run](#run)).
 
 ## Error Codes
 
@@ -204,8 +200,7 @@ The Engine uses locks to protect atomic state transitions. When a `run` request 
 | `-32601` | Method not found | Unknown RPC method |
 | `-32602` | Invalid params | Method parameters invalid |
 | `-32603` | Internal error | Server-side exception; a query that raises a Pivot error (for example a stage that fails to fingerprint) gets this code with the error's message |
-| `-32001` | Execution in progress | A run is already executing |
-| `-32002` | Stage not found | Requested stage doesn't exist (includes suggestions for typos) |
+| `-32001` | Stage not found | `run` names a stage the pipeline does not have (`Unknown stages: ...`) |
 | `-32003` | Pipeline invalid | `run` or `commit` refused because the watched pipeline is invalid (it fails to load, a stage fails to fingerprint, or `params.yaml` fails its checks, at startup or after an edit; or a run found a stage over its resource capacity, or an input missing that left it no stage to run); the message carries the error. Refused until an edit reloads a good pipeline, or a data change finds the missing input, so a commit never records outputs the current code did not produce |
 | `-32004` | Engine starting | `run` or `commit` refused because a watched engine is fingerprinting stages: its startup snapshot ("Engine is starting") or a code reload ("Engine is reloading"). The reply is immediate; retry once the engine is ready |
 
@@ -237,7 +232,7 @@ def call_agent(method: str, params: dict | None = None) -> dict:
 
 # Trigger a run
 result = call_agent("run", {"stages": ["train"], "force": True})
-print(f"Run started: {result['result']['stages_queued']}")
+print(f"Run request: {result['result']}")
 
 # Check status
 status = call_agent("status")
