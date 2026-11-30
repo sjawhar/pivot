@@ -779,6 +779,17 @@ def checkout(
         [cache.CheckoutMode(checkout_mode)] if checkout_mode else config.get_checkout_mode_order()
     )
 
+    # Discover tracked files once: a stage's own .pvt member of its output, in any pipeline, is
+    # none. Before the mapped stages expand, an instance's output is decided by the lock it left
+    # on disk (``member_skip.own_member_skip``), as it is after.
+    unreadable = list[tuple[pathlib.Path, str]]()
+    tracked_files = track.discover_pvt_files(
+        project_root,
+        skip=cli_helpers.own_member_skip(cache_dir),
+        unreadable=unreadable,
+        warned=cli_helpers.warned_in_context(),
+    )
+
     # Get stage output info from lock files (cached outputs only), each mapped stage expanded
     # into its instances when its producer is current, as a run would expand it. A checkout with
     # no targets restores the tracked files the workspace lacks before any stage reads them, so
@@ -788,19 +799,13 @@ def checkout(
     output_state_dirs = dict[str, pathlib.Path]()
     if pipeline is not None:
         restorable = (
-            cli_helpers.restorable_tracked_files(cache_dir)
+            cli_helpers.restorable_tracked_files(cache_dir, tracked_files)
             if not targets and pipeline.list_templates()
             else None
         )
         result, _ = cli_helpers.expand_mapped_stages(restorable=restorable)
         targets = cli_helpers.require_expanded_targets(targets, result)
         stage_outputs, output_state_dirs = _get_stage_output_info(cache_dir)
-
-    # Discover tracked files: a stage's own .pvt member of its output, in any pipeline, is none
-    unreadable = list[tuple[pathlib.Path, str]]()
-    tracked_files = track.discover_pvt_files(
-        project_root, skip=cli_helpers.own_member_skip(cache_dir), unreadable=unreadable
-    )
 
     state_dir = config.locate_state_dir()
     # Checkout links objects from records already on disk, outside a publishing naming unit,

@@ -263,6 +263,7 @@ def untargeted_pull_count(
         remote_name,
         all_stages=cli_helpers.get_all_stages() if pipeline is not None else None,
         listed=listed,
+        warned=cli_helpers.warned_in_context(),
     )
     return result["transferred"]
 
@@ -628,6 +629,8 @@ def pull(
             all_stages=all_stages,
             templates=templates,
             prefetched=prefetched,
+            # the checkout below discovers the .pvt files again and says nothing twice
+            warned=cli_helpers.warned_in_context(),
         )
 
     if not quiet:

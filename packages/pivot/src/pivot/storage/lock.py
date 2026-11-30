@@ -1212,9 +1212,10 @@ class StageLock:
         listing file is committed beside such a lock. Nothing reruns or restores differently
         because of the format alone; the stage's next lock write writes this format. A lock a
         newer pivot wrote is read as missing. ``warn_old_format`` and ``warn_newer_format`` log
-        each, once per process for each such lock; a worker reads without either, since the
-        process that dispatched the stage has already warned, and a read that only collects a
-        lock's hashes skips the older one, which names a lock write it does not make.
+        each, once per process for each such lock. A worker reads without either, since the
+        process that dispatched the stage has already warned; an untargeted pull's walk over
+        every lock file (``remote.sync._pull_hashes``) reads without the older one, which names
+        a lock write that walk never makes.
         """
         data = self._load()
         if data is None:

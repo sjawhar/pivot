@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 from pivot import display, exceptions, incremental_checks, names, project
 from pivot.cli import decorators as cli_decorators
 
+_WARNED_CONTEXT_KEY = "_pivot_warned"
+"""The key of a command's ``warned_in_context`` set in its click context object."""
+
 
 class NoPipelineError(exceptions.PivotError):
     """Raised when no Pipeline is available in context."""
@@ -449,11 +452,13 @@ def own_member_skip(cache_dir: pathlib.Path) -> track.PvtSkip:
     )
 
 
-def restorable_tracked_files(cache_dir: pathlib.Path) -> dict[str, track.PvtData]:
-    """The tracked paths the workspace lacks whose objects the cache at ``cache_dir`` (the cache
-    object root) holds, with their ``.pvt`` data, in the discovery ``own_member_skip`` applies: a
-    file's object, or a directory's listing and every file object it names. A checkout with no
-    targets restores them before any stage reads them, so its expansion of the mapped stages
+def restorable_tracked_files(
+    cache_dir: pathlib.Path, tracked: Mapping[str, track.PvtData]
+) -> dict[str, track.PvtData]:
+    """The paths of ``tracked`` (the checkout's discovered ``.pvt`` files) the workspace lacks
+    whose objects the cache at ``cache_dir`` (the cache object root) holds: a file's object, or
+    a directory's listing and every file object it names. A checkout with no targets restores
+    them before any stage reads them, so its expansion of the mapped stages
     (``expand_mapped_stages``'s ``restorable``) counts them as present at their recorded hash.
 
     This is not the run's rule (``executor.core.find_missing_tracked_files``): the run stops
@@ -475,14 +480,28 @@ def restorable_tracked_files(cache_dir: pathlib.Path) -> dict[str, track.PvtData
             for entry in members["files"]
         )
 
-    tracked = track_mod.discover_pvt_files(
-        project.get_project_root(), skip=own_member_skip(cache_dir)
-    )
     return {
         path: data
         for path, data in tracked.items()
         if not pathlib.Path(path).exists() and _cached(path, data)
     }
+
+
+def warned_in_context() -> set[str]:
+    """The warnings about ``.pvt`` files this command has printed, kept in its click context
+    (``track.discover_pvt_files``' ``warned``): a pull and the checkout it runs, or a status and
+    the pull count it shows, discover the files twice and say each thing they skip once. A new
+    command starts with none; outside a command the set is a new one each time."""
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return set[str]()
+    if ctx.obj is None:
+        ctx.obj = {}
+    obj = cast("dict[str, Any]", ctx.obj)
+    warned = obj.get(_WARNED_CONTEXT_KEY)
+    if not isinstance(warned, set):
+        warned = obj[_WARNED_CONTEXT_KEY] = set[str]()
+    return cast("set[str]", warned)
 
 
 def _json_default(obj: Any) -> Any:  # noqa: ANN401 - json.dumps default requires Any

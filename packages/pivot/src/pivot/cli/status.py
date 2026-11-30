@@ -233,7 +233,7 @@ def status(
 
         try:
             tracked_status = status_mod.get_tracked_files_status(
-                project_root, on_progress, skip=skip
+                project_root, on_progress, skip=skip, warned=cli_helpers.warned_in_context()
             )
         finally:
             if pbar is not None:

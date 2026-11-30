@@ -729,6 +729,7 @@ def get_tracked_files_status(
     on_progress: Callable[[int, int], None] | None = None,
     *,
     skip: track.PvtSkip | None = None,
+    warned: set[str] | None = None,
 ) -> list[TrackedFileInfo]:
     """Get status for all tracked files.
 
@@ -737,8 +738,10 @@ def get_tracked_files_status(
         on_progress: Optional callback called with (completed, total) after each file.
         skip: Leaves a .pvt out of the tracked files (``track.discover_pvt_files``): a stage's
             own member of its output (``member_skip.own_member_skip``).
+        warned: The warnings about ``.pvt`` files this command already printed, shared with the
+            remote count's discovery (``track.discover_pvt_files``).
     """
-    tracked = track.discover_pvt_files(project_root, skip=skip)
+    tracked = track.discover_pvt_files(project_root, skip=skip, warned=warned)
     total = len(tracked)
     results = list[TrackedFileInfo]()
 
