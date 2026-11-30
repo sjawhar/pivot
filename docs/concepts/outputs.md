@@ -443,9 +443,17 @@ key's chain only, and a new file runs the producer and the new chain only.
 - **Mapping rules.** `pipeline.map` takes a stage's directory output, or a
   directory field of a multi-output stage (`out.parts`). It refuses an input, one
   file of a directory, any other output, and a handle that is already mapped. A
-  stage called with a mapped stage's output is mapped over the same files; one
-  stage cannot be mapped over two directories, and no stage can take every
-  instance's output at once (a stage that receives a mapped handle is mapped).
+  stage called with a mapped handle, or a mapped stage's output, on its own is
+  mapped over the same files; one stage cannot be mapped over two directories,
+  and no stage can take every instance's output at once. In a list or tuple, a
+  mapped handle reads the same key's file or instance, in a stage that a
+  mapped handle on its own maps: with `cuts = cut(pipeline.map(planned))` and
+  `built = build(cuts)`, `pack(cuts, [built])` gives `p/pack@a` the list
+  `[p/build@a]`. A list or tuple holding a mapped handle in a call that nothing
+  else maps is refused when the pipeline loads, since `total([built])` would run
+  once per key where one run over every instance was meant: `p/total: parameter
+  'results' holds a handle mapped over 'p/plan' in a list: collecting every
+  instance's output is not supported yet`.
   An instance's name is its mapped stage's: beside a mapped `p/cut`, a stage
   named `p/cut@<key>` (a variant `p/cut@a`, a second call `p/cut@1`, or a mapped
   call in a variant) is refused when the pipeline loads, `'p/cut@a' has the name

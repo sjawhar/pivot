@@ -245,9 +245,9 @@ def test_a_linked_library_whose_record_is_lost_is_refused_as_a_copied_one_is(
 ) -> None:
     """`Fix_Lib` installed from its path into one venv with `--link-mode copy` and into another
     with `--link-mode symlink`, each with its own project and the same pipeline, and each with its
-    RECORD lost. A venv uv links into its cache fingerprints as one it copied into (BET-1194 spec
-    v9, "uv's symlink link mode"): the copied venv refuses the stage, since Pivot cannot tell
-    which files the reached distribution owns, so the linked venv refuses it with the same
+    RECORD lost. A venv uv links into its cache fingerprints as one it copied into (uv's symlink
+    link mode): the copied venv refuses the stage, since Pivot cannot tell which files the reached
+    distribution owns, so the linked venv refuses it with the same
     refusal. Walking the linked library as user code instead hashes its Python source only: a
     change to a package data file it reads, or to any other file it ships that is not Python
     source, leaves the stage cached with the old output."""
