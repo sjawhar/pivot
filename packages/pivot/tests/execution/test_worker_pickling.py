@@ -14,14 +14,20 @@ worker by name.
 from __future__ import annotations
 
 import sys
+import types
 from typing import TYPE_CHECKING
 
+import cloudpickle
+import pandas as pd
+import pydantic
 import pytest
 
+from pivot.executor import core as executor_core
 from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
 _FIELD_VALIDATOR = """\
 import pydantic
@@ -322,3 +328,75 @@ def test_stage_params_a_src_package_builds_in_a_function_run_in_the_worker(
     assert (root / "data" / "demo" / "compute.txt").read_text() == "3.0", (
         "the worker's validator should round the override"
     )
+
+
+# Classes `executor.core._sent_by_value` judges, each made as a stage's code could make it.
+class _ModuleLevel:
+    pass
+
+
+def _helper_local_class() -> type:
+    class Local:
+        pass
+
+    return Local
+
+
+def _helper_created_model() -> type:
+    return pydantic.create_model("Created", rate=(float, 2.0))
+
+
+def _helper_main_class() -> type:
+    return type("InMain", (), {"__module__": "__main__"})
+
+
+def _helper_module_level() -> type:
+    return _ModuleLevel
+
+
+def _helper_cython_library_class() -> type:
+    return pd.Timestamp
+
+
+def _helper_library_class() -> type:
+    return pydantic.BaseModel
+
+
+def _sent_by_value_by_cloudpickle(cls: type) -> bool:
+    """Whether cloudpickle's own pickle of ``cls`` rebuilds it from its dictionary."""
+    return b"_make_skeleton_class" in cloudpickle.dumps(cls)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(_helper_module_level, id="module-level"),
+        pytest.param(_helper_cython_library_class, id="cython-library-class"),
+        pytest.param(_helper_library_class, id="library-class"),
+        pytest.param(_helper_local_class, id="local-class"),
+        pytest.param(_helper_created_model, id="create-model"),
+        pytest.param(_helper_main_class, id="main"),
+    ],
+)
+def test_sent_by_value_agrees_with_what_cloudpickle_sends(make: Callable[[], type]) -> None:
+    """The reducer's by-value test gives cloudpickle's verdict, read from cloudpickle's own
+    pickle, so a cloudpickle release that changes its rule fails here."""
+    cls = make()
+
+    assert executor_core._sent_by_value(cls) is _sent_by_value_by_cloudpickle(cls), cls
+
+
+def test_sent_by_value_agrees_with_cloudpickle_for_a_registered_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A class of a module registered by value goes by value, though the module holds it."""
+    module = types.ModuleType("wp_registered")
+    exec("class Registered:\n    pass\n", module.__dict__)  # noqa: S102 - a module made in the test
+    monkeypatch.setitem(sys.modules, "wp_registered", module)
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        cls = module.Registered
+        assert _sent_by_value_by_cloudpickle(cls), "cloudpickle should send it by value"
+        assert executor_core._sent_by_value(cls), "the reducer should agree"
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
