@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import json
 import re
 from typing import TYPE_CHECKING, NotRequired, get_origin, get_type_hints
@@ -14,7 +15,11 @@ from pivot.storage import state
 from pivot.types import DeferredWrites, DepEntry, DirHash, FileHash, StageStatus
 
 if TYPE_CHECKING:
+    import contextlib
     import pathlib
+    from collections.abc import Callable
+
+    import lmdb
 
     from pivot.types import HashInfo
 
@@ -643,3 +648,46 @@ def test_state_db_prune_runs_keeps_run_cache_rows_by_age(
         assert db.prune_runs(retention=2) == 1
 
         assert (db.lookup_run_cache("stage", "hash") is not None) is kept
+
+
+def _helper_file_first(
+    write_transaction: Callable[..., contextlib.AbstractContextManager[lmdb.Transaction]],
+    key: bytes,
+    value: bytes,
+    *args: object,
+    **kwargs: object,
+) -> contextlib.AbstractContextManager[lmdb.Transaction]:
+    """The state database's write transaction, opened after another writer files ``value`` at
+    ``key`` in a transaction of its own, as another process can between a prune's read of the
+    rows it drops and its delete."""
+    with write_transaction() as txn:
+        txn.put(key, value)
+    return write_transaction(*args, **kwargs)
+
+
+def test_state_db_prune_run_cache_keeps_a_row_filed_again_before_its_delete(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prune reads the run-cache rows it drops in one transaction and deletes them in another.
+    A row another process files at the same key in between, under a run ID the prune keeps by
+    age, is that process's row, and the prune leaves it."""
+    filed_again = run_history.RunCacheEntry(run_id="20260101_000006_0000000c", output_hashes=[])
+    with state.StateDB(tmp_path) as db:
+        _seed_run_cache(
+            db, "stage", "hash", run_history.RunCacheEntry(run_id=_AGED_RUNS[0], output_hashes=[])
+        )
+        monkeypatch.setattr(
+            db,
+            "_write_transaction",
+            functools.partial(
+                _helper_file_first,
+                db._write_transaction,
+                state._RUNCACHE_PREFIX + b"stage:hash",
+                run_history.serialize_to_bytes(filed_again),
+            ),
+        )
+
+        deleted = db.prune_run_cache(frozenset(_AGED_RUNS[1:]))
+
+        assert deleted == 0
+        assert db.lookup_run_cache("stage", "hash") == filed_again

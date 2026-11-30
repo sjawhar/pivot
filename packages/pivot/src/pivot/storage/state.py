@@ -1336,7 +1336,11 @@ class StateDB:
     def prune_run_cache(self, valid_run_ids: frozenset[str]) -> int:
         """Remove the run-cache rows that a prune of run history keeping the runs
         ``valid_run_ids`` drops (``run_history.run_cache_keeps``). Returns number of entries
-        deleted."""
+        deleted.
+
+        The rows are read in a short read transaction and deleted in a write transaction, where
+        each is read again: another process may have filed a row at the same key in between, and
+        a row the rule now keeps stays."""
         self._check_closed()
         self._check_write_allowed()
         keeps = run_history.run_cache_keeps(valid_run_ids)
@@ -1357,10 +1361,15 @@ class StateDB:
         if not to_delete:
             return 0
 
+        deleted = 0
         with self._write_transaction(timeout=self._write_timeout) as txn:
             for key in to_delete:
+                value = txn.get(key)
+                if value is None or keeps(run_history.deserialize_run_cache_entry(value)["run_id"]):
+                    continue
                 txn.delete(key)
-        return len(to_delete)
+                deleted += 1
+        return deleted
 
     # -------------------------------------------------------------------------
     # Deferred writes for multi-process safety
