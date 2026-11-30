@@ -753,7 +753,8 @@ def checkout(
     If no targets specified, restores all tracked files and stage outputs.
     Use --only-missing to skip files that already exist (safe for local modifications).
     A stage mapped over a directory output restores its instances' outputs once its producer
-    is current; naming one whose producer is not current is refused.
+    is current; naming one whose producer is not current is refused. Without targets, a
+    tracked file the checkout restores counts as present for that.
     """
     if force and only_missing:
         raise click.ClickException("--force and --only-missing are mutually exclusive")
@@ -778,21 +779,34 @@ def checkout(
         [cache.CheckoutMode(checkout_mode)] if checkout_mode else config.get_checkout_mode_order()
     )
 
+    # Discover tracked files once: a stage's own .pvt member of its output, in any pipeline, is
+    # none. This runs before the mapped stages expand, so the registry holds no instance yet: an
+    # instance's own members are those its lock or, after a --no-commit run, its nocommit:
+    # record lists (``member_skip.own_member_skip``).
+    unreadable = list[tuple[pathlib.Path, str]]()
+    tracked_files = track.discover_pvt_files(
+        project_root,
+        skip=cli_helpers.own_member_skip(cache_dir),
+        unreadable=unreadable,
+        warned=cli_helpers.warned_in_context(),
+    )
+
     # Get stage output info from lock files (cached outputs only), each mapped stage expanded
-    # into its instances when its producer is current, as a run would expand it
+    # into its instances when its producer is current, as a run would expand it. A checkout with
+    # no targets restores the tracked files the workspace lacks before any stage reads them, so
+    # a producer that reads one is explained as if it were there, as the run after it would be.
     pipeline = cli_decorators.get_pipeline_from_context()
     stage_outputs = dict[str, Expected]()
     output_state_dirs = dict[str, pathlib.Path]()
     if pipeline is not None:
-        result, _ = cli_helpers.expand_mapped_stages()
+        restorable = (
+            cli_helpers.restorable_tracked_files(cache_dir, tracked_files)
+            if not targets and pipeline.list_templates()
+            else None
+        )
+        result, _ = cli_helpers.expand_mapped_stages(restorable=restorable)
         targets = cli_helpers.require_expanded_targets(targets, result)
         stage_outputs, output_state_dirs = _get_stage_output_info(cache_dir)
-
-    # Discover tracked files: a stage's own .pvt member of its output, in any pipeline, is none
-    unreadable = list[tuple[pathlib.Path, str]]()
-    tracked_files = track.discover_pvt_files(
-        project_root, skip=cli_helpers.own_member_skip(cache_dir), unreadable=unreadable
-    )
 
     state_dir = config.locate_state_dir()
     # Checkout links objects from records already on disk, outside a publishing naming unit,

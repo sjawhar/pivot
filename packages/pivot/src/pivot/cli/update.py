@@ -73,8 +73,8 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
             pairs.append((pvt_path, pvt_data))
     else:
         # A stage's own .pvt member of its output is no import. The command loads no pipeline,
-        # so the directory outputs the stages' locks record decide; it reads no config until an
-        # import or unreadable .pvt is found.
+        # so the stages' recorded locks and --no-commit records decide; it reads no config until
+        # an import or unreadable .pvt is found.
         @functools.cache
         def own_member_skip() -> track.PvtSkip:
             return member_skip.own_member_skip(

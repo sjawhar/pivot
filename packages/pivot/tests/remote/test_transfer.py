@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import xxhash
+import yaml
 
 from pivot import exceptions, project
 from pivot.remote import config as remote_config
@@ -12,7 +13,7 @@ from pivot.remote import keys
 from pivot.remote import storage as remote_mod
 from pivot.remote import sync as transfer
 from pivot.storage import cache as cache_mod
-from pivot.storage import listing, lock
+from pivot.storage import listing, lock, track
 from pivot.storage import state as state_mod
 from pivot.types import (
     ArtifactIdentity,
@@ -335,7 +336,7 @@ def test_get_target_hashes_refuses_every_unknown_target(lock_project: Path) -> N
 async def test_compare_status_counts_every_remote_object_for_an_empty_cache(
     lock_project: Path, mocker: MockerFixture
 ) -> None:
-    """With nothing cached (a fresh clone), every object on the remote is one a pull fetches."""
+    """With nothing cached (a fresh clone), every object on the remote is one the cache lacks."""
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_remote.list_hashes = mocker.AsyncMock(return_value={"abc123def4567890"})
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -581,29 +582,89 @@ async def test_pull_async_downloads_missing(lock_project: Path, mocker: MockerFi
     mock_state.remote_hashes_add.assert_called()
 
 
-async def test_pull_async_without_stages_lists_remote(
+async def test_pull_async_without_targets_requests_only_referenced_objects(
     lock_project: Path, mocker: MockerFixture
 ) -> None:
-    """Pull without stages lists all hashes from remote."""
+    """Pull without targets requests what each stage's lock and each .pvt file references and
+    the remote lists: an object nothing references stays there."""
 
     cache_dir = lock_project / ".pivot" / "cache"
     state_dir = lock_project / ".pivot"
-    (cache_dir / "files").mkdir(parents=True)
+    out_hash = "ab" + "c" * 14
+    tracked_hash = "de" + "f" * 14
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=out_hash)})
+    track.write_pvt_file(
+        lock_project / "data.txt.pvt", track.PvtData(path="data.txt", hash=tracked_hash, size=4)
+    )
 
-    hash1 = "ab" + "c" * 14
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
+    mock_remote.list_hashes = mocker.AsyncMock(
+        return_value={out_hash, tracked_hash, "0123456789abcdef"}
+    )
     mock_state = mocker.Mock(spec=state_mod.StateDB)
-    mock_remote.list_hashes = mocker.AsyncMock(return_value={hash1})
     mock_remote.download_batch = mocker.AsyncMock(
-        return_value=[TransferResult(hash=hash1, success=True)]
+        return_value=[
+            TransferResult(hash=out_hash, success=True),
+            TransferResult(hash=tracked_hash, success=True),
+        ]
     )
 
     result = await transfer._pull_async(
-        cache_dir, state_dir, mock_remote, mock_state, "origin", targets=None
+        cache_dir,
+        state_dir,
+        mock_remote,
+        mock_state,
+        "origin",
+        all_stages=_helper_make_all_stages("my_stage"),
     )
 
-    assert result["transferred"] == 1
-    mock_remote.list_hashes.assert_called_once()
+    requested = {hash_ for hash_, _ in mock_remote.download_batch.call_args_list[0].args[0]}
+    assert requested == {out_hash, tracked_hash}, "Should request the referenced objects only"
+    assert result["transferred"] == 2
+    mock_remote.list_hashes.assert_awaited_once()
+
+
+async def test_untargeted_dry_run_counts_the_files_of_an_older_pivots_inline_listing(
+    lock_project: Path, mocker: MockerFixture
+) -> None:
+    """A lock an older pivot wrote holds its directory's listing inline, and no git HEAD covers
+    it. The dry run counts that directory's two files, which the remote lists and the pull
+    fetches; the listing object this pivot computes from the inline list is on no remote an
+    older pivot pushed to."""
+    cache_dir = lock_project / ".pivot" / "cache"
+    state_dir = lock_project / ".pivot"
+    files = [
+        {"relpath": "a.txt", "hash": "1" * 16, "size": 1, "isexec": False},
+        {"relpath": "b.txt", "hash": "2" * 16, "size": 1, "isexec": False},
+    ]
+    (state_dir / "stages" / "my_stage.lock").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 2,
+                "code_manifest": {"self:stage": "h"},
+                "params": {},
+                "deps": [],
+                "outs": [{"key": None, "hash": "a" * 16, "manifest": files, "empty_dirs": []}],
+            }
+        )
+    )
+    mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
+
+    result = await transfer._pull_dry_run_async(
+        cache_dir,
+        state_dir,
+        mock_remote,
+        "origin",
+        None,
+        1,
+        _helper_make_all_stages("my_stage"),
+        None,
+        {"1" * 16, "2" * 16},
+    )
+    named = transfer._pull_hashes(cache_dir, state_dir, None, None, None)
+
+    assert result["transferred"] == 2, result
+    assert {"1" * 16, "2" * 16} <= named, named
 
 
 async def test_pull_async_handles_failures(lock_project: Path, mocker: MockerFixture) -> None:
@@ -822,14 +883,18 @@ async def test_pull_async_integration(
     tmp_path: Path,
     s3_remote: remote_mod.S3Remote,
     aioboto3_s3_client: S3Client,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Integration: pull files from real moto S3."""
+    """Integration: an untargeted pull fetches from real moto S3 the object a .pvt file
+    references, and leaves on the remote an object nothing references."""
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     hash1 = xxhash.xxh64(b"content1").hexdigest()
+    superseded = xxhash.xxh64(b"content0").hexdigest()
 
-    await aioboto3_s3_client.put_object(
-        Bucket=s3_remote.bucket,
-        Key=keys.hash_to_key(s3_remote.prefix, hash1),
-        Body=b"content1",
+    await _helper_put_remote_object(s3_remote, aioboto3_s3_client, hash1, b"content1")
+    await _helper_put_remote_object(s3_remote, aioboto3_s3_client, superseded, b"content0")
+    track.write_pvt_file(
+        tmp_path / "content.txt.pvt", track.PvtData(path="content.txt", hash=hash1, size=8)
     )
 
     state_dir = tmp_path / ".pivot"
@@ -843,6 +908,9 @@ async def test_pull_async_integration(
     files_dir = cache_dir / "files"
     cache_path = cache_mod.get_cache_path(files_dir, hash1)
     assert cache_path.read_bytes() == b"content1"
+    assert not cache_mod.get_cache_path(files_dir, superseded).exists(), (
+        "an object nothing references should stay on the remote"
+    )
     state_db.close()
 
 
@@ -850,6 +918,7 @@ async def test_pull_then_checkout_preserves_executable_bit_integration(
     tmp_path: Path,
     s3_remote: remote_mod.S3Remote,
     aioboto3_s3_client: S3Client,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A directory output's executable file keeps its executable bit after `pivot pull`.
 
@@ -858,6 +927,7 @@ async def test_pull_then_checkout_preserves_executable_bit_integration(
     HARDLINK or SYMLINK must still produce a correctly-executable workspace file, by falling
     back to COPY rather than serving the pulled object's own (wrong) permissions.
     """
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     content = b"#!/bin/sh\necho hi\n"
     file_hash = xxhash.xxh64(content).hexdigest()
     members = listing.DirListing(
@@ -870,6 +940,12 @@ async def test_pull_then_checkout_preserves_executable_bit_integration(
     await _helper_put_remote_object(s3_remote, aioboto3_s3_client, file_hash, content)
     await _helper_put_remote_object(
         s3_remote, aioboto3_s3_client, output_hash["hash"], listing_data
+    )
+    # A tracked directory whose listing was not committed: the pull fetches the listing, then
+    # the file it names
+    track.write_pvt_file(
+        tmp_path / "tools.pvt",
+        track.PvtData(path="tools", hash=output_hash["hash"], size=len(content), nfiles=1),
     )
 
     state_dir = tmp_path / ".pivot"
@@ -899,9 +975,14 @@ async def test_push_pull_roundtrip_integration(
     tmp_path: Path,
     s3_remote: remote_mod.S3Remote,
     aioboto3_s3_client: S3Client,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Integration: push then pull to verify roundtrip."""
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     hash1 = xxhash.xxh64(b"original").hexdigest()
+    track.write_pvt_file(
+        tmp_path / "original.txt.pvt", track.PvtData(path="original.txt", hash=hash1, size=8)
+    )
 
     state_dir1 = tmp_path / ".pivot1"
     cache_dir1 = state_dir1 / "cache"

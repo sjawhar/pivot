@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections
 import enum
 import importlib
+import pathlib
 import sys
 from typing import TYPE_CHECKING, Any, cast, override
 
@@ -10,7 +11,6 @@ import click
 from tqdm.asyncio import tqdm as async_tqdm
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import Callable, Collection, Iterable, Mapping
 
     from networkx import DiGraph
@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 
 from pivot import display, exceptions, incremental_checks, names, project
 from pivot.cli import decorators as cli_decorators
+
+_WARNED_CONTEXT_KEY = "_pivot_warned"
+"""The key of a command's ``warned_in_context`` set in its click context object."""
 
 
 class NoPipelineError(exceptions.PivotError):
@@ -467,8 +470,8 @@ def require_workspace_store() -> WorkspaceStore:
 def own_member_skip(cache_dir: pathlib.Path) -> track.PvtSkip:
     """The skip that leaves a stage's own ``*.pvt`` member out of what this command discovers
     (``member_skip.own_member_skip``): the loaded pipeline's stages (none without a pipeline)
-    decide their outputs, and the directory outputs other stages' locks record decide every
-    other. ``cache_dir`` is the cache object root."""
+    decide their outputs, and every other stage's recorded lock or ``--no-commit`` record
+    decides its own. ``cache_dir`` is the cache object root."""
     from pivot import config
     from pivot.storage import member_skip
 
@@ -479,6 +482,58 @@ def own_member_skip(cache_dir: pathlib.Path) -> track.PvtSkip:
         config.locate_state_dir(),
         cache_dir,
     )
+
+
+def restorable_tracked_files(
+    cache_dir: pathlib.Path, tracked: Mapping[str, track.PvtData]
+) -> dict[str, track.PvtData]:
+    """The paths of ``tracked`` (the checkout's discovered ``.pvt`` files) the workspace lacks
+    whose objects the cache at ``cache_dir`` (the cache object root) holds: a file's object, or
+    a directory's listing and every file object it names. A checkout with no targets restores
+    them before any stage reads them, so its expansion of the mapped stages
+    (``expand_mapped_stages``'s ``restorable``) counts them as present at their recorded hash.
+
+    This is not the run's rule (``executor.core.find_missing_tracked_files``): the run stops
+    before any stage when one tracked path cannot be restored, while checkout restores and
+    reports each path itself, so one corrupt or missing listing leaves that path out here and
+    every other path is still restored."""
+    from pivot.storage import cache as cache_mod
+    from pivot.storage import track as track_mod
+
+    def _cached(path: str, data: track.PvtData) -> bool:
+        if "nfiles" not in data:
+            return cache_mod.resolve_cache_object_path(cache_dir, data["hash"]) is not None
+        try:
+            members = track_mod.tracked_members(pathlib.Path(path), data, cache_dir)
+        except (exceptions.ListingMissingError, exceptions.CorruptListingError):
+            return False
+        return all(
+            cache_mod.resolve_cache_object_path(cache_dir, entry["hash"]) is not None
+            for entry in members["files"]
+        )
+
+    return {
+        path: data
+        for path, data in tracked.items()
+        if not pathlib.Path(path).exists() and _cached(path, data)
+    }
+
+
+def warned_in_context() -> set[str]:
+    """The warnings about ``.pvt`` files this command has printed, kept in its click context
+    (``track.discover_pvt_files``' ``warned``): a pull and the checkout it runs, or a status and
+    the pull count it shows, discover the files twice and say each thing they skip once. A new
+    command starts with none; outside a command the set is a new one each time."""
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return set[str]()
+    if ctx.obj is None:
+        ctx.obj = {}
+    obj = cast("dict[str, Any]", ctx.obj)
+    warned = obj.get(_WARNED_CONTEXT_KEY)
+    if not isinstance(warned, set):
+        warned = obj[_WARNED_CONTEXT_KEY] = set[str]()
+    return cast("set[str]", warned)
 
 
 def _json_default(obj: Any) -> Any:  # noqa: ANN401 - json.dumps default requires Any

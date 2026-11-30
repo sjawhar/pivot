@@ -10,11 +10,13 @@ it shows the mapped stage as not yet expanded.
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
 from typing import TYPE_CHECKING
 
 import boto3
 import pytest
+import xxhash
 import yaml
 
 from tests import helpers
@@ -94,6 +96,25 @@ with Pipeline("p") as pipeline:
     planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
     build(cut(pipeline.map(planned)))
     explode(pair(pipeline.map(planned))["left"])
+"""
+)
+
+# The mapped pipeline with p/own mapped over p/plan's files: each instance writes a directory
+# holding `value.txt` and its own `fake.pvt`, a sidecar-shaped file whose `path:` is NAMED and
+# whose hash is HASH
+_PIPELINE_WITH_OWN_MEMBER = (
+    _PIPELINE.split('with Pipeline("p")')[0]
+    + """@stage
+def own(entry: dict[str, int]) -> Annotated[dict[str, str], directory]:
+    return {
+        "value.txt": str(entry["value"]),
+        "fake.pvt": "path: NAMED\\nhash: HASH\\nsize: 1\\n",
+    }
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    own(pipeline.map(planned))
 """
 )
 
@@ -577,6 +598,100 @@ def test_pull_fetches_a_listing_the_clone_lacks_before_it_expands(
 
 
 @pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_fetches_a_producer_listing_the_clone_lacks_then_its_files(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """`pivot pull` with no targets reads the committed locks, the instances' included, and
+    expands nothing: in a clone without the producer's committed listing it names that listing
+    and the instances' outputs in its first round, then p/plan's files once the listing is in
+    the cache. Its dry run counts the same files: the listing, p/plan's two files, and the
+    outputs of p/cut's and p/build's two instances."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    clone = _clone(root, home, tmp_path / "clone")
+    for listing in (clone / ".pivot" / "stages" / "p").glob("plan=*.listing"):
+        listing.unlink()  # as if the listing was never committed
+
+    dry_run = _ok(helpers.run_pivot(clone, home, "pull", "--dry-run", extra_env=env))
+    pulled = _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
+
+    assert "Would pull 7 file(s)" in dry_run, dry_run
+    assert "7 transferred, 0 skipped, 0 failed" in pulled, pulled
+    assert _read(clone, "cut@a") == {"cut": 2}, pulled
+    assert _read(clone, "build@b") == {"built": 1004}, pulled
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_restores_the_instances_when_the_producer_reads_a_tracked_input(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """p/plan's input, data/raw/plan.yaml, is tracked with `pivot track` and git ignores it, so a
+    fresh clone lacks it until the pull restores it. One `pivot pull` with no targets still
+    downloads everything a `pivot checkout` with no targets then restores, the instances'
+    outputs included, and its dry run counts them: after it, checkout finds nothing missing,
+    `pivot status --remote` has nothing left to pull, and a run reruns no instance. The objects
+    are the tracked input, p/plan's two files, and p/cut's and p/build's two outputs each; the
+    listing is stored from the committed file."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    (root / ".gitignore").write_text("/data/p/\n/data/raw/plan.yaml\n")
+    _ok(helpers.run_pivot(root, home, "track", "data/raw/plan.yaml"))
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "base"))
+    clone = tmp_path / "clone"
+    _ok(helpers.run_cli(root.parent, home, "git", "clone", "-q", str(root), str(clone)))
+    assert not (clone / "data" / "raw" / "plan.yaml").exists(), "git should not hold the input"
+
+    dry_run = _ok(helpers.run_pivot(clone, home, "pull", "--dry-run", extra_env=env))
+    pulled = _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
+    checkout = helpers.run_pivot(clone, home, "checkout", extra_env=env)
+    status = json.loads(
+        _stdout(helpers.run_pivot(clone, home, "status", "--remote-only", "--json", extra_env=env))
+    )
+    rerun = _ok(helpers.run_pivot(clone, home, "repro", "--dry-run", extra_env=env))
+
+    assert "Would pull 7 file(s)" in dry_run, dry_run
+    assert "7 transferred," in pulled and " 0 failed" in pulled, pulled
+    assert _read(clone, "cut@a") == {"cut": 2}, pulled
+    assert _read(clone, "build@b") == {"built": 1004}, pulled
+    assert checkout.returncode == 0, checkout.stdout + checkout.stderr
+    assert status["remote"]["pull_count"] == 0, status
+    assert "would run" not in rerun, rerun
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_alone_restores_the_instances_when_the_producer_reads_a_tracked_input(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """`pivot pull` is a fetch and then a checkout. p/plan's input, data/raw/plan.yaml, is
+    tracked with `pivot track` and git ignores it, so a fresh clone lacks it until the pull
+    restores it. One `pivot pull` with no targets restores the instances' outputs itself,
+    as it restores every other output: no later `pivot checkout` has anything to restore."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    (root / ".gitignore").write_text("/data/p/\n/data/raw/plan.yaml\n")
+    _ok(helpers.run_pivot(root, home, "track", "data/raw/plan.yaml"))
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "base"))
+    clone = tmp_path / "clone"
+    _ok(helpers.run_cli(root.parent, home, "git", "clone", "-q", str(root), str(clone)))
+
+    pulled = _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
+    outputs = ("cut@a", "cut@b", "build@a", "build@b")
+    restored = {stage: (clone / "data" / "p" / f"{stage}.yaml").is_file() for stage in outputs}
+    checkout = _ok(helpers.run_pivot(clone, home, "checkout", extra_env=env))
+
+    assert restored == dict.fromkeys(outputs, True), pulled
+    assert "Restored" not in checkout, checkout
+
+
+@pytest.mark.usefixtures("moto_services")
 def test_push_of_a_mapped_stage_sends_the_listing_a_clone_needs_to_expand_it(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
@@ -656,7 +771,10 @@ def test_pull_of_a_mapped_stage_fails_naming_a_listing_the_remote_lacks(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """The listing p/cut expands over is neither committed nor on the remote: `pivot pull p/cut`
-    and its dry run exit 1, naming the listing and the mapped stage, and restore nothing."""
+    and its dry run exit 1, naming the listing and the mapped stage, and transfer and restore
+    nothing. `pivot pull` with no targets transfers what the remote holds, p/plain's output,
+    leaves p/cut unexpanded as checkout does, and exits 1 through checkout, which cannot restore
+    p/plan's output; its dry run and `pivot status --remote` count that one file."""
     root, home = _project_with_plain(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -671,7 +789,268 @@ def test_pull_of_a_mapped_stage_fails_naming_a_listing_the_remote_lacks(
         assert proc.returncode == 1, out
         assert "listing" in out and "p/cut" in out and "p/plan" in out, out
     assert _cache_objects(clone) == []
-    assert not (clone / "data" / "p" / "cut@a.yaml").exists()
+    status = json.loads(
+        _stdout(helpers.run_pivot(clone, home, "status", "--remote-only", "--json", extra_env=env))
+    )
+    dry_run = _ok(helpers.run_pivot(clone, home, "pull", "--dry-run", extra_env=env))
+    pulled = helpers.run_pivot(clone, home, "pull", extra_env=env)
+    out = pulled.stdout + pulled.stderr
+
+    assert status["remote"]["pull_count"] == 1, status
+    assert "Would pull 1 file(s)" in dry_run, dry_run
+    assert pulled.returncode == 1, out
+    assert "1 transferred, 0 skipped, 0 failed" in out, out
+    assert (clone / "data" / "p" / "plain.txt").is_file(), out
+    assert not (clone / "data" / "p" / "cut@a.yaml").exists(), out
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_untargeted_fetch_gets_the_instances_when_a_producer_cannot_be_fingerprinted(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """In a clone whose producer p/plan now reads a module-level dict, which fingerprinting
+    refuses, no mapped stage can be expanded. `pivot fetch` with no targets reads the committed
+    locks, not the pipeline, so it still fetches every instance's output, and `pivot status
+    --remote` counts the same files; checkout and a run still report the error."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    clone = _clone(root, home, tmp_path / "clone")
+    pipeline_py = clone / "pipeline.py"
+    pipeline_py.write_text(
+        pipeline_py.read_text()
+        .replace("@stage\ndef plan(", 'SCALE = {"factor": 1}\n\n\n@stage\ndef plan(', 1)
+        .replace('{"value": value}', '{"value": value * SCALE["factor"]}', 1)
+    )
+
+    status = json.loads(
+        _stdout(helpers.run_pivot(clone, home, "status", "--remote-only", "--json", extra_env=env))
+    )
+    fetched = _ok(helpers.run_pivot(clone, home, "fetch", extra_env=env))
+    checkout = helpers.run_pivot(clone, home, "checkout", extra_env=env)
+    refused = checkout.stdout + checkout.stderr
+
+    assert checkout.returncode != 0 and "SCALE" in refused, refused
+    # p/plan's two files and p/cut's and p/build's two outputs each; the listing is committed
+    assert status["remote"]["pull_count"] == 6, status
+    assert "6 transferred, 1 skipped, 0 failed" in fetched, fetched
+    assert len(_cache_objects(clone)) == 7, fetched
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_lets_a_rerun_of_an_edited_producer_reuse_the_instances(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """The clone edits p/plan's code without changing what it writes, so p/plan is not current
+    and its mapped stages do not expand before it runs again. `pivot pull` with no targets
+    still fetches the outputs the instances' committed locks record, so the run that follows
+    reruns p/plan alone and finds every instance cached."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    clone = _clone(root, home, tmp_path / "clone")
+    pipeline_py = clone / "pipeline.py"
+    pipeline_py.write_text(
+        pipeline_py.read_text().replace(
+            'return {f"{name}.yaml": {"value": value} for name, value in entries.items()}',
+            'return {f"{key}.yaml": {"value": count} for key, count in entries.items()}',
+            1,
+        )
+    )
+
+    pulled = _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
+    rerun = _ok(helpers.run_pivot(clone, home, "repro", extra_env=env))
+
+    assert "6 transferred, 1 skipped, 0 failed" in pulled, pulled
+    assert "1 ran, 4 cached" in rerun, rerun
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_and_checkout_warn_once_about_an_unreadable_pvt(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """A committed `junk.pvt` that does not parse is reported once by a bare `pivot pull`, and
+    once by a bare `pivot checkout`, of a pipeline with a mapped stage. The pull reads the
+    project's `.pvt` files twice, to name what to fetch and in the checkout it runs, and both
+    reads share the set of warnings the command printed, so without that set the pull's half
+    fails. The checkout reads them once, before the mapped stages expand, so a second read in
+    it would fail its half."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    (root / "junk.pvt").write_text("not a pvt\n")
+    clone = _clone(root, home, tmp_path / "clone")
+
+    pulled = helpers.run_pivot(clone, home, "pull", extra_env=env)
+    shutil.rmtree(clone / "data" / "p")
+    checked_out = helpers.run_pivot(clone, home, "checkout", extra_env=env)
+
+    for proc in (pulled, checked_out):
+        out = proc.stdout + proc.stderr
+        skipped = [line for line in out.splitlines() if "Skipping" in line and "junk.pvt" in line]
+        assert len(skipped) == 1, out
+    assert _read(clone, "cut@b") == {"cut": 4}
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_warns_once_about_git_history_it_cannot_read(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """In a clone whose git format the reader does not know and without the producer's
+    committed listing, a bare pull takes a second round, for the listing's files. It says once
+    that it does not fetch what git HEAD's locks record, and still fetches every file."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    clone = _clone(root, home, tmp_path / "clone")
+    for listing in (clone / ".pivot" / "stages" / "p").glob("plan=*.listing"):
+        listing.unlink()  # as if the listing was never committed
+    _ok(helpers.run_cli(clone, home, "git", "config", "core.repositoryformatversion", "1"))
+    _ok(helpers.run_cli(clone, home, "git", "config", "extensions.partialClone", "origin"))
+
+    pulled = _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
+
+    assert pulled.count("Not fetching what git HEAD's locks record") == 1, pulled
+    assert "7 transferred, 0 skipped, 0 failed" in pulled, pulled
+
+
+def _helper_no_commit_member(
+    tmp_path: pathlib.Path, named: str
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A project whose instances p/own@a and p/own@b each wrote `value.txt` and their own
+    `fake.pvt` (naming ``named``) in a `--no-commit` run: p/plan has a lock, the instances only
+    a `nocommit:` record listing their `fake.pvt`. The `fake.pvt` records the hash of `2`,
+    which a tracked `two.txt` puts in the cache: a restore that took `fake.pvt` for a tracked
+    file could write it."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    two = xxhash.xxh64(b"2").hexdigest()
+    (root / "pipeline.py").write_text(
+        _PIPELINE_WITH_OWN_MEMBER.replace("NAMED", named).replace("HASH", two)
+    )
+    _ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    _ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
+    (root / "two.txt").write_text("2")
+    _ok(helpers.run_pivot(root, home, "track", "two.txt"))
+    stages = root / ".pivot" / "stages" / "p"
+    assert (stages / "plan.lock").is_file(), "p/plan's lock is where the glob below looks"
+    assert not list(stages.glob("own@*.lock")), "no instance lock"
+    assert (root / "data" / "p" / "own@a" / "fake.pvt").is_file(), "the instance's own fake.pvt"
+    assert (root / ".pivot" / "cache" / "files" / two[:2] / two[2:]).is_file(), "`2` is cached"
+    return root, home
+
+
+@pytest.mark.parametrize("named", ["value.txt", "ghost.txt"])
+def test_untargeted_checkout_leaves_a_no_commit_instances_own_pvt_to_it(
+    tmp_path: pathlib.Path, named: str
+) -> None:
+    """After `repro --no-commit`, each instance's `fake.pvt` is its own member, which only its
+    `nocommit:` record lists: a bare `pivot checkout`, which reads the `.pvt` files before the
+    mapped stages expand, restores nothing it names. Naming `value.txt`, it does not try to
+    replace the instance's `value.txt`; naming `ghost.txt`, which does not exist, it reports
+    nothing missing. With `--force`, which would write the cached `2` there for a tracked file,
+    `value.txt` still holds `1` and `ghost.txt` is not written."""
+    root, home = _helper_no_commit_member(tmp_path, named)
+
+    proc = helpers.run_pivot(root, home, "checkout")
+    forced = helpers.run_pivot(root, home, "checkout", "--force")
+    out = proc.stdout + proc.stderr
+    forced_out = forced.stdout + forced.stderr
+
+    assert proc.returncode == 0, out
+    assert "already exists" not in out and "Missing" not in out, out
+    assert forced.returncode == 0, forced_out
+    assert (root / "data" / "p" / "own@a" / "value.txt").read_text() == "1", forced_out
+    assert not (root / "data" / "p" / "own@a" / "ghost.txt").exists(), forced_out
+
+
+def test_repro_after_no_commit_does_not_take_an_instances_own_pvt_for_a_missing_tracked_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The run's pre-flight reads the `.pvt` files before the mapped stages expand. An
+    instance's own `fake.pvt` naming `ghost.txt`, which only its `nocommit:` record lists, is no
+    tracked file, so `pivot repro` does not stop for a missing `ghost.txt`."""
+    root, home = _helper_no_commit_member(tmp_path, "ghost.txt")
+
+    proc = helpers.run_pivot(root, home, "repro")
+    out = proc.stdout + proc.stderr
+
+    assert proc.returncode == 0, out
+    assert "tracked files are missing" not in out, out
+
+
+def test_untargeted_checkout_restores_the_rest_beside_a_tracked_directory_whose_listing_is_corrupt(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A tracked directory `images/` holds one file, but its `.pvt` records two, so its listing
+    is corrupt. With both it and the stage outputs removed, `pivot checkout` with no targets
+    names `images` as not restorable and exits 1, and still restores the mapped stage's
+    outputs: one corrupt tracked path does not stop the checkout before the others."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    (root / "images").mkdir()
+    (root / "images" / "one.png").write_text("image\n")
+    _ok(helpers.run_pivot(root, home, "track", "images"))
+    pvt = root / "images.pvt"
+    pvt.write_text(pvt.read_text().replace("nfiles: 1", "nfiles: 2"))
+    assert "nfiles: 2" in pvt.read_text(), pvt.read_text()
+    for removed in (root / "images", root / "data" / "p"):
+        shutil.rmtree(removed)
+
+    proc = helpers.run_pivot(root, home, "checkout")
+    out = proc.stdout + proc.stderr
+
+    assert proc.returncode == 1, out
+    assert "images" in out, out
+    assert _read(root, "cut@a") == {"cut": 2}, out
+    assert _read(root, "build@b") == {"built": 1004}, out
+    assert not (root / "images").exists(), out
+
+
+def test_get_rev_restores_from_the_cache_in_a_blobless_clone(tmp_path: pathlib.Path) -> None:
+    """A blobless clone (`--filter=blob:none`) holds every commit and tree but only the blobs it
+    checked out, so p/plan's committed listing at the first commit is a blob it lacks. With the
+    cache holding that revision's files, as a cache shared with another checkout does, `pivot get
+    --rev` of the first commit reads the listing it lacks as not in git, and restores p/plan's
+    files from the cache."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    (root / ".gitignore").write_text("/data/p/\n")
+    _ok(helpers.run_pivot(root, home, "repro"))
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "v1"))
+    first = _stdout(helpers.run_cli(root, home, "git", "rev-parse", "HEAD")).strip()
+    _write_plan(root, {"a": 5, "b": 6})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "v2"))
+    _ok(helpers.run_cli(root, home, "git", "config", "uploadpack.allowFilter", "true"))
+    clone = tmp_path / "blobless"
+    _ok(
+        helpers.run_cli(
+            tmp_path, home, "git", "clone", "-q", "--filter=blob:none", f"file://{root}", str(clone)
+        )
+    )
+    # git fetches the first commit's lock on demand, as a `git diff` of it does; its listing
+    # stays an object the clone lacks. `ls-tree` names the listing's blob without fetching it.
+    lock_path = ".pivot/stages/p/plan.lock"
+    _ok(helpers.run_cli(clone, home, "git", "diff", first, "HEAD", "--", lock_path))
+    entries = _stdout(helpers.run_cli(clone, home, "git", "ls-tree", first, ".pivot/stages/p/"))
+    listing_blobs = [line.split()[2] for line in entries.splitlines() if line.endswith(".listing")]
+    missing = _stdout(
+        helpers.run_cli(clone, home, "git", "rev-list", "--objects", "--missing=print", first)
+    )
+    assert listing_blobs, entries
+    assert all(f"?{blob}" in missing.splitlines() for blob in listing_blobs), missing
+    shutil.copytree(root / ".pivot" / "cache", clone / ".pivot" / "cache", dirs_exist_ok=True)
+
+    proc = helpers.run_pivot(clone, home, "get", "--rev", first, "p/plan", "-o", "old-plan")
+    out = proc.stdout + proc.stderr
+
+    assert proc.returncode == 0, out
+    assert yaml.safe_load((clone / "old-plan" / "b.yaml").read_text()) == {"value": 2}, out
 
 
 @pytest.mark.usefixtures("moto_services")
@@ -721,6 +1100,8 @@ def _cache_bytes(root: pathlib.Path) -> dict[str, bytes]:
         ("fetch", "--dry-run", "p/cut"),
         ("push", "--dry-run", "p/cut"),
         ("pull", "--dry-run", "p/plan"),
+        ("pull", "--dry-run"),
+        ("fetch", "--dry-run"),
         ("push", "--dry-run", "p/plan"),
     ],
 )
@@ -728,8 +1109,9 @@ def test_a_dry_run_reads_a_committed_listing_without_caching_it(
     tmp_path: pathlib.Path, moto_services: dict[str, str], args: tuple[str, ...]
 ) -> None:
     """A clone holds p/plan's committed listing and nothing in its cache. A dry run of the
-    mapped stage, or of the directory output it is mapped over, reads that listing without
-    storing it as a cache object: the cache is byte for byte as it was."""
+    mapped stage, of the directory output it is mapped over, or of every referenced object,
+    reads that listing without storing it as a cache object: the cache is byte for byte as it
+    was."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))

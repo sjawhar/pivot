@@ -497,6 +497,24 @@ def test_a_targeted_pull_fetches_the_objects_the_stage_read(
     )
 
 
+def test_an_untargeted_pull_fetches_an_object_only_a_lock_reads(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """No .pvt file tracks the snapshot p/plan read by hash: only its lock's `reads` names it.
+    `pivot pull` with no targets fetches it beside the stage's output, and the stage is
+    current."""
+    root, env, bucket, snapshot = _helper_fetched_project(tmp_path, moto_services["s3"])
+    _ok(_pivot(root, "push", env=env))
+    clone = _helper_clone(tmp_path, root, env, bucket)
+    assert not list(clone.rglob("*.pvt")), "no .pvt file should track the snapshot"
+
+    pulled = _ok(_pivot(clone, "pull", env=env))
+
+    assert "2 transferred, 0 skipped, 0 failed" in pulled, pulled
+    assert _helper_cache_object(clone, snapshot).is_file(), pulled
+    assert _helper_status(clone, env) == ("cached", "")
+
+
 # =============================================================================
 # Targeted remote synchronization
 # =============================================================================
@@ -568,7 +586,8 @@ def test_push_fails_when_a_targeted_object_is_missing_locally(
 def test_status_remote_counts_objects_a_fresh_clone_can_pull(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
-    """Remote status reports every object the remote holds when a fresh clone has none."""
+    """Remote status counts, in a fresh clone, every object an untargeted pull downloads: the
+    tracked snapshot the stage read and the stage's output."""
     root = _project(tmp_path / "source")
     env, _, bucket = _helper_remote(root, moto_services["s3"])
     snapshot = _helper_object(root, "taken: lemma_a\n")
@@ -896,3 +915,54 @@ def test_this_pivot_reads_a_lock_pivot_0_6_3_wrote_and_reruns_nothing(
     assert _helper_completed(proc)["p/plan"][0] == "cached", proc.stdout + proc.stderr
     assert _helper_status(root) == ("cached", "")
     assert (root / _LOCK).read_bytes() == written
+
+
+# `plan` imports a module its fingerprint does not cover only when its pin names two objects.
+_MARKED_BY_PIN_PIPELINE = """\
+import pivot
+from pivot import Pipeline, stage
+
+
+@stage
+def plan(pin: str) -> dict:
+    hashes = pin.split()
+    if len(hashes) > 1:
+        exec("import helpers.lib", {})
+    return {"rows": [pivot.read_by_hash(hashes[0]).read_text().strip()], "n": len(hashes)}
+
+
+with Pipeline("p") as pipeline:
+    plan(pipeline.input("counted.pin", t=str))
+"""
+
+
+def test_a_hand_commit_keeps_the_locks_reads_when_a_left_record_adds_a_mark(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A `--no-commit` run on another pin imports a module the fingerprint does not cover; back on
+    the first pin, a run skips the stage from its lock and leaves that record. `pivot commit` then
+    records the lock's outputs with the record's mark (the same static code), and keeps the
+    objects the lock records its run read, so `pivot gc` still keeps them."""
+    root = _project(tmp_path / "project")
+    (root / "pipeline.py").write_text(_MARKED_BY_PIN_PIPELINE)
+    (root / "helpers").mkdir()
+    (root / "helpers" / "__init__.py").write_text("")
+    (root / "helpers" / "lib.py").write_text("VALUE = 1\n")
+    content_hash = _helper_object(root, "alpha\n")
+    _helper_pin(root, content_hash)
+    _ok(_pivot(root, "repro"))
+    assert _helper_lock_reads(root) == [content_hash]
+    _helper_pin(root, content_hash, "second")
+    flagged = _ok(_pivot(root, "repro", "--no-commit"))
+    assert "its fingerprint does not cover" in " ".join(flagged.split()), flagged
+    _helper_pin(root, content_hash)
+    skipped = _pivot(root, "repro", "--json")
+    _ = _ok(skipped)
+    assert _helper_completed(skipped)["p/plan"][0] == "cached", skipped.stdout
+
+    committed = _ok(_pivot(root, "commit"))
+
+    assert "Committed 1 stage(s)" in committed, committed
+    lock = yaml.safe_load((root / _LOCK).read_text())
+    assert any(key.startswith("uncovered-import:") for key in lock["code_manifest"]), lock
+    assert _helper_lock_reads(root) == [content_hash]

@@ -1,18 +1,18 @@
 from __future__ import annotations
 
-import fnmatch
+import functools
 import logging
 import os
+import stat
 import subprocess
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 import dulwich.errors
-import dulwich.object_store
 import dulwich.objects
 import dulwich.refs
 import dulwich.repo
 
-from pivot import project
+from pivot import exceptions, project
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -38,7 +38,17 @@ def _find_git_root(start: Path) -> Path | None:
 
 
 def _open_repo() -> tuple[dulwich.repo.Repo, Path, Path] | None:
-    """Open git repo and return (repo, git_root, proj_root) or None."""
+    """Open git repo and return (repo, git_root, proj_root) or None.
+
+    Raises:
+        ConfigError: The repository declares a format this reader cannot read: an
+            ``extensions.*`` key it does not know (``partialClone``, ``relativeWorktrees``,
+            ``preciousObjects``), or a ``core.repositoryformatversion`` above 1. Git itself
+            reads such a repository, so the error says that pivot cannot, rather than the
+            reader's own exception. A bare pull or fetch and ``pivot status --remote`` warn and
+            go on without git HEAD's locks; a command that needs git's copy of a file stops
+            with this message.
+    """
     proj_root = project.get_project_root()
     git_root = _find_git_root(proj_root)
 
@@ -51,6 +61,11 @@ def _open_repo() -> tuple[dulwich.repo.Repo, Path, Path] | None:
     except dulwich.errors.NotGitRepository:
         logger.debug(f"Not a git repository: {git_root}")
         return None
+    except (dulwich.repo.UnsupportedExtension, dulwich.repo.UnsupportedVersion) as e:
+        raise exceptions.ConfigError(
+            f"Cannot read the git history of {git_root}: {e}. Pivot reads git without running "
+            + "it, and does not know that repository format."
+        ) from None
 
     return repo, git_root, proj_root
 
@@ -77,17 +92,74 @@ def _read_blob(
     rel_path: str,
 ) -> bytes | None:
     """Read a single blob from commit."""
-    full_path = _resolve_path(proj_prefix, rel_path)
-    try:
-        _mode, sha = dulwich.object_store.tree_lookup_path(
-            repo.__getitem__, commit.tree, full_path.encode()
-        )
-        blob = repo[sha]
+    return _read_blobs(repo, commit, proj_prefix, [rel_path]).get(rel_path)
+
+
+def _read_blobs(
+    repo: dulwich.repo.Repo,
+    commit: dulwich.objects.Commit,
+    proj_prefix: Path | None,
+    rel_paths: Sequence[str],
+) -> dict[str, bytes]:
+    """The blob of each of ``rel_paths`` the commit holds, by that path.
+
+    Each directory of the commit is read and parsed once, however many of ``rel_paths`` lie in
+    it. The lock files of one stages directory differ only in their last component, and a
+    lookup from the commit root reads every directory of the path again, the one holding them
+    included: with one entry of that directory read at a time, parsing it costs as much as
+    every other lookup in it put together.
+
+    A path is left out when the commit has no such file, when its entry is no file (a
+    directory, or a submodule's commit), and when the repository lacks an object on the way to
+    it: a blobless clone holds every commit and tree but only the blobs it checked out, a
+    treeless clone lacks trees too, and this reader cannot fetch the rest as git does. Empty
+    components (``d//x.txt``) are skipped."""
+
+    def _object(sha: dulwich.objects.ObjectID) -> dulwich.objects.ShaFile | None:
+        try:
+            return repo[sha]
+        except KeyError:
+            logger.debug(f"Object not in the repository: {sha.decode()}")
+            return None
+
+    root = _object(commit.tree)
+    root_tree = root if isinstance(root, dulwich.objects.Tree) else None
+
+    @functools.cache
+    def _tree(directory: str) -> dulwich.objects.Tree | None:
+        """The tree of ``directory`` (relative to the commit root, ``/`` separated, no empty
+        component); None when the commit or the repository holds no such directory."""
+        if not directory:
+            return root_tree
+        parent, _, name = directory.rpartition("/")
+        parent_tree = _tree(parent)
+        if parent_tree is None:
+            return None
+        try:
+            mode, sha = parent_tree[name.encode()]
+        except KeyError:
+            return None
+        if not stat.S_ISDIR(mode):
+            return None
+        entry = _object(sha)
+        return entry if isinstance(entry, dulwich.objects.Tree) else None
+
+    result = dict[str, bytes]()
+    for rel_path in rel_paths:
+        full_path = _resolve_path(proj_prefix, rel_path)
+        parts = [part for part in full_path.split("/") if part]
+        tree = _tree("/".join(parts[:-1])) if parts else None
+        if tree is None or parts[-1].encode() not in tree:
+            logger.debug(f"File not found: {full_path}")
+            continue
+        mode, sha = tree[parts[-1].encode()]
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            logger.debug(f"Not a file: {full_path}")
+            continue
+        blob = _object(sha)
         if isinstance(blob, dulwich.objects.Blob):
-            return blob.data
-    except KeyError:
-        logger.debug(f"File not found: {full_path}")
-    return None
+            result[rel_path] = blob.data
+    return result
 
 
 def _get_head_context() -> _RepoContext | None:
@@ -207,7 +279,7 @@ def read_file_from_head(rel_path: str) -> bytes | None:
 
 
 def read_files_from_head(rel_paths: Sequence[str]) -> dict[str, bytes]:
-    """Read multiple files from HEAD commit efficiently."""
+    """Read multiple files from HEAD commit, each directory of the commit read once."""
     if not rel_paths:
         return {}
 
@@ -215,12 +287,7 @@ def read_files_from_head(rel_paths: Sequence[str]) -> dict[str, bytes]:
     if ctx is None:
         return {}
 
-    result = dict[str, bytes]()
-    for rel_path in rel_paths:
-        content = _read_blob(ctx.repo, ctx.commit, ctx.proj_prefix, rel_path)
-        if content is not None:
-            result[rel_path] = content
-    return result
+    return _read_blobs(ctx.repo, ctx.commit, ctx.proj_prefix, rel_paths)
 
 
 def resolve_revision(rev: str) -> str | None:
@@ -245,7 +312,7 @@ def read_file_from_revision(rel_path: str, rev: str) -> bytes | None:
 
 
 def read_files_from_revision(rel_paths: Sequence[str], rev: str) -> dict[str, bytes]:
-    """Read multiple files from a specific git revision efficiently."""
+    """Read multiple files from a git revision, each directory of that commit read once."""
     if not rel_paths:
         return {}
 
@@ -253,61 +320,7 @@ def read_files_from_revision(rel_paths: Sequence[str], rev: str) -> dict[str, by
     if ctx is None:
         return {}
 
-    result = dict[str, bytes]()
-    for rel_path in rel_paths:
-        content = _read_blob(ctx.repo, ctx.commit, ctx.proj_prefix, rel_path)
-        if content is not None:
-            result[rel_path] = content
-    return result
-
-
-def _list_tree_files(
-    repo: dulwich.repo.Repo,
-    tree_sha: bytes,
-    prefix: str,
-    pattern: str,
-) -> list[str]:
-    """Recursively list files in a tree matching a glob pattern."""
-    result = list[str]()
-    tree = repo[tree_sha]
-    if not isinstance(tree, dulwich.objects.Tree):
-        return result
-
-    for entry in tree.items():
-        try:
-            name = entry.path.decode()
-        except UnicodeDecodeError:
-            logger.debug(f"Skipping non-UTF8 filename: {entry.path!r}")
-            continue
-
-        full_path = f"{prefix}/{name}" if prefix else name
-
-        if entry.mode & 0o40000:
-            result.extend(_list_tree_files(repo, entry.sha, full_path, pattern))
-        elif fnmatch.fnmatch(name, pattern):
-            result.append(full_path)
-
-    return result
-
-
-def list_files_at_revision(directory: str, rev: str, pattern: str = "*") -> list[str]:
-    """List files matching pattern in a directory at a git revision; empty list on error."""
-    ctx = _get_revision_context(rev)
-    if ctx is None:
-        return []
-
-    full_dir = _resolve_path(ctx.proj_prefix, directory)
-
-    try:
-        _mode, dir_sha = dulwich.object_store.tree_lookup_path(
-            ctx.repo.__getitem__, ctx.commit.tree, full_dir.encode()
-        )
-    except KeyError:
-        logger.debug(f"Directory not found at revision {rev}: {directory}")
-        return []
-
-    files = _list_tree_files(ctx.repo, dir_sha, "", pattern)
-    return [f"{directory}/{f}" for f in files]
+    return _read_blobs(ctx.repo, ctx.commit, ctx.proj_prefix, rel_paths)
 
 
 def in_repository(root: Path) -> bool:

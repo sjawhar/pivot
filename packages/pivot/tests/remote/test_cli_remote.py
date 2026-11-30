@@ -3,18 +3,19 @@ from __future__ import annotations
 import pathlib
 from typing import TYPE_CHECKING
 
+import pytest
+
 from pivot import cli, project
 from pivot import config as config_mod
 from pivot.cli import checkout as checkout_mod
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import sync as transfer
-from pivot.storage import state
+from pivot.storage import state, track
 from pivot.types import TransferSummary
 
 if TYPE_CHECKING:
     import click.testing
-    import pytest
     from pytest_mock import MockerFixture
 
 
@@ -286,37 +287,64 @@ def test_fetch_dry_run_with_targets(
         assert "Cannot fetch hash4: remote 'my-remote' lacks it" in result.output
 
 
-def test_fetch_dry_run_all(
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["fetch", "--dry-run", "--all"], id="fetch"),
+        pytest.param(["pull", "--dry-run", "--all"], id="pull"),
+    ],
+)
+def test_untargeted_dry_run_counts_referenced_objects(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: MockerFixture,
+    args: list[str],
 ) -> None:
-    """Fetch dry run without stages lists all remote files."""
+    """A dry run without targets counts the objects the .pvt files reference that the cache
+    lacks and the remote lists: not an object the remote lists that nothing references, and
+    not a referenced one the remote lacks, which checkout then reports missing."""
+    cached_hash = "a" * 16
+    missing_hash = "b" * 16
+    absent_hash = "c" * 16
+    superseded_hash = "d" * 16
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
         monkeypatch.setattr(project, "_project_root_cache", None)
+        cache_dir = tmp_path / ".pivot" / "cache"
+        cached = cache_dir / "files" / cached_hash[:2] / cached_hash[2:]
+        cached.parent.mkdir(parents=True)
+        cached.write_text("cached")
+        for name, hash_ in (
+            ("cached.txt", cached_hash),
+            ("missing.txt", missing_hash),
+            ("absent.txt", absent_hash),
+        ):
+            track.write_pvt_file(
+                pathlib.Path(f"{name}.pvt"), track.PvtData(path=name, hash=hash_, size=6)
+            )
 
         mock_remote = mocker.MagicMock()
-
-        async def mock_list_hashes() -> set[str]:
-            return {"remote1", "remote2", "remote3"}
-
-        mock_remote.list_hashes = mock_list_hashes
-
-        mocker.patch.object(config_mod, "locate_cache_dir", return_value=tmp_path / ".pivot/cache")
+        mock_remote.list_hashes = mocker.AsyncMock(
+            return_value={cached_hash, missing_hash, superseded_hash}
+        )
+        # Asked object by object, the remote would answer as its listing does, so a dry run
+        # that asked instead of listing would print the same count: only the call shows it
+        mock_remote.bulk_exists = mocker.AsyncMock(return_value={missing_hash: True})
+        mocker.patch.object(config_mod, "locate_cache_dir", return_value=cache_dir)
         mocker.patch.object(
             transfer,
             "create_remote_from_name",
             return_value=(mock_remote, "origin"),
         )
-        mocker.patch.object(transfer, "get_local_cache_hashes", return_value={"remote1"})
 
-        result = runner.invoke(cli.cli, ["fetch", "--dry-run"])
+        result = runner.invoke(cli.cli, args)
 
-        assert result.exit_code == 0
-        assert "Would fetch 2 file(s) from 'origin'" in result.output
+        assert result.exit_code == 0, result.output
+        assert f"Would {args[0]} 1 file(s) from 'origin'" in result.output
+        mock_remote.list_hashes.assert_awaited_once()
+        mock_remote.bulk_exists.assert_not_called()
 
 
 def test_fetch_success(
@@ -461,40 +489,6 @@ def test_pull_dry_run_with_targets(
 
         assert result.exit_code == 0, result.output
         assert "Would pull 2 file(s) from 'my-remote'" in result.output
-
-
-def test_pull_dry_run_all(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mocker: MockerFixture,
-) -> None:
-    """Pull dry run without stages lists all remote files."""
-
-    with runner.isolated_filesystem(temp_dir=tmp_path):
-        pathlib.Path(".pivot").mkdir()
-        pathlib.Path(".git").mkdir()
-        monkeypatch.setattr(project, "_project_root_cache", None)
-
-        mock_remote = mocker.MagicMock()
-
-        async def mock_list_hashes() -> set[str]:
-            return {"remote1", "remote2", "remote3"}
-
-        mock_remote.list_hashes = mock_list_hashes
-
-        mocker.patch.object(config_mod, "locate_cache_dir", return_value=tmp_path / ".pivot/cache")
-        mocker.patch.object(
-            transfer,
-            "create_remote_from_name",
-            return_value=(mock_remote, "origin"),
-        )
-        mocker.patch.object(transfer, "get_local_cache_hashes", return_value={"remote1"})
-
-        result = runner.invoke(cli.cli, ["pull", "--dry-run", "--all"])
-
-        assert result.exit_code == 0
-        assert "Would pull 2 file(s) from 'origin'" in result.output
 
 
 def test_pull_success(

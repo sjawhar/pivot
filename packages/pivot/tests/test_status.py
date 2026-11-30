@@ -577,24 +577,26 @@ def test_tracked_files_progress_callback(set_project_root: pathlib.Path) -> None
 def test_remote_status_no_remotes_configured(tmp_path: pathlib.Path, mocker: MockerFixture) -> None:
     """Should raise RemoteNotConfiguredError when no remotes exist."""
     mocker.patch.object(remote_config, "list_remotes", return_value={})
+    pull_count = mocker.Mock(return_value=0)
 
     with pytest.raises(exceptions.RemoteNotConfiguredError):
-        status.get_remote_status(None, tmp_path)
+        status.get_remote_status(None, tmp_path, pull_count)
+    pull_count.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("cached", "on_remote", "expected"),
+    ("cached", "on_remote", "push_count"),
     [
         pytest.param(
             ["1111111111111111", "2222222222222222"],
             {"2222222222222222", "3333333333333333", "4444444444444444"},
-            (1, 2),
+            1,
             id="shared",
         ),
         pytest.param(
             [],
             {"2222222222222222", "3333333333333333", "4444444444444444"},
-            (0, 3),
+            0,
             id="fresh-clone",
         ),
     ],
@@ -604,10 +606,10 @@ def test_remote_status_counts_what_push_and_pull_would_transfer(
     mocker: MockerFixture,
     cached: list[str],
     on_remote: set[str],
-    expected: tuple[int, int],
+    push_count: int,
 ) -> None:
-    """push_count is the cached objects the remote lacks; pull_count is the remote's objects
-    the cache lacks, which in a fresh clone is every object on the remote."""
+    """push_count is the cached objects the remote lacks; pull_count is what ``pull_count``
+    counts on the remote opened, by its resolved name (an untargeted pull's objects)."""
     cache_dir = set_project_root / ".pivot" / "cache"
     for hash_ in cached:
         path = cache.get_cache_path(cache_dir / "files", hash_)
@@ -619,12 +621,14 @@ def test_remote_status_counts_what_push_and_pull_would_transfer(
     mocker.patch.object(remote_config, "list_remotes", return_value={"origin": remote.url})
     mocker.patch.object(transfer, "create_remote_from_name", return_value=(remote, "origin"))
     mocker.patch.object(remote_config, "get_remote_url", return_value=remote.url)
+    pull_count = mocker.Mock(return_value=2)
 
-    result = status.get_remote_status(None, cache_dir)
+    result = status.get_remote_status(None, cache_dir, pull_count)
 
     assert result["name"] == "origin"
     assert result["url"] == "s3://bucket/prefix"
-    assert (result["push_count"], result["pull_count"]) == expected
+    assert (result["push_count"], result["pull_count"]) == (push_count, 2)
+    pull_count.assert_called_once_with(remote, "origin", on_remote - set(cached))
 
 
 # =============================================================================

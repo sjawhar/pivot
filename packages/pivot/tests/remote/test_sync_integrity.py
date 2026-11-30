@@ -8,7 +8,7 @@ from moto.server import ThreadedMotoServer
 
 from pivot import project
 from pivot.remote import keys, storage, sync
-from pivot.storage import cache, state
+from pivot.storage import cache, state, track
 
 if TYPE_CHECKING:
     import pathlib
@@ -34,6 +34,11 @@ def test_pull_rejects_downloaded_bytes_that_do_not_match_cache_hash(
     expected_hash = xxhash.xxh64(b"expected content").hexdigest()
     (tmp_path / ".pivot").mkdir()
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    # The pull without targets fetches what this tracked file's .pvt references
+    track.write_pvt_file(
+        tmp_path / "data.txt.pvt",
+        track.PvtData(path="data.txt", hash=expected_hash, size=len(b"expected content")),
+    )
     cache_dir = tmp_path / ".pivot" / "cache"
     state_dir = tmp_path / ".pivot"
     server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
