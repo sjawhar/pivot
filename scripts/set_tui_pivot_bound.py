@@ -6,9 +6,10 @@ publishes must require the pivot released with it: pivot-tui vX needs pivot>=vX.
 take one version from ``[tool.semantic_release] version_toml``, so the bound is that version,
 and a hand-written one is wrong as soon as another pull request releases first.
 
-The release runs this from ``[tool.semantic_release] build_command``, between semantic-release's
-version bump and its release commit, and stages the file, so every published pivot-tui carries
-the bound of its own release.
+The release runs this from ``[tool.semantic_release] build_command``, after semantic-release
+writes the version into the working tree and before the wheels are built. The release commits
+neither (it runs ``semantic-release version --no-commit``), so every published pivot-tui
+carries the bound of its own release, and the tree keeps the last committed bound.
 
 ## Usage
 

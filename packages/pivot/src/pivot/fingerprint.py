@@ -49,13 +49,13 @@ from pivot import (
     import_origin,
     installed_distributions,
     loaded_source,
+    loaders,
     metrics,
 )
 
 if TYPE_CHECKING:
     import pydantic.json_schema
 
-    from pivot import loaders
     from pivot.storage.state import StateDB
 
 _logger = logging.getLogger(__name__)
@@ -2883,7 +2883,7 @@ def _method_function(method: Callable[..., Any]) -> Callable[..., Any]:
     return cast("Callable[..., Any]", getattr(method, "__func__", method))
 
 
-def get_loader_fingerprint(loader: "loaders.Writer[Any] | loaders.Reader[Any]") -> dict[str, str]:
+def get_loader_fingerprint(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> dict[str, str]:
     """Generate fingerprint manifest for a loader instance.
 
     Handles Reader, Writer, and Loader (which inherits from both) instances.
@@ -2949,8 +2949,6 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     the node's key. The module of each library class on its MRO, a library loader class's own
     included, is recorded by name (`_reached_library_module`): the code those classes' methods
     call is not walked."""
-    from pivot import loaders as loaders_module
-
     stage_name = _current_stage_name.get() or _class_qualname(loader_type)
     own = f"{_definition_ref(loader_type)}."
     for method_name in _LOADER_METHODS:
@@ -2975,17 +2973,17 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     # Use each method definition rather than a temporary bound method so the
     # weak AST hash cache retains the entry across loader fingerprint calls.
     methods = cast("Any", loader_type)
-    if _on_mro(loader_type, loaders_module.Writer):
+    if _on_mro(loader_type, loaders.Writer):
         entries[f"loader:{key}:save"] = hash_function_ast(_method_function(methods.save))
 
     # Fingerprint load() if this is a Reader
-    if _on_mro(loader_type, loaders_module.Reader):
+    if _on_mro(loader_type, loaders.Reader):
         entries[f"loader:{key}:load"] = hash_function_ast(_method_function(methods.load))
 
         # Only fingerprint empty() if it's overridden in a Loader subclass
-        if _on_mro(loader_type, loaders_module.Loader):
+        if _on_mro(loader_type, loaders.Loader):
             for cls in _class_mro(loader_type):
-                if cls is loaders_module.Loader:
+                if cls is loaders.Loader:
                     # Reached Loader base class without finding override
                     break
                 if "empty" in _class_namespace(cls):
@@ -3004,7 +3002,7 @@ def _loader_config_forms(loader: Any) -> list[tuple[str, "_Form"]]:
 
 
 def merge_loader_fingerprint(
-    manifest: dict[str, str], prefix: str, loader: "loaders.Writer[Any] | loaders.Reader[Any]"
+    manifest: dict[str, str], prefix: str, loader: loaders.Writer[Any] | loaders.Reader[Any]
 ) -> None:
     """Add `loader`'s manifest (`get_loader_fingerprint`) to a stage's `manifest`: each entry
     under `prefix` (`dep:<parameter>:`, `out:<output>:`), but the `byname:` and `submodule:`
@@ -3027,14 +3025,8 @@ def _merge_prefixed(manifest: dict[str, str], prefix: str, entries: Mapping[str,
 
 def _is_pivot_loader_class(cls: type[Any]) -> bool:
     """Whether `cls` is a pivot loader class (`loaders.Reader` or `loaders.Writer`), decided by
-    identity along its real MRO (`_class_mro`), so no code of its metaclass runs. While
-    `pivot.loaders` is not imported no class can be one, so it is not imported here: that import
-    brings in pandas."""
-    loaders_module = sys.modules.get("pivot.loaders")
-    if loaders_module is None:
-        return False
-    reader, writer = loaders_module.Reader, loaders_module.Writer
-    return any(klass is reader or klass is writer for klass in _class_mro(cls))
+    identity along its real MRO (`_class_mro`), so no code of its metaclass runs."""
+    return any(klass is loaders.Reader or klass is loaders.Writer for klass in _class_mro(cls))
 
 
 def _is_user_class(cls: type[Any]) -> bool:
@@ -3045,7 +3037,7 @@ def _is_user_class(cls: type[Any]) -> bool:
     return module is not None and is_user_code(module)
 
 
-def loader_config_text(loader: "loaders.Writer[Any] | loaders.Reader[Any]") -> str:
+def loader_config_text(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> str:
     """Return a loader's dataclass field values as `name=<form text>` (`_form`), comma-joined.
 
     This is the text hashed as `loader:<module>.<qualname>:config`. It does not depend on
@@ -4035,6 +4027,75 @@ def _function_defaults(func: Callable[..., Any]) -> list[tuple[str, Any]]:
     pairs = list(zip(names[len(names) - len(positional) :], positional, strict=True))
     pairs.extend(keyword.items())
     return pairs
+
+
+_LOADER_METHOD_KEY = re.compile(r":loader:[^:]+:(?:load|save|empty)$")
+
+_OBJECT_KEY_KINDS = frozenset({"func", "class", "schema", "ext", "const", "default"})
+
+_WALK_ONLY_DEFAULTS = frozenset({"cache_parameters", "__wrapped__", "model_config"})
+
+
+def manifest_value(key: str, obj: Any) -> str | None:
+    """The value a stage's manifest records under `key` for `obj`, computed without a walk, the
+    way the walk computes it: `pivot.api.manifest_value` says what `obj` is for each kind of key.
+    None where the walk records no text for `obj`; LookupError for a `default:` key whose owner
+    has no such default; ValueError for a key no single object gives."""
+    from pivot import compose
+
+    kind, _, ref = key.partition(":")
+    if kind in ("dep", "out") and _LOADER_METHOD_KEY.search(key):
+        return hash_function_ast(_method_function(obj))
+    if kind not in _OBJECT_KEY_KINDS:
+        raise ValueError(f"{key!r}: no object gives the value of a {kind!r} key")
+    if kind in ("func", "class"):
+        # A property or a cached_property is recorded by the code of its getter
+        # (`_process_user_methods`, `_class_member_parts`), not of the descriptor; a decorated
+        # function by the code of the function it wraps, unless the key is the wrapper's own
+        # (`<binding>.<wrapper>`, `_callable_ref`).
+        member = _class_member_parts("", obj)[0][1]
+        wrapper_key = ref.endswith(".<wrapper>")
+        return hash_function_ast(member if wrapper_key else unwrap(member))
+    if kind == "schema":
+        return _schema_hash(obj)
+    if kind == "ext":
+        return _library_name(obj)
+    if kind == "const":
+        return _enum_member_text(obj) if _is_user_enum_member(obj) else _immutable_value_text(obj)
+    name = ref.rpartition(".")[2]
+    if isinstance(obj, type) and "__dataclass_fields__" in _class_namespace(obj):
+        # `_process_dataclass_defaults`: each field the class itself declares, by the digest of
+        # its default's form; a default factory is walked as code, and its key is not
+        # `default:`. A field a base declares is that base's key, so this class records none.
+        fields, own = _own_dataclass_fields(obj)
+        field = fields.get(name)
+        if field is None:
+            raise LookupError(f"{_class_qualname(obj)} has no field {name!r}")
+        if name not in own or field.default is dataclasses.MISSING:
+            return None
+        return xxhash.xxh64(_form(field.default).text.encode()).hexdigest()
+    # `_process_default_values`: a scalar by its repr, a formed default by the digest of its
+    # form, handles and a literal the code hash records by nothing, anything else by its
+    # immutable text. A decorated function's defaults are keyed under the function it wraps,
+    # a wrapper's own under its `<binding>.<wrapper>` key.
+    wrapper_key = ref.rpartition(".")[0].endswith(".<wrapper>")
+    owner = obj if wrapper_key else unwrap(obj)
+    defaults = dict(_function_defaults(owner))
+    if name not in defaults:
+        if name in _WALK_ONLY_DEFAULTS:
+            raise ValueError(f"{key!r}: no object gives the value of a {name!r} default")
+        raise LookupError(f"{getattr(obj, '__qualname__', obj)!r} has no default {name!r}")
+    value = defaults[name]
+    if issubclass(type(value), _SCALAR_TYPES):
+        return repr(value)
+    if _is_formed_default(value):
+        return xxhash.xxh64(_form(value).text.encode()).hexdigest()
+    if _is_artifact_handles(value, compose.ArtifactHandle):
+        return None
+    expression = _default_expressions(owner).get(name)
+    if expression is not None and _is_literal(expression):
+        return None
+    return _immutable_value_text(value)
 
 
 def _default_expressions(func: Callable[..., Any]) -> dict[str, ast.expr]:

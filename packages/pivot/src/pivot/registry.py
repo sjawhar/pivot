@@ -568,7 +568,9 @@ class ComputedFingerprint(NamedTuple):
     read_submodules: tuple[str, ...]
 
 
-def _compute_fingerprint(stage_name: str, info: RegistryStageInfo) -> ComputedFingerprint:
+def _compute_fingerprint(
+    stage_name: str, info: RegistryStageInfo, *, use_manifest_cache: bool = True
+) -> ComputedFingerprint:
     """Compute a stage's fingerprint (`ComputedFingerprint`), read from the whole manifest on a
     manifest-cache hit or miss alike; wrap errors in one that names the stage once, first: a
     refusal that starts with the stage's name is given without it
@@ -581,8 +583,10 @@ def _compute_fingerprint(stage_name: str, info: RegistryStageInfo) -> ComputedFi
                 # The walk does not read the stage's code, so a scan of it finds what it reads
                 # through a library package; its loaders are walked below.
                 result.update(fingerprint.submodule_entries(info["func"]))
-            else:
+            elif use_manifest_cache:
                 result = fingerprint.get_stage_fingerprint_cached(stage_name, info["func"])
+            else:
+                result = fingerprint.get_stage_fingerprint(info["func"])
             result.update(_wiring_manifest(info))
             for dep_name, dep in info["deps"].items():
                 fingerprint.merge_loader_fingerprint(result, f"dep:{dep_name}:", dep.format)

@@ -45,7 +45,7 @@ never left out: a downstream stage depends on that output's whole hash.
 │  │  + WatchCoordinator policy                                       │
 │  │                                                                  │
 │  │  1. DataArtifactChanged → compute affected stages                │
-│  │  2. CodeOrConfigChanged → reload registry, run all               │
+│  │  2. CodeOrConfigChanged → reload registry, run targets/all       │
 │  │  3. CancelRequested → stop starting new stages                   │
 │  └──────────────────┘                                               │
 │                                                                      │
@@ -92,9 +92,12 @@ When Python files or `pipeline.py` change:
 2. Engine invalidates caches and reloads registry
 3. Engine rebuilds bipartite graph and updates WatchCoordinator
 4. Engine updates FilesystemSource watch paths
-5. Engine re-runs all stages
+5. Engine re-runs every stage, or, in a session started with targets, those targets: a stage or
+   an instance of a mapped stage as given, and a `pipeline.py` target as the stages and mapped
+   stages that file holds after the reload. A session left with no target logs it and runs
+   nothing.
 
-The files in `data_paths` changed before the reload starts. If the reload starts a re-run, that re-run checks them and they start no run of their own: an editor that saves several buffers at once, or a checkout that changes `pipeline.py` and an input together, runs each stage once. If the reload starts no re-run, `data_paths` is handled as a data change once the reload ends: a pipeline left invalid drops it with a debug log (see below), and a valid pipeline with no stages finds no stage to run. If a run is in progress, the reload waits for that run to end, and `data_paths` is handled at once as a data change.
+The files in `data_paths` changed before the reload starts. If the reload starts a re-run of every stage, that re-run checks them and they start no run of their own: an editor that saves several buffers at once, or a checkout that changes `pipeline.py` and an input together, runs each stage once. A session started with targets re-runs only its targets, so its `data_paths` are handled as a data change once the re-run has started, and the stages they affect run as they would for a data change alone. If the reload starts no re-run, `data_paths` is handled as a data change once the reload ends: a pipeline left invalid drops it with a debug log (see below), and a valid pipeline with no stages finds no stage to run. If a run is in progress, the reload waits for that run to end, and `data_paths` is handled at once as a data change.
 
 A reload re-imports `pipeline.py`, fingerprints every stage and checks `params.yaml` in one daemon thread, so the RPC server, the TUI's event polling and cancellation keep running. That thread does every `sys.modules` change the reload makes (dropping project modules, importing the edited ones); the event loop then swaps in the new pipeline, emits `PipelineReloaded` and starts the re-run. Until the re-run has started, `run` and `commit` are refused at once with error `-32004` ("Engine is reloading"), and `explain` waits for the new pipeline. Reloads run one at a time. Ctrl-C stops watch mode at once, even while an import is slow or never returns: the engine abandons the reload thread, and interpreter shutdown does not wait for a daemon thread. Cancelling the `FilesystemSource` also sets its watcher's stop event, so the watch thread ends within one poll step instead of at its 5 s timeout.
 
@@ -123,7 +126,7 @@ pivot repro --watch --json
 |------------|-------------|
 | `schema_version` | First line (version: 3, since `stages_expanded` gained `removed`) |
 | `stage_start` | Stage began execution (stage, index, total) |
-| `stage_complete` | Stage finished (stage, status, reason, duration_ms, index, total) |
+| `stage_complete` | Stage finished (stage, status, reason, duration_ms, index, total). A target an embedder's `before_run` hook refused (`pivot.api`) gets one of these too, right after `schema_version`, with status `failed`, the hook's reason, `duration_ms` 0 and a `timestamp` in place of `index`/`total`: it is no stage of the run, so the run's numbering does not count it |
 | `stages_expanded` | A mapped stage's template (`pipeline.map`) added its instances to the run (template, stages: the instance names `<template>@<key>` in key order; removed, only when the expansion removed instances whose key left the producer's listing: their names, sorted). It comes before any of those instances starts; the `total` of later `stage_start`/`stage_complete` events counts them |
 | `engine_state_changed` | The Engine became `active` or `idle` (state) |
 | `pipeline_reloaded` | The pipeline was reloaded, or became invalid or valid again (stages, stages_added, stages_removed, stages_modified, error, seq, run_id). `error` is set while the pipeline is invalid and null once it is valid, including when it becomes valid again without a reload |

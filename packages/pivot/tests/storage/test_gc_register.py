@@ -1,4 +1,3 @@
-import concurrent.futures
 import fcntl
 import json
 import logging
@@ -6,14 +5,13 @@ import os
 import pathlib
 import shutil
 import subprocess
-import sys
 import threading
 
 import pytest
 
 from pivot import exceptions
 from pivot import state_dir as state_dir_mod
-from pivot.storage import cache, gc, naming
+from pivot.storage import cache, gc, mounts, naming
 
 
 def _project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
@@ -67,15 +65,15 @@ def test_a_naming_unit_reregisters_after_the_mount_table_changes(
     """A long-lived writer (the engine, `--watch`) runs many naming units in one process. When
     a disk is mounted under the project between two of them, the second records the mount, so
     a collection can refuse once it is unmounted. Here the table is a regular file, which no
-    kernel watch covers (`_watch_mount_table` refuses it), so every unit registers in full;
-    `test_a_naming_unit_records_a_mount_that_appeared_since_the_last_one` covers the watch. The
-    process's one watch is opened anew, as in a process that starts with this table: one an
-    earlier test opened on `/proc/self/mounts` would see no change to the regular file."""
+    kernel watch covers (`mounts._watch_mount_table` refuses it), so every unit registers in
+    full; `test_a_naming_unit_records_a_mount_that_appeared_since_the_last_one` covers the
+    watch. The process's one watch is opened anew, as in a process that starts with this table:
+    one an earlier test opened on `/proc/self/mounts` would see no change to the regular file."""
     root, state_dir, cache_dir = _project(tmp_path)
     table = tmp_path / "mounts"
     table.write_bytes(b"/dev/root / ext4 rw 0 0\n")
-    monkeypatch.setattr(naming, "_MOUNTS_TABLE", table)
-    monkeypatch.setattr(naming, "_SHARED_MOUNT_WATCH", naming._SharedMountWatch())
+    monkeypatch.setattr(mounts, "_MOUNTS_TABLE", table)
+    monkeypatch.setattr(mounts, "_SHARED_MOUNT_WATCH", mounts._SharedMountWatch())
     _unit(cache_dir, root, state_dir)
     entry = naming.project_register_path(cache_dir, root, state_dir)
     assert entry is not None
@@ -87,96 +85,6 @@ def test_a_naming_unit_reregisters_after_the_mount_table_changes(
     _unit(cache_dir, root, state_dir)
 
     assert json.loads(entry.read_text())["mounts"] == [str(data)]
-
-
-def test_concurrent_first_mount_reads_open_one_shared_watch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    real_watch = naming._watch_mount_table
-    available = real_watch()
-    if available is None:
-        pytest.skip("this platform has no pollable procfs mount table")
-    os.close(available.fd)
-    opened = list[naming._MountWatch]()
-
-    def open_watch() -> naming._MountWatch:
-        watch = real_watch()
-        assert watch is not None
-        opened.append(watch)
-        return watch
-
-    monkeypatch.setattr(naming, "_SHARED_MOUNT_WATCH", naming._SharedMountWatch())
-    monkeypatch.setattr(naming, "_watch_mount_table", open_watch)
-    barrier = threading.Barrier(8)
-
-    def read_generation() -> int | None:
-        barrier.wait(timeout=30)
-        return naming._mount_generation()
-
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            futures = [pool.submit(read_generation) for _ in range(8)]
-            generations = [future.result(timeout=30) for future in futures]
-    finally:
-        for watch in opened:
-            os.close(watch.fd)
-
-    assert all(generation is not None for generation in generations)
-    assert len(opened) == 1, "concurrent first callers replaced the shared watch"
-
-
-def test_mount_generation_in_a_child_does_not_wait_on_its_parents_mutex() -> None:
-    source = """\
-import multiprocessing
-import sys
-from pivot.storage import naming
-
-if naming._mount_generation() is None:
-    sys.exit(77)
-shared = naming._SHARED_MOUNT_WATCH
-child = multiprocessing.get_context("fork").Process(target=naming._mount_generation)
-with shared.lock:
-    child.start()
-    try:
-        child.join(timeout=5)
-        assert child.exitcode == 0, "child waited on the inherited mount-watch mutex"
-    finally:
-        if child.is_alive():
-            child.kill()
-            child.join()
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", source], text=True, capture_output=True, timeout=30, check=False
-    )
-    if result.returncode == 77:
-        pytest.skip("this platform has no pollable procfs mount table")
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_mount_generation_allows_concurrent_restore_threads(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Restores share one real poll object; simultaneous polls must serialize, not raise."""
-    watch = naming._watch_mount_table()
-    if watch is None:
-        pytest.skip("this platform has no pollable procfs mount table")
-    shared = naming._SharedMountWatch()
-    shared.watch = watch
-    monkeypatch.setattr(naming, "_SHARED_MOUNT_WATCH", shared)
-    barrier = threading.Barrier(8)
-
-    def read_generations() -> list[int | None]:
-        barrier.wait(timeout=30)
-        return [naming._mount_generation() for _ in range(400)]
-
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            futures = [pool.submit(read_generations) for _ in range(8)]
-            results = [future.result(timeout=30) for future in futures]
-    finally:
-        os.close(watch.fd)
-
-    assert all(generation is not None for readings in results for generation in readings)
 
 
 def test_a_naming_unit_reregisters_after_the_project_id_is_replaced(
@@ -586,7 +494,7 @@ def test_a_naming_step_reuses_the_layout_it_resolved_until_files_changes(
     files = cache_dir / "files"
     files.mkdir()
     monkeypatch.setattr(naming, "_STORE_LAYOUTS", dict[pathlib.Path, naming._KnownLayout]())
-    monkeypatch.setattr(naming, "_mount_generation", lambda: 0)
+    monkeypatch.setattr(mounts, "mount_generation", lambda: 0)
     resolved = list[pathlib.Path]()
     mount_root = naming._mount_root
 

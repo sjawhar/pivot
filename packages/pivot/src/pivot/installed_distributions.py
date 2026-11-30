@@ -647,6 +647,39 @@ def distribution_keys(
         return _snapshot_of(path, pivot_dirs).keys_for(modules)
 
 
+def install_key_values(
+    name: str, path: Sequence[str], pivot_dirs: Collection[str]
+) -> list[str | None]:
+    """For each install of the distribution whose PEP 503 name is `name` that lies in a library
+    location on `path` (`in_library_location`), in the order `path` finds them: the value of its
+    `dist:<name>` key when a stage reaches that install alone, or None when Pivot gives that
+    install no key, as `decide` rules: pivot's own distribution (one that owns a directory in
+    `pivot_dirs`, pivot's own resolved package directories), a form it does not key, or no
+    RECORD it can read. Read from disk at each call, apart from the snapshot `distribution_keys`
+    keeps."""
+    name = _normalize(name)
+    scan = _scan(path)
+    real_dirs = {site_dir: site_dir for site_dir in scan.site_dirs}
+    values = list[str | None]()
+    for installed in scan.installed:
+        if installed.name != name or not in_library_location(pathlib.PurePath(installed.site_dir)):
+            continue
+        paths = (
+            _read_record(installed).paths if installed.classification.form in _KEYED_FORMS else None
+        )
+        if paths is None:
+            values.append(None)
+            continue
+        files = list(_resolved(installed, paths, real_dirs))
+        if not frozenset(pivot_dirs).isdisjoint(
+            _owned_directories(installed.site_dir, paths, files)
+        ):
+            values.append(None)
+            continue
+        values.append(key_value([_install_digest(installed, paths)]))
+    return values
+
+
 def listed_by_editable(file: str, path: Sequence[str], pivot_dirs: Collection[str]) -> bool:
     """Whether the RECORD of an editable distribution (`InstallForm.EDITABLE`) in the site
     directory of `file`, an absolute path whose directory is resolved and whose last name is not,
@@ -793,11 +826,7 @@ class _Snapshot:
         if installed.dist_info not in self._digests:
             paths = self._record(installed).paths
             assert paths is not None, "decide keys only a distribution with a RECORD"
-            files = hashed_files(paths, os.path.basename(installed.dist_info))
-            self._digests[installed.dist_info] = content_digest(
-                (name, _file_digest(os.path.join(installed.site_dir, relative)))
-                for name, relative in files
-            )
+            self._digests[installed.dist_info] = _install_digest(installed, paths)
         return self._digests[installed.dist_info]
 
     def _unlisted(self, name: str, module: ReachedModule, index: _Index) -> tuple[str, ...]:
@@ -988,11 +1017,10 @@ def _build_index(
             if not _projects_own(entry):
                 recordless.setdefault(entry.site_dir, []).append(dist_info)
             continue
-        directories = set[str]()
-        for file in _resolved(entry, paths, real_dirs):
+        files = list(_resolved(entry, paths, real_dirs))
+        for file in files:
             file_owners.setdefault(file, set()).add(dist_info)
-            directories.update(_ancestors(file))
-        directories.update(_listed_directories(entry.site_dir, paths))
+        directories = _owned_directories(entry.site_dir, paths, files)
         for directory in directories:
             directory_owners.setdefault(directory, set()).add(dist_info)
         if not pivot_dirs.isdisjoint(directories):
@@ -1097,6 +1125,15 @@ def _read_record(installed: Installed) -> Record:
     return record_paths(_read(os.path.join(installed.dist_info, "RECORD")))
 
 
+def _install_digest(installed: Installed, paths: Iterable[str]) -> str:
+    """The `content_digest` of the files of `installed` that its key hashes, its RECORD listing
+    `paths`, each read from disk."""
+    files = hashed_files(paths, os.path.basename(installed.dist_info))
+    return content_digest(
+        (name, _file_digest(os.path.join(installed.site_dir, relative))) for name, relative in files
+    )
+
+
 def _resolved(
     installed: Installed, paths: Iterable[str], real_dirs: dict[str, str]
 ) -> Iterator[str]:
@@ -1190,6 +1227,15 @@ def _ancestors(path: str) -> Iterator[str]:
     while parent != path:
         yield parent
         path, parent = parent, os.path.dirname(parent)
+
+
+def _owned_directories(site_dir: str, paths: Iterable[str], files: Iterable[str]) -> set[str]:
+    """The directories a distribution with a RECORD in `site_dir` owns: each above a file its
+    RECORD lists, resolved (`files`, `_resolved` of `paths`), and each above a path it lists
+    inside `site_dir`, named as the RECORD names it (`_listed_directories`)."""
+    directories = {directory for file in files for directory in _ancestors(file)}
+    directories.update(_listed_directories(site_dir, paths))
+    return directories
 
 
 def _listed_directories(site_dir: str, paths: Iterable[str]) -> Iterator[str]:

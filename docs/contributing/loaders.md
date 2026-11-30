@@ -65,10 +65,15 @@ class Loader[W, R = W](Writer[W], Reader[R], ABC):
 
 ### Step 2: Define the Loader Class
 
-Create a frozen dataclass that extends the appropriate base class:
+Create a frozen dataclass that extends the appropriate base class. In your own module, import
+pandas as usual. A loader added to `src/pivot/loaders.py` itself uses that module's `pandas` and
+`numpy` globals, which import at their first use, and names table types as strings in its class
+statement (`Loader["pandas.DataFrame"]`): every command imports `pivot.loaders`, so a read of
+`pandas.` when the class is defined would import pandas for all of them
+(`docs/contributing/style.md`).
 
 ```python
-# src/pivot/loaders.py (or your own module)
+# your own module
 import dataclasses
 import pathlib
 
