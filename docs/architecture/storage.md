@@ -31,11 +31,14 @@ A file-hash key costs no system call to build; the stat in its value decides whe
 hash still applies, so a link re-pointed at another file no longer matches. Generation keys use
 the artifact identity, so they stay the same wherever an output's path points.
 
-A `nocommit:` record holds a `--no-commit` run's code manifest, output hashes and `reads`, for
-`pivot commit`, and the `*.pvt` members Pivot wrote (`pvt_members`). Each writer replaces only its
-own keys, in one write transaction; a run replaces all three of its keys, so an earlier run's
-`reads` never stays beside a later run's outputs. The reader validates each key on its own and
-drops only a malformed one. Only a written lock removes the record
+A `nocommit:` record holds a `--no-commit` run's code manifest, the inputs it read (dependency
+hashes and params), its output hashes and paths and its `reads`, for `pivot commit`, and the
+`*.pvt` members Pivot wrote (`pvt_members`). Each writer replaces only its own keys, in one write
+transaction; a run replaces all of its keys, so an earlier run's `reads` never stays beside a
+later run's outputs. A `--no-commit` run of an older Pivot replaces only the keys it knows, so it
+leaves the inputs of this Pivot's earlier run beside its own outputs: after switching versions,
+run the stage again with this Pivot before `pivot commit`. The reader validates each key on its
+own and drops only a malformed one. Only a written lock removes the record
 (`DeferredWrites.clear_no_commit_record`).
 
 A write waits for `StateDB._write_transaction` up to the StateDB's `write_timeout` (30 s by

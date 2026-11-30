@@ -166,7 +166,11 @@ and a thread native code starts outside `_thread`:
 - `pivot repro --no-commit` followed by `pivot commit` of outputs edited by
   hand after that run: `pivot commit` records them against the static
   fingerprint, the "trust me" path. Outputs the run wrote, unchanged since, are
-  recorded with the manifest the run recorded, the mark included;
+  recorded with the manifest the run recorded, the mark included, or refused
+  when an input or a param of that run changed since (or the run recorded no
+  inputs), unless the stage's lock already records those outputs with the
+  current inputs: then the lock's code is kept, with the run's mark when it is
+  the same code;
 - a result cached by an earlier Pivot version: if its static fingerprint is
   unchanged, it may be reused, from its lock, which Pivot reads as it is, or
   from its run-cache entry, which Pivot finds under the key that version filed
@@ -481,11 +485,13 @@ unchanged; Pivot then catches it only by the file's cached bytecode.
 
 Under `pivot repro --no-commit` no lock is written. The run records, for
 `pivot commit`, the manifest each stage's lock would have held, warnings' marks
-included, and the outputs it wrote. `pivot commit` writes that manifest when the
-outputs on disk are still those, so a stage that ran loaded or edited code
-reruns on the next run, as it would without `--no-commit`. Outputs edited by
-hand since that run are recorded against the code on disk now, the "trust me"
-path.
+included, the inputs it read and the outputs it wrote. `pivot commit` writes
+that manifest when the outputs on disk are still those, so a stage that ran
+loaded or edited code reruns on the next run, as it would without
+`--no-commit`; when an input or a param changed since that run (and the stage's
+lock does not already record those outputs with the current inputs), it refuses
+the stage instead. Outputs edited by hand since that run are recorded against
+the code on disk now, the "trust me" path.
 
 ### Same Module in the Worker
 

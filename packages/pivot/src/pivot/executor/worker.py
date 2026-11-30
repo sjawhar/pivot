@@ -1323,15 +1323,31 @@ def _execute_stage(
                             )
                             if run_cache_skip is not None:
                                 if no_commit:
-                                    # Nothing is committed; the coordinator saves only the file
-                                    # hashes, the dependencies read and the outputs restored.
-                                    return _make_result(
-                                        StageStatus.CACHED,
-                                        "unchanged (run cache)",
-                                        ring_buffer,
+                                    # Nothing is committed. The coordinator keeps the record of
+                                    # the outputs restored and the inputs that chose them, which
+                                    # `pivot commit` records while those inputs are current, and
+                                    # saves the file hashes of the dependencies read and the
+                                    # outputs restored.
+                                    return StageResult(
+                                        status=StageStatus.CACHED,
+                                        reason="unchanged (run cache)",
                                         input_hash=input_hash,
-                                        file_hash_entries=file_hash_entries
-                                        + run_cache_skip["file_hash_entries"],
+                                        output_lines=ring_buffer.snapshot(),
+                                        metrics=metrics.get_entries(),
+                                        deferred_writes=DeferredWrites(
+                                            file_hash_entries=file_hash_entries
+                                            + run_cache_skip["file_hash_entries"],
+                                            no_commit_record=_no_commit_run(
+                                                stage_outs,
+                                                store,
+                                                project_root,
+                                                code_manifest=current_fingerprint,
+                                                dep_hashes=dep_hashes,
+                                                params=current_params,
+                                                output_hashes=run_cache_skip["output_hashes"],
+                                                read_hashes=run_cache_skip["reads"],
+                                            ),
+                                        ),
                                     )
                                 new_lock_data = LockData(
                                     code_manifest=current_fingerprint,
@@ -1468,29 +1484,24 @@ def _execute_stage(
                     )
                     file_hash_entries.extend(cache.deferred_file_hash_entries(read))
                 # Under --no-commit, write no lock, cache object, generation or run-cache
-                # entry. Leave the record of what ran, which `pivot commit` writes if the outputs
-                # are still these, and hand file-hash cache entries to the coordinator for its
-                # best-effort save. The same record already lists the `*.pvt` members this run
-                # wrote: each was recorded before it was written, and the record stays until a
-                # lock is written.
+                # entry. Leave the record of what ran on which inputs, which `pivot commit` writes
+                # if the outputs are still these and the inputs have not changed, and hand
+                # file-hash cache entries to the coordinator for its best-effort save. The same
+                # record already lists the `*.pvt` members this run wrote: each was recorded
+                # before it was written, and the record stays until a lock is written.
                 if no_commit:
-                    no_commit_record = NoCommitRun(
-                        code_manifest=lock_manifest,
-                        output_hashes={
-                            key: hash_info["hash"]
-                            for key, hash_info in sorted(output_hashes.items())
-                        },
-                        output_paths={
-                            types.identity_key(identity): path
-                            for identity, path in lock_output_paths(
-                                stage_outs, store, project_root
-                            ).items()
-                        },
-                    )
-                    if read_hashes:
-                        no_commit_record["reads"] = read_hashes
                     no_commit_writes = DeferredWrites(
-                        file_hash_entries=file_hash_entries, no_commit_record=no_commit_record
+                        file_hash_entries=file_hash_entries,
+                        no_commit_record=_no_commit_run(
+                            stage_outs,
+                            store,
+                            project_root,
+                            code_manifest=lock_manifest,
+                            dep_hashes=dep_hashes,
+                            params=current_params,
+                            output_hashes=output_hashes,
+                            read_hashes=read_hashes,
+                        ),
                     )
                     if fetched:
                         no_commit_writes["remote_hashes"] = fetched
@@ -2017,6 +2028,36 @@ def lock_output_paths(
     return {
         ref.identity: store.resolve_display_path(ref).relative_to(root).as_posix() for ref in outs
     }
+
+
+def _no_commit_run(
+    stage_outs: list[types.ArtifactRef],
+    store: store_mod.Store,
+    project_root: pathlib.Path,
+    *,
+    code_manifest: dict[str, str],
+    dep_hashes: Mapping[str, HashInfo],
+    params: dict[str, Any],
+    output_hashes: Mapping[str, HashInfo],
+    read_hashes: list[str],
+) -> NoCommitRun:
+    """The `nocommit:` record of a `--no-commit` run: the manifest its lock would have held, the
+    inputs it read (``dep_hashes`` by identity key, and ``params``), the outputs it wrote or
+    restored from the run cache (``output_hashes`` by identity key) with their paths, and the
+    objects it read by hash."""
+    record = NoCommitRun(
+        code_manifest=code_manifest,
+        dep_hashes={key: hash_info["hash"] for key, hash_info in sorted(dep_hashes.items())},
+        params=params,
+        output_hashes={key: hash_info["hash"] for key, hash_info in sorted(output_hashes.items())},
+        output_paths={
+            types.identity_key(identity): path
+            for identity, path in lock_output_paths(stage_outs, store, project_root).items()
+        },
+    )
+    if read_hashes:
+        record["reads"] = read_hashes
+    return record
 
 
 def _set_deterministic_seeds() -> None:

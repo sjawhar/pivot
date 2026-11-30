@@ -53,6 +53,7 @@ from pivot.types import (
     FileHash,
     LockData,
     LogMessage,
+    NoCommitRun,
     OutputMessage,
     OutputMessageKind,
     StageResult,
@@ -686,12 +687,14 @@ def test_a_skipped_stage_restoring_its_output_registers_in_the_cache_it_restores
     )
 
 
-def test_uncommitted_run_cache_restore_hands_back_only_its_file_hashes(
+def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
-    """Under `--no-commit` a run-cache restore commits nothing, but the hashes of the
-    dependency it read and the output it restored go back to the coordinator to save: a hash
-    entry is a cache its stat check validates, not part of the commit."""
+    """Under `--no-commit` a run-cache restore commits nothing. It hands the coordinator the
+    `nocommit:` record of the outputs it restored and the inputs that chose them, which `pivot
+    commit` records while those inputs are current, and the hashes of the dependency it read and
+    the output it restored, to save: a hash entry is a cache its stat check validates, not part of
+    the commit."""
     raw = project / "raw.txt"
     commit = _stage_info(_upper, project, worker_env, no_commit=False)
     for content in ("v1", "v2"):
@@ -699,18 +702,27 @@ def test_uncommitted_run_cache_restore_hands_back_only_its_file_hashes(
         assert _run_and_apply(commit, worker_env, output_queue)["status"] == StageStatus.RAN
 
     raw.write_text("v1")
-    result = worker.execute_stage(
-        _STAGE, _stage_info(_upper, project, worker_env), worker_env, output_queue
-    )
+    info = _stage_info(_upper, project, worker_env)
+    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
 
     assert (result["status"], result["reason"]) == (StageStatus.CACHED, "unchanged (run cache)")
     assert "deferred_writes" in result
     deferred = result["deferred_writes"]
-    assert list(deferred) == ["file_hash_entries"], "A --no-commit restore commits nothing"
+    assert set(deferred) == {"file_hash_entries", "no_commit_record"}, (
+        "A --no-commit restore commits nothing"
+    )
     assert "file_hash_entries" in deferred
     output = _output_path(project)
     hashed = {pathlib.Path(entry[0]).name: entry[5] for entry in deferred["file_hash_entries"]}
     assert hashed == {raw.name: cache.hash_file(raw)[0], output.name: cache.hash_file(output)[0]}
+    assert "no_commit_record" in deferred
+    assert deferred["no_commit_record"] == NoCommitRun(
+        code_manifest=info["fingerprint"],
+        dep_hashes={"raw": cache.hash_file(raw)[0]},
+        params={},
+        output_hashes={_STAGE: cache.hash_file(output)[0]},
+        output_paths={_STAGE: f"data/{_STAGE}.txt"},
+    )
 
 
 def test_unsafe_stage_never_restores_an_existing_run_cache_entry(

@@ -570,8 +570,12 @@ $ pivot commit demo/train
 
 Outputs a `pivot repro --no-commit` run wrote, unchanged since, are recorded
 against the code that run ran, so a code edit made during or after it still
-reruns the stage. Other outputs (edited by hand, or written another way) are
-recorded against the code on disk now.
+reruns the stage. They came from the inputs that run read, so when an input or
+a param has changed since, `pivot commit` refuses the stage, naming what
+changed, and records nothing for it: run it again. (A stage whose lock already
+records those outputs with the current inputs is committed as it is.) Other
+outputs (edited by hand, or written another way) are recorded against the code
+on disk now.
 
 ### `pivot gc`
 
