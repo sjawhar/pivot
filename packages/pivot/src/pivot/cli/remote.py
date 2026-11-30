@@ -16,7 +16,7 @@ from pivot.remote import sync as transfer
 from pivot.storage import state, track
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable
 
     from pivot.expansion import Expansion
     from pivot.registry import MapTemplate, PipelineLike
@@ -141,27 +141,6 @@ def _refuse_mapped_targets(mapped: dict[str, tuple[str, str | None]], result: Ex
         raise click.ClickException("; ".join(refusals))
 
 
-def _expand_fetching_listings(
-    templates: Iterable[str], fetch_listings: _ListingFetch | None
-) -> tuple[Expansion, frozenset[str], list[str]]:
-    """Expand the mapped stages (``Pipeline.map``) of the Pipeline in context whose producer is
-    current (``cli_helpers.expand_mapped_stages``), after ``fetch_listings`` got the listings
-    this clone lacks of the directories that ``templates`` are mapped over, no other. A fetch
-    or pull downloads them into the cache, a dry run reads them into a temporary directory.
-    Returns the expansion, the hashes downloaded, and why each listing missing was not had."""
-    result, _ = cli_helpers.expand_mapped_stages()
-    records = {
-        result["listings"][name]["hash"]: result["listings"][name]
-        for name in templates
-        if name in result["listings"]
-    }
-    if not records or fetch_listings is None:
-        return result, frozenset(), []
-    fetched, downloaded, errors = fetch_listings(records)
-    result, _ = cli_helpers.expand_mapped_stages(fetched=fetched)
-    return result, downloaded, errors
-
-
 def _expand_mapped_targets(
     targets: tuple[str, ...],
     pipeline: PipelineLike | None,
@@ -175,8 +154,9 @@ def _expand_mapped_targets(
 
     ``fetch_listings`` gets the listings this clone lacks of the directories that the targets'
     mapped stages are mapped over: the mapped stages the targets name (``_mapped_targets``) and
-    those these are mapped over (``cli_helpers.templates_and_upstream``), no other
-    (``_expand_fetching_listings``). Returns the targets and the hashes downloaded, which the
+    those these are mapped over (``cli_helpers.templates_and_upstream``), no other. A fetch or
+    pull downloads them into the cache, a dry run reads them into a temporary directory; then
+    the mapped stages expand again. Returns the targets and the hashes downloaded, which the
     transfer that follows counts (``transfer.pull``'s ``prefetched``).
 
     Raises:
@@ -186,22 +166,31 @@ def _expand_mapped_targets(
     """
     if not targets or pipeline is None:
         return targets, frozenset()
+    result, _ = cli_helpers.expand_mapped_stages()
     mapped = _mapped_targets(targets, pipeline)
     needed = cli_helpers.templates_and_upstream(
         dict.fromkeys(template for template, _ in mapped.values()), pipeline
     )
-    result, downloaded, errors = _expand_fetching_listings(needed, fetch_listings)
-    unfetched = sorted(name for name in needed if name in result["listings"])
-    if unfetched and fetch_listings is not None:
-        cli_helpers.print_transfer_errors(errors)
-        raise click.ClickException(
-            "; ".join(
-                f"'{name}' cannot expand: the listing of "
-                + f"'{types.identity_key(pipeline.get_template(name)['source'])}' "
-                + f"({result['listings'][name]['hash']}) could not be fetched from the remote"
-                for name in unfetched
+    records = {
+        result["listings"][name]["hash"]: result["listings"][name]
+        for name in needed
+        if name in result["listings"]
+    }
+    downloaded = frozenset[str]()
+    if records and fetch_listings is not None:
+        fetched, downloaded, errors = fetch_listings(records)
+        result, _ = cli_helpers.expand_mapped_stages(fetched=fetched)
+        unfetched = sorted(name for name in needed if name in result["listings"])
+        if unfetched:
+            cli_helpers.print_transfer_errors(errors)
+            raise click.ClickException(
+                "; ".join(
+                    f"'{name}' cannot expand: the listing of "
+                    + f"'{types.identity_key(pipeline.get_template(name)['source'])}' "
+                    + f"({result['listings'][name]['hash']}) could not be fetched from the remote"
+                    for name in unfetched
+                )
             )
-        )
     _refuse_mapped_targets(mapped, result)
     return cli_helpers.require_expanded_targets(targets, result), downloaded
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import enum
 import importlib
-import pathlib
 import sys
 from typing import TYPE_CHECKING, Any, cast, override
 
@@ -10,6 +9,7 @@ import click
 from tqdm.asyncio import tqdm as async_tqdm
 
 if TYPE_CHECKING:
+    import pathlib
     from collections.abc import Collection, Iterable, Mapping
 
     from networkx import DiGraph
@@ -450,34 +450,19 @@ def own_member_skip(cache_dir: pathlib.Path) -> track.PvtSkip:
 
 
 def restorable_tracked_files(cache_dir: pathlib.Path) -> dict[str, track.PvtData]:
-    """The tracked paths the workspace lacks whose objects the cache at ``cache_dir`` (the cache
-    object root) holds, with their ``.pvt`` data, in the discovery ``own_member_skip`` applies: a
-    file's object, or a directory's listing and every file object it names. A checkout with no
-    targets restores them before any stage reads them, so its expansion of the mapped stages
-    (``expand_mapped_stages``'s ``restorable``) counts them as present at their recorded hash."""
-    from pivot.storage import cache as cache_mod
-    from pivot.storage import track as track_mod
+    """The tracked paths the workspace lacks that a restore brings back, with their ``.pvt``
+    data, in the discovery ``own_member_skip`` applies (``cache_dir`` is the cache object
+    root). The rule is the run's own, the one a ``--checkout-missing`` dry run asks for
+    (``executor.core.find_missing_tracked_files``'s ``restorable``): the cache holds every
+    object the restore links, this user can read them, and nothing at the path blocks it. A
+    checkout with no targets restores them before any stage reads them, so its expansion of
+    the mapped stages (``expand_mapped_stages``'s ``restorable``) counts them as present at
+    their recorded hash."""
+    from pivot.executor import core as executor_core
 
-    def _cached(path: str, data: track.PvtData) -> bool:
-        if "nfiles" not in data:
-            return cache_mod.resolve_cache_object_path(cache_dir, data["hash"]) is not None
-        try:
-            members = track_mod.tracked_members(pathlib.Path(path), data, cache_dir)
-        except (exceptions.ListingMissingError, exceptions.CorruptListingError):
-            return False
-        return all(
-            cache_mod.resolve_cache_object_path(cache_dir, entry["hash"]) is not None
-            for entry in members["files"]
-        )
-
-    tracked = track_mod.discover_pvt_files(
-        project.get_project_root(), skip=own_member_skip(cache_dir)
-    )
-    return {
-        path: data
-        for path, data in tracked.items()
-        if not pathlib.Path(path).exists() and _cached(path, data)
-    }
+    return executor_core.find_missing_tracked_files(
+        project.get_project_root(), skip=own_member_skip(cache_dir), checkout_missing=True
+    ).restorable
 
 
 def _json_default(obj: Any) -> Any:  # noqa: ANN401 - json.dumps default requires Any

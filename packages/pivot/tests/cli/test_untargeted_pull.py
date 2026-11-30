@@ -185,6 +185,51 @@ def test_untargeted_transfer_downloads_only_the_objects_the_checkout_references(
     assert "2 transferred, 0 skipped, 0 failed" in out, out
 
 
+def test_untargeted_pull_goes_on_in_a_repository_whose_format_it_cannot_read(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """git reads a repository that declares `extensions.partialClone`; the reader pivot uses
+    for git history does not. A pull with no targets says so, fetches what the `.pvt` files
+    and the locks on disk reference, and restores them; only what git HEAD's locks record is
+    left out."""
+    clone, source = _helper_source(tmp_path, moto_services["s3"])
+    _ok(
+        helpers.run_cli(clone, source["home"], "git", "config", "extensions.partialClone", "origin")
+    )
+    _ok(
+        helpers.run_cli(clone, source["home"], "git", "config", "core.repositoryformatversion", "1")
+    )
+
+    proc = helpers.run_pivot(clone, source["home"], "pull", extra_env=source["env"])
+    out = proc.stdout + proc.stderr
+
+    assert proc.returncode == 0, out
+    assert "partialClone" in out, out
+    assert _helper_cache_objects(clone) == source["referenced"], out
+    assert (clone / _NOTES).read_text() == "notes v2\n", out
+
+
+def test_untargeted_pull_ignores_an_entry_named_like_a_lock_that_is_not_one(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """A directory named `deps.lock` (what pivot writes for a pipeline of that name), a copy
+    named `p copy.lock` and an editor's `.#shout.lock` sit in the stages directory. None names
+    a stage, so the pull passes over them and fetches what the real locks reference."""
+    clone, source = _helper_source(tmp_path, moto_services["s3"])
+    stages = clone / ".pivot" / "stages"
+    (stages / "deps.lock").mkdir()
+    (stages / "deps.lock" / "build.lock").write_text("schema_version: 2\n")
+    (stages / "p" / "shout copy.lock").write_text((stages / "p" / "shout.lock").read_text())
+    (stages / "p" / ".#shout.lock").symlink_to("nowhere:1234")
+
+    proc = helpers.run_pivot(clone, source["home"], "pull", extra_env=source["env"])
+    out = proc.stdout + proc.stderr
+
+    assert proc.returncode == 0, out
+    assert _helper_cache_objects(clone) == source["referenced"], out
+    assert "2 transferred, 0 skipped, 0 failed" in out, out
+
+
 @pytest.mark.parametrize("command", ["pull", "fetch"])
 def test_untargeted_dry_run_counts_only_the_referenced_objects(
     tmp_path: pathlib.Path, moto_services: dict[str, str], command: str

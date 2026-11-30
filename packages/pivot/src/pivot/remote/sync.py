@@ -757,15 +757,14 @@ def push_dry_run(
 
 def _locked_stage_names(stages_dir: pathlib.Path) -> set[str]:
     """The stage of each lock file under ``stages_dir`` and its legacy counterpart
-    (``state_dir_mod.other_stages_dir_for``), an instance of a mapped stage included, by its
-    path there; ``lock.StageLock`` reads each from ``stages_dir``, the legacy one beside it."""
+    (``state_dir_mod.other_stages_dir_for``), an instance of a mapped stage included
+    (``lock.stage_lock_files``, which leaves out an entry that is no lock file or whose name
+    cannot name a stage); ``lock.StageLock`` reads each from ``stages_dir``, the legacy one
+    beside it."""
     names = set[str]()
     for scanned_dir in (stages_dir, state_dir_mod.other_stages_dir_for(stages_dir)):
-        if scanned_dir is not None and scanned_dir.is_dir():
-            names.update(
-                lock_file.relative_to(scanned_dir).with_suffix("").as_posix()
-                for lock_file in scanned_dir.rglob("*.lock")
-            )
+        if scanned_dir is not None:
+            names.update(lock.stage_lock_files(scanned_dir))
     return names
 
 
@@ -783,12 +782,14 @@ def _pull_hashes(
     ``unlisted``, and to ``unstored`` a listing it would store).
 
     With no targets, what is committed on disk, read without loading or expanding a pipeline:
-    the outputs and ``reads`` of every lock file in the stages directory of ``state_dir`` and of
-    each stage of ``all_stages`` (an instance of a mapped stage, and a stage the pipeline no
-    longer has, included), the path every ``.pvt`` file tracks (a stage's own member of its
-    output left out, as ``pivot checkout`` leaves it), and the outputs those stages' locks
-    record at git HEAD (``_head_output_blobs``). A metric, which git tracks, is named too and
-    is on no remote. An object on the remote that none of these names is not fetched.
+    the outputs and ``reads`` of every lock file in the stages directory of ``state_dir`` and
+    its legacy counterpart (an instance of a mapped stage, and a stage the pipeline no longer
+    has, included; every stage of a project keeps its lock there, since ``discovery`` refuses a
+    stage whose own ``state_dir`` is not the project's), the path every ``.pvt`` file tracks (a
+    stage's own member of its output left out, as ``pivot checkout`` leaves it), and the
+    outputs those stages' locks record at git HEAD
+    (``_head_output_blobs``). A metric, which git tracks, is named too and is on no remote. An
+    object on the remote that none of these names is not fetched.
 
     Raises:
         UnknownTargetError: A target is not a stage, stage output or tracked path.
@@ -804,30 +805,33 @@ def _pull_hashes(
             unstored=unstored,
         )
     files_dir = cache_dir / "files"
-    stages_dirs = {lock.get_stages_dir(state_dir)} | {
-        lock.get_stages_dir(registry.get_stage_state_dir(info, state_dir))
-        for info in (all_stages or {}).values()
-    }
+    stages_dir = lock.get_stages_dir(state_dir)
     hashes = set[str]()
     locked = set[str]()
-    for stages_dir in sorted(stages_dirs):
-        for stage_name in sorted(_locked_stage_names(stages_dir)):
-            lock_data = lock.StageLock(stage_name, stages_dir).read(cache_dir=files_dir)
-            if lock_data is None:
-                continue
-            locked.add(stage_name)
-            for identity, out_hash in lock_data["output_hashes"].items():
-                hashes |= _output_blobs(
-                    out_hash,
-                    stages_dir,
-                    identity,
-                    files_dir,
-                    lock_data,
-                    unlisted=unlisted,
-                    unstored=unstored,
-                )
-            if "reads" in lock_data:
-                hashes.update(lock_data["reads"])
+    for stage_name in sorted(_locked_stage_names(stages_dir)):
+        # A dry run (``unstored``) writes nothing: it does not store in the cache the listings
+        # an older pivot's lock holds inline, and names that directory's listing object alone.
+        # The warning that the next lock write uses this format belongs to the command that
+        # writes it; this walk reads a lock only to collect its hashes, and reads the lock of a
+        # stage the pipeline no longer has, which is never written again.
+        lock_data = lock.StageLock(stage_name, stages_dir).read(
+            cache_dir=None if unstored is not None else files_dir, warn_old_format=False
+        )
+        if lock_data is None:
+            continue
+        locked.add(stage_name)
+        for identity, out_hash in lock_data["output_hashes"].items():
+            hashes |= _output_blobs(
+                out_hash,
+                stages_dir,
+                identity,
+                files_dir,
+                lock_data,
+                unlisted=unlisted,
+                unstored=unstored,
+            )
+        if "reads" in lock_data:
+            hashes.update(lock_data["reads"])
     proj_root = project.get_project_root()
     skip = member_skip.own_member_skip(proj_root, all_stages or {}, state_dir, files_dir)
     for data_path, pvt_data in track.discover_pvt_files(proj_root, skip=skip).items():
@@ -849,16 +853,19 @@ def _head_output_blobs(
     lacks HEAD's content: an untargeted fetch or pull gets it. A directory's listing is read
     from the lock itself (an older pivot's) or the cache, else its object is named alone and
     added to ``unlisted``, for the pull to fetch its files next. Without a lock at HEAD (no
-    commit yet, a state directory outside the project) this names nothing.
+    commit yet) this names nothing, and where the git history cannot be read (a state
+    directory outside the project, a repository format this reader does not know) it warns and
+    names nothing, leaving the rest of the transfer as it is.
 
-    ``show.common`` is imported here, not at module level: it reads a lock as a table to show,
-    so it loads ``tabulate``, which every command that imports this module would otherwise
-    pay for at startup, a pull or not."""
+    ``show.common`` is imported here, not at module level: it loads the whole ``show`` package,
+    and so pandas, which every command that imports this module would otherwise pay for at
+    startup, a pull or not."""
     from pivot.show import common as show_common
 
     try:
         committed_locks = show_common.read_lock_files_from_head(stage_names)
-    except exceptions.ConfigError:
+    except exceptions.ConfigError as e:
+        logger.warning("Not fetching what git HEAD's locks record: %s", e)
         return set()
     blobs = set[str]()
     for committed in committed_locks.values():

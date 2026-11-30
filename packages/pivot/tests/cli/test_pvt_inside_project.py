@@ -111,11 +111,18 @@ def _empty_local_cache(root: pathlib.Path) -> None:
             os.unlink(os.path.join(directory, name))
 
 
+_KEPT = "kept.csv"
+
+
 def _cached_hash(root: pathlib.Path, content: str, env: dict[str, str] | None = None) -> str:
     """Put ``content`` in the cache through `pivot track` and return its hash.
 
-    With ``env`` the content is pushed to the project's remote while its sidecar still exists,
-    and the local cache is emptied: a later pull fetches it from the remote.
+    With ``env`` the content is pushed to the project's remote and the local cache is emptied,
+    so a later pull has to fetch it. A second sidecar, ``kept.csv.pvt``, is left tracking the
+    same content inside the project, with its data file removed: the pull fetches that object
+    and restores ``kept.csv``, so the object is in the cache when the checkout that follows
+    reads the hand-written sidecar. Without it the cache would hold nothing the restore could
+    write, and "nothing was written outside the project" would hold whatever the restore did.
     """
     seed = root / "seed.csv"
     seed.write_text(content)
@@ -123,7 +130,11 @@ def _cached_hash(root: pathlib.Path, content: str, env: dict[str, str] | None = 
     sidecar = root / "seed.csv.pvt"
     pvt_data = yaml.safe_load(sidecar.read_text())
     if env is not None:
+        kept = root / _KEPT
+        kept.write_text(content)
+        _ok(_pivot(root, "track", _KEPT))
         _ok(_pivot(root, "push", env=env))
+        kept.unlink()
     seed.unlink()
     sidecar.unlink()
     if env is not None:
@@ -287,8 +298,9 @@ def test_pull_writes_nothing_outside_the_project_through_a_symlinked_directory(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """`pull` fetches what checkout restores, then checks out: a .pvt that checkout leaves out
-    because its path leads outside the project names nothing to fetch, and nothing is written
-    there."""
+    because its path leads outside the project names nothing of its own to fetch, and nothing
+    is written there, although the pull fetched that content for the tracked file inside the
+    project and restored it."""
     root = _project(tmp_path / "project", {"pipeline.py": _PIPELINE})
     env = _s3_remote(root, moto_services["s3"])
     outside = _escape_link(tmp_path, root, env)
@@ -297,7 +309,8 @@ def test_pull_writes_nothing_outside_the_project_through_a_symlinked_directory(
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 0, out
-    assert "0 transferred, 0 skipped, 0 failed" in out, "the skipped .pvt names nothing to fetch"
+    assert "1 transferred, 0 skipped, 0 failed" in out, "the tracked file inside is fetched"
+    assert (root / _KEPT).read_text() == "seed\n", "the content a restore could write is here"
     assert "Skipping x.pvt" in out, out
     assert "outside the project root" in out, out
     assert _names(outside.iterdir()) == [], _names(outside.iterdir())
@@ -317,6 +330,7 @@ def test_pull_force_keeps_a_file_outside_the_project_unchanged(
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 0, out
+    assert (root / _KEPT).read_text() == "seed\n", "the content a restore could write is here"
     assert "Skipping x.pvt" in out, out
     assert victim.read_text() == "VICTIM\n"
 
@@ -333,6 +347,7 @@ def test_pull_force_keeps_the_project_when_a_pvt_names_no_file(
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 0, out
+    assert (root / _KEPT).read_text() == "seed\n", "the content a restore could write is here"
     assert "Skipping dot.pvt" in out, out
     assert "names no file" in out, out
     assert root.is_dir(), "the project is still a directory"
