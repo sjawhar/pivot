@@ -473,7 +473,9 @@ def _remove_orphan(template: registry.MapTemplate, instance: str, map_run: _MapR
     stage_lock = lock.StageLock(instance, lock.get_stages_dir(state_dir))
 
     def read_records() -> tuple[LockData | None, dict[pathlib.Path, types.NoCommitRecord]]:
-        lock_data = stage_lock.read(cache_dir=files_dir, warn_old_format=False)
+        lock_data = stage_lock.read(
+            cache_dir=files_dir, warn_old_format=False, warn_newer_format=False
+        )
         records = dict[pathlib.Path, types.NoCommitRecord]()
         for directory in expansion.no_commit_record_dirs(
             template, default_state_dir=default_state_dir

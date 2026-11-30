@@ -230,6 +230,31 @@ def test_untargeted_pull_ignores_an_entry_named_like_a_lock_that_is_not_one(
     assert "2 transferred, 0 skipped, 0 failed" in out, out
 
 
+def test_untargeted_fetch_says_why_it_skips_a_lock_a_newer_pivot_wrote(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """p/shout's lock records a schema this pivot cannot read. A fetch with no targets reads it
+    as missing, so it fetches the tracked file alone; it says once that the lock was written by
+    a newer pivot and that no pull fetches what it records."""
+    clone, source = _helper_source(tmp_path, moto_services["s3"])
+    shout_lock = clone / ".pivot" / "stages" / "p" / "shout.lock"
+    text = shout_lock.read_text()
+    assert "schema_version:" in text, text
+    shout_lock.write_text(
+        "\n".join(
+            "schema_version: 999" if line.startswith("schema_version:") else line
+            for line in text.splitlines()
+        )
+        + "\n"
+    )
+
+    out = _ok(helpers.run_pivot(clone, source["home"], "fetch", extra_env=source["env"]))
+
+    assert out.count("was written by a newer pivot") == 1, out
+    assert "no pull fetches what it records" in out, out
+    assert _helper_cache_objects(clone) == {source["notes"]}, out
+
+
 @pytest.mark.parametrize("command", ["pull", "fetch"])
 def test_untargeted_dry_run_counts_only_the_referenced_objects(
     tmp_path: pathlib.Path, moto_services: dict[str, str], command: str

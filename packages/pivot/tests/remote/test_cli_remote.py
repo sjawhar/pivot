@@ -329,6 +329,9 @@ def test_untargeted_dry_run_counts_referenced_objects(
         mock_remote.list_hashes = mocker.AsyncMock(
             return_value={cached_hash, missing_hash, superseded_hash}
         )
+        # Asked object by object, the remote would answer as its listing does, so a dry run
+        # that asked instead of listing would print the same count: only the call shows it
+        mock_remote.bulk_exists = mocker.AsyncMock(return_value={missing_hash: True})
         mocker.patch.object(config_mod, "locate_cache_dir", return_value=cache_dir)
         mocker.patch.object(
             transfer,

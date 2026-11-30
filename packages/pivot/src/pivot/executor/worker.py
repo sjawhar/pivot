@@ -1152,7 +1152,9 @@ def _execute_stage(
                     )
                 with stage_io.PIVOT_IO:
                     lock_data = production_lock.read(
-                        cache_dir=store_cache_dir(store), warn_old_format=False
+                        cache_dir=store_cache_dir(store),
+                        warn_old_format=False,
+                        warn_newer_format=False,
                     )
 
                 with _open_state_db(state_dir) as state_db:

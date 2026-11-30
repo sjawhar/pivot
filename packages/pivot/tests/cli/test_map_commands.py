@@ -786,7 +786,10 @@ def test_untargeted_fetch_gets_the_instances_when_a_producer_cannot_be_fingerpri
         _stdout(helpers.run_pivot(clone, home, "status", "--remote-only", "--json", extra_env=env))
     )
     fetched = _ok(helpers.run_pivot(clone, home, "fetch", extra_env=env))
+    checkout = helpers.run_pivot(clone, home, "checkout", extra_env=env)
+    refused = checkout.stdout + checkout.stderr
 
+    assert checkout.returncode != 0 and "SCALE" in refused, refused
     # p/plan's two files and p/cut's and p/build's two outputs each; the listing is committed
     assert status["remote"]["pull_count"] == 6, status
     assert "6 transferred, 1 skipped, 0 failed" in fetched, fetched
@@ -820,6 +823,55 @@ def test_untargeted_pull_lets_a_rerun_of_an_edited_producer_reuse_the_instances(
 
     assert "6 transferred, 1 skipped, 0 failed" in pulled, pulled
     assert "1 ran, 4 cached" in rerun, rerun
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_and_checkout_warn_once_about_an_unreadable_pvt(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """A committed `junk.pvt` that does not parse is reported once by a bare `pivot pull`, and
+    once by a bare `pivot checkout`, of a pipeline with a mapped stage: each command reads the
+    project's `.pvt` files more than once (to name what to fetch, to expand the mapped stages,
+    to restore), and says each thing it skips one time."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    (root / "junk.pvt").write_text("not a pvt\n")
+    clone = _clone(root, home, tmp_path / "clone")
+
+    pulled = helpers.run_pivot(clone, home, "pull", extra_env=env)
+    shutil.rmtree(clone / "data" / "p")
+    checked_out = helpers.run_pivot(clone, home, "checkout", extra_env=env)
+
+    for proc in (pulled, checked_out):
+        out = proc.stdout + proc.stderr
+        skipped = [line for line in out.splitlines() if "Skipping" in line and "junk.pvt" in line]
+        assert len(skipped) == 1, out
+    assert _read(clone, "cut@b") == {"cut": 4}
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_warns_once_about_git_history_it_cannot_read(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """In a clone whose git format the reader does not know and without the producer's
+    committed listing, a bare pull takes a second round, for the listing's files. It says once
+    that it does not fetch what git HEAD's locks record, and still fetches every file."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    clone = _clone(root, home, tmp_path / "clone")
+    for listing in (clone / ".pivot" / "stages" / "p").glob("plan=*.listing"):
+        listing.unlink()  # as if the listing was never committed
+    _ok(helpers.run_cli(clone, home, "git", "config", "core.repositoryformatversion", "1"))
+    _ok(helpers.run_cli(clone, home, "git", "config", "extensions.partialClone", "origin"))
+
+    pulled = _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
+
+    assert pulled.count("Not fetching what git HEAD's locks record") == 1, pulled
+    assert "7 transferred, 0 skipped, 0 failed" in pulled, pulled
 
 
 def test_untargeted_checkout_restores_the_rest_beside_a_tracked_directory_whose_listing_is_corrupt(

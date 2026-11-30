@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import pathlib
@@ -819,7 +820,8 @@ def _pull_hashes(
         # names the same files the pull fetches. The warning that the next lock write uses this
         # format belongs to the command that writes it; this walk reads a lock only to collect
         # its hashes, and reads the lock of a stage the pipeline no longer has, which is never
-        # written again.
+        # written again. A lock a newer pivot wrote reads as missing, with the warning that
+        # says so, since its objects are then not fetched.
         lock_data = lock.StageLock(stage_name, stages_dir).read(
             cache_dir=files_dir, warn_old_format=False
         )
@@ -871,7 +873,7 @@ def _head_output_blobs(
     try:
         committed_locks = show_common.read_lock_files_from_head(stage_names)
     except exceptions.ConfigError as e:
-        logger.warning("Not fetching what git HEAD's locks record: %s", e)
+        _warn_once(f"Not fetching what git HEAD's locks record: {e}")
         return set()
     blobs = set[str]()
     for committed in committed_locks.values():
@@ -889,6 +891,14 @@ def _head_output_blobs(
                 unstored=unstored,
             )
     return blobs
+
+
+@functools.cache
+def _warn_once(message: str) -> None:
+    """Warn once per process with ``message``: a pull that takes a second round, for the files
+    of a listing the first round fetched, names its objects again, and says each thing it
+    leaves out one time."""
+    logger.warning(message)
 
 
 async def _pull_async(

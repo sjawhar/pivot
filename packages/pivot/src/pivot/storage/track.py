@@ -173,6 +173,15 @@ def _warn_stale_listing(pvt_path: pathlib.Path) -> None:
     )
 
 
+@functools.cache
+def _warn_skipped_once(message: str) -> None:
+    """Warn once per process with ``message``, which names a ``.pvt`` discovery leaves out and
+    why. A command reads the project's ``.pvt`` files more than once (a pull names what to
+    fetch, then restores; a checkout expands its mapped stages, then restores), and says each
+    thing it skips one time."""
+    logger.warning(message)
+
+
 def _sizeless_directory_error(document: dict[str, object]) -> str | None:
     """The reason an older pivot's directory ``.pvt`` whose inline members lack a ``size`` is
     refused — this pivot records a directory by its listing, whose content-addressed bytes carry
@@ -620,11 +629,11 @@ def _read_pvt_files(
             reason = parsed if isinstance(parsed, str) else "invalid or unreadable tracking data"
             if unreadable is not None:
                 unreadable.append((pvt_path, reason))
-            logger.warning("Skipping %s: %s", pvt_path, reason)
+            _warn_skipped_once(f"Skipping {pvt_path}: {reason}")
             continue
         data_path, warning = restore_target(pvt_path, data["path"], root)
         if warning is not None:
-            logger.warning(warning)
+            _warn_skipped_once(warning)
         if data_path is not None:
             result[str(project.normalize_path(data_path))] = data
     return result
