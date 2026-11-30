@@ -6,10 +6,11 @@ project's ``.pvt`` files passes ``own_member_skip`` to ``track.discover_pvt_file
 
 The command's own stages decide their outputs from the registry. Any other ``.pvt`` is decided
 from what runs left behind, never by importing another ``pipeline.py``: the directory outputs
-that other stages' locks record (``lock.recorded_directories``). A lock outlives its stage, so
-the files a deleted stage wrote stay its members; ``pivot track`` refuses a path whose sidecar
-such a stage records (``orphaned_member``), since a sidecar written there could be one no command
-reads.
+that other stages' locks record (``lock.recorded_directories``), and the members their
+``--no-commit`` records list (``_no_commit_members``). A lock outlives its stage, so the files a
+deleted stage wrote stay its members; ``pivot track`` refuses a path whose sidecar such a
+stage's lock records (``orphaned_member``), since a sidecar written there could be one no
+command reads.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import lmdb
 
 from pivot import types
-from pivot.storage import lock, ownership, state, track
+from pivot.storage import cache, lock, ownership, state, track
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -42,9 +43,9 @@ class _Recorded(NamedTuple):
     """By ``ownership.normalized`` path inside the project."""
     members_of: Callable[[pathlib.Path], ownership.StageMembers]
     no_commit: ownership.StageMembers
-    """The ``*.pvt`` files a ``--no-commit`` run of a stage not declared wrote as its own, that
-    still hold what it wrote (``ownership.stage_claims``): a stage with no lock yet, such as an
-    instance of a mapped stage before the pipeline is expanded, leaves only that record."""
+    """The content hashes the ``--no-commit`` records of stages not declared list for each
+    ``*.pvt`` such a run wrote as its own, by path: a stage with no lock yet, such as an instance
+    of a mapped stage before the pipeline is expanded, leaves only that record."""
 
 
 def _recorded(
@@ -76,20 +77,18 @@ def _recorded(
     return _Recorded(
         outputs,
         ownership.members_reader(project_root, locked, cache_dir),
-        _no_commit_members(project_root, default_state_dir, cache_dir, declared),
+        _no_commit_members(project_root, default_state_dir, declared),
     )
 
 
 def _no_commit_members(
-    project_root: pathlib.Path,
-    state_dir: pathlib.Path,
-    cache_dir: pathlib.Path,
-    declared: Collection[str],
+    project_root: pathlib.Path, state_dir: pathlib.Path, declared: Collection[str]
 ) -> ownership.StageMembers:
-    """The ``*.pvt`` members the ``nocommit:`` record of each stage not ``declared`` lists in
-    the StateDB at ``state_dir`` (opened read-only, never created), each while it still holds
-    what the stage wrote. A database that cannot be read gives none: such a ``*.pvt`` is then
-    the user's, as ``ownership.read_stage_claims`` takes it."""
+    """The content hashes the ``nocommit:`` record of each stage not ``declared`` lists for its
+    ``*.pvt`` members, in the StateDB at ``state_dir`` (opened read-only, never created), by
+    path. Nothing is hashed here: the skip hashes a ``.pvt`` once, when discovery meets it. A
+    database that cannot be read gives none: such a ``*.pvt`` is then the user's, as
+    ``ownership.read_stage_claims`` takes it."""
     records = list[types.NoCommitRecord]()
     try:
         with state.open_readonly(state_dir, create=False) as state_db:
@@ -102,11 +101,12 @@ def _no_commit_members(
                         records.append(record)
     except (OSError, lmdb.Error) as error:
         logger.debug("No nocommit: records in %s: %s", state_dir, error)
+    root = ownership.normalized(project_root)
     members = dict[pathlib.Path, frozenset[str]]()
     for record in records:
-        members.update(
-            ownership.stage_claims(project_root, {}, record, cache_dir=cache_dir)["no_commit"]
-        )
+        for relpath, content_hash in record.get("pvt_members", {}).items():
+            path = root / relpath
+            members[path] = members.get(path, frozenset[str]()) | {content_hash}
     return members
 
 
@@ -154,7 +154,16 @@ def own_member_skip(
                 ownership.is_stage_member(path, data, members_of(output), path) for output in loaded
             )
         other = recorded()
-        return ownership.is_stage_member(path, data, other.no_commit, path) or any(
+        # A --no-commit member counts while it holds what the stage wrote, whether or not it
+        # parses (``ownership._no_commit_members``): its one hash decides
+        recorded_hashes = other.no_commit.get(path)
+        if (
+            recorded_hashes is not None
+            and path.is_file()
+            and cache.hash_file(path)[0] in recorded_hashes
+        ):
+            return True
+        return any(
             ownership.is_stage_member(path, data, other.members_of(output), path)
             for output in path.parents
             if output in other.outputs
@@ -181,15 +190,16 @@ def orphaned_member(
     stage not ``declared`` lists that path's sidecar (``<path>.pvt``) among the members of its
     output (``OrphanedMember``), or None.
 
-    ``own_member_skip`` skips such a stage's members by its lock, so a sidecar ``track`` wrote at
-    a listed path could carry the bytes the lock records and then be one no command reads: the
-    listed path decides, whatever is there now. The sidecar is spelled as the ``.pvt`` walk
-    reaches it: its directory where it really lies, below the project root, so a path typed
-    through a symlinked directory is caught, and an output reached only through a symlinked
-    parent is not one the walk (or the skip) would read it in. The sidecar itself is not
-    resolved, as the walk does not resolve it: a member that is a symlink to its cache object (a
-    checkout across filesystems) is still that member. Any other path in that output tracks as
-    before. The locks are read at the first path asked about.
+    ``own_member_skip`` skips such a stage's members by its lock or its ``--no-commit`` record,
+    so a sidecar ``track`` wrote at a path the lock lists could carry the bytes the lock records
+    and then be one no command reads: the listed path decides, whatever is there now. A member
+    only a ``--no-commit`` record lists is not refused here. The sidecar is spelled as the
+    ``.pvt`` walk reaches it: its directory where it really lies, below the project root, so a
+    path typed through a symlinked directory is caught, and an output reached only through a
+    symlinked parent is not one the walk (or the skip) would read it in. The sidecar itself is
+    not resolved, as the walk does not resolve it: a member that is a symlink to its cache object
+    (a checkout across filesystems) is still that member. Any other path in that output tracks
+    as before. The locks are read at the first path asked about.
     """
     recorded = functools.cache(
         functools.partial(_recorded, project_root, default_state_dir, cache_dir, declared)

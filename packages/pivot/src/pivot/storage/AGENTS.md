@@ -36,8 +36,8 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 - `ignore.py` is a port of git's matcher; keep it a port (a regex backtracks where `dowild`
   aborts). `packages/pivot/tests/storage/test_input_ignore_matches_git.py` compares it with git.
 - `track.discover_pvt_files` finds every `.pvt` that `os.walk` finds: never prune it by directory
-  name or stage output. Another stage's `*.pvt` members are decided from recorded locks
-  (`member_skip.own_member_skip`), never by importing its `pipeline.py`.
+  name or stage output. Another stage's `*.pvt` members are decided from its recorded lock or its
+  `--no-commit` record (`member_skip.own_member_skip`), never by importing its `pipeline.py`.
 
 ## Output ownership
 - Pivot replaces only what it owns: a tracked or imported file and its `.pvt` are the user's,

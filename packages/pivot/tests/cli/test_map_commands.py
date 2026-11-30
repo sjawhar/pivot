@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import boto3
 import pytest
+import xxhash
 import yaml
 
 from tests import helpers
@@ -99,14 +100,15 @@ with Pipeline("p") as pipeline:
 )
 
 # The mapped pipeline with p/own mapped over p/plan's files: each instance writes a directory
-# holding `value.txt` and its own `fake.pvt`, a sidecar-shaped file whose `path:` is NAMED
+# holding `value.txt` and its own `fake.pvt`, a sidecar-shaped file whose `path:` is NAMED and
+# whose hash is HASH
 _PIPELINE_WITH_OWN_MEMBER = (
     _PIPELINE.split('with Pipeline("p")')[0]
     + """@stage
 def own(entry: dict[str, int]) -> Annotated[dict[str, str], directory]:
     return {
         "value.txt": str(entry["value"]),
-        "fake.pvt": "path: NAMED\\nhash: 0123456789abcdef\\nsize: 1\\n",
+        "fake.pvt": "path: NAMED\\nhash: HASH\\nsize: 1\\n",
     }
 
 
@@ -921,14 +923,23 @@ def _helper_no_commit_member(
 ) -> tuple[pathlib.Path, pathlib.Path]:
     """A project whose instances p/own@a and p/own@b each wrote `value.txt` and their own
     `fake.pvt` (naming ``named``) in a `--no-commit` run: p/plan has a lock, the instances only
-    a `nocommit:` record listing their `fake.pvt`."""
+    a `nocommit:` record listing their `fake.pvt`. The `fake.pvt` records the hash of `2`,
+    which a tracked `two.txt` puts in the cache: a restore that took `fake.pvt` for a tracked
+    file could write it."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
-    (root / "pipeline.py").write_text(_PIPELINE_WITH_OWN_MEMBER.replace("NAMED", named))
+    two = xxhash.xxh64(b"2").hexdigest()
+    (root / "pipeline.py").write_text(
+        _PIPELINE_WITH_OWN_MEMBER.replace("NAMED", named).replace("HASH", two)
+    )
     _ok(helpers.run_pivot(root, home, "repro", "p/plan"))
     _ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
-    member = root / "data" / "p" / "own@a" / "fake.pvt"
-    assert member.is_file(), "the instance should have written its own fake.pvt"
-    assert not list((root / ".pivot" / "stages" / "p").glob("own@*.lock")), "no instance lock"
+    (root / "two.txt").write_text("2")
+    _ok(helpers.run_pivot(root, home, "track", "two.txt"))
+    stages = root / ".pivot" / "stages" / "p"
+    assert (stages / "plan.lock").is_file(), "p/plan's lock is where the glob below looks"
+    assert not list(stages.glob("own@*.lock")), "no instance lock"
+    assert (root / "data" / "p" / "own@a" / "fake.pvt").is_file(), "the instance's own fake.pvt"
+    assert (root / ".pivot" / "cache" / "files" / two[:2] / two[2:]).is_file(), "`2` is cached"
     return root, home
 
 
@@ -940,16 +951,20 @@ def test_untargeted_checkout_leaves_a_no_commit_instances_own_pvt_to_it(
     `nocommit:` record lists: a bare `pivot checkout`, which reads the `.pvt` files before the
     mapped stages expand, restores nothing it names. Naming `value.txt`, it does not try to
     replace the instance's `value.txt`; naming `ghost.txt`, which does not exist, it reports
-    nothing missing."""
+    nothing missing. With `--force`, which would write the cached `2` there for a tracked file,
+    `value.txt` still holds `1` and `ghost.txt` is not written."""
     root, home = _helper_no_commit_member(tmp_path, named)
 
     proc = helpers.run_pivot(root, home, "checkout")
+    forced = helpers.run_pivot(root, home, "checkout", "--force")
     out = proc.stdout + proc.stderr
+    forced_out = forced.stdout + forced.stderr
 
     assert proc.returncode == 0, out
     assert "already exists" not in out and "Missing" not in out, out
-    assert (root / "data" / "p" / "own@a" / "value.txt").read_text() == "1", out
-    assert not (root / "data" / "p" / "own@a" / "ghost.txt").exists(), out
+    assert forced.returncode == 0, forced_out
+    assert (root / "data" / "p" / "own@a" / "value.txt").read_text() == "1", forced_out
+    assert not (root / "data" / "p" / "own@a" / "ghost.txt").exists(), forced_out
 
 
 def test_repro_after_no_commit_does_not_take_an_instances_own_pvt_for_a_missing_tracked_file(

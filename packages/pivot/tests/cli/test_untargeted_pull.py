@@ -244,7 +244,8 @@ def test_status_with_its_remote_count_warns_once_about_an_unreadable_pvt(
 
     skipped = [line for line in out.splitlines() if "Skipping" in line and "junk.pvt" in line]
     assert len(skipped) == 1, out
-    assert "pivot pull" in out, "the remote count ran: it suggests the pull"
+    # only the remote count says this: the clone lacks the two objects the checkout references
+    assert "to download 2 files" in out, out
 
 
 def test_untargeted_fetch_says_why_it_skips_a_lock_a_newer_pivot_wrote(

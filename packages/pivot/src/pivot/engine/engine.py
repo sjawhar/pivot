@@ -1704,9 +1704,9 @@ class Engine:
         naming.register_use(cache_dir, project_root, state_dir_mod.locate_state_dir(project_root))
 
         # Verify tracked files before building DAG: a stage's own .pvt member of its output is
-        # none, the loaded pipeline's by the registry and any other's by its lock. A tracked
-        # file it restores comes from the configured cache, and it registers there first: a
-        # library caller can run the engine with another `cache_dir`.
+        # none, the loaded pipeline's by the registry and any other's by its lock or its
+        # --no-commit record. A tracked file it restores comes from the configured cache, and it
+        # registers there first: a library caller can run the engine with another `cache_dir`.
         pipeline = self._pipeline
         if pipeline is None:
             raise pivot_exceptions.PipelineNotFoundError("No active pipeline registered.")

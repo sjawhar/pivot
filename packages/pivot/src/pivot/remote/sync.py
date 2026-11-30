@@ -352,7 +352,7 @@ def get_target_hashes(
     listings it holds inline in the cache in a dry run too (``lock.StageLock.read``). A
     ``*.pvt`` file a stage wrote as its own member resolves nothing
     (``member_skip.own_member_skip``: the stages of ``all_stages`` by the registry, any other by
-    its lock in ``state_dir``).
+    its lock or its ``--no-commit`` record in ``state_dir``).
 
     Raises:
         UnknownTargetError: Naming each target that is not a stage, stage output or tracked
