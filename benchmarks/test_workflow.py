@@ -20,7 +20,10 @@ from typing import Any, cast
 import pytest
 import yaml
 
+import run
+
 _WORKFLOW = pathlib.Path(__file__).parents[1] / ".github" / "workflows" / "benchmark.yaml"
+_THRESHOLDS = pathlib.Path(__file__).parent / "threshold.json"
 _GIT_ENV = {
     "PATH": os.environ["PATH"],
     "HOME": os.environ.get("HOME", "/"),
@@ -572,6 +575,40 @@ def test_bench_matrix_runs_the_projects_each_event_measures(
     matrix = _helper_evaluate(workflow["jobs"]["bench"]["strategy"]["matrix"]["project"], context)
 
     assert matrix == projects
+
+
+# A pivot whose every command but `init` does nothing, for listing the scenarios run.py times.
+_SILENT_PIVOT = """#!/bin/sh
+case "$1" in
+  init) mkdir -p .pivot ;;
+esac
+"""
+
+
+@pytest.mark.parametrize("project", _ALL_PROJECTS)
+def test_every_scenario_a_bench_job_times_has_both_limits(
+    tmp_path: pathlib.Path, project: str
+) -> None:
+    # compare.py refuses a scenario without a limit (exit 2), which a bench job finds only after
+    # it has timed every command; this finds it in the harness's own tests.
+    pivot = tmp_path / "stand-in-pivot"
+    pivot.write_text(_SILENT_PIVOT)
+    pivot.chmod(0o755)
+    argv = ["--project", project, "--variant", f"a={pivot}", "--reps", "1"]
+    argv += ["--work", str(tmp_path / "work"), "--out-dir", str(tmp_path / "out")]
+    assert run.main(argv) == 0
+    rows = [json.loads(line) for line in (tmp_path / "out" / "a.jsonl").read_text().splitlines()]
+    limits: dict[str, dict[str, object]] = json.loads(_THRESHOLDS.read_text())
+
+    missing = [
+        f"{row['scenario']} {key}"
+        for row in rows
+        for key in ("wall_pct", "cpu_pct")
+        if key not in limits.get(row["scenario"], {})
+    ]
+
+    assert rows, "the stand-in run timed no scenario"
+    assert not missing, f"benchmarks/threshold.json has no limit for {missing}"
 
 
 @pytest.mark.parametrize(
