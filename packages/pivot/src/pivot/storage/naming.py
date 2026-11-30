@@ -21,17 +21,16 @@ import logging
 import os
 import pathlib
 import re
-import select
 import socket
 import stat
 import subprocess
-import threading
 import time
 from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast
 
 from pivot import exceptions
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache
+from pivot.storage import mounts as mounts_mod
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
@@ -78,9 +77,6 @@ CACHE_ID_FILE = "cache-id"
 # one file per view, read by a collection before it trusts the register: a register or ref
 # directory on a mount that is not mounted holds no entries.
 CACHE_MOUNTS_DIR = "mounts"
-_MOUNTS_TABLE = pathlib.Path("/proc/self/mounts")
-# Anything in /proc is on this, the one procfs mount a watch of the mount table must be on.
-_PROC_SELF = pathlib.Path("/proc/self")
 _MOUNT_ESCAPE = re.compile(rb"\\([0-7]{3})")
 _MOUNT_COMMAND_LINE = re.compile(r"^.* on (.*) \([^()]*\)$")
 # How long a register entry's ``last_write`` may lag before a registration rewrites the entry
@@ -183,7 +179,7 @@ def store_layout(cache_root: pathlib.Path) -> StoreLayout:
         except OSError:
             target = None
     identity = (stats.st_dev, stats.st_ino, stats.st_mode, stats.st_ctime_ns, target)
-    generation = _mount_generation()
+    generation = mounts_mod.mount_generation()
     if (
         known is not None
         and generation is not None
@@ -212,7 +208,7 @@ class _KnownLayout(NamedTuple):
     # ``files/``'s (dev, inode, mode, ctime), and for a link the directory it resolves to (dev,
     # inode, ctime). The ctimes tell a new entry from one that reused a removed one's inode.
     identity: tuple[int, int, int, int, tuple[int, int, int] | None]
-    # The mount-change count (``_mount_generation``) when the layout was resolved.
+    # The mount-change count (``mounts.mount_generation``) when the layout was resolved.
     generation: int | None
     layout: StoreLayout
 
@@ -277,7 +273,7 @@ def _mount_root(path: pathlib.Path) -> bool:
             return True
     except OSError:
         return False
-    table = read_mount_table()
+    table = mounts_mod.read_mount_table()
     points = None if table is None else mount_points(table)
     return points is not None and str(path) in points
 
@@ -677,112 +673,6 @@ def _decode_mount_point(raw: bytes) -> str:
     return os.fsdecode(_MOUNT_ESCAPE.sub(lambda match: bytes([int(match[1], 8)]), raw))
 
 
-def read_mount_table() -> bytes | None:
-    """This mount namespace's mount table, or None where `/proc/self/mounts` cannot be read."""
-    try:
-        fd = os.open(_MOUNTS_TABLE, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        return None
-    chunks = list[bytes]()
-    try:
-        while chunk := os.read(fd, 65536):
-            chunks.append(chunk)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    return b"".join(chunks)
-
-
-class _MountWatch(NamedTuple):
-    """An open mount table and the poll that reports every change to it since it was opened."""
-
-    fd: int
-    poller: select.poll
-    pid: int
-
-
-def _watch_mount_table() -> _MountWatch | None:
-    """Open `/proc/self/mounts` and arm a watch on this mount namespace's mount table, or None
-    where there is none to watch.
-
-    The kernel records the namespace's mount event counter in the open file and reports
-    ``POLLPRI`` (with ``POLLERR``) on the next poll after it changes, for every mount, unmount
-    and propagated mount in this namespace (``proc(5)``, "this file is pollable"); the poll
-    then re-arms. So one poll of this descriptor answers "has the mount table changed since I
-    read it", for the price of one syscall, where reading the table costs the kernel a pass
-    over every mount.
-
-    The watch is only that file's: a descriptor on anything but the procfs that holds
-    ``/proc/self`` reports no such event, so one that is not on it is refused and the caller
-    reads the table's bytes instead.
-    """
-    try:
-        fd = os.open(_MOUNTS_TABLE, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        if os.fstat(fd).st_dev != os.stat(_PROC_SELF).st_dev:
-            os.close(fd)
-            return None
-    except OSError:
-        os.close(fd)
-        return None
-    poller = select.poll()
-    poller.register(fd, select.POLLPRI)
-    return _MountWatch(fd, poller, os.getpid())
-
-
-class _SharedMountWatch:
-    """The process's one mount watch, and how many changes of the mount table it has reported.
-    A poll re-arms the watch, so the registrations share the count, not the poll: each records
-    the count when it read the table (``_mount_generation``), and a later count tells it the
-    table changed."""
-
-    __slots__: tuple[str, ...] = ("generation", "watch", "lock")
-
-    def __init__(self) -> None:
-        self.watch: _MountWatch | None = None
-        self.generation: int = 0
-        self.lock: threading.Lock = threading.Lock()
-
-
-_SHARED_MOUNT_WATCH = _SharedMountWatch()
-
-
-def _reset_mount_watch_lock_after_fork() -> None:
-    _SHARED_MOUNT_WATCH.lock = threading.Lock()
-
-
-os.register_at_fork(after_in_child=_reset_mount_watch_lock_after_fork)
-
-
-def _mount_generation() -> int | None:
-    """How many changes of this namespace's mount table this process's watch has seen, polling
-    it now; None where there is no watch (``_watch_mount_table``), when no memo engages. Opens
-    the watch at the first call in a process. Watch replacement, generation changes and polls
-    share one mutex, reset after fork before the child opens its own watch.
-    """
-    shared = _SHARED_MOUNT_WATCH
-    with shared.lock:
-        watch = shared.watch
-        if watch is None or watch.pid != os.getpid():
-            watch = shared.watch = _watch_mount_table()
-            shared.generation += 1
-            if watch is None:
-                return None
-        try:
-            events = watch.poller.poll(0)
-        except OSError:
-            os.close(watch.fd)
-            shared.watch = None
-            shared.generation += 1
-            return None
-        if any(event & (select.POLLPRI | select.POLLERR) for _fd, event in events):
-            shared.generation += 1
-        return shared.generation
-
-
 def mount_points(table: bytes | None) -> frozenset[str] | None:
     """Every mount point in ``table`` (from `mount` where it is None), or None when unknown."""
     if table is None:
@@ -807,8 +697,8 @@ def mount_points(table: bytes | None) -> frozenset[str] | None:
 
 # A writer-side shortcut only. Each naming unit registers its project. A full registration reads
 # the id and the mount table and writes the entry. This records, per process, what it checked:
-# the mount-change count of the process's watch on the mount table (``_mount_generation``: one
-# poll reports every mount change since the registration read it) and the identity of the
+# the mount-change count of the process's watch on the mount table (``mounts.mount_generation``:
+# one poll reports every mount change since the registration read it) and the identity of the
 # project id file and of the entry, with both nonce files kept open. While those are unchanged
 # and each open nonce file is still the one at its path, a unit skips the reads but never the
 # nonce rotation (`_rotate_view_nonce`). A collection never reads this: `read_register` and
@@ -867,7 +757,7 @@ def _registration_unchanged(key: _RegistrationKey, root: pathlib.Path) -> bool:
     # The layout memo hands back the same path object while the register has not moved.
     if verified is None or (verified.register_root is not root and verified.register_root != root):
         return False
-    if _mount_generation() != verified.mount_generation:
+    if mounts_mod.mount_generation() != verified.mount_generation:
         return False
     if _file_identity(verified.id_path) != verified.id_identity:
         return False
@@ -1021,8 +911,8 @@ def register_project(
     path = root / REGISTER_DIR
     # The count before the bytes: the watch reports every mount change after this poll, so a
     # change between the two only costs this process one more registration.
-    generation = _mount_generation()
-    table = read_mount_table()
+    generation = mounts_mod.mount_generation()
+    table = mounts_mod.read_mount_table()
     host, machine, mount_ns = this_view()
     view_key = view_key_of(host, machine, mount_ns)
     state_fd: int | None = None

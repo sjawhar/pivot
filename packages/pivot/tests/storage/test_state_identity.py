@@ -446,6 +446,7 @@ def test_without_mountinfo_no_file_is_looked_up_by_identity(
     """No /proc/self/mountinfo (macOS, or /proc not mounted): every lookup is by path."""
     state_dir, link, _ = _helper_linked_replica(tmp_path)
     monkeypatch.setattr(mounts, "_MOUNTINFO", tmp_path / "no-such-mountinfo")
+    monkeypatch.setattr(mounts, "_MOUNTS_MEMO", mounts._MountsMemo())
 
     with state.StateDB(state_dir, readonly=True) as state_db:
         assert state_db.get(link, link.stat()) is None
@@ -501,11 +502,9 @@ def test_the_filesystem_type_comes_from_mountinfo(
         assert state_db.get(link, link.stat()) == (live_hash if served else None)
 
 
-def test_the_mount_table_is_read_once_per_state_db(
-    tmp_path: pathlib.Path, mocker: MockerFixture
-) -> None:
-    """A StateDB reads mountinfo on its first identity lookup and decides each device once, so
-    a replica's many lookups cost one read of the file."""
+def test_a_state_db_decides_each_device_once(tmp_path: pathlib.Path, mocker: MockerFixture) -> None:
+    """A StateDB asks for the mount table on its first identity lookup and decides each device
+    once, so a replica's many lookups cost one lookup of the process's table."""
     state_dir = tmp_path / ".pivot"
     links = list[tuple[pathlib.Path, str]]()
     for name in ("a", "b", "c"):

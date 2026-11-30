@@ -545,7 +545,6 @@ class StateDB:
     _readonly: bool
     _write_timeout: float
     _write_lock_path: pathlib.Path
-    _mounts: mounts.Mounts | None
     _identity_devices: dict[int, bool]
 
     def __init__(
@@ -569,7 +568,6 @@ class StateDB:
         self._readonly = readonly
         self._write_timeout = write_timeout
         self._write_lock_path = lmdb_path / "pivot-write.lock"
-        self._mounts = None
         self._identity_devices = dict[int, bool]()
 
     @property
@@ -685,17 +683,11 @@ class StateDB:
         return results
 
     def _identity_allowed(self, device: int, path: pathlib.Path) -> bool:
-        """Whether a file on ``device`` may be looked up by identity.
-
-        The mount table is read on this StateDB's first identity lookup, and each device is
-        decided once, so a lookup costs one dict read.
-        """
+        """Whether a file on ``device`` may be looked up by identity."""
         allowed = self._identity_devices.get(device)
         if allowed is None:
-            if self._mounts is None:
-                self._mounts = mounts.read_mounts()
             allowed = self._identity_devices[device] = mounts.device_allowed(
-                self._mounts, device, path
+                mounts.read_mounts(), device, path
             )
         return allowed
 

@@ -49,13 +49,13 @@ from pivot import (
     import_origin,
     installed_distributions,
     loaded_source,
+    loaders,
     metrics,
 )
 
 if TYPE_CHECKING:
     import pydantic.json_schema
 
-    from pivot import loaders
     from pivot.storage.state import StateDB
 
 _logger = logging.getLogger(__name__)
@@ -2883,7 +2883,7 @@ def _method_function(method: Callable[..., Any]) -> Callable[..., Any]:
     return cast("Callable[..., Any]", getattr(method, "__func__", method))
 
 
-def get_loader_fingerprint(loader: "loaders.Writer[Any] | loaders.Reader[Any]") -> dict[str, str]:
+def get_loader_fingerprint(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> dict[str, str]:
     """Generate fingerprint manifest for a loader instance.
 
     Handles Reader, Writer, and Loader (which inherits from both) instances.
@@ -2949,8 +2949,6 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     the node's key. The module of each library class on its MRO, a library loader class's own
     included, is recorded by name (`_reached_library_module`): the code those classes' methods
     call is not walked."""
-    from pivot import loaders as loaders_module
-
     stage_name = _current_stage_name.get() or _class_qualname(loader_type)
     own = f"{_definition_ref(loader_type)}."
     for method_name in _LOADER_METHODS:
@@ -2975,17 +2973,17 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     # Use each method definition rather than a temporary bound method so the
     # weak AST hash cache retains the entry across loader fingerprint calls.
     methods = cast("Any", loader_type)
-    if _on_mro(loader_type, loaders_module.Writer):
+    if _on_mro(loader_type, loaders.Writer):
         entries[f"loader:{key}:save"] = hash_function_ast(_method_function(methods.save))
 
     # Fingerprint load() if this is a Reader
-    if _on_mro(loader_type, loaders_module.Reader):
+    if _on_mro(loader_type, loaders.Reader):
         entries[f"loader:{key}:load"] = hash_function_ast(_method_function(methods.load))
 
         # Only fingerprint empty() if it's overridden in a Loader subclass
-        if _on_mro(loader_type, loaders_module.Loader):
+        if _on_mro(loader_type, loaders.Loader):
             for cls in _class_mro(loader_type):
-                if cls is loaders_module.Loader:
+                if cls is loaders.Loader:
                     # Reached Loader base class without finding override
                     break
                 if "empty" in _class_namespace(cls):
@@ -3004,7 +3002,7 @@ def _loader_config_forms(loader: Any) -> list[tuple[str, "_Form"]]:
 
 
 def merge_loader_fingerprint(
-    manifest: dict[str, str], prefix: str, loader: "loaders.Writer[Any] | loaders.Reader[Any]"
+    manifest: dict[str, str], prefix: str, loader: loaders.Writer[Any] | loaders.Reader[Any]
 ) -> None:
     """Add `loader`'s manifest (`get_loader_fingerprint`) to a stage's `manifest`: each entry
     under `prefix` (`dep:<parameter>:`, `out:<output>:`), but the `byname:` and `submodule:`
@@ -3027,14 +3025,8 @@ def _merge_prefixed(manifest: dict[str, str], prefix: str, entries: Mapping[str,
 
 def _is_pivot_loader_class(cls: type[Any]) -> bool:
     """Whether `cls` is a pivot loader class (`loaders.Reader` or `loaders.Writer`), decided by
-    identity along its real MRO (`_class_mro`), so no code of its metaclass runs. While
-    `pivot.loaders` is not imported no class can be one, so it is not imported here: that import
-    brings in pandas."""
-    loaders_module = sys.modules.get("pivot.loaders")
-    if loaders_module is None:
-        return False
-    reader, writer = loaders_module.Reader, loaders_module.Writer
-    return any(klass is reader or klass is writer for klass in _class_mro(cls))
+    identity along its real MRO (`_class_mro`), so no code of its metaclass runs."""
+    return any(klass is loaders.Reader or klass is loaders.Writer for klass in _class_mro(cls))
 
 
 def _is_user_class(cls: type[Any]) -> bool:
@@ -3045,7 +3037,7 @@ def _is_user_class(cls: type[Any]) -> bool:
     return module is not None and is_user_code(module)
 
 
-def loader_config_text(loader: "loaders.Writer[Any] | loaders.Reader[Any]") -> str:
+def loader_config_text(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> str:
     """Return a loader's dataclass field values as `name=<form text>` (`_form`), comma-joined.
 
     This is the text hashed as `loader:<module>.<qualname>:config`. It does not depend on

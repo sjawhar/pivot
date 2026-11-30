@@ -8,8 +8,6 @@ import pathlib
 import re
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
-import numpy
-import pandas
 import tabulate
 
 from pivot import config, display, loaders
@@ -25,6 +23,8 @@ from pivot.types import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    import pandas
 
 # Status symbols for diff display (plain text)
 STATUS_SYMBOLS: dict[ChangeType, str] = {
@@ -56,6 +56,9 @@ def json_default(o: object) -> object:
     reads the same in each: a numpy scalar as its Python value, a timestamp or timedelta as its
     text, and NaN, NaT or NA as null.
     """
+    import numpy
+    import pandas
+
     if isinstance(o, numpy.integer):
         return int(o)  # pyright: ignore[reportUnknownArgumentType] - numpy.integer stub is generic
     if isinstance(o, numpy.floating):
@@ -99,6 +102,8 @@ def detect_format(path: pathlib.Path) -> DataFileFormat:
 
 def load_dataframe(path: pathlib.Path) -> pandas.DataFrame:
     """Load data file as pandas DataFrame."""
+    import pandas
+
     match detect_format(path):
         case DataFileFormat.CSV:
             return pandas.read_csv(path)  # pyright: ignore[reportUnknownMemberType] - pandas-stubs incomplete
@@ -115,6 +120,8 @@ def get_schema(path: pathlib.Path) -> dict[str, str]:
 
     For large files, reads only the first few rows to infer schema.
     """
+    import pandas
+
     match detect_format(path):
         case DataFileFormat.CSV:
             df = pandas.read_csv(path, nrows=100)  # pyright: ignore[reportUnknownMemberType]
@@ -214,6 +221,8 @@ def _diff_schema(
 
 def _row_to_dict(row: pandas.Series[Any], columns: list[str]) -> dict[str, Any]:
     """Convert pandas row to dict, handling NaN values."""
+    import pandas
+
     result = dict[str, Any]()
     for col in columns:
         val = row[col]
@@ -227,6 +236,8 @@ def _row_to_dict(row: pandas.Series[Any], columns: list[str]) -> dict[str, Any]:
 
 def _make_row_key(row: pandas.Series[Any], key_columns: list[str]) -> str:
     """Create a collision-free key from row values using JSON serialization."""
+    import pandas
+
     # Convert to list, handling NaN values explicitly
     vals = [None if pandas.isna(row[k]) else row[k] for k in key_columns]
     return display.to_json(vals, default=str, sort_keys=True)

@@ -48,7 +48,8 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
 - Zero basedpyright warnings: a targeted ignore reads `# type: ignore[code] - reason`. Prefer stub packages over
   ignores; check `typings/` before you add one (`scripts/generate_stubs.py`).
 - A module is imported either at run time or under `TYPE_CHECKING`, never both (`pathlib.Path` in annotations, not
-  a second `from pathlib import Path`). Lazy imports are allowed in the CLI.
+  a second `from pathlib import Path`). Lazy imports are allowed in the CLI, and for pandas, numpy and matplotlib
+  as `docs/contributing/style.md` describes.
 - `_prefix` for private functions.
 
 ## Error Handling

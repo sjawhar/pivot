@@ -17,7 +17,7 @@ import xxhash
 
 import pivot_tui.run
 from pivot import cli
-from pivot.storage import cache, lock, naming, track
+from pivot.storage import cache, lock, mounts, naming, track
 from tests import helpers
 from tests.conftest import isolated_pivot_dir
 
@@ -1539,8 +1539,8 @@ def test_tracked_keep_going_and_dry_run_keep_going_refuse_a_cache_whose_store_is
         table.write_text(
             f"/dev/root / ext4 rw 0 0\n/dev/root {os.path.realpath(store)} ext4 rw 0 0\n"
         )
-        monkeypatch.setattr(naming, "_MOUNTS_TABLE", table)
-        monkeypatch.setattr(naming, "_SHARED_MOUNT_WATCH", naming._SharedMountWatch())
+        monkeypatch.setattr(mounts, "_MOUNTS_TABLE", table)
+        monkeypatch.setattr(mounts, "_SHARED_MOUNT_WATCH", mounts._SharedMountWatch())
 
         dry_run = runner.invoke(cli.cli, helpers.DRY_RUN_KEEP_GOING)
         ran = runner.invoke(cli.cli, ["repro", "--all", "--keep-going", "--jsonl"])
