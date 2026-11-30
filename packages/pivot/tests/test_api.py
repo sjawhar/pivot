@@ -10,6 +10,7 @@ import contextlib
 import importlib.util
 import inspect
 import json
+import os
 import pathlib
 import sys
 import textwrap
@@ -511,6 +512,99 @@ def _key_a_stage_records(
     return found.keys["dist:apifixlib"]
 
 
+def test_the_install_that_is_pivots_own_gives_no_key_as_a_stage_records_none(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An install whose files are pivot's own package directories gets no `dist:` key from the
+    walk (`decide`'s first rule), so its value is None; the same install, when those directories
+    are not pivot's, gets the key a stage records."""
+    site = tmp_path / "one" / "lib" / "site-packages"
+    module = _install(site, "apifixlib", direct_url=_local_directory(tmp_path / "src"))
+    reached = {"apifixlib": installed_dists.module_loaded_from(module)}
+    own = (str((site / "apifixlib").resolve()),)
+    other = (str(installed_dists.pivot_package_dir()),)
+
+    as_own = installed_distributions.distribution_keys(reached, [str(site)], own)
+    installed_distributions.reset()
+    as_other = installed_distributions.distribution_keys(reached, [str(site)], other)
+
+    assert as_own.refusals == [] and "dist:apifixlib" not in as_own.keys, as_own
+    assert installed_distributions.install_key_values("apifixlib", [str(site)], own) == [None]
+    assert installed_distributions.install_key_values("apifixlib", [str(site)], other) == [
+        as_other.keys["dist:apifixlib"]
+    ]
+
+
+_PIVOT_PACKAGE = pathlib.Path(__file__).resolve().parents[1]
+
+_OWN_PIPELINE = """\
+import fixlib
+
+from pivot import Pipeline, project, stage
+
+
+@stage
+def make() -> str:
+    return f"{fixlib.value()} {project.get_project_root().name}"
+
+
+with Pipeline("own") as pipeline:
+    make()
+"""
+
+_OWN_ASK = """\
+import json
+import pathlib
+
+import yaml
+
+from pivot import api
+
+(lock,) = pathlib.Path(".pivot/stages").rglob("make.lock")
+manifest = yaml.safe_load(lock.read_text())["code_manifest"]
+print(json.dumps({
+    "lock": {key: value for key, value in manifest.items() if key.startswith("dist:")},
+    "fixlib": api.distribution_key_values("fixlib"),
+    "pivot": api.distribution_key_values("pivot"),
+}))
+"""
+
+
+@pytest.mark.skipif(not os.environ.get("CI"), reason="installs pivot into a fresh venv; runs in CI")
+def test_distribution_key_values_of_pivot_installed_from_a_directory_match_a_real_lock(
+    tmp_path: pathlib.Path,
+) -> None:
+    """With pivot installed from a local directory (a form Pivot keys) and a stage that reaches
+    both pivot and a library installed so too, the stage's lock records `dist:fixlib` and no
+    `dist:pivot`: `distribution_key_values` gives the lock's value for the library and None for
+    pivot."""
+    library = tmp_path / "fixlib"
+    (library / "src" / "fixlib").mkdir(parents=True)
+    (library / "src" / "fixlib" / "__init__.py").write_text("def value() -> int:\n    return 1\n")
+    (library / "pyproject.toml").write_text(
+        '[project]\nname = "fixlib"\nversion = "0.1"\nrequires-python = ">=3.13"\n\n'
+        + '[build-system]\nrequires = ["uv_build>=0.9.18,<0.10.0"]\nbuild-backend = "uv_build"\n'
+    )
+    pivot = pathlib.Path(helpers.venv_pivot(tmp_path / "venv", str(_PIVOT_PACKAGE), str(library)))
+    root, home = tmp_path / "project", tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    assert helpers.run_cli(root, home, "git", "init", "-q").returncode == 0
+    assert helpers.run_cli(root, home, str(pivot), "init").returncode == 0
+    (root / "pipeline.py").write_text(_OWN_PIPELINE)
+    (root / "ask.py").write_text(_OWN_ASK)
+    built = helpers.run_cli(root, home, str(pivot), "repro")
+    assert built.returncode == 0, built.stdout + built.stderr
+
+    asked = helpers.run_cli(root, home, str(pivot.parent / "python"), "ask.py")
+
+    assert asked.returncode == 0, asked.stdout + asked.stderr
+    found = json.loads(asked.stdout)
+    assert set(found["lock"]) == {"dist:fixlib"}, found
+    assert found["fixlib"] == [found["lock"]["dist:fixlib"]], found
+    assert found["pivot"] == [None], found
+
+
 # A project of three stages, `third` reading `first`'s output, run through `pivot.api.main` by
 # `drive.py`: its hooks log what they see to `hooks.log`, and its first argument picks the plan.
 _PIPELINE = """\
@@ -557,6 +651,16 @@ PLANS = {
     "all": ([], ALL),
     "tuple": (("demo/first", "demo/third"), ["demo/second"]),
 }
+# Plans returned as they are, whatever the request: `none-refused` refuses `second` beside the
+# whole pipeline; `none` names no targets; `added` adds `second` to the request's targets;
+# `empty` keeps and refuses nothing; `empty-tuple` keeps an empty tuple and refuses `second`.
+FIXED = {
+    "none-refused": (None, ["demo/second"]),
+    "none": (None, []),
+    "added": (["demo/first", "demo/second"], []),
+    "empty": ([], []),
+    "empty-tuple": ((), ["demo/second"]),
+}
 
 
 def note(*words):
@@ -579,6 +683,9 @@ def before_run(request):
     note("before-run", json.dumps(request, sort_keys=True))
     if MODE == "passthrough":
         return api.RunPlan(targets=request["targets"], refused={})
+    if MODE in FIXED:
+        kept, refused = FIXED[MODE]
+        return api.RunPlan(targets=kept, refused={name: "it would build here" for name in refused})
     kept, refused = PLANS[MODE]
     if request["targets"] is not None:
         kept = type(kept)(target for target in kept if target in request["targets"])
@@ -665,21 +772,48 @@ def test_main_runs_run_with_the_hooks_and_single_stage_targets(tmp_path: pathlib
 
 
 @pytest.mark.parametrize(
-    ("mode", "refusal"),
+    ("mode", "command", "refusal"),
     [
-        ("overlap", "both kept and refused ['demo/first']"),
-        ("dependency", "refused ['demo/first'], which a target it kept depends on"),
+        ("overlap", ["repro"], "both kept and refused ['demo/first']"),
+        ("dependency", ["repro"], "refused ['demo/first'], which a target it kept depends on"),
+        ("none-refused", ["repro"], "names no targets beside refusing ['demo/second']"),
+        ("none", ["run", "demo/first"], "names no targets for 'pivot run'"),
+        ("added", ["repro", "demo/first"], "added targets ['demo/second']"),
     ],
 )
 def test_main_refuses_a_plan_that_would_still_run_a_refused_target(
-    tmp_path: pathlib.Path, mode: str, refusal: str
+    tmp_path: pathlib.Path, mode: str, command: list[str], refusal: str
 ) -> None:
+    """Each plan that would run a target it refused, or one the command did not name, is an
+    error before anything runs: a target kept and refused, a refused dependency of a kept
+    target, refusals beside the whole pipeline (`targets=None`), a `run` plan with no target
+    list, and a target the request did not name."""
     root, home = _driven_project(tmp_path)
 
-    code, stdout, stderr, _ = _drive(root, home, mode, "repro")
+    code, stdout, stderr, _ = _drive(root, home, mode, *command)
 
     assert code == 1, stdout + stderr
     assert refusal in stderr, stderr
+    assert _outputs(root) == set(), sorted(_outputs(root))
+
+
+@pytest.mark.parametrize(
+    ("mode", "command", "code"),
+    [
+        ("empty", ["run", "demo/first"], 0),
+        ("empty-tuple", ["repro"], 1),
+    ],
+)
+def test_main_with_an_empty_plan_runs_nothing(
+    tmp_path: pathlib.Path, mode: str, command: list[str], code: int
+) -> None:
+    """An empty plan runs nothing: `pivot run` whose plan keeps no target, and a plan whose
+    targets are an empty tuple beside a refusal, which is no list and no "whole pipeline"."""
+    root, home = _driven_project(tmp_path)
+
+    exit_code, stdout, stderr, _ = _drive(root, home, mode, *command)
+
+    assert exit_code == code, stdout + stderr
     assert _outputs(root) == set(), sorted(_outputs(root))
 
 
