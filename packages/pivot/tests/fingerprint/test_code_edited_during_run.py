@@ -435,6 +435,42 @@ def test_no_commit_then_commit_keeps_the_edited_source_mark(tmp_path: pathlib.Pa
     ), after
 
 
+_LATE_IMPORT_PIPELINE = (
+    "from pivot import Pipeline, stage\n\n\n@stage\n"
+    + "def count(seed: str) -> str:\n"
+    + '    return str(__import__("late").VALUE + len(seed.splitlines()))\n\n\n'
+    + 'with Pipeline("p") as pipeline:\n    count(pipeline.input("seed.txt"))\n'
+)
+
+
+def test_commit_over_an_unmarked_lock_of_the_same_code_keeps_the_runs_mark(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The lock of `count` was written by a "trust me" commit, so it has no mark, though the stage
+    imports a module its fingerprint does not cover. A `--no-commit` run on another input writes
+    the same output and marks its record. With the input back, the lock records these outputs with
+    the inputs of now, so the commit keeps the lock's code; the code is the same, so it keeps the
+    run's mark too, and an edit to the uncovered module reruns the stage."""
+    project, _ = _project(tmp_path, _LATE_IMPORT_PIPELINE)
+    (project / "late.py").write_text("VALUE = 1\n")
+    seed = project / "data" / "raw" / "seed.txt"
+    (project / "data" / "p").mkdir(parents=True)
+    (project / "data" / "p" / "count.txt").write_text("2")
+    _run(project, "commit", "p/count")
+    assert "uncovered-import:" not in _lock(project, "count")
+    seed.write_text("other\n")
+    _run(project, "repro", "--no-commit")
+    seed.write_text("seed\n")
+
+    _run(project, "commit", "p/count")
+
+    assert "uncovered-import:late" in _lock(project, "count")
+    (project / "late.py").write_text("VALUE = 100\n")
+    after = _repro_json(project)
+    assert after["p/count"][0] == "ran", after
+    assert _output(project, "count") == "101"
+
+
 def test_commit_of_outputs_edited_after_a_no_commit_run_trusts_the_user(
     tmp_path: pathlib.Path,
 ) -> None:

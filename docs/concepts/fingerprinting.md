@@ -167,7 +167,10 @@ and a thread native code starts outside `_thread`:
   hand after that run: `pivot commit` records them against the static
   fingerprint, the "trust me" path. Outputs the run wrote, unchanged since, are
   recorded with the manifest the run recorded, the mark included, or refused
-  when an input or a param of that run changed since;
+  when an input or a param of that run changed since (or the run recorded no
+  inputs), unless the stage's lock already records those outputs with the
+  current inputs: then the lock's code is kept, with the run's mark when it is
+  the same code;
 - a result cached by an earlier Pivot version: if its static fingerprint is
   unchanged, it may be reused, from its lock, which Pivot reads as it is, or
   from its run-cache entry, which Pivot finds under the key that version filed
