@@ -245,8 +245,6 @@ class AgentRpcHandler:
 
     _engine: Engine
     _event_buffer: EventBuffer | None
-    # The error mode `set_on_error` chose for RPC runs; None until it is called, and RPC runs
-    # then take the session's
     _on_error: OnError | None
 
     def __init__(

@@ -1479,20 +1479,14 @@ class Engine:
             0, cancelled if queued is None else _merge_run_requests(cancelled, queued)
         )
 
-    def _take_restart(self) -> RunRequested | None:
-        """Remove and return the next restart to replay: the cancelled run's request, with the
-        queued request of its options, else the oldest queued request."""
-        self._queue_cancelled_request()
-        return self._restart_pending.pop(0) if self._restart_pending else None
-
     async def _replay_restarts(self) -> None:
         """Replay what waits, the cancelled run's request first, when no run runs; the others
         wait for the replay to end. While the pipeline is invalid (a missing input, a rejected
         reload) they wait for the run or reload that fixes it."""
         if self._run_state == _RunState.IDLE and self._pipeline_error is None:
-            restart = self._take_restart()
-            if restart is not None:
-                await self._handle_run_requested(restart)
+            self._queue_cancelled_request()
+            if self._restart_pending:
+                await self._handle_run_requested(self._restart_pending.pop(0))
 
     def _drop_removed_stages_from_queue(self) -> None:
         """Take the stages a reload removed out of every request queued to replay; drop a
@@ -3657,9 +3651,6 @@ class Engine:
             reran = await self._reload_and_rerun(event)
         finally:
             self._reload_done.set()
-        # A good reload that starts no run leaves the waiting requests to replay now. The reload
-        # took the stages it removed out of the queued ones (``_reload_and_rerun``); the held
-        # cancelled run's request loses them as it is queued here (``_queue_cancelled_request``)
         await self._replay_restarts()
         if not event["data_paths"]:
             return

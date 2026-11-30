@@ -295,12 +295,12 @@ async def test_agent_rpc_source_run_with_params(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("set_on_error", "on_error"),
     [
-        pytest.param([], OnError.KEEP_GOING, id="session-mode"),
-        pytest.param(["fail"], OnError.FAIL, id="set-on-error-mode"),
+        pytest.param(None, OnError.KEEP_GOING, id="session-mode"),
+        pytest.param("fail", OnError.FAIL, id="set-on-error-mode"),
     ],
 )
 async def test_agent_rpc_run_takes_the_session_run_options(
-    set_on_error: list[str], on_error: OnError
+    set_on_error: str | None, on_error: OnError
 ) -> None:
     """An RPC run takes the run options of the engine's session (`repro --watch --serve
     --no-commit --keep-going --resources gpu=2`), and the error mode `set_on_error` chose."""
@@ -315,9 +315,14 @@ async def test_agent_rpc_run_takes_the_session_run_options(
             socket_path=Path("/tmp/unused.sock"), handler=AgentRpcHandler(engine=engine)
         )
         send, recv = anyio.create_memory_object_stream[InputEvent](16)
-        for mode in set_on_error:
+        if set_on_error is not None:
             response = await source._handle_request(
-                {"jsonrpc": "2.0", "method": "set_on_error", "params": {"mode": mode}, "id": 1},
+                {
+                    "jsonrpc": "2.0",
+                    "method": "set_on_error",
+                    "params": {"mode": set_on_error},
+                    "id": 1,
+                },
                 send,
             )
             assert response is not None and response.get("result") is True, response
