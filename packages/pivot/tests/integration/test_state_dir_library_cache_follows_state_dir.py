@@ -73,11 +73,11 @@ if __name__ == "__main__":
 
 
 def _cache_objects(cache_dir: pathlib.Path) -> list[str]:
-    """The content objects under ``cache_dir/files``: ``<2 hex>/<rest>``, not refs or dotfiles."""
+    """The content objects under ``cache_dir/files``: ``<2 hex>/<rest>``, not dotfiles."""
     return sorted(
         path.relative_to(cache_dir).as_posix()
         for path in (cache_dir / "files").glob("*/*")
-        if path.is_file() and path.parent.name != "refs" and not path.name.startswith(".")
+        if path.is_file() and not path.name.startswith(".")
     )
 
 

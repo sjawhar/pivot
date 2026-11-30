@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from pivot import config, exceptions, loaders, types
-from pivot.storage import cache, listing, naming, ownership, store, track
+from pivot.storage import cache, naming, ownership, store, track
+from tests import helpers
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -33,73 +34,6 @@ def _helper_ref(
     )
 
 
-def test_cache_store_round_trip(tmp_path: pathlib.Path) -> None:
-    cache_dir = tmp_path / "cache"
-    state_dir = tmp_path / ".pivot"
-    cache_store = store.CacheStore(cache_dir=cache_dir, state_dir=state_dir)
-
-    ref = _helper_ref("stage", None, types.ArtifactTag.DATA, loaders.Text())
-    output_path = cache_store.prepare_output(ref)
-    output_path.write_text("hello cache")
-
-    cache_store.commit(ref, output_path)
-    checkout_path = cache_store.checkout(ref)
-
-    assert checkout_path.read_text() == "hello cache"
-    assert cache_store.exists(ref) is True
-
-
-def test_cache_store_prepare_output_commit_pattern(tmp_path: pathlib.Path) -> None:
-    cache_dir = tmp_path / "cache"
-    cache_store = store.CacheStore(cache_dir=cache_dir, state_dir=None)
-
-    ref = _helper_ref("stage", "output", types.ArtifactTag.DATA, loaders.Text())
-    output_path = cache_store.prepare_output(ref)
-    output_path.write_text("content")
-
-    output_hash = cache_store.commit(ref, output_path)
-    assert len(output_hash["hash"]) == 16
-    assert cache_store.checkout(ref).read_text() == "content"
-
-
-def test_cache_store_pickle_round_trip(tmp_path: pathlib.Path) -> None:
-    cache_dir = tmp_path / "cache"
-    cache_store = store.CacheStore(cache_dir=cache_dir, state_dir=None)
-    ref = _helper_ref("stage", None, types.ArtifactTag.DATA, loaders.Text())
-    output_path = cache_store.prepare_output(ref)
-    output_path.write_text("pickle cache")
-    cache_store.commit(ref, output_path)
-
-    restored = pickle.loads(pickle.dumps(cache_store))
-    assert restored.checkout(ref).read_text() == "pickle cache"
-
-
-def test_cache_store_hash_artifact_types(tmp_path: pathlib.Path) -> None:
-    cache_dir = tmp_path / "cache"
-    cache_store = store.CacheStore(cache_dir=cache_dir, state_dir=None)
-
-    file_ref = _helper_ref("stage", None, types.ArtifactTag.DATA, loaders.Text())
-    file_path = cache_store.prepare_output(file_ref)
-    file_path.write_text("hash me")
-    cache_store.commit(file_ref, file_path)
-
-    file_hash = cache_store.hash_artifact(file_ref)
-    assert "hash" in file_hash
-    assert "manifest" not in file_hash
-
-    dir_ref = _helper_ref("stage", "dir", types.ArtifactTag.DIRECTORY, loaders.PathOnly())
-    dir_path = cache_store.prepare_output(dir_ref)
-    (dir_path / "a.txt").write_text("a")
-    cache_store.commit(dir_ref, dir_path)
-
-    hashed_dirs = dict[str, listing.HashedDirectory]()
-    dir_hash = cache_store.hash_artifact(dir_ref, hashed_dirs=hashed_dirs)
-    assert types.is_dir_hash(dir_hash)
-    assert {entry["relpath"] for entry in hashed_dirs[dir_hash["hash"]]["listing"]["files"]} == {
-        "a.txt"
-    }
-
-
 def test_workspace_store_round_trip(tmp_path: pathlib.Path) -> None:
     workspace_store = store.WorkspaceStore(
         project_root=tmp_path, pipeline_name="pipe", input_bindings={}
@@ -108,7 +42,7 @@ def test_workspace_store_round_trip(tmp_path: pathlib.Path) -> None:
     output_path = workspace_store.prepare_output(ref)
     output_path.write_text("hello workspace")
 
-    workspace_store.commit(ref, output_path)
+    helpers.commit_output(workspace_store, ref, output_path)
     checkout_path = workspace_store.checkout(ref)
 
     assert checkout_path.read_text() == "hello workspace"
@@ -123,7 +57,7 @@ def test_workspace_store_prepare_output_commit_pattern(tmp_path: pathlib.Path) -
     output_path = workspace_store.prepare_output(ref)
     output_path.write_text("content")
 
-    output_hash = workspace_store.commit(ref, output_path)
+    output_hash = helpers.commit_output(workspace_store, ref, output_path)
     assert len(output_hash["hash"]) == 16
     assert workspace_store.checkout(ref).read_text() == "content"
 
@@ -140,7 +74,7 @@ def test_workspace_store_commit_and_restore(tmp_path: pathlib.Path) -> None:
     output_path = workspace_store.prepare_output(ref)
     output_path.write_text("hello cache")
 
-    output_hash = workspace_store.commit(ref, output_path)
+    output_hash = helpers.commit_output(workspace_store, ref, output_path)
 
     output_path.unlink()
     assert not output_path.exists()
@@ -165,7 +99,7 @@ def test_workspace_store_keeps_a_tracked_file_that_lands_during_restore_staging(
     ref = _helper_ref("stage", None, types.ArtifactTag.DIRECTORY, loaders.PathOnly())
     output_path = workspace_store.prepare_output(ref)
     (output_path / "cached.txt").write_text("cached")
-    output_hash = workspace_store.commit(ref, output_path)
+    output_hash = helpers.commit_output(workspace_store, ref, output_path)
     cache.remove_output(output_path)
 
     original_checkout = cache._checkout_with_fallback
@@ -543,7 +477,7 @@ def _helper_cached_directory_output(
     """A committed directory output whose workspace copy then changed: a restore replaces it."""
     output_path = workspace_store.prepare_output(ref)
     (output_path / "cached.txt").write_text("cached")
-    output_hash = workspace_store.commit(ref, output_path)
+    output_hash = helpers.commit_output(workspace_store, ref, output_path)
     (output_path / "cached.txt").write_text("changed")
     (output_path / "extra.txt").write_text("extra")
     return output_path, output_hash
@@ -729,8 +663,8 @@ def test_workspace_store_restore_records_pvt_members_before_writing_them(
     notes = output_path / "notes.pvt"
     notes.write_text("stage notes")
     (output_path / "value.txt").write_text("v")
-    output_hash = workspace_store.commit(
-        ref, output_path, written={ownership.normalized(notes): frozenset[str]()}
+    output_hash = helpers.commit_output(
+        workspace_store, ref, output_path, written={ownership.normalized(notes): frozenset[str]()}
     )
     cache.remove_output(output_path)
     recorded = list[dict[pathlib.Path, str]]()
@@ -753,7 +687,7 @@ def test_workspace_store_pickle_round_trip(tmp_path: pathlib.Path) -> None:
     ref = _helper_ref("stage", None, types.ArtifactTag.DATA, loaders.Text())
     output_path = workspace_store.prepare_output(ref)
     output_path.write_text("pickle workspace")
-    workspace_store.commit(ref, output_path)
+    helpers.commit_output(workspace_store, ref, output_path)
 
     restored = pickle.loads(pickle.dumps(workspace_store))
     assert restored.checkout(ref).read_text() == "pickle workspace"
@@ -867,7 +801,6 @@ def test_workspace_store_resolves_external_input(tmp_path: pathlib.Path) -> None
 
 def test_store_spec_round_trip(tmp_path: pathlib.Path) -> None:
     spec: store.StoreSpec = {
-        "kind": "workspace",
         "cache_dir": str(tmp_path / "cache"),
         "project_root": str(tmp_path),
         "pipeline_name": "pipe",
@@ -944,30 +877,6 @@ def test_output_identities_by_path_maps_display_paths_to_identities(
     }
 
 
-def test_store_spec_cache_uses_the_configured_state_dir(tmp_path: pathlib.Path) -> None:
-    """A reconstructed cache store hashes outputs through the configured StateDB."""
-    (tmp_path / ".pivot").mkdir()
-    (tmp_path / ".pivot" / "config.yaml").write_text("core:\n  state_dir: alternate-state\n")
-    spec: store.StoreSpec = {
-        "kind": "cache",
-        "cache_dir": str(tmp_path / "cache"),
-        "project_root": str(tmp_path),
-        "pipeline_name": "pipe",
-        "input_bindings": {},
-        "checkout_modes": [config.CheckoutMode.SYMLINK],
-    }
-
-    round_trip = pickle.loads(pickle.dumps(spec))
-    rebuilt = store.store_from_spec(round_trip)
-    assert isinstance(rebuilt, store.CacheStore)
-    ref = _helper_ref("stage", None, types.ArtifactTag.DATA, loaders.Text())
-    output = rebuilt.prepare_output(ref)
-    output.write_text("state path")
-    rebuilt.commit(ref, output)
-
-    assert (tmp_path / "alternate-state" / "state.lmdb").is_dir()
-
-
 @pytest.mark.parametrize("mode", list(config.CheckoutMode))
 def test_workspace_store_refuses_replacing_tracked_file_inside_directory_output(
     tmp_path: pathlib.Path, mode: config.CheckoutMode
@@ -989,7 +898,7 @@ def test_workspace_store_refuses_replacing_tracked_file_inside_directory_output(
     )
     output_path = workspace_store.prepare_output(output_ref)
     (output_path / "generated.txt").write_text("generated")
-    output_hash = workspace_store.commit(output_ref, output_path)
+    output_hash = helpers.commit_output(workspace_store, output_ref, output_path)
     cache.remove_output(output_path)
     tracked_path = output_path / "saved.txt"
     tracked_path.parent.mkdir(parents=True)
@@ -1014,7 +923,7 @@ def test_workspace_store_refuses_replacing_tracked_file_inside_directory_output(
 
     # `pivot commit` of an output that holds a tracked file links it into the cache: refused
     with pytest.raises(exceptions.PivotError, match="user-owned"):
-        workspace_store.commit(output_ref, output_path)
+        helpers.commit_output(workspace_store, output_ref, output_path)
 
     assert not output_path.is_symlink()
     assert tracked_path.read_text() == "user input"
