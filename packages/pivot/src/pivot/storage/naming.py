@@ -942,7 +942,7 @@ def _cache_mounts_path(root: pathlib.Path, view_key: str) -> pathlib.Path:
 def _record_cache_mounts(
     cache_dir: pathlib.Path, layout: StoreLayout, points: frozenset[str] | None
 ) -> None:
-    """Record, for this view, the mount points a read of the cache's register and refs depends
+    """Record, for this view, the mount points a read of the cache's register depends
     on: those below the cache root, or, when the register follows a linked object store, those
     below that register and that store (every root of the store records the same)."""
     host, machine, mount_ns = this_view()

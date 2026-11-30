@@ -2220,22 +2220,6 @@ class Engine:
             state_dir=default_state_dir,
         )
         self._warn_ignored_committed_files(committed_before, project_root)
-
-        # Materialize presentation symlinks for successful stages
-        from pivot.storage import presentation
-
-        try:
-            presentation.present(
-                project_root=project_root,
-                pipeline_name=pipeline.name,
-                cache_dir=cache_dir / "files",
-                stages=all_stages,
-            )
-        except pivot_exceptions.OutputOwnershipError as exc:
-            _logger.warning("Presentation symlinks skipped: %s", exc)
-        except Exception:
-            _logger.debug("Presentation layer failed", exc_info=True)
-
         return results
 
     def _wait_for_futures_snapshot(
@@ -2467,7 +2451,6 @@ class Engine:
 
         pipeline = self._require_pipeline()
         store_spec = store_mod.StoreSpec(
-            kind="workspace",
             cache_dir=str(cache_dir / "files"),
             project_root=str(project_root),
             pipeline_name=pipeline.name,
@@ -2844,7 +2827,7 @@ class Engine:
         current_fingerprint: dict[str, str],
         current_params: dict[str, Any],
         out_paths: list[str],
-        store: store_mod.Store,
+        store: store_mod.WorkspaceStore,
         stage_state_dir: pathlib.Path,
         state_dir: pathlib.Path,
         results: dict[str, executor_core.ExecutionSummary],

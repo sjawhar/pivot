@@ -91,7 +91,6 @@ def _worker_info(
         deps=deps or {},
         outs=[output],
         store_spec={
-            "kind": "workspace",
             "cache_dir": str(tmp_path / ".pivot" / "cache"),
             "project_root": str(tmp_path),
             "pipeline_name": "incremental",

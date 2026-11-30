@@ -80,7 +80,6 @@ def _make_stage_info(
         "signature": None,
         "outs": outs,
         "store_spec": {
-            "kind": "workspace",
             "cache_dir": str(tmp_path / ".pivot" / "cache"),
             "project_root": str(tmp_path),
             "pipeline_name": "test",

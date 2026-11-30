@@ -2757,14 +2757,20 @@ def _swap_in(
         logger.debug(f"Backup cleanup failed (non-critical): {e}")
 
 
+def kept_path(path: pathlib.Path) -> pathlib.Path:
+    """A fresh name beside ``path`` to keep an entry Pivot moved aside or staged and cannot put
+    back or remove: no restore or stage write removes it and no reader takes it for ``path``."""
+    return path.with_name(f"{path.name}.pivot-kept-{secrets.token_hex(4)}")
+
+
 def _put_back_checked(moved: pathlib.Path, path: pathlib.Path) -> None:
     """Rename the entry a restore moved from ``path`` to ``moved`` back, after its check refused
     it or failed: it may hold a user's file.
 
     A directory's rename replaces at most an empty directory made at ``path`` since; any other
     entry goes back only while ``path`` is free. One that cannot go back is never left under its
-    backup name, which a later restore removes: it is renamed to a name no restore removes, and a
-    warning names it.
+    backup name, which a later restore removes: it is renamed to a name no restore removes
+    (``kept_path``), and a warning names it.
     """
     reason: OSError
     try:
@@ -2775,7 +2781,7 @@ def _put_back_checked(moved: pathlib.Path, path: pathlib.Path) -> None:
         reason = FileExistsError(errno.EEXIST, "a new entry took its place", str(path))
     except OSError as e:
         reason = e
-    kept = path.with_name(f"{path.name}.pivot-kept-{secrets.token_hex(4)}")
+    kept = kept_path(path)
     try:
         moved.rename(kept)
     except OSError as e:
