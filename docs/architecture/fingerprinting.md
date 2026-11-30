@@ -347,13 +347,15 @@ code on disk now. After an edit to the static code, `pivot commit` of such outpu
 for the old code refuses the stage, naming it, and writes no lock and no run-cache entry: the
 fingerprint never sees the import and the mark was set for the old code, so the commit has no mark
 to record, and the bare fingerprint would let an edit to the imported module serve those outputs
-as cached; `pivot repro` runs the stage instead. `pivot verify` reports a marked stage as failed,
-with the uncovered-import reason, until it reruns without an uncovered import. Under `--no-commit`
-the warning adds that `pivot commit` keeps the mark when it records these outputs. A user class
-reached only through a loaded input (an object in a `loaders.Pickle()` input whose class the stage
-never names) counts as a module the stage imported, because unpickling imports its module while
-the stage runs; naming the class in the parameter's annotation (`Annotated[Box, loaders.Pickle()]`)
-covers it.
+as cached; `pivot repro` runs the stage instead. A record of other code beside a lock of the code
+on disk now is stale (a run that skips the stage from its lock leaves it): that lock decides the
+code's marks, or their absence, and the record refuses nothing. `pivot verify` reports a marked
+stage as failed, with the uncovered-import reason, until it reruns without an uncovered import.
+Under `--no-commit` the warning adds that `pivot commit` keeps the mark when it records these
+outputs. A user class reached only through a loaded input (an object in a `loaders.Pickle()` input
+whose class the stage never names) counts as a module the stage imported, because unpickling
+imports its module while the stage runs; naming the class in the parameter's annotation
+(`Annotated[Box, loaders.Pickle()]`) covers it.
 
 The warning's fix is a static import with the module read by name in the stage's own code
 (`pkg.mod.NAME`, or `pkg.mod` passed itself), which the walk then covers, or `StageParams`. An import
@@ -382,7 +384,7 @@ a thread native code starts outside `_thread`. Each has a remedy:
 | A user module that a covered module loads at import time through `importlib.util` and `exec_module`, `EntryPoint.load()` or `importlib.__import__` | It is excused, as on main, and not fingerprinted itself: an edit to it is seen only through values the stage reads from the covered module, or when the covered module changes. Import it statically |
 | A package resource read through `importlib.resources` (`files(helpers).joinpath("table.txt")`) | It is data, not code: declare it with `pipeline.input` |
 | A module created without a source file (CPython's `pyexpat.errors`, Cython's `_cython_3_3_0`) | It has no source to fingerprint; a change to it is a change to the library or interpreter that created it |
-| `pivot repro --no-commit`, then `pivot commit` of outputs edited by hand since that run | `pivot commit` records them against the static fingerprint, the "trust me" path, with the marks of the lock and of that run's record that were set for the same static code; over a mark set for other static code it refuses the stage, which has no mark to record. Outputs the run wrote, unchanged since, are recorded with the manifest the run kept in StateDB (`nocommit:<stage>`), its mark included, so the stage still reruns; when an input or a param of that run changed since, `pivot commit` refuses the stage, unless the record is stale and the lock already records those outputs with the current inputs: then it records the lock's manifest plus the run's marks when the static code is the same (`skip.carry_rerun_marks`) |
+| `pivot repro --no-commit`, then `pivot commit` of outputs edited by hand since that run | `pivot commit` records them against the static fingerprint, the "trust me" path, with the marks of the lock and of that run's record that were set for the same static code; over a mark set for other static code it refuses the stage, which has no mark to record, unless the lock is of the static code on disk now: that lock decides, and a stale record of other code beside it refuses nothing. Outputs the run wrote, unchanged since, are recorded with the manifest the run kept in StateDB (`nocommit:<stage>`), its mark included, so the stage still reruns; when an input or a param of that run changed since, `pivot commit` refuses the stage, unless the record is stale and the lock already records those outputs with the current inputs: then it records the lock's manifest plus the run's marks when the static code is the same (`skip.carry_rerun_marks`) |
 | A result cached by an earlier Pivot version | If its static fingerprint is unchanged, it may be reused, from its lock, which Pivot reads as it is, or from its run-cache entry, which Pivot finds under the key that version filed it under (unmarked, with each directory the stage reads whole hashed from its listing the way that version hashed it: `worker.older_pivot_input_hash`, `listing.legacy_digest`). `_CACHE_SCHEMA_VERSION` keys only the fingerprint caches in state.lmdb, not the lock or run cache. A stage whose static walk reaches a user class method or a user module gains entries in its manifest, so it reruns once as Code changed after the upgrade. That accepted one-time rerun writes the current manifest; later runs reuse it until code or inputs change. Run `pivot repro --force <stage>` once to re-check a stage you know imports dynamically. Upgrading from 0.10.4, a stage that reaches a library installed from git, a local path or a local archive gains that library's `dist:` key, so it reruns once as Code changed; so does a stage that reads the project's module through a library package (`company.local.f()` after `import company.local`, where `company` is a namespace package shared with an installed library), which gains that module's `module:` and `func:` entries (0.10.4 ran such a stage without them where its worker imported the module by name, from a `PYTHONPATH` entry or a `src` layout, and failed it in the worker where discovery sent the module by value); a stage that reaches neither keeps its lock. The same upgrade moves `_CACHE_SCHEMA_VERSION` from 43 to 45, so each stage's manifest is computed once more instead of read from the manifest cache; that alone reruns nothing, because the `byname:` and `submodule:` entries the new version records never reach a lock. Upgrading from 0.5.6 or earlier, every stage with outputs reruns once as Code changed, because each output's tag (`out:<key>:tag`) joined the manifest; that run is checked, so it marks a stage that imports dynamically |
 
 ### Code Edited After Discovery
@@ -448,8 +450,9 @@ can still be reported cached until a run uses the module. Unreadable does not ma
 current: each rerun runs what that loader runs, which can still be the stale bytecode. A `pivot
 commit` of outputs no run recorded (the "trust me" commit) carries the mark the stage's previous
 lock or `--no-commit` record holds while the static code is the code that mark was set for, and
-refuses the stage after an edit to it; with no mark it writes a lock without the mark, and the
-next run reports the stage as cached. A loader with only PEP 302's `load_module` and no
+refuses the stage after an edit to it (a stale record of other code beside a lock of the code now
+refuses nothing); with no mark it writes a lock without the mark, and the next run reports the
+stage as cached. A loader with only PEP 302's `load_module` and no
 `exec_module`, which CPython 3.13 still imports with an `ImportWarning` (its import system calls
 `load_module` "slated for removal in Python 3.15"), is left unwrapped, so the import works as
 without Pivot; no recorder sees its module compile, and it is judged as below, where its loader

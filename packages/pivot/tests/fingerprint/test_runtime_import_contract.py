@@ -342,6 +342,53 @@ def test_d3_hand_commit_after_a_code_edit_over_a_flagged_no_commit_run_is_refuse
     assert yaml.safe_load(_output(project))["v"] == 14
 
 
+# The same stage reading the module through a static import, which the walk covers.
+_STATIC_IMPORT = """\
+import helpers.lib
+from pivot import Pipeline, stage
+
+
+@stage
+def count(text: str) -> dict:
+    return {"v": helpers.lib.VALUE + len(text.splitlines())}
+
+
+with Pipeline("t") as pipeline:
+    count(pipeline.input("lines.txt", t=str))
+"""
+
+
+def test_d3_hand_commit_over_a_lock_of_the_code_now_ignores_a_stale_record_of_other_code(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A run of the static import writes an unmarked lock. A flagged `repro --no-commit` of the
+    runtime import leaves a marked record; back on the static import, `pivot repro` skips the stage
+    from its lock and leaves that record. The lock is of the code on disk now and decides its
+    marks, so outputs placed by hand commit without the stale record's mark, and an edit to the
+    module, which the walk covers, still reruns the stage."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _STATIC_IMPORT})
+    first = helpers.run_pivot(project, home, "repro")
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _UNCOVERED not in _flat(first)
+    (project / "pipeline.py").write_text(_RUNTIME_IMPORT)
+    flagged = helpers.run_pivot(project, home, "repro", "--no-commit")
+    assert _UNCOVERED in _flat(flagged), flagged.stdout + flagged.stderr
+    (project / "pipeline.py").write_text(_STATIC_IMPORT)
+    skipped = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "cached"' in skipped.stdout, skipped.stdout
+    _place_output_by_hand(project, "v: 0\n")
+
+    committed = helpers.run_pivot(project, home, "commit")
+
+    assert committed.returncode == 0, committed.stdout + committed.stderr
+    assert "uncovered-import:" not in _lock_path(project).read_text()
+    _edit_lib(project)
+    edited = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in edited.stdout, edited.stdout
+    assert yaml.safe_load(_output(project))["v"] == 103
+
+
 # D4 -------------------------------------------------------------------------------------------
 
 _ALREADY_IMPORTED = """\

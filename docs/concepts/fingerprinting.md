@@ -171,7 +171,7 @@ and a thread native code starts outside `_thread`:
   hand after that run: `pivot commit` records them against the static
   fingerprint, the "trust me" path, with the lock's or the run's mark when it
   was set for the same code (and refuses the stage over a mark set for other
-  code).
+  code, unless the lock is of the code on disk now: then the lock decides).
   Outputs the run wrote, unchanged since, are recorded with the manifest the
   run recorded, the mark included, or refused when an input or a param of that
   run changed since (or the run recorded no inputs), unless the stage's lock
@@ -452,15 +452,17 @@ module: it picks that `.pyc` when its header matches the `.py` file's time and
 size. The first stage in each process that uses such a module logs why ("Pivot
 cannot trust the code of user module '…'"), naming the loader (the real one,
 when an import hook wraps it), and what to do: import the module without that
-loader, or accept that the stage reruns on every run. After a run that used
-such a module, Pivot never reports the stage as cached, unless you `pivot
-commit` outputs that no run recorded while the stage's lock carries no mark; a
-lock written before the loader was installed, or by an earlier Pivot, can
-still be reported cached until a run uses the module. Each rerun runs whatever
-that loader runs: if the loader runs old bytecode, the output is still the old
-code's. Pivot stops claiming the result is fresh; it cannot make your loader
-run the current code. A loader with only the old `load_module` method still
-imports as it does without Pivot, and its module is treated the same way.
+loader, or accept that the stage reruns on every run. After a run of the
+stage's current code that used such a module, Pivot never reports the stage as
+cached: a `pivot commit` of outputs that no run recorded keeps the mark the
+stage's lock or `--no-commit` record holds for the code on disk now, and
+refuses the stage when that mark was set for code edited since. A lock written
+before the loader was installed, or by an earlier Pivot, can still be reported
+cached until a run uses the module. Each rerun runs whatever that loader runs:
+if the loader runs old bytecode, the output is still the old code's. Pivot
+stops claiming the result is fresh; it cannot make your loader run the current
+code. A loader with only the old `load_module` method still imports as it does
+without Pivot, and its module is treated the same way.
 
 A module imported before Pivot starts, by `sitecustomize` or a `.pth` import
 line (in the `pivot` process and in every worker), was loaded before Pivot
@@ -499,7 +501,10 @@ lock does not already record those outputs with the current inputs), it refuses
 the stage instead. Outputs edited by hand since that run are recorded against
 the code on disk now, the "trust me" path, with the run's mark, or the lock's,
 when it was set for that code; when the code changed since the run that set a
-mark, `pivot commit` refuses the stage, naming it: run it instead.
+mark, `pivot commit` refuses the stage, naming it: run it instead. A record of
+other code beside a lock of the code on disk now is stale (a run that skips
+the stage from its lock leaves it): the lock decides, and the record refuses
+nothing.
 
 ### Same Module in the Worker
 

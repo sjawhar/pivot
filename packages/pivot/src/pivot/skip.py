@@ -68,8 +68,9 @@ def carry_rerun_marks(previous: dict[str, str] | None, manifest: dict[str, str])
     the stage still reruns. Marks set for other static code are not carried: they describe a run
     of that code. `manifest` then stands alone, which is sound only when it carries its own marks,
     as a lock's manifest does. The fingerprint never sees an uncovered import, so the "trust me"
-    commit refuses a stage whose marked lock or `--no-commit` record is of other static code
-    instead of recording the bare fingerprint (`executor.commit`).
+    commit refuses a stage whose marked lock, or marked `--no-commit` record beside no lock of the
+    code now, is of other static code, instead of recording the bare fingerprint
+    (`executor.commit`).
     """
     if previous is None:
         return manifest

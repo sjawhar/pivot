@@ -578,7 +578,8 @@ outputs (edited by hand, or written another way) are recorded against the code
 on disk now, with a rerun mark (a run imported a module its fingerprint does
 not cover) that the stage's lock or `--no-commit` record holds for that code;
 when such a mark was set for code changed since, `pivot commit` refuses the
-stage and records nothing for it: run it again.
+stage and records nothing for it: run it again. (A record of other code beside
+a lock of the code on disk now is stale and refuses nothing.)
 
 ### `pivot gc`
 

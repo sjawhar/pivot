@@ -337,14 +337,16 @@ def _commit_stages(
             # set for the code on disk now, but after a code edit nothing can say which apply, and
             # the bare fingerprint would let an edit to a module only that run saw serve these
             # outputs as cached. Refuse the stage before the unit instead: a run decides its marks
-            # afresh.
-            if writer_manifest is None:
+            # afresh. A lock of the code on disk now decides that code's marks, or their absence;
+            # a record of other code beside it is stale (a run that skips the stage from its lock
+            # leaves it, and would leave it again), so it refuses nothing.
+            lock_manifest = previous_lock["code_manifest"] if previous_lock is not None else None
+            if writer_manifest is None and (
+                lock_manifest is None or skip.strip_rerun_marks(lock_manifest) != fingerprint
+            ):
                 refusal: tuple[str, str] | None = None
                 for source, manifest in (
-                    (
-                        "its lock records",
-                        previous_lock["code_manifest"] if previous_lock is not None else None,
-                    ),
+                    ("its lock records", lock_manifest),
                     ("its --no-commit record holds", run_manifest),
                 ):
                     if manifest is None:
@@ -465,11 +467,7 @@ def _commit_stages(
                     read_hashes = writer_reads
                 else:
                     code_manifest = skip.carry_rerun_marks(
-                        run_manifest,
-                        skip.carry_rerun_marks(
-                            previous_lock["code_manifest"] if previous_lock is not None else None,
-                            fingerprint,
-                        ),
+                        run_manifest, skip.carry_rerun_marks(lock_manifest, fingerprint)
                     )
                     if (
                         previous_lock is not None
