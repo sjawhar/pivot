@@ -557,7 +557,10 @@ run's file. Read a previous output through `pipeline.previous()` on an
 (a value its format cannot encode, a returned path that does not exist), the
 stage fails and the previous outputs, cache and lock stay as they were. A file
 or directory the stage returned as a `pathlib.Path` output is moved back where
-the stage left it.
+the stage left it. When Pivot cannot move it back, because part of it is still
+where the stage left it (a move from another filesystem stopped part way), it
+keeps the whole copy beside the output as `.pivot-staged.<name>` and names it
+in a warning.
 
 ---
 
