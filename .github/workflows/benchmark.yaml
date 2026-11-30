@@ -3,7 +3,9 @@ name: Benchmark
 # A pull request runs the benchmark only when it carries the `benchmark` label (AGENTS.md says
 # when one gets it): eight jobs, about 140 job-minutes, on the hosted-job cap that every repository
 # of the sjawhar account shares. It runs every project except the 1,000-stage ones, so each job
-# stays well under an hour. The weekly schedule and manual runs add the 1,000-stage projects.
+# stays well under an hour. The weekly schedule and manual runs add the 1,000-stage projects; a
+# manual run measures only the projects its `projects` input names, when it names any. A red
+# weekly run opens an issue with its comparisons (the `report` job).
 on:
   pull_request:
     # ready_for_review: a draft runs no job of this workflow (every job below carries the draft
@@ -24,6 +26,13 @@ on:
       head:
         description: Ref measured as the head
         default: main
+      projects:
+        description: Projects to measure, as a JSON list such as ["chain-100"]; empty measures all
+        default: ""
+      report:
+        description: Open an issue when the run is red, as the weekly run does
+        type: boolean
+        default: false
 
 env:
   UV_VERSION: 0.9.18
@@ -42,7 +51,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true') && contains(github.event.pull_request.labels.*.name, 'benchmark') && (github.event.action != 'labeled' || github.event.label.name == 'benchmark') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The jobs only read the repository, and no step after a checkout needs its git credentials.
+# The jobs only read the repository, and no step after a checkout needs its git credentials. The
+# report job alone also writes issues.
 permissions:
   contents: read
 
@@ -93,6 +103,7 @@ jobs:
         project: >-
           ${{ fromJSON(github.event_name == 'pull_request'
           && '["multi","chain-10","chain-100","fan-10","fan-100","diamond-10","diamond-100"]'
+          || inputs.projects
           || '["multi","chain-10","chain-100","chain-1000","fan-10","fan-100","fan-1000","diamond-10","diamond-100","diamond-1000"]') }}
 
     steps:
@@ -148,6 +159,11 @@ jobs:
           (cd base && uv sync --locked --no-dev --package pivot --compile-bytecode)
           (cd head && uv sync --locked --no-dev --package pivot --compile-bytecode)
 
+      # status, verify and `repro --dry-run` read the mount table, so their cost can grow with the
+      # number of mount points; the log records how many this runner has.
+      - name: Count the mount points
+        run: wc -l < /proc/self/mountinfo
+
       - name: Run base and head interleaved
         run: >-
           python head/benchmarks/run.py --project ${{ matrix.project }}
@@ -155,18 +171,68 @@ jobs:
           --variant "head=$GITHUB_WORKSPACE/head/.venv/bin/pivot"
           --reps "$BENCH_REPS" --work "$RUNNER_TEMP/bench" --out-dir results
 
-      - name: Upload both result files
+      # The comparison also goes to results/comparison.txt, which the upload below keeps for the
+      # report job.
+      - name: Compare head with base
+        run: |-
+          echo "base $(git -C base rev-parse HEAD) head $(git -C head rev-parse HEAD)" > results/comparison.txt
+          status=0
+          python head/benchmarks/compare.py results/base.jsonl results/head.jsonl \
+            --threshold-file head/benchmarks/threshold.json >> results/comparison.txt 2>&1 || status=$?
+          cat results/comparison.txt
+          exit "$status"
+
+      - name: Thresholds this run would set (an A/A run's when base and head build the same pivot)
+        if: always()
+        run: python head/benchmarks/compare.py results/base.jsonl results/head.jsonl --derive-threshold
+
+      - name: Upload the result files and the comparison
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-${{ matrix.project }}
           path: results/
 
-      - name: Compare head with base
-        run: >-
-          python head/benchmarks/compare.py results/base.jsonl results/head.jsonl
-          --threshold-file head/benchmarks/threshold.json
+  # A red weekly run, or a manual run with `report` set, opens one issue that holds each
+  # project's comparison, so that a regression on main reaches a person.
+  report:
+    needs: [unit, bench]
+    if: failure() && (github.event_name == 'schedule' || inputs.report)
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
 
-      - name: Thresholds this run would set (an A/A run's when base and head build the same pivot)
-        if: always()
-        run: python head/benchmarks/compare.py results/base.jsonl results/head.jsonl --derive-threshold
+    steps:
+      - name: Download the comparisons
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: benchmark-*
+          path: artifacts
+
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |-
+          shopt -s nullglob
+          {
+            echo "The $EVENT_NAME run of Benchmark is red: $RUN_URL"
+            echo
+            echo "Each project's comparison follows. A project without one stopped before it compared; its job log says why."
+            for dir in artifacts/benchmark-*; do
+              echo
+              echo "## ${dir#artifacts/benchmark-}"
+              echo
+              if [ -f "$dir/comparison.txt" ]; then
+                echo '```'
+                cat "$dir/comparison.txt"
+                echo '```'
+              else
+                echo "No comparison."
+              fi
+            done
+          } > issue.md
+          gh issue create --title "Benchmark: the $EVENT_NAME run $RUN_ID is red" --body-file issue.md

@@ -9,14 +9,18 @@ jobs' `if`s and the concurrency group for each kind of event.
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
 import subprocess
+import sys
 from typing import Any, cast
 
 import pytest
 import yaml
+
+import run
 
 _WORKFLOW = pathlib.Path(__file__).parents[1] / ".github" / "workflows" / "benchmark.yaml"
 _GIT_ENV = {
@@ -87,8 +91,10 @@ def _helper_contains(haystack: object, needle: object) -> bool:
 
 
 def _helper_evaluate_expression(text: str, context: dict[str, Any]) -> object:
-    """Evaluate the `||`, `&&`, `==`, `!=`, `contains()`, literal and property subset of GitHub
-    expressions: `&&` binds tighter than `||`, and each returns one of its operands."""
+    """Evaluate the `||`, `&&`, `==`, `!=`, `contains()`, `fromJSON()`, `failure()`, literal and
+    property subset of GitHub expressions: `&&` binds tighter than `||`, and each returns one of
+    its operands. `failure()` is the context's `failure`: whether a job the evaluated one needs
+    failed."""
     tokens: list[str] = _TOKEN.findall(text)
     if "".join(tokens).replace(" ", "") != re.sub(r"\s", "", text):
         raise NotImplementedError(f"unsupported expression: {text!r}")
@@ -115,9 +121,16 @@ def _helper_evaluate_expression(text: str, context: dict[str, Any]) -> object:
         if token in ("true", "false", "null"):
             return {"true": True, "false": False, "null": None}[token]
         if position < len(tokens) and tokens[position] == "(":
+            take("(")
+            if token == "failure":
+                take(")")
+                return bool(context["failure"])
+            if token == "fromJSON":
+                value = either()
+                take(")")
+                return json.loads(str(value))
             if token != "contains":
                 raise NotImplementedError(f"function {token}() in {text!r}")
-            take("(")
             haystack = either()
             take(",")
             needle = either()
@@ -494,3 +507,165 @@ def test_benchmark_jobs_run_exactly_when_the_run_joins_the_pull_requests_group(
         "unit and bench must run or skip together, and a run must take the pull request's group "
         + "exactly when it is a pull-request run whose jobs run; any other run takes its run id"
     )
+
+
+_PR_PROJECTS = ["multi", "chain-10", "chain-100", "fan-10", "fan-100", "diamond-10", "diamond-100"]
+_ALL_PROJECTS = [
+    "multi",
+    *(f"{shape}-{n}" for shape in ("chain", "fan", "diamond") for n in (10, 100, 1000)),
+]
+# A stand-in for gh that appends each call's arguments and --body-file text to $FAKE_GH_LOG.
+_FAKE_GH = """#!{python}
+import json, os, pathlib, sys
+args = sys.argv[1:]
+body = pathlib.Path(args[args.index("--body-file") + 1]).read_text()
+with open(os.environ["FAKE_GH_LOG"], "a") as log:
+    log.write(json.dumps({{"args": args, "body": body, "repo": os.environ["GH_REPO"]}}) + "\\n")
+"""
+
+
+def _helper_dispatch_event(**inputs: object) -> dict[str, Any]:
+    return {**_helper_other_event("workflow_dispatch"), "inputs": inputs}
+
+
+def _helper_step(job: str, name: str) -> dict[str, Any]:
+    workflow: dict[str, Any] = yaml.safe_load(_WORKFLOW.read_text())
+    return next(step for step in workflow["jobs"][job]["steps"] if step.get("name") == name)
+
+
+def _helper_run_step(
+    step: dict[str, Any], cwd: pathlib.Path, context: dict[str, Any], path: str = ""
+) -> subprocess.CompletedProcess[str]:
+    """Run a `run` step as GitHub's default shell does (`bash -e`), with its `env` evaluated and
+    `path` before the rest of PATH."""
+    script = cwd.parent / f"{cwd.name}-step.sh"
+    script.write_text(str(_helper_evaluate(step["run"], context)))
+    step_env = {k: str(_helper_evaluate(v, context) or "") for k, v in step.get("env", {}).items()}
+    env = {
+        **_GIT_ENV,
+        **step_env,
+        "PATH": f"{path}:{_GIT_ENV['PATH']}" if path else _GIT_ENV["PATH"],
+    }
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", str(script)],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("context", "projects"),
+    [
+        pytest.param(_helper_pull_request_event("synchronize", "benchmark"), _PR_PROJECTS, id="pr"),
+        pytest.param(_helper_other_event("schedule"), _ALL_PROJECTS, id="schedule"),
+        pytest.param(_helper_dispatch_event(projects=""), _ALL_PROJECTS, id="dispatch-all"),
+        pytest.param(
+            _helper_dispatch_event(projects='["chain-100"]'), ["chain-100"], id="dispatch-one"
+        ),
+    ],
+)
+def test_bench_matrix_runs_the_projects_each_event_measures(
+    context: dict[str, Any], projects: list[str]
+) -> None:
+    workflow: dict[str, Any] = yaml.safe_load(_WORKFLOW.read_text())
+
+    matrix = _helper_evaluate(workflow["jobs"]["bench"]["strategy"]["matrix"]["project"], context)
+
+    assert matrix == projects
+
+
+def test_pull_requests_time_the_read_only_commands_at_100_stages_and_weekly_runs_at_1000() -> None:
+    read_only = run._READ_ONLY_PROJECTS  # pyright: ignore[reportPrivateUsage] - the harness's own table
+    assert read_only & set(_PR_PROJECTS) == {"chain-100"}
+    assert read_only - set(_PR_PROJECTS) == {"chain-1000"}
+    assert read_only < set(_ALL_PROJECTS)
+
+
+@pytest.mark.parametrize(
+    ("context", "failed", "opens"),
+    [
+        pytest.param(_helper_other_event("schedule"), True, True, id="weekly-red"),
+        pytest.param(_helper_other_event("schedule"), False, False, id="weekly-green"),
+        pytest.param(_helper_dispatch_event(report=True), True, True, id="manual-report-red"),
+        pytest.param(_helper_dispatch_event(report=False), True, False, id="manual-red"),
+        pytest.param(_helper_dispatch_event(report=True), False, False, id="manual-report-green"),
+        pytest.param(
+            _helper_pull_request_event("synchronize", "benchmark"), True, False, id="pr-red"
+        ),
+    ],
+)
+def test_a_red_weekly_run_opens_an_issue_and_a_pull_request_run_does_not(
+    context: dict[str, Any], failed: bool, opens: bool
+) -> None:
+    workflow: dict[str, Any] = yaml.safe_load(_WORKFLOW.read_text())
+    report = workflow["jobs"]["report"]
+
+    assert set(report["needs"]) == {"unit", "bench"}
+    assert _helper_job_runs(report, {**context, "failure": failed}) is opens
+
+
+def test_the_report_opens_one_issue_with_each_projects_comparison(tmp_path: pathlib.Path) -> None:
+    artifacts = tmp_path / "work" / "artifacts"
+    (artifacts / "benchmark-chain-100").mkdir(parents=True)
+    red = "REGRESSION chain-100/pipeline/status cpu_s: base 0.874 head 1.383 (+58.2%, limit +4%)"
+    (artifacts / "benchmark-chain-100" / "comparison.txt").write_text(f"base a head b\n{red}\n")
+    # A job that failed before it compared uploads its results but no comparison.
+    (artifacts / "benchmark-fan-10").mkdir()
+    (artifacts / "benchmark-fan-10" / "base.jsonl").write_text("")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text(_FAKE_GH.format(python=sys.executable))
+    (bin_dir / "gh").chmod(0o755)
+    log = tmp_path / "gh.jsonl"
+    context = {
+        "github": {
+            "event_name": "schedule",
+            "repository": "sjawhar/pivot",
+            "server_url": "https://github.com",
+            "run_id": "42",
+            "token": "token",
+        },
+    }
+    step = _helper_step("report", "Open an issue")
+    step.setdefault("env", {})["FAKE_GH_LOG"] = str(log)
+
+    result = _helper_run_step(step, tmp_path / "work", context, path=str(bin_dir))
+
+    assert result.returncode == 0, result.stderr
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(calls) == 1, "one issue per red run"
+    assert calls[0]["args"][:2] == ["issue", "create"]
+    assert calls[0]["repo"] == "sjawhar/pivot"
+    body: str = calls[0]["body"]
+    assert "https://github.com/sjawhar/pivot/actions/runs/42" in body
+    assert red in body, "the issue must hold the comparison"
+    assert "fan-10" in body.split(red)[1], "a project that did not compare is still named"
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 2])
+def test_the_compare_step_keeps_the_comparisons_exit_code_and_saves_its_output(
+    tmp_path: pathlib.Path, exit_code: int
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    base = _helper_init(workspace / "base")
+    head = _helper_init(workspace / "head")
+    compare = workspace / "head" / "benchmarks" / "compare.py"
+    compare.parent.mkdir()
+    compare.write_text(
+        "import sys\n"
+        + "print('REGRESSION x', sys.argv[1:])\n"
+        + "print('stderr', file=sys.stderr)\n"
+        + f"sys.exit({exit_code})\n"
+    )
+    (workspace / "results").mkdir()
+
+    result = _helper_run_step(_helper_step("bench", "Compare head with base"), workspace, {})
+
+    assert result.returncode == exit_code
+    saved = (workspace / "results" / "comparison.txt").read_text()
+    assert saved.splitlines()[0] == f"base {base} head {head}"
+    assert "REGRESSION x" in saved and "stderr" in saved
+    assert "REGRESSION x" in result.stdout, "the job log shows the comparison too"

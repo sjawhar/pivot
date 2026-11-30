@@ -7,11 +7,19 @@ or pivot.tui. These tests catch accidental re-introduction of those imports.
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
+from typing import TYPE_CHECKING
+
+import pytest
+
+if TYPE_CHECKING:
+    import types
 
 # =============================================================================
 # Import boundary enforcement
@@ -21,37 +29,38 @@ _TEXTUAL_IMPORT_RE = re.compile(r"\bfrom\s+textual\b|\bimport\s+textual\b")
 _PIVOT_TUI_IMPORT_RE = re.compile(r"\bfrom\s+pivot\.tui\b|\bimport\s+pivot\.tui\b")
 _PIVOT_TUI_PKG_IMPORT_RE = re.compile(r"\bfrom\s+pivot_tui\b|\bimport\s+pivot_tui\b")
 
+# Anchored to this file, not the working directory: CI starts pytest at the repository root,
+# where a relative `src/pivot` names nothing and a scan of it passes.
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+_CORE = _REPO_ROOT / "packages" / "pivot" / "src" / "pivot"
+_PIVOT_TUI_PACKAGE = _REPO_ROOT / "packages" / "pivot-tui"
+
+
+def _helper_files_matching(
+    root: pathlib.Path, pattern: re.Pattern[str], skip: pathlib.Path | None = None
+) -> list[str]:
+    """The Python files under `root`, outside `skip`, whose text matches `pattern`. A scan that
+    reads no file fails, since it would find no violation whatever the tree holds."""
+    files = [p for p in root.rglob("*.py") if skip is None or not p.is_relative_to(skip)]
+    assert files, f"read no Python file under {root}"
+    return [str(p) for p in files if pattern.search(p.read_text("utf-8"))]
+
 
 def test_no_textual_imports_in_core() -> None:
     """Core pivot must not import Textual anywhere."""
-    root = pathlib.Path("src/pivot")
-    violations = list[str]()
-    for p in root.rglob("*.py"):
-        text = p.read_text("utf-8")
-        if _TEXTUAL_IMPORT_RE.search(text):
-            violations.append(str(p))
+    violations = _helper_files_matching(_CORE, _TEXTUAL_IMPORT_RE)
     assert not violations, f"Textual imports found in core: {violations}"
 
 
 def test_no_pivot_tui_imports_in_core() -> None:
     """Core pivot must not import from pivot.tui (old package location)."""
-    root = pathlib.Path("src/pivot")
-    violations = list[str]()
-    for p in root.rglob("*.py"):
-        text = p.read_text("utf-8")
-        if _PIVOT_TUI_IMPORT_RE.search(text):
-            violations.append(str(p))
+    violations = _helper_files_matching(_CORE, _PIVOT_TUI_IMPORT_RE)
     assert not violations, f"pivot.tui imports found in core: {violations}"
 
 
 def test_no_pivot_tui_imports_in_pivot_tui_package() -> None:
     """pivot-tui package must not import from pivot.tui (old package location)."""
-    root = pathlib.Path("packages/pivot-tui")
-    violations = list[str]()
-    for p in root.rglob("*.py"):
-        text = p.read_text("utf-8")
-        if _PIVOT_TUI_IMPORT_RE.search(text):
-            violations.append(str(p))
+    violations = _helper_files_matching(_PIVOT_TUI_PACKAGE, _PIVOT_TUI_IMPORT_RE)
     assert not violations, f"pivot.tui imports found in pivot-tui package: {violations}"
 
 
@@ -67,12 +76,11 @@ def test_pivot_tui_requires_a_released_pivot() -> None:
     { workspace = true }`` makes such a bound inert in the workspace, so ``uv lock --check`` and
     every CI job stay green while a wheel of that tree is unresolvable.
     """
-    root = pathlib.Path(__file__).resolve().parents[3]
     pivot_version = tomllib.loads(
-        (root / "packages" / "pivot" / "pyproject.toml").read_text("utf-8")
+        (_REPO_ROOT / "packages" / "pivot" / "pyproject.toml").read_text("utf-8")
     )["project"]["version"]
     dependencies = tomllib.loads(
-        (root / "packages" / "pivot-tui" / "pyproject.toml").read_text("utf-8")
+        (_REPO_ROOT / "packages" / "pivot-tui" / "pyproject.toml").read_text("utf-8")
     )["project"]["dependencies"]
     requirement = next(r for r in dependencies if re.match(r"^pivot(?![\w.\-])", r))
 
@@ -210,21 +218,73 @@ def test_importing_the_worker_entry_point_does_not_import_rich() -> None:
 
 def test_pivot_tui_imports_only_from_cli() -> None:
     """pivot_tui may only be imported from src/pivot/cli/."""
-    root = pathlib.Path("src/pivot")
-    violations = list[str]()
-
-    for p in root.rglob("*.py"):
-        # Skip CLI directory - it's allowed
-        if p.is_relative_to(root / "cli"):
-            continue
-
-        text = p.read_text("utf-8")
-
-        # Check for pivot_tui imports
-        if _PIVOT_TUI_PKG_IMPORT_RE.search(text):
-            violations.append(str(p))
-
+    violations = _helper_files_matching(_CORE, _PIVOT_TUI_PKG_IMPORT_RE, skip=_CORE / "cli")
     assert not violations, (
         f"pivot_tui imported outside src/pivot/cli/: {violations}. "
         "Only CLI modules may import pivot_tui."
     )
+
+
+# =============================================================================
+# The scans above read the package wherever pytest starts
+# =============================================================================
+
+# A plant per scan test: a file it must catch, relative to the repository root, and the import.
+_PLANTS = {
+    "test_no_textual_imports_in_core": ("packages/pivot/src/pivot/planted.py", "import textual"),
+    "test_no_pivot_tui_imports_in_core": (
+        "packages/pivot/src/pivot/planted.py",
+        "from pivot.tui import app",
+    ),
+    "test_no_pivot_tui_imports_in_pivot_tui_package": (
+        "packages/pivot-tui/src/pivot_tui/planted.py",
+        "import pivot.tui",
+    ),
+    "test_pivot_tui_imports_only_from_cli": (
+        "packages/pivot/src/pivot/engine/planted.py",
+        "import pivot_tui",
+    ),
+}
+
+
+def _helper_copied_boundary_tests(root: pathlib.Path) -> types.ModuleType:
+    """Load a copy of this file placed in a repository at `root` that has only the packages'
+    `__init__.py` files, so a scan reads that tree and no plant touches the real one."""
+    copy = root / "packages" / "pivot" / "tests" / pathlib.Path(__file__).name
+    copy.parent.mkdir(parents=True)
+    shutil.copyfile(__file__, copy)
+    for package in ("pivot/src/pivot", "pivot/src/pivot/cli", "pivot-tui/src/pivot_tui"):
+        (root / "packages" / package).mkdir(parents=True, exist_ok=True)
+        (root / "packages" / package / "__init__.py").write_text('"""Clean."""\n')
+    spec = importlib.util.spec_from_file_location("copied_import_boundary", copy)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("start", [".", "packages/pivot"], ids=["repository-root", "package"])
+@pytest.mark.parametrize("scan", sorted(_PLANTS))
+def test_boundary_scan_catches_a_planted_import_wherever_pytest_starts(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, scan: str, start: str
+) -> None:
+    copied = _helper_copied_boundary_tests(tmp_path)
+    monkeypatch.chdir(tmp_path / start)
+    getattr(copied, scan)()  # the clean tree passes
+
+    planted, line = _PLANTS[scan]
+    (tmp_path / planted).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / planted).write_text(f"{line}\n")
+
+    with pytest.raises(AssertionError, match=re.escape(str(tmp_path / planted))):
+        getattr(copied, scan)()
+
+
+@pytest.mark.parametrize("scan", sorted(_PLANTS))
+def test_boundary_scan_fails_when_it_reads_no_file(tmp_path: pathlib.Path, scan: str) -> None:
+    copied = _helper_copied_boundary_tests(tmp_path)
+    for init in (tmp_path / "packages").rglob("__init__.py"):
+        init.unlink()
+
+    with pytest.raises(AssertionError, match="read no Python file"):
+        getattr(copied, scan)()

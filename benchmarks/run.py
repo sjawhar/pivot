@@ -1,7 +1,11 @@
-"""Time `pivot repro` on generated projects, for several pivot builds interleaved.
+"""Time pivot commands on generated projects, for several pivot builds interleaved.
 
 Usage: run.py --project NAME --variant NAME=PATH_TO_PIVOT [--variant ...] [--reps 6]
               --work DIR --out-dir DIR
+
+A scenario is a project, a scope (gen.Scope) and a Kind: every project times `pivot repro` cold,
+warm, touch and edit; chain-100 and chain-1000 also time `pivot status`, `pivot verify` and
+`pivot repro --dry-run`.
 
 Each variant gets its own copy of the project under --work and writes one JSON line per
 command to <out-dir>/<variant>.jsonl. Within each scenario the variants take turns, and the
@@ -43,12 +47,34 @@ import gen
 
 
 class Kind(enum.StrEnum):
-    """What each measured command changes first; the value is the scenario name's last part."""
+    """What each measured command does; the value is the scenario name's last part.
+
+    The first four time `pivot repro`: cold after removing every output, lock and cache entry,
+    warm after changing nothing, touch after changing an input, edit after changing one stage's
+    code. The last three time a command that changes nothing, on the project the first four
+    left built, as an agent that polls a pipeline does.
+    """
 
     COLD = "cold"
     WARM = "warm"
     TOUCH = "touch"
     EDIT = "edit"
+    STATUS = "status"
+    VERIFY = "verify"
+    DRY_RUN = "dry-run"
+
+
+_REPRO_KINDS = (Kind.COLD, Kind.WARM, Kind.TOUCH, Kind.EDIT)
+# The pivot arguments each read-only kind runs, before the scope's own.
+_READ_ONLY_ARGS = {
+    Kind.STATUS: ("status",),
+    Kind.VERIFY: ("verify",),
+    Kind.DRY_RUN: ("repro", "--dry-run"),
+}
+# The projects that also time the read-only kinds: a 100-stage chain, which pull requests run,
+# and a 1,000-stage one, which the weekly and manual runs add (.github/workflows/benchmark.yaml).
+# Their cost grows with the stage count; sjawhar/pivot#525 tripled status's CPU at 1,000 stages.
+_READ_ONLY_PROJECTS = frozenset({"chain-100", "chain-1000"})
 
 
 _DROPPED_VARS = frozenset(
@@ -87,11 +113,12 @@ def session_members(sid: int) -> list[int]:
     members = list[int]()
     for stat in pathlib.Path("/proc").glob("[0-9]*/stat"):
         try:
-            fields = stat.read_text().rsplit(")", 1)[1].split()
+            # Bytes: a process's name is the file it executed, which need not be UTF-8.
+            fields = stat.read_bytes().rsplit(b")", 1)[1].split()
         except (FileNotFoundError, ProcessLookupError):
             continue
         # After the command name: state, ppid, pgrp, session.
-        if fields[0] != "Z" and int(fields[3]) == sid:
+        if fields[0] != b"Z" and int(fields[3]) == sid:
             members.append(int(stat.parent.name))
     return members
 
@@ -257,7 +284,7 @@ def _prepare(kind: Kind, root: pathlib.Path, scope: gen.Scope, stamp: str) -> No
     match kind:
         case Kind.COLD:
             _reset(root)
-        case Kind.WARM:
+        case Kind.WARM | Kind.STATUS | Kind.VERIFY | Kind.DRY_RUN:
             pass
         case Kind.TOUCH:
             (root / scope["touch"]).write_text(f"name: touched\nv: {stamp}\n")
@@ -295,19 +322,19 @@ def main(argv: list[str] | None = None) -> int:
     scopes = [gen.write_project(project, roots[name], pivot) for name, pivot in variants][0]
     out_dir.mkdir(parents=True, exist_ok=True)
     outs = {name: (out_dir / f"{name}.jsonl").open("w") for name, _ in variants}
+    kinds = tuple(Kind) if project in _READ_ONLY_PROJECTS else _REPRO_KINDS
     failed = 0
     try:
         for scope in scopes:
-            for kind in Kind:
+            for kind in kinds:
                 scenario = f"{project}/{scope['name']}/{kind}"
+                args = [*_READ_ONLY_ARGS.get(kind, ("repro",)), *scope["args"]]
                 for rep in range(reps):
                     order = variants if rep % 2 == 0 else variants[::-1]
                     for name, pivot in order:
                         root = roots[name]
                         _prepare(kind, root, scope, f"{scope['name']}-{rep}")
-                        measurement, output = measure(
-                            [str(pivot), "repro", *scope["args"]], root / scope["cwd"]
-                        )
+                        measurement, output = measure([str(pivot), *args], root / scope["cwd"])
                         summary = _SUMMARY.search(output)
                         row = Row(
                             scenario=scenario,
