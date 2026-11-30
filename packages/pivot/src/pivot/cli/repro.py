@@ -38,6 +38,7 @@ from pivot.types import (
     OnError,
     RunEventType,
     SchemaVersionEvent,
+    StageExplanation,
     categorize_stage_result,
 )
 
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     from pivot.cli.status import Explained
     from pivot.executor import ExecutionSummary
     from pivot.remote.run_cache import RemoteRef, RowPush
+    from pivot.status import WalkResult
 
 
 _logger = logging.getLogger(__name__)
@@ -123,7 +125,7 @@ def _configure_oneshot_source(
     )
 
 
-def _get_explanations(
+def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the run takes it
     stages_list: list[str] | None,
     force: bool = False,
     allow_missing: bool = False,
@@ -132,6 +134,7 @@ def _get_explanations(
     *,
     leave_out: bool = False,
     checkout_missing: bool = False,
+    remote: RemoteRef | None = None,
 ) -> Explained:
     """Resolve dependencies, build graph, and return stage explanations, with a row for each
     mapped stage not yet expanded (``status.not_expanded_status``: the run would expand it
@@ -141,7 +144,8 @@ def _get_explanations(
     expands without refusing (``cli_helpers.eligible_templates``), unless it commits nothing.
     The targets resolve as `pivot status` resolves them (``cli_helpers.resolve_mapped_targets``:
     a mapped stage not expanded stands for its producer), and a missing dependency stops it
-    unless ``allow_missing``.
+    unless ``allow_missing``. With ``remote`` (``--remote-run-cache``), the run-cache walk on it
+    decides each stage, the mapped stages' producers included (``status.walk_run_cache``).
 
     In leave-out mode (``repro --all --keep-going``, which refuses ``allow_missing``) it shows
     what that run would do instead, with ``checkout_missing``
@@ -156,12 +160,20 @@ def _get_explanations(
             no_commit=no_commit,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            remote=remote,
         )
     from pivot import status as status_mod
     from pivot.cli import console as tui_console_mod
     from pivot.cli import status as status_cli
 
-    result, known = cli_helpers.expand_mapped_stages(force=force, allow_missing=allow_missing)
+    known: dict[str, StageExplanation] | None = None
+    walked: WalkResult | None = None
+    if remote is None:
+        result, known = cli_helpers.expand_mapped_stages(force=force, allow_missing=allow_missing)
+    else:
+        result, walked = cli_helpers.expand_mapped_stages_walked(
+            remote, force=force, allow_missing=allow_missing
+        )
     order = cli_helpers.run_order(stages_list)
     removing = (
         []
@@ -197,6 +209,8 @@ def _get_explanations(
         allow_missing=allow_missing,
         graph=graph,
         known=known,
+        remote=remote,
+        walked=walked,
     )
     return status_cli.Explained(
         explanations=explanations,
@@ -209,7 +223,7 @@ def _get_explanations(
     )
 
 
-def _output_explain(
+def _output_explain(  # noqa: PLR0913 - the run's options, each shown as the run takes it
     stages_list: list[str] | None,
     force: bool = False,
     allow_missing: bool = False,
@@ -218,8 +232,10 @@ def _output_explain(
     *,
     leave_out: bool = False,
     checkout_missing: bool = False,
+    remote: RemoteRef | None = None,
 ) -> None:
-    """Output detailed stage explanations using status logic.
+    """Output detailed stage explanations using status logic, through the run-cache walk on
+    ``remote`` when given (``_get_explanations``).
 
     Raises:
         TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
@@ -237,6 +253,7 @@ def _output_explain(
         allow_uncached_incremental,
         leave_out=leave_out,
         checkout_missing=checkout_missing,
+        remote=remote,
     )
     pipeline = cli_helpers.get_pipeline()
     status_cli.output_explain_text(
@@ -253,7 +270,7 @@ def _output_explain(
         raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 
 
-def _dry_run(
+def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes it
     stages_list: list[str] | None,
     force: bool,
     as_json: bool,
@@ -264,12 +281,15 @@ def _dry_run(
     *,
     leave_out: bool = False,
     checkout_missing: bool = False,
+    remote: RemoteRef | None = None,
 ) -> None:
     """Show what would run without executing. A mapped stage not yet expanded would run: the
     run expands it once its producer is current, then runs its instances. A mapped stage the run
     refuses to expand would not run: the run fails it, and blocks each mapped stage behind it
     (``status_cli.DRY_RUN_SHOWN`` says how each such row is listed). An instance whose key left
-    its producer's listing would be removed (``status.orphaned_instances``); nothing is.
+    its producer's listing would be removed (``status.orphaned_instances``); nothing is. With
+    ``remote`` (``--remote-run-cache``), the run-cache walk decides each stage, and the JSON of a
+    stage it resolves says where from (``source``).
 
     Raises:
         TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
@@ -294,6 +314,7 @@ def _dry_run(
         allow_uncached_incremental,
         leave_out=leave_out,
         checkout_missing=checkout_missing,
+        remote=remote,
     )
     pipeline = cli_helpers.get_pipeline()
     removals = {
@@ -307,13 +328,15 @@ def _dry_run(
         else:
             click.echo("No stages to run")
     elif as_json:
-        stages = {
-            exp["stage_name"]: _run_common.DryRunJsonStageOutput(
+        stages = dict[str, _run_common.DryRunJsonStageOutput]()
+        for exp in explained.explanations:
+            stage = _run_common.DryRunJsonStageOutput(
                 would_run=exp["will_run"],
                 reason=exp["reason"] or "unchanged",
             )
-            for exp in explained.explanations
-        }
+            if "source" in exp:
+                stage["source"] = exp["source"]
+            stages[exp["stage_name"]] = stage
         stages.update(
             (
                 row.name,
@@ -1101,7 +1124,8 @@ def _run_oneshot_mode(
     default=None,
     help="Restore a stage that no lock matches and the local run cache has no row for from the "
     + "default remote's run-cache row, with no run; a row that cannot restore it is named and the "
-    + "stage runs. --dry-run and --explain read no row; refused with --watch, --serve and --tui. "
+    + "stage runs. --dry-run and --explain show a stage such a row would restore as skipped "
+    + "(remote run cache), downloading nothing; refused with --watch, --serve and --tui. "
     + "Default: the remote.run_cache config key.",
 )
 @click.option(
@@ -1279,8 +1303,8 @@ def repro(
     if not has_stages and not dry_run and not as_json:
         raise click.ClickException("No pipeline found (pipeline.py)")
 
-    # The remotes the run reads rows from and pushes to, resolved once, before any stage: only a
-    # one-shot run takes them (`cli_helpers.repro_remote_refs`)
+    # The remotes the run reads rows from and pushes to, resolved once, before any stage: a
+    # one-shot run takes both, --dry-run and --explain the one they walk (`repro_remote_refs`)
     run_cache_remote, push_remote = cli_helpers.repro_remote_refs(
         remote_run_cache,
         push,
@@ -1301,6 +1325,7 @@ def repro(
             allow_uncached_incremental=allow_uncached_incremental,
             leave_out=leave_out,
             checkout_missing=checkout_missing,
+            remote=run_cache_remote,
         )
         return
 
@@ -1318,6 +1343,7 @@ def repro(
             allow_uncached_incremental,
             leave_out=leave_out,
             checkout_missing=checkout_missing,
+            remote=run_cache_remote,
         )
         return
 

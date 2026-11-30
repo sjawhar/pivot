@@ -608,6 +608,11 @@ class ChangeDecision(TypedDict, total=False):
     recovery: Recovery
 
 
+# Where `status.walk_run_cache` resolved a stage that will not run from: its lock or a local
+# run-cache row ("local"), or the remote's run-cache row ("remote")
+type RunCacheSource = Literal["local", "remote"]
+
+
 class StageExplanation(TypedDict, total=False):
     """Detailed explanation of why a stage would run."""
 
@@ -620,6 +625,7 @@ class StageExplanation(TypedDict, total=False):
     dep_changes: Required[list[DepChange]]
     upstream_stale: Required[list[str]]
     recovery: Recovery  # what brings it up to date without running it, when something does
+    source: RunCacheSource  # set under `--remote-run-cache` alone, for a stage that will not run
 
 
 # =============================================================================
@@ -704,6 +710,7 @@ class PipelineStatusInfo(TypedDict):
     reason: str
     upstream_stale: list[str]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
+    source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
 
 class TrackedFileInfo(TypedDict):
@@ -779,6 +786,7 @@ class ExplainStageJson(TypedDict):
     dep_changes: list[DepChangeJson]
     upstream_stale: list[str]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
+    source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
 
 class ExplainOutput(TypedDict, total=False):

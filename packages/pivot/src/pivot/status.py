@@ -43,13 +43,17 @@ Example::
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import dataclasses
+import functools
 import logging
 import os
 import pathlib
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, NamedTuple, cast
 
+import pydantic
 import pygtrie
 
 from pivot import (
@@ -67,7 +71,9 @@ from pivot import (
 from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
+from pivot.executor import worker
 from pivot.remote import config as remote_config
+from pivot.remote import protocol, run_cache
 from pivot.remote import sync as transfer
 from pivot.storage import cache, listing, lock, member_skip, track
 from pivot.storage import state as state_mod
@@ -79,8 +85,10 @@ from pivot.types import (
     CodeChange,
     DepChange,
     FileHashEntry,
+    HashInfo,
     ImportCheckStatus,
     ImportStatusInfo,
+    LockData,
     ParamChange,
     PipelineStatus,
     PipelineStatusInfo,
@@ -89,6 +97,7 @@ from pivot.types import (
     StageExplanation,
     TrackedFileInfo,
     TrackedFileStatus,
+    identity_key,
 )
 
 if TYPE_CHECKING:
@@ -207,25 +216,38 @@ def _get_explanations_in_parallel(
             try:
                 explanations_by_name[stage_name] = future.result()
             except Exception as e:
-                message = exceptions.describe_error(e)
-                logger.warning(f"Failed to get explanation for {stage_name}: {message}")
-                explanations_by_name[stage_name] = StageExplanation(
-                    stage_name=stage_name,
-                    will_run=True,
-                    is_forced=False,
-                    reason=f"Error: {message}",
-                    code_changes=list[CodeChange](),
-                    param_changes=list[ParamChange](),
-                    dep_changes=list[DepChange](),
-                    upstream_stale=[],
-                )
+                explanations_by_name[stage_name] = _failed_explanation(stage_name, e)
 
+    _save_file_hashes(entries_per_stage)
+    return explanations_by_name
+
+
+def _failed_explanation(stage_name: str, error: Exception) -> StageExplanation:
+    """The explanation of a stage whose explanation failed with ``error``: it runs, its reason
+    names the error, and a warning says so."""
+    message = exceptions.describe_error(error)
+    logger.warning(f"Failed to get explanation for {stage_name}: {message}")
+    return StageExplanation(
+        stage_name=stage_name,
+        will_run=True,
+        is_forced=False,
+        reason=f"Error: {message}",
+        code_changes=list[CodeChange](),
+        param_changes=list[ParamChange](),
+        dep_changes=list[DepChange](),
+        upstream_stale=[],
+    )
+
+
+def _save_file_hashes(
+    entries_per_stage: Iterable[tuple[pathlib.Path, list[FileHashEntry]]],
+) -> None:
+    """Save the file-hash entries the explanations read, once per state directory."""
     entries_by_state_dir = dict[pathlib.Path, list[FileHashEntry]]()
     for state_dir, entries in entries_per_stage:
         entries_by_state_dir.setdefault(state_dir, []).extend(entries)
     for state_dir, entries in entries_by_state_dir.items():
         state_mod.save_file_hashes(state_dir, entries, create=False)
-    return explanations_by_name
 
 
 def _make_workspace_store(pipeline: registry.PipelineLike) -> store_mod.WorkspaceStore:
@@ -237,7 +259,21 @@ def _make_workspace_store(pipeline: registry.PipelineLike) -> store_mod.Workspac
     )
 
 
-def _explanations_for(
+def _tracked_inputs(
+    allow_missing: bool,
+    all_stages: dict[str, RegistryStageInfo],
+    restorable: Mapping[str, PvtData] | None,
+) -> tuple[dict[str, PvtData] | None, pygtrie.Trie[str] | None]:
+    """The tracked files an explanation takes a missing dependency's hash from: every one with
+    ``allow_missing`` (``_discover_tracked_files``), else those of ``restorable``, else none."""
+    tracked_files, tracked_trie = _discover_tracked_files(allow_missing, all_stages)
+    if tracked_files is None and restorable:
+        tracked_files = dict(restorable)
+        tracked_trie = _tracked_trie(tracked_files)
+    return tracked_files, tracked_trie
+
+
+def _explanations_for(  # noqa: PLR0913 - the walk's options beside the explanations'
     execution_order: list[str],
     all_stages: dict[str, RegistryStageInfo],
     pipeline: registry.PipelineLike,
@@ -247,6 +283,8 @@ def _explanations_for(
     known: Mapping[str, StageExplanation] | None,
     restorable: Mapping[str, PvtData] | None = None,
     assume_restored: Mapping[str, Collection[ArtifactIdentity]] | None = None,
+    remote: run_cache.RemoteRef | None = None,
+    walked: WalkResult | None = None,
 ) -> dict[str, StageExplanation]:
     """Each stage of ``execution_order``'s own explanation, before its upstream is counted
     (``_compute_explanations_with_upstream``): ``known``'s where it holds one, computed with the
@@ -254,11 +292,26 @@ def _explanations_for(
     missing tracked files that the restore brings back
     (``executor.core.MissingTrackedFiles.restorable``), with their ``.pvt`` data, which the
     explanations count as present (a dry run with ``--checkout-missing``). ``assume_restored``:
-    as ``_get_explanations_in_parallel`` takes it."""
-    tracked_files, tracked_trie = _discover_tracked_files(allow_missing, all_stages)
-    if tracked_files is None and restorable:
-        tracked_files = dict(restorable)
-        tracked_trie = _tracked_trie(tracked_files)
+    as ``_get_explanations_in_parallel`` takes it.
+
+    With ``remote`` (``--remote-run-cache``), the walk of the run-cache tiers decides them
+    instead (``walk_run_cache``), taking ``walked`` (``expand_current_walked``'s) as known, and
+    ``known`` is None."""
+    if remote is not None:
+        assert known is None, "the walk takes what it knows as `walked`"
+        result = walk_run_cache(
+            execution_order,
+            all_stages,
+            pipeline,
+            remote,
+            force=force,
+            allow_missing=allow_missing,
+            known=walked,
+            restorable=restorable,
+            assume_restored=assume_restored,
+        )
+        return {name: result.explanations[name] for name in execution_order}
+    tracked_files, tracked_trie = _tracked_inputs(allow_missing, all_stages, restorable)
     with fingerprint_mod.fingerprint_pass():
         for stage_name in execution_order:
             pipeline.ensure_fingerprint(stage_name)
@@ -284,7 +337,355 @@ def _explanations_for(
     }
 
 
-def get_pipeline_explanations(
+# =============================================================================
+# The walk of the run-cache tiers (`--remote-run-cache`)
+# =============================================================================
+
+REMOTE_RUN_CACHE_REASON = "remote run cache"
+"""The walk's reason for a stage the remote's run-cache row resolves."""
+
+LOCAL_RUN_CACHE_REASON = "local run cache"
+"""The walk's reason for a stage a local run-cache row resolves."""
+
+
+class WalkResult(NamedTuple):
+    """What ``walk_run_cache`` decided, by stage."""
+
+    explanations: dict[str, StageExplanation]
+    """Each stage's own explanation, before its upstream is counted; a stage the walk calls
+    cached carries ``source``."""
+    outputs: dict[str, dict[ArtifactIdentity, HashInfo]]
+    """Each stage the walk calls cached: its lock's or its row's output hashes."""
+    restored_locks: dict[str, LockData]
+    """Each stage resolved from a row (local or remote): the lock a restore of it writes
+    (``worker.restored_lock_data``)."""
+    listings: dict[str, listing.DirListing]
+    """Each listing read from the remote, by directory hash, checked against its record."""
+    misses: dict[str, run_cache.RowMiss]
+    """Each stage whose remote row restores nothing for a cause other than there being no row
+    (``run_cache.lookup_row``), with that miss."""
+
+
+def _no_walk() -> WalkResult:
+    return WalkResult({}, {}, {}, {}, {})
+
+
+@dataclasses.dataclass(slots=True)
+class _Walk:
+    """One walk's state (``walk_run_cache``)."""
+
+    all_stages: dict[str, RegistryStageInfo]
+    stage_dag: nx.DiGraph[str]
+    store: store_mod.WorkspaceStore
+    overrides: parameters.ParamsOverrides | None
+    default_state_dir: pathlib.Path
+    locks: dict[str, LockData | None]
+    stages_dirs: dict[str, pathlib.Path]
+    force: bool
+    allow_missing: bool
+    tracked_files: dict[str, PvtData] | None
+    tracked_trie: pygtrie.Trie[str] | None
+    assume_restored: Mapping[str, Collection[ArtifactIdentity]] | None
+    remote: run_cache.RemoteRef | None  # None once the remote could not be reached
+    result: WalkResult
+    stale: set[str]
+    entries: list[tuple[pathlib.Path, list[FileHashEntry]]]
+    storage: protocol.RemoteStorage | None = None
+
+    def decide(self, stage_name: str) -> None:
+        """Decide ``stage_name``, each stage upstream of it decided: from what the walk already
+        knows of it, else now. A stage stale on its own or below a stale one is stale, as
+        ``_compute_explanations_with_upstream`` counts it."""
+        upstream = [name for name in self.stage_dag.successors(stage_name) if name in self.stale]
+        explanation = self.result.explanations.get(stage_name)
+        if explanation is None:
+            info = self.all_stages[stage_name]
+            state_dir = registry.get_stage_state_dir(info, self.default_state_dir)
+            entries = list[FileHashEntry]()
+            self.entries.append((state_dir, entries))
+            try:
+                explanation = self._explain(stage_name, info, state_dir, upstream, entries)
+            except Exception as e:
+                explanation = _failed_explanation(stage_name, e)
+            self.result.explanations[stage_name] = explanation
+        if explanation["will_run"] or upstream:
+            self.stale.add(stage_name)
+
+    def _explanation(  # noqa: PLR0913 - the stage, and what its explanation reads
+        self,
+        stage_name: str,
+        info: RegistryStageInfo,
+        state_dir: pathlib.Path,
+        entries: list[FileHashEntry],
+        producer_hashes: dict[ArtifactIdentity, HashInfo],
+        unreadable: Mapping[ArtifactIdentity, str],
+    ) -> StageExplanation:
+        """The stage's explanation by its lock (``explain.get_stage_explanation``), with the
+        walk's options, its dependencies' hashes from ``producer_hashes`` where it holds them."""
+        return explain.get_stage_explanation(
+            stage_name,
+            cast("dict[str, str]", info["fingerprint"]),
+            info["deps"],
+            list(info["outs"]),
+            info["params"],
+            self.overrides,
+            state_dir,
+            self.store,
+            lock_data=self.locks[stage_name],
+            force=self.force,
+            allow_missing=self.allow_missing,
+            tracked_files=self.tracked_files,
+            tracked_trie=self.tracked_trie,
+            producer_hashes=producer_hashes,
+            file_hash_entries=entries,
+            unreadable_listings=unreadable,
+            assume_restored=()
+            if self.assume_restored is None
+            else self.assume_restored[stage_name],
+        )
+
+    def _explain(
+        self,
+        stage_name: str,
+        info: RegistryStageInfo,
+        state_dir: pathlib.Path,
+        upstream: list[str],
+        entries: list[FileHashEntry],
+    ) -> StageExplanation:
+        """The tiers in order: the lock (the explain path), then the local row, then the
+        remote's (``worker.take_run_cache_row``). A stage below a stale one takes no row and is
+        explained as without the walk: from the locks alone, its upstream then counted by
+        ``_compute_explanations_with_upstream``, so no key is computed for it."""
+        lock_data = self.locks[stage_name]
+        deps = info["deps"]
+        unreadable = dict[ArtifactIdentity, str]()
+        if upstream:
+            return self._explanation(
+                stage_name,
+                info,
+                state_dir,
+                entries,
+                explain.producer_output_hashes(
+                    self.locks, deps.values(), self.stages_dirs, self.store.cache_dir, unreadable
+                ),
+                unreadable,
+            )
+        fingerprint = cast("dict[str, str]", info["fingerprint"])
+        outs = list(info["outs"])
+        # Each stage the walk called cached gives its output hashes: its lock's, or the lock a
+        # restore from its row writes, whose directories' listings the remote's may hold alone
+        producer_hashes = explain.producer_output_hashes(
+            {**self.locks, **self.result.restored_locks},
+            deps.values(),
+            self.stages_dirs,
+            self.store.cache_dir,
+            unreadable,
+            fetched=self.result.listings,
+        )
+        hashed_dirs = dict[str, listing.HashedDirectory]()
+        dep_entries = list[FileHashEntry]()
+        with state_mod.open_readonly(state_dir, create=False) as state_db:
+            hashed = explain.dependency_hashes(
+                deps,
+                self.store,
+                state_db,
+                known=producer_hashes,
+                recorded=None if lock_data is None else lock_data["dep_hashes"],
+                allow_missing=self.allow_missing,
+                tracked_files=self.tracked_files,
+                tracked_trie=self.tracked_trie,
+                file_hash_entries=dep_entries,
+                hashed_dirs=hashed_dirs,
+            )
+        # With every dependency hashed, the explanation reads none again; else it names those
+        # it cannot hash, as it does without the walk
+        complete = not hashed.missing and not hashed.unreadable
+        if complete:
+            entries.extend(dep_entries)
+        explanation = self._explanation(
+            stage_name,
+            info,
+            state_dir,
+            entries,
+            hashed.hashes if complete else producer_hashes,
+            unreadable,
+        )
+        if not explanation["will_run"]:
+            assert lock_data is not None, "only a lock makes a stage current on its own"
+            self.result.outputs[stage_name] = lock_data["output_hashes"]
+            explanation["source"] = "local"
+            return explanation
+        if not complete:
+            return explanation
+        try:
+            params = parameters.get_effective_params(info["params"], stage_name, self.overrides)
+        except pydantic.ValidationError:
+            # The explanation names the invalid params; no key is computed from them
+            return explanation
+        listings = dict[str, listing.DirListing]()
+        with state_mod.open_readonly(state_dir, create=False) as state_db:
+            taken = worker.take_run_cache_row(
+                worker.RunCacheStage(
+                    name=stage_name,
+                    deps=deps,
+                    outs=outs,
+                    incremental=bool(info["incremental_inputs"]),
+                    unsafe_fingerprint=info["unsafe_fingerprint"],
+                    force=self.force,
+                    code_manifest=fingerprint,
+                    params=params,
+                    dep_hashes={
+                        identity_key(identity): hash_info
+                        for identity, hash_info in hashed.hashes.items()
+                    },
+                    hashed_dirs=hashed_dirs,
+                    lock_data=lock_data,
+                ),
+                self.store,
+                state_db,
+                state_dir=state_dir,
+                project_root=project.get_project_root(),
+                read_remote=None
+                if self.remote is None
+                else functools.partial(self._lookup, self.remote, stage_name, outs, listings),
+                restore=False,
+                unit=contextlib.nullcontext,
+            )
+        if taken is None:
+            return explanation
+        if isinstance(taken, run_cache.RowMiss):
+            if taken.kind == "no_row":
+                return explanation
+            self.result.misses[stage_name] = taken
+            missed = explanation.copy()
+            missed["reason"] = f"{explanation['reason']}; remote run cache: {taken.detail}"
+            return missed
+        self.result.outputs[stage_name] = taken.lock_data["output_hashes"]
+        self.result.restored_locks[stage_name] = taken.lock_data
+        self.result.listings.update(listings)
+        entries.extend(taken.file_hash_entries)
+        return StageExplanation(
+            stage_name=stage_name,
+            will_run=False,
+            is_forced=False,
+            reason=REMOTE_RUN_CACHE_REASON if taken.source == "remote" else LOCAL_RUN_CACHE_REASON,
+            code_changes=explanation["code_changes"],
+            param_changes=explanation["param_changes"],
+            dep_changes=explanation["dep_changes"],
+            upstream_stale=[],
+            source=taken.source,
+        )
+
+    def _lookup(
+        self,
+        remote: run_cache.RemoteRef,
+        stage_name: str,
+        outs: list[ArtifactRef],
+        listings: dict[str, listing.DirListing],
+        run_key: str,
+        cache_dir: pathlib.Path,
+    ) -> run_cache.RowHit | run_cache.RowMiss:
+        """The walk's read of the remote's row (``worker.take_run_cache_row``'s
+        ``read_remote``): ``run_cache.lookup_row``, which downloads nothing into the cache and
+        gives ``listings`` each listing it read from the remote. A miss other than no row is
+        named on stderr, as a run names it; after an unreachable remote, no later stage of the
+        walk reads it."""
+        if self.storage is None:
+            self.storage = protocol.open_remote(remote.url)
+        hit = asyncio.run(
+            run_cache.lookup_row(
+                self.storage, stage_name, run_key, outs, cache_dir, listings=listings
+            )
+        )
+        if isinstance(hit, run_cache.RowMiss) and hit.kind != "no_row":
+            logger.warning("%s", run_cache.describe_miss(stage_name, remote, run_key, hit))
+            if hit.kind == "unreachable":
+                self.remote = None
+        return hit
+
+
+def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk's
+    order: list[str],
+    all_stages: dict[str, RegistryStageInfo],
+    pipeline: registry.PipelineLike,
+    remote: run_cache.RemoteRef,
+    *,
+    force: bool,
+    allow_missing: bool,
+    known: WalkResult | None,
+    restorable: Mapping[str, PvtData] | None = None,
+    assume_restored: Mapping[str, Collection[ArtifactIdentity]] | None = None,
+) -> WalkResult:
+    """Decide each stage of ``order`` (an execution order) as `pivot repro --remote-run-cache`
+    would, one stage at a time, since each run key needs the output hashes above it: the one
+    walk `pivot status`, `status --explain`, `repro --explain`, `repro --dry-run` and the
+    leave-out dry run take under ``--remote-run-cache``, and `pivot pull --remote-run-cache`.
+
+    A stage ``known`` holds (``expand_current_walked``'s) keeps what it decided. A stage below a
+    stage the walk calls stale is stale, its reason ``Upstream stale (...)``: no key is computed
+    for it and no row read. Every other stage is first explained as without the walk
+    (``explain.get_stage_explanation``, with ``force``, ``allow_missing``, ``restorable`` and
+    ``assume_restored`` as ``_explanations_for`` takes them, its dependencies' hashes from the
+    stages above); a matching lock makes it cached with ``source: local``. A stage that would
+    run takes the run-cache tier the worker takes (``worker.take_run_cache_row``), checking and
+    writing nothing in the workspace: a local row whose outputs can be restored makes it cached
+    with ``source: local`` and the reason ``local run cache``; else, with no matching lock, the
+    row on ``remote`` (``run_cache.lookup_row``, which downloads nothing into the cache) makes
+    it cached with ``source: remote`` and the reason ``remote run cache``. A remote row that
+    restores nothing for any cause but there being none keeps the stage's explanation, its
+    reason ending ``; remote run cache: <cause>``, and logs the miss; after an unreachable
+    remote no later stage reads it.
+    """
+    _t = metrics.start()
+    try:
+        with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
+            tracked_files, tracked_trie = _tracked_inputs(allow_missing, all_stages, restorable)
+            with fingerprint_mod.fingerprint_pass():
+                for stage_name in order:
+                    pipeline.ensure_fingerprint(stage_name)
+            store = _make_workspace_store(pipeline)
+            default_state_dir = config.locate_state_dir()
+            locks = explain.read_locks(order, all_stages, default_state_dir, store.cache_dir)
+            result = (
+                _no_walk()
+                if known is None
+                else WalkResult(
+                    dict(known.explanations),
+                    dict(known.outputs),
+                    dict(known.restored_locks),
+                    dict(known.listings),
+                    dict(known.misses),
+                )
+            )
+            walk = _Walk(
+                all_stages=all_stages,
+                stage_dag=engine_graph.get_stage_dag(engine_graph.build_graph(all_stages)),
+                store=store,
+                overrides=parameters.load_params_yaml(pipeline),
+                default_state_dir=default_state_dir,
+                locks=locks,
+                stages_dirs={
+                    name: explain.stages_dir(all_stages[name], default_state_dir) for name in locks
+                },
+                force=force,
+                allow_missing=allow_missing,
+                tracked_files=tracked_files,
+                tracked_trie=tracked_trie,
+                assume_restored=assume_restored,
+                remote=remote,
+                result=result,
+                stale=set[str](),
+                entries=[],
+            )
+            for stage_name in order:
+                walk.decide(stage_name)
+            _save_file_hashes(walk.entries)
+            return result
+    finally:
+        metrics.end("status.walk_run_cache", _t)
+
+
+def get_pipeline_explanations(  # noqa: PLR0913 - the walk's options beside the explanations'
     stages: list[str] | None,
     single_stage: bool,
     all_stages: dict[str, RegistryStageInfo],
@@ -295,10 +696,14 @@ def get_pipeline_explanations(
     *,
     known: Mapping[str, StageExplanation] | None = None,
     restorable: Mapping[str, PvtData] | None = None,
+    remote: run_cache.RemoteRef | None = None,
+    walked: WalkResult | None = None,
 ) -> list[StageExplanation]:
     """Explain each stage of ``stages``' execution order. ``known`` holds explanations already
     computed with the same ``force``, ``allow_missing`` and ``restorable``
-    (``expand_current``'s). ``restorable``: as ``_explanations_for`` takes it."""
+    (``expand_current``'s). ``restorable``: as ``_explanations_for`` takes it. With ``remote``
+    (``--remote-run-cache``), the run-cache walk decides each stage (``walk_run_cache``), taking
+    ``walked`` (``expand_current_walked``'s) as known; ``known`` is then None."""
     _t = metrics.start()
     try:
         with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
@@ -320,6 +725,8 @@ def get_pipeline_explanations(
                 allow_missing=allow_missing,
                 known=known,
                 restorable=restorable,
+                remote=remote,
+                walked=walked,
             )
             explanations = [explanations_by_name[name] for name in execution_order]
             return _compute_explanations_with_upstream(explanations, stage_graph)
@@ -379,10 +786,69 @@ def expand_current(
     for the caller to pass on as ``known`` (computed with ``force``, ``allow_missing`` and
     ``restorable``).
     """
+    result, raw, _ = _expand_current(
+        pipeline,
+        None,
+        force=force,
+        allow_missing=allow_missing,
+        fetched=fetched,
+        restorable=restorable,
+        checks=checks,
+        no_commit=no_commit,
+        not_current=not_current,
+    )
+    return result, raw
+
+
+def expand_current_walked(
+    pipeline: registry.PipelineLike,
+    remote: run_cache.RemoteRef,
+    *,
+    force: bool = False,
+    allow_missing: bool = False,
+    fetched: Mapping[str, listing.DirListing] | None = None,
+    restorable: Mapping[str, PvtData] | None = None,
+    checks: expansion.InstanceChecks | None = None,
+    no_commit: bool = False,
+    not_current: set[str] | None = None,
+) -> tuple[expansion.Expansion, WalkResult]:
+    """``expand_current`` under ``--remote-run-cache``: the run-cache walk decides the producers
+    and their upstream stages (``walk_run_cache``, on ``remote``), so a producer is current when
+    the walk calls it cached, by its lock or a row; a producer resolved from a row expands from
+    the lock a restore of it writes, with the listings the walk read from the remote beside
+    ``fetched``. Returns the expansion and the walk, for the caller to pass on as ``walked``."""
+    result, _, walked = _expand_current(
+        pipeline,
+        remote,
+        force=force,
+        allow_missing=allow_missing,
+        fetched=fetched,
+        restorable=restorable,
+        checks=checks,
+        no_commit=no_commit,
+        not_current=not_current,
+    )
+    return result, walked
+
+
+def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's remote
+    pipeline: registry.PipelineLike,
+    remote: run_cache.RemoteRef | None,
+    *,
+    force: bool,
+    allow_missing: bool,
+    fetched: Mapping[str, listing.DirListing] | None,
+    restorable: Mapping[str, PvtData] | None,
+    checks: expansion.InstanceChecks | None,
+    no_commit: bool,
+    not_current: set[str] | None,
+) -> tuple[expansion.Expansion, dict[str, StageExplanation], WalkResult]:
+    """``expand_current``, its producers decided by the run-cache walk on ``remote`` when one is
+    given (``expand_current_walked``); returns the expansion, the explanations and the walk."""
     pipeline.reset_expansions()
     templates = pipeline.list_templates()
     if not templates:
-        return expansion.empty_expansion(), {}
+        return expansion.empty_expansion(), {}, _no_walk()
     _t = metrics.start()
     try:
         with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
@@ -392,8 +858,11 @@ def expand_current(
             order = engine_graph.get_execution_order(
                 stage_graph, sorted(producers & set(all_stages)), single_stage=False
             )
-            raw = (
-                _explanations_for(
+            walked = _no_walk()
+            if not order:
+                raw = dict[str, StageExplanation]()
+            elif remote is None:
+                raw = _explanations_for(
                     order,
                     all_stages,
                     pipeline,
@@ -402,9 +871,18 @@ def expand_current(
                     known=None,
                     restorable=restorable,
                 )
-                if order
-                else {}
-            )
+            else:
+                walked = walk_run_cache(
+                    order,
+                    all_stages,
+                    pipeline,
+                    remote,
+                    force=force,
+                    allow_missing=allow_missing,
+                    known=None,
+                    restorable=restorable,
+                )
+                raw = {name: walked.explanations[name] for name in order}
             enriched = _compute_explanations_with_upstream(
                 [raw[name] for name in order], stage_graph
             )
@@ -431,18 +909,21 @@ def expand_current(
             locks = explain.read_locks(
                 sorted(producers & current), all_stages, default_state_dir, files_dir
             )
+            # A producer a row resolves expands from the lock a restore of it writes
+            for name in sorted(walked.restored_locks.keys() & locks.keys()):
+                locks[name] = walked.restored_locks[name]
             result = expansion.expand_current(
                 pipeline,
                 locks,
                 waiting,
                 default_state_dir=default_state_dir,
                 cache_dir=files_dir,
-                fetched=fetched,
+                fetched={**(fetched or {}), **walked.listings} if walked.listings else fetched,
                 checks=checks,
                 pulled=current - unchanged,
                 workspace=_make_workspace_store(pipeline) if no_commit else None,
             )
-            return result, raw
+            return result, raw, walked
     finally:
         metrics.end("status.expand_current", _t)
 
@@ -616,7 +1097,8 @@ def _compute_explanations_with_upstream(
     ``recovery`` stays only when it brings the stage up to date without running it: a stage that
     will run keeps its own, and one current on its own gets ``Recovery.UPSTREAM``, but only when
     every stale upstream stage has a recovery too. A stage downstream of one that must run gets
-    none, since that run's outputs reach it. ``explanations`` arrive in execution order."""
+    none, since that run's outputs reach it. A stage the run-cache walk resolved keeps its
+    reason and its ``source`` (``walk_run_cache``). ``explanations`` arrive in execution order."""
     stale_stages = set[str]()
     recovered = set[str]()
     results = list[StageExplanation]()
@@ -631,10 +1113,10 @@ def _compute_explanations_with_upstream(
         if is_stale:
             stale_stages.add(exp["stage_name"])
 
-        # Compute updated reason
+        # Compute updated reason: a stage the walk resolved says which tier resolves it
         reason = (
             exp["reason"]
-            if exp["will_run"]
+            if exp["will_run"] or "source" in exp
             else (
                 f"{UPSTREAM_STALE_REASON_PREFIX} ({', '.join(upstream_stale)})"
                 if upstream_stale
@@ -662,12 +1144,14 @@ def _compute_explanations_with_upstream(
                 new_exp["recovery"] = Recovery.UPSTREAM
         if "recovery" in new_exp:
             recovered.add(exp["stage_name"])
+        if "source" in exp:
+            new_exp["source"] = exp["source"]
         results.append(new_exp)
 
     return results
 
 
-def get_pipeline_status(
+def get_pipeline_status(  # noqa: PLR0913 - the walk's options beside the status's
     stages: list[str] | None,
     single_stage: bool,
     all_stages: dict[str, RegistryStageInfo],
@@ -676,9 +1160,11 @@ def get_pipeline_status(
     graph: nx.DiGraph[str] | None = None,
     *,
     known: Mapping[str, StageExplanation] | None = None,
+    remote: run_cache.RemoteRef | None = None,
+    walked: WalkResult | None = None,
 ) -> tuple[list[PipelineStatusInfo], DiGraph[str]]:
-    """The status of each stage of ``stages``' execution order; ``known`` as
-    ``get_pipeline_explanations`` takes it."""
+    """The status of each stage of ``stages``' execution order; ``known``, ``remote`` and
+    ``walked`` as ``get_pipeline_explanations`` takes them."""
     _t = metrics.start()
     try:
         with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
@@ -699,6 +1185,8 @@ def get_pipeline_status(
                 force=False,
                 allow_missing=allow_missing,
                 known=known,
+                remote=remote,
+                walked=walked,
             )
             explanations = [explanations_by_name[name] for name in execution_order]
             enriched = _compute_explanations_with_upstream(explanations, stage_graph)
@@ -719,6 +1207,9 @@ def _explanations_to_status(explanations: list[StageExplanation]) -> list[Pipeli
         )
         if "recovery" in exp:
             row["recovery"] = exp["recovery"]
+        if "source" in exp:
+            # Last, under --remote-run-cache alone: a status without it prints v0.11.3's bytes
+            row["source"] = exp["source"]
         rows.append(row)
     return rows
 

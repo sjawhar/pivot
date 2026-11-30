@@ -23,7 +23,7 @@ from pivot import state_dir as state_dir_mod
 from pivot.cli import decorators as cli_decorators
 from pivot.engine import engine, sinks
 from pivot.executor import core as executor_core
-from pivot.types import OnError, RunEventType, StagesExpandedEvent
+from pivot.types import OnError, RunCacheSource, RunEventType, StagesExpandedEvent
 
 if TYPE_CHECKING:
     import concurrent.futures
@@ -341,10 +341,12 @@ def resolve_on_error(fail_fast: bool, keep_going: bool) -> OnError:
 
 
 class DryRunJsonStageOutput(TypedDict):
-    """JSON output for a single stage in dry-run mode."""
+    """JSON output for a single stage in dry-run mode. ``source`` (under ``--remote-run-cache``
+    alone) says where a stage that would skip is resolved from (``StageExplanation.source``)."""
 
     would_run: bool
     reason: str
+    source: NotRequired[RunCacheSource]
 
 
 class DryRunJsonOutput(TypedDict):

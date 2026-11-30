@@ -637,11 +637,11 @@ class PushDryRunSummary(TransferSummary):
     rows: NotRequired[list[str]]
 
 
-def _row_stages(targets: list[str] | None, all_stages: dict[str, RegistryStageInfo]) -> list[str]:
-    """The stages whose rows a push of ``targets`` sends, each once, in target order: every stage
-    when there are none; for a stage, or an output of one named by its identity or by its
-    workspace path, that stage, resolved as ``get_target_hashes`` resolves the target; for a
-    tracked path, none, as it has no row."""
+def row_stages(targets: list[str] | None, all_stages: dict[str, RegistryStageInfo]) -> list[str]:
+    """The stages whose rows a push of ``targets`` sends, or a pull fetches, each once, in
+    target order: every stage when there are none; for a stage, or an output of one named by its
+    identity or by its workspace path, that stage, resolved as ``get_target_hashes`` resolves the
+    target; for a tracked path, none, as it has no row."""
     if not targets:
         return list(all_stages)
     proj_root = project.get_project_root()
@@ -692,11 +692,11 @@ async def _push_rows(
     all_stages: dict[str, RegistryStageInfo],
     jobs: int,
 ) -> dict[str, run_cache_mod.RowPush]:
-    """Push the row of each stage of ``targets`` (``_row_stages``) that has a lock, one stage
+    """Push the row of each stage of ``targets`` (``row_stages``) that has a lock, one stage
     after another, each through ``run_cache.push_stage``; a stage whose records cannot be read
     fails alone."""
     pushed = dict[str, run_cache_mod.RowPush]()
-    for stage_name in _row_stages(targets, all_stages):
+    for stage_name in row_stages(targets, all_stages):
         row = _stage_row(stage_name, all_stages, state_dir, cache_dir)
         if row is None:
             continue
@@ -899,10 +899,10 @@ def _rows_to_push(
     cache_dir: pathlib.Path,
     unstored: set[str],
 ) -> list[str]:
-    """Each stage of ``targets`` (``_row_stages``) whose row a push would send, in target order:
+    """Each stage of ``targets`` (``row_stages``) whose row a push would send, in target order:
     one with a lock and a local row at its lock's key, read writing nothing (``unstored``)."""
     rows = list[str]()
-    for stage_name in _row_stages(targets, all_stages):
+    for stage_name in row_stages(targets, all_stages):
         row = _stage_row(stage_name, all_stages, state_dir, cache_dir, unstored=unstored)
         if isinstance(row, run_cache_mod.StageRow) and row.entry is not None:
             rows.append(stage_name)

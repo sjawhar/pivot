@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from pivot.expansion import Expansion, InstanceChecks
     from pivot.registry import PipelineLike, RegistryStageInfo
     from pivot.remote.run_cache import RemoteRef, RowPush
+    from pivot.status import WalkResult
     from pivot.storage import listing, track
     from pivot.storage.store import WorkspaceStore
     from pivot.types import StageExplanation
@@ -104,6 +105,35 @@ def expand_mapped_stages(
 
     return status_mod.expand_current(
         get_pipeline(),
+        force=force,
+        allow_missing=allow_missing,
+        fetched=fetched,
+        restorable=restorable,
+        checks=checks,
+        no_commit=no_commit,
+        not_current=not_current,
+    )
+
+
+def expand_mapped_stages_walked(
+    remote: RemoteRef,
+    *,
+    force: bool = False,
+    allow_missing: bool = False,
+    fetched: Mapping[str, listing.DirListing] | None = None,
+    restorable: Mapping[str, track.PvtData] | None = None,
+    checks: InstanceChecks | None = None,
+    no_commit: bool = False,
+    not_current: set[str] | None = None,
+) -> tuple[Expansion, WalkResult]:
+    """``expand_mapped_stages`` under ``--remote-run-cache``: the run-cache walk on ``remote``
+    decides whether each producer is current (``status.expand_current_walked``). Returns the
+    expansion with the walk, which the command passes on as ``walked``."""
+    from pivot import status as status_mod
+
+    return status_mod.expand_current_walked(
+        get_pipeline(),
+        remote,
         force=force,
         allow_missing=allow_missing,
         fetched=fetched,
@@ -588,10 +618,11 @@ def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
     (None: neither form given) and their config keys, each resolved once, before any stage.
 
     --dry-run and --explain finish no stage: ``--push`` with either is refused (exit 2), and
-    ``remote.push_on_repro`` there is named once on stderr and pushes nothing; neither reads a
-    remote row. A --watch, --serve or --tui session takes neither option: either one given is
-    refused (exit 2), and a config key that would turn one on there is named once on stderr and
-    gives no remote. Only a one-shot run gets the remotes."""
+    ``remote.push_on_repro`` there is named once on stderr and pushes nothing; they read the
+    remote's rows through the run-cache walk (``status.walk_run_cache``) and push nothing. A
+    --watch, --serve or --tui session takes neither option: either one given is refused
+    (exit 2), and a config key that would turn one on there is named once on stderr and gives
+    no remote. Only a one-shot run, --dry-run and --explain get the remote it reads rows from."""
     from pivot import config
 
     if dry_run or explain:
@@ -603,7 +634,7 @@ def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
             click.echo(
                 f"remote.push_on_repro does not apply to {option}: it pushes nothing", err=True
             )
-        return None, None
+        return remote_run_cache_ref(remote_run_cache), None
     if watch or serve or tui:
         if remote_run_cache or push:
             raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)

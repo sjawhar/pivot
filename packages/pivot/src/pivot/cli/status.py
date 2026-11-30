@@ -105,8 +105,17 @@ class Explained(NamedTuple):
     is_flag=True,
     help="Check for import updates (requires network). JSON adds an imports field.",
 )
+@click.option(
+    "--remote-run-cache/--no-remote-run-cache",
+    "remote_run_cache",
+    default=None,
+    help="Decide each stage as `pivot repro --remote-run-cache` would: a stage that no lock "
+    + "matches and that a local run-cache row, or the default remote's, would restore is "
+    + "cached, and JSON names its source (local or remote); nothing is downloaded. Default: the "
+    + "remote.run_cache config key.",
+)
 @click.pass_context
-def status(
+def status(  # noqa: PLR0913 - one value per option
     ctx: click.Context,
     stages: tuple[str, ...],
     verbose: bool,
@@ -117,10 +126,13 @@ def status(
     remote_only: bool,
     remote: bool,
     check_imports: bool,
+    remote_run_cache: bool | None,
 ) -> None:
     """Show pipeline, tracked files, and remote status."""
     cli_ctx = cli_helpers.get_cli_context(ctx)
     quiet = cli_ctx["quiet"]
+    # The remote whose run-cache rows the walk reads, resolved once (None: no walk)
+    run_cache_remote = cli_helpers.remote_run_cache_ref(remote_run_cache)
 
     stages_list = cli_helpers.stages_to_list(stages)
     pipeline = cli_decorators.get_pipeline_from_context()
@@ -133,12 +145,16 @@ def status(
     # Mapped stages expand first, as a run would expand them, so the stages shown hold their
     # instances and a target may name a mapped stage or one of its instances.
     expansion_result = expansion.empty_expansion()
-    known = dict[str, StageExplanation]()
+    known: dict[str, StageExplanation] | None = None
+    walked: status_mod.WalkResult | None = None
     shown_templates: list[str] | None = None
     given_targets = stages_list
     if pipeline is not None:
         if show_stages:
-            expansion_result, known = cli_helpers.expand_mapped_stages()
+            if run_cache_remote is None:
+                expansion_result, known = cli_helpers.expand_mapped_stages()
+            else:
+                expansion_result, walked = cli_helpers.expand_mapped_stages_walked(run_cache_remote)
         stages_list, shown_templates = cli_helpers.resolve_mapped_targets(
             stages_list, expansion_result
         )
@@ -199,6 +215,8 @@ def status(
                 pipeline=cli_helpers.get_pipeline(),
                 graph=graph,
                 known=known,
+                remote=run_cache_remote,
+                walked=walked,
             )
         else:
             pipeline_status, _ = status_mod.get_pipeline_status(
@@ -208,6 +226,8 @@ def status(
                 pipeline=cli_helpers.get_pipeline(),
                 graph=graph,
                 known=known,
+                remote=run_cache_remote,
+                walked=walked,
             )
 
     if show_tracked:
@@ -414,6 +434,8 @@ def _output_explain_json(
             )
             if "recovery" in exp:
                 stage_data["recovery"] = exp["recovery"]
+            if "source" in exp:
+                stage_data["source"] = exp["source"]
             stages.append(stage_data)
         # A mapped stage not yet expanded: a run would expand it and run its instances
         stages.extend(
@@ -546,7 +568,8 @@ def output_explain_text(
 
 def _print_pipeline_section(pipeline_status: list[PipelineStatusInfo], verbose: bool) -> None:
     """Print pipeline status section. A mapped stage not yet expanded, and an orphaned instance
-    of one, is always shown."""
+    of one, is always shown. Under ``--remote-run-cache``, the stages the remote's run-cache rows
+    resolve are named after the counts."""
     click.echo("Pipeline Status")
 
     if not pipeline_status:
@@ -558,6 +581,10 @@ def _print_pipeline_section(pipeline_status: list[PipelineStatusInfo], verbose: 
     total = len(pipeline_status) - not_expanded - orphaned
     stale = sum(1 for s in pipeline_status if s["status"] == PipelineStatus.STALE)
     click.echo(f"  {total} stages: {total - stale} cached, {stale} stale")
+    remote_hits = [s["name"] for s in pipeline_status if "source" in s and s["source"] == "remote"]
+    if remote_hits:
+        names = ", ".join(display.escape_control(name) for name in remote_hits)
+        click.echo(f"  \u21e3 {len(remote_hits)} stages in the remote run cache: {names}")
     if not_expanded:
         noun = "stage" if not_expanded == 1 else "stages"
         click.echo(f"  {not_expanded} mapped {noun} not yet expanded")

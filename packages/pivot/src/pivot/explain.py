@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import pathlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import pydantic
 
@@ -100,16 +100,19 @@ def producer_output_hashes(
     stages_dirs: Mapping[str, pathlib.Path],
     cache_dir: pathlib.Path | None,
     unreadable: dict[ArtifactIdentity, str] | None = None,
+    *,
+    fetched: Mapping[str, listing.DirListing] | None = None,
 ) -> dict[ArtifactIdentity, HashInfo]:
     """Merge the locked output hashes of already-read producer locks (by stage name).
 
     A dependency in ``deps`` on one file of a directory output finds that file's hash in the
     directory's listing: its producer's committed listing file (in ``stages_dirs``), else the
-    cache's object. A listing is read only for such a dependency, once per directory, so a
-    fresh clone needs no pull. A directory whose listing neither holds, or whose committed
-    listing cannot be used (``listing.read``), leaves its files to be hashed on disk; for the
-    latter, ``unreadable`` receives why, naming the file, by each file dependency on it: it is
-    the consumer's problem, not every stage's.
+    cache's object, else ``fetched``, which holds listings read from the remote, by directory
+    hash, already checked against their records (``status.walk_run_cache``'s). A listing is read
+    only for such a dependency, once per directory, so a fresh clone needs no pull. A directory
+    whose listing none holds, or whose committed listing cannot be used (``listing.read``),
+    leaves its files to be hashed on disk; for the latter, ``unreadable`` receives why, naming
+    the file, by each file dependency on it: it is the consumer's problem, not every stage's.
     """
     hashes = dict[ArtifactIdentity, HashInfo]()
     for lock_data in locks.values():
@@ -130,7 +133,9 @@ def producer_output_hashes(
         try:
             members = listing.read(committed, record, cache_dir)
         except exceptions.ListingMissingError:
-            continue
+            if fetched is None or record["hash"] not in fetched:
+                continue
+            members = fetched[record["hash"]]
         except exceptions.CorruptListingError as e:
             if unreadable is not None:
                 unreadable.update(dict.fromkeys(files, str(e)))
@@ -200,6 +205,90 @@ def find_tracked_hash(
             return types.FileHash(hash=entry["hash"])
 
     return None  # Path not found in the listing
+
+
+class DependencyHashes(NamedTuple):
+    """A stage's dependencies as ``dependency_hashes`` found them."""
+
+    hashes: dict[ArtifactIdentity, HashInfo]
+    """The hash of each dependency that has one, by identity."""
+    missing: list[str]
+    """The key of each dependency that exists nowhere and that no tracked file gives a hash."""
+    unreadable: list[str]
+    """Each dependency that cannot be read, named with why (``worker.hash_dependencies``)."""
+
+
+def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's hash can come from
+    deps: dict[str, types.ArtifactRef],
+    store: store_mod.WorkspaceStore,
+    state_db: state.StateDB | None,
+    *,
+    known: Mapping[ArtifactIdentity, HashInfo],
+    recorded: Mapping[ArtifactIdentity, HashInfo] | None,
+    allow_missing: bool,
+    tracked_files: dict[str, track.PvtData] | None,
+    tracked_trie: pygtrie.Trie[str] | None,
+    file_hash_entries: list[FileHashEntry] | None,
+    hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
+) -> DependencyHashes:
+    """The hash of each of a stage's dependencies, as its explanation takes them
+    (``get_stage_explanation``) and the run-cache walk keys its row by them
+    (``status.walk_run_cache``): ``known``'s for a dependency it holds, the disk's for every
+    other (``worker.hash_dependencies``, with ``state_db`` and ``hashed_dirs``), and, for one
+    missing on disk, the ``.pvt`` hash of the tracked file of ``tracked_files`` that tracks it,
+    else, with ``allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds.
+    ``file_hash_entries``, when given, receives the file-hash entry of every file read."""
+    pending_deps = {name: ref for name, ref in deps.items() if ref.identity not in known}
+    str_hashes, missing_deps, unreadable_deps, dep_entries = worker.hash_dependencies(
+        pending_deps,
+        store,
+        state_db,
+        hashed_dirs=hashed_dirs,
+    )
+    if file_hash_entries is not None:
+        file_hash_entries.extend(dep_entries)
+    dep_hashes = _to_identity_keyed(str_hashes)
+    for ref in deps.values():
+        if ref.identity in known:
+            dep_hashes[ref.identity] = known[ref.identity]
+
+    if allow_missing or tracked_files is not None:
+        unresolved = list[str]()
+        for dep_key in missing_deps:
+            ref = next(ref for ref in deps.values() if types.identity_key(ref.identity) == dep_key)
+            tracked_hash = None
+            if tracked_files is not None and tracked_trie is not None:
+                dep_path = project.normalize_path(store.checkout(ref))
+                tracked_hash = find_tracked_hash(
+                    dep_path, tracked_files, tracked_trie, store.cache_dir
+                )
+                if tracked_hash is not None and types.is_dir_hash(tracked_hash):
+                    # Only the tracked directory itself gives a directory hash, so its .pvt
+                    # is the one at this path. A .pvt keeps every file; the dependency hash
+                    # leaves out what .pivotignore names, as hashing the restored input
+                    # would, and the filtered hash comes from the whole listing.
+                    pvt_data = tracked_files[str(dep_path)]
+                    with contextlib.suppress(
+                        exceptions.ListingMissingError, exceptions.CorruptListingError
+                    ):
+                        # Without a readable listing the .pvt's whole hash stands, as
+                        # 0.6.0 compares it: at worst the stage reads stale. The lock's own
+                        # hash would compare with itself and call a changed input unchanged.
+                        tracked_hash = store.recorded_input_hash(
+                            ref,
+                            tracked_hash,
+                            functools.partial(
+                                track.tracked_members, dep_path, pvt_data, store.cache_dir
+                            ),
+                        )
+            if tracked_hash is None and allow_missing and recorded is not None:
+                tracked_hash = recorded.get(ref.identity)
+            if tracked_hash is None:
+                unresolved.append(dep_key)
+            else:
+                dep_hashes[ref.identity] = tracked_hash
+        missing_deps = unresolved
+    return DependencyHashes(dep_hashes, missing_deps, unreadable_deps)
 
 
 def get_stage_explanation(
@@ -299,57 +388,20 @@ def get_stage_explanation(
                 **known_hashes,
                 **{key: recorded[key] for key in assume_restored if key in recorded},
             }
-        pending_deps = {name: ref for name, ref in deps.items() if ref.identity not in known_hashes}
-        str_hashes, missing_deps, unreadable_deps, dep_entries = worker.hash_dependencies(
-            pending_deps,
+        hashed = dependency_hashes(
+            deps,
             store,
             state_db,
+            known=known_hashes,
+            recorded=lock_data["dep_hashes"],
+            allow_missing=allow_missing,
+            tracked_files=tracked_files,
+            tracked_trie=tracked_trie,
+            file_hash_entries=file_hash_entries,
         )
-        if file_hash_entries is not None:
-            file_hash_entries.extend(dep_entries)
-        dep_hashes = _to_identity_keyed(str_hashes)
-        for ref in deps.values():
-            if ref.identity in known_hashes:
-                dep_hashes[ref.identity] = known_hashes[ref.identity]
-
-        if allow_missing or tracked_files is not None:
-            unresolved = list[str]()
-            for dep_key in missing_deps:
-                ref = next(
-                    ref for ref in deps.values() if types.identity_key(ref.identity) == dep_key
-                )
-                tracked_hash = None
-                if tracked_files is not None and tracked_trie is not None:
-                    dep_path = project.normalize_path(store.checkout(ref))
-                    tracked_hash = find_tracked_hash(
-                        dep_path, tracked_files, tracked_trie, store.cache_dir
-                    )
-                    if tracked_hash is not None and types.is_dir_hash(tracked_hash):
-                        # Only the tracked directory itself gives a directory hash, so its .pvt
-                        # is the one at this path. A .pvt keeps every file; the dependency hash
-                        # leaves out what .pivotignore names, as hashing the restored input
-                        # would, and the filtered hash comes from the whole listing.
-                        pvt_data = tracked_files[str(dep_path)]
-                        with contextlib.suppress(
-                            exceptions.ListingMissingError, exceptions.CorruptListingError
-                        ):
-                            # Without a readable listing the .pvt's whole hash stands, as
-                            # 0.6.0 compares it: at worst the stage reads stale. The lock's own
-                            # hash would compare with itself and call a changed input unchanged.
-                            tracked_hash = store.recorded_input_hash(
-                                ref,
-                                tracked_hash,
-                                functools.partial(
-                                    track.tracked_members, dep_path, pvt_data, store.cache_dir
-                                ),
-                            )
-                if tracked_hash is None and allow_missing:
-                    tracked_hash = lock_data["dep_hashes"].get(ref.identity)
-                if tracked_hash is None:
-                    unresolved.append(dep_key)
-                else:
-                    dep_hashes[ref.identity] = tracked_hash
-            missing_deps = unresolved
+        dep_hashes = hashed.hashes
+        missing_deps = hashed.missing
+        unreadable_deps = hashed.unreadable
 
         if missing_deps or unreadable_deps:
             code_changes = skip.diff_code_manifests(lock_data["code_manifest"], fingerprint)
