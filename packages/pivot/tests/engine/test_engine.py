@@ -1078,6 +1078,15 @@ async def test_engine_cancel_requested_noop_when_cancelling() -> None:
         assert not engine._cancel_event.is_set(), "Cancel should not be re-set"
 
 
+def _helper_pipeline_of(*stages: str) -> MagicMock:
+    """A pipeline stand-in that has ``stages`` and no mapped stages: the restart queue checks
+    against it which stages a request it replays may still name."""
+    pipeline = MagicMock()
+    pipeline.list_stages.return_value = list(stages)
+    pipeline.list_templates.return_value = []
+    return pipeline
+
+
 @pytest.mark.anyio
 async def test_engine_concurrent_run_requests_coalesced() -> None:
     """A second RunRequested while running cancels current and restarts with latest event.
@@ -1106,7 +1115,7 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
             return {}
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._require_pipeline = lambda: _helper_pipeline_of("stage_a", "stage_b")
 
         event1 = RunRequested(
             type="run_requested",
@@ -1221,7 +1230,7 @@ async def test_engine_restart_covers_the_cancelled_run_and_the_new_request(
             return {}
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._require_pipeline = lambda: _helper_pipeline_of("stage_a", "stage_b")
 
         async with anyio.create_task_group() as tg:
             engine._run_task_group = tg
@@ -1339,7 +1348,7 @@ async def test_engine_run_request_while_cancelling_waits_for_the_run_to_end(
                 in_flight -= 1
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._require_pipeline = lambda: _helper_pipeline_of("stage_a", "stage_b", "stage_c")
 
         async with anyio.create_task_group() as tg:
             engine._run_task_group = tg
@@ -1396,7 +1405,7 @@ async def test_engine_restart_runs_requests_whose_options_differ_one_after_anoth
             return {}
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._require_pipeline = lambda: _helper_pipeline_of("stage_a", "stage_b", "stage_c")
 
         async with anyio.create_task_group() as tg:
             engine._run_task_group = tg
@@ -1445,7 +1454,7 @@ async def test_engine_restart_with_other_options_waits_out_a_missing_input_stop(
             return {}
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._require_pipeline = lambda: _helper_pipeline_of("p/a", "p/c")
 
         async with anyio.create_task_group() as tg:
             engine._run_task_group = tg

@@ -1463,10 +1463,15 @@ class Engine:
         replays even when a reload removed every stage of the restarts that cancelled it.
 
         The cancelled run's request is held apart until now so an explicit cancel made after the
-        restart was queued can still drop it.
+        restart was queued can still drop it. It loses here the stages the loaded pipeline no
+        longer has, whenever the reload that removed them ran: the run can have started during a
+        deferred reload's import, under the old pipeline, and been cancelled by its re-run.
         """
         cancelled = self._cancelled_request
         self._cancelled_request = None
+        if cancelled is None:
+            return
+        cancelled = self._drop_removed_stages(cancelled)
         if cancelled is None:
             return
         queued = self._take_queued(cancelled)
@@ -1490,11 +1495,9 @@ class Engine:
                 await self._handle_run_requested(restart)
 
     def _drop_removed_stages_from_queue(self) -> None:
-        """Take the stages a reload removed out of every request waiting to replay, the
-        cancelled run's included, which stays apart so an explicit cancel can still drop it;
-        drop a request left with none."""
-        if self._cancelled_request is not None:
-            self._cancelled_request = self._drop_removed_stages(self._cancelled_request)
+        """Take the stages a reload removed out of every request queued to replay; drop a
+        request left with none. The cancelled run's request stays apart, so an explicit cancel
+        can still drop it, and loses them when it is queued (``_queue_cancelled_request``)."""
         self._restart_pending = [
             kept
             for request in self._restart_pending
@@ -3687,9 +3690,10 @@ class Engine:
 
         # Reload registry - returns the old stages on success, the error message on failure
         reload_result = await self._reload_registry()
-        # Before any await and before the re-run starts: the requests waiting to replay, the
-        # cancelled run's among them, lose the stages the reload removed, so none that replays
-        # names one. A rejected reload keeps the old pipeline, so nothing changes then.
+        # Before any await and before the re-run starts: the requests queued to replay lose the
+        # stages the reload removed. The cancelled run's request loses them when it is queued,
+        # since the re-run can cancel a run that started during the import and so is cancelled
+        # only after this. A rejected reload keeps the old pipeline, so nothing changes then.
         self._drop_removed_stages_from_queue()
 
         if isinstance(reload_result, str):

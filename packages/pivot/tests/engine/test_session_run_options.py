@@ -9,6 +9,7 @@ can hold a run before its orchestration starts, as a run with long stages would 
 from __future__ import annotations
 
 import functools
+import threading
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -134,7 +135,9 @@ class _Harness:
     """A watch session on the real Engine, which holds the session's run options: a
     FilesystemSource, a startup run built from them, and an RPC server sent requests directly.
 
-    Set ``gates`` (keyed by orchestration call index) before entering.
+    Set ``gates`` (keyed by orchestration call index) before entering. A call in ``abandoned``
+    returns as soon as its gate opens if its run was cancelled meanwhile, starting no stage, as
+    a run cancelled before its first stage does.
     """
 
     root: pathlib.Path
@@ -142,6 +145,7 @@ class _Harness:
     recorder: _Recorder
     calls: list[dict[str, Any]]
     gates: dict[int, anyio.Event]
+    abandoned: set[int]
     _rpc: agent_rpc.AgentRpcSource
     _task_group: TaskGroup
 
@@ -157,6 +161,7 @@ class _Harness:
         self.recorder = _Recorder()
         self.calls = list[dict[str, Any]]()
         self.gates = dict[int, anyio.Event]()
+        self.abandoned = set[int]()
         self._rpc = agent_rpc.AgentRpcSource(
             socket_path=root / "unused.sock",
             handler=agent_rpc.AgentRpcHandler(engine=self.engine),
@@ -190,6 +195,8 @@ class _Harness:
             )
             if index in self.gates:
                 await self.gates[index].wait()
+                if index in self.abandoned and self.engine._cancel_event.is_set():
+                    return {}
             return await real(**kwargs)
 
         self.engine._orchestrate_execution = orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test seam
@@ -501,3 +508,63 @@ async def test_held_request_loses_a_stage_an_edit_removes_while_no_run_runs(
         "no replay should name the stage the edit removed"
     )
     assert h.engine._restart_pending == [], "the request left with no stage should be dropped"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "run_during_import", [True, False], ids=["run-during-import", "control-no-run"]
+)
+async def test_run_started_during_a_deferred_reload_replays_without_the_stage_it_removed(
+    project_root: pathlib.Path, run_during_import: bool
+) -> None:
+    """An edit removing p/c waits for the startup run to end. While the reload imports it, a
+    request for p/c that the input loop reads starts a run, which the reload's re-run cancels.
+    The replay names no stage the reload removed, and the session survives."""
+    pipeline_py = project_root / "pipeline.py"
+    h = _Harness(project_root)
+    h.gates[0] = anyio.Event()
+    h.gates[1] = anyio.Event()
+    h.abandoned.add(1)
+    import_blocked = threading.Event()
+    release_import = threading.Event()
+    real_load = h.engine._load_pipeline
+
+    def held_load(root: pathlib.Path) -> Any:
+        import_blocked.set()
+        assert release_import.wait(30), "the import was never released"
+        return real_load(root)
+
+    async with h:
+        await _helper_wait_until(lambda: len(h.calls) == 1)
+        h.engine._load_pipeline = held_load
+        pipeline_py.write_text(_PIPELINE.replace('    c(pipeline.input("other.txt"))\n', ""))
+        h.inject(
+            CodeOrConfigChanged(
+                type="code_or_config_changed", paths=[str(pipeline_py)], data_paths=[]
+            )
+        )
+        await _helper_wait_until(lambda: h.engine._reload_pending is not None)
+        h.gates[0].set()
+        await _helper_wait_until(import_blocked.is_set)
+        if run_during_import:
+            # A `run p/c` the RPC server accepted before the reload began, read by the input
+            # loop while the deferred reload imports the edited code
+            h.inject(h.engine.session_request(["p/c"], force=False, reason="agent"))
+            await _helper_wait_until(lambda: len(h.calls) == 2)
+        release_import.set()
+        await _helper_wait_until(lambda: not h.engine.is_reloading and len(h.calls) >= 2)
+        h.gates[1].set()
+        await _helper_wait_until(
+            lambda: len(h.calls) >= (3 if run_during_import else 2)
+            and h.idle()
+            and h.recorder.idle_count() >= 1
+        )
+        await _helper_settle()
+
+    # The run that started during the import ran under the old pipeline; each later run must
+    # name only stages the reloaded pipeline has
+    replays = [call["stages"] for call in h.calls[2 if run_during_import else 1 :]]
+    assert all("p/c" not in (stages or []) for stages in replays), (
+        f"a run after the reload named the stage it removed: {replays}"
+    )
+    assert {"p/a", "p/b"} <= set(replays[-1] or []), "the reload's re-run should run what is left"
