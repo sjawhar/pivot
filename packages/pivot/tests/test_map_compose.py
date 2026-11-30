@@ -1,13 +1,14 @@
 """How ``pipeline.map`` over a directory output is wired.
 
 ``pipeline.map(handle)`` stands for one file of a directory output, the file of each key. A stage
-called with it is a template: the registry lists it apart from the stages, and a run adds one
-instance per key, ``<stage>@<key>``. A stage called with a template's handle is a template over
-the same keys.
+called with it on its own is a template: the registry lists it apart from the stages, and a run
+adds one instance per key, ``<stage>@<key>``. A stage called with a template's handle on its own
+is a template over the same keys; in a list or tuple of such a stage a mapped handle reads the
+same key, and a call that only a list would map is refused.
 """
 
 import pathlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Annotated, TypedDict
 
 import pytest
@@ -53,7 +54,12 @@ def _helper_plan_parts() -> _HelperPlanParts:
 
 
 @compose.stage
-def _helper_combine(cuts: list[dict[str, int]]) -> dict[str, int]:
+def _helper_combine(cuts: Sequence[dict[str, int]]) -> dict[str, int]:
+    return {"n": len(cuts)}
+
+
+@compose.stage
+def _helper_collect(entry: dict[str, int], cuts: list[dict[str, int]]) -> dict[str, int]:
     return {"n": len(cuts)}
 
 
@@ -157,13 +163,22 @@ def test_a_template_takes_params(tmp_path: pathlib.Path) -> None:
     assert params.factor == 3
 
 
-def test_a_mapped_handle_in_a_list_makes_a_template(tmp_path: pathlib.Path) -> None:
+def test_a_mapped_handle_in_a_list_of_a_call_mapped_on_its_own_reads_its_key(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`entry` maps the call, so each mapped handle in `cuts` reads the same key's file or
+    instance."""
     with compose.Pipeline("p", root=tmp_path) as pipeline:
         plan = _helper_plan(_plan_input(pipeline))
         entry = pipeline.map(plan)
-        _helper_combine([entry, _helper_value()])
+        cut = _helper_cut(entry)
+        _helper_collect(entry, [cut, entry, _helper_value()])
 
-    assert pipeline.get_template("p/_helper_combine")["mapped_deps"] == {"cuts[0]": None}
+    assert pipeline.get_template("p/_helper_collect")["mapped_deps"] == {
+        "entry": None,
+        "cuts[0]": "p/_helper_cut",
+        "cuts[1]": None,
+    }
 
 
 def test_include_brings_templates(tmp_path: pathlib.Path) -> None:
@@ -238,6 +253,81 @@ def test_a_stage_mapped_over_two_directories_is_refused(tmp_path: pathlib.Path) 
         first = _helper_plan(_plan_input(pipeline))
         second = _helper_plan(_plan_input(pipeline))
         _helper_cut_with(pipeline.map(first), pipeline.map(second))
+
+
+def _helper_map_entry(
+    pipeline: compose.Pipeline, plan: dict[str, dict[str, int]]
+) -> dict[str, int]:
+    return pipeline.map(plan)
+
+
+def _helper_mapped_stage(
+    pipeline: compose.Pipeline, plan: dict[str, dict[str, int]]
+) -> dict[str, int]:
+    return _helper_cut(pipeline.map(plan))
+
+
+@pytest.mark.parametrize("kind", [list, tuple])
+@pytest.mark.parametrize(
+    "mapped",
+    [
+        pytest.param(_helper_map_entry, id="map-entry"),
+        pytest.param(_helper_mapped_stage, id="mapped-stage"),
+    ],
+)
+def test_a_mapped_handle_in_a_list_that_would_map_the_call_is_refused(
+    tmp_path: pathlib.Path,
+    kind: type[list[dict[str, int]]] | type[tuple[dict[str, int], ...]],
+    mapped: Callable[[compose.Pipeline, dict[str, dict[str, int]]], dict[str, int]],
+) -> None:
+    """`total([done])` over a mapped `done` would run `total` once per key, one item each, where
+    its author meant one run over every instance's output, which Pivot cannot collect yet."""
+    with (
+        pytest.raises(exceptions.StageDefinitionError) as refused,
+        compose.Pipeline("p", root=tmp_path) as pipeline,
+    ):
+        plan = _helper_plan(_plan_input(pipeline))
+        _helper_combine(kind([mapped(pipeline, plan), _helper_value()]))
+
+    assert (
+        "p/_helper_combine: parameter 'cuts' holds a handle mapped over 'p/_helper_plan' in a "
+        + f"{kind.__name__}: collecting every instance's output is not supported yet. To run "
+        + "'p/_helper_combine' once per key, pass the mapped handle on its own; to read every file "
+        + "of 'p/_helper_plan' in one run, pass that directory output's handle without "
+        + "pipeline.map()."
+    ) in str(refused.value), refused.value
+
+
+def test_a_mapped_handle_in_a_list_beside_an_unmapped_handle_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A handle passed on its own maps the call only when it is mapped itself."""
+    with (
+        pytest.raises(exceptions.StageDefinitionError) as refused,
+        compose.Pipeline("p", root=tmp_path) as pipeline,
+    ):
+        plan = _helper_plan(_plan_input(pipeline))
+        _helper_collect(_helper_value(), [_helper_value(), pipeline.map(plan)])
+
+    assert (
+        "p/_helper_collect: parameter 'cuts' holds a handle mapped over 'p/_helper_plan' in a "
+        + "list: collecting every instance's output is not supported yet."
+    ) in str(refused.value), refused.value
+
+
+def test_a_list_item_mapped_over_another_directory_is_refused(tmp_path: pathlib.Path) -> None:
+    """Each instance of a key would read its own directory's file for the list item, not the
+    other directory's the author passed."""
+    with (
+        pytest.raises(
+            exceptions.StageDefinitionError,
+            match="mapped over both 'p/_helper_plan' and 'p/_helper_plan@1'",
+        ),
+        compose.Pipeline("p", root=tmp_path) as pipeline,
+    ):
+        first = _helper_plan(_plan_input(pipeline))
+        second = _helper_plan(_plan_input(pipeline))
+        _helper_collect(pipeline.map(first), [pipeline.map(second)])
 
 
 def _helper_variant_after(pipeline: compose.Pipeline) -> None:

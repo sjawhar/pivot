@@ -4,6 +4,11 @@ site_url: https://sjawhar.github.io/pivot/
 repo_url: https://github.com/sjawhar/pivot
 repo_name: sjawhar/pivot
 
+# A link to an anchor that no heading defines is a warning, so `mkdocs build --strict` (the docs
+# workflow, on every pull request that changes the docs) fails on it.
+validation:
+  anchors: warn
+
 theme:
   name: material
   palette:
@@ -103,7 +108,9 @@ nav:
     - Watch Engine: architecture/watch.md
     - TUI: architecture/tui.md
     - Agent Server: architecture/agent-server.md
-  - Design Decisions: design/index.md
+  - Design:
+    - design/index.md
+    - Decisions: design/decisions.md
   - Contributing:
     - Getting Started: contributing/setup.md
     - Code Style: contributing/style.md

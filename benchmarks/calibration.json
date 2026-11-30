@@ -951,6 +951,294 @@
       "job": 118755768138,
       "run": 39459736250,
       "sample": 4
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "chain-100/pipeline/cold": {
+          "cpu_pct": -0.15689774297560516,
+          "wall_pct": -0.667755131991716
+        },
+        "chain-100/pipeline/dry-run": {
+          "cpu_pct": -0.09530823549799428,
+          "wall_pct": -0.25325615050651124
+        },
+        "chain-100/pipeline/edit": {
+          "cpu_pct": 0.1801531301606315,
+          "wall_pct": 0.2737451477550652
+        },
+        "chain-100/pipeline/status": {
+          "cpu_pct": 0.166460369627376,
+          "wall_pct": 0.08862629246676851
+        },
+        "chain-100/pipeline/touch": {
+          "cpu_pct": -0.09936220208123032,
+          "wall_pct": 0.2632200587183068
+        },
+        "chain-100/pipeline/verify": {
+          "cpu_pct": -1.1092423514335992,
+          "wall_pct": -1.156226251221371
+        },
+        "chain-100/pipeline/warm": {
+          "cpu_pct": -0.12875709169917707,
+          "wall_pct": -0.19268854038430913
+        }
+      },
+      "job": 141651882512,
+      "run": 46359709695,
+      "sample": 5
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "chain-100/pipeline/cold": {
+          "cpu_pct": 0.1316162997754693,
+          "wall_pct": 0.05959283597474969
+        },
+        "chain-100/pipeline/dry-run": {
+          "cpu_pct": -0.0742604892940863,
+          "wall_pct": -0.11640798226164029
+        },
+        "chain-100/pipeline/edit": {
+          "cpu_pct": 0.020233699226073754,
+          "wall_pct": 0.004433017111455406
+        },
+        "chain-100/pipeline/status": {
+          "cpu_pct": -0.09031940224976426,
+          "wall_pct": 0.06608657341117359
+        },
+        "chain-100/pipeline/touch": {
+          "cpu_pct": -0.06874851265236293,
+          "wall_pct": -0.07967587177271343
+        },
+        "chain-100/pipeline/verify": {
+          "cpu_pct": 0.13847751663651972,
+          "wall_pct": 0.2173913043478246
+        },
+        "chain-100/pipeline/warm": {
+          "cpu_pct": -0.1511920914906081,
+          "wall_pct": -0.2552552552552494
+        }
+      },
+      "job": 141651909359,
+      "run": 46359718445,
+      "sample": 6
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "chain-100/pipeline/cold": {
+          "cpu_pct": 0.08032675289311875,
+          "wall_pct": 0.07058013427440549
+        },
+        "chain-100/pipeline/dry-run": {
+          "cpu_pct": -0.17755982074913254,
+          "wall_pct": -0.21793989447121045
+        },
+        "chain-100/pipeline/edit": {
+          "cpu_pct": -0.21997287552513936,
+          "wall_pct": 0.03901339459881759
+        },
+        "chain-100/pipeline/status": {
+          "cpu_pct": 0.3771239121425656,
+          "wall_pct": 0.5247585552392035
+        },
+        "chain-100/pipeline/touch": {
+          "cpu_pct": -0.0301023479831539,
+          "wall_pct": -0.030151258815059645
+        },
+        "chain-100/pipeline/verify": {
+          "cpu_pct": 0.1914885302278372,
+          "wall_pct": 0.11859337939568779
+        },
+        "chain-100/pipeline/warm": {
+          "cpu_pct": -0.09221193376110115,
+          "wall_pct": -0.11404770169087958
+        }
+      },
+      "job": 141651936659,
+      "run": 46359727165,
+      "sample": 7
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "chain-100/pipeline/cold": {
+          "cpu_pct": -0.27289458653297605,
+          "wall_pct": -0.09769318038574072
+        },
+        "chain-100/pipeline/dry-run": {
+          "cpu_pct": 0.17976474266286052,
+          "wall_pct": 0.3586837864531958
+        },
+        "chain-100/pipeline/edit": {
+          "cpu_pct": -0.7334809719015597,
+          "wall_pct": -1.2759301942706673
+        },
+        "chain-100/pipeline/status": {
+          "cpu_pct": 0.3471686468137593,
+          "wall_pct": 0.5211260409748003
+        },
+        "chain-100/pipeline/touch": {
+          "cpu_pct": -0.5655984494801368,
+          "wall_pct": -0.7601529337387414
+        },
+        "chain-100/pipeline/verify": {
+          "cpu_pct": -0.21005411563655554,
+          "wall_pct": -0.43218390804597034
+        },
+        "chain-100/pipeline/warm": {
+          "cpu_pct": -0.8223916419596173,
+          "wall_pct": -1.124505217704206
+        }
+      },
+      "job": 141651962348,
+      "run": 46359735550,
+      "sample": 8
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "chain-1000/pipeline/cold": {
+          "cpu_pct": -0.09831927665615572,
+          "wall_pct": -0.09463145422303353
+        },
+        "chain-1000/pipeline/dry-run": {
+          "cpu_pct": 0.1313045493164295,
+          "wall_pct": 0.2289038842127812
+        },
+        "chain-1000/pipeline/edit": {
+          "cpu_pct": -0.03517250812549974,
+          "wall_pct": 0.09969947728987869
+        },
+        "chain-1000/pipeline/status": {
+          "cpu_pct": 0.12078641245772381,
+          "wall_pct": 0.21385507905811418
+        },
+        "chain-1000/pipeline/touch": {
+          "cpu_pct": 0.185731454168032,
+          "wall_pct": 0.2188584201292339
+        },
+        "chain-1000/pipeline/verify": {
+          "cpu_pct": -0.002732539075314543,
+          "wall_pct": 0.0568128018180034
+        },
+        "chain-1000/pipeline/warm": {
+          "cpu_pct": 0.06421625588648532,
+          "wall_pct": 0.31773881227732376
+        }
+      },
+      "job": 141651882842,
+      "run": 46359709695,
+      "sample": 5
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "chain-1000/pipeline/cold": {
+          "cpu_pct": 0.00716953806665839,
+          "wall_pct": 0.03313981809034162
+        },
+        "chain-1000/pipeline/dry-run": {
+          "cpu_pct": 0.0695037432730273,
+          "wall_pct": 0.027057608107423935
+        },
+        "chain-1000/pipeline/edit": {
+          "cpu_pct": -0.2811855890739311,
+          "wall_pct": -0.48712294810268725
+        },
+        "chain-1000/pipeline/status": {
+          "cpu_pct": 0.015335365269229819,
+          "wall_pct": -0.12481160512434258
+        },
+        "chain-1000/pipeline/touch": {
+          "cpu_pct": -0.04636434172097267,
+          "wall_pct": -0.005445753038730402
+        },
+        "chain-1000/pipeline/verify": {
+          "cpu_pct": 0.0,
+          "wall_pct": 0.00810057676107529
+        },
+        "chain-1000/pipeline/warm": {
+          "cpu_pct": 0.13046515450360396,
+          "wall_pct": 0.056304477288726285
+        }
+      },
+      "job": 141651909229,
+      "run": 46359718445,
+      "sample": 6
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "chain-1000/pipeline/cold": {
+          "cpu_pct": 1.7283895265423237,
+          "wall_pct": 0.5741686300792501
+        },
+        "chain-1000/pipeline/dry-run": {
+          "cpu_pct": -0.44788046609302884,
+          "wall_pct": -0.8031391266435497
+        },
+        "chain-1000/pipeline/edit": {
+          "cpu_pct": -0.3654254317926632,
+          "wall_pct": -0.47007616974974065
+        },
+        "chain-1000/pipeline/status": {
+          "cpu_pct": -0.5173499429893861,
+          "wall_pct": -0.7006303606489439
+        },
+        "chain-1000/pipeline/touch": {
+          "cpu_pct": -1.0962694453598358,
+          "wall_pct": -1.245663876978738
+        },
+        "chain-1000/pipeline/verify": {
+          "cpu_pct": 1.260697781562819,
+          "wall_pct": 1.4578824907662002
+        },
+        "chain-1000/pipeline/warm": {
+          "cpu_pct": -0.09162543522083352,
+          "wall_pct": -0.11513234404802758
+        }
+      },
+      "job": 141651936877,
+      "run": 46359727165,
+      "sample": 7
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "chain-1000/pipeline/cold": {
+          "cpu_pct": -0.16245123498511907,
+          "wall_pct": -0.6723237597911174
+        },
+        "chain-1000/pipeline/dry-run": {
+          "cpu_pct": 0.9683239775461332,
+          "wall_pct": 0.9492955624199573
+        },
+        "chain-1000/pipeline/edit": {
+          "cpu_pct": -0.06594034596701766,
+          "wall_pct": -0.0781379883624371
+        },
+        "chain-1000/pipeline/status": {
+          "cpu_pct": -0.09089990910009435,
+          "wall_pct": -0.6540569206293096
+        },
+        "chain-1000/pipeline/touch": {
+          "cpu_pct": -2.6709746215906467,
+          "wall_pct": -2.561800980198565
+        },
+        "chain-1000/pipeline/verify": {
+          "cpu_pct": 0.5368694351136075,
+          "wall_pct": 0.6093257827426716
+        },
+        "chain-1000/pipeline/warm": {
+          "cpu_pct": 0.8541360133669197,
+          "wall_pct": 0.8586202204381478
+        }
+      },
+      "job": 141651962575,
+      "run": 46359735550,
+      "sample": 8
     }
   ]
 }

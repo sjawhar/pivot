@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -37,6 +38,15 @@ case "$1" in
   init) mkdir -p .pivot ;;
 esac
 """
+# A stand-in that appends each measured command's arguments to {log}, one line per command.
+_RECORDING = """#!/bin/sh
+case "$1" in
+  init) mkdir -p .pivot ;;
+  *) echo "$*" >> {log} ;;
+esac
+"""
+_REPRO_KINDS = ["cold", "warm", "touch", "edit"]
+_READ_ONLY_KINDS = ["status", "verify", "dry-run"]
 
 
 def _helper_python(code: str) -> list[str]:
@@ -213,6 +223,25 @@ def test_measure_kills_and_counts_processes_left_in_the_session(tmp_path: pathli
     assert _helper_is_gone(int((tmp_path / "pid").read_text())), "leftover sleep still running"
 
 
+def test_session_members_reads_a_process_whose_name_is_not_utf8(tmp_path: pathlib.Path) -> None:
+    # The kernel names a process after the file it executed, byte for byte; a shared box can
+    # run one whose name is not UTF-8, and the harness scans every process's stat file.
+    sleep = os.fsencode(tmp_path) + b"/\xff-sleep"
+    os.symlink(shutil.which("sleep") or "/bin/sleep", sleep)
+    proc = subprocess.Popen([sleep, "60"], start_new_session=True)
+    try:
+        comm = pathlib.Path(f"/proc/{proc.pid}/comm")
+        deadline = time.monotonic() + 5
+        while comm.read_bytes() != b"\xff-sleep\n":
+            assert time.monotonic() < deadline, "the stand-in never executed"
+            time.sleep(0.01)
+
+        assert run.session_members(proc.pid) == [proc.pid]
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def test_measured_command_runs_with_a_users_environment_and_records_the_machine(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -252,3 +281,48 @@ def test_multi_project_builds_one_task_and_one_pipeline_with_their_upstream(
         "multi/pipeline/edit": (0, 1, 25),
     }
     assert len(rows) == 8, "one row per command"
+
+
+_ALL_COMMANDS = ["repro", "repro", "repro", "repro", "status", "verify", "repro --dry-run"]
+
+
+@pytest.mark.parametrize(
+    ("project", "kinds", "commands"),
+    [
+        pytest.param("chain-100", _REPRO_KINDS + _READ_ONLY_KINDS, _ALL_COMMANDS, id="chain-100"),
+        pytest.param("chain-1000", _REPRO_KINDS + _READ_ONLY_KINDS, _ALL_COMMANDS, id="chain-1000"),
+        pytest.param("chain-10", _REPRO_KINDS, ["repro"] * 4, id="chain-10"),
+        pytest.param("fan-100", _REPRO_KINDS, ["repro"] * 4, id="fan-100"),
+    ],
+)
+def test_chains_of_100_and_1000_stages_also_time_status_verify_and_dry_run(
+    tmp_path: pathlib.Path, project: str, kinds: list[str], commands: list[str]
+) -> None:
+    log = tmp_path / "commands"
+    pivot = tmp_path / "stand-in-pivot"
+    pivot.write_text(_RECORDING.format(log=log))
+    pivot.chmod(0o755)
+    argv = ["--project", project, "--variant", f"a={pivot}", "--reps", "1"]
+    argv += ["--work", str(tmp_path / "work"), "--out-dir", str(tmp_path / "out")]
+
+    assert run.main(argv) == 0
+
+    rows = [json.loads(line) for line in (tmp_path / "out" / "a.jsonl").read_text().splitlines()]
+    assert [row["scenario"] for row in rows] == [f"{project}/pipeline/{kind}" for kind in kinds]
+    assert log.read_text().splitlines() == commands
+
+
+def test_status_verify_and_dry_run_pass_on_the_project_the_builds_leave(
+    tmp_path: pathlib.Path,
+) -> None:
+    # `verify` exits 1 unless every stage is cached and its outputs exist, so this fails if the
+    # read-only commands run on a project the repro scenarios have not left built.
+    argv = ["--project", "chain-100", "--variant", f"a={_PIVOT}", "--reps", "1"]
+    argv += ["--work", str(tmp_path / "work"), "--out-dir", str(tmp_path / "out")]
+
+    assert run.main(argv) == 0
+
+    rows = [json.loads(line) for line in (tmp_path / "out" / "a.jsonl").read_text().splitlines()]
+    assert {row["scenario"]: row["exit_code"] for row in rows} == {
+        f"chain-100/pipeline/{kind}": 0 for kind in _REPRO_KINDS + _READ_ONLY_KINDS
+    }

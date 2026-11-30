@@ -245,7 +245,7 @@ class AgentRpcHandler:
 
     _engine: Engine
     _event_buffer: EventBuffer | None
-    _on_error: OnError
+    _on_error: OnError | None
 
     def __init__(
         self,
@@ -255,7 +255,7 @@ class AgentRpcHandler:
     ) -> None:
         self._engine = engine
         self._event_buffer = event_buffer
-        self._on_error = OnError.FAIL
+        self._on_error = None
 
     @property
     def starting(self) -> bool:
@@ -287,6 +287,14 @@ class AgentRpcHandler:
         if unknown:
             return f"Unknown stages: {', '.join(unknown)}"
         return None
+
+    def run_request(self, stages: list[str] | None, *, force: bool) -> RunRequested:
+        """The request an RPC ``run`` makes: the engine session's run options, with the error
+        mode `set_on_error` chose, if it was called."""
+        request = self._engine.session_request(stages, force=force, reason="agent")
+        if self._on_error is not None:
+            request["on_error"] = self._on_error
+        return request
 
     def _stage_param(self, params: dict[str, object]) -> tuple[str, PipelineLike]:
         """The stage param and the engine's pipeline, both validated."""
@@ -429,7 +437,6 @@ class AgentRpcSource:
 
     _socket_path: Path
     _handler: AgentRpcHandler | None
-    _resource_capacity: dict[str, int]
     _ready: threading.Event | None
 
     def __init__(
@@ -437,13 +444,13 @@ class AgentRpcSource:
         *,
         socket_path: Path,
         handler: AgentRpcHandler | None = None,
-        resource_capacity: dict[str, int] | None = None,
         ready: threading.Event | None = None,
     ) -> None:
-        """``ready`` is set once the socket is listening, so clients can connect."""
+        """``ready`` is set once the socket is listening, so clients can connect. A ``run`` takes
+        the run options of the handler's engine session (``AgentRpcHandler.run_request``);
+        without a handler, the default options."""
         self._socket_path = socket_path
         self._handler = handler
-        self._resource_capacity = dict(resource_capacity or {})
         self._ready = ready
 
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
@@ -620,26 +627,24 @@ class AgentRpcSource:
                 if validation_error:
                     return _json_rpc_error(_ERR_STAGE_NOT_FOUND, validation_error, request_id)
 
-            # Use stored on_error from handler if available, otherwise default to FAIL
-            on_error = (
-                self._handler._on_error  # pyright: ignore[reportPrivateUsage]
-                if self._handler is not None and hasattr(self._handler, "_on_error")
-                else OnError.FAIL
-            )
-            event = RunRequested(
-                type="run_requested",
-                stages=stages,
-                force=force,
-                reason="agent",
-                single_stage=False,
-                parallel=True,
-                max_workers=None,
-                resource_capacity=dict(self._resource_capacity),
-                no_commit=False,
-                on_error=on_error,
-                cache_dir=None,
-                allow_uncached_incremental=False,
-                checkout_missing=False,
+            event = (
+                self._handler.run_request(stages, force=force)
+                if self._handler is not None
+                else RunRequested(
+                    type="run_requested",
+                    stages=stages,
+                    force=force,
+                    reason="agent",
+                    single_stage=False,
+                    parallel=True,
+                    max_workers=None,
+                    resource_capacity={},
+                    no_commit=False,
+                    on_error=OnError.FAIL,
+                    cache_dir=None,
+                    allow_uncached_incremental=False,
+                    checkout_missing=False,
+                )
             )
             await send.send(event)
             return _json_rpc_response("accepted", request_id)

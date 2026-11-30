@@ -16,7 +16,9 @@ A parameter can receive one of four values at the call site:
 Anything else (an `int`, a string, a path) is rejected when the pipeline is
 built: `parameter 'factor' has unsupported type 'int'. Use ArtifactHandle
 (dependency), StageParams (config), or list/tuple of ArtifactHandle.` Put such
-values in the stage's `StageParams`.
+values in the stage's `StageParams`. A `list` or `tuple` can hold a mapped
+handle only in a stage that a mapped handle passed on its own maps; see
+[`pipeline.map`](outputs.md#one-stage-per-file-pipelinemap).
 
 ## Previous incremental outputs
 
