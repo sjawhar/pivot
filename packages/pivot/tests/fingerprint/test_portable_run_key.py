@@ -218,7 +218,7 @@ def test_a_code_deps_entry_outside_the_project_root_is_refused(
 
     message = str(refused.value)
     assert "../shared/helper.py" in message, message
-    assert str(tmp_path / "project") in message, message
+    assert f"is outside the project root '{tmp_path / 'project'}'" in message, message
     assert "no_fingerprint" in message, message
 
 
@@ -233,7 +233,7 @@ def test_a_no_fingerprint_stage_defined_outside_the_project_root_is_refused(
 
     message = str(refused.value)
     assert str(tmp_path / "lib" / "stages.py") in message, message
-    assert str(tmp_path / "project") in message, message
+    assert f"is outside the project root '{tmp_path / 'project'}'" in message, message
 
 
 def test_pivot_list_refuses_a_code_deps_entry_outside_the_project_root(
@@ -255,7 +255,7 @@ def test_pivot_list_refuses_a_code_deps_entry_outside_the_project_root(
     output = " ".join((listed.stdout + listed.stderr).split())
     assert listed.returncode != 0, output
     assert "../shared/helper.py" in output, output
-    assert str(project) in output, output
+    assert f"is outside the project root '{project.resolve()}'" in output, output
 
 
 _INSIDE_DOTDOT_PIPELINE = """\
@@ -495,40 +495,59 @@ def s() -> str:
 """
 
 _RETARGET_PIPELINE = """\
-from pivot import Pipeline
+{other_import}from pivot import Pipeline
 from retarget_stages import s
 
 with Pipeline("q") as pipeline:
     s()
 """
 
+_RETARGET_MODULES = ("retarget_stages", "retarget_v2", "retarget_v2.retarget_stages")
+
 
 @pytest.fixture
 def retarget_stages_unloaded() -> Generator[None]:
-    """``retarget_stages`` is not in ``sys.modules`` before or after the test."""
-    sys.modules.pop("retarget_stages", None)
+    """The modules the retarget test loads are not in ``sys.modules`` before or after it."""
+    for name in _RETARGET_MODULES:
+        sys.modules.pop(name, None)
     yield
-    sys.modules.pop("retarget_stages", None)
+    for name in _RETARGET_MODULES:
+        sys.modules.pop(name, None)
 
 
+@pytest.mark.parametrize(
+    "other_import",
+    [
+        pytest.param("", id="new-target-not-loaded"),
+        # The link's new target was loaded too, as another module: its real path then names
+        # recorded code, which is not the code the stage's module was loaded from.
+        pytest.param(
+            "import retarget_v2.retarget_stages\n", id="new-target-loaded-as-another-module"
+        ),
+    ],
+)
 @pytest.mark.usefixtures("retarget_stages_unloaded")
 def test_a_no_fingerprint_stage_is_hashed_as_it_was_loaded_through_a_link_retargeted_since(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, other_import: str
 ) -> None:
     """A worker runs the code this process loaded. When the link the stage's module was imported
     through now leads to another version, the fingerprint must still hash the loaded one: a hash
     of the new file would record the new code over the old code's output, and later runs would
-    serve that output as current."""
+    serve that output as current. The module is found by the name it was loaded under before its
+    real path, which may now name another loaded module."""
     root = tmp_path / "project"
     loaded = _RETARGET_STAGES.format(value="one")
-    for version, text in (("v1", loaded), ("v2", _RETARGET_STAGES.format(value="two"))):
+    versions = (("retarget_v1", loaded), ("retarget_v2", _RETARGET_STAGES.format(value="two")))
+    for version, text in versions:
         (root / version).mkdir(parents=True)
         (root / version / "retarget_stages.py").write_text(text)
-    (root / "current").symlink_to("v1")
+    (root / "current").symlink_to("retarget_v1")
     monkeypatch.syspath_prepend(str(root / "current"))
-    pipeline = helpers.discover_project(tmp_path, monkeypatch, {}, _RETARGET_PIPELINE)
+    pipeline = helpers.discover_project(
+        tmp_path, monkeypatch, {}, _RETARGET_PIPELINE.format(other_import=other_import)
+    )
     (root / "current").unlink()
-    (root / "current").symlink_to("v2")
+    (root / "current").symlink_to("retarget_v2")
 
     manifest = pipeline.ensure_fingerprint("q/s")
 
