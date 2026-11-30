@@ -2,6 +2,33 @@
 
 <!-- version list -->
 
+## v0.11.4 (2026-11-30)
+
+### Bug Fixes
+
+- **compose**: Refuse a mapped handle in a list that would map the stage
+  ([#571](https://github.com/sjawhar/pivot/pull/571),
+  [`f5fdf95`](https://github.com/sjawhar/pivot/commit/f5fdf952fda776e22fb1cb87ebe534f56eb065a3))
+
+### Documentation
+
+- Answer the design review of the decisions page ([#569](https://github.com/sjawhar/pivot/pull/569),
+  [`559595a`](https://github.com/sjawhar/pivot/commit/559595af8e94a9bc104526124730e37e91b68f61))
+
+- Name every loader a stage uses in the loader-configuration note
+  ([#569](https://github.com/sjawhar/pivot/pull/569),
+  [`559595a`](https://github.com/sjawhar/pivot/commit/559595af8e94a9bc104526124730e37e91b68f61))
+
+- State the design decisions and require an agent design review
+  ([#569](https://github.com/sjawhar/pivot/pull/569),
+  [`559595a`](https://github.com/sjawhar/pivot/commit/559595af8e94a9bc104526124730e37e91b68f61))
+
+### Refactoring
+
+- Simplify map-source comments ([#571](https://github.com/sjawhar/pivot/pull/571),
+  [`f5fdf95`](https://github.com/sjawhar/pivot/commit/f5fdf952fda776e22fb1cb87ebe534f56eb065a3))
+
+
 ## v0.11.3 (2026-11-29)
 
 ### Bug Fixes
