@@ -2318,9 +2318,11 @@ def _keep_staged(
     ref: types.ArtifactRef, staged_path: pathlib.Path, output_path: pathlib.Path, reason: OSError
 ) -> None:
     """Rename ``staged_path``, which a failed write could not give back or remove, beside
-    ``output_path`` under ``cache.kept_path``: never left under the staging name, which a later
-    writer of the output steps around and an output reader may read by its extension. A warning
-    names where it is; it stays there until the user moves or deletes it."""
+    ``output_path`` under ``cache.kept_path``, so it is not left under the staging name, which a
+    later writer of the output steps around and an output reader may read by its extension. A
+    warning names where it is now; it stays there until the user moves or deletes it. When the
+    rename fails too (the kept name is longer than the filesystem allows, say), it stays under
+    the staging name and the warning names both paths."""
     producer = ref.identity.producer
     kept = cache.kept_path(output_path)
     try:
@@ -2336,11 +2338,12 @@ def _keep_staged(
             e,
         )
         return
+    # The reason's own path, when it has one, lies under the staging name, which is gone now
     logger.warning(
         "Could not clean up what stage '%s' wrote for %s before it failed (%s); it is at %s",
         producer,
         output_path,
-        reason,
+        reason.strerror or reason,
         kept,
     )
 
@@ -2362,9 +2365,7 @@ def _give_back_returned_paths(
             continue
         if returned.exists() or returned.is_symlink():
             raise FileExistsError(
-                errno.EEXIST,
-                f"{returned}, where the stage made it, is still there, so this copy of it stays",
-                str(path),
+                errno.EEXIST, f"{returned}, where the stage made it, is still there"
             )
         shutil.move(path, returned)
 

@@ -2461,6 +2461,7 @@ def test_staged_output_pivot_cannot_remove_never_hides_the_writer_error(
     assert kept.name.startswith(f"{output_path.name}.pivot-kept-"), kept
     assert [record.levelno for record in caplog.records] == [logging.WARNING]
     assert str(kept) in caplog.records[0].getMessage()
+    assert ".pivot-staged" not in caplog.records[0].getMessage()
 
 
 @pytest.mark.parametrize("kind", ["file", "directory", "directory-output-member"])
@@ -2547,6 +2548,7 @@ def test_writer_failure_keeps_a_returned_path_whose_move_stopped_part_way(
     assert [record.levelno for record in caplog.records] == [logging.WARNING]
     assert str(kept) in caplog.records[0].getMessage()
     assert str(returned) in caplog.records[0].getMessage()
+    assert ".pivot-staged" not in caplog.records[0].getMessage()
 
 
 def test_pvt_files_inside_a_returned_directory_named_like_a_pvt_are_recorded(
