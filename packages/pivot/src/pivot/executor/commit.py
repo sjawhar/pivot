@@ -163,8 +163,7 @@ def _commit_stages(
             # the outputs are hashed, so a stage with one is never skipped here. The run writes
             # its keys together and the reader drops a malformed key on its own, so a record
             # without the manifest and the output hashes (one holding only another feature's key)
-            # decides nothing. One with them but without the inputs (an older Pivot's run) is
-            # refused below while its outputs are on disk: they cannot be checked.
+            # decides nothing.
             run_record = stage_db.get_no_commit_record(stage_name)
             run_manifest: dict[str, str] | None = None
             run_outputs: dict[str, str] | None = None
@@ -279,9 +278,15 @@ def _commit_stages(
                 == output_content_hashes
             )
             writer_manifest = run_manifest if run_outputs == output_content_hashes else None
-            writer_reads = (
+            run_reads = (
                 run_record["reads"] if run_record is not None and "reads" in run_record else []
             )
+            lock_reads = (
+                previous_lock["reads"]
+                if previous_lock is not None and "reads" in previous_lock
+                else []
+            )
+            writer_reads = run_reads
             if writer_manifest is not None:
                 changed = list[str]()
                 if run_inputs is not None:
@@ -303,7 +308,7 @@ def _commit_stages(
                 )
                 if not fresh and previous_lock is not None and lock_records_these:
                     writer_manifest = previous_lock["code_manifest"]
-                    writer_reads = previous_lock["reads"] if "reads" in previous_lock else []
+                    writer_reads = lock_reads
                 elif run_inputs is None:
                     logger.error(
                         "Stage '%s': its --no-commit record holds no inputs (an older Pivot "
@@ -328,21 +333,7 @@ def _commit_stages(
             # left the cache since. Fetch each again before the unit (no download inside one);
             # inside it, the reads the lock will record must be in the cache.
             fetches = reads.Recording(worker.store_cache_dir(store))
-            unfetched = reads.fetch_missing(
-                [
-                    *(
-                        run_record["reads"]
-                        if run_record is not None and "reads" in run_record
-                        else []
-                    ),
-                    *(
-                        previous_lock["reads"]
-                        if previous_lock is not None and "reads" in previous_lock
-                        else []
-                    ),
-                ],
-                fetches,
-            )
+            unfetched = reads.fetch_missing([*run_reads, *lock_reads], fetches)
 
             # 7. Under the naming lock (shared), the naming step only: re-check and link each
             # output (an object a collection removed since is published again), record its

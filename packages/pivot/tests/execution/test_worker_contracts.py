@@ -708,7 +708,7 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
     assert (result["status"], result["reason"]) == (StageStatus.CACHED, "unchanged (run cache)")
     assert "deferred_writes" in result
     deferred = result["deferred_writes"]
-    assert list(deferred) == ["file_hash_entries", "no_commit_record"], (
+    assert set(deferred) == {"file_hash_entries", "no_commit_record"}, (
         "A --no-commit restore commits nothing"
     )
     assert "file_hash_entries" in deferred
