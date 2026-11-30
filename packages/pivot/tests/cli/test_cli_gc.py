@@ -1205,7 +1205,8 @@ def test_gc_dry_run_drops_the_committed_rows_the_prune_drops(
     """A row `pivot commit` filed, under a run ID no recorded run has, names an object nothing
     else names. With `core.run_history_retention` at 2, the prune keeps that row while it keeps
     the rows of runs of its age, and prunes nothing while the history is not full; `--dry-run`
-    counts the object as the confirmed run that follows it keeps or removes it."""
+    counts the object as the confirmed run that follows it keeps or removes it, and that run's
+    prune keeps or drops the row with it."""
     (workspace["state_dir"] / "config.yaml").write_text("core:\n  run_history_retention: 2\n")
     row_only = _helper_publish(workspace, "named only by a committed row")
     with state.StateDB(workspace["state_dir"]) as db:
@@ -1227,6 +1228,8 @@ def test_gc_dry_run_drops_the_committed_rows_the_prune_drops(
 
     assert (planned["kept"], planned["removed"]) == (done["kept"], done["removed"])
     assert (row_only in _helper_keys(workspace)) is kept
+    with state.StateDB(workspace["state_dir"], readonly=True) as db:
+        assert (len(db.list_run_cache_rows()) == 1) is kept, "the prune and the plan disagree"
 
 
 # =============================================================================

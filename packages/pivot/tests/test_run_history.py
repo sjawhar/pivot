@@ -613,6 +613,7 @@ _AGED_RUNS = ("20260101_000001_00000001", "20260101_000003_00000003", "20260101_
         pytest.param("__remote__", True, id="filed-by-no-run"),
         pytest.param("__committed__", True, id="an-old-databases-commit"),
         pytest.param("orphan_run", False, id="no-run-and-no-time"),
+        pytest.param("20260101_000004_notahexid", False, id="no-run-and-not-a-run-id-form"),
     ],
 )
 def test_state_db_prune_runs_keeps_run_cache_rows_by_age(
