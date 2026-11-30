@@ -135,7 +135,6 @@ def test_stage_returning_external_path_dependency_does_not_move_user_file(
         deps={"data": dep},
         outs=[out],
         store_spec={
-            "kind": "workspace",
             "cache_dir": str(worker_env / "files"),
             "project_root": str(tmp_path),
             "pipeline_name": "pathret",

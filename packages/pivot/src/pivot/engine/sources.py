@@ -124,6 +124,25 @@ class OneShotSource:
             push=push,
         )
 
+    @classmethod
+    def from_request(cls, request: RunRequested) -> OneShotSource:
+        """A source that emits ``request`` as it is, such as a watch session's startup run
+        built with the session's run options (``Engine.session_request``)."""
+        return cls(
+            stages=request["stages"],
+            force=request["force"],
+            reason=request["reason"],
+            single_stage=request["single_stage"],
+            parallel=request["parallel"],
+            max_workers=request["max_workers"],
+            resource_capacity=request["resource_capacity"],
+            no_commit=request["no_commit"],
+            on_error=request["on_error"],
+            cache_dir=request["cache_dir"],
+            allow_uncached_incremental=request["allow_uncached_incremental"],
+            checkout_missing=request["checkout_missing"],
+        )
+
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
         """Emit single event then exit."""
         await send.send(self._event)

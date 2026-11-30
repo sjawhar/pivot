@@ -229,7 +229,7 @@ class _EvictedCacheStore(store_mod.WorkspaceStore):
 
 
 def _restore(
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     outs: list[types.ArtifactRef],
     hashes: dict[types.ArtifactIdentity, HashInfo],
     state_db: state.StateDB,
@@ -243,7 +243,7 @@ def _cached_output(
     """Write an output, commit it to the cache, and return its path and hash."""
     path = store.prepare_output(ref)
     path.write_text(content)
-    output_hash = store.commit(ref, path)
+    output_hash = helpers.commit_output(store, ref, path)
     assert not types.is_dir_hash(output_hash)
     return path, output_hash
 
@@ -498,7 +498,7 @@ def _old_lock_tree(
     directory = store.prepare_output(ref)
     (directory / "a.txt").write_text("a")
     (directory / "logs").mkdir()
-    store.commit(ref, directory)
+    helpers.commit_output(store, ref, directory)
     files_only = project / "files-only"
     files_only.mkdir()
     (files_only / "a.txt").write_text("a")
@@ -574,20 +574,6 @@ def test_unrecorded_empty_dirs_only_needs_matching_files_and_no_recorded_empty_d
     assert not worker.unrecorded_empty_dirs_only(with_dirs, old), "a newer lock is authoritative"
     assert not worker.unrecorded_empty_dirs_only(old, other_files), "the files differ"
     assert not worker.unrecorded_empty_dirs_only(old, old)
-
-
-def test_restore_on_cache_store_reports_whether_every_output_is_stored(
-    project: pathlib.Path, state_db: state.StateDB
-) -> None:
-    cache_store = store_mod.CacheStore(project / ".pivot" / "cache" / "files", state_dir=None)
-    stored = _ref(_STAGE, "stored")
-    missing = _ref(_STAGE, "missing")
-    source = project / "result.txt"
-    source.write_text("stored")
-    cache_store.commit(stored, source)
-
-    assert worker.restore_outputs_to_hashes(cache_store, [stored], {}, state_db) is True
-    assert worker.restore_outputs_to_hashes(cache_store, [stored, missing], {}, state_db) is False
 
 
 # =============================================================================
@@ -690,7 +676,6 @@ def _stage_info(
             cast(
                 "object",
                 {
-                    "kind": "workspace",
                     "cache_dir": str(worker_env / "files"),
                     "project_root": str(project),
                     "pipeline_name": "skip",
@@ -760,7 +745,7 @@ def test_run_cache_reads_an_older_pivots_entry_under_its_unmarked_key(
     ref = _ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory = store.prepare_output(ref)
     (directory / "a.txt").write_text("a")
-    output_hash = store.commit(ref, directory)
+    output_hash = helpers.commit_output(store, ref, directory)
     file_hash, _ = cache.hash_file(directory / "a.txt", None)
     assert types.is_dir_hash(output_hash)
     assert store.cache_contains(ref, output_hash)

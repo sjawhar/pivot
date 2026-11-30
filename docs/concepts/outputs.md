@@ -443,9 +443,17 @@ key's chain only, and a new file runs the producer and the new chain only.
 - **Mapping rules.** `pipeline.map` takes a stage's directory output, or a
   directory field of a multi-output stage (`out.parts`). It refuses an input, one
   file of a directory, any other output, and a handle that is already mapped. A
-  stage called with a mapped stage's output is mapped over the same files; one
-  stage cannot be mapped over two directories, and no stage can take every
-  instance's output at once (a stage that receives a mapped handle is mapped).
+  stage called with a mapped handle, or a mapped stage's output, on its own is
+  mapped over the same files; one stage cannot be mapped over two directories,
+  and no stage can take every instance's output at once. In a list or tuple, a
+  mapped handle reads the same key's file or instance, in a stage that a
+  mapped handle on its own maps: with `cuts = cut(pipeline.map(planned))` and
+  `built = build(cuts)`, `pack(cuts, [built])` gives `p/pack@a` the list
+  `[p/build@a]`. A list or tuple holding a mapped handle in a call that nothing
+  else maps is refused when the pipeline loads, since `total([built])` would run
+  once per key where one run over every instance was meant: `p/total: parameter
+  'results' holds a handle mapped over 'p/plan' in a list: collecting every
+  instance's output is not supported yet`.
   An instance's name is its mapped stage's: beside a mapped `p/cut`, a stage
   named `p/cut@<key>` (a variant `p/cut@a`, a second call `p/cut@1`, or a mapped
   call in a variant) is refused when the pipeline loads, `'p/cut@a' has the name
@@ -543,16 +551,29 @@ After a stage returns, Pivot:
 1. Checks that a `TypedDict` return value contains every declared key, and
    checks every output's value (a directory output's keys, and that a returned
    `pathlib.Path` lies outside the project) before writing any of them
-2. Replaces each previous output with the new value, written by its writer to
-   the path above, creating directories
-3. Hashes each file and copies it into `<state dir>/cache/` (except metrics)
-4. Records the hashes in the stage's lock file under `<state dir>/stages/`
+2. Writes each output with its writer to a hidden path beside its own
+   (`.pivot-staged.<name>`), creating directories, and checks that the writer
+   created it (each file of a directory output)
+3. Once every output is written, replaces each previous output with its new one
+4. Hashes each file and copies it into `<state dir>/cache/` (except metrics)
+5. Records the hashes in the stage's lock file under `<state dir>/stages/`
 
-The previous output stays on disk while the stage runs, so a stage that reads
-its own output path sees the last run's file. Read a previous output through
-`pipeline.previous()` on an `incremental` output instead. If a check in step 1
-fails, the stage fails and the previous outputs, cache and lock stay as they
-were.
+The previous output stays on disk while the stage runs and while its new
+outputs are written, so a stage that reads its own output path sees the last
+run's file. Read a previous output through `pipeline.previous()` on an
+`incremental` output instead. If a check in step 1 or a writer in step 2 fails
+(a value its format cannot encode, a returned path that does not exist), the
+stage fails and the previous outputs, cache and lock stay as they were. A file
+or directory the stage returned as a `pathlib.Path` output is moved back where
+the stage left it. When Pivot cannot move it back, because part of it is still
+where the stage left it (a move from another filesystem stopped part way), it
+keeps the whole copy beside the output as `<name>.pivot-kept-<hex>` and names
+it in a warning. For an output name of 236 to 241 bytes that kept name is
+longer than the filesystem allows, so the copy stays under its staging name,
+`.pivot-staged.<name>`, which the warning names. The copy stays there until you
+move or delete it; while it holds a `.pvt` file that is not tracking data,
+`pivot gc` refuses to collect and `pivot status` warns that it skips that
+file, as for any such file in the project.
 
 ---
 

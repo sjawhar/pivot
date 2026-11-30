@@ -721,6 +721,28 @@ def test_commit_after_a_no_commit_run_records_what_that_run_read(tmp_path: pathl
     assert _helper_status(root) == ("cached", "")
 
 
+def test_commit_after_a_no_commit_run_the_run_cache_served_records_what_that_run_read(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A `--no-commit` run that the run cache serves records what the restored run read, so
+    `pivot commit` writes it into the lock, as a committing restore does."""
+    root = _project(tmp_path / "p")
+    first = _helper_object(root, "taken: lemma_a\n")
+    second = _helper_object(root, "taken: lemma_b\n")
+    _helper_pin(root, first)
+    _ok(_pivot(root, "repro"))
+    _helper_pin(root, second)
+    _ok(_pivot(root, "repro"))
+    _helper_pin(root, first)
+    proc = _pivot(root, "repro", "--no-commit", "--json")
+    assert _helper_completed(proc)["p/plan"] == ("cached", "unchanged (run cache)"), proc.stdout
+
+    _ok(_pivot(root, "commit", "p/plan"))
+
+    assert _helper_lock_reads(root) == [first]
+    assert _helper_status(root) == ("cached", "")
+
+
 def test_committing_a_stage_whose_outputs_are_unchanged_keeps_what_its_run_read(
     tmp_path: pathlib.Path,
 ) -> None:

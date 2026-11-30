@@ -885,10 +885,11 @@ def test_a_no_commit_run_restores_from_the_remote_and_keeps_the_row(
 ) -> None:
     """A18: under ``--no-commit`` the remote row restores the output and no lock is written.
     What the coordinator applies of the worker's result (``_deferred_writes_to_apply``) is the
-    row, filed at the 16-hex key with the run id ``__remote__``, and the fetched object for the
-    remote index: no generation and no ``nocommit:`` record. The file hashes it saves are the
-    dependency's and the restored output's, as after a local ``--no-commit`` restore. The cache
-    holds the fetched object and no other."""
+    row, filed at the 16-hex key with the run id ``__remote__``, the fetched object for the
+    remote index, and the ``nocommit:`` record every ``--no-commit`` run-cache restore files (the
+    outputs restored and the inputs that chose them): no generation. The file hashes it saves are
+    the dependency's and the restored output's, as after a local ``--no-commit`` restore. The
+    cache holds the fetched object and no other."""
     plain = _info(clone_a)
     pushed = _push(remote, clone_a, plain, _produce(clone_a, plain, output_queue))
     info = _info(clone_b, remote=_ref(remote), no_commit=True)
@@ -903,10 +904,18 @@ def test_a_no_commit_run_restores_from_the_remote_and_keeps_the_row(
     assert _lock(clone_b) is None, "a --no-commit run writes no lock"
     assert shared._cached(clone_b.root) == {output_hash}
     writes, file_hashes = engine_mod._deferred_writes_to_apply(result, no_commit=True)
+    record = types.NoCommitRun(
+        code_manifest=info["fingerprint"],
+        dep_hashes={"raw": raw_hash},
+        params={},
+        output_hashes={_STAGE: output_hash},
+        output_paths={_STAGE: _output(clone_b).relative_to(clone_b.root).as_posix()},
+    )
     assert writes == types.DeferredWrites(
         run_cache_input_hash=pushed.key[:16],
         run_cache_entry=_filed(pushed.entry),
         remote_hashes=[types.RemoteHashes(name=_REMOTE, url=remote.url, hashes=[output_hash])],
+        no_commit_record=record,
     )
     root = clone_b.root.resolve()
     assert sorted(
@@ -920,7 +929,7 @@ def test_a_no_commit_run_restores_from_the_remote_and_keeps_the_row(
     with state.StateDB(clone_b.root / ".pivot", readonly=True) as db:
         assert db.lookup_run_cache(_STAGE, pushed.key[:16]) == _filed(pushed.entry)
         assert db.get_generation(_STAGE) is None, "a --no-commit run moves no generation"
-        assert db.get_no_commit_record(_STAGE) is None
+        assert db.get_no_commit_record(_STAGE) == record
         assert db.remote_hashes_intersection(_REMOTE, {output_hash}) == {output_hash}
 
 

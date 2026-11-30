@@ -755,124 +755,71 @@ async def test_engine_process_deferred_events_with_multiple_events() -> None:
 
 
 # =============================================================================
-# Orchestration Params Storage Tests
+# Session Run Options Tests
 # =============================================================================
 
+_RUN_OPTION_KEYS = ("parallel", "max_workers", "resource_capacity", "no_commit", "on_error")
 
-@pytest.mark.anyio
-async def test_engine_stores_orchestration_params_on_run_requested() -> None:
-    """Engine stores all orchestration params from RunRequested for watch re-runs."""
 
-    async with Engine() as engine:
-        # Initial state - defaults
-        assert engine._stored_no_commit is False
-        assert engine._stored_on_error == OnError.FAIL
-        assert engine._stored_parallel is True
-        assert engine._stored_max_workers is None
+def _helper_capture_orchestration(engine: Engine) -> list[dict[str, object]]:
+    """Replace the engine's orchestration with one that records each run's arguments."""
+    calls = list[dict[str, object]]()
 
-        # Create event with non-default params
-        event = RunRequested(
-            type="run_requested",
-            stages=None,
-            force=False,
-            reason="test",
-            single_stage=False,
-            parallel=False,
-            max_workers=4,
-            resource_capacity={"gpu": 2},
-            no_commit=True,
-            on_error=OnError.KEEP_GOING,
-            cache_dir=None,
-            allow_uncached_incremental=False,
-            checkout_missing=False,
-            remote_run_cache=None,
-            push=None,
-        )
+    async def mock_orchestrate(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        return {}
 
-        # Mock _orchestrate_execution before calling _handle_run_requested.
-        # _handle_run_requested stores params then spawns _run_execution_task.
-        # Also need to mock _require_pipeline since it's called first.
-        async def mock_orchestrate(*_args: object, **_kwargs: object) -> dict[str, object]:
-            return {}
-
-        engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
-
-        # Provide a task group so _handle_run_requested can spawn the execution task
-        async with anyio.create_task_group() as tg:
-            engine._run_task_group = tg
-            await engine._handle_run_requested(event)
-
-        # Params should be stored
-        assert engine._stored_no_commit is True
-        assert engine._stored_on_error == OnError.KEEP_GOING
-        assert engine._stored_parallel is False
-        assert engine._stored_max_workers == 4
-        assert engine._stored_resource_capacity == {"gpu": 2}
+    engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
+    engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
+    return calls
 
 
 @pytest.mark.anyio
-async def test_engine_execute_affected_stages_uses_stored_params() -> None:
-    """_execute_affected_stages() uses stored orchestration params instead of hardcoded defaults."""
-
-    async with Engine() as engine:
-        # Set stored params (simulating what _handle_run_requested would do)
-        engine._stored_no_commit = True
-        engine._stored_on_error = OnError.KEEP_GOING
-        engine._stored_parallel = True
-        engine._stored_max_workers = 4
-        engine._stored_resource_capacity = {"gpu": 2}
-
-        # Mock _orchestrate_execution to capture what params it receives
-        captured_kwargs: dict[str, object] = {}
-
-        async def mock_orchestrate(**kwargs: object) -> dict[str, object]:
-            captured_kwargs.update(kwargs)
-            return {}
-
-        engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
-
-        # Provide task group for non-blocking run handling
+@pytest.mark.parametrize(
+    "parallel", [pytest.param(True, id="parallel"), pytest.param(False, id="serial")]
+)
+async def test_engine_execute_affected_stages_uses_the_session_options(parallel: bool) -> None:
+    """A run the engine starts for a watched change takes the session's run options."""
+    async with Engine(
+        parallel=parallel,
+        max_workers=4,
+        resource_capacity={"gpu": 2},
+        no_commit=True,
+        on_error=OnError.KEEP_GOING,
+    ) as engine:
+        calls = _helper_capture_orchestration(engine)
         async with anyio.create_task_group() as tg:
             engine._run_task_group = tg
             await engine._execute_affected_stages(["stage_a"])
 
-        # Verify stored params were used
-        assert captured_kwargs["no_commit"] is True, "no_commit should use stored value"
-        assert captured_kwargs["on_error"] == OnError.KEEP_GOING, "on_error should use stored value"
-        assert captured_kwargs["parallel"] is True, "parallel should use stored value"
-        assert captured_kwargs["max_workers"] == 4, "max_workers should use stored value"
-        assert captured_kwargs["resource_capacity"] == {"gpu": 2}
+    assert [{key: call[key] for key in _RUN_OPTION_KEYS} for call in calls] == [
+        {
+            "parallel": parallel,
+            "max_workers": 4,
+            "resource_capacity": {"gpu": 2},
+            "no_commit": True,
+            "on_error": OnError.KEEP_GOING,
+        }
+    ]
 
 
 @pytest.mark.anyio
-async def test_engine_execute_affected_stages_propagates_non_parallel_mode() -> None:
-    """_execute_affected_stages() correctly propagates parallel=False to orchestration."""
-
-    async with Engine() as engine:
-        engine._stored_parallel = False
-        engine._stored_max_workers = None
-        engine._stored_no_commit = False
-        engine._stored_on_error = OnError.FAIL
-        engine._stored_resource_capacity = {}
-
-        captured_kwargs: dict[str, object] = {}
-
-        async def mock_orchestrate(**kwargs: object) -> dict[str, object]:
-            captured_kwargs.update(kwargs)
-            return {}
-
-        engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
-
-        # Provide task group for non-blocking run handling
+async def test_engine_run_request_leaves_the_session_options_unchanged() -> None:
+    """A request with options of its own runs with them; the next run the engine starts for a
+    watched change still takes the session's (`--no-commit --keep-going`)."""
+    async with Engine(no_commit=True, on_error=OnError.KEEP_GOING) as engine:
+        calls = _helper_capture_orchestration(engine)
+        async with anyio.create_task_group() as tg:
+            engine._run_task_group = tg
+            await engine._handle_run_requested(_helper_run_request(["stage_b"]))
         async with anyio.create_task_group() as tg:
             engine._run_task_group = tg
             await engine._execute_affected_stages(["stage_a"])
 
-        assert captured_kwargs["parallel"] is False, "parallel=False should be propagated"
-        assert captured_kwargs["max_workers"] is None, "max_workers=None should be propagated"
+    assert [(call["stages"], call["no_commit"], call["on_error"]) for call in calls] == [
+        (["stage_b"], False, OnError.FAIL),
+        (["stage_a"], True, OnError.KEEP_GOING),
+    ]
 
 
 # =============================================================================
@@ -1133,6 +1080,15 @@ async def test_engine_cancel_requested_noop_when_cancelling() -> None:
         assert not engine._cancel_event.is_set(), "Cancel should not be re-set"
 
 
+def _helper_pipeline_of(*stages: str) -> MagicMock:
+    """A pipeline stand-in that has ``stages`` and no mapped stages: the restart queue checks
+    against it which stages a request it replays may still name."""
+    pipeline = MagicMock()
+    pipeline.list_stages.return_value = list(stages)
+    pipeline.list_templates.return_value = []
+    return pipeline
+
+
 @pytest.mark.anyio
 async def test_engine_concurrent_run_requests_coalesced() -> None:
     """A second RunRequested while running cancels current and restarts with latest event.
@@ -1161,7 +1117,7 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
             return {}
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._require_pipeline = lambda: _helper_pipeline_of("stage_a", "stage_b")
 
         event1 = RunRequested(
             type="run_requested",
@@ -1220,7 +1176,13 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
         )
 
 
-def _helper_run_request(stages: list[str] | None, *, force: bool = False) -> RunRequested:
+def _helper_run_request(
+    stages: list[str] | None,
+    *,
+    force: bool = False,
+    no_commit: bool = False,
+    on_error: OnError = OnError.FAIL,
+) -> RunRequested:
     return RunRequested(
         type="run_requested",
         stages=stages,
@@ -1230,8 +1192,8 @@ def _helper_run_request(stages: list[str] | None, *, force: bool = False) -> Run
         parallel=True,
         max_workers=None,
         resource_capacity={},
-        no_commit=False,
-        on_error=OnError.FAIL,
+        no_commit=no_commit,
+        on_error=on_error,
         cache_dir=None,
         allow_uncached_incremental=False,
         checkout_missing=False,
@@ -1276,7 +1238,7 @@ async def test_engine_restart_covers_the_cancelled_run_and_the_new_request(
             return {}
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._require_pipeline = lambda: _helper_pipeline_of("stage_a", "stage_b")
 
         async with anyio.create_task_group() as tg:
             engine._run_task_group = tg
@@ -1312,6 +1274,8 @@ async def test_engine_restart_after_deferred_reload_skips_removed_stages() -> No
         async def mock_code_changed(_event: CodeOrConfigChanged) -> None:
             stage_list.remove("stage_gone")
             await engine._execute_affected_stages(list(stage_list))
+            # As the real reload ends: the requests still waiting lose the removed stages
+            engine._drop_removed_stages_from_queue()
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
         engine._handle_code_or_config_changed = mock_code_changed  # pyright: ignore[reportAttributeAccessIssue] - test mock
@@ -1392,7 +1356,7 @@ async def test_engine_run_request_while_cancelling_waits_for_the_run_to_end(
                 in_flight -= 1
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._require_pipeline = lambda: None  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._require_pipeline = lambda: _helper_pipeline_of("stage_a", "stage_b", "stage_c")
 
         async with anyio.create_task_group() as tg:
             engine._run_task_group = tg
@@ -1409,6 +1373,243 @@ async def test_engine_run_request_while_cancelling_waits_for_the_run_to_end(
 
     assert most_in_flight == 1, f"a second run started while the first was cancelling: {calls}"
     assert calls == [["stage_a"], replayed]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("steps", "replayed"),
+    [
+        pytest.param(
+            [("stage_b", False), ("stage_c", True)],
+            [(["stage_a", "stage_c"], True), (["stage_b"], False)],
+            id="cancelled-run-first",
+        ),
+        pytest.param(
+            [("stage_c", True), ("stage_b", False), ("cancel", True)],
+            [(["stage_c"], True), (["stage_b"], False)],
+            id="oldest-first-after-a-cancel",
+        ),
+    ],
+)
+async def test_engine_restart_runs_requests_whose_options_differ_one_after_another(
+    steps: list[tuple[str, bool]],
+    replayed: list[tuple[list[str], bool]],
+) -> None:
+    """Requests made while a `--no-commit` run of stage_a stops merge only with requests of
+    the same options. The cancelled run replays first, with the requests of its options; each
+    other set of options then runs alone, oldest first. An explicit cancel keeps the cancelled
+    run's own stages out."""
+    calls = list[tuple[list[str] | None, bool]]()
+    release = anyio.Event()
+
+    async with Engine() as engine:
+
+        async def mock_orchestrate(**kwargs: object) -> dict[str, object]:
+            calls.append((cast("list[str] | None", kwargs["stages"]), bool(kwargs["no_commit"])))
+            if len(calls) == 1:
+                with anyio.fail_after(5):
+                    await engine._cancel_event.wait()
+                    await release.wait()
+            return {}
+
+        engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._require_pipeline = lambda: _helper_pipeline_of("stage_a", "stage_b", "stage_c")
+
+        async with anyio.create_task_group() as tg:
+            engine._run_task_group = tg
+            await engine._handle_input_event(_helper_run_request(["stage_a"], no_commit=True))
+            await anyio.wait_all_tasks_blocked()
+            for step, no_commit in steps:
+                if step == "cancel":
+                    await engine._handle_input_event(CancelRequested(type="cancel_requested"))
+                else:
+                    await engine._handle_input_event(
+                        _helper_run_request([step], no_commit=no_commit)
+                    )
+            await anyio.wait_all_tasks_blocked()
+            release.set()
+
+    assert calls == [(["stage_a"], True), *replayed]
+
+
+@pytest.mark.anyio
+async def test_engine_restart_with_other_options_waits_out_a_missing_input_stop() -> None:
+    """A request with other options waits while the replay of the run it cancelled is stopped
+    on a missing input, and runs once the run that finds the input clears the stop."""
+    calls = list[tuple[list[str] | None, object]]()
+
+    async with Engine() as engine:
+
+        async def mock_orchestrate(**kwargs: object) -> dict[str, object]:
+            calls.append((cast("list[str] | None", kwargs["stages"]), kwargs["on_error"]))
+            if len(calls) == 1:
+                with anyio.fail_after(5):
+                    await engine._cancel_event.wait()
+            elif len(calls) == 2:
+                # The replay finds an input missing, as orchestration does
+                assert engine._running_request is not None
+                missing = pathlib.Path("/project/data/raw/input.txt")
+                engine._missing_dependency_run = engine_mod._MissingDependencyRun(
+                    request=engine._running_request,
+                    input_paths=frozenset({missing}),
+                    resolved_input_paths=frozenset({missing}),
+                )
+                engine._pipeline_error = "input missing"
+            else:
+                # The run that finds the input clears the stop, as orchestration does
+                engine._missing_dependency_run = None
+                engine._pipeline_error = None
+            return {}
+
+        engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._require_pipeline = lambda: _helper_pipeline_of("p/a", "p/c")
+
+        async with anyio.create_task_group() as tg:
+            engine._run_task_group = tg
+            await engine._handle_run_requested(_helper_run_request(["p/a"]))
+            await anyio.wait_all_tasks_blocked()
+            await engine._handle_run_requested(
+                _helper_run_request(["p/c"], on_error=OnError.KEEP_GOING)
+            )
+            await anyio.wait_all_tasks_blocked()
+            assert engine._is_idle(), "a session stopped on a missing input should report idle"
+            missing_run = engine._missing_dependency_run
+            assert missing_run is not None, "the replay should stop on the missing input"
+            # The input arrives: the data change replays the stopped run
+            await engine._handle_run_requested(missing_run.request, recover_missing=True)
+
+    assert calls == [
+        (["p/a"], OnError.FAIL),
+        (["p/a"], OnError.FAIL),
+        (["p/a"], OnError.FAIL),
+        (["p/c"], OnError.KEEP_GOING),
+    ], "the request with other options should run after the recovery, not be dropped"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("first_no_commit", "rerun"),
+    [
+        pytest.param(False, True, id="queued-request-with-other-options"),
+        pytest.param(True, False, id="cancelled-run-with-other-options-no-rerun"),
+    ],
+)
+async def test_engine_deferred_reload_drops_removed_stages_from_every_queued_request(
+    first_no_commit: bool, rerun: bool
+) -> None:
+    """A deferred reload that removes stage_gone takes it out of every request waiting to
+    replay, whatever its options, whether or not the reload starts a re-run: no replay names a
+    stage the pipeline no longer has, and a request left with none is dropped."""
+    stage_list = ["stage_a", "stage_gone"]
+    calls = list[tuple[list[str] | None, bool]]()
+
+    async with Engine() as engine:
+        pipeline = MagicMock()
+        pipeline.list_stages.side_effect = lambda: list(stage_list)
+        pipeline.list_templates.return_value = []
+        engine._pipeline = pipeline
+
+        async def mock_orchestrate(**kwargs: object) -> dict[str, object]:
+            stages = cast("list[str] | None", kwargs["stages"])
+            unknown = [s for s in stages or [] if s not in stage_list]
+            if unknown:
+                raise exceptions.StageNotFoundError(unknown, available_stages=stage_list)
+            calls.append((stages, bool(kwargs["no_commit"])))
+            if len(calls) == 1:
+                with anyio.fail_after(5):
+                    await engine._cancel_event.wait()
+            return {}
+
+        async def mock_code_changed(_event: CodeOrConfigChanged) -> None:
+            stage_list.remove("stage_gone")
+            if rerun:
+                await engine._execute_affected_stages(list(stage_list))
+            # As the real reload ends: the requests still waiting lose the removed stages
+            engine._drop_removed_stages_from_queue()
+
+        engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._handle_code_or_config_changed = mock_code_changed  # pyright: ignore[reportAttributeAccessIssue] - test mock
+
+        async with anyio.create_task_group() as tg:
+            engine._run_task_group = tg
+            await engine._handle_run_requested(
+                _helper_run_request(["stage_a", "stage_gone"], no_commit=first_no_commit)
+            )
+            await anyio.wait_all_tasks_blocked()
+            engine._reload_pending = {"pipeline.py"}
+            await engine._handle_run_requested(
+                _helper_run_request(["stage_gone"], no_commit=not first_no_commit)
+            )
+
+    assert calls == [
+        (["stage_a", "stage_gone"], first_no_commit),
+        (["stage_a"], first_no_commit),
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("on_error", "queued"),
+    [
+        pytest.param(OnError.KEEP_GOING, True, id="other-options-waits-to-replay"),
+        pytest.param(OnError.FAIL, False, id="session-options-covered-by-the-re-run"),
+    ],
+)
+async def test_engine_good_reload_keeps_a_stopped_request_with_other_options(
+    on_error: OnError, queued: bool
+) -> None:
+    """A good reload re-runs every stage with the session's options. The run a missing input
+    stopped replays after it when its options differ, and is covered by it when they match."""
+    stopped = _helper_run_request(["p/c"], on_error=on_error)
+
+    async with Engine() as engine:
+        pipeline = MagicMock()
+        engine._pipeline = pipeline
+        engine._load_pipeline = lambda _root: (pipeline, [])  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        missing = pathlib.Path("/project/data/raw/other.txt")
+        engine._missing_dependency_run = engine_mod._MissingDependencyRun(
+            request=stopped,
+            input_paths=frozenset({missing}),
+            resolved_input_paths=frozenset({missing}),
+        )
+        engine._pipeline_error = "input missing"
+
+        await engine._reload_registry()
+
+        assert engine.pipeline_error is None, "the good reload should clear the stop"
+        assert engine._restart_pending == ([stopped] if queued else [])
+
+
+class _StopReloadError(Exception):
+    """Stops a reload at its first await after the pipeline swap."""
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("set_project_root")
+async def test_reload_prunes_the_queue_before_its_first_await() -> None:
+    """A reload takes the stages it removed out of the queued requests before its first await
+    after the pipeline swap, so a run that ends during the reload's later awaits replays none
+    of them."""
+    new = _helper_pipeline_of("stage_a")
+    new.snapshot.return_value = {}
+    async with Engine(pipeline=_helper_pipeline_of("stage_a", "stage_gone")) as engine:
+        engine._load_pipeline = lambda _root: (new, [])  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._restart_pending = [_helper_run_request(["stage_gone"], no_commit=True)]
+        seen = list[list[RunRequested]]()
+
+        async def emit_reload(_old: object) -> None:
+            seen.append(list(engine._restart_pending))
+            raise _StopReloadError
+
+        engine._emit_reload_event = emit_reload  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        with pytest.raises(_StopReloadError):
+            await engine._reload_and_rerun(
+                CodeOrConfigChanged(
+                    type="code_or_config_changed", paths=["pipeline.py"], data_paths=[]
+                )
+            )
+
+    assert seen == [[]], "the queue should be pruned before the reload's first await"
 
 
 # =============================================================================
@@ -1504,10 +1705,7 @@ async def test_engine_handle_code_or_config_changed_restart_behavior(
 
     monkeypatch.setattr("pivot.executor.core.restart_workers", mock_restart_workers)
 
-    async with Engine() as engine:
-        engine._stored_parallel = parallel
-        engine._stored_max_workers = max_workers
-
+    async with Engine(parallel=parallel, max_workers=max_workers) as engine:
         mock_pipeline = MagicMock()
         mock_pipeline.list_stages.return_value = ["a", "b", "c"]
         mock_pipeline.snapshot.return_value = {}
@@ -1548,9 +1746,8 @@ async def test_engine_code_reload_restores_project_watch_root(
     pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
     source = FilesystemSource(watch_paths=[])
 
-    async with Engine(pipeline=pipeline) as engine:
+    async with Engine(pipeline=pipeline, parallel=False) as engine:
         engine.add_source(source)
-        engine._stored_parallel = False
         engine._reload_registry = _helper_reload_ok  # type: ignore[assignment] - test seam
 
         async def _ignore_reload(*_args: object) -> None:
@@ -1585,9 +1782,7 @@ async def test_engine_handle_code_or_config_changed_no_restart_on_failed_reload(
 
     monkeypatch.setattr("pivot.executor.core.restart_workers", mock_restart_workers)
 
-    async with Engine() as engine:
-        engine._stored_parallel = True
-
+    async with Engine(parallel=True) as engine:
         # Mock reload to FAIL
         engine._reload_registry = _helper_reload_failed  # type: ignore[assignment] - test mock
         engine._invalidate_caches = lambda: None  # type: ignore[assignment] - test mock
@@ -1616,10 +1811,7 @@ async def test_engine_handle_code_or_config_changed_continues_on_restart_failure
 
     executed = list[list[str]]()
 
-    async with Engine() as engine:
-        engine._stored_parallel = True
-        engine._stored_max_workers = 2
-
+    async with Engine(parallel=True, max_workers=2) as engine:
         mock_pipeline = MagicMock()
         mock_pipeline.list_stages.return_value = ["a", "b"]
         mock_pipeline.snapshot.return_value = {}
@@ -1813,7 +2005,6 @@ async def test_deferred_events_multi_level_redeferral(
 
 def _helper_store_spec(cache_dir: pathlib.Path, project_root: pathlib.Path) -> store_mod.StoreSpec:
     return store_mod.StoreSpec(
-        kind="workspace",
         cache_dir=str(cache_dir / "files"),
         project_root=str(project_root),
         pipeline_name="watch",

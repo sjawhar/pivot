@@ -116,7 +116,9 @@ from Pivot: read its section at https://sjawhar.github.io/pivot/concepts/fingerp
 - Calling a stage again in one pipeline makes `name@1`, `name@2`; `with pipeline.variant("x2"):` names it
   `scale@x2`. Variant names use letters, digits, `_`, `.` and `-`. Fan in by passing a list of handles.
 - When the set of items is known only after a stage runs, map over its `directory` output with `pipeline.map`; read
-  https://sjawhar.github.io/pivot/concepts/outputs/#one-stage-per-file-pipelinemap first.
+  https://sjawhar.github.io/pivot/concepts/outputs/#one-stage-per-file-pipelinemap first. A list cannot fan in a
+  mapped stage's instances yet: a mapped handle in a list or tuple is refused unless a mapped handle passed on its own
+  maps the stage, and then each mapped item reads the same key.
 - Imports resolve from the project root (the directory holding `.pivot/`): `report/pipeline.py` imports
   `from report.helpers import x`. Another pipeline can import a handle (`from prep.pipeline import kept`), and
   `pivot repro --all` runs every `pipeline.py`: see https://sjawhar.github.io/pivot/guides/multi-pipeline/.
