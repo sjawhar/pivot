@@ -10,6 +10,7 @@ import json
 import linecache
 import os
 import pathlib
+import pickle
 import py_compile
 import subprocess
 import sys
@@ -20,7 +21,14 @@ import cloudpickle
 import pytest
 
 import pivot_tui
-from pivot import discovery, fingerprint, installed_distributions, loaded_source, project
+from pivot import (
+    discovery,
+    exceptions,
+    fingerprint,
+    installed_distributions,
+    loaded_source,
+    project,
+)
 from pivot.storage import state
 from tests import conftest
 
@@ -429,6 +437,72 @@ def test_direct_pipeline_load_starts_fresh_import_session(tmp_path: pathlib.Path
     assert first_pipeline is not None
     assert second_pipeline is not None
     assert second_pipeline.get_stage("second/build")["func"]() == "b"
+
+
+@pytest.mark.parametrize("broken", [False, True], ids=["loaded", "failed"])
+def test_direct_pipeline_load_beside_the_discovered_one_keeps_its_session(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, broken: bool
+) -> None:
+    """``beside_discovered`` imports into the session the discovery left, whether the second
+    file loads or raises: that session's modules stay, so the discovered pipeline's stages can
+    still be pickled for a worker."""
+    root = tmp_path / "project"
+    (root / "sub").mkdir(parents=True)
+    # pickle sends an lru_cache function by reference, so the stage pickles only while its
+    # module is in sys.modules
+    (root / "stages.py").write_text(
+        'import functools\n\n\n@functools.lru_cache\ndef value() -> str:\n    return "a"\n'
+    )
+    (root / "pipeline.py").write_text(
+        "import stages\nfrom pivot.compose import Pipeline, stage\n\n\n"
+        + "@stage\ndef build() -> str:\n    return stages.value()\n\n\n"
+        + 'with Pipeline("project") as pipeline:\n    build()\n'
+    )
+    (root / "sub" / "pipeline.py").write_text(
+        "from pivot.compose import Pipeline, stage\n\n\n"
+        + ("raise RuntimeError('broken pipeline')\n\n\n" if broken else "")
+        + '@stage\ndef part() -> str:\n    return "b"\n\n\n'
+        + 'with Pipeline("sub") as pipeline:\n    part()\n'
+    )
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    discovered = discovery.discover_pipeline(project_root=root)
+    assert discovered is not None
+    stages_module = sys.modules["stages"]
+
+    loaded = discovery.load_pipeline_from_path(root / "sub" / "pipeline.py", beside_discovered=True)
+
+    assert (loaded is None) == broken
+    assert sys.modules["stages"] is stages_module
+    assert discovery.import_session_root() == root.resolve()
+    assert pickle.loads(cloudpickle.dumps(discovered.get_stage("project/build")["func"]))() == "a"
+
+
+def test_direct_pipeline_load_beside_the_discovered_one_rolls_back_a_refused_root(
+    sibling_project: pathlib.Path,
+) -> None:
+    """A file loaded beside the discovered pipeline whose pipeline sets another ``root=`` is
+    refused, and the modules it imported leave the session; the discovery's modules stay."""
+    root = sibling_project
+    (root / "sub").mkdir()
+    (root / "sub_helper.py").write_text("VALUE = 1\n")
+    (root / "sub" / "pipeline.py").write_text(
+        "import pathlib\n\nimport sub_helper\nfrom pivot.compose import Pipeline, stage\n\n\n"
+        + "@stage\ndef part() -> str:\n    return str(sub_helper.VALUE)\n\n\n"
+        + 'with Pipeline("sub", root=pathlib.Path(__file__).parent) as pipeline:\n'
+        + "    part()\n"
+    )
+    assert discovery.discover_pipeline(project_root=root) is not None
+    stages_module = sys.modules["stages"]
+
+    with pytest.raises(exceptions.PipelineConfigError, match="sets root="):
+        discovery.load_pipeline_from_path(
+            root / "sub" / "pipeline.py", beside_discovered=True, strict=True
+        )
+
+    assert "sub_helper" not in sys.modules
+    assert "sub.pipeline" not in sys.modules
+    assert sys.modules["stages"] is stages_module
+    assert discovery.import_session_root() == root.resolve()
 
 
 def _helper_rewrite_in_one_second(path: pathlib.Path, text: str) -> None:

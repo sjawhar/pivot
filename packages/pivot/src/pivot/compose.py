@@ -399,7 +399,8 @@ def _require_same_stage(
     would share them. Two infos are one stage when they run the same function
     (`fingerprint.function_identity`: file, qualname, code, closure values and defaults) with
     the same wiring (``_stage_wiring``). Including one pipeline twice, a diamond of includes,
-    and a pipeline file imported again by ``pivot repro <path>`` all match.
+    and two loads of one pipeline file (``load_pipeline_from_path``, each in a fresh import
+    session) all match.
     """
     difference = _stage_difference(existing, incoming, root)
     if difference is None:
