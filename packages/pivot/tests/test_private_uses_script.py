@@ -397,44 +397,194 @@ def test_a_program_with_a_template_placeholder_is_listed_as_its_parsable_control
     assert {(kind, name) for _, kind, name in _lists(held_result.stdout)[1]} == found
 
 
-def test_a_program_in_a_string_that_cannot_be_parsed_is_unknown_not_clean(
-    tmp_path: pathlib.Path,
+# Programs that import pivot only inside a block, as the deep re-check probed them; `{argv}`
+# is a placeholder or `[]`, the parsable control.
+_BLOCK_PROGRAMS = {
+    "function": (
+        "import importlib\n\nARGV = {argv}\n\n\n"
+        "def main():\n    from pivot import fingerprint\n    print(fingerprint._admit)\n"
+    ),
+    "try": (
+        "import importlib\n\nARGV = {argv}\n\n"
+        "try:\n    from pivot import fingerprint\nexcept ImportError:\n    fingerprint = None\n"
+        "print(fingerprint._admit)\n"
+    ),
+    "main-guard": (
+        "import importlib\n\nARGV = {argv}\n\n"
+        'if __name__ == "__main__":\n    from pivot import fingerprint\n'
+        "    print(fingerprint._admit)\n"
+    ),
+}
+
+
+def _held(program: str, argv: str) -> str:
+    """A file holding `program`, with `argv` in place of `{argv}`, in a string."""
+    return f'TEMPLATE = """\n{program.replace("{argv}", argv)}"""\n'
+
+
+@pytest.mark.parametrize("block", sorted(_BLOCK_PROGRAMS))
+@pytest.mark.parametrize("placeholder", ["@ARGV@", "%(argv)s", "${argv}", "$argv"])
+def test_a_placeholder_of_each_shape_is_read_as_a_name(
+    tmp_path: pathlib.Path, block: str, placeholder: str
 ) -> None:
-    """A string program that imports pivot and does not parse even with its placeholders read
-    as names (a `%(argv)s` template here) cannot be read, so the scan says UNKNOWN. Its control,
-    the same program with an `@ARGV@` placeholder, parses and lists its use."""
-    unreadable = _repository(
-        tmp_path / "unreadable",
-        {
-            "app/tmpl.py": _template(
-                "from pivot import fingerprint", "print(fingerprint._admit)", "%(argv)s"
-            ),
-            "app/clean.py": _PUBLIC_ONLY,
-        },
+    """A program with a placeholder of each shape the scan reads lists the same uses, at the
+    same lines, as its parsable control, wherever it imports pivot."""
+    program = _BLOCK_PROGRAMS[block]
+    held = _repository(
+        tmp_path / "held",
+        {"app/tmpl.py": _held(program, placeholder), "app/clean.py": _PUBLIC_ONLY},
     )
-    readable = _repository(
-        tmp_path / "readable",
-        {
-            "app/tmpl.py": _template(
-                "from pivot import fingerprint", "print(fingerprint._admit)", "@ARGV@"
-            ),
-            "app/clean.py": _PUBLIC_ONLY,
-        },
+    control = _repository(
+        tmp_path / "control", {"app/tmpl.py": _held(program, "[]"), "app/clean.py": _PUBLIC_ONLY}
     )
 
-    unreadable_result, readable_result = _scan(unreadable), _scan(readable)
+    held_result, control_result = _scan(held), _scan(control)
+
+    assert control_result.returncode == 1, control_result.stdout
+    assert held_result.returncode == 1, held_result.stdout + held_result.stderr
+    assert _lists(held_result.stdout) == _lists(control_result.stdout), held_result.stdout
+    assert {(kind, name) for _, kind, name in _lists(held_result.stdout)[1]} == {
+        ("read", "pivot.fingerprint._admit")
+    }
+
+
+@pytest.mark.parametrize("block", sorted(_BLOCK_PROGRAMS))
+def test_a_program_that_does_not_parse_is_unknown_wherever_it_imports_pivot(
+    tmp_path: pathlib.Path, block: str
+) -> None:
+    """A program that imports pivot only inside a block, held with a placeholder the scan does
+    not read (`<ARGV>`), cannot be parsed, so the scan says UNKNOWN. Its control lists the use."""
+    program = _BLOCK_PROGRAMS[block]
+    unreadable = _repository(
+        tmp_path / "unreadable",
+        {"app/tmpl.py": _held(program, "<ARGV>"), "app/clean.py": _PUBLIC_ONLY},
+    )
+    control = _repository(
+        tmp_path / "control", {"app/tmpl.py": _held(program, "[]"), "app/clean.py": _PUBLIC_ONLY}
+    )
+
+    unreadable_result, control_result = _scan(unreadable), _scan(control)
 
     assert unreadable_result.returncode == 2, unreadable_result.stdout + unreadable_result.stderr
     assert "app/tmpl.py: line 1: a string that imports pivot" in unreadable_result.stdout
-    assert readable_result.returncode == 1, readable_result.stdout + readable_result.stderr
+    assert control_result.returncode == 1, control_result.stdout
 
 
-def test_a_docstring_with_an_indented_pivot_example_is_no_program(tmp_path: pathlib.Path) -> None:
-    """Prose whose `from pivot import` line is an indented example does not parse, and is no
-    program, so it is passed over: the scan is clean, not UNKNOWN."""
-    root = _repository(tmp_path / "consumer", {"app/doc.py": _DOCSTRING_EXAMPLE})
+def test_two_placeholders_are_two_names(tmp_path: pathlib.Path) -> None:
+    """`@MOD@ = api` and `@OTHER@._helper` name two variables, so no private use is read
+    through `api`: the held program lists what its control with two names does, nothing."""
+    held = _repository(
+        tmp_path / "held",
+        {
+            "app/tmpl.py": _template(
+                "from pivot import api", "@MOD@ = api\nvalue = @OTHER@._helper", "[]"
+            ),
+            "app/clean.py": _PUBLIC_ONLY,
+        },
+    )
+    control = _repository(
+        tmp_path / "control",
+        {
+            "app/tmpl.py": _template(
+                "from pivot import api", "mod = api\nvalue = other._helper", "[]"
+            ),
+            "app/clean.py": _PUBLIC_ONLY,
+        },
+    )
+
+    held_result, control_result = _scan(held), _scan(control)
+
+    assert control_result.returncode == 0, control_result.stdout
+    assert held_result.returncode == 0, held_result.stdout + held_result.stderr
+    assert _lists(held_result.stdout) == _lists(control_result.stdout) == ([], [])
+
+
+def test_text_that_overflows_the_parser_is_unknown_not_a_crash(tmp_path: pathlib.Path) -> None:
+    """A file, and a string program, nested too deep for `ast.parse` (it raises RecursionError
+    or MemoryError) cannot be read: the scan says UNKNOWN (exit 2), not a traceback (exit 1)."""
+    deep_file = _repository(
+        tmp_path / "file",
+        {"app/deep.py": "x = " + "+".join(["1"] * 200_000) + "\n", "app/clean.py": _PUBLIC_ONLY},
+    )
+    deep_string = _repository(
+        tmp_path / "string",
+        {
+            "app/tmpl.py": _template("from pivot import api", "x = " + "-" * 200_000 + "1", "[]"),
+            "app/clean.py": _PUBLIC_ONLY,
+        },
+    )
+
+    file_result, string_result = _scan(deep_file), _scan(deep_string)
+
+    assert file_result.returncode == 2, file_result.stdout + file_result.stderr
+    assert "app/deep.py:" in file_result.stdout, file_result.stdout
+    assert string_result.returncode == 2, string_result.stdout + string_result.stderr
+    assert "app/tmpl.py: line 1: a string that imports pivot" in string_result.stdout
+
+
+# Docstrings, whatever their examples: the AST marks them, and none is read as a program.
+_FIRST_COLUMN_MODULE_DOCSTRING = '''\
+"""Embed Pivot.
+
+from pivot import api
+api.main()
+
+```python
+from pivot import fingerprint
+fingerprint._admit
+```
+"""
+from pivot import stage
+'''
+
+_FIRST_COLUMN_MEMBER_DOCSTRINGS = '''\
+from pivot import stage
+
+
+class Runner:
+    """Run it so:
+
+from pivot import api
+api.main()
+"""
+
+    def run(self):
+        """Or so:
+
+from pivot import api
+api.main()
+"""
+'''
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(_DOCSTRING_EXAMPLE, id="module-indented-example"),
+        pytest.param(_FIRST_COLUMN_MODULE_DOCSTRING, id="module-first-column-example"),
+        pytest.param(_FIRST_COLUMN_MEMBER_DOCSTRINGS, id="class-and-function-first-column"),
+    ],
+)
+def test_a_docstring_is_never_read_as_a_program(tmp_path: pathlib.Path, text: str) -> None:
+    """A docstring that holds a pivot import, indented or at the first column, is no program:
+    the scan is clean, not UNKNOWN."""
+    root = _repository(tmp_path / "consumer", {"app/doc.py": text})
 
     result = _scan(root)
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert _lists(result.stdout) == ([], [])
+
+
+def test_prose_with_a_pivot_import_outside_a_docstring_is_unknown(tmp_path: pathlib.Path) -> None:
+    """A help text that is no docstring and holds a pivot import does not parse; the scan cannot
+    tell it from a program it cannot read, so it says UNKNOWN, as its docstring states."""
+    help_text = 'HELP = """Embed Pivot:\n\nfrom pivot import api\napi.main()\n"""\n'
+    root = _repository(
+        tmp_path / "consumer", {"app/help.py": help_text, "app/clean.py": _PUBLIC_ONLY}
+    )
+
+    result = _scan(root)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "app/help.py: line 1: a string that imports pivot" in result.stdout

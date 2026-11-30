@@ -28,11 +28,13 @@ What the scan resolves, within one file:
 - a string literal of more than one line that parses as a Python program importing pivot (a
   program the file starts elsewhere, such as in a subprocess), with its indentation removed,
   scanned as code at the lines it spans. A program that does not parse as it stands is parsed
-  again with each template placeholder (``@NAME@``, which the file fills in before it runs the
-  program) read as a plain name. One that still does not parse and has a line at its first
-  column that imports pivot (once its indentation is removed) cannot be read, and the scan says
-  UNKNOWN. Prose whose ``import pivot`` lines are indented examples is no program and is passed
-  over.
+  again with each template placeholder (``@name@``, ``%(name)s``, ``${name}``, ``$name``, which
+  the file fills in before it runs the program) read as a name of its own, ``PLACEHOLDER_1``,
+  ``PLACEHOLDER_2`` and so on by first appearance. A docstring (the first statement of a
+  module, class or function, as the AST marks it) is never read as a program. Any other string
+  that still does not parse and has a line that imports pivot, at any indentation, cannot be
+  read, and the scan says UNKNOWN; prose with an example of a pivot import, outside a
+  docstring, reads so too.
 
 What it does not follow: an attribute of a call's result (no types are inferred), a method of
 an object passed a pivot module, ``mock.patch("pivot…")`` strings, ``sys.modules``, and
@@ -76,12 +78,15 @@ if TYPE_CHECKING:
 _PACKAGE = "pivot"
 _WALK_MODULE = "pivot.fingerprint"
 _TEST_DIRECTORIES = frozenset({"tests", "test"})
-# A template placeholder (`@ARGV@`), which a file fills in before it runs the program it holds,
-# and the plain name it is read as.
-_PLACEHOLDER = re.compile(r"@[A-Za-z_]\w*@")
+# A template placeholder (`@ARGV@`, `%(argv)s`, `${argv}`, `$argv`), which a file fills in before
+# it runs the program it holds; each distinct one is read as a name of its own.
+_PLACEHOLDER = re.compile(r"@[A-Za-z_]\w*@|%\([A-Za-z_]\w*\)s|\$\{[A-Za-z_]\w*\}|\$[A-Za-z_]\w*")
 _PLACEHOLDER_NAME = "PLACEHOLDER"
-# A line of a program's top level that imports pivot: at the first column of the dedented text.
-_TOP_LEVEL_PIVOT_IMPORT = re.compile(rf"^(?:import|from)[ \t]+{_PACKAGE}\b", re.MULTILINE)
+# A line that imports pivot, at any indentation (a lazy import in a block included).
+_PIVOT_IMPORT = re.compile(rf"^[ \t]*(?:import|from)[ \t]+{_PACKAGE}\b", re.MULTILINE)
+# What `ast.parse` raises for text it cannot read: a syntax error, a null byte, and a nesting
+# deep enough to overflow its stack.
+_PARSE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
 # A NamedTuple's public methods and fields, which start with `_` so as not to clash with fields.
 _NAMED_TUPLE_API = frozenset({"_asdict", "_replace", "_make", "_fields", "_field_defaults"})
 
@@ -205,7 +210,7 @@ def _annotated(annotation: ast.expr, scope: _Scope) -> set[str]:
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         try:
             annotation = ast.parse(annotation.value, mode="eval").body
-        except SyntaxError:
+        except _PARSE_ERRORS:
             return set()
     if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
         return _annotated(annotation.left, scope) | _annotated(annotation.right, scope)
@@ -311,38 +316,66 @@ def _bindings(call: ast.Call, function: _Function, scope: _Scope) -> _Scope | No
     return scope.overlaid(objects, strings)
 
 
-def _parse_program(text: str) -> ast.Module | SyntaxError:
-    """``text`` parsed as a program: as it stands, else with each template placeholder read as
-    a plain name (``_PLACEHOLDER``); the error of the second parse when neither parses."""
+def _with_placeholders_named(text: str) -> str:
+    """``text`` with each distinct template placeholder (``_PLACEHOLDER``) replaced by a name of
+    its own, ``PLACEHOLDER_1``, ``PLACEHOLDER_2`` and so on by first appearance, so two
+    placeholders never read as one variable. A placeholder holds no newline, so no line moves."""
+    found = dict.fromkeys(match.group(0) for match in _PLACEHOLDER.finditer(text))
+    names = {held: f"{_PLACEHOLDER_NAME}_{index}" for index, held in enumerate(found, 1)}
+    return _PLACEHOLDER.sub(lambda match: names[match.group(0)], text)
+
+
+def _parse_program(text: str) -> ast.Module | Exception:
+    """``text`` parsed as a program: as it stands, else with its template placeholders named
+    (``_with_placeholders_named``); the error of the second parse when neither parses."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
-        with contextlib.suppress(SyntaxError):
+        with contextlib.suppress(*_PARSE_ERRORS):
             return ast.parse(text)
         try:
-            return ast.parse(_PLACEHOLDER.sub(_PLACEHOLDER_NAME, text))
-        except SyntaxError as error:
+            return ast.parse(_with_placeholders_named(text))
+        except _PARSE_ERRORS as error:
             return error
+
+
+def _docstrings(tree: ast.Module) -> set[int]:
+    """The ids of the string constants the AST marks as docstrings: the first statement of the
+    module's, a class's or a function's body."""
+    found = set[int]()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        first = node.body[0] if node.body else None
+        if (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)
+        ):
+            found.add(id(first.value))
+    return found
 
 
 def _programs(tree: ast.Module) -> tuple[list[tuple[ast.Module, int]], list[str]]:
     """The file's program and each program a string literal of it holds, each with its line
     offset, and the line and reason of each string program this scan cannot read, whose uses
     would go unlisted. A string is read with its indentation removed (``textwrap.dedent``), as
-    the file that runs it elsewhere writes it, and parsed by ``_parse_program``. One that does
-    not parse is a program this scan cannot read when a line at its first column imports pivot;
-    one whose pivot imports are all indented (an example in prose) is passed over."""
+    the file that runs it elsewhere writes it, and parsed by ``_parse_program``; a docstring is
+    never read. One that does not parse is a program this scan cannot read when any of its
+    lines imports pivot (``_PIVOT_IMPORT``)."""
     programs = [(tree, 0)]
     unparsed = list[str]()
+    docstrings = _docstrings(tree)
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
             continue
-        if "\n" not in node.value or _PACKAGE not in node.value:
+        if id(node) in docstrings or "\n" not in node.value or _PACKAGE not in node.value:
             continue
         text = textwrap.dedent(node.value)
         inner = _parse_program(text)
-        if isinstance(inner, SyntaxError):
-            if _TOP_LEVEL_PIVOT_IMPORT.search(text):
-                unparsed.append(f"line {node.lineno}: a string that imports pivot: {inner}")
+        if isinstance(inner, Exception):
+            if _PIVOT_IMPORT.search(text):
+                reason = f"{type(inner).__name__}: {inner}"
+                unparsed.append(f"line {node.lineno}: a string that imports pivot: {reason}")
             continue
         if _imports_pivot(inner):
             held, held_unparsed = _programs(inner)
@@ -437,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
                 tree = ast.parse((root / path).read_bytes(), filename=path)
-        except (SyntaxError, ValueError, OSError) as error:
+        except (*_PARSE_ERRORS, OSError) as error:
             unparsed.append(f"{path}: {error}")
             continue
         programs, unparsed_strings = _programs(tree)
