@@ -142,8 +142,12 @@ async with Engine(pipeline=pipeline) as engine:
 ### Watch Mode (`exit_on_completion=False`)
 
 ```python
-async with Engine(pipeline=pipeline) as engine:
+async with Engine(pipeline=pipeline, no_commit=True, on_error=OnError.KEEP_GOING) as engine:
     engine.add_source(FilesystemSource(watch_paths=paths))
+    # The startup run takes the session's run options, as every later run does
+    engine.add_source(
+        OneShotSource.from_request(engine.session_request(None, force=False, reason="startup"))
+    )
 
     await engine.run(exit_on_completion=False)  # Blocks until shutdown
 ```
@@ -220,6 +224,8 @@ async with Engine(pipeline=pipeline) as engine:
     await engine.run(exit_on_completion=False)
 ```
 
+The session's run options (`--no-commit`, `--keep-going` or `--fail-fast`, `--resources`) go to the `Engine` constructor, once: the startup run is built from them (`OneShotSource.from_request(engine.session_request(...))`), and the runs the engine starts itself for a watched change or a reload, and RPC `run` calls, take them too. A request never changes them, and requests whose options differ never merge into one run (see [Watch mode](watch.md)). A watch session whose `OneShotSource` sets options the `Engine` does not hold runs its later runs with the `Engine`'s.
+
 ### Serve Mode Components
 
 | Component | Purpose |
@@ -233,9 +239,9 @@ async with Engine(pipeline=pipeline) as engine:
 The `AgentRpcSource` implements JSON-RPC 2.0 over Unix socket:
 
 **Commands** (become input events):
-- `run` - Start a run with optional stages/force
+- `run` - Start a run with optional stages/force, with the session's run options (`AgentRpcHandler.run_request`)
 - `cancel` - Request cancellation
-- `set_on_error` - Update error mode (`fail`/`keep_going`) for future runs
+- `set_on_error` - Update the error mode (`fail`/`keep_going`) of later `run` calls; runs the engine starts itself keep the session's
 
 **Queries** (handled by `AgentRpcHandler`):
 - `status` - Get engine state (idle/active)

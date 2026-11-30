@@ -65,24 +65,18 @@ def _configure_watch_sources(
     *,
     force: bool,
     stages: list[str] | None,
-    resource_capacity: dict[str, int],
-    no_commit: bool,
-    on_error: OnError,
 ) -> None:
     """Configure sources for watch mode: one startup run, then filesystem changes.
 
-    The startup run uses normal skip detection, so only stale stages execute unless
-    ``force`` is set.
+    The startup run takes the session's run options, which ``eng`` holds, as every later run
+    does. It uses normal skip detection, so only stale stages execute unless ``force`` is set.
     """
     eng.add_source(engine_sources.FilesystemSource(watch_paths=watch_paths, debounce_ms=debounce))
     eng.add_source(
-        engine_sources.OneShotSource(
-            stages=stages,
-            force=force,
-            reason="watch:initial:forced" if force else "watch:initial",
-            resource_capacity=resource_capacity,
-            no_commit=no_commit,
-            on_error=on_error,
+        engine_sources.OneShotSource.from_request(
+            eng.session_request(
+                stages, force=force, reason="watch:initial:forced" if force else "watch:initial"
+            )
         )
     )
 
@@ -552,6 +546,9 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
                 all_pipelines=use_all_pipelines,
                 pipeline_files=pipeline_files,
                 targets=stages_list,
+                resource_capacity=resource_capacity,
+                no_commit=no_commit,
+                on_error=on_error,
             ) as eng:
                 watch_engine = eng
                 _run_common.configure_result_collector(eng)
@@ -579,9 +576,6 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
                     debounce,
                     force=force,
                     stages=stages_list,
-                    resource_capacity=resource_capacity,
-                    no_commit=no_commit,
-                    on_error=on_error,
                 )
 
                 await eng.run(exit_on_completion=False)
@@ -602,6 +596,9 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
                 all_pipelines=use_all_pipelines,
                 pipeline_files=pipeline_files,
                 targets=stages_list,
+                resource_capacity=resource_capacity,
+                no_commit=no_commit,
+                on_error=on_error,
             ) as eng:
                 # Configure sinks
                 _run_common.configure_result_collector(eng)
@@ -621,9 +618,6 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
                     debounce,
                     force=force,
                     stages=stages_list,
-                    resource_capacity=resource_capacity,
-                    no_commit=no_commit,
-                    on_error=on_error,
                 )
 
                 await eng.run(exit_on_completion=False)
@@ -674,6 +668,9 @@ def _run_serve_mode(
             all_pipelines=use_all_pipelines,
             pipeline_files=pipeline_files,
             targets=stages_list,
+            resource_capacity=resource_capacity,
+            no_commit=no_commit,
+            on_error=on_error,
         ) as eng:
             _configure_watch_sources(
                 eng,
@@ -681,9 +678,6 @@ def _run_serve_mode(
                 debounce,
                 force=force,
                 stages=stages_list,
-                resource_capacity=resource_capacity,
-                no_commit=no_commit,
-                on_error=on_error,
             )
 
             # Add event buffer as sink so it captures events
@@ -691,13 +685,7 @@ def _run_serve_mode(
 
             # Add agent RPC source with handler for status/stages queries
             rpc_handler = AgentRpcHandler(engine=eng, event_buffer=eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-            eng.add_source(
-                AgentRpcSource(
-                    socket_path=socket_path,
-                    handler=rpc_handler,
-                    resource_capacity=resource_capacity,
-                )
-            )
+            eng.add_source(AgentRpcSource(socket_path=socket_path, handler=rpc_handler))
 
             # Add sinks
             if not quiet:
@@ -851,7 +839,13 @@ def _run_oneshot_mode(
         async def oneshot_engine_fn(
             socket_ready: threading.Event,
         ) -> dict[str, executor_core.ExecutionSummary]:
-            async with engine.Engine(pipeline=pipeline, all_pipelines=use_all_pipelines) as eng:
+            async with engine.Engine(
+                pipeline=pipeline,
+                all_pipelines=use_all_pipelines,
+                resource_capacity=resource_capacity,
+                no_commit=no_commit,
+                on_error=on_error,
+            ) as eng:
                 result_sink = _run_common.configure_result_collector(eng)
                 _run_common.configure_output_sink(
                     eng,

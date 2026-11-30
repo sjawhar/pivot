@@ -4,20 +4,48 @@ on:
   push:
     branches:
       - main
+  # A pull request that changes what the build reads builds the docs with --strict too, so a
+  # broken link or anchor shows as a failed check on it; it deploys nothing. The check is not
+  # required to merge: a path filter means it reports nothing on a pull request that changes none
+  # of these paths, and a required check that never reports blocks that pull request for good.
+  # The API reference is built from the docstrings in packages/pivot/src. `uv sync` installs only
+  # pivot and its docs extra, but it resolves the whole workspace from uv.lock, pivot-tui's
+  # pyproject.toml included.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - docs/**
+      - mkdocs.yml
+      - .github/workflows/docs.yml
+      - packages/pivot/src/**
+      - packages/pivot/pyproject.toml
+      - packages/pivot-tui/pyproject.toml
+      - pyproject.toml
+      - uv.lock
   workflow_dispatch:
 
+# Only the deploy job, which never runs for a pull request, writes Pages.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
+# Deploys share one group and never cancel each other. The pull-request runs that build cancel
+# each other. A pull-request run that builds nothing (a draft) takes a group of its own, the run
+# id, so it cannot cancel the run that builds the head: pr-and-main.yaml records the measured
+# case, a push to a draft and `gh pr ready` 2.3 seconds later.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ github.event_name != 'pull_request' && 'pages' || (github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true') && format('docs-{0}', github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
+    # As in pr-and-main.yaml, a draft runs nothing unless the repository variable CI_RUN_DRAFT_PRS
+    # is `true`; marking it ready runs the build.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # configure-pages reads the site's settings on a push to main.
+      pages: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,14 +66,20 @@ jobs:
         run: uv run mkdocs build --strict
 
       - name: Setup Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v4
 
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
   deploy:
+    if: github.event_name != 'pull_request'
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

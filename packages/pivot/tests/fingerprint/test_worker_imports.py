@@ -1134,7 +1134,6 @@ def _helper_sent_submodules(
         project_root=root,
         default_state_dir=root / ".pivot",
         store_spec=store_mod.StoreSpec(
-            kind="workspace",
             cache_dir=str(root / ".pivot" / "cache" / "files"),
             project_root=str(root),
             pipeline_name=pipeline.name,

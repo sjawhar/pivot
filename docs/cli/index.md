@@ -52,7 +52,7 @@ All commands support:
   these characters itself.
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
-  [CI Integration](../guides/ci-integration.md#pivot-status---json).
+  [CI Integration](../guides/ci-integration.md#pivot-status-json).
 
 **Errors.** A failure pivot recognizes prints its own message, often with a tip. Any other failure
 prints one line: an operating-system error as its message and the path it names (for example
@@ -173,7 +173,7 @@ pivot repro [STAGES...] [OPTIONS]
 | `--jsonl` / `--json` | Stream results as JSONL (one JSON object per line) |
 | `--show-output` | Stream stage stdout/stderr to terminal |
 | `--tui-log PATH` | Write TUI messages to JSONL file for monitoring |
-| `--no-commit` | Run stages without writing locks or cache; StateDB keeps a record of the `*.pvt` files each stage wrote, and file hashes are still saved |
+| `--no-commit` | Run stages without writing locks or cache. For each stage it runs or restores from the run cache, StateDB keeps a record of what the stage ran, on which inputs, and wrote (with the `*.pvt` files it wrote), which `pivot commit` reads. A stage skipped because its lock is current gets no record of that run, and removes none: a record an earlier `--no-commit` run left still decides its commit, and with no record at all `pivot commit` records what is on disk without checking its inputs. File hashes are still saved |
 | `--resources NAME=CAPACITY` | Override a scheduler resource capacity; may be repeated |
 | `--fail-fast` | Stop on first failure (default) |
 | `--keep-going` / `-k` | Continue running stages after failures. Skip only the stages downstream of a failed stage. With `--all`, a missing input file does not stop the other stages. Pivot excludes each stage that reads the file, and every stage downstream of it. A `Skipping:` line names each stage that reads the file, and the file. With `--watch`, a missing tracked file (`.pvt`) still stops the run. Without `--watch`, an excluded named target makes the command exit 1 after the other targets run. Without `--watch`, `--dry-run` and `--explain` exclude the same stages and targets as the run (`--explain` with `--fail-fast` too is not this mode). A missing tracked file that is, lies inside or holds a stage output still stops the run before any stage runs. If that output belongs to an instance of a mapped stage, that mapped stage fails instead and adds no instance. `--dry-run` shows a mapped stage that the run fails this way, or for any other refusal of its expansion (such as an incremental output not in the cache), as one row that would not run (`would_run: false`), with the run's reason, and each mapped stage mapped over its instances, directly or through other mapped stages, which the run blocks (`WILL BE BLOCKED` in `--explain`), as one row that would not run, naming it. A mapped stage whose producer is current only because `pivot pull` would restore it, and whose producer's listing cannot be read, is shown as not yet expanded instead: the run never pulls, so it runs that producer again and reads the listing that the producer writes. With `--no-commit` too, the dry run does not read that producer's directory on disk, which the run replaces. Any other refusal of such a mapped stage still shows as a row that would not run: the dry run takes the files that the producer's recorded listing names as the files that the producer writes again, so the run meets the same refusal. |
@@ -228,7 +228,7 @@ pivot run STAGES... [OPTIONS]
 | `--jsonl` / `--json` | Stream results as JSONL (one JSON object per line) |
 | `--show-output` | Stream stage stdout/stderr to terminal |
 | `--tui-log PATH` | Write TUI messages to JSONL file for monitoring |
-| `--no-commit` | Run stages without writing locks or cache; StateDB keeps a record of the `*.pvt` files each stage wrote, and file hashes are still saved |
+| `--no-commit` | Run stages without writing locks or cache. For each stage it runs or restores from the run cache, StateDB keeps a record of what the stage ran, on which inputs, and wrote (with the `*.pvt` files it wrote), which `pivot commit` reads. A stage skipped because its lock is current gets no record of that run, and removes none: a record an earlier `--no-commit` run left still decides its commit, and with no record at all `pivot commit` records what is on disk without checking its inputs. File hashes are still saved |
 | `--resources NAME=CAPACITY` | Override a scheduler resource capacity; may be repeated |
 | `--fail-fast` | Stop on first failure |
 | `--keep-going` / `-k` | Continue running stages after failures |
@@ -316,7 +316,7 @@ other `.pvt` in an output, such as a user's sidecar or one this version of Pivot
 instead of recording it as the stage's output. A refusal fails that stage alone: the command
 still commits the other stages, lists the refused one under `Failed`, and exits 1.
 
-The code a lock records depends on where the outputs came from. If they are the outputs a `pivot repro --no-commit` run wrote, unchanged since, the lock records the code that run ran, so an edit made while it ran, or since, still reruns the stage. Otherwise (outputs edited by hand, or written another way) the lock records the code on disk now: the "trust me" path.
+The code a lock records depends on where the outputs came from. If they are the outputs a `pivot repro --no-commit` run wrote (or restored from the run cache), unchanged since, the lock records the code that run ran, so an edit made while it ran, or since, still reruns the stage. Those outputs came from the inputs that run read: when a dependency or a param has changed since, `pivot commit` refuses the stage, naming each one that changed (`params.<name>` for a param), and writes no lock; run the stage again. It refuses too when the run's record holds no inputs (an older Pivot wrote it). It does not refuse when the stage's lock already records those outputs with the current inputs (a later run skipped the stage from its lock and left the run's record): it commits the stage as its lock records it, and when the run's static code is the lock's it adds the run's rerun marks too, so the next `pivot repro` reruns the stage. A stage that `--no-commit` skipped because its lock was current writes no record and removes none: a record an earlier `--no-commit` run left still decides, and a stage with no record at all has its commit record what is on disk without checking its inputs. Otherwise (outputs edited by hand, or written another way) the lock records the code on disk now: the "trust me" path.
 
 **Options:**
 
@@ -507,22 +507,22 @@ file tracked or imported inside an output before this check stays where it is:
 naming it, `pivot track --force` updates it in place with the same warning, and any stage write,
 restore, `pivot commit`, forced checkout or forced `pivot get` that would remove it or its `.pvt`
 sidecar fails before changing anything. A tracked file and sidecar copied into a stage's output
-while a run replaces that output fail the stage the same way, naming them: before the stage
-writes, and when a symlink-mode commit links a directory output to its cache tree, Pivot renames
-an old directory output aside and checks it again before deleting it, and puts it back, with both
-files, when it finds them; it checks an old file output again in place, just before it removes
-it. An incremental stage's previous output is restored over the old one, with nothing removed
-before the restore's checks. Not covered: a file moved over a file output in the instant between
-Pivot's last check and its removal (a stage write) or replacement (a restore) is removed; a file
-moved over a file output while the stage's own writer writes it is replaced by the stage's
-output: for an output Pivot caches, the commit then fails the stage, naming the sidecar, while a
-metric output or a `--no-commit` run finishes and the next `pivot status` or `pivot repro` warns,
-naming it; on a filesystem that cannot rename a directory aside (overlayfs with `redirect_dir`
-off), Pivot checks the old directory in place, and a file copied in after that check is deleted
-with it; a commit in hardlink mode (or symlink mode, for a file output) checks the output once,
-before it links each file the stage wrote to the cache; and the links a run makes at output paths
-for outputs kept only in the cache (the presentation layer) are checked once, before they replace
-what is there. A forced restore of a tracked directory (or of a tracked file over a directory)
+while a run replaces that output fail the stage the same way, naming them: before Pivot puts the
+stage's new output in place, and when a symlink-mode commit links a directory output to its cache
+tree, Pivot renames an old directory output aside and checks it again before deleting it, and puts
+it back, with both files, when it finds them; it checks an old file output again in place, just
+before it removes it. An incremental stage's previous output is restored over the old one, with
+nothing removed before the restore's checks. Not covered: a file moved over a file output in the
+instant between Pivot's last check and its removal (a stage write) or replacement (a restore) is
+removed; a file moved over a file output after that removal is named, unless it lands in the
+instant between Pivot's check of the emptied path and its rename of the stage's new output into
+place, when it is replaced by the stage's output: for an output Pivot caches, the commit then
+fails the stage, naming the sidecar, while a metric output or a `--no-commit` run finishes and the
+next `pivot status` or `pivot repro` warns, naming it; on a filesystem that cannot rename a
+directory aside (overlayfs with `redirect_dir` off), Pivot checks the old directory in place, and a
+file copied in after that check is deleted with it; a commit in hardlink mode (or symlink mode, for
+a file output) checks the output once, before it links each file the stage wrote to the cache. A
+forced restore of a tracked directory (or of a tracked file over a directory)
 likewise fails before it would remove another tracked file, import or `.pvt` sidecar beneath it.
 A restore requested through a stage name restores that stage's output, so a tracked file at that
 output's path makes it fail too. Move the file and its `.pvt` sidecar outside the output (for
@@ -1219,7 +1219,7 @@ pivot gc [OPTIONS]
 
 Pivot keeps every object named by a stage lock (`outs`, `deps` and `reads`, the objects its run
 read by hash), a `.pvt` file, a run-cache row (its outputs and `reads`), a `--no-commit` run's
-record of what it read by hash, a workspace link or a cache ref, in this project and in every
+record of what it read by hash or a workspace link, in this project and in every
 project the cache records; every object published in the last `--grace-hours`; and every object
 some directory entry outside the cache still hardlinks. It removes the rest. See
 [Caching](../concepts/caching.md#what-keeps-a-cache-object-alive) for the whole rule, and

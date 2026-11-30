@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
     from pivot.exceptions import DependencyNotFoundError
     from pivot.registry import RegistryStageInfo
-    from pivot.storage.store import Store
+    from pivot.storage.store import WorkspaceStore
 
 __all__ = [
     "artifact_node",
@@ -155,7 +155,7 @@ def _check_acyclic(g: nx.DiGraph[str]) -> None:
 
 def validate_dependency_sources(
     stages: dict[str, RegistryStageInfo],
-    store: Store | None = None,
+    store: WorkspaceStore | None = None,
     *,
     present: list[tuple[str, pivot_types.ArtifactRef]] | None = None,
     created: Callable[[pathlib.Path], bool] | None = None,
@@ -367,7 +367,7 @@ class RunnableStages(NamedTuple):
 
 def get_runnable_stages(
     stages: dict[str, RegistryStageInfo],
-    store: Store,
+    store: WorkspaceStore,
     *,
     all_pipelines: bool,
     on_error: pivot_types.OnError,
@@ -431,7 +431,7 @@ def get_runnable_stages(
 def _tracked_file_errors(
     errors: list[DependencyNotFoundError],
     present: list[tuple[str, pivot_types.ArtifactRef]],
-    store: Store,
+    store: WorkspaceStore,
     missing_tracked: Collection[str],
 ) -> list[DependencyNotFoundError]:
     """``validate_dependency_sources``' ``errors`` with the missing tracked files counted, so a
