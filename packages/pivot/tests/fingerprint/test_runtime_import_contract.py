@@ -272,6 +272,36 @@ def test_d3_hand_commit_after_a_code_edit_over_a_flagged_lock_is_refused(
     assert yaml.safe_load(_output(project))["v"] == 14
 
 
+def test_d3_bare_commit_of_a_runs_own_outputs_after_a_code_edit_over_a_flagged_lock_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A flagged committing `repro`, an edit to the stage's code, then a bare `pivot commit` with
+    the outputs as that run wrote them: the commit would record them against the code on disk now,
+    the "trust me" path, with no source for the mark. It refuses the stage, naming it, and leaves
+    the lock as it was; `pivot repro` then runs the stage, and an edit to the imported module
+    reruns it again instead of serving the old value as cached."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT})
+    flagged = helpers.run_pivot(project, home, "repro")
+    assert _UNCOVERED in _flat(flagged), flagged.stdout + flagged.stderr
+    lock_before = _lock_path(project).read_bytes()
+    (project / "pipeline.py").write_text(_RUNTIME_IMPORT_EDITED)
+
+    committed = helpers.run_pivot(project, home, "commit")
+
+    assert committed.returncode == 1, committed.stdout + committed.stderr
+    message = _flat(committed)
+    assert "Stage 't/count': its code changed since the run its lock" in message, message
+    assert _lock_path(project).read_bytes() == lock_before
+    rerun = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in rerun.stdout, rerun.stdout
+    assert yaml.safe_load(_output(project))["v"] == 14
+    _edit_lib(project)
+    edited = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in edited.stdout, edited.stdout
+    assert yaml.safe_load(_output(project))["v"] == 113
+
+
 def _assert_committed_the_output_on_disk(
     result: subprocess.CompletedProcess[str], project: pathlib.Path
 ) -> None:
