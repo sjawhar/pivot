@@ -2149,7 +2149,6 @@ def _helper_execute_compose_stage(
 ) -> types.StageResult:
     cache_dir = tmp_path / ".pivot" / "cache"
     store_spec = store_mod.StoreSpec(
-        kind="workspace",
         cache_dir=str(cache_dir / "files"),
         project_root=str(tmp_path),
         pipeline_name=pipeline.name,

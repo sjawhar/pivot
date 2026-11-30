@@ -130,7 +130,7 @@ def _inside_not_a_key(
     tmp: pathlib.Path, cache_dir: pathlib.Path, link: pathlib.Path, content: bytes
 ) -> None:
     """A file in the cache at a path that is no object's: three levels down."""
-    ref = cache_dir.resolve() / "refs" / "stage" / "_single"
+    ref = cache_dir.resolve() / "other" / "stage" / "_single"
     ref.parent.mkdir(parents=True)
     ref.write_bytes(content)
     link.symlink_to(ref)

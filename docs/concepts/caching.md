@@ -83,7 +83,6 @@ git records, and keeps every object that any of these names:
 | Run-cache row | `.pivot/state.lmdb/` | the output hashes a previous run can restore without executing, a directory's members included, and the objects that run read by hash |
 | `--no-commit` record | `.pivot/state.lmdb/` | the objects an uncommitted run read by hash, which `pivot commit` writes into the lock |
 | Workspace link | `data/**` and any tracked path | the object a `symlink` checkout points at: a file, or a whole directory's tree under `trees/` |
-| Cache ref | `.pivot/cache/files/refs/**` | the object a `kind: cache` store published |
 
 A directory's members are read from its listing: the cache's object at the directory's hash,
 or, when the cache has lost it (a fresh clone), the listing file committed beside the lock or
@@ -570,8 +569,12 @@ $ pivot commit demo/train
 
 Outputs a `pivot repro --no-commit` run wrote, unchanged since, are recorded
 against the code that run ran, so a code edit made during or after it still
-reruns the stage. Other outputs (edited by hand, or written another way) are
-recorded against the code on disk now.
+reruns the stage. They came from the inputs that run read, so when an input or
+a param has changed since, `pivot commit` refuses the stage, naming what
+changed, and records nothing for it: run it again. (A stage whose lock already
+records those outputs with the current inputs is committed as it is.) Other
+outputs (edited by hand, or written another way) are recorded against the code
+on disk now.
 
 ### `pivot gc`
 

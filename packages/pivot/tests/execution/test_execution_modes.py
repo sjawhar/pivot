@@ -59,7 +59,6 @@ def _make_stage_info(
         signature=None,
         outs=outs or [],
         store_spec={
-            "kind": "workspace",
             "cache_dir": str(tmp_path / ".pivot" / "cache"),
             "project_root": str(tmp_path),
             "pipeline_name": "test",
@@ -149,6 +148,9 @@ def test_no_commit_produces_outputs_without_production_lock(
     assert "code_manifest" in record and "output_hashes" in record, record
     assert record["code_manifest"] == stage_info["fingerprint"]
     assert set(record["output_hashes"]) == {"test_stage"}
+    # The inputs the run read, which `pivot commit` compares with the inputs of its own time
+    assert record["dep_hashes"] == {"input": cache.hash_file(tmp_path / "input.txt")[0]}
+    assert record["params"] == {}
 
 
 def test_no_commit_does_not_write_to_cache(

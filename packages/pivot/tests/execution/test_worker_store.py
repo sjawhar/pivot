@@ -109,7 +109,6 @@ def test_execute_stage_uses_store_spec_for_io(
         cast(
             "object",
             {
-                "kind": "workspace",
                 "cache_dir": str(worker_env),
                 "project_root": str(tmp_path),
                 "pipeline_name": "pipe",
@@ -157,7 +156,6 @@ def test_execute_stage_loads_directory_dependency(
         cast(
             "object",
             {
-                "kind": "workspace",
                 "cache_dir": str(worker_env),
                 "project_root": str(tmp_path),
                 "pipeline_name": "pipe",
@@ -209,7 +207,6 @@ def test_execute_stage_single_field_typeddict(
         cast(
             "object",
             {
-                "kind": "workspace",
                 "cache_dir": str(worker_env),
                 "project_root": str(tmp_path),
                 "pipeline_name": "pipe",
