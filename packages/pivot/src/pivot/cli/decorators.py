@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import click
 
-from pivot import discovery, exceptions, metrics
+from pivot import discovery, exceptions, hooks, metrics
 from pivot.cli import errors
 
 logger = logging.getLogger(__name__)
@@ -174,7 +174,8 @@ checkout_mode_option = click.option(
 
 
 def store_pipeline_in_context(pipeline: PipelineLike) -> None:
-    """Store a Pipeline in the Click context."""
+    """Store a Pipeline in the Click context, then hand it to an embedder's ``after_load`` hook
+    (``pivot.api.Hooks``), before the command reads any input of it."""
     ctx = click.get_current_context(silent=True)
     if ctx is None:
         return
@@ -183,6 +184,7 @@ def store_pipeline_in_context(pipeline: PipelineLike) -> None:
         ctx.obj = {}
     # TypedDict is a dict, so we can add extra keys
     ctx.obj[PIPELINE_CONTEXT_KEY] = pipeline  # type: ignore[literal-required]
+    hooks.after_load(pipeline)
 
 
 def get_pipeline_from_context() -> PipelineLike | None:

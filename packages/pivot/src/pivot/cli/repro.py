@@ -16,7 +16,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Callable  # noqa: TC003 - used in function signatures
+from collections.abc import Callable, Collection, Mapping  # noqa: TC003 - used in signatures
 from typing import TYPE_CHECKING
 
 import anyio
@@ -345,6 +345,21 @@ def _dry_run(
         raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 
 
+def _refused_dependencies(targets: list[str], refused: Collection[str]) -> list[str]:
+    """Each of ``refused`` that a run of ``targets`` would still run, as a dependency: the run's
+    DAG holds a mapped stage, not its instances, so an instance counts by its mapped stage."""
+    from pivot.engine import graph as engine_graph
+
+    templates = cli_helpers.get_pipeline().list_templates()
+    graph_targets = list(dict.fromkeys(registry.template_of(t, templates) or t for t in targets))
+    reached = set(
+        engine_graph.get_execution_order(cli_helpers.build_dag(), graph_targets, single_stage=False)
+    )
+    return sorted(
+        name for name in refused if (registry.template_of(name, templates) or name) in reached
+    )
+
+
 def _run_pipeline(
     stages_list: list[str] | None,
     *,
@@ -362,10 +377,14 @@ def _run_pipeline(
     resource_capacity: dict[str, int],
     allow_uncached_incremental: bool,
     checkout_missing: bool,
+    refused: Mapping[str, str],
 ) -> dict[str, ExecutionSummary] | None:
     """Run pipeline with unified watch/non-watch execution.
 
-    Returns execution results for non-watch mode, None for watch mode.
+    Returns execution results for non-watch mode, None for watch mode. ``refused`` holds the
+    targets an embedder's ``before_run`` hook refused: each is a failed result (and, under
+    ``--jsonl``, a failed ``stage_complete`` event right after the schema version), and an empty
+    ``stages_list`` beside them runs nothing.
     """
     from pivot.cli import console as tui_console_mod
     from pivot.engine import graph as engine_graph
@@ -375,6 +394,7 @@ def _run_pipeline(
         cli_helpers.emit_jsonl(
             SchemaVersionEvent(type=RunEventType.SCHEMA_VERSION, version=_JSONL_SCHEMA_VERSION)
         )
+        _run_common.emit_refused(refused)
 
     # Build DAG and get execution order for TUI display. The DAG holds a mapped stage
     # (Pipeline.map), not its instances: an instance is reached through its mapped stage.
@@ -385,9 +405,14 @@ def _run_pipeline(
         if stages_list is None
         else list(dict.fromkeys(registry.template_of(s, templates) or s for s in stages_list))
     )
-    execution_order = engine_graph.get_execution_order(graph, graph_targets, single_stage=False)
+    # An empty target list is a hook's refusal of every target, not the whole pipeline
+    execution_order = (
+        []
+        if stages_list == []
+        else engine_graph.get_execution_order(graph, graph_targets, single_stage=False)
+    )
 
-    if not execution_order and not watch:
+    if stages_list == [] or (not execution_order and not watch):
         # Emit execution result for JSONL mode
         if as_json:
             cli_helpers.emit_jsonl(
@@ -395,13 +420,13 @@ def _run_pipeline(
                     type=RunEventType.EXECUTION_RESULT,
                     ran=0,
                     skipped=0,
-                    failed=0,
-                    failed_stages=[],
+                    failed=len(refused),
+                    failed_stages=sorted(refused),
                     total_duration_ms=0.0,
                     timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
                 )
             )
-        return {}
+        return _run_common.refused_results(refused)
 
     # Set up run_id if using TUI
     run_id: str | None = None
@@ -461,6 +486,7 @@ def _run_pipeline(
         console=console,
         jsonl_callback=jsonl_callback,
         cancel_event=cancel_event,
+        refused=refused,
     )
 
 
@@ -786,8 +812,10 @@ def _run_oneshot_mode(
     console: tui_console.Console | None,
     jsonl_callback: Callable[[dict[str, object]], None] | None,
     cancel_event: threading.Event | None,
+    refused: Mapping[str, str],
 ) -> dict[str, ExecutionSummary]:
-    """Run non-watch (one-shot) mode with unified event-driven execution.
+    """Run non-watch (one-shot) mode with unified event-driven execution. Each ``refused``
+    target joins the results as failed before they are counted and reported.
 
     Raises:
         TargetsLeftOutError: The run left out named targets for a missing input
@@ -874,7 +902,9 @@ def _run_oneshot_mode(
         )
 
         # Return results (re-raises if engine raised an exception)
-        results = result_future.result() if result_future.done() else {}
+        results = (result_future.result() if result_future.done() else {}) | (
+            _run_common.refused_results(refused)
+        )
         if left_out:
             raise exceptions.TargetsLeftOutError(left_out)
         return results
@@ -908,7 +938,7 @@ def _run_oneshot_mode(
             stage_results = await result_sink.get_results()
             return _run_common.convert_results(stage_results)
 
-    results = anyio.run(oneshot_main)
+    results = anyio.run(oneshot_main) | _run_common.refused_results(refused)
 
     # Emit JSONL final result
     if as_json:
@@ -1242,6 +1272,9 @@ def repro(
         )
         return
 
+    stages_list, refused = _run_common.planned_run(
+        stages_list, force=force, single_stage=False, refused_dependencies=_refused_dependencies
+    )
     try:
         results = _run_pipeline(
             stages_list,
@@ -1259,6 +1292,7 @@ def repro(
             resource_capacity=resource_capacity,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            refused=refused,
         )
     except KeyboardInterrupt:
         if show_human_output:

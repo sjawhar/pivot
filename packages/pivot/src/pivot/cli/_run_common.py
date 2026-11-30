@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import datetime
 import functools
 import logging
 import sys
 import threading
 from collections.abc import (  # noqa: TC003 - used in function signatures
     Callable,
+    Collection,
     Coroutine,
     Mapping,
 )
@@ -18,12 +20,19 @@ from typing import TYPE_CHECKING, Any, NotRequired, TextIO, TypedDict, cast, ove
 import anyio
 import click
 
-from pivot import discovery
+from pivot import discovery, display, hooks
 from pivot import state_dir as state_dir_mod
 from pivot.cli import decorators as cli_decorators
+from pivot.cli import helpers as cli_helpers
 from pivot.engine import engine, sinks
 from pivot.executor import core as executor_core
-from pivot.types import OnError, RunEventType, StagesExpandedEvent
+from pivot.types import (
+    OnError,
+    RunEventType,
+    StageCompleteEvent,
+    StagesExpandedEvent,
+    StageStatus,
+)
 
 if TYPE_CHECKING:
     import concurrent.futures
@@ -338,6 +347,80 @@ def resolve_on_error(fail_fast: bool, keep_going: bool) -> OnError:
     if fail_fast and keep_going:
         raise click.ClickException("--fail-fast and --keep-going are mutually exclusive")
     return OnError.KEEP_GOING if keep_going else OnError.FAIL
+
+
+def planned_run(
+    stages_list: list[str] | None,
+    *,
+    force: bool,
+    single_stage: bool,
+    refused_dependencies: Callable[[list[str], Collection[str]], list[str]] | None = None,
+) -> tuple[list[str] | None, dict[str, str]]:
+    """The targets a ``repro`` (``single_stage`` False) or ``run`` starts its run with, and each
+    target an embedder's ``before_run`` hook refused (``pivot.api.Hooks``), with why, printed on
+    stderr. With no hook, ``stages_list`` runs and nothing is refused.
+
+    A plan that would still run a refused target is refused itself (``click.ClickException``):
+    a target both kept and refused, refusals beside ``targets=None`` (the whole pipeline), a
+    ``run`` plan with no target list, a target the request did not name, and, for ``repro``,
+    a refused target that a kept target depends on (``refused_dependencies``)."""
+    current = hooks.current()
+    if "before_run" not in current:
+        return stages_list, {}
+    request_targets = None if stages_list is None else list(stages_list)
+    plan = current["before_run"](
+        hooks.RunRequest(targets=request_targets, force=force, single_stage=single_stage)
+    )
+    targets, refused = plan["targets"], plan["refused"]
+    if targets is None and (single_stage or refused):
+        raise click.ClickException(
+            "The before_run hook's plan names no targets"
+            + (" for 'pivot run'" if single_stage else f" beside refusing {sorted(refused)}")
+        )
+    if targets is not None:
+        if both := sorted(set(targets) & set(refused)):
+            raise click.ClickException(f"The before_run hook both kept and refused {both}")
+        if stages_list is not None and (added := sorted(set(targets) - set(stages_list))):
+            raise click.ClickException(f"The before_run hook added targets {added}")
+        if (
+            refused
+            and targets
+            and refused_dependencies is not None
+            and (needed := refused_dependencies(targets, refused))
+        ):
+            raise click.ClickException(
+                f"The before_run hook refused {needed}, which a target it kept depends on"
+            )
+    for target, reason in refused.items():
+        click.echo(display.escape_control(f"{target}: refused: {reason}"), err=True)
+    return targets, refused
+
+
+def emit_refused(refused: Mapping[str, str]) -> None:
+    """A failed ``stage_complete`` JSONL event for each target the ``before_run`` hook refused."""
+    now = datetime.datetime.now(datetime.UTC).isoformat()
+    for target, reason in refused.items():
+        cli_helpers.emit_jsonl(
+            StageCompleteEvent(
+                type=RunEventType.STAGE_COMPLETE,
+                stage=target,
+                status=StageStatus.FAILED,
+                reason=reason,
+                duration_ms=0.0,
+                timestamp=now,
+            )
+        )
+
+
+def refused_results(refused: Mapping[str, str]) -> dict[str, ExecutionSummary]:
+    """Each refused target as a failed result, which the run's summary counts and which makes
+    the command exit 1."""
+    return {
+        target: executor_core.ExecutionSummary(
+            status=StageStatus.FAILED, reason=reason, input_hash=None
+        )
+        for target, reason in refused.items()
+    }
 
 
 class DryRunJsonStageOutput(TypedDict):

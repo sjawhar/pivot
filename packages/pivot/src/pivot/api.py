@@ -1,0 +1,183 @@
+"""Pivot's stable programmatic interface, for code that drives Pivot from outside it.
+
+Pipelines are written with the names ``pivot`` exports (``Pipeline``, ``stage``, ``StageParams``,
+...). This module adds what a program needs to run Pivot's command line with hooks, read what a
+lock records, or ask how Pivot reads a module. These two are Pivot's stable surface: a change
+to either that breaks a caller is released as a breaking change (a ``feat!`` commit) whose
+release notes name it. A public name of any other module of the package carries no such
+promise, and a private name (one that starts with ``_``) none at all.
+
+What it gives:
+
+- ``main`` runs the command line with ``Hooks``: code run around each pipeline load, after
+  each load, and before each ``repro`` or ``run`` starts, which can refuse targets.
+- ``project_scope`` and ``cache_files_dir`` read another project, and where it keeps its cache
+  objects.
+- ``stage_fingerprint`` is a stage's code manifest as a run computes it and a lock records it.
+- ``manifest_value`` is the value one key of that manifest records for the object it names,
+  for a lock whose stage no walk reaches (a stage renamed or gone, or another checkout's).
+  Pivot is to narrow module constants and defaults to scalars; then what it returns for a
+  ``const:`` or ``default:`` key holding a tuple, a frozenset or a compiled regex changes, as a
+  ``feat!`` to this module.
+- ``distribution_key_values`` is the value of a ``dist:`` key. It is apart from
+  ``manifest_value`` because no object gives it: it hashes the files of an install found on
+  ``sys.path``, and a caller needs each install's answer (none, one, several, or one Pivot gives
+  no key), which one value cannot carry.
+- ``handle_pipeline``, ``is_user_module`` and ``find_module_spec`` answer what Pivot knows of a
+  handle and of a module.
+"""
+
+from __future__ import annotations
+
+import sys
+from typing import TYPE_CHECKING, Any
+
+from pivot import fingerprint, installed_distributions, registry
+from pivot import hooks as hooks_mod
+from pivot.config import io as config_io
+
+if TYPE_CHECKING:
+    import contextlib
+    import importlib.machinery
+    import pathlib
+
+    from pivot import compose
+
+__all__ = [
+    "ComputedFingerprint",
+    "Hooks",
+    "PipelineLike",
+    "RegistryStageInfo",
+    "RunPlan",
+    "RunRequest",
+    "cache_files_dir",
+    "distribution_key_values",
+    "find_module_spec",
+    "handle_pipeline",
+    "is_user_module",
+    "main",
+    "manifest_value",
+    "project_scope",
+    "stage_fingerprint",
+]
+
+Hooks = hooks_mod.Hooks
+RunRequest = hooks_mod.RunRequest
+RunPlan = hooks_mod.RunPlan
+ComputedFingerprint = registry.ComputedFingerprint
+RegistryStageInfo = registry.RegistryStageInfo
+PipelineLike = registry.PipelineLike
+
+
+def main(hooks: Hooks | None = None) -> None:
+    """Run Pivot's command line on ``sys.argv`` in this process, as ``pivot.cli.main`` does, with
+    ``hooks`` set for that command alone. It ends as the command does, by ``SystemExit``.
+
+    - ``around_load()``: each pipeline discovery runs inside the context it returns; the context
+      must not suppress the load's exceptions. A ``pipeline.py`` that ``repro`` names as a
+      target is loaded outside it.
+    - ``after_load(pipeline)``: each pipeline a command stores for its own use, before it reads an
+      input of it; a watch session's reloads are not stored so.
+    - ``before_run(request)``: each ``repro`` and ``run`` command, once, before its first run
+      (``RunRequest``); it returns what to run (``RunPlan``). Pivot prints each refused target on
+      stderr as ``<target>: refused: <why>``, counts it failed in the run's summary and its
+      ``--jsonl`` events, and exits 1. A plan that would still run a refused target (kept and
+      refused, refused beside the whole pipeline, or a dependency of a kept target) or adds a
+      target the command did not name is an error. ``--dry-run`` and ``--explain`` start no run
+      and ask no hook; a watch session asks it for its first run only, and neither its later
+      runs nor runs a client requests over its RPC socket; a TUI quit early exits as it quits.
+
+    Pivot's workers start by importing the main module, so a script calls this under
+    ``if __name__ == "__main__":``, with its hooks defined at module level.
+    """
+    from pivot import cli
+
+    with hooks_mod.installed(hooks or Hooks()):
+        cli.main()
+
+
+def project_scope(root: pathlib.Path) -> contextlib.AbstractContextManager[None]:
+    """Read the project at ``root`` inside the block: its root and its merged configuration,
+    whatever this process read before. Both come back when the block ends, however it ends."""
+    return config_io.project_bound(root)
+
+
+def cache_files_dir() -> pathlib.Path:
+    """The directory of the current project's cache objects: ``files`` of the cache that
+    ``PIVOT_CACHE_DIR``, the ``cache.dir`` configuration or the state directory gives."""
+    return config_io.locate_cache_dir() / "files"
+
+
+def stage_fingerprint(
+    stage_name: str, info: registry.RegistryStageInfo, *, use_manifest_cache: bool = True
+) -> ComputedFingerprint:
+    """The fingerprint of the stage ``stage_name`` whose registry entry is ``info`` (a loaded
+    pipeline's ``get_stage(name)``, or a mapped stage's template's ``get_template(name)["info"]``):
+    its manifest as a lock records it, whether unsafe fingerprinting downgraded a refusal, and
+    the submodules it reads through library packages. As a run computes it, the manifest cache
+    included; ``use_manifest_cache=False`` walks the stage's code even where that cache holds it.
+    Raises ``pivot.exceptions.PivotError`` naming the stage when Pivot refuses to fingerprint it.
+    """
+    return registry._compute_fingerprint(  # pyright: ignore[reportPrivateUsage] - the API is the registry's public entry
+        stage_name, info, use_manifest_cache=use_manifest_cache
+    )
+
+
+def manifest_value(key: str, obj: Any) -> str | None:
+    """The value a lock written now would record under code-manifest key ``key``, computed from
+    ``obj`` in this process, without walking a stage. ``obj`` is what the key's reference names:
+
+    - ``func:``, ``class:``: the function or class; its code hash. For a decorated function,
+      pass the object the walk keyed: the wrapper for a ``<binding>.<wrapper>`` key, else the
+      function the decorator wraps.
+    - ``dep:``/``out:`` ``<name>:loader:<class>:<load|save|empty>``: the loader method; its hash.
+      A loader's own key under ``dep:<name>:`` or ``out:<key>:`` is read as that key.
+    - ``schema:``: the pydantic model; its schema hash.
+    - ``const:``: the constant's value: a scalar's repr, the form of a tuple or frozenset of
+      scalars or of a compiled regex, or a user Enum member's class, name and value.
+    - ``ext:``: the library object; where it is defined, ``<module>.<qualname>``.
+    - ``default:<owner>.<name>``: the OWNER of the default, the function whose parameter
+      ``name`` it is or the dataclass whose field ``name`` it is. A parameter's scalar default
+      is its repr, a ``StageParams`` default the digest of its form, a tuple, frozenset or regex
+      its form; a dataclass field's default is the digest of its form.
+
+    None where Pivot records no such text for ``obj``: a list as a constant, a dataclass field
+    with a default factory, a parameter default the source spells as a literal (the code hash
+    covers it). Raises ``LookupError`` for a ``default:`` key whose owner has no default
+    ``name``, and ``ValueError`` for a key no single object gives: ``self:``, ``wire:``,
+    ``dist:``, ``module:``, ``byname:``, ``partial:``, a loader's ``config``, an output's
+    ``tag``, and the ``default:`` keys of an lru_cache's ``cache_parameters``, a wrapper's
+    ``__wrapped__`` and a pydantic model's ``model_config``, which only a walk computes.
+
+    The ``const:`` and ``default:`` texts of tuples, frozensets and regexes may change when Pivot
+    narrows module constants and defaults to scalars (a ``feat!`` to this module).
+    """
+    return fingerprint.manifest_value(key, obj)
+
+
+def distribution_key_values(name: str) -> list[str | None]:
+    """For each install of the distribution ``name`` (normalised as PEP 503 names it, as a
+    ``dist:<name>`` key does) that lies in a library location on ``sys.path``, in the order
+    ``sys.path`` finds them: the value of ``dist:<name>`` when a stage reaches that install
+    alone, or None when Pivot gives that install no key (installed from a package index or
+    editable, or with no RECORD it can read). Empty when no such install is on the path. A stage
+    that reaches two installs of one name records one value for both."""
+    return installed_distributions.install_key_values(name, sys.path)
+
+
+def handle_pipeline(handle: compose.ArtifactHandle) -> compose.Pipeline:
+    """The pipeline that made ``handle`` (``pipeline.input(...)``, a stage's output, a mapped
+    handle). A function, not an attribute: a handle's attributes name its stage's outputs."""
+    return handle._pipeline  # pyright: ignore[reportPrivateUsage] - the API is the handle's public reader
+
+
+def is_user_module(name: str) -> bool:
+    """Whether Pivot takes the module ``name`` for user code, whose source it fingerprints,
+    rather than library code it records by name; found without importing it or its packages."""
+    return fingerprint._is_user_module_name(name)  # pyright: ignore[reportPrivateUsage] - the API is its public reader
+
+
+def find_module_spec(name: str) -> importlib.machinery.ModuleSpec | None:
+    """The spec Pivot finds for the module ``name`` when it judges it, found through the import
+    finders without running a package's initializer; None when no finder locates it."""
+    return fingerprint._module_spec_without_import(name)  # pyright: ignore[reportPrivateUsage] - the API is its public reader

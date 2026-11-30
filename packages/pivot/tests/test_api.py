@@ -1,0 +1,672 @@
+"""``pivot.api``: the stable programmatic interface, each function through what it promises.
+
+The fingerprint functions are checked against what Pivot's own walk records, so a function that
+drifts from a lock's value fails here; the hooks are checked through a real ``pivot repro`` and
+``pivot run`` in a subprocess, as an embedder runs the command line.
+"""
+
+import collections.abc
+import contextlib
+import importlib.util
+import inspect
+import json
+import pathlib
+import sys
+import textwrap
+import types
+from typing import cast
+
+import pytest
+import yaml
+
+from pivot import (
+    api,
+    compose,
+    config,
+    discovery,
+    fingerprint,
+    installed_distributions,
+    loaders,
+    project,
+    registry,
+)
+from pivot import exceptions as pivot_exceptions
+from pivot import types as pivot_types
+from tests import helpers, installed_dists
+
+_MODULE = "api_keys"
+
+# One object behind each kind of code-manifest key a stage walk records.
+_KEYS_SOURCE = """\
+import dataclasses
+import functools
+import enum
+import re
+from math import floor
+
+from pivot import stage_def
+
+SCALE = 3
+NAMES = ("a", "b")
+WORD = re.compile(r"\\w+")
+
+
+class Color(enum.Enum):
+    RED = "red"
+
+
+class Shape:
+    SIDES = 4
+    TONE = Color.RED
+
+
+@dataclasses.dataclass(frozen=True)
+class Part:
+    owner: int = 7
+
+
+class Opts(stage_def.StageParams):
+    n: int = 1
+
+
+def helper(x, scale=SCALE, names=NAMES, opts=Opts(), listed=[1], literal=("x", "y")):
+    return x * scale + len(names) + opts.n + len(listed) + len(literal)
+
+
+@functools.lru_cache(maxsize=8)
+def cached(x):
+    return x
+
+
+def use(x):
+    return (
+        helper(x)
+        + SCALE
+        + len(NAMES)
+        + bool(WORD.match("a"))
+        + Shape.SIDES
+        + (Shape.TONE is Color.RED)
+        + Part().owner
+        + floor(1.5)
+        + cached(x)
+    )
+"""
+
+
+def _keys_module(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    (root / ".pivot").mkdir()
+    path = root / f"{_MODULE}.py"
+    path.write_text(_KEYS_SOURCE)
+    spec = importlib.util.spec_from_file_location(_MODULE, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, _MODULE, module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    return module
+
+
+def _referent(module: types.ModuleType, ref: str) -> object:
+    """The object ``ref`` (``api_keys.Shape.SIDES``) names, read attribute by attribute; the
+    walk's ``<wrapper>`` segment names a decorated function's wrapper, the object it follows."""
+    head, *parts = ref.split(".")
+    assert head == module.__name__, ref
+    found: object = module
+    for part in parts:
+        if part != "<wrapper>":
+            found = getattr(found, part)
+    return found
+
+
+def _stage_info(func: object) -> registry.RegistryStageInfo:
+    data = pivot_types.ArtifactRef(
+        identity=pivot_types.ArtifactIdentity(producer="upstream", key="data"),
+        format=loaders.JSON[dict[str, int]](),
+        python_type=dict,
+        tag=pivot_types.ArtifactTag.DATA,
+    )
+    assert callable(func)
+    return registry.RegistryStageInfo(
+        func=func,
+        name="api/use",
+        deps={"data": data},
+        outs=[],
+        incremental_inputs={},
+        params=None,
+        resources={},
+        variant=None,
+        signature=inspect.signature(func),
+        fingerprint=None,
+        params_arg_name=None,
+        state_dir=None,
+        collection_params={},
+        no_fingerprint=False,
+        code_deps=[],
+        input_paths={},
+        unsafe_fingerprint=False,
+    )
+
+
+def test_manifest_value_gives_each_object_key_as_the_walk_records_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _keys_module(tmp_path, monkeypatch)
+    manifest = fingerprint.get_stage_fingerprint(module.use)
+
+    checked = dict[str, str]()
+    walk_only = list[str]()
+    for key, recorded in manifest.items():
+        kind, _, ref = key.partition(":")
+        if kind not in ("func", "class", "const", "default", "ext", "schema"):
+            continue
+        # A `default:` key is read from the function or dataclass that owns the default.
+        obj = _referent(module, ref.rpartition(".")[0] if kind == "default" else ref)
+        if kind == "default" and ref.rpartition(".")[2] == "cache_parameters":
+            # Documented: only a walk computes an lru_cache's settings.
+            with pytest.raises(ValueError, match="no object gives"):
+                api.manifest_value(key, obj)
+            walk_only.append(key)
+            continue
+        assert api.manifest_value(key, obj) == recorded, key
+        checked[key] = recorded
+
+    # Every kind and form of value this fixture makes the walk record was compared.
+    assert walk_only == [f"default:{_MODULE}.cached.cache_parameters"], sorted(manifest)
+    assert {key.partition(":")[0] for key in checked} == {
+        "func",
+        "class",
+        "const",
+        "default",
+        "ext",
+        "schema",
+    }
+    for key in (
+        f"const:{_MODULE}.SCALE",  # a scalar
+        f"const:{_MODULE}.NAMES",  # a tuple of scalars
+        f"const:{_MODULE}.WORD",  # a compiled regex
+        f"const:{_MODULE}.Shape.TONE",  # a member of a user Enum
+        f"default:{_MODULE}.helper.scale",  # a scalar parameter default: its repr
+        f"default:{_MODULE}.helper.names",  # a tuple parameter default: its text
+        f"default:{_MODULE}.helper.opts",  # a StageParams default: its form's digest
+        f"default:{_MODULE}.Part.owner",  # a dataclass field: its form's digest, not a repr
+        f"ext:{_MODULE}.floor",
+        f"schema:{_MODULE}.Opts",
+    ):
+        assert key in checked, (key, sorted(manifest))
+    assert checked[f"default:{_MODULE}.Part.owner"] != "7"
+
+
+def test_manifest_value_is_none_where_pivot_records_no_text(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _keys_module(tmp_path, monkeypatch)
+
+    assert api.manifest_value(f"const:{_MODULE}.LISTED", [1, 2]) is None
+    manifest = fingerprint.get_stage_fingerprint(module.use)
+    # Literal defaults, which the code hash covers and the walk records no key for.
+    for parameter in ("listed", "literal"):
+        assert api.manifest_value(f"default:{_MODULE}.helper.{parameter}", module.helper) is None
+        assert f"default:{_MODULE}.helper.{parameter}" not in manifest
+
+
+def test_manifest_value_raises_lookup_error_for_a_default_its_owner_lacks(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _keys_module(tmp_path, monkeypatch)
+
+    with pytest.raises(LookupError, match="has no default 'x'"):
+        api.manifest_value(f"default:{_MODULE}.helper.x", module.helper)
+    with pytest.raises(LookupError, match="has no default 'gone'"):
+        api.manifest_value(f"default:{_MODULE}.Part.gone", module.Part)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "self:use",
+        "wire:data",
+        "dist:fix-lib",
+        "module:api_keys",
+        "byname:math",
+        "dep:data:loader:pivot.loaders.JSON:config",
+        "out:result:tag",
+        "partial:api_keys.helper.args",
+        "default:api_keys.Model.model_config",
+    ],
+)
+def test_manifest_value_refuses_a_key_no_object_gives(key: str) -> None:
+    with pytest.raises(ValueError, match="no object gives"):
+        api.manifest_value(key, object())
+
+
+def test_stage_fingerprint_is_the_manifest_a_run_records(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _keys_module(tmp_path, monkeypatch)
+    info = _stage_info(module.use)
+
+    found = api.stage_fingerprint("api/use", info)
+
+    assert found == registry._compute_fingerprint("api/use", info)
+    assert found.unsafe is False
+    loader_keys = {
+        key: value
+        for key, value in found.manifest.items()
+        if key.startswith("dep:data:loader:")
+        and key.rpartition(":")[2] in ("load", "save", "empty")
+    }
+    assert loader_keys, sorted(found.manifest)
+    for key, value in loader_keys.items():
+        method = getattr(loaders.JSON, key.rpartition(":")[2])
+        assert api.manifest_value(key, method) == value, key
+
+
+def test_stage_fingerprint_without_the_manifest_cache_walks_the_stage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _keys_module(tmp_path, monkeypatch)
+    info = _stage_info(module.use)
+    walked = api.stage_fingerprint("api/use", info).manifest
+
+    def cached(stage_name: str, func: object) -> dict[str, str]:
+        return {"self:use": "from the manifest cache"}
+
+    monkeypatch.setattr(fingerprint, "get_stage_fingerprint_cached", cached)
+
+    assert api.stage_fingerprint("api/use", info).manifest["self:use"] == "from the manifest cache"
+    assert api.stage_fingerprint("api/use", info, use_manifest_cache=False).manifest == walked
+
+
+def _project(root: pathlib.Path, config_text: str = "") -> pathlib.Path:
+    (root / ".pivot").mkdir(parents=True)
+    if config_text:
+        (root / ".pivot" / "config.yaml").write_text(config_text)
+    return root
+
+
+def test_project_scope_reads_another_project_and_puts_back_the_first(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _project(tmp_path / "first", "core:\n  max_workers: 2\n")
+    other = _project(tmp_path / "other", "core:\n  max_workers: 3\n")
+    monkeypatch.setattr(project, "_project_root_cache", first)
+    before = config.get_merged_config()
+    assert before.core.max_workers == 2
+
+    with api.project_scope(other):
+        assert project.get_project_root() == other
+        assert config.get_merged_config().core.max_workers == 3
+
+    assert project.get_project_root() == first
+    assert config.get_merged_config() is before
+
+
+def test_project_scope_reads_a_relative_root_resolved_and_refuses_a_non_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = _project(tmp_path / "other")
+    (tmp_path / "plain").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    with api.project_scope(pathlib.Path("other")):
+        assert project.get_project_root() == other.resolve()
+    with (
+        pytest.raises(pivot_exceptions.ProjectNotInitializedError),
+        api.project_scope(pathlib.Path("plain")),
+    ):
+        pass
+
+
+def test_project_scope_puts_back_the_first_project_when_the_block_raises(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _project(tmp_path / "first")
+    other = _project(tmp_path / "other")
+    monkeypatch.setattr(project, "_project_root_cache", first)
+
+    with pytest.raises(RuntimeError, match="inside"), api.project_scope(other):
+        raise RuntimeError("inside")
+
+    assert project.get_project_root() == first
+
+
+def test_cache_files_dir_is_where_the_project_keeps_its_cache_objects(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PIVOT_CACHE_DIR", raising=False)
+    plain = _project(tmp_path / "plain")
+    configured = _project(tmp_path / "configured", f"cache:\n  dir: {tmp_path / 'objects'}\n")
+
+    with api.project_scope(plain):
+        assert api.cache_files_dir() == plain / ".pivot" / "cache" / "files"
+    with api.project_scope(configured):
+        assert api.cache_files_dir() == tmp_path / "objects" / "files"
+
+
+def test_handle_pipeline_is_the_pipeline_that_made_the_handle(tmp_path: pathlib.Path) -> None:
+    with compose.Pipeline("made", root=tmp_path) as made:
+        handle = made.input("numbers.csv")
+    other = compose.Pipeline("other", root=tmp_path)
+
+    assert isinstance(handle, compose.ArtifactHandle)
+    assert api.handle_pipeline(handle) is made
+    assert api.handle_pipeline(handle) is not other
+
+
+def test_is_user_module_and_find_module_spec_import_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _project(tmp_path)
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    path = tmp_path / "api_user_module.py"
+    path.write_text("raise RuntimeError('imported')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    assert api.is_user_module("api_user_module") is True
+    assert api.is_user_module("json") is False
+    spec = api.find_module_spec("api_user_module")
+    assert spec is not None and spec.origin == str(path)
+    assert api.find_module_spec("api_no_such_module") is None
+    assert "api_user_module" not in sys.modules
+
+
+def _install(site: pathlib.Path, name: str, *, direct_url: str | None) -> pathlib.Path:
+    """An install of distribution ``name`` laid out by hand in ``site``: a package, and a
+    ``.dist-info`` whose RECORD lists its files; ``direct_url`` is its ``direct_url.json``."""
+    package = site / name
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(f"NAME = {name!r}\n")
+    info = site / f"{name}-0.1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 0.1\n\n")
+    listed = [f"{name}/__init__.py", f"{info.name}/METADATA", f"{info.name}/RECORD"]
+    if direct_url is not None:
+        (info / "direct_url.json").write_text(direct_url)
+        listed.append(f"{info.name}/direct_url.json")
+    (info / "RECORD").write_text("".join(f"{path},,\n" for path in listed))
+    return package / "__init__.py"
+
+
+def _local_directory(source: pathlib.Path) -> str:
+    return json.dumps({"url": source.as_uri(), "dir_info": {}})
+
+
+def test_distribution_key_values_give_each_install_the_key_a_stage_reaching_it_records(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = tmp_path / "one" / "lib" / "site-packages"
+    second = tmp_path / "two" / "lib" / "site-packages"
+    module = _install(site, "apifixlib", direct_url=_local_directory(tmp_path / "src"))
+    _install(second, "apifixlib", direct_url=_local_directory(tmp_path / "src2"))
+    _install(site, "apiindexlib", direct_url=None)
+    pivot_dirs = (str(installed_dists.pivot_package_dir()),)
+    reached = {"apifixlib": installed_dists.module_loaded_from(module)}
+    alone = _key_a_stage_records(reached, site, pivot_dirs)
+
+    monkeypatch.syspath_prepend(str(site))
+    assert api.distribution_key_values("apifixlib") == [alone]
+    # An install of a form Pivot gives no key (from a package index), and no install at all.
+    assert api.distribution_key_values("apiindexlib") == [None]
+    assert api.distribution_key_values("api-not-installed") == []
+
+    monkeypatch.syspath_prepend(str(second))
+    values = api.distribution_key_values("apifixlib")
+    assert len(values) == 2 and alone in values and None not in values
+
+
+def _key_a_stage_records(
+    reached: dict[str, installed_distributions.ReachedModule],
+    site: pathlib.Path,
+    pivot_dirs: tuple[str, ...],
+) -> str:
+    """The value of ``dist:apifixlib`` a stage that reaches the module records, by Pivot's own
+    computation for a stage (``installed_distributions.distribution_keys``)."""
+    found = installed_distributions.distribution_keys(reached, [str(site)], pivot_dirs)
+    assert found.refusals == [], found
+    return found.keys["dist:apifixlib"]
+
+
+# A project of three stages, `third` reading `first`'s output, run through `pivot.api.main` by
+# `drive.py`: its hooks log what they see to `hooks.log`, and its first argument picks the plan.
+_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def first() -> str:
+    return "one"
+
+
+@stage
+def second() -> str:
+    return "two"
+
+
+@stage
+def third(text: str) -> str:
+    return text + "!"
+
+
+with Pipeline("demo") as pipeline:
+    third(first())
+    second()
+"""
+
+_DRIVE = """\
+import contextlib
+import json
+import pathlib
+import sys
+
+from pivot import api
+
+LOG = pathlib.Path("hooks.log")
+ALL = ["demo/first", "demo/second", "demo/third"]
+# Each plan: (kept, refused). `hooked` refuses `second`; `overlap` keeps and refuses `first`;
+# `dependency` keeps `third` and refuses `first`, which `third` reads; `all` refuses everything.
+PLANS = {
+    "hooked": (["demo/first", "demo/third"], ["demo/second"]),
+    "overlap": (ALL, ["demo/first"]),
+    "dependency": (["demo/third"], ["demo/first"]),
+    "all": ([], ALL),
+}
+
+
+def note(*words):
+    with LOG.open("a") as log:
+        log.write(" ".join(words) + "\\n")
+
+
+@contextlib.contextmanager
+def around_load():
+    note("load-start")
+    yield
+    note("load-end")
+
+
+def after_load(pipeline):
+    note("after-load", pipeline.name)
+
+
+def before_run(request):
+    note("before-run", json.dumps(request, sort_keys=True))
+    kept, refused = PLANS[MODE]
+    if request["targets"] is not None:
+        kept = [target for target in kept if target in request["targets"]]
+    return api.RunPlan(targets=kept, refused={name: "it would build here" for name in refused})
+
+
+# Pivot's workers import the main module, so the command starts under the guard alone.
+if __name__ == "__main__":
+    MODE = sys.argv.pop(1)
+    sys.argv[0] = "pivot"
+    hooks = api.Hooks(around_load=around_load, after_load=after_load, before_run=before_run)
+    api.main(None if MODE == "plain" else hooks)
+"""
+
+
+def _driven_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    root, home = tmp_path / "project", tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    assert helpers.run_cli(root, home, "git", "init", "-q").returncode == 0
+    assert helpers.run_pivot(root, home, "init").returncode == 0
+    (root / "pipeline.py").write_text(_PIPELINE)
+    (root / "drive.py").write_text(_DRIVE)
+    return root, home
+
+
+def _drive(root: pathlib.Path, home: pathlib.Path, *args: str) -> tuple[int, str, str, list[str]]:
+    done = helpers.run_cli(root, home, sys.executable, "drive.py", *args)
+    log = root / "hooks.log"
+    lines = log.read_text().splitlines() if log.exists() else []
+    log.unlink(missing_ok=True)
+    return done.returncode, done.stdout, done.stderr, lines
+
+
+def _outputs(root: pathlib.Path) -> set[str]:
+    data = root / "data"
+    return {path.stem for path in data.rglob("*") if path.is_file()} if data.exists() else set()
+
+
+def test_main_runs_repro_with_each_hook_and_reports_a_refused_target_failed(
+    tmp_path: pathlib.Path,
+) -> None:
+    root, home = _driven_project(tmp_path)
+
+    code, stdout, stderr, log = _drive(root, home, "hooked", "repro")
+
+    assert code == 1, stdout + stderr
+    assert "demo/second: refused: it would build here" in stderr, stderr
+    # The run's own summary counts the refused target
+    assert "2 ran, 0 cached, 0 blocked, 1 failed" in stdout + stderr, stdout + stderr
+    assert _outputs(root) == {"first", "third"}, sorted(_outputs(root))
+    request = {"force": False, "single_stage": False, "targets": None}
+    assert log == [
+        "load-start",
+        "load-end",
+        "after-load demo",
+        f"before-run {json.dumps(request, sort_keys=True)}",
+    ], log
+
+    code, stdout, stderr, log = _drive(root, home, "hooked", "repro", "--json", "--force")
+
+    assert code == 1, stdout + stderr
+    events = helpers.jsonl_events(stdout)
+    assert events[0]["type"] == "schema_version", events
+    assert events[-1]["type"] == "execution_result", events
+    assert events[-1]["failed"] == 1 and events[-1]["failed_stages"] == ["demo/second"], events
+    completed = helpers.completed_stages(stdout)
+    assert completed["demo/first"]["status"] == "ran", completed
+    assert completed["demo/second"]["status"] == "failed", completed
+    assert completed["demo/second"]["reason"] == "it would build here", completed
+    assert '"force": true' in log[-1], log
+
+
+def test_main_runs_run_with_the_hooks_and_single_stage_targets(tmp_path: pathlib.Path) -> None:
+    root, home = _driven_project(tmp_path)
+
+    code, stdout, stderr, log = _drive(root, home, "hooked", "run", "demo/first", "demo/second")
+
+    assert code == 1, stdout + stderr
+    assert "demo/second: refused: it would build here" in stderr, stderr
+    assert _outputs(root) == {"first"}, sorted(_outputs(root))
+    request = {"force": False, "single_stage": True, "targets": ["demo/first", "demo/second"]}
+    assert log[-1] == f"before-run {json.dumps(request, sort_keys=True)}", log
+
+
+@pytest.mark.parametrize(
+    ("mode", "refusal"),
+    [
+        ("overlap", "both kept and refused ['demo/first']"),
+        ("dependency", "refused ['demo/first'], which a target it kept depends on"),
+    ],
+)
+def test_main_refuses_a_plan_that_would_still_run_a_refused_target(
+    tmp_path: pathlib.Path, mode: str, refusal: str
+) -> None:
+    root, home = _driven_project(tmp_path)
+
+    code, stdout, stderr, _ = _drive(root, home, mode, "repro")
+
+    assert code == 1, stdout + stderr
+    assert refusal in stderr, stderr
+    assert _outputs(root) == set(), sorted(_outputs(root))
+
+
+def test_main_with_every_target_refused_runs_nothing_and_keeps_the_jsonl_protocol(
+    tmp_path: pathlib.Path,
+) -> None:
+    root, home = _driven_project(tmp_path)
+
+    code, stdout, stderr, _ = _drive(root, home, "all", "repro", "--json")
+
+    assert code == 1, stdout + stderr
+    events = helpers.jsonl_events(stdout)
+    assert [event["type"] for event in events] == [
+        "schema_version",
+        "stage_complete",
+        "stage_complete",
+        "stage_complete",
+        "execution_result",
+    ], events
+    assert events[-1]["failed"] == 3, events
+    assert _outputs(root) == set(), sorted(_outputs(root))
+
+
+def test_main_with_no_hooks_runs_every_target_and_locks_what_stage_fingerprint_gives(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: the same project and driver with no hooks run every stage and log nothing.
+    Each lock it writes records the manifest `stage_fingerprint` computes for its stage."""
+    root, home = _driven_project(tmp_path)
+
+    code, stdout, stderr, log = _drive(root, home, "plain", "repro")
+
+    assert code == 0, stdout + stderr
+    assert _outputs(root) == {"first", "second", "third"}, sorted(_outputs(root))
+    assert log == []
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    pipeline = discovery.discover_pipeline(root)
+    assert pipeline is not None
+    for name in ("demo/first", "demo/third"):
+        (lock,) = (root / ".pivot" / "stages").rglob(f"{name.split('/')[1]}.lock")
+        recorded = yaml.safe_load(lock.read_text())["code_manifest"]
+        assert api.stage_fingerprint(name, pipeline.get_stage(name)).manifest == recorded, name
+
+
+def test_main_refuses_a_hook_it_does_not_have(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["pivot", "--help"])
+    misspelled = cast("api.Hooks", cast("object", {"befor_run": print}))
+
+    with pytest.raises(TypeError, match="No such Pivot hook: \\['befor_run'\\]"):
+        api.main(misspelled)
+
+
+def test_hooks_are_set_only_for_the_cli_run_main_starts(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A load outside `main`, before or after it, sees no hook."""
+    loads = list[str]()
+
+    @contextlib.contextmanager
+    def around_load() -> collections.abc.Iterator[None]:
+        loads.append("load")
+        yield
+
+    root = _project(tmp_path / "p")
+    (root / "pipeline.py").write_text(textwrap.dedent(_PIPELINE))
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    monkeypatch.setattr(sys, "argv", ["pivot", "list"])
+
+    assert discovery.discover_pipeline(root) is not None
+    assert loads == []
+    with pytest.raises(SystemExit) as exited:
+        api.main(api.Hooks(around_load=around_load))
+    assert exited.value.code == 0
+    assert loads == ["load"]
+
+    assert discovery.discover_pipeline(root) is not None
+    assert loads == ["load"]

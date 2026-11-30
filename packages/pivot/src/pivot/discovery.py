@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple, cast, override
 
 import cloudpickle
 
-from pivot import exceptions, fingerprint, loaded_source, metrics, project, types
+from pivot import exceptions, fingerprint, hooks, loaded_source, metrics, project, types
 from pivot import state_dir as state_dir_mod
 from pivot.registry import PipelineLike, RegistryStageInfo
 from pivot.storage import ownership
@@ -765,9 +765,10 @@ def discover_pipeline(
 
     One state-directory record covers the whole discovery (``state_dir.entry_invocation``):
     the exclusion of the state directory, the pipeline's load, the cache entries the import
-    produces and the check of its stages all read one resolution of ``core.state_dir``.
+    produces and the check of its stages all read one resolution of ``core.state_dir``. The load
+    runs inside an embedder's ``around_load`` hook (``pivot.api.Hooks``), when one is set.
     """
-    with state_dir_mod.entry_invocation():
+    with state_dir_mod.entry_invocation(), hooks.around_load():
         return _discover_pipeline(project_root, all_pipelines=all_pipelines, strict_all=strict_all)
 
 

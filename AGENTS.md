@@ -9,6 +9,11 @@ compatibility shims are needed.
   `executor/AGENTS.md`, `remote/AGENTS.md`, `storage/AGENTS.md`; tests: `packages/pivot/tests/AGENTS.md`.
 - `packages/pivot-tui/src/pivot_tui/`: the Textual TUI, a client of the engine's JSON-RPC server
   (`pivot_tui/AGENTS.md`).
+- `packages/pivot/src/pivot/api.py`: the stable programmatic interface for code that drives Pivot from outside
+  (hooks around the CLI, stage fingerprints, lock key values). With the names `pivot` exports it is the stable
+  surface: a change to it that breaks a caller is a `feat!` commit whose message names what broke, so the release
+  notes name it. Other modules' names carry no such promise. `scripts/private_uses.py <repository>` lists the
+  private names another repository still uses.
 - `docs/`: the published documentation; `docs/architecture/` explains the engine, execution, storage, fingerprinting and
   watch mode. `docs/solutions/` holds past learnings: read the ones on your topic before you change
   multiprocessing and worker lifecycle, typing, fingerprinting, LMDB/StateDB, or path resolution.
