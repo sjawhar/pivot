@@ -173,8 +173,8 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 - Checked before anything is removed: a stage write (a stage with several outputs checks them all
   first, `worker._write_outputs_with_store` → `WorkspaceStore.refuse_output_replacements`; then
   `WorkspaceStore.prepare_output` checks each one just before clearing it), generation, lock and
-  run-cache restores (`WorkspaceStore.restore_from_cache`), commits (`WorkspaceStore.commit`), an
-  incremental output's restore, `checkout`, `pull`, `get --force` and the presentation layer.
+  run-cache restores (`WorkspaceStore.restore_from_cache`), commits (`WorkspaceStore.prepare_commit`
+  and `finish_commit`), an incremental output's restore, `checkout`, `pull` and `get --force`.
 - A stage write writes each output beside its path first (`worker._staging_path`) and replaces an
   old output only after every writer of the stage has succeeded, so a writer that raises or writes
   nothing leaves every output as it was (`worker._write_outputs_with_store`). It then clears each

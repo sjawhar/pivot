@@ -521,10 +521,8 @@ fails the stage, naming the sidecar, while a metric output or a `--no-commit` ru
 next `pivot status` or `pivot repro` warns, naming it; on a filesystem that cannot rename a
 directory aside (overlayfs with `redirect_dir` off), Pivot checks the old directory in place, and a
 file copied in after that check is deleted with it; a commit in hardlink mode (or symlink mode, for
-a file output) checks the output once, before it links each file the stage wrote to the cache; and
-the links a run makes at output paths
-for outputs kept only in the cache (the presentation layer) are checked once, before they replace
-what is there. A forced restore of a tracked directory (or of a tracked file over a directory)
+a file output) checks the output once, before it links each file the stage wrote to the cache. A
+forced restore of a tracked directory (or of a tracked file over a directory)
 likewise fails before it would remove another tracked file, import or `.pvt` sidecar beneath it.
 A restore requested through a stage name restores that stage's output, so a tracked file at that
 output's path makes it fail too. Move the file and its `.pvt` sidecar outside the output (for
@@ -1221,7 +1219,7 @@ pivot gc [OPTIONS]
 
 Pivot keeps every object named by a stage lock (`outs`, `deps` and `reads`, the objects its run
 read by hash), a `.pvt` file, a run-cache row (its outputs and `reads`), a `--no-commit` run's
-record of what it read by hash, a workspace link or a cache ref, in this project and in every
+record of what it read by hash or a workspace link, in this project and in every
 project the cache records; every object published in the last `--grace-hours`; and every object
 some directory entry outside the cache still hardlinks. It removes the rest. See
 [Caching](../concepts/caching.md#what-keeps-a-cache-object-alive) for the whole rule, and
