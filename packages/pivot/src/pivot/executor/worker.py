@@ -1080,6 +1080,12 @@ def _execute_stage(
     project_root = stage_info["project_root"]
     project_state_dir = state_dir_mod.locate_state_dir(project_root)
     store = store_mod.store_from_spec(stage_info["store_spec"])
+    if not isinstance(store, store_mod.WorkspaceStore):
+        # Every path below writes the project's workspace: its outputs, their `*.pvt` members
+        # and the lock beside them. The engine builds only a workspace spec.
+        raise RuntimeError(
+            f"Running a stage requires a workspace store, not {type(store).__name__}."
+        )
 
     def register_before_restore() -> None:
         """Register the project in the cache the store restores from, before a skipped stage
@@ -1533,7 +1539,6 @@ def _execute_stage(
                                 store,
                                 project_state_dir,
                                 prepared,
-                                hashed_dirs,
                                 claims,
                                 written["pvt_members"],
                             )
@@ -2318,14 +2323,24 @@ def _give_back_returned_paths(
     ref: types.ArtifactRef, value: Any, staged_path: pathlib.Path
 ) -> None:
     """Move each path a ``PathOnly`` output's writer moved into ``staged_path`` back where the
-    stage returned it from, so a failed write never deletes what the stage made."""
+    stage returned it from, so a failed write never deletes what the stage made.
+
+    A move across filesystems copies and then deletes the source, which can stop part way (a
+    directory the stage cannot remove, an interrupt). The source is then no copy of what the
+    stage made, so raising keeps the whole one here, for the caller to name.
+    """
     if not isinstance(ref.format, loaders.PathOnly):
         return
     for path, returned in _output_entries(ref, value, staged_path):
-        if (path.exists() or path.is_symlink()) and not (
-            returned.exists() or returned.is_symlink()
-        ):
-            shutil.move(path, returned)
+        if not (path.exists() or path.is_symlink()):
+            continue
+        if returned.exists() or returned.is_symlink():
+            raise FileExistsError(
+                errno.EEXIST,
+                f"{returned}, where the stage made it, is still there, so this copy of it stays",
+                str(path),
+            )
+        shutil.move(path, returned)
 
 
 def _staging_path(
@@ -2492,7 +2507,7 @@ def _prepare_incremental_inputs(
     outs: list[types.ArtifactRef],
     incremental_inputs: dict[str, types.ArtifactIdentity],
     prior_outputs: Mapping[types.ArtifactIdentity, HashInfo] | None,
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     stage_state_dir: pathlib.Path,
     project_state_dir: pathlib.Path,
     claims: ownership.StageClaims | None = None,
@@ -2504,8 +2519,6 @@ def _prepare_incremental_inputs(
     """
     if not incremental_inputs:
         return {}
-    if not isinstance(store, store_mod.WorkspaceStore):
-        raise RuntimeError("Incremental outputs require a workspace store.")
 
     outs_by_identity = {out.identity: out for out in outs}
     values = dict[str, Any]()
@@ -2551,7 +2564,7 @@ def _run_stage_function_with_store(
     params: stage_def.StageParams | None,
     deps: dict[str, types.ArtifactRef],
     outs: list[types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     params_arg_name: str | None,
     collection_params: dict[str, str],
     incremental_inputs: dict[str, types.ArtifactIdentity],
@@ -2561,8 +2574,6 @@ def _run_stage_function_with_store(
     project_root: pathlib.Path,
     claims: ownership.StageClaims | None = None,
 ) -> WrittenOutputs:
-    if not isinstance(store, store_mod.WorkspaceStore):
-        raise RuntimeError("Running a stage requires a workspace store.")
     with (
         _QueueWriter(stage_name, output_queue, is_stderr=False, ring_buffer=ring_buffer),
         _QueueWriter(stage_name, output_queue, is_stderr=True, ring_buffer=ring_buffer),
@@ -2630,56 +2641,51 @@ def _hash_output_paths(
 
 def _prepare_outputs_with_store(
     outputs_by_ref: dict[types.ArtifactRef, pathlib.Path],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     project_state_dir: pathlib.Path,
     hashed_dirs: dict[str, listing.HashedDirectory],
     claims: ownership.StageClaims | None = None,
     written: dict[types.ArtifactRef, ownership.StageMembers] | None = None,
 ) -> dict[types.ArtifactRef, types.FileHash | listing.HashedDirectory]:
-    """Hash and publish each output before the naming-lock unit (a workspace store only),
-    refusing first an output whose link would replace a user's ``*.pvt`` file.
+    """Hash and publish each output before the naming-lock unit, refusing first an output whose
+    link would replace a user's ``*.pvt`` file.
     ``hashed_dirs`` receives each hashed directory output, by hash."""
     prepared = dict[types.ArtifactRef, types.FileHash | listing.HashedDirectory]()
     for ref, path in outputs_by_ref.items():
         if not path.exists():
             raise exceptions.OutputMissingError(f"Stage did not produce output: {path}")
-        if isinstance(store, store_mod.WorkspaceStore):
-            prepared[ref] = store.prepare_commit(
-                ref,
-                path,
-                state_dir=project_state_dir,
-                hashed_dirs=hashed_dirs,
-                claims=claims,
-                written=written.get(ref) if written is not None else None,
-            )
+        prepared[ref] = store.prepare_commit(
+            ref,
+            path,
+            state_dir=project_state_dir,
+            hashed_dirs=hashed_dirs,
+            claims=claims,
+            written=written.get(ref) if written is not None else None,
+        )
     return prepared
 
 
 def _commit_outputs_with_store(
     outputs_by_ref: dict[types.ArtifactRef, pathlib.Path],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     project_state_dir: pathlib.Path,
     prepared: dict[types.ArtifactRef, types.FileHash | listing.HashedDirectory],
-    hashed_dirs: dict[str, listing.HashedDirectory],
     claims: ownership.StageClaims | None = None,
     written: dict[types.ArtifactRef, ownership.StageMembers] | None = None,
 ) -> dict[str, HashInfo]:
-    """Inside the naming-lock unit: finish each prepared output, or commit it whole."""
+    """Inside the naming-lock unit: finish each prepared output."""
     output_hashes = dict[str, HashInfo]()
     for ref, path in outputs_by_ref.items():
         if not path.exists():
             raise exceptions.OutputMissingError(f"Stage did not produce output: {path}")
-        if isinstance(store, store_mod.WorkspaceStore):
-            output_hash = store.finish_commit(
-                ref,
-                path,
-                prepared[ref],
-                state_dir=project_state_dir,
-                claims=claims,
-                written=written.get(ref) if written is not None else None,
-            )
-        else:
-            output_hash = store.commit(ref, path, hashed_dirs=hashed_dirs)
+        output_hash = store.finish_commit(
+            ref,
+            path,
+            prepared[ref],
+            state_dir=project_state_dir,
+            claims=claims,
+            written=written.get(ref) if written is not None else None,
+        )
         output_hashes[types.identity_key(ref.identity)] = output_hash
     return output_hashes
 

@@ -26,6 +26,7 @@ import pathlib
 import queue
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -2497,6 +2498,53 @@ def test_writer_failure_gives_a_returned_path_back_where_the_stage_left_it(
     assert _helper_files_under(returned.parent) == before
     output_dir = store.resolve_display_path(model).parent
     assert not output_dir.exists() or list(output_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root deletes a file in a read-only directory")
+def test_writer_failure_keeps_a_returned_path_whose_move_stopped_part_way(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Across filesystems, moving a returned directory into the staging path copies it and then
+    deletes the source, which a read-only subdirectory inside it stops part way. The failed
+    stage then keeps the complete copy, at the staging path, and names it in a warning, rather
+    than remove it and leave the stage's half-deleted source as the only copy."""
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
+    model = _ref(_STAGE, "model", loader=loaders.PathOnly())
+    metrics = _ref(_STAGE, "metrics", loader=loaders.JSON[object]())
+    returned = tmp_path / "scratch" / "model"
+    (returned / "locked").mkdir(parents=True)
+    (returned / "locked" / "weights.bin").write_text("weights")
+    (returned / "kept.bin").write_text("kept")
+
+    def copy_then_keep_the_source(source: str | pathlib.Path, target: str | pathlib.Path) -> None:
+        """``shutil.move`` across filesystems: copy, then fail to delete part of the source."""
+        shutil.copytree(source, target)
+        pathlib.Path(source, "kept.bin").unlink()
+        pathlib.Path(source, "locked").chmod(0o555)
+
+    monkeypatch.setattr(shutil, "move", copy_then_keep_the_source)
+
+    with (
+        caplog.at_level(logging.WARNING, logger=worker.logger.name),
+        pytest.raises(TypeError, match="not JSON serializable"),
+    ):
+        worker._write_outputs_with_store(
+            {model: returned, metrics: {"acc": {0.9}}}, store, project_root
+        )
+
+    staged = store.resolve_display_path(model).with_name(
+        f".pivot-staged.{store.resolve_display_path(model).name}"
+    )
+    assert _helper_files_under(staged) == {
+        "kept.bin": b"kept",
+        "locked": None,
+        "locked/weights.bin": b"weights",
+    }
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    assert str(staged) in caplog.records[0].getMessage()
+    assert str(returned) in caplog.records[0].getMessage()
 
 
 def test_pvt_files_inside_a_returned_directory_named_like_a_pvt_are_recorded(
