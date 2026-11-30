@@ -428,6 +428,7 @@ def test_explain_unchanged_stage_has_empty_reason() -> None:
 
 _UNCOVERED_MARK = f"{skip.UNCOVERED_IMPORT_KEY_PREFIX}helpers, helpers.lib"
 _EDITED_MARK = f"{skip.EDITED_SOURCE_KEY_PREFIX}helpers"
+_UNREADABLE_MARK = f"{skip.UNREADABLE_SOURCE_KEY_PREFIX}helpers"
 
 
 @pytest.mark.parametrize("mark", [_UNCOVERED_MARK, _EDITED_MARK])
@@ -442,14 +443,30 @@ def test_carry_rerun_marks_keeps_marker_when_static_fingerprint_is_unchanged(mar
 
 @pytest.mark.parametrize("mark", [_UNCOVERED_MARK, _EDITED_MARK])
 def test_carry_rerun_marks_does_not_carry_the_marks_of_other_static_code(mark: str) -> None:
-    """Marks set for other static code describe a run of that code, so they are not carried. The
-    "trust me" commit never records a bare fingerprint over them: it refuses that stage instead
-    (`fingerprint/test_runtime_import_contract.py`,
-    `test_d3_hand_commit_after_a_code_edit_over_a_flagged_lock_is_refused`)."""
+    """Marks set for other static code describe a run of that code, so they are not carried."""
     previous = {"self:count": "aa", mark: ""}
     fingerprint = {"self:count": "bb"}
 
     assert skip.carry_rerun_marks(previous, fingerprint) == fingerprint
+
+
+@pytest.mark.parametrize(
+    ("mark", "unseen"),
+    [
+        pytest.param(_UNCOVERED_MARK, True, id="uncovered-import"),
+        pytest.param(_UNREADABLE_MARK, True, id="unreadable-source"),
+        pytest.param(_EDITED_MARK, False, id="edited-source"),
+    ],
+)
+def test_unseen_code_mark_reason_names_only_marks_of_code_no_fingerprint_describes(
+    mark: str, unseen: bool
+) -> None:
+    """The "trust me" commit refuses over an `uncovered-import:` or `unreadable-source:` mark of
+    other code: no fingerprint describes the code it records. An `edited-source:` mark alone is
+    not one."""
+    reason = skip.unseen_code_mark_reason({"self:count": "aa", mark: ""})
+
+    assert reason == (skip.rerun_mark_reason({mark: ""}) if unseen else None)
 
 
 def test_carry_rerun_marks_without_a_marked_lock_returns_the_fingerprint() -> None:

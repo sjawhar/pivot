@@ -484,6 +484,66 @@ def test_d3_hand_commit_over_a_flagged_lock_beside_a_flagged_record_of_the_code_
     assert yaml.safe_load(_output(project))["v"] == 113
 
 
+# The stage imports the module at run time only for an input that starts with `use`.
+_IMPORT_FOR_USE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def count(text: str) -> dict:
+    value = 0
+    if text.startswith("use"):
+        scope = {}
+        exec("import helpers.lib as loaded", scope)
+        value = scope["loaded"].VALUE
+    return {"v": value + len(text.splitlines())}
+
+
+with Pipeline("t") as pipeline:
+    count(pipeline.input("lines.txt", t=str))
+"""
+
+
+def test_d3_hand_commit_beside_a_record_of_the_code_now_on_other_inputs_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Which modules a run imports can depend on its inputs. A run on `use…` marks the lock; after
+    an edit to the stage's code, a `repro --no-commit` on other inputs imports nothing and leaves an
+    unmarked record of the code now. Back on `use…`, that record does not speak for the inputs now,
+    so the commit of outputs placed by hand is refused and the lock keeps its mark; `pivot repro`
+    then runs the stage, and an edit to the module reruns it again."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _IMPORT_FOR_USE})
+    lines = project / "data" / "raw" / "lines.txt"
+    lines.write_text("use\nb\nc\n")
+    flagged = helpers.run_pivot(project, home, "repro")
+    assert _UNCOVERED in _flat(flagged), flagged.stdout + flagged.stderr
+    lock_before = _lock_path(project).read_bytes()
+    (project / "pipeline.py").write_text(
+        _IMPORT_FOR_USE.replace("len(text.splitlines())}", "len(text.splitlines()) + 10}")
+    )
+    lines.write_text("a\nb\nc\n")
+    other = helpers.run_pivot(project, home, "repro", "--no-commit")
+    assert other.returncode == 0, other.stdout + other.stderr
+    assert _UNCOVERED not in _flat(other)
+    lines.write_text("use\nb\nc\n")
+    _place_output_by_hand(project, "v: 14\n")
+
+    committed = helpers.run_pivot(project, home, "commit")
+
+    assert committed.returncode == 1, committed.stdout + committed.stderr
+    message = _flat(committed)
+    assert "Stage 't/count': its code changed since the run its lock" in message, message
+    assert _lock_path(project).read_bytes() == lock_before
+    rerun = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in rerun.stdout, rerun.stdout
+    assert yaml.safe_load(_output(project))["v"] == 14
+    _edit_lib(project)
+    edited = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in edited.stdout, edited.stdout
+    assert yaml.safe_load(_output(project))["v"] == 113
+
+
 # Two independent stages: `count` reads the module at run time, `plain` reads nothing.
 _TWO_STAGES = """\
 from pivot import Pipeline, stage

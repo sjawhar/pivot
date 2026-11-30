@@ -52,8 +52,8 @@ def rerun_mark_reason(manifest: dict[str, str]) -> str | None:
 def unseen_code_mark_reason(manifest: dict[str, str]) -> str | None:
     """The rerun reason for a mark that records code no fingerprint describes: a module the run
     imported that the fingerprint does not cover, or one whose source pivot cannot read; or None.
-    An `edited-source:` mark is not one: the modules it names are in the fingerprint, so an edit to
-    them changes it."""
+    An `edited-source:` mark is not one: it says only that the run's modules changed after pivot
+    loaded them, and a new run of the code on disk now records the same fingerprint without it."""
     return _mark_reason(manifest, (UNCOVERED_IMPORT_KEY_PREFIX, UNREADABLE_SOURCE_KEY_PREFIX))
 
 
@@ -76,13 +76,12 @@ def carry_rerun_marks(previous: dict[str, str] | None, manifest: dict[str, str])
     sides.
 
     A mark records that a run of that static code executed code its fingerprint does not
-    describe, so the code still needs it. Committing outputs of the same static code keeps it, so
-    the stage still reruns. Marks set for other static code are not carried: they describe a run
-    of that code. `manifest` then stands alone, which is sound only when it carries its own marks,
-    as a lock's manifest does. The fingerprint never sees an uncovered import or an unreadable
-    source, so the "trust me" commit refuses a stage when its lock or `--no-commit` record holds
-    such a mark for other static code and neither is of the code now, instead of recording the bare
-    fingerprint (`executor.commit`).
+    describe. Committing outputs of the same static code keeps it, so the stage still reruns.
+    Marks set for other static code are not carried: they describe a run of that code. The "trust
+    me" commit refuses a stage when its lock or `--no-commit` record holds an `uncovered-import:`
+    or `unreadable-source:` mark for other static code, neither of them is of the code and the
+    inputs now, and nothing carried holds such a mark: the fingerprint never sees that code, so the
+    bare fingerprint would drop a mark a later run needs (`executor.commit`).
     """
     if previous is None:
         return manifest
