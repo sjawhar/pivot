@@ -52,7 +52,7 @@ All commands support:
   these characters itself.
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
-  [CI Integration](../guides/ci-integration.md#pivot-status---json).
+  [CI Integration](../guides/ci-integration.md#pivot-status-json).
 
 **Errors.** A failure pivot recognizes prints its own message, often with a tip. Any other failure
 prints one line: an operating-system error as its message and the path it names (for example

@@ -27,26 +27,10 @@ fresh venv also run and need `PIVOT_TEST_UV` (`tests.helpers.venv_pivot`), and
 `test_helper_edited_in_the_second_its_process_started_on_a_whole_second_file_system` needs `mkfs.ext4` and
 passwordless `sudo`. Test conventions: `packages/pivot/tests/AGENTS.md`.
 
-## Core design
+## Design
 
-- Artifact-first: the DAG comes from artifact dependencies, not explicit wiring. Ask "this file changed; what has to
-  happen because of it?"
-- The registry, built from `pipeline.py`, is the one source of stage metadata (deps, outs, tags, params). Lock files
-  record execution state (hashes, generations), never stage definitions: do not infer a stage's properties from a
-  lock file.
-- Invalidation is content-addressed: same inputs and same code give the same outputs. Skip detection is generation
-  tracking, then lock-file comparison, then the run cache (`docs/architecture/execution.md`; StateDB prefixes in
-  `docs/architecture/storage.md`).
-- The `explain` and `run` paths use the same skip-decision code; never give one of them its own copy.
-
-## Fingerprinting
-
-- Fingerprint checks are cheap: O(1) shallow or static checks, no deep recursive traversal.
-- A soundness risk (a change could go undetected) is an error; a noise risk (only spurious reruns) is a warning.
-  Unsafe fingerprinting is opt-in through one config flag; the default is strict.
-- Collect every fingerprinting error before reporting. A message names the captured variable or type and suggests
-  `StageParams`.
-- The manifest cache (`sm:`) is best-effort: correctness never depends on it.
+`docs/design/decisions.md` holds the design rules every change follows. Read it before you change how Pivot
+behaves.
 
 ## Architecture
 
@@ -78,6 +62,12 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
 
 ## Pull requests and CI
 
+- Before a pull request merges, an agent that did not write it reviews its final head against
+  `docs/design/decisions.md` and this file, and posts the verdict on the pull request as a review
+  (`gh pr review <n> --comment --body-file <file>`) whose first line is `Design review: approve` or
+  `Design review: changes requested`, so a count over merged pull requests can find it. The pull request
+  merges only when the latest verdict on its final head is `Design review: approve`. Fix each finding; an
+  answer in place of a fix stands only when the reviewer then approves.
 - A draft pull request runs no suite, and a skipped job reads as passed: `draft-marker.yml` sets
   `ci/untested-draft` to failure on a draft's head. Mark it ready (`gh pr ready <n>`) to run Tests. If a ready
   head still reads untested and no Tests run of it is going, push again or run
