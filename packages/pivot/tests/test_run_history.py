@@ -6,11 +6,23 @@ import json
 import re
 from typing import TYPE_CHECKING, NotRequired, get_origin, get_type_hints
 
+import hypothesis
 import pytest
+from hypothesis import strategies as st
 
-from pivot import run_history
+from pivot import loaders, run_history
 from pivot.storage import state
-from pivot.types import DeferredWrites, DepEntry, DirHash, FileHash, StageStatus
+from pivot.types import (
+    ArtifactIdentity,
+    ArtifactRef,
+    ArtifactTag,
+    DeferredWrites,
+    DepEntry,
+    DirHash,
+    FileHash,
+    StageStatus,
+)
+from tests import test_core_properties as core_properties
 
 if TYPE_CHECKING:
     import pathlib
@@ -133,6 +145,128 @@ def test_compute_input_hash_order_independent_for_deps() -> None:
     hash_c = run_history.compute_input_hash({}, {}, [], out_specs_a)
     hash_d = run_history.compute_input_hash({}, {}, [], out_specs_b)
     assert hash_c == hash_d
+
+
+# The inputs of the local run-key pin (BET-1792's plan, Table H, "Format pins")
+_PINNED_MANIFEST = {"self:s": "0123456789abcdef"}
+_PINNED_PARAMS: dict[str, object] = {"n": 1}
+_PINNED_DEPS = [DepEntry(producer="p", key="p/out", hash="fedcba9876543210")]
+_PINNED_OUT_SPECS = [("s/out", True)]
+
+
+def test_the_local_run_key_keeps_its_value() -> None:
+    """The local run-cache key of fixed inputs keeps the value v0.11.3 gave it, so each row a
+    project's StateDB holds is still found after the upgrade (R4). The literal was printed at
+    fdafb05c (v0.11.3) with::
+
+        uv run python -c "from pivot import run_history as r; print(r.compute_input_hash({'self:s':'0123456789abcdef'}, {'n': 1}, [{'producer':'p','key':'p/out','hash':'fedcba9876543210'}], [('s/out', True)]))"
+    """
+    key = run_history.compute_input_hash(
+        _PINNED_MANIFEST, _PINNED_PARAMS, _PINNED_DEPS, _PINNED_OUT_SPECS
+    )
+
+    assert key == "c06378d9f9b985fb"
+
+
+def test_the_run_key_is_the_whole_sha256_the_local_key_starts() -> None:
+    """The remote names a row by the whole 64-hex SHA-256 of the text whose first 16 hex
+    characters are the local key. The literal is that SHA-256 for the pinned inputs, printed at
+    fdafb05c from the text ``compute_input_hash`` hashes there (its first 16 characters are the
+    pinned local key)::
+
+        uv run python -c "import hashlib, json; from pivot import run_history as r; d = {'code_manifest': {'self:s': '0123456789abcdef'}, 'params': {'n': 1}, 'deps': sorted([('p', 'p/out', 'fedcba9876543210')]), 'out_specs': sorted([('s/out', True)]), 'directories': r._DIRECTORY_RECORD}; print(hashlib.sha256(json.dumps(d, sort_keys=True, separators=(',', ':')).encode()).hexdigest())"
+    """
+    run_key = run_history.compute_run_key(
+        _PINNED_MANIFEST, _PINNED_PARAMS, _PINNED_DEPS, _PINNED_OUT_SPECS
+    )
+
+    assert run_key == "c06378d9f9b985fbd3a2dcde9e5489b5e5cc8ff6366c677d0311d26291bbac79"
+
+
+_RUN_KEY = re.compile(r"[0-9a-f]{64}")
+_out_specs = st.lists(st.tuples(st.text(min_size=1), st.booleans()), max_size=3)
+
+
+@core_properties._SETTINGS
+@hypothesis.given(
+    st.dictionaries(st.text(min_size=1), core_properties._hashes, max_size=4),
+    st.dictionaries(st.text(min_size=1), core_properties._param_values, max_size=4),
+    core_properties._dep_entries,
+    _out_specs,
+    st.booleans(),
+)
+def test_the_local_run_key_is_the_first_16_characters_of_the_run_key(
+    manifest: dict[str, str],
+    params: dict[str, object],
+    deps: list[DepEntry],
+    out_specs: list[tuple[str, bool]],
+    marked: bool,
+) -> None:
+    """``compute_run_key`` is 64 lower-case hex characters, and ``compute_input_hash`` of the
+    same inputs is its first 16, marked or not: the remote's key and the local key are one key."""
+    run_key = run_history.compute_run_key(manifest, params, deps, out_specs, marked=marked)
+
+    assert _RUN_KEY.fullmatch(run_key), run_key
+    assert (
+        run_history.compute_input_hash(manifest, params, deps, out_specs, marked=marked)
+        == run_key[:16]
+    )
+
+
+@st.composite
+def _stage_artifacts(
+    draw: st.DrawFn,
+) -> tuple[list[ArtifactRef], dict[ArtifactIdentity, HashInfo], list[ArtifactRef]]:
+    """A stage's dependencies, their hashes and its outputs, as the registry builds them. One
+    dependency per producer, as ``core_properties._dep_entries`` draws them."""
+    dep_identities = draw(
+        st.lists(core_properties._identities, max_size=4, unique_by=lambda i: i.producer)
+    )
+    dep_hashes: dict[ArtifactIdentity, HashInfo] = {
+        identity: FileHash(hash=draw(core_properties._hashes)) for identity in dep_identities
+    }
+    deps = [
+        ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=ArtifactTag.DATA)
+        for identity in dep_identities
+    ]
+    outs = [
+        ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=tag)
+        for identity, tag in draw(
+            st.lists(
+                st.tuples(core_properties._identities, st.sampled_from(ArtifactTag)),
+                max_size=3,
+                unique_by=lambda pair: pair[0],
+            )
+        )
+    ]
+    return deps, dep_hashes, outs
+
+
+@core_properties._SETTINGS
+@hypothesis.given(
+    st.dictionaries(st.text(min_size=1), core_properties._hashes, max_size=4),
+    st.dictionaries(st.text(min_size=1), core_properties._param_values, max_size=4),
+    _stage_artifacts(),
+    st.booleans(),
+)
+def test_the_stage_input_hash_is_the_first_16_characters_of_the_stage_run_key(
+    manifest: dict[str, str],
+    params: dict[str, object],
+    artifacts: tuple[list[ArtifactRef], dict[ArtifactIdentity, HashInfo], list[ArtifactRef]],
+    marked: bool,
+) -> None:
+    """``stage_run_key`` is to ``stage_input_hash`` what ``compute_run_key`` is to
+    ``compute_input_hash``: 64 lower-case hex characters whose first 16 are the stage's local
+    run-cache key."""
+    deps, dep_hashes, outs = artifacts
+
+    run_key = run_history.stage_run_key(manifest, params, deps, dep_hashes, outs, marked=marked)
+
+    assert _RUN_KEY.fullmatch(run_key), run_key
+    assert (
+        run_history.stage_input_hash(manifest, params, deps, dep_hashes, outs, marked=marked)
+        == run_key[:16]
+    )
 
 
 def test_serialize_deserialize_run_manifest() -> None:

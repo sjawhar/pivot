@@ -1,0 +1,18 @@
+schema_version: 3
+code_manifest:
+  out:fmt/plan:loader:pivot.loaders.Text:empty: f346543fc28fb29c
+  out:fmt/plan:loader:pivot.loaders.Text:load: 69b78870ffe7932d
+  out:fmt/plan:loader:pivot.loaders.Text:save: 952962a56fe6457b
+  out:fmt/plan:tag: directory
+  self:plan: 90eccea7d9b4d550
+params: {}
+deps: []
+outs: []
+records:
+  deps: []
+  outs:
+  - key: null
+    listing: 4a42136d787f2300
+    path: data/fmt/plan
+    size: 4
+    nfiles: 2
