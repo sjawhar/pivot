@@ -1691,14 +1691,17 @@ _TABLE_LOADER_METHOD_HASHES = {
     ("DataFrameJSONL", "load"): "4d2daa642e240c51",
     ("DataFrameJSONL", "save"): "2ca617eabaa0b088",
     ("DataFrameJSONL", "empty"): "964f948471ad38ca",
+    ("YAML", "load"): "4a31bd3a307ad2f0",
+    ("YAML", "save"): "c6f24c0f671b1819",
+    ("YAML", "empty"): "a66d45b00a1a3a57",
 }
 
 
 @pytest.mark.usefixtures("set_project_root")
 @pytest.mark.parametrize(("loader", "method"), sorted(_TABLE_LOADER_METHOD_HASHES))
 def test_the_table_loaders_keep_the_method_hashes_locks_record(loader: str, method: str) -> None:
-    """The CSV and DataFrame loaders' `load`, `save` and `empty` keep the hashes a project's
-    locks record, so the locks stay valid."""
+    """The loaders whose methods read pandas or numpy (CSV, DataFrameJSONL and YAML) keep the
+    `load`, `save` and `empty` hashes a project's locks record, so the locks stay valid."""
     function = getattr(getattr(loaders, loader), method)
 
     assert fingerprint.hash_function_ast(function) == _TABLE_LOADER_METHOD_HASHES[loader, method]
