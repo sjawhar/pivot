@@ -330,6 +330,105 @@ def test_stage_params_a_src_package_builds_in_a_function_run_in_the_worker(
     )
 
 
+# A base whose dictionary holds its own subclass (an `__init_subclass__` registry): the worker
+# rebuilds the subclass on the base's empty skeleton, so the base cannot give the inherited
+# validator yet.
+_SUBCLASS_REGISTRY = """\
+from typing import ClassVar
+
+import pydantic
+
+from pivot import Pipeline, StageParams, stage
+
+
+class Base(StageParams):
+    kinds: ClassVar[dict[str, type]] = {}
+    rate: float = 2.0
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        Base.kinds[cls.__name__] = cls
+
+    @pydantic.field_validator("rate")
+    @classmethod
+    def _positive(cls, v: float) -> float:
+        return round(v, 1)
+
+
+class Fast(Base):
+    pass
+
+
+@stage
+def compute(params: Fast) -> str:
+    return str(params.rate)
+
+
+with Pipeline("demo") as pipeline:
+    compute(params=Fast())
+"""
+
+# A validator function named like a method a library base defines (`BaseModel.validate`),
+# attached under another name: the class's own dictionary binds it, not the base.
+_VALIDATOR_NAMED_LIKE_A_BASE_METHOD = """\
+import pydantic
+
+from pivot import Pipeline, StageParams, stage
+
+
+def validate(cls: type, v: float) -> float:
+    return round(v, 1)
+
+
+class P(StageParams):
+    rate: float = 2.0
+
+    _check = pydantic.field_validator("rate")(validate)
+
+
+@stage
+def compute(params: P) -> str:
+    return str(params.rate)
+
+
+with Pipeline("demo") as pipeline:
+    compute(params=P())
+"""
+
+
+@pytest.mark.parametrize(
+    ("files", "written"),
+    [
+        pytest.param(
+            {"pipeline.py": _SUBCLASS_REGISTRY}, "2.0", id="base-registers-its-subclasses"
+        ),
+        pytest.param(
+            {
+                "pipeline.py": _VALIDATOR_NAMED_LIKE_A_BASE_METHOD,
+                "params.yaml": "demo/compute:\n  rate: 3.04\n",
+            },
+            "3.0",
+            id="validator-named-like-a-base-method",
+        ),
+    ],
+)
+def test_a_validator_a_base_also_names_runs_in_the_worker(
+    tmp_path: pathlib.Path, files: dict[str, str], written: str
+) -> None:
+    """A classmethod validator that the class inherits from a base sent by value, or that its own
+    dictionary binds under a name a library base also defines, reaches the worker bound to the
+    class."""
+    root, home = helpers.git_project(tmp_path)
+    for rel_path, text in files.items():
+        (root / rel_path).write_text(text)
+
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+
+    assert (root / "data" / "demo" / "compute.txt").read_text() == written, (
+        "the worker should run the class's validator"
+    )
+
+
 # Classes `executor.core._sent_by_value` judges, each made as a stage's code could make it.
 class _ModuleLevel:
     pass
