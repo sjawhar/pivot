@@ -223,13 +223,19 @@ def test_d3_commit_after_a_flagged_committing_repro_is_described(tmp_path: pathl
         )
 
 
+# The stage's code edited so its static fingerprint changes; the output is then 14.
+_RUNTIME_IMPORT_EDITED = _RUNTIME_IMPORT.replace(
+    "len(text.splitlines())", "len(text.splitlines()) + 10"
+)
+
+
 def _lock_path(project: pathlib.Path) -> pathlib.Path:
     return project / ".pivot" / "stages" / "t" / "count.lock"
 
 
 def _place_output_by_hand(project: pathlib.Path, text: str) -> None:
     output = project / "data" / "t" / "count.yaml"
-    output.unlink()  # the committed output links to a read-only cache object
+    output.unlink()  # a committed output links to a read-only cache object
     output.write_text(text)
 
 
@@ -247,8 +253,7 @@ def test_d3_hand_commit_after_a_code_edit_over_a_flagged_lock_is_refused(
     assert flagged.returncode == 0, flagged.stdout + flagged.stderr
     assert _UNCOVERED in _flat(flagged)
     lock_before = _lock_path(project).read_bytes()
-    edited_code = _RUNTIME_IMPORT.replace("len(text.splitlines())", "len(text.splitlines()) + 10")
-    (project / "pipeline.py").write_text(edited_code)
+    (project / "pipeline.py").write_text(_RUNTIME_IMPORT_EDITED)
     _place_output_by_hand(project, "v: 14\n")
 
     named = helpers.run_pivot(project, home, "commit", "t/count")
@@ -285,6 +290,56 @@ def test_d3_hand_commit_over_a_flagged_lock_of_the_same_code_keeps_the_mark(
     edited = helpers.run_pivot(project, home, "repro", "--json")
     assert '"stage": "t/count", "status": "ran"' in edited.stdout, edited.stdout
     assert yaml.safe_load(_output(project))["v"] == 103
+
+
+def test_d3_hand_commit_after_a_flagged_no_commit_run_keeps_its_mark(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A flagged `repro --no-commit` writes no lock; its record holds the mark. Outputs edited by
+    hand since are not that run's, but the run's code is the code on disk now, so the commit keeps
+    the record's mark, and an edit to the imported module reruns the stage."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT})
+    flagged = helpers.run_pivot(project, home, "repro", "--no-commit")
+    assert flagged.returncode == 0, flagged.stdout + flagged.stderr
+    assert _UNCOVERED in _flat(flagged)
+    assert not _lock_path(project).exists()
+    _place_output_by_hand(project, "v: 0\n")
+
+    committed = helpers.run_pivot(project, home, "commit")
+
+    assert committed.returncode == 0, committed.stdout + committed.stderr
+    assert "uncovered-import:helpers" in _lock_path(project).read_text()
+    _edit_lib(project)
+    edited = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in edited.stdout, edited.stdout
+    assert yaml.safe_load(_output(project))["v"] == 103
+
+
+def test_d3_hand_commit_after_a_code_edit_over_a_flagged_no_commit_run_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The record of a flagged `repro --no-commit` holds the only mark, set for code since edited:
+    the commit of outputs placed by hand has no mark to record, so it refuses the stage, naming it,
+    and writes no lock; `pivot repro` then runs it."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT})
+    flagged = helpers.run_pivot(project, home, "repro", "--no-commit")
+    assert flagged.returncode == 0, flagged.stdout + flagged.stderr
+    assert _UNCOVERED in _flat(flagged)
+    (project / "pipeline.py").write_text(_RUNTIME_IMPORT_EDITED)
+    _place_output_by_hand(project, "v: 14\n")
+
+    committed = helpers.run_pivot(project, home, "commit")
+
+    assert committed.returncode == 1, committed.stdout + committed.stderr
+    message = _flat(committed)
+    assert "Stage 't/count': its code changed since the run its --no-commit record" in message
+    assert "would drop that mark; run it again — skipping" in message, message
+    assert not _lock_path(project).exists()
+    rerun = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in rerun.stdout, rerun.stdout
+    assert yaml.safe_load(_output(project))["v"] == 14
 
 
 # D4 -------------------------------------------------------------------------------------------

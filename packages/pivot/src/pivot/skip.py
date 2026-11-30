@@ -63,13 +63,13 @@ def carry_rerun_marks(previous: dict[str, str] | None, manifest: dict[str, str])
     with its own marks), plus `previous`'s rerun marks when the static code is the same on both
     sides.
 
-    A mark records that the run which produced these outputs executed code its fingerprint does
-    not describe. Committing those same outputs keeps the record, so the stage still reruns.
-    Marks set for other static code are not carried: they describe a run of that code. `manifest`
-    then stands alone, which is sound only when it carries its own marks, as a lock's manifest
-    does. The fingerprint never sees an uncovered import, so the "trust me" commit refuses a stage
-    whose marked lock is of other static code instead of recording the bare fingerprint
-    (`executor.commit`).
+    A mark records that a run of that static code executed code its fingerprint does not
+    describe, so the code still needs it. Committing outputs of the same static code keeps it, so
+    the stage still reruns. Marks set for other static code are not carried: they describe a run
+    of that code. `manifest` then stands alone, which is sound only when it carries its own marks,
+    as a lock's manifest does. The fingerprint never sees an uncovered import, so the "trust me"
+    commit refuses a stage whose marked lock or `--no-commit` record is of other static code
+    instead of recording the bare fingerprint (`executor.commit`).
     """
     if previous is None:
         return manifest

@@ -169,8 +169,9 @@ and a thread native code starts outside `_thread`:
   Cython's `_cython_3_3_0`): it has no source to fingerprint;
 - `pivot repro --no-commit` followed by `pivot commit` of outputs edited by
   hand after that run: `pivot commit` records them against the static
-  fingerprint, the "trust me" path, with the lock's mark when the lock is of
-  the same code (and refuses the stage over a marked lock of other code).
+  fingerprint, the "trust me" path, with the lock's or the run's mark when it
+  was set for the same code (and refuses the stage over a mark set for other
+  code).
   Outputs the run wrote, unchanged since, are recorded with the manifest the
   run recorded, the mark included, or refused when an input or a param of that
   run changed since (or the run recorded no inputs), unless the stage's lock
@@ -496,9 +497,9 @@ loaded or edited code reruns on the next run, as it would without
 `--no-commit`; when an input or a param changed since that run (and the stage's
 lock does not already record those outputs with the current inputs), it refuses
 the stage instead. Outputs edited by hand since that run are recorded against
-the code on disk now, the "trust me" path, unless the stage's lock carries a
-mark and its code changed since: then `pivot commit` refuses the stage, naming
-it; run it instead.
+the code on disk now, the "trust me" path, with the run's mark, or the lock's,
+when it was set for that code; when the code changed since the run that set a
+mark, `pivot commit` refuses the stage, naming it: run it instead.
 
 ### Same Module in the Worker
 
