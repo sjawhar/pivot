@@ -555,7 +555,9 @@ outputs are written, so a stage that reads its own output path sees the last
 run's file. Read a previous output through `pipeline.previous()` on an
 `incremental` output instead. If a check in step 1 or a writer in step 2 fails
 (a value its format cannot encode, a returned path that does not exist), the
-stage fails and the previous outputs, cache and lock stay as they were.
+stage fails and the previous outputs, cache and lock stay as they were. A file
+or directory the stage returned as a `pathlib.Path` output is moved back where
+the stage left it.
 
 ---
 

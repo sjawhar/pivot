@@ -2421,30 +2421,37 @@ def test_tracked_file_that_lands_after_the_old_output_is_removed_is_refused(
     ]
 
 
+@dataclasses.dataclass(frozen=True)
+class _WritesUnremovable(loaders.Writer[object]):
+    """A writer that leaves a directory at its path holding one its owner cannot read."""
+
+    @override
+    def save(self, data: object, path: pathlib.Path) -> None:
+        (path / "locked").mkdir(parents=True)
+        (path / "locked" / "weights.bin").write_text(str(data))
+        (path / "locked").chmod(0)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root removes a directory it cannot read")
 def test_staged_output_pivot_cannot_remove_never_hides_the_writer_error(
     tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """When a sibling's writer fails and a staged output cannot be removed (a returned directory
-    holding one Pivot cannot read), the writer's error is the stage's error, every other staged
-    output is still removed, and a warning names the one left."""
+    """When a sibling's writer fails and a staged output cannot be removed (a directory holding
+    one Pivot cannot read), the writer's error is the stage's error, every other staged output is
+    still removed, and a warning names the one left."""
     project_root = tmp_path / "project"
     project_root.mkdir()
     store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
-    model = _ref(_STAGE, "model", loader=loaders.PathOnly())
+    model = _ref(_STAGE, "model", loader=_WritesUnremovable())
     metrics = _ref(_STAGE, "metrics", loader=loaders.JSON[object]())
     last = _ref(_STAGE, "last")
-    returned = tmp_path / "scratch" / "model"
-    (returned / "locked").mkdir(parents=True)
-    (returned / "locked" / "weights.bin").write_text("weights")
-    (returned / "locked").chmod(0)
 
     with (
         caplog.at_level(logging.WARNING, logger=worker.logger.name),
         pytest.raises(TypeError, match="not JSON serializable"),
     ):
         worker._write_outputs_with_store(
-            {model: returned, last: "last", metrics: {1, 2}}, store, project_root
+            {model: "weights", last: "last", metrics: {1, 2}}, store, project_root
         )
 
     staged_model = f".pivot-staged.{store.resolve_display_path(model).name}"
@@ -2452,6 +2459,44 @@ def test_staged_output_pivot_cannot_remove_never_hides_the_writer_error(
     assert sorted(path.name for path in output_dir.iterdir()) == [staged_model]
     assert [record.levelno for record in caplog.records] == [logging.WARNING]
     assert staged_model in caplog.records[0].getMessage()
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "directory-output-member"])
+def test_writer_failure_gives_a_returned_path_back_where_the_stage_left_it(
+    tmp_path: pathlib.Path, kind: str
+) -> None:
+    """A PathOnly output (or a directory output's PathOnly member) is moved beside its path
+    before a later sibling's writer fails (a metric JSON cannot encode). The failed stage leaves
+    the file or directory it returned where it left it, with its content, as a stage that raises
+    does: a failed write never deletes what the stage made, and nothing is left staged in the
+    project."""
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
+    metrics = _ref(_STAGE, "metrics", loader=loaders.JSON[object]())
+    returned = tmp_path / "scratch" / "model"
+    returned.parent.mkdir()
+    if kind == "directory":
+        (returned / "sub").mkdir(parents=True)
+        (returned / "sub" / "weights.bin").write_text("weights")
+    else:
+        returned.write_text("weights")
+    if kind == "directory-output-member":
+        model = _ref(_STAGE, "model", tag=types.ArtifactTag.DIRECTORY, loader=loaders.PathOnly())
+        value: object = {"weights.bin": returned}
+    else:
+        model = _ref(_STAGE, "model", loader=loaders.PathOnly())
+        value = returned
+    before = _helper_files_under(returned.parent)
+
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        worker._write_outputs_with_store(
+            {model: value, metrics: {"acc": {0.9}}}, store, project_root
+        )
+
+    assert _helper_files_under(returned.parent) == before
+    output_dir = store.resolve_display_path(model).parent
+    assert not output_dir.exists() or list(output_dir.iterdir()) == []
 
 
 def test_pvt_files_inside_a_returned_directory_named_like_a_pvt_are_recorded(

@@ -25,6 +25,7 @@ import os
 import pathlib
 import queue
 import random
+import shutil
 import signal
 import sys
 import threading
@@ -2296,18 +2297,35 @@ def _write_outputs_with_store(
             )
             del staged[ref]
     finally:
-        # A staged output Pivot cannot remove is named; the stage fails with its own error
+        # What a failed write staged goes: a path the stage returned back where the stage left
+        # it, the rest removed. One Pivot cannot move back or remove is named and kept; the stage
+        # fails with its own error
         for ref, staged_path in staged.items():
             try:
+                _give_back_returned_paths(ref, checked[ref], staged_path)
                 cache.remove_output(staged_path)
             except OSError as error:
                 logger.warning(
-                    "Could not remove %s, written for stage '%s' before it failed: %s",
+                    "Could not clean up %s, written for stage '%s' before it failed: %s",
                     staged_path,
                     ref.identity.producer,
                     error,
                 )
     return WrittenOutputs(paths=paths, pvt_members=written)
+
+
+def _give_back_returned_paths(
+    ref: types.ArtifactRef, value: Any, staged_path: pathlib.Path
+) -> None:
+    """Move each path a ``PathOnly`` output's writer moved into ``staged_path`` back where the
+    stage returned it from, so a failed write never deletes what the stage made."""
+    if not isinstance(ref.format, loaders.PathOnly):
+        return
+    for path, returned in _output_entries(ref, value, staged_path):
+        if (path.exists() or path.is_symlink()) and not (
+            returned.exists() or returned.is_symlink()
+        ):
+            shutil.move(path, returned)
 
 
 def _staging_path(
