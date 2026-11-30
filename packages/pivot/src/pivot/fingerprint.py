@@ -2883,7 +2883,7 @@ def _method_function(method: Callable[..., Any]) -> Callable[..., Any]:
     return cast("Callable[..., Any]", getattr(method, "__func__", method))
 
 
-def get_loader_fingerprint(loader: "loaders.Writer[Any] | loaders.Reader[Any]") -> dict[str, str]:
+def get_loader_fingerprint(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> dict[str, str]:
     """Generate fingerprint manifest for a loader instance.
 
     Handles Reader, Writer, and Loader (which inherits from both) instances.
@@ -3002,7 +3002,7 @@ def _loader_config_forms(loader: Any) -> list[tuple[str, "_Form"]]:
 
 
 def merge_loader_fingerprint(
-    manifest: dict[str, str], prefix: str, loader: "loaders.Writer[Any] | loaders.Reader[Any]"
+    manifest: dict[str, str], prefix: str, loader: loaders.Writer[Any] | loaders.Reader[Any]
 ) -> None:
     """Add `loader`'s manifest (`get_loader_fingerprint`) to a stage's `manifest`: each entry
     under `prefix` (`dep:<parameter>:`, `out:<output>:`), but the `byname:` and `submodule:`
@@ -3037,7 +3037,7 @@ def _is_user_class(cls: type[Any]) -> bool:
     return module is not None and is_user_code(module)
 
 
-def loader_config_text(loader: "loaders.Writer[Any] | loaders.Reader[Any]") -> str:
+def loader_config_text(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> str:
     """Return a loader's dataclass field values as `name=<form text>` (`_form`), comma-joined.
 
     This is the text hashed as `loader:<module>.<qualname>:config`. It does not depend on

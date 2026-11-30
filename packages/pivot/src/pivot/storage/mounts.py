@@ -2,11 +2,7 @@
 watch on the table.
 
 The file-hash identity index and the .pvt walk memo both rely on a filesystem keeping a live
-file's ``(st_dev, st_ino)`` unique. They must make the same decision from one mount table, which
-``read_mounts`` reads once per process and again only after the watch reports a change
-(``mount_generation``). The project register (``naming`` writes it, ``gc`` collects it) reads
-`/proc/self/mounts` for the mount points it records and checks (``read_mount_table``), and the
-naming memos key on the same watch.
+file's ``(st_dev, st_ino)`` unique. They must make the same decision from one mount table.
 """
 
 from __future__ import annotations
@@ -48,13 +44,11 @@ def read_mounts() -> Mounts:
     """The allowlist from this process's mount table; without the file (not Linux) no device is
     allowed.
 
-    Every state database a command opens asks for it on its first identity lookup, and `pivot
-    status` opens one per stage, while a read costs the kernel a pass over every mount. So the
-    table is read once per process and again only after the process's watch reports a mount or
-    an unmount (``mount_generation``); where there is no watch it is read at every call. A
+    The table is read once per process and again only after the process's watch reports a mount
+    or an unmount (``mount_generation``); where there is no watch it is read at every call. A
     superblock reconfiguration through ``fsconfig(2)`` (``FSCONFIG_CMD_RECONFIGURE``) is not a
     mount event, so the memo misses it; the one allowlist input it can change is tmpfs
-    ``inode64``. Callers serialize on one mutex, so concurrent first lookups read the table once.
+    ``inode64``.
     """
     memo = _MOUNTS_MEMO
     with memo.lock:

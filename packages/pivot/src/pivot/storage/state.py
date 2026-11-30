@@ -675,11 +675,7 @@ class StateDB:
         return results
 
     def _identity_allowed(self, device: int, path: pathlib.Path) -> bool:
-        """Whether a file on ``device`` may be looked up by identity.
-
-        Each device is decided once per StateDB, from the mount table the process read
-        (``mounts.read_mounts``), so a lookup costs one dict read.
-        """
+        """Whether a file on ``device`` may be looked up by identity."""
         allowed = self._identity_devices.get(device)
         if allowed is None:
             allowed = self._identity_devices[device] = mounts.device_allowed(

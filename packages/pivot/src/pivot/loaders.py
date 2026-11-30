@@ -53,8 +53,6 @@ if not TYPE_CHECKING:
     numpy = _ImportedAtFirstRead("numpy")
     pandas = _ImportedAtFirstRead("pandas")
 
-# The public names, so `from pivot.loaders import *` binds no `pandas` or `numpy` placeholder in
-# the importing module: a stage that read one would be refused as a captured instance.
 __all__ = [
     "CSV",
     "JSON",
