@@ -1,6 +1,22 @@
+import pickle
+from collections.abc import Callable
 from types import ModuleType
+from typing import override
 
 from _typeshed import SupportsWrite
+
+__version__: str
+
+class Pickler(pickle.Pickler):
+    def __init__(
+        self,
+        file: SupportsWrite[bytes],
+        protocol: int | None = None,
+        buffer_callback: Callable[[pickle.PickleBuffer], object] | None = None,
+    ) -> None: ...
+    # cloudpickle defines it as a method, where typeshed's ``pickle.Pickler`` has an attribute.
+    @override
+    def reducer_override(self, obj: object) -> object: ...  # pyright: ignore[reportIncompatibleMethodOverride] - see above
 
 def dump(obj: object, file: SupportsWrite[bytes], protocol: int | None = None) -> None: ...
 def dumps(obj: object, protocol: int | None = None) -> bytes: ...
