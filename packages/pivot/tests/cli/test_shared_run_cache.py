@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import pathlib
 import re
 import uuid
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
@@ -32,6 +31,7 @@ from pivot.storage import cache, lock, state
 from tests import helpers
 
 if TYPE_CHECKING:
+    import pathlib
     import subprocess
     from collections.abc import Callable, Iterable, Mapping
 
@@ -47,7 +47,7 @@ def _pipeline(log: pathlib.Path, gate: pathlib.Path | None = None) -> str:
     """A pipeline of three stages, p/first -> p/second -> p/third, over the input in.txt. Each
     stage appends its name to ``log``, a path outside every clone, so every clone of one commit
     logs there. With ``gate``, each stage, once it has logged, waits until ``gate`` exists."""
-    return f'''\
+    return f"""\
 import os
 import time
 
@@ -85,7 +85,7 @@ def third(second: str) -> str:
 
 with Pipeline("p") as pipeline:
     third(second(first(pipeline.input("in.txt", t=str))))
-'''
+"""
 
 
 def _ran(log: pathlib.Path) -> list[str]:
@@ -169,9 +169,7 @@ def _remote_for(request: pytest.FixtureRequest, kind: str) -> _Remote:
         return _s3_bucket(request.getfixturevalue("moto_services")["s3"]).remote
     server: str = request.getfixturevalue("fake_gcs_server")
     name: str = request.getfixturevalue("gcs_bucket")
-    return _Remote(
-        f"gs://{name}/cache", {"STORAGE_EMULATOR_HOST": server}, "STORAGE_EMULATOR_HOST"
-    )
+    return _Remote(f"gs://{name}/cache", {"STORAGE_EMULATOR_HOST": server}, "STORAGE_EMULATOR_HOST")
 
 
 @pytest.fixture(params=["s3", "gcs"])
@@ -662,7 +660,7 @@ def test_a_local_restore_from_a_local_row_is_as_today(tmp_path: pathlib.Path) ->
         assert current[f"{stage}:{input_hash}"]["run_id"] == restoring["run_id"], stage
 
 
-_FLAGGED_PIPELINE = '''\
+_FLAGGED_PIPELINE = """\
 import os
 
 from pivot import Pipeline, stage
@@ -680,7 +678,7 @@ def first(text: str) -> str:
 
 with Pipeline("p") as pipeline:
     first(pipeline.input("in.txt", t=str))
-'''
+"""
 
 
 def test_a_flagged_run_deletes_a_remote_row_at_its_key(
