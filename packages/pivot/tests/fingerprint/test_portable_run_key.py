@@ -255,3 +255,89 @@ def test_pivot_list_refuses_a_code_deps_entry_outside_the_project_root(
     assert listed.returncode != 0, output
     assert "../shared/helper.py" in output, output
     assert str(project) in output, output
+
+
+_INSIDE_DOTDOT_PIPELINE = """\
+import os
+
+from pivot import Pipeline, no_fingerprint, stage
+
+
+@no_fingerprint(code_deps=["sub/../inside.py"])
+@stage
+def rel_dotdot(text: str) -> str:
+    return text
+
+
+@no_fingerprint(code_deps=[os.path.join(os.path.dirname(__file__), "sub", "..", "inside.py")])
+@stage
+def abs_dotdot(text: str) -> str:
+    return text
+
+
+with Pipeline("q") as pipeline:
+    text = pipeline.input("in.txt")
+    rel_dotdot(text)
+    abs_dotdot(text)
+"""
+
+
+def test_a_code_deps_entry_inside_the_project_root_spelled_with_dotdot_is_kept(
+    tmp_path: pathlib.Path,
+) -> None:
+    """``sub/../inside.py``, relative or joined to ``__file__``'s directory, names a file inside
+    the project (``sub`` is a real directory). Pivot 0.11.6 records it as ``file:inside.py``, a
+    lock with no absolute path, so it is not outside the project root: every command loads the
+    pipeline and the lock keeps the key 0.11.6 wrote."""
+    home = tmp_path / "home"
+    project = tmp_path / "proj"
+    (project / "data" / "raw").mkdir(parents=True)
+    (project / "sub").mkdir()
+    (project / "inside.py").write_text("# inside helper\n")
+    (project / "pipeline.py").write_text(_INSIDE_DOTDOT_PIPELINE)
+    (project / "data" / "raw" / "in.txt").write_text("alpha\n")
+    helpers.ok(helpers.run_cli(project, home, "git", "init", "-q"))
+    helpers.ok(helpers.run_pivot(project, home, "init"))
+
+    helpers.ok(helpers.run_pivot(project, home, "list"))
+    helpers.ok(helpers.run_pivot(project, home, "repro"))
+
+    manifests = _manifests(project)
+    for stage_name in ("rel_dotdot", "abs_dotdot"):
+        files = sorted(key for key in manifests[stage_name] if key.startswith("file:"))
+        assert files == ["file:inside.py", "file:pipeline.py"], (stage_name, files)
+
+
+_LINK_DOTDOT_PIPELINE = """\
+from pivot import Pipeline, no_fingerprint, stage
+
+
+@no_fingerprint(code_deps=["linked/../helper.py"])
+@stage
+def link_dotdot(text: str) -> str:
+    return text
+
+
+with Pipeline("q") as pipeline:
+    link_dotdot(pipeline.input("in.txt"))
+"""
+
+
+def test_a_code_deps_entry_with_dotdot_after_a_link_is_placed_where_the_kernel_resolves_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``linked/../helper.py``, where ``linked`` is a link to a directory outside the project,
+    reads the ``helper.py`` beside that directory, though ``normpath`` makes it the project's own
+    ``helper.py``: it is outside, so no key names the project's file while the other is hashed."""
+    (tmp_path / "shared" / "deep").mkdir(parents=True)
+    (tmp_path / "shared" / "helper.py").write_text("# shared helper\n")
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "helper.py").write_text("# inside helper\n")
+    (root / "linked").symlink_to(tmp_path / "shared" / "deep")
+
+    with pytest.raises(discovery.DiscoveryError) as refused:
+        helpers.discover_project(tmp_path, monkeypatch, {}, _LINK_DOTDOT_PIPELINE)
+
+    message = str(refused.value)
+    assert "'linked/../helper.py' is outside the project root" in message, message

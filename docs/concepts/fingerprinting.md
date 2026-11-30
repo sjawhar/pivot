@@ -623,7 +623,10 @@ or an absolute path elsewhere, is refused when the pipeline is composed, so
 installed library, drop `@no_fingerprint` so Pivot records the library by its
 distribution. An entry inside the project may be spelled absolutely, and one
 spelled through a link inside the project (`linked/helper.py`) is recorded as
-it is spelled and read where the link leads.
+it is spelled and read where the link leads. A `..` in an entry is resolved as
+the system resolves it, through any link before it: `sub/../inside.py` is
+recorded as `inside.py`, and `linked/../helper.py`, where `linked` leads
+outside the project, is refused.
 
 **Use sparingly.** File-level hashing is less precise: any change anywhere
 in the file triggers a re-run.

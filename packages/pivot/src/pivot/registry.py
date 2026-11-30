@@ -677,9 +677,11 @@ def code_files(
     A file outside ``root`` is refused: its key would hold an absolute path, which differs for
     the same project at another path, so a shared run cache would never serve the stage there.
     Containment is by the entry's spelling (``project.relative_within``): a link inside the
-    project is recorded as it is spelled, and an entry holding ``..`` is outside. Compose calls
-    this where the stage is declared, so every command that loads the pipeline refuses such an
-    entry, and the fingerprint records the keys it returns.
+    project is recorded as it is spelled. A ``..`` is placed where the kernel resolves it, which
+    is not where ``normpath`` puts it after a link (``linked/../x``), so the directory that holds
+    a file spelled with one is resolved first: ``sub/../inside.py`` is ``inside.py``. Compose
+    calls this where the stage is declared, so every command that loads the pipeline refuses such
+    an entry, and the fingerprint records the keys it returns.
     """
     source = pathlib.Path(inspect.getfile(fingerprint.unwrap(func)))
     files = [
@@ -701,6 +703,9 @@ def code_files(
 def _code_file(path: pathlib.Path, declared: str, root: pathlib.Path, subject: str) -> CodeFile:
     """``path``'s ``CodeFile``, or a refusal reading ``<subject> is outside ...`` when it lies
     outside ``root``."""
+    if ".." in path.parts:
+        # Where the file is read, so the key names the file that is hashed.
+        path = path.parent.resolve() / path.name
     relative = project.relative_within(path, root)
     if relative is None:
         raise exceptions.StageDefinitionError(
