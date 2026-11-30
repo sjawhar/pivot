@@ -97,7 +97,15 @@ cannot match; `pivot status --explain` and `pivot repro --dry-run --explain`
 show the stage as stale with that reason, and `pivot verify` reports it as
 failed with that reason until it reruns without an uncovered import.
 `pivot commit` keeps that mark when it
-records the same outputs, so the stage still reruns. A user class reached only
+records outputs against the code it was set for, so the stage still reruns.
+After an edit to the stage's code, a `pivot commit` that records outputs
+against the code on disk now (placed by hand, or the run's own outputs)
+refuses the stage, naming it, and records nothing for it, unless a lock or a
+`--no-commit` record of the code now on the inputs now speaks for it, or the
+commit already carries an uncovered-import or unreadable-source mark: the mark
+was set for the old code and the fingerprint never sees the import, so there is
+no mark to record;
+run the stage instead. A user class reached only
 through a loaded input (an object in a `loaders.Pickle()` input whose class the
 stage never names) counts as a module the stage imported; name the class in the
 parameter's annotation (`Annotated[Box, loaders.Pickle()]`) to cover it. To
@@ -165,12 +173,16 @@ and a thread native code starts outside `_thread`:
   Cython's `_cython_3_3_0`): it has no source to fingerprint;
 - `pivot repro --no-commit` followed by `pivot commit` of outputs edited by
   hand after that run: `pivot commit` records them against the static
-  fingerprint, the "trust me" path. Outputs the run wrote, unchanged since, are
-  recorded with the manifest the run recorded, the mark included, or refused
-  when an input or a param of that run changed since (or the run recorded no
-  inputs), unless the stage's lock already records those outputs with the
-  current inputs: then the lock's code is kept, with the run's mark when it is
-  the same code;
+  fingerprint, the "trust me" path, with the lock's or the run's mark when it
+  was set for the same code (and refuses the stage over an uncovered-import or
+  unreadable-source mark set for other code, unless the lock or the record is
+  of the code and the inputs on disk now, then that one decides, or the commit
+  already carries such a mark).
+  Outputs the run wrote, unchanged since, are recorded with the manifest the
+  run recorded, the mark included, or refused when an input or a param of that
+  run changed since (or the run recorded no inputs), unless the stage's lock
+  already records those outputs with the current inputs: then the lock's code
+  is kept, with the run's mark when it is the same code;
 - a result cached by an earlier Pivot version: if its static fingerprint is
   unchanged, it may be reused, from its lock, which Pivot reads as it is, or
   from its run-cache entry, which Pivot finds under the key that version filed
@@ -448,13 +460,18 @@ cannot trust the code of user module '…'"), naming the loader (the real one,
 when an import hook wraps it), and what to do: import the module without that
 loader, or accept that the stage reruns on every run. After a run that used
 such a module, Pivot never reports the stage as cached, unless you `pivot
-commit` outputs that no run recorded while the stage's lock carries no mark; a
-lock written before the loader was installed, or by an earlier Pivot, can
-still be reported cached until a run uses the module. Each rerun runs whatever
-that loader runs: if the loader runs old bytecode, the output is still the old
-code's. Pivot stops claiming the result is fresh; it cannot make your loader
-run the current code. A loader with only the old `load_module` method still
-imports as it does without Pivot, and its module is treated the same way.
+commit` outputs that no run recorded while neither the stage's lock nor its
+`--no-commit` record holds the mark (a later run of other code replaced it, for
+example). Such a commit keeps the mark the lock or the record holds for the
+code on disk now, and refuses the stage when the mark was set for code edited
+since, no lock or record of the code and the inputs now speaks for it, and the
+commit carries no such mark. A lock written
+before the loader was installed, or by an earlier Pivot, can still be reported
+cached until a run uses the module. Each rerun runs whatever that loader runs:
+if the loader runs old bytecode, the output is still the old code's. Pivot
+stops claiming the result is fresh; it cannot make your loader run the current
+code. A loader with only the old `load_module` method still imports as it does
+without Pivot, and its module is treated the same way.
 
 A module imported before Pivot starts, by `sitecustomize` or a `.pth` import
 line (in the `pivot` process and in every worker), was loaded before Pivot
@@ -491,7 +508,16 @@ loaded or edited code reruns on the next run, as it would without
 `--no-commit`; when an input or a param changed since that run (and the stage's
 lock does not already record those outputs with the current inputs), it refuses
 the stage instead. Outputs edited by hand since that run are recorded against
-the code on disk now, the "trust me" path.
+the code on disk now, the "trust me" path, with the run's mark, or the lock's,
+when it was set for that code: the lock and the record each speak for a run of
+their own code on their own inputs. When neither is of the code and the inputs
+on disk now and one holds a mark, for other code, of a module the fingerprint
+does not cover, or cannot read, and the commit carries no such mark, `pivot
+commit` refuses the stage, naming it: run it instead. A mark that a module
+changed after Pivot loaded it refuses nothing, since a run of the code on disk
+now in a new pivot process records the same fingerprint without it. Over a lock
+of the code now on other inputs, with no mark anywhere, the commit records no
+mark: no run saw the code now on the inputs now.
 
 ### Same Module in the Worker
 

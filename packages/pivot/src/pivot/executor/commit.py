@@ -331,6 +331,64 @@ def _commit_stages(
                     failed.append(stage_name)
                     continue
 
+            # The "trust me" commit records the fingerprint. Only a run's import hook sees an
+            # import the fingerprint does not cover, or a module whose source pivot cannot read,
+            # and which modules a run imports can depend on its inputs. The previous lock and the
+            # --no-commit record each speak for a run of their own static code on their own
+            # inputs: when either is of the code and the inputs now, the commit keeps its marks.
+            # When neither is, and one holds such a mark for other code, nothing can say whether
+            # it applies to the code now, and the bare fingerprint would let an edit to a module
+            # only that run saw serve these outputs as cached. Refuse the stage before the unit
+            # instead: a run decides its marks afresh. A manifest that already carries such a mark
+            # reruns the stage anyway. An `edited-source:` mark alone refuses nothing: it says
+            # only that the run's modules changed after pivot loaded them, and a run in a new
+            # pivot process would record the same fingerprint without it. A lock of the code
+            # now on other inputs, with no mark anywhere, commits unmarked: no run saw the code now
+            # on the inputs now, so there is no mark to keep (a stated limit).
+            lock_manifest = previous_lock["code_manifest"] if previous_lock is not None else None
+            carried = skip.carry_rerun_marks(
+                run_manifest, skip.carry_rerun_marks(lock_manifest, fingerprint)
+            )
+            current_dep_hashes = {key: info["hash"] for key, info in dep_hashes.items()}
+            of_the_code_and_inputs_now = (
+                previous_lock is not None
+                and skip.strip_rerun_marks(previous_lock["code_manifest"]) == fingerprint
+                and skip.params_equal(previous_lock["params"], current_params)
+                and previous_lock["dep_hashes"] == dep_hashes_by_identity
+            ) or (
+                run_manifest is not None
+                and run_inputs is not None
+                and skip.strip_rerun_marks(run_manifest) == fingerprint
+                and run_inputs[0] == current_dep_hashes
+                and skip.params_equal(run_inputs[1], current_params)
+            )
+            if (
+                writer_manifest is None
+                and skip.unseen_code_mark_reason(carried) is None
+                and not of_the_code_and_inputs_now
+            ):
+                refusal: tuple[str, str] | None = None
+                for source, manifest in (
+                    ("its lock records", lock_manifest),
+                    ("its --no-commit record holds", run_manifest),
+                ):
+                    mark_reason = (
+                        None if manifest is None else skip.unseen_code_mark_reason(manifest)
+                    )
+                    if mark_reason is not None:
+                        refusal = (source, mark_reason)
+                        break
+                if refusal is not None:
+                    logger.error(
+                        "Stage '%s': its code changed since the run %s, which marked it to rerun "
+                        + "(%s); committing these outputs would drop that mark; run it again "
+                        + "— skipping",
+                        stage_name,
+                        *refusal,
+                    )
+                    failed.append(stage_name)
+                    continue
+
             # A read by hash names nothing until a lock does: an object the run read (its
             # nocommit: record's, or the previous lock's that a trust-me commit keeps) may have
             # left the cache since. Fetch each again before the unit (no download inside one);
@@ -419,26 +477,23 @@ def _commit_stages(
                 # (or, for a stale record, the previous lock's). Otherwise (no record, or outputs
                 # edited since) record the outputs on disk against the current code, the "trust
                 # me" commit. A run that executed code the fingerprint does not describe marked
-                # its lock; committing the same outputs keeps that mark, so the stage is still not
-                # reusable. The previous lock's `reads` stay only when it records this whole
-                # provenance: the same code, params, dependencies and outputs. A changed input (a
-                # new pin) can leave the outputs' bytes alone while naming other objects, and the
-                # old list would have status check what the old pin named and never what the new
-                # one does; then no reads are recorded, and only a fresh run or a matching
-                # --no-commit record records them.
+                # its lock or its --no-commit record; committing outputs of the same static code
+                # keeps those marks, so the stage is still not reusable. The previous lock's
+                # `reads` stay only when it records this whole provenance: the same code, params,
+                # dependencies and outputs. A changed input (a new pin) can leave the outputs'
+                # bytes alone while naming other objects, and the old list would have status check
+                # what the old pin named and never what the new one does; then no reads are
+                # recorded, and only a fresh run or a matching --no-commit record records them.
                 read_hashes = list[str]()
                 if writer_manifest is not None:
                     code_manifest = writer_manifest
                     read_hashes = writer_reads
                 else:
-                    code_manifest = skip.carry_rerun_marks(
-                        previous_lock["code_manifest"] if previous_lock is not None else None,
-                        fingerprint,
-                    )
+                    code_manifest = carried
                     if (
                         previous_lock is not None
                         and "reads" in previous_lock
-                        and previous_lock["code_manifest"] == code_manifest
+                        and skip.strip_rerun_marks(previous_lock["code_manifest"]) == fingerprint
                         and lock_records_these
                     ):
                         read_hashes = previous_lock["reads"]

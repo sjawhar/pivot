@@ -915,3 +915,54 @@ def test_this_pivot_reads_a_lock_pivot_0_6_3_wrote_and_reruns_nothing(
     assert _helper_completed(proc)["p/plan"][0] == "cached", proc.stdout + proc.stderr
     assert _helper_status(root) == ("cached", "")
     assert (root / _LOCK).read_bytes() == written
+
+
+# `plan` imports a module its fingerprint does not cover only when its pin names two objects.
+_MARKED_BY_PIN_PIPELINE = """\
+import pivot
+from pivot import Pipeline, stage
+
+
+@stage
+def plan(pin: str) -> dict:
+    hashes = pin.split()
+    if len(hashes) > 1:
+        exec("import helpers.lib", {})
+    return {"rows": [pivot.read_by_hash(hashes[0]).read_text().strip()], "n": len(hashes)}
+
+
+with Pipeline("p") as pipeline:
+    plan(pipeline.input("counted.pin", t=str))
+"""
+
+
+def test_a_hand_commit_keeps_the_locks_reads_when_a_left_record_adds_a_mark(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A `--no-commit` run on another pin imports a module the fingerprint does not cover; back on
+    the first pin, a run skips the stage from its lock and leaves that record. `pivot commit` then
+    records the lock's outputs with the record's mark (the same static code), and keeps the
+    objects the lock records its run read, so `pivot gc` still keeps them."""
+    root = _project(tmp_path / "project")
+    (root / "pipeline.py").write_text(_MARKED_BY_PIN_PIPELINE)
+    (root / "helpers").mkdir()
+    (root / "helpers" / "__init__.py").write_text("")
+    (root / "helpers" / "lib.py").write_text("VALUE = 1\n")
+    content_hash = _helper_object(root, "alpha\n")
+    _helper_pin(root, content_hash)
+    _ok(_pivot(root, "repro"))
+    assert _helper_lock_reads(root) == [content_hash]
+    _helper_pin(root, content_hash, "second")
+    flagged = _ok(_pivot(root, "repro", "--no-commit"))
+    assert "its fingerprint does not cover" in " ".join(flagged.split()), flagged
+    _helper_pin(root, content_hash)
+    skipped = _pivot(root, "repro", "--json")
+    _ = _ok(skipped)
+    assert _helper_completed(skipped)["p/plan"][0] == "cached", skipped.stdout
+
+    committed = _ok(_pivot(root, "commit"))
+
+    assert "Committed 1 stage(s)" in committed, committed
+    lock = yaml.safe_load((root / _LOCK).read_text())
+    assert any(key.startswith("uncovered-import:") for key in lock["code_manifest"]), lock
+    assert _helper_lock_reads(root) == [content_hash]

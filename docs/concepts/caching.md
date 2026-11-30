@@ -581,7 +581,11 @@ a param has changed since, `pivot commit` refuses the stage, naming what
 changed, and records nothing for it: run it again. (A stage whose lock already
 records those outputs with the current inputs is committed as it is.) Other
 outputs (edited by hand, or written another way) are recorded against the code
-on disk now.
+on disk now, with a rerun mark (a run imported a module its fingerprint does
+not cover) that the stage's lock or `--no-commit` record holds for that code.
+When neither is of the code and the inputs on disk now, one holds such a mark
+for other code, and the commit carries no such mark, `pivot commit` refuses the
+stage and records nothing for it: run it again.
 
 ### `pivot gc`
 
