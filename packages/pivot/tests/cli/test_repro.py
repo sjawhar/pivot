@@ -2436,10 +2436,10 @@ with Pipeline("reload") as pipeline:
 
 
 def _start_watch_jsonl(
-    project: pathlib.Path, *targets: str
+    project: pathlib.Path, *targets: str, debounce_ms: int = 50
 ) -> tuple[subprocess.Popen[str], queue.Queue[str]]:
     process = subprocess.Popen(
-        [helpers.PIVOT, "repro", "--watch", "--jsonl", "--debounce", "50", *targets],
+        [helpers.PIVOT, "repro", "--watch", "--jsonl", "--debounce", str(debounce_ms), *targets],
         cwd=project,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2756,3 +2756,118 @@ def test_repro_watch_reports_a_pipeline_file_target_that_exits(tmp_path: pathlib
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+
+
+_WATCH_TWO_STAGES_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def part(text: str) -> str:
+    return text + "-part{suffix}"
+
+
+@stage
+def other({other_params}) -> str:
+    return {other_body}
+
+
+with Pipeline("reload") as pipeline:
+    part(pipeline.input("a.txt", t=str))
+    other({other_inputs})
+"""
+
+
+def _helper_two_stage_pipeline(*, suffix: str = "", side: bool = False) -> str:
+    """``part`` reads a.txt; ``other`` reads b.txt, and side.txt too when ``side``."""
+    if side:
+        return _WATCH_TWO_STAGES_PIPELINE.format(
+            suffix=suffix,
+            other_params="text: str, side: str",
+            other_body='text + side + "-other"',
+            other_inputs='pipeline.input("b.txt", t=str), pipeline.input("side.txt", t=str)',
+        )
+    return _WATCH_TWO_STAGES_PIPELINE.format(
+        suffix=suffix,
+        other_params="text: str",
+        other_body='text + "-other"',
+        other_inputs='pipeline.input("b.txt", t=str)',
+    )
+
+
+def _helper_two_stage_project(tmp_path: pathlib.Path, *, side: bool) -> pathlib.Path:
+    project = tmp_path / "project"
+    for sub in (".git", ".pivot", "data/raw"):
+        (project / sub).mkdir(parents=True)
+    (project / "data" / "raw" / "a.txt").write_text("a")
+    (project / "data" / "raw" / "b.txt").write_text("b")
+    if side:
+        (project / "data" / "raw" / "side.txt").write_text("s")
+    (project / "pipeline.py").write_text(_helper_two_stage_pipeline(side=side))
+    return project
+
+
+def _helper_stop_watch(process: subprocess.Popen[str]) -> None:
+    if process.poll() is None:
+        process.send_signal(signal.SIGTERM)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def _helper_completed(stage: str) -> Callable[[dict[str, typing.Any]], bool]:
+    def completed(event: dict[str, typing.Any]) -> bool:
+        return event.get("type") == "stage_complete" and event.get("stage") == stage
+
+    return completed
+
+
+def test_repro_watch_with_a_target_runs_a_stopped_stage_after_the_fixing_reload(
+    tmp_path: pathlib.Path,
+) -> None:
+    """In a session given `reload/part`, a data change runs `reload/other`, which a missing
+    input stops. The edit of pipeline.py that fixes it reloads, and `reload/other` runs: the
+    targeted re-run does not cover that stopped run."""
+    project = _helper_two_stage_project(tmp_path, side=True)
+    process, messages = _start_watch_jsonl(project, "reload/part")
+    try:
+        _wait_for_watch_event(process, messages, _helper_completed("reload/part"))
+        _wait_for_watch_event(process, messages, _helper_idle)
+        (project / "data" / "raw" / "side.txt").unlink()
+        (project / "data" / "raw" / "b.txt").write_text("b2")
+        _wait_for_watch_event(
+            process,
+            messages,
+            lambda event: event.get("type") == "pipeline_reloaded"
+            and event.get("error") is not None,
+        )
+        (project / "pipeline.py").write_text(_helper_two_stage_pipeline())
+        _wait_for_watch_event(process, messages, _helper_completed("reload/other"))
+        _wait_for_watch_event(process, messages, _helper_idle)
+
+        assert (project / "data" / "reload" / "other.txt").read_text() == "b2-other"
+    finally:
+        _helper_stop_watch(process)
+
+
+def test_repro_watch_with_a_target_runs_the_stages_a_batch_s_data_change_affects(
+    tmp_path: pathlib.Path,
+) -> None:
+    """In a session given `reload/part`, one batch edits `part`'s code and rewrites b.txt. The
+    targeted re-run runs `part`, and the data change runs `other`, as b.txt alone would."""
+    project = _helper_two_stage_project(tmp_path, side=False)
+    process, messages = _start_watch_jsonl(project, "reload/part", debounce_ms=300)
+    try:
+        _wait_for_watch_event(process, messages, _helper_completed("reload/part"))
+        _wait_for_watch_event(process, messages, _helper_idle)
+        (project / "pipeline.py").write_text(_helper_two_stage_pipeline(suffix="-v2"))
+        (project / "data" / "raw" / "b.txt").write_text("b2")
+        _wait_for_watch_event(process, messages, _helper_completed("reload/other"))
+        _wait_for_watch_event(process, messages, _helper_idle)
+
+        assert (project / "data" / "reload" / "other.txt").read_text() == "b2-other"
+        assert (project / "data" / "reload" / "part.txt").read_text() == "a-part-v2"
+    finally:
+        _helper_stop_watch(process)

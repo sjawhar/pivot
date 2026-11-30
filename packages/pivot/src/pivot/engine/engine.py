@@ -3659,9 +3659,11 @@ class Engine:
         await self._replay_restarts()
         if not event["data_paths"]:
             return
-        if reran:
+        if reran and self._session_targets is None:
             _logger.debug("Data changed with the code - the reload's re-run covers the change")
             return
+        # A session started with targets re-runs only them, so the batch's data changes run the
+        # stages they affect, as a data change alone does
         await self._handle_data_artifact_changed(
             DataArtifactChanged(type="data_artifact_changed", paths=event["data_paths"])
         )
@@ -3935,13 +3937,18 @@ class Engine:
         """
         old_pipeline = self._pipeline
         old_stages = old_pipeline.snapshot() if old_pipeline else {}
-        # A good reload re-runs every stage (or the session's targets) with the session's
-        # options, and a rejected one waits for its own fix, so neither replays the run a missing
-        # input stopped; a run with other options waits to replay after the re-run instead,
-        # which does not cover it
+        # A good reload re-runs every stage with the session's options, or in a session started
+        # with targets only those targets, and a rejected one waits for its own fix. A re-run of
+        # every stage covers the run a missing input stopped when their options match, so only a
+        # run with other options waits to replay after it. A targeted re-run covers none of a
+        # stopped run's other stages, so that run waits too: with the session's options it
+        # joins the re-run's request (``_take_queued``), with others it replays after it.
         missing = self._missing_dependency_run
-        if missing is not None and not _same_options(
-            missing.request, self.session_request(None, force=False, reason="reload")
+        if missing is not None and (
+            self._session_targets is not None
+            or not _same_options(
+                missing.request, self.session_request(None, force=False, reason="reload")
+            )
         ):
             self._queue_restart(missing.request)
         self._missing_dependency_run = None

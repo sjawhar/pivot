@@ -1572,6 +1572,40 @@ async def test_engine_good_reload_keeps_a_stopped_request_with_other_options(
         assert engine._restart_pending == ([stopped] if queued else [])
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "on_error",
+    [
+        pytest.param(OnError.FAIL, id="session-options"),
+        pytest.param(OnError.KEEP_GOING, id="other-options"),
+    ],
+)
+async def test_engine_good_reload_in_a_targeted_session_keeps_a_stopped_request(
+    on_error: OnError,
+) -> None:
+    """A session started with targets re-runs only them after a reload, which does not cover
+    the run a missing input stopped: that run waits to join the re-run or replay after it,
+    whatever its options."""
+    stopped = _helper_run_request(["p/c"], on_error=on_error)
+
+    async with Engine(targets=["p/a"]) as engine:
+        pipeline = MagicMock()
+        engine._pipeline = pipeline
+        engine._load_pipeline = lambda _root: (pipeline, [], set())  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        missing = pathlib.Path("/project/data/raw/other.txt")
+        engine._missing_dependency_run = engine_mod._MissingDependencyRun(
+            request=stopped,
+            input_paths=frozenset({missing}),
+            resolved_input_paths=frozenset({missing}),
+        )
+        engine._pipeline_error = "input missing"
+
+        await engine._reload_registry()
+
+        assert engine.pipeline_error is None, "the good reload should clear the stop"
+        assert engine._restart_pending == [stopped]
+
+
 class _StopReloadError(Exception):
     """Stops a reload at its first await after the pipeline swap."""
 
