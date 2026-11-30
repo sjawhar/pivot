@@ -867,8 +867,8 @@ def _head_output_blobs(
     directory outside the project, a repository format this reader does not know) it warns and
     names nothing, leaving the rest of the transfer as it is.
 
-    ``show.common`` is imported here, not at module level: it loads the whole ``show`` package,
-    and so pandas, which every command that imports this module would otherwise pay for at
+    ``show.common`` is imported here, not at module level: it loads the whole ``show`` package
+    and ``tabulate``, which every command that imports this module would otherwise pay for at
     startup, a pull or not."""
     from pivot.show import common as show_common
 
