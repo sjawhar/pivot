@@ -17,6 +17,10 @@ and F9's, run in a process of their own, where the backend's library is missing 
 user without it (A23's way: a package first on ``PYTHONPATH`` that raises the
 ``ModuleNotFoundError`` of a package that is not installed). The remote is a fresh bucket on the
 in-process moto server (``moto_services``).
+
+The last two tests hold the architect's ruling that replaced rows B39-B44: `pivot repro --watch`,
+`--serve` and `--tui` take neither option (refused, exit 2), and neither config key turns one on
+there (``cli_helpers.repro_remote_refs`` gives no remote and says so once).
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import json
 import os
 import sys
 from typing import TYPE_CHECKING, Any, NamedTuple
+from unittest import mock
 
 import pytest
 import yaml
@@ -143,6 +148,13 @@ def _expected(url: str, on: bool) -> run_cache.RemoteRef | None:
     return run_cache.RemoteRef(_REMOTE, url) if on else None
 
 
+def _asked(command: str, flag: bool | None) -> Any:
+    """How `pivot <command>` asks ``remote_run_cache_ref``: with its flag, and, for `push` and
+    `pull`, whose `-r NAME` names the remote their rows go to or come from, that name (None:
+    the default remote)."""
+    return mock.call(flag, remote_name=None) if command in ("push", "pull") else mock.call(flag)
+
+
 def _ok(result: click.testing.Result) -> click.testing.Result:
     assert result.exit_code == 0, result.output
     return result
@@ -222,7 +234,7 @@ def test_options_off_by_default(
     decided = _decide(runner, tmp_path, mocker, bucket, "remote_run_cache_ref", [command])
 
     _ok(decided.result)
-    assert (decided.calls, decided.returned) == ([mocker.call(None)], [None])
+    assert (decided.calls, decided.returned) == ([_asked(command, None)], [None])
 
 
 @pytest.mark.parametrize("command", _COMMANDS)
@@ -247,7 +259,7 @@ def test_config_key_turns_the_option_on(
 
     _ok(decided.result)
     assert (decided.calls, decided.returned) == (
-        [mocker.call(None)],
+        [_asked(command, None)],
         [_expected(bucket.remote.url, True)],
     )
 
@@ -273,7 +285,7 @@ def test_no_flag_wins_over_the_key(
     )
 
     _ok(decided.result)
-    assert (decided.calls, decided.returned) == ([mocker.call(False)], [None])
+    assert (decided.calls, decided.returned) == ([_asked(command, False)], [None])
 
 
 @pytest.mark.parametrize("command", _COMMANDS)
@@ -298,7 +310,7 @@ def test_flag_wins_over_the_key(
 
     _ok(decided.result)
     assert (decided.calls, decided.returned) == (
-        [mocker.call(True)],
+        [_asked(command, True)],
         [_expected(bucket.remote.url, True)],
     )
 
@@ -581,3 +593,94 @@ def test_a_resolver_refuses_a_remote_it_cannot_open(
         "",
         f"Error: {refusal}: {message}\n",
     )
+
+
+# =============================================================================
+# --watch, --serve and --tui take neither option, and no config key turns one on there
+# =============================================================================
+
+# The refusal of either option in those modes, and the note when a config key would turn one on
+_IN_A_SESSION = (
+    "--push and --remote-run-cache do not work with --watch, --serve or --tui: Pivot gives those "
+    + 'modes bug fixes only (docs/design/decisions.md, "Consumers and deletion")'
+)
+_KEYS_IN_A_SESSION = (
+    "remote.run_cache and remote.push_on_repro do not apply with --watch, --serve or --tui: this "
+    + "session reads and pushes no run-cache row."
+)
+
+
+@pytest.mark.parametrize("option", ["--push", "--remote-run-cache"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param(("--watch",), id="watch"),
+        pytest.param(("--watch", "--serve"), id="serve"),
+        pytest.param(("--tui",), id="tui"),
+    ],
+)
+def test_repro_refuses_remote_options_in_watch_serve_and_tui(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    bucket: shared._Bucket,
+    mode: tuple[str, ...],
+    option: str,
+) -> None:
+    """`pivot repro --watch`, `--watch --serve` or `--tui` given --push or --remote-run-cache is
+    refused before anything runs, exit 2, as a usage error with the refusal text: no stage runs
+    and no remote is opened, so nothing reaches it."""
+    log = tmp_path / "stage-runs.log"
+    env = _env(tmp_path, bucket)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _chain_project(runner, root, log, bucket, ())
+        opened = mocker.spy(sync, "create_remote_from_name")
+        result = runner.invoke(cli.cli, ["repro", *mode, option], env=env)
+
+    assert result.exit_code == 2, result.output
+    assert result.stderr.splitlines()[-1] == f"Error: {_IN_A_SESSION}"
+    assert shared._ran(log) == []
+    assert opened.call_args_list == []
+    assert shared._bucket_keys(bucket, "") == []
+
+
+@pytest.mark.parametrize("key", ["remote.run_cache", "remote.push_on_repro"])
+@pytest.mark.parametrize(
+    ("watch", "serve", "tui"),
+    [
+        pytest.param(True, False, False, id="watch"),
+        pytest.param(True, True, False, id="serve"),
+        pytest.param(False, False, True, id="tui"),
+    ],
+)
+def test_config_keys_do_not_apply_in_watch_serve_and_tui(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    capsys: pytest.CaptureFixture[str],
+    key: str,
+    watch: bool,
+    serve: bool,
+    tui: bool,
+) -> None:
+    """With `remote.run_cache` or `remote.push_on_repro` true and neither option given, the
+    resolution of `pivot repro --watch`, `--watch --serve` or `--tui` gives the session no
+    remote to read rows from or push to, opens none, and says so once on stderr."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump({"remotes": {_REMOTE: _UNREAD_URL}})
+        )
+        _ok(runner.invoke(cli.cli, ["config", "set", key, "true"]))
+        opened = mocker.spy(sync, "create_remote_from_name")
+        capsys.readouterr()
+        resolved = cli_helpers.repro_remote_refs(
+            None, None, watch=watch, serve=serve, tui=tui, dry_run=False, explain=False
+        )
+        printed = capsys.readouterr()
+
+    assert (resolved, opened.call_args_list) == ((None, None), [])
+    assert (printed.out, printed.err) == ("", f"{_KEYS_IN_A_SESSION}\n")

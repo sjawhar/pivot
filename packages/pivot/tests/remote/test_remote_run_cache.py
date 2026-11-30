@@ -1,5 +1,6 @@
-"""A stage restored from a run-cache row on the remote: the in-process rows of Table A (A1-A20,
-A22, A24, A26) of BET-1792's plan.
+"""A stage restored from a run-cache row on the remote, and a stage's row pushed there: the
+in-process rows of Table A (A1-A20, A22, A24, A26) and Table B (``run_cache.push_row``: B1, B2,
+B4-B8, B12, B24-B26, B28-B35, B37, B38) of BET-1792's plan.
 
 Most tests call the worker (``worker.execute_stage``) in this process, as an engine's worker
 process does, for a stage whose ``WorkerStageInfo.remote_run_cache`` names the remote. A clone
@@ -17,29 +18,38 @@ a worker with and the result its worker returned.
 
 The remote is a fresh bucket on moto (S3) or on fake-gcs-server (GCS, which needs Docker: skipped
 without it, run in CI). A14-A16 need no bucket: their remote refuses, fails or cannot be reached.
+
+A push test runs the stage in clone A (and, for a row another clone pushed first, in clone B), then
+pushes its row as `pivot push --remote-run-cache` and `pivot repro --push` do, with
+``_record`` logging every backend call in order. A test that has another writer change the row
+between two of the push's calls does it from a hook on the row read, with the backend's own
+client, so the push's own calls alone are recorded.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import json
 import pathlib
 import re
+import uuid
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import aioboto3
+import aiohttp
 import pytest
 import yaml
 from gcloud.aio import storage as gcloud_storage
 
 import pivot
-from pivot import cli, config, loaders, run_history, skip, types
+from pivot import cli, config, exceptions, loaders, run_history, skip, types
 from pivot.engine import engine as engine_mod
 from pivot.engine import worker_pool
 from pivot.executor import worker
-from pivot.remote import gcs, protocol, run_cache, storage
+from pivot.remote import gcs, keys, protocol, run_cache, storage
 from pivot.storage import cache, listing, lock, state
 from tests import conftest, test_reads
 from tests.cli import test_shared_run_cache as shared
@@ -49,7 +59,7 @@ from tests.remote import test_run_cache_rows as rows
 
 if TYPE_CHECKING:
     import multiprocessing as mp
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 
     import click.testing
     from pytest_mock import MockerFixture, MockType
@@ -172,6 +182,29 @@ _SCORED = _Stage(
 _COUNTED = _Stage(_count, [_COUNTED_OUT], incremental_inputs={"previous": _COUNTED_OUT.identity})
 
 
+def _stamped(data: str) -> str:
+    _log_run()
+    return data.upper() + uuid.uuid4().hex
+
+
+def _stamped_tree(data: str) -> dict[str, str]:
+    _log_run()
+    return {"a.txt": data.upper() + uuid.uuid4().hex, "sub/b.txt": data.lower()}
+
+
+def _wide(data: str) -> dict[str, str]:
+    _log_run()
+    return {f"f{index:02d}.txt": f"file {index}\n" for index in range(int(data))}
+
+
+# One file output whose bytes differ on each run (a fresh random token ends them)
+_STAMPED = _Stage(_stamped, [contracts._ref(_STAGE)])
+# One directory output whose a.txt differs on each run, and whose sub/b.txt does not
+_STAMPED_TREE = _Stage(_stamped_tree, [contracts._ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
+# One directory output of as many files as raw.txt says
+_WIDE = _Stage(_wide, [contracts._ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
+
+
 # =============================================================================
 # The remote
 # =============================================================================
@@ -182,15 +215,22 @@ def remote(request: pytest.FixtureRequest) -> _Remote:
     """A remote under ``test-prefix/`` of a fresh bucket: S3 on moto, or GCS on fake-gcs-server
     (skipped without Docker). The environment reaches it too, for the worker processes a
     `pivot repro` in this process starts."""
-    if request.param == "gcs":
-        gcs_remote: gcs.GCSRemote = request.getfixturevalue("gcs_remote")
-        return gcs_remote
+    return open_test_remote(request, request.param)
+
+
+def open_test_remote(request: pytest.FixtureRequest, kind: str) -> _Remote:
+    """The ``remote`` fixture's remote of ``kind`` (``s3`` or ``gcs``), made as ``tests/remote``'s
+    ``s3_remote`` and ``gcs_remote`` make theirs, for a module outside ``tests/remote`` that
+    parametrizes its own."""
+    if kind == "gcs":
+        gcs_bucket: str = request.getfixturevalue("gcs_bucket")
+        return gcs.GCSRemote(f"gs://{gcs_bucket}/test-prefix/")
     monkeypatch: pytest.MonkeyPatch = request.getfixturevalue("monkeypatch")
     moto_services: dict[str, str] = request.getfixturevalue("moto_services")
     for name, value in {"AWS_ENDPOINT_URL": moto_services["s3"], **_AWS_KEYS}.items():
         monkeypatch.setenv(name, value)
-    s3_remote: storage.S3Remote = request.getfixturevalue("s3_remote")
-    return s3_remote
+    moto_s3_bucket: str = request.getfixturevalue("moto_s3_bucket")
+    return storage.S3Remote(f"s3://{moto_s3_bucket}/test-prefix/")
 
 
 def _ref(remote: _Remote) -> run_cache.RemoteRef:
@@ -1649,3 +1689,900 @@ def test_without_the_option_repro_reads_no_remote_row(
         assert "remote_unreachable" not in submitted.result
     assert calls == [], "the command's own process reads nothing from the remote"
     assert "remote run cache" not in result.output
+
+
+# =============================================================================
+# Table B: pushing a stage's row (run_cache.push_row)
+# =============================================================================
+
+# The concurrency each push here asks of the backend
+_JOBS = 4
+
+
+class _Ran(NamedTuple):
+    """A run of the stage in a clone, filed as the coordinator files it, and what a push of it
+    sends."""
+
+    key: str  # the stage's 64-hex run key
+    entry: run_history.RunCacheEntry  # the local row
+    body: bytes  # the row's bytes (``serialize_to_bytes``)
+    objects: list[str]  # the stage's objects (``run_cache.stage_objects`` of its lock), sorted
+
+
+def _ran(
+    clone: _Clone, output_queue: mp.Queue[types.OutputMessage], stage: _Stage = _SHOUT
+) -> _Ran:
+    """Run ``stage`` in ``clone`` and file its deferred writes: its lock, its objects and its
+    local row."""
+    info = _info(clone, stage)
+    result = _produce(clone, info, output_queue)
+    _apply(clone, info, _deferred(result))
+    entry = _row(result)
+    locked = _lock(clone)
+    assert locked is not None
+    objects = run_cache.stage_objects(
+        locked, info["outs"], _stage_lock(clone).stages_dir, clone.files
+    )
+    assert objects == _objects(entry, clone), "the stage's objects are the ones its row names"
+    return _Ran(_run_key(clone, info), entry, run_history.serialize_to_bytes(entry), objects)
+
+
+def _push_row(remote: _Remote, clone: _Clone, ran: _Ran) -> run_cache.RowPush:
+    """Push ``ran``'s objects and row from ``clone``'s cache (``run_cache.push_row``)."""
+    return asyncio.run(
+        run_cache.push_row(remote, clone.files, _STAGE, ran.key, ran.entry, ran.objects, jobs=_JOBS)
+    )
+
+
+def _row_url(remote: _Remote, run_key: str) -> str:
+    """The row of the stage at ``run_key`` on ``remote``, as a message names it."""
+    return f"{remote.url}/ac/{_STAGE}/{run_key}.json"
+
+
+def _stored(remote: _Remote, run_key: str) -> bytes | None:
+    """The bytes of the stage's row at ``run_key`` on ``remote``, or None when it has none."""
+    row = asyncio.run(remote.get_run_cache_entry(_STAGE, run_key))
+    return None if row is None else row.body
+
+
+def _on_remote(remote: _Remote, hashes: Iterable[str]) -> set[str]:
+    """Which of ``hashes`` ``remote`` holds."""
+    held = asyncio.run(remote.bulk_exists(sorted(hashes)))
+    return {content_hash for content_hash, present in held.items() if present}
+
+
+def _methods(calls: list[_Call]) -> list[str]:
+    return [call.method for call in calls]
+
+
+def _uploaded(calls: list[_Call]) -> list[str]:
+    """Each object an upload sent, in call order."""
+    return [
+        content_hash
+        for call in calls
+        if call.method == "upload_batch"
+        for _, content_hash in call.arguments["items"]
+    ]
+
+
+class _Bucket(NamedTuple):
+    """The backend's own client on a remote's bucket (``test_run_cache_rows``), and a write that
+    asks no precondition."""
+
+    backend: rows._Backend
+    put: Callable[[str, bytes], Awaitable[object]]
+
+
+@contextlib.asynccontextmanager
+async def _bucket(remote: _Remote) -> AsyncIterator[_Bucket]:
+    """``remote``'s bucket through the backend's own client, to see and change what it holds
+    apart from the calls under test (the environment names the server)."""
+    if isinstance(remote, storage.S3Remote):
+        async with aioboto3.Session().client("s3", region_name="us-east-1") as client:
+            s3 = remote
+
+            async def put_s3(name: str, body: bytes) -> object:
+                return await client.put_object(Bucket=s3.bucket, Key=name, Body=body)
+
+            yield _Bucket(rows._s3_backend(remote, client), put_s3)
+        return
+    async with aiohttp.ClientSession() as session:
+        client = gcloud_storage.Storage(session=session)
+        bucket_name = remote.bucket
+
+        async def put_gcs(name: str, body: bytes) -> object:
+            return await client.upload(bucket_name, name, body)
+
+        yield _Bucket(rows._gcs_backend(remote, client), put_gcs)
+
+
+def _row_name(remote: _Remote, run_key: str, stage_name: str = _STAGE) -> str:
+    return keys.run_cache_key(remote.prefix, stage_name, run_key)
+
+
+async def _overwrite_row(remote: _Remote, run_key: str, body: bytes) -> None:
+    """Another writer puts ``body`` at the stage's row at ``run_key``, whatever is there."""
+    async with _bucket(remote) as bucket:
+        await bucket.put(_row_name(remote, run_key), body)
+
+
+async def _delete_row(remote: _Remote, run_key: str) -> None:
+    async with _bucket(remote) as bucket:
+        await bucket.backend.delete(_row_name(remote, run_key))
+
+
+def _lose_on_remote(remote: _Remote, hashes: Iterable[str]) -> None:
+    """Delete each object of ``hashes`` from ``remote``, as a hand on the bucket would."""
+
+    async def lose() -> None:
+        async with _bucket(remote) as bucket:
+            for content_hash in hashes:
+                await bucket.backend.delete(keys.hash_to_key(remote.prefix, content_hash))
+
+    asyncio.run(lose())
+
+
+def _row_names(remote: _Remote) -> list[str]:
+    """Every object name under the remote's ``ac/``, sorted."""
+
+    async def names() -> list[str]:
+        async with _bucket(remote) as bucket:
+            return await bucket.backend.names(f"{remote.prefix}ac/")
+
+    return asyncio.run(names())
+
+
+def _around_row_reads(
+    mocker: MockerFixture,
+    remote: _Remote,
+    *,
+    before: list[Callable[[], Awaitable[None]]] | None = None,
+    after: list[Callable[[], Awaitable[None]]] | None = None,
+) -> None:
+    """Run the next hook of ``before`` as each row read (``get_run_cache_entry``) of the
+    backend of ``remote`` starts, and the next of ``after`` once it has read: another writer
+    acting between the push's calls. Installed after ``_record``, the read is still recorded."""
+    backend = type(remote)
+    read = backend.get_run_cache_entry
+    pending_before = list(before or [])
+    pending_after = list(after or [])
+
+    async def reading(self: _Remote, stage_name: str, run_key: str) -> protocol.RowVersion | None:
+        if pending_before:
+            await pending_before.pop(0)()
+        row = await read(self, stage_name, run_key)  # pyright: ignore[reportArgumentType] - self is the backend's instance
+        if pending_after:
+            await pending_after.pop(0)()
+        return row
+
+    mocker.patch.object(backend, "get_run_cache_entry", reading)
+
+
+def _rewritten(entry: run_history.RunCacheEntry, run_id: str) -> bytes:
+    """``entry``'s bytes, as another writer's run ``run_id`` made them."""
+    return run_history.serialize_to_bytes({**entry, "run_id": run_id})
+
+
+def test_a_push_writes_the_row_after_the_backend_confirms_its_objects(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """B1: the remote holds every object of the stage. The push asks the backend for each of
+    them, uploads nothing, and creates the row at the stage's 64-hex run key: created."""
+    ran = _ran(clone_a, output_queue)
+    _upload(remote, clone_a, ran.objects)
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    assert pushed == run_cache.RowPush("created", 0, "")
+    assert _methods(calls) == ["bulk_exists", "put_run_cache_entry"]
+    assert calls[0].arguments["hashes"] == ran.objects
+    assert calls[1].arguments == {"stage_name": _STAGE, "run_key": ran.key, "body": ran.body}
+    assert _stored(remote, ran.key) == ran.body
+
+
+def test_a_push_uploads_missing_objects_before_the_row(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """B2: the stage has two outputs and the remote holds one. The push uploads the other, and
+    writes the row only after that upload."""
+    ran = _ran(clone_a, output_queue, _BOTH)
+    held, missing = ran.objects
+    _upload(remote, clone_a, [held])
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    assert pushed == run_cache.RowPush("created", 1, "")
+    assert _methods(calls) == ["bulk_exists", "upload_batch", "put_run_cache_entry"]
+    assert _uploaded(calls) == [missing]
+    assert _on_remote(remote, ran.objects) == set(ran.objects)
+    assert _stored(remote, ran.key) == ran.body
+
+
+def test_a_push_whose_object_is_nowhere_writes_no_row_and_fails(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """B4: the stage's object is in neither the local cache nor the remote, and another row is
+    at the key. The push fails naming the object, writes no row and leaves that row as it
+    was."""
+    ran = _ran(clone_a, output_queue)
+    (lost,) = ran.objects
+    _lose_objects(clone_a, ran.objects)
+    other = _rewritten(ran.entry, "another-run")
+    _put_row(remote, ran.key, other)
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    assert pushed == run_cache.RowPush(
+        "failed", 0, f"object {lost} is in neither the local cache nor the remote"
+    )
+    assert _methods(calls) == ["bulk_exists"]
+    assert _stored(remote, ran.key) == other
+
+
+# The method that uploads one object, per backend
+_UPLOAD_ONE = {storage.S3Remote: "_upload_one", gcs.GCSRemote: "_upload"}
+
+
+def test_a_failed_object_upload_writes_no_row_and_fails(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """B5: the remote refuses the upload of the stage's object (403). The push fails naming the
+    object and the error, and writes no row."""
+    ran = _ran(clone_a, output_queue)
+    (missing,) = ran.objects
+    refusal = exceptions.RemoteAccessDeniedError("Access denied (403): storage.objects.create")
+    mocker.patch.object(type(remote), _UPLOAD_ONE[type(remote)], side_effect=refusal)
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    assert pushed == run_cache.RowPush(
+        "failed",
+        0,
+        f"object {missing} could not be uploaded: {exceptions.describe_error(refusal)}",
+    )
+    assert _methods(calls) == ["bulk_exists", "upload_batch"]
+    assert _stored(remote, ran.key) is None
+
+
+def test_a_failed_row_put_fails_the_push(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """B6: the remote refuses the row's create (403). The push fails naming the row and the
+    error."""
+    ran = _ran(clone_a, output_queue)
+    _upload(remote, clone_a, ran.objects)
+    refusal = exceptions.RemoteAccessDeniedError("Access denied (403): storage.objects.create")
+    mocker.patch.object(type(remote), "put_run_cache_entry", side_effect=refusal)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    assert pushed == run_cache.RowPush(
+        "failed",
+        0,
+        f"the row {_row_url(remote, ran.key)} could not be written: "
+        + exceptions.describe_error(refusal),
+    )
+    assert _stored(remote, ran.key) is None
+
+
+def test_a_second_push_of_one_key_keeps_the_row(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """B7: a second push of the same run finds its own row at the key (the create answers
+    False), reads it, finds the same bytes, and replaces nothing: already on the remote."""
+    ran = _ran(clone_a, output_queue)
+    assert _push_row(remote, clone_a, ran) == run_cache.RowPush("created", 1, "")
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    assert pushed == run_cache.RowPush("already", 0, "")
+    assert _methods(calls) == ["bulk_exists", "put_run_cache_entry", "get_run_cache_entry"]
+    assert _stored(remote, ran.key) == ran.body
+
+
+def test_a_second_push_with_other_outputs_keeps_a_complete_first_row(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """B8: a stage that writes other bytes on each run. Clone A pushed its row; clone B's run, at
+    the same key, sends its own object, then finds clone A's row there, with other bytes, and
+    every object it names on the remote: clone A's row stays byte for byte, already."""
+    first = _ran(clone_a, output_queue, _STAMPED)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 1, "")
+    second = _ran(clone_b, output_queue, _STAMPED)
+    assert (second.key, second.objects != first.objects) == (first.key, True)
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_b, second)
+
+    assert pushed == run_cache.RowPush("already", 1, "")
+    assert _methods(calls) == [
+        "bulk_exists",
+        "upload_batch",
+        "put_run_cache_entry",
+        "get_run_cache_entry",
+        "bulk_exists",
+    ]
+    assert calls[-1].arguments["hashes"] == first.objects
+    assert _stored(remote, first.key) == first.body
+
+
+def test_a_push_resends_the_lost_object_of_an_existing_row(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    tmp_path: pathlib.Path,
+    output_queue: mp.Queue[types.OutputMessage],
+) -> None:
+    """B28: clone A pushed its row; the remote then lost the object it names. Clone B's run made
+    the same bytes, so its cache holds that object: its push sends it again and keeps the row
+    byte for byte (repaired, one object sent), and a fresh clone then restores from it."""
+    first = _ran(clone_a, output_queue)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 1, "")
+    _lose_on_remote(remote, first.objects)
+    second = _ran(clone_b, output_queue)
+    assert second.objects == first.objects
+
+    pushed = _push_row(remote, clone_b, second)
+    fresh = _clone(tmp_path / "c" / "project")
+    restored = _execute(fresh, _info(fresh, remote=_ref(remote)), output_queue)
+
+    assert pushed == run_cache.RowPush("repaired", 1, "")
+    assert _stored(remote, first.key) == first.body
+    assert (restored["status"], restored["reason"]) == _REMOTE_HIT
+
+
+def test_a_push_replaces_a_row_whose_object_is_lost_for_good(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    tmp_path: pathlib.Path,
+    output_queue: mp.Queue[types.OutputMessage],
+) -> None:
+    """B29: clone A pushed its row; the remote then lost its object. Clone B's run at the same
+    key made other bytes, so no cache can send that object again: clone B's push sends its own
+    object and replaces the row with its own (replaced), and a fresh clone then restores clone
+    B's bytes."""
+    first = _ran(clone_a, output_queue, _STAMPED)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 1, "")
+    _lose_on_remote(remote, first.objects)
+    second = _ran(clone_b, output_queue, _STAMPED)
+
+    pushed = _push_row(remote, clone_b, second)
+    fresh = _clone(tmp_path / "c" / "project")
+    restored = _execute(fresh, _info(fresh, _STAMPED, remote=_ref(remote)), output_queue)
+
+    assert pushed == run_cache.RowPush("replaced", 1, "")
+    assert _stored(remote, first.key) == second.body
+    assert (restored["status"], restored["reason"]) == _REMOTE_HIT
+    assert _output(fresh).read_bytes() == _output(clone_b).read_bytes()
+
+
+@pytest.mark.parametrize("meanwhile", ["complete", "still-lost"])
+def test_a_replace_that_lost_the_race_reads_again(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+    meanwhile: str,
+) -> None:
+    """B30: as B29, and another writer rewrites the row between the push's read and its replace,
+    so the replace answers False and the push reads again. A row whose objects the remote now
+    all holds stays (already); one that still names a lost object is replaced at the version
+    read the second time."""
+    first = _ran(clone_a, output_queue, _STAMPED)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 1, "")
+    _lose_on_remote(remote, first.objects)
+    second = _ran(clone_b, output_queue, _STAMPED)
+    _upload(remote, clone_b, second.objects)
+    written = _rewritten(second.entry if meanwhile == "complete" else first.entry, "other-writer")
+    calls = _record(mocker, remote)
+    _around_row_reads(mocker, remote, after=[lambda: _overwrite_row(remote, first.key, written)])
+
+    pushed = _push_row(remote, clone_b, second)
+
+    replaces = _methods(calls).count("replace_run_cache_entry")
+    if meanwhile == "complete":
+        assert (pushed, replaces) == (run_cache.RowPush("already", 0, ""), 1)
+        assert _stored(remote, first.key) == written
+    else:
+        assert (pushed, replaces) == (run_cache.RowPush("replaced", 0, ""), 2)
+        assert _stored(remote, first.key) == second.body
+
+
+def test_a_row_deleted_after_the_create_conflict_is_created_again(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """B31: a row is at the key when the push's create is answered, and is deleted before its
+    read: the read finds no row, and the push creates its own."""
+    first = _ran(clone_a, output_queue, _STAMPED)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 1, "")
+    second = _ran(clone_b, output_queue, _STAMPED)
+    calls = _record(mocker, remote)
+    _around_row_reads(mocker, remote, before=[lambda: _delete_row(remote, first.key)])
+
+    pushed = _push_row(remote, clone_b, second)
+
+    assert pushed == run_cache.RowPush("created", 1, "")
+    assert _methods(calls) == [
+        "bulk_exists",
+        "upload_batch",
+        "put_run_cache_entry",
+        "get_run_cache_entry",
+        "put_run_cache_entry",
+    ]
+    assert _stored(remote, first.key) == second.body
+
+
+def _rewrites(remote: _Remote, ran: _Ran, count: int) -> list[Callable[[], Awaitable[None]]]:
+    """``count`` hooks, each another writer's row at ``ran``'s key that still names its object
+    (lost), each with a run id of its own."""
+
+    def rewrite(index: int) -> Callable[[], Awaitable[None]]:
+        return lambda: _overwrite_row(remote, ran.key, _rewritten(ran.entry, f"writer-{index}"))
+
+    return [rewrite(index) for index in range(count)]
+
+
+def test_a_row_that_keeps_changing_fails_the_push_after_three_replaces(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """B32: as B29, and another writer rewrites the row, still naming the lost object, after each
+    of the push's reads: each of three replaces answers False, and the push fails naming the
+    row."""
+    first = _ran(clone_a, output_queue, _STAMPED)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 1, "")
+    _lose_on_remote(remote, first.objects)
+    second = _ran(clone_b, output_queue, _STAMPED)
+    calls = _record(mocker, remote)
+    _around_row_reads(mocker, remote, after=_rewrites(remote, first, 3))
+
+    pushed = _push_row(remote, clone_b, second)
+
+    assert pushed == run_cache.RowPush(
+        "failed",
+        1,
+        f"the row {_row_url(remote, first.key)} was rewritten by another writer before each of "
+        + "3 attempts to write it",
+    )
+    assert _methods(calls).count("replace_run_cache_entry") == 3
+    assert _stored(remote, first.key) == _rewritten(first.entry, "writer-2")
+
+
+def test_a_push_that_wins_on_its_third_replace_replaces(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """B38: the row is rewritten after the push's first and second reads, not its third: the
+    third replace writes (replaced)."""
+    first = _ran(clone_a, output_queue, _STAMPED)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 1, "")
+    _lose_on_remote(remote, first.objects)
+    second = _ran(clone_b, output_queue, _STAMPED)
+    calls = _record(mocker, remote)
+    _around_row_reads(mocker, remote, after=_rewrites(remote, first, 2))
+
+    pushed = _push_row(remote, clone_b, second)
+
+    assert pushed == run_cache.RowPush("replaced", 1, "")
+    assert _methods(calls).count("replace_run_cache_entry") == 3
+    assert _stored(remote, first.key) == second.body
+
+
+# The command that deletes an object, per backend, as the warning names it
+_DELETE_COMMAND = {storage.S3Remote: "aws s3 rm", gcs.GCSRemote: "gcloud storage rm"}
+
+
+@pytest.mark.parametrize("unreadable", ["not-json", "not-row", "newer"])
+def test_a_push_leaves_an_unreadable_row_and_names_it(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+    unreadable: str,
+) -> None:
+    """B33: the row at the key is not JSON, not a row, or a newer pivot's row with a field this
+    pivot does not know. Its objects cannot be known, so the push leaves it as it is
+    (unreadable), naming the row's URL, why it cannot be read, and the command that deletes it;
+    this is not a failure."""
+    ran = _ran(clone_a, output_queue)
+    body, why = {
+        "not-json": (b"not json", shared._json_error(b"not json")),
+        "not-row": (
+            _json({"run_id": "x"}),
+            "its keys are run_id, not output_hashes and run_id (and optionally reads)",
+        ),
+        "newer": (
+            _json({**ran.entry, "newer": 1}),
+            "its keys are newer, output_hashes, run_id, not output_hashes and run_id (and "
+            + "optionally reads)",
+        ),
+    }[unreadable]
+    _put_row(remote, ran.key, body)
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    url = _row_url(remote, ran.key)
+    assert pushed == run_cache.RowPush(
+        "unreadable",
+        1,
+        f"the row cannot be read: {why} at {url}, so this push leaves it; delete it with "
+        + f"'{_DELETE_COMMAND[type(remote)]} {url}' and push again",
+    )
+    assert "replace_run_cache_entry" not in _methods(calls)
+    assert _stored(remote, ran.key) == body
+
+
+def test_a_push_resends_a_lost_member_of_an_existing_rows_directory(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+) -> None:
+    """B34: clone A pushed the row of a directory output; the remote then lost a member while
+    keeping the listing. Clone B's run made the same bytes: its push sends the member again
+    and keeps the row (repaired)."""
+    first = _ran(clone_a, output_queue, _TREE)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
+    member = cache.hash_file(clone_a.root / "data" / _STAGE / "a.txt")[0]
+    _lose_on_remote(remote, [member])
+    second = _ran(clone_b, output_queue, _TREE)
+
+    pushed = _push_row(remote, clone_b, second)
+
+    assert pushed == run_cache.RowPush("repaired", 1, "")
+    assert _stored(remote, first.key) == first.body
+    assert _on_remote(remote, first.objects) == set(first.objects)
+
+
+def test_a_push_replaces_a_row_whose_listing_is_lost(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+) -> None:
+    """B35: clone A pushed the row of a directory output; the remote then lost its listing, which
+    clone B's run, at the same key with other bytes, does not hold either: the row's members
+    cannot be known, so it names a lost object and clone B's push replaces it. Clone B sends its
+    own listing and its a.txt; sub/b.txt, the same bytes in both runs, is already there."""
+    first = _ran(clone_a, output_queue, _STAMPED_TREE)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
+    (output,) = first.entry["output_hashes"]
+    _lose_on_remote(remote, [output["hash"]])
+    second = _ran(clone_b, output_queue, _STAMPED_TREE)
+
+    pushed = _push_row(remote, clone_b, second)
+
+    assert pushed == run_cache.RowPush("replaced", 2, "")
+    assert _stored(remote, first.key) == second.body
+
+
+def test_the_remote_names_a_row_by_the_full_run_key(
+    remote: _Remote, clone_a: _Clone, output_queue: mp.Queue[types.OutputMessage]
+) -> None:
+    """B24: the pushed row is the one object under ``ac/``, at ``ac/<stage>/<k>.json``, where
+    ``k`` is the stage's 64-hex run key and its first 16 characters the local key."""
+    ran = _ran(clone_a, output_queue)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    assert pushed == run_cache.RowPush("created", 1, "")
+    assert re.fullmatch(r"[0-9a-f]{64}", ran.key)
+    with state.StateDB(clone_a.root / ".pivot", readonly=True) as db:
+        local_keys = [name for name, _ in db.list_run_cache_rows()]
+    assert local_keys == [f"{_STAGE}:{ran.key[:16]}"]
+    assert _row_names(remote) == [f"{remote.prefix}ac/{_STAGE}/{ran.key}.json"]
+
+
+def test_the_pushed_row_holds_the_local_row_bytes(
+    remote: _Remote, clone_a: _Clone, output_queue: mp.Queue[types.OutputMessage]
+) -> None:
+    """B25: the push reads the stage's row from the local run cache, at its lock's key, and the
+    remote then holds the bytes the state database holds."""
+    info = _info(clone_a)
+    ran = _ran(clone_a, output_queue)
+    with state.StateDB(clone_a.root / ".pivot", readonly=True) as db:
+        local = dict(db.list_run_cache_rows())[f"{_STAGE}:{ran.key[:16]}"]
+    row = run_cache.stage_row(
+        _STAGE, info["deps"].values(), info["outs"], clone_a.root / ".pivot", clone_a.files
+    )
+    assert isinstance(row, run_cache.StageRow)
+
+    pushed = asyncio.run(run_cache.push_stage(remote, clone_a.files, _STAGE, row, jobs=_JOBS))
+
+    assert pushed == run_cache.RowPush("created", 1, "")
+    assert _stored(remote, ran.key) == local
+
+
+@pytest.mark.parametrize("count", [49, 50, 51])
+def test_a_row_push_confirms_every_object_at_the_list_threshold(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+    count: int,
+) -> None:
+    """B26: a row naming 49, 50 and 51 objects (a directory and its members), around the count at
+    which the backend lists instead of asking for each object (``BULK_EXISTS_LIST_THRESHOLD``).
+    The remote holds all but one: the push asks for every object at once, uploads that one
+    alone, and creates the row."""
+    (clone_a.root / "raw.txt").write_text(str(count - 1))
+    ran = _ran(clone_a, output_queue, _WIDE)
+    assert len(ran.objects) == count
+    *held, missing = ran.objects
+    _upload(remote, clone_a, held)
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    assert pushed == run_cache.RowPush("created", 1, "")
+    assert [call.arguments["hashes"] for call in calls if call.method == "bulk_exists"] == [
+        ran.objects
+    ]
+    assert _uploaded(calls) == [missing]
+    assert _stored(remote, ran.key) == ran.body
+
+
+# =============================================================================
+# Table B through the commands: no row to push (B12), and the key from a lock (B37)
+# =============================================================================
+
+_INCREMENTAL_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, incremental, stage
+
+
+@stage
+def grow(row: str, previous: str) -> Annotated[str, incremental]:
+    return previous + row
+
+
+with Pipeline("p") as pipeline:
+    grow(pipeline.input("row.txt"), previous=pipeline.previous())
+"""
+
+_UNSAFE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+SUFFIXES = ["!"]
+
+
+@stage
+def shout(text: str) -> str:
+    return text.strip().upper() + SUFFIXES[0]
+
+
+with Pipeline("p") as pipeline:
+    shout(pipeline.input("in.txt", t=str))
+"""
+
+_ONE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def first(text: str) -> str:
+    return text.upper()
+
+
+with Pipeline("p") as pipeline:
+    first(pipeline.input("in.txt", t=str))
+"""
+
+_MIXED_PIPELINE = """\
+from __future__ import annotations
+
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, metric, stage
+
+
+class Mixed(TypedDict):
+    output: str
+    metrics: Annotated[dict[str, float], metric]
+
+
+@stage
+def mixed(text: str) -> Mixed:
+    return {"output": text.upper(), "metrics": {"length": float(len(text))}}
+
+
+with Pipeline("p") as pipeline:
+    mixed(pipeline.input("in.txt", t=str))
+"""
+
+# Why a stage has no row to push: no local row at its lock's key, or a metric output
+_NO_LOCAL_ROW = "the local run cache holds no row at its lock's run key"
+_METRIC_OUTPUT = "the stage has a metric output, and no restore reads the row of such a stage"
+
+
+def _no_row_project(root: pathlib.Path, url: str, cause: str) -> tuple[str, str]:
+    """Make ``root`` a project whose one remote, ``origin``, is ``url`` and whose one stage has
+    no row to push for ``cause``: its stage's name, and why it has none."""
+    settings: dict[str, object] = {"remotes": {_REMOTE: url}}
+    raw = root / "data" / "raw"
+    raw.mkdir(parents=True)
+    (raw / "in.txt").write_text("hello\n")
+    match cause:
+        case "incremental":
+            (root / "pipeline.py").write_text(_INCREMENTAL_PIPELINE)
+            (raw / "row.txt").write_text("a row\n")
+            stage, why = "p/grow", _NO_LOCAL_ROW
+        case "unsafe":
+            (root / "pipeline.py").write_text(_UNSAFE_PIPELINE)
+            settings["core"] = {"unsafe_fingerprinting": True}
+            stage, why = "p/shout", _NO_LOCAL_ROW
+        case "rerun-mark":
+            flag = root.parent / "import-the-helper"
+            flag.write_text("")
+            (root / "pipeline.py").write_text(shared._FLAGGED_PIPELINE.format(flag=str(flag)))
+            (root / "helpers").mkdir()
+            (root / "helpers" / "__init__.py").write_text("")
+            (root / "helpers" / "lib.py").write_text("VALUE = 1\n")
+            stage, why = "p/first", _NO_LOCAL_ROW
+        case "pruned":
+            (root / "pipeline.py").write_text(_ONE_PIPELINE)
+            stage, why = "p/first", _NO_LOCAL_ROW
+        case _:
+            (root / "pipeline.py").write_text(_MIXED_PIPELINE)
+            stage, why = "p/mixed", _METRIC_OUTPUT
+    (root / ".pivot" / "config.yaml").write_text(yaml.safe_dump(settings))
+    return stage, why
+
+
+def _cached_outputs(root: pathlib.Path, stage_name: str) -> set[str]:
+    """The object of each output of ``stage_name``'s lock in ``root`` but a metric."""
+    locked = lock.StageLock(stage_name, lock.get_stages_dir(root / ".pivot")).read()
+    assert locked is not None
+    return {
+        output["hash"]
+        for identity, output in locked["output_hashes"].items()
+        if identity.key != "metrics"
+    }
+
+
+def _ok(result: click.testing.Result) -> click.testing.Result:
+    assert result.exit_code == 0, result.output
+    return result
+
+
+@pytest.mark.parametrize("cause", ["incremental", "unsafe", "rerun-mark", "pruned", "metric"])
+@pytest.mark.parametrize("command", ["push", "repro"])
+def test_a_stage_without_a_row_pushes_its_objects_and_no_row(
+    remote: _Remote,
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    command: str,
+    cause: str,
+) -> None:
+    """B12: the stage has no row to push: no local row at its lock's key (an incremental output,
+    an unsafe fingerprint, a rerun mark, a pruned row), or a metric output, whose row no restore
+    reads. `pivot push --remote-run-cache` (after a run) and `pivot repro --push` alike push
+    its objects and no row: without a row, with the cause, and not a failure. `pivot repro
+    --push` sends the objects itself; `pivot push` has sent them in its object transfer."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        stage, why = _no_row_project(root, remote.url, cause)
+        if command == "push" or cause == "pruned":
+            _ok(runner.invoke(cli.cli, ["repro"]))
+        if cause == "pruned":
+            with state.StateDB(root / ".pivot") as db:
+                db.prune_run_cache(set())
+        pushes = mocker.spy(run_cache, "push_stage")
+        argv = ["push", "--remote-run-cache"] if command == "push" else ["repro", "--push"]
+        result = _ok(runner.invoke(cli.cli, argv))
+        objects = _cached_outputs(root, stage)
+
+    sent = 0 if command == "push" else len(objects)
+    assert pushes.spy_return_list == [run_cache.RowPush("no_row", sent, why)]
+    last = (
+        shared.rows_line(_REMOTE, no_row=1)
+        if command == "push"
+        else shared.pushed_line(_REMOTE, no_row=1)
+    )
+    assert result.stdout.splitlines()[-1] == last
+    assert _on_remote(remote, objects) == objects
+    assert _row_names(remote) == []
+
+
+_KEYED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def first(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def tree(text: str) -> Annotated[dict[str, str], directory]:
+    return {"a.txt": text.upper(), "sub/b.txt": text.lower()}
+
+
+@stage
+def pick(a: str) -> str:
+    return a + "!"
+
+
+with Pipeline("p") as pipeline:
+    text = pipeline.input("in.txt", t=str)
+    first(text)
+    pick(tree(text)["a.txt"])
+"""
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        pytest.param("p/first", id="file"),
+        pytest.param("p/tree", id="dir"),
+        pytest.param("p/pick", id="dir-file"),
+    ],
+)
+def test_the_push_key_from_a_lock_equals_the_runs_key(
+    remote: _Remote,
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    stage: str,
+) -> None:
+    """B37: the key `pivot push --remote-run-cache <stage>` rebuilds from the stage's lock (its
+    code manifest, params and dependency hashes, with the registry's dependencies and outputs)
+    is the run key the worker computed in the run that wrote that lock: for a file output, a
+    directory output, and a stage that reads one file of a directory."""
+    submit = mocker.spy(worker_pool.WorkerPool, "submit")
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_KEYED_PIPELINE)
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "in.txt").write_text("hello\n")
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump({"remotes": {_REMOTE: remote.url}})
+        )
+        _ok(runner.invoke(cli.cli, ["repro"]))
+        _ok(runner.invoke(cli.cli, ["push", "--remote-run-cache", stage]))
+
+    result = _submitted(submit)[stage].result
+    assert "run_key" in result
+    assert _row_names(remote) == [f"{remote.prefix}ac/{stage}/{result['run_key']}.json"]
