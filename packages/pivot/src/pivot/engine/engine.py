@@ -746,8 +746,10 @@ class Engine:
         """Initialize the async engine in IDLE state.
 
         ``parallel``, ``max_workers``, ``resource_capacity``, ``no_commit`` and ``on_error`` are
-        the session's run options, as a watch or serve session's command line gives them (its
-        startup run's): RPC runs and the runs the engine starts itself take them.
+        the session's run options: its startup run, its RPC runs and the runs the engine starts
+        itself take them. A watch, serve or TUI command passes ``resource_capacity``,
+        ``no_commit`` and ``on_error`` from its command line; no command line sets ``parallel``
+        or ``max_workers``, which keep their defaults there.
         """
         self._pipeline = pipeline
         self._all_pipelines = all_pipelines
@@ -1311,9 +1313,10 @@ class Engine:
         event, replayed once that run ends. Queued requests with the same options
         (``_same_options``) merge into one replay, which the cancelled run's request joins;
         requests whose options differ run one after another, the cancelled run's first, then
-        the oldest. While a run is cancelling, the event joins the queue. An explicit cancel,
-        before or after, keeps the cancelled run's stages out of the replay. The queued restart
-        with a deferred reload's re-run's options is folded into that re-run.
+        the oldest. When a reload was deferred to that run's end, its re-run runs first, with
+        the queued restart of its options folded in, and the others replay after it. While a
+        run is cancelling, the event joins the queue. An explicit cancel, before or after, keeps
+        the cancelled run's stages out of the replay.
         ``recover_missing`` is only set after a filesystem event was admitted as a
         missing-input recovery.
         """
@@ -1340,8 +1343,9 @@ class Engine:
         self._queue_cancelled_request()
         pending = self._take_queued(event)
         if pending is not None:
-            # A run starts while restarts wait only when a reload's re-run or a missing-input
-            # recovery starts; it runs those with its options too
+            # A run starts while restarts wait when a reload's re-run or a missing-input
+            # recovery starts, or when a request arrives while a reload deferred to a run's end
+            # imports the edited code; it runs those with its options too
             pending = self._drop_removed_stages(pending)
             if pending is not None:
                 event = _merge_run_requests(pending, event)
@@ -1455,14 +1459,15 @@ class Engine:
 
     def _queue_cancelled_request(self) -> None:
         """Put the cancelled run's request first in the queue, merged with the queued request
-        with its options, if there is one; it replays only with a restart.
+        with its options, if there is one. A run is cancelled only for a restart, so its request
+        replays even when a reload removed every stage of the restarts that cancelled it.
 
         The cancelled run's request is held apart until now so an explicit cancel made after the
         restart was queued can still drop it.
         """
         cancelled = self._cancelled_request
         self._cancelled_request = None
-        if cancelled is None or not self._restart_pending:
+        if cancelled is None:
             return
         queued = self._take_queued(cancelled)
         self._restart_pending.insert(
@@ -1486,8 +1491,10 @@ class Engine:
 
     def _drop_removed_stages_from_queue(self) -> None:
         """Take the stages a reload removed out of every request waiting to replay, the
-        cancelled run's included; drop a request left with none."""
-        self._queue_cancelled_request()
+        cancelled run's included, which stays apart so an explicit cancel can still drop it;
+        drop a request left with none."""
+        if self._cancelled_request is not None:
+            self._cancelled_request = self._drop_removed_stages(self._cancelled_request)
         self._restart_pending = [
             kept
             for request in self._restart_pending
@@ -3647,11 +3654,8 @@ class Engine:
             reran = await self._reload_and_rerun(event)
         finally:
             self._reload_done.set()
-        # The requests waiting to replay, the cancelled run's among them, lose the stages the
-        # reload removed; a re-run it started has taken those of its options. A queue a
-        # missing input holds reaches here through a reload made while no run runs.
-        self._drop_removed_stages_from_queue()
-        # A good reload that starts no run leaves the waiting requests to replay now
+        # A good reload that starts no run leaves the waiting requests to replay now; the reload
+        # has taken the stages it removed out of them (``_reload_and_rerun``)
         await self._replay_restarts()
         if not event["data_paths"]:
             return
@@ -3683,6 +3687,10 @@ class Engine:
 
         # Reload registry - returns the old stages on success, the error message on failure
         reload_result = await self._reload_registry()
+        # Before any await and before the re-run starts: the requests waiting to replay, the
+        # cancelled run's among them, lose the stages the reload removed, so none that replays
+        # names one. A rejected reload keeps the old pipeline, so nothing changes then.
+        self._drop_removed_stages_from_queue()
 
         if isinstance(reload_result, str):
             _logger.error(

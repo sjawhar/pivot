@@ -189,7 +189,7 @@ After `COMPLETED` or `FAILED`, the state returns to `WATCHING` to await further 
 
 ## Thread Safety
 
-Input events are handled one at a time on the engine's event loop, and a run's end (its restart and a deferred reload) runs on the same loop, so they need no locks between them. A `run` request that arrives during execution is accepted: it cancels the running run, which replays with it once it ends, merged into one run when their options are the same and one after the other when they differ (see [run](#run)).
+A `run` request that arrives during execution is accepted: it cancels the running run, which replays with it once it ends, merged into one run when their options are the same and one after the other when they differ (see [run](#run)). A reload deferred to the end of a run overlaps the input loop while it imports the edited code, so a request already queued can start a run then; `run` sent while a reload is in flight is refused with `-32004`.
 
 ## Error Codes
 
