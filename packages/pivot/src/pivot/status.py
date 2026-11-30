@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     from networkx import DiGraph
 
     from pivot.registry import RegistryStageInfo
+    from pivot.remote import protocol
     from pivot.storage.track import PvtData
 
 logger = logging.getLogger(__name__)
@@ -728,6 +729,7 @@ def get_tracked_files_status(
     on_progress: Callable[[int, int], None] | None = None,
     *,
     skip: track.PvtSkip | None = None,
+    warned: set[str] | None = None,
 ) -> list[TrackedFileInfo]:
     """Get status for all tracked files.
 
@@ -736,8 +738,10 @@ def get_tracked_files_status(
         on_progress: Optional callback called with (completed, total) after each file.
         skip: Leaves a .pvt out of the tracked files (``track.discover_pvt_files``): a stage's
             own member of its output (``member_skip.own_member_skip``).
+        warned: The warnings about ``.pvt`` files this command already printed, shared with the
+            remote count's discovery (``track.discover_pvt_files``).
     """
-    tracked = track.discover_pvt_files(project_root, skip=skip)
+    tracked = track.discover_pvt_files(project_root, skip=skip, warned=warned)
     total = len(tracked)
     results = list[TrackedFileInfo]()
 
@@ -792,9 +796,12 @@ def get_tracked_files_status(
 def get_remote_status(
     remote_name: str | None,
     cache_dir: pathlib.Path,
+    count_pull: Callable[[protocol.RemoteStorage, str, set[str]], int],
 ) -> RemoteSyncInfo:
-    """Get remote sync status: ``push_count`` objects an untargeted ``pivot push`` uploads and
-    ``pull_count`` objects an untargeted ``pivot pull`` downloads (``compare_status``).
+    """Get remote sync status: ``push_count`` objects an untargeted ``pivot push`` uploads
+    (``compare_status``), and ``pull_count`` objects an untargeted ``pivot pull`` downloads, as
+    ``count_pull`` counts them given the remote opened, its resolved name and the objects its
+    listing holds that the cache lacks (``compare_status``'s ``remote_only``).
 
     Raises:
         RemoteNotConfiguredError: If no remotes are configured
@@ -819,7 +826,7 @@ def get_remote_status(
         name=resolved_name,
         url=url,
         push_count=len(status["local_only"]),
-        pull_count=len(status["remote_only"]),
+        pull_count=count_pull(remote_storage, resolved_name, status["remote_only"]),
     )
 
 
@@ -885,14 +892,18 @@ def get_suggestions(
     missing_reads_count: int = 0,
     remote_configured: bool = False,
     orphaned_instances: int = 0,
+    pull_command: str = "pivot pull",
 ) -> list[str]:
+    """What to run next, each pull suggestion naming ``pull_command``: the pull that covers
+    what status counted (``pivot pull --all`` when status loaded every pipeline, or found
+    none)."""
     suggestions = list[str]()
 
     # A clone whose locks are current but whose outputs are absent: pulling restores them
     # without recomputing, so it comes before the repro suggestion.
     if missing_outputs_count > 0 and remote_configured:
         suggestions.append(
-            f"Run `pivot pull` to restore outputs of {missing_outputs_count} "
+            f"Run `{pull_command}` to restore outputs of {missing_outputs_count} "
             + f"{_pluralize(missing_outputs_count, 'stage')} from the remote"
         )
 
@@ -900,7 +911,7 @@ def get_suggestions(
     # stages are then current without running.
     if missing_reads_count > 0 and remote_configured:
         suggestions.append(
-            f"Run `pivot pull` to fetch the objects {missing_reads_count} "
+            f"Run `{pull_command}` to fetch the objects {missing_reads_count} "
             + f"{_pluralize(missing_reads_count, 'stage')} read by hash from the remote"
         )
 
@@ -921,7 +932,7 @@ def get_suggestions(
 
     if pull_count > 0:
         suggestions.append(
-            f"Run `pivot pull` to download {pull_count} {_pluralize(pull_count, 'file')}"
+            f"Run `{pull_command}` to download {pull_count} {_pluralize(pull_count, 'file')}"
         )
 
     if orphan_count > 0:

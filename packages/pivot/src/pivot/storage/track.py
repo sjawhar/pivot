@@ -602,11 +602,22 @@ def _walk(
     return candidates, listings
 
 
+def _warn_skipped(message: str, warned: set[str] | None) -> None:
+    """Warn with ``message``, which names a ``.pvt`` discovery leaves out and why, unless it is
+    in ``warned``, the messages this command already printed; add it there."""
+    if warned is not None:
+        if message in warned:
+            return
+        warned.add(message)
+    logger.warning(message)
+
+
 def _read_pvt_files(
     candidates: list[pathlib.Path],
     root: pathlib.Path,
     skip: PvtSkip | None,
     unreadable: list[tuple[pathlib.Path, str]] | None = None,
+    warned: set[str] | None = None,
 ) -> dict[str, PvtData]:
     result = dict[str, PvtData]()
     for pvt_path in candidates:
@@ -620,11 +631,11 @@ def _read_pvt_files(
             reason = parsed if isinstance(parsed, str) else "invalid or unreadable tracking data"
             if unreadable is not None:
                 unreadable.append((pvt_path, reason))
-            logger.warning("Skipping %s: %s", pvt_path, reason)
+            _warn_skipped(f"Skipping {pvt_path}: {reason}", warned)
             continue
         data_path, warning = restore_target(pvt_path, data["path"], root)
         if warning is not None:
-            logger.warning(warning)
+            _warn_skipped(warning, warned)
         if data_path is not None:
             result[str(project.normalize_path(data_path))] = data
     return result
@@ -893,6 +904,7 @@ def discover_pvt_files(
     *,
     skip: PvtSkip | None = None,
     unreadable: list[tuple[pathlib.Path, str]] | None = None,
+    warned: set[str] | None = None,
 ) -> dict[str, PvtData]:
     """Find all readable .pvt files under root, returning {data_path: PvtData}.
 
@@ -903,13 +915,16 @@ def discover_pvt_files(
     feeds writes there (see ``restore_target``). ``skip`` receives None for unreadable files.
     Those left out are warned about and optionally collected in ``unreadable``; the command's
     ownership checks or ``refuse_unreadable_pvt_files`` decide whether they block its operation.
+    ``warned`` holds the warnings the command already printed: a command that discovers twice
+    (a pull names what to fetch, then its checkout restores) passes one set to both, and says
+    each thing it leaves out once.
     """
     mount_table = mounts.read_mounts()
     fd, memo = _open_memo(mount_table, write=False)
     if fd is not None:
         os.close(fd)
     candidates, _ = _walk(root, _trusted_listings(memo, root), mount_table, record=False)
-    return _read_pvt_files(candidates, root, skip, unreadable)
+    return _read_pvt_files(candidates, root, skip, unreadable, warned)
 
 
 def discover_pvt_files_and_update_memo(

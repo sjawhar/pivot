@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections
+import functools
 import sys
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -12,6 +13,7 @@ from pivot import status as status_mod
 from pivot.cli import completion, console
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
+from pivot.cli import remote as cli_remote
 from pivot.engine import graph as engine_graph
 from pivot.remote import config as remote_config
 from pivot.storage import ownership
@@ -231,7 +233,7 @@ def status(
 
         try:
             tracked_status = status_mod.get_tracked_files_status(
-                project_root, on_progress, skip=skip
+                project_root, on_progress, skip=skip, warned=cli_helpers.warned_in_context()
             )
         finally:
             if pbar is not None:
@@ -239,7 +241,11 @@ def status(
 
     if show_remote:
         try:
-            remote_status = status_mod.get_remote_status(None, resolved_cache_dir)
+            remote_status = status_mod.get_remote_status(
+                None,
+                resolved_cache_dir,
+                functools.partial(cli_remote.untargeted_pull_count, resolved_cache_dir),
+            )
         except exceptions.RemoteNotConfiguredError:
             if remote_only:
                 raise click.ClickException(
@@ -283,6 +289,11 @@ def status(
         missing_reads_count=missing_reads_count,
         remote_configured=missing_outputs_count + missing_reads_count > 0,
         orphaned_instances=len(orphaned),
+        # A bare pull with no pipeline found refuses without --all, and with --all here the
+        # counts cover every pipeline: the suggested pull covers what status counted.
+        pull_command="pivot pull --all"
+        if pipeline is None or cli_decorators.get_all_pipelines_from_context()
+        else "pivot pull",
     )
 
     # Quiet mode: no output, exit 1 if there are issues needing attention

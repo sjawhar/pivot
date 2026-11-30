@@ -803,7 +803,7 @@ def _warn_format_once(path: str, mtime_ns: int, older: bool) -> None:
     else:
         logger.warning(
             "%s was written by a newer pivot; this pivot cannot read it and reads it as missing, "
-            + "so its stage is decided afresh",
+            + "so its stage is decided afresh and no pull fetches what it records",
             path,
         )
 
@@ -1198,7 +1198,11 @@ class StageLock:
             return None
 
     def read(
-        self, *, cache_dir: pathlib.Path | None = None, warn_old_format: bool = True
+        self,
+        *,
+        cache_dir: pathlib.Path | None = None,
+        warn_old_format: bool = True,
+        warn_newer_format: bool = True,
     ) -> LockData | None:
         """Read lock file, converting storage format to internal format.
 
@@ -1207,9 +1211,11 @@ class StageLock:
         at ``cache_dir`` (``listing.store_object``), where every listing read finds it, since no
         listing file is committed beside such a lock. Nothing reruns or restores differently
         because of the format alone; the stage's next lock write writes this format. A lock a
-        newer pivot wrote is read as missing. ``warn_old_format`` logs either, once per process
-        for each such lock; a worker reads without it, since the process that dispatched the
-        stage has already warned.
+        newer pivot wrote is read as missing. ``warn_old_format`` and ``warn_newer_format`` log
+        each, once per process for each such lock. A worker reads without either, since the
+        process that dispatched the stage has already warned; an untargeted pull's walk over
+        every lock file (``remote.sync._pull_hashes``) reads without the older one, which names
+        a lock write that walk never makes.
         """
         data = self._load()
         if data is None:
@@ -1223,7 +1229,7 @@ class StageLock:
         error = lock_data_error(data)
         if error is not None:
             if version is not None and version > SCHEMA_VERSION:
-                if warn_old_format:
+                if warn_newer_format:
                     self._warn_format(older=False)
             elif isinstance(error, UnsafeLockPath):
                 logger.warning(

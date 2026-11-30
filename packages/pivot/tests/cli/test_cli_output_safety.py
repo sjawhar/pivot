@@ -230,7 +230,9 @@ def test_get_remote_status_hides_the_credential_of_the_remote_url(
     mocker.patch.object(transfer, "create_remote_from_name", return_value=(remote, "origin"))
     mocker.patch.object(remote_config, "get_remote_url", return_value=url)
 
-    result = status_mod.get_remote_status(None, set_project_root / ".pivot" / "cache")
+    result = status_mod.get_remote_status(
+        None, set_project_root / ".pivot" / "cache", mocker.Mock(return_value=0)
+    )
 
     assert result["url"] == "s3://***@bucket/prefix"
 

@@ -197,13 +197,7 @@ def _get_file_hash_from_stages(
     from pivot.cli import helpers as cli_helpers
 
     stages_dir = lock.get_stages_dir(state_dir)
-    stage_names = set[str]()
-    for scanned_dir in (stages_dir, state_dir_mod.other_stages_dir_for(stages_dir)):
-        if scanned_dir is not None and scanned_dir.is_dir():
-            stage_names.update(
-                lock_file.relative_to(scanned_dir).with_suffix("").as_posix()
-                for lock_file in scanned_dir.rglob("*.lock")
-            )
+    stage_names = _locked_stage_names(stages_dir)
 
     for stage_name in sorted(stage_names):
         try:
@@ -280,6 +274,7 @@ def _mapped_source_listing(
     *,
     require_members: bool,
     unstored: set[str] | None,
+    source_listings: dict[str, set[str]],
 ) -> set[str]:
     """The listing object of the directory output that ``stage_name``, an instance of a mapped
     stage (``Pipeline.map``), is mapped over; empty for any other stage.
@@ -287,21 +282,26 @@ def _mapped_source_listing(
     A clone without the producer's committed listing fetches this object to expand the mapped
     stage before it can pull or check out the instance, so the instance's set holds it. It is
     stored from the committed listing when the cache lacks it, so push can send it, or added to
-    ``unstored`` (a dry run).
+    ``unstored`` (a dry run). ``source_listings`` holds the answer for each mapped stage already
+    asked about, by its name: every instance of one mapped stage has the same answer, so the
+    producer's lock and listing are read once, not once per instance.
     """
     template = registry.template_of(stage_name, templates)
     if template is None:
         return set()
+    if template in source_listings:
+        return source_listings[template]
+    source_listings[template] = set()
     source = templates[template]["source"]
     if source.producer not in all_stages:
-        return set()
+        return source_listings[template]
     stages_dir = lock.get_stages_dir(
         registry.get_stage_state_dir(all_stages[source.producer], state_dir)
     )
     lock_data = lock.StageLock(source.producer, stages_dir).read(cache_dir=files_dir)
     record = expansion.recorded_directory(source, lock_data)
     if record is None:
-        return set()
+        return source_listings[template]
     _output_blobs(
         record,
         stages_dir,
@@ -311,7 +311,8 @@ def _mapped_source_listing(
         require_members=require_members,
         unstored=unstored,
     )
-    return {record["hash"]}
+    source_listings[template] = {record["hash"]}
+    return source_listings[template]
 
 
 def get_target_hashes(
@@ -335,20 +336,23 @@ def get_target_hashes(
     objects; a directory names its listing object and its files' objects. No target names its
     stage's dependencies or tracked inputs: checkout does not restore them, and without them a
     later run recomputes the upstream stages or stops naming a missing tracked input. They are
-    targets of their own; an untargeted pull fetches every object on the remote. An instance of
-    a mapped stage of ``templates`` also names the listing object of the directory it is mapped
-    over, which a clone fetches to expand it (``_mapped_source_listing``). A registered stage,
-    or a declared output, with no recorded hash names nothing.
+    targets of their own; an untargeted pull fetches the objects of every stage and tracked path
+    (``_pull_hashes``). An instance of a mapped stage of ``templates`` also names the listing
+    object of the directory it is mapped over, which a clone fetches to expand it
+    (``_mapped_source_listing``). A registered stage, or a declared output, with no recorded
+    hash names nothing.
 
     ``cache_dir`` is the cache root (``config.locate_cache_dir()`` when None). With
     ``require_members`` (push), a directory whose committed listing cannot be read and whose
     listing object the cache lacks raises rather than naming an object that is not there
     (``_blob_hashes``); without it, such a directory names its listing object alone and is added
     to ``unlisted``. A directory listing the cache lacks is stored in it from the committed
-    listing; with ``unstored`` (a dry run) its hash is added there instead, and nothing is
-    written to the cache. A ``*.pvt`` file a stage wrote as its own member resolves nothing
+    listing; with ``unstored`` (a dry run) its hash is added there instead, and the committed
+    listing is not written to the cache. Reading a lock an older pivot wrote stores the
+    listings it holds inline in the cache in a dry run too (``lock.StageLock.read``). A
+    ``*.pvt`` file a stage wrote as its own member resolves nothing
     (``member_skip.own_member_skip``: the stages of ``all_stages`` by the registry, any other by
-    its lock in ``state_dir``).
+    its lock or its ``--no-commit`` record in ``state_dir``).
 
     Raises:
         UnknownTargetError: Naming each target that is not a stage, stage output or tracked
@@ -360,7 +364,8 @@ def get_target_hashes(
     hashes = set[str]()
     output_identities: dict[str, types.ArtifactIdentity] | None = None
     unresolved = list[str]()
-    skip = member_skip.own_member_skip(proj_root, all_stages or {}, state_dir, files_dir)
+    skip: track.PvtSkip | None = None
+    source_listings = dict[str, set[str]]()
 
     for target in targets:
         original_target = target
@@ -382,6 +387,7 @@ def get_target_hashes(
                     files_dir,
                     require_members=require_members,
                     unstored=unstored,
+                    source_listings=source_listings,
                 )
             if target_identity.key is None:
                 target_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
@@ -464,9 +470,12 @@ def get_target_hashes(
                     files_dir,
                     require_members=require_members,
                     unstored=unstored,
+                    source_listings=source_listings,
                 )
             continue
 
+        if skip is None:
+            skip = member_skip.own_member_skip(proj_root, all_stages or {}, state_dir, files_dir)
         pvt_blobs = _get_file_hash_from_pvt(
             rel_path,
             proj_root,
@@ -522,9 +531,10 @@ async def compare_status(
     """Compare the local cache with the remote, listing the remote's objects.
 
     ``local_only`` holds what an untargeted push uploads: the cached objects neither the remote
-    index nor the listing holds. ``remote_only`` holds what an untargeted pull downloads: the
-    remote's objects the cache lacks. Each cached object the listing shows on the remote is
-    recorded in the index, as a push records it.
+    index nor the listing holds. ``remote_only`` holds the remote's objects the cache lacks, of
+    which an untargeted pull downloads those the checkout references (``pull_dry_run``'s
+    ``listed``). Each cached object the listing shows on the remote is recorded in the index, as
+    a push records it.
     """
     _t = metrics.start()
     indexed = state_db.remote_hashes_intersection(remote_name, local_hashes)
@@ -714,13 +724,16 @@ def push_dry_run(
     *,
     templates: Mapping[str, MapTemplate] | None = None,
 ) -> TransferSummary:
-    """What ``push`` would do, uploading and recording nothing: ``transferred`` counts the
-    objects it would upload, ``failed`` and ``errors`` the objects it could not send.
+    """What ``push`` would do, uploading nothing and leaving the remote index as it is:
+    ``transferred`` counts the objects it would upload, ``failed`` and ``errors`` the objects
+    it could not send.
 
     ``state_db`` is read only, None when the project has none. Its index answers for the
     remote as it does for ``push``: unless it records another URL for this remote, which
     ``push`` would clear first. A directory listing ``push`` would store in the cache from its
-    committed file before sending it is not stored, and counts as the cache's.
+    committed file before sending it is not stored, and counts as the cache's. Reading a lock
+    an older pivot wrote stores the listings it holds inline in the cache, creating the cache
+    directory when there is none, as every command that reads such a lock does.
     """
     unstored = set[str]()
     hashes = _push_hashes(cache_dir, state_dir, targets, all_stages, templates, unstored)
@@ -747,20 +760,43 @@ def push_dry_run(
     )
 
 
-async def _pull_hashes(
+def _locked_stage_names(stages_dir: pathlib.Path) -> set[str]:
+    """The stage of each lock file under ``stages_dir`` and its legacy counterpart
+    (``state_dir_mod.other_stages_dir_for``), an instance of a mapped stage included
+    (``lock.stage_lock_files``, which leaves out an entry that is no lock file or whose name
+    cannot name a stage); ``lock.StageLock`` reads each from ``stages_dir``, the legacy one
+    beside it."""
+    names = set[str]()
+    for scanned_dir in (stages_dir, state_dir_mod.other_stages_dir_for(stages_dir)):
+        if scanned_dir is not None:
+            names.update(lock.stage_lock_files(scanned_dir))
+    return names
+
+
+def _pull_hashes(
     cache_dir: pathlib.Path,
     state_dir: pathlib.Path,
-    remote: protocol.RemoteStorage,
     targets: list[str] | None,
     all_stages: dict[str, RegistryStageInfo] | None,
     templates: Mapping[str, MapTemplate] | None,
     unlisted: dict[str, types.DirHash] | None = None,
     unstored: set[str] | None = None,
+    warned: set[str] | None = None,
 ) -> set[str]:
     """The objects a pull of ``targets`` fetches when the cache lacks them: their objects
     (``get_target_hashes``, which adds each directory whose listing is not local to
-    ``unlisted``, and to ``unstored`` a listing it would store), or every object on the remote
-    when there are no targets.
+    ``unlisted``, and to ``unstored`` a listing it would store).
+
+    With no targets, what is committed on disk, read without loading or expanding a pipeline:
+    the outputs and ``reads`` of every lock file in the stages directory of ``state_dir`` and
+    its legacy counterpart (an instance of a mapped stage, and a stage the pipeline no longer
+    has, included; every stage of a project keeps its lock there, since ``discovery`` refuses a
+    stage whose own ``state_dir`` is not the project's), the path every ``.pvt`` file tracks (a
+    stage's own member of its output left out, as ``pivot checkout`` leaves it), and, for each
+    of those locks this pivot can read, the outputs its stage's lock records at git HEAD
+    (``_head_output_blobs``). A metric, which git tracks, is named too and is on no remote. An
+    object on the remote that none of these names is not fetched. ``warned`` holds the
+    warnings about ``.pvt`` files this command already printed (``track.discover_pvt_files``).
 
     Raises:
         UnknownTargetError: A target is not a stage, stage output or tracked path.
@@ -775,7 +811,101 @@ async def _pull_hashes(
             unlisted=unlisted,
             unstored=unstored,
         )
-    return await remote.list_hashes()
+    files_dir = cache_dir / "files"
+    stages_dir = lock.get_stages_dir(state_dir)
+    hashes = set[str]()
+    locked = list[str]()
+    for stage_name in sorted(_locked_stage_names(stages_dir)):
+        # A lock an older pivot wrote holds its directory listings inline; reading it stores
+        # them in the cache, in a dry run too, as every other lock read does, so the dry run
+        # names the same files the pull fetches. The warning that the next lock write uses this
+        # format belongs to the command that writes it; this walk reads a lock only to collect
+        # its hashes, and reads the lock of a stage the pipeline no longer has, which is never
+        # written again. A lock a newer pivot wrote reads as missing, with the warning that
+        # says so, since its objects are then not fetched.
+        lock_data = lock.StageLock(stage_name, stages_dir).read(
+            cache_dir=files_dir, warn_old_format=False
+        )
+        if lock_data is None:
+            continue
+        locked.append(stage_name)
+        for identity, out_hash in lock_data["output_hashes"].items():
+            hashes |= _output_blobs(
+                out_hash,
+                stages_dir,
+                identity,
+                files_dir,
+                lock_data,
+                unlisted=unlisted,
+                unstored=unstored,
+            )
+        if "reads" in lock_data:
+            hashes.update(lock_data["reads"])
+    proj_root = project.get_project_root()
+    skip = member_skip.own_member_skip(proj_root, all_stages or {}, state_dir, files_dir)
+    tracked = track.discover_pvt_files(proj_root, skip=skip, warned=warned)
+    for data_path, pvt_data in tracked.items():
+        hashes |= _tracked_blobs(
+            pathlib.Path(data_path), pvt_data, files_dir, unlisted=unlisted, unstored=unstored
+        )
+    return hashes | _head_output_blobs(locked, files_dir, unlisted, unstored)
+
+
+def _head_output_blobs(
+    stage_names: list[str],
+    files_dir: pathlib.Path,
+    unlisted: dict[str, types.DirHash] | None,
+    unstored: set[str] | None,
+) -> set[str]:
+    """The cache objects of the outputs each of ``stage_names``' locks records at git HEAD. A run
+    since the last commit changes the workspace's lock, and ``pivot diff`` compares the
+    workspace's outputs with git HEAD's, telling the user to run ``pivot fetch`` when the cache
+    lacks HEAD's content: an untargeted fetch or pull gets it. A directory's listing is read
+    from the lock itself (an older pivot's) or the cache, else its object is named alone and
+    added to ``unlisted``, for the pull to fetch its files next. Without a lock at HEAD (no
+    commit yet) this names nothing, and where the git history cannot be read (a state
+    directory outside the project, a repository format this reader does not know) it warns and
+    names nothing, leaving the rest of the transfer as it is.
+
+    ``show.common`` is imported here, not at module level: it loads the whole ``show`` package
+    and ``tabulate``, which every command that imports this module would otherwise pay for at
+    startup, a pull or not."""
+    from pivot.show import common as show_common
+
+    try:
+        committed_locks = show_common.read_lock_files_from_head(stage_names)
+    except exceptions.ConfigError as e:
+        logger.warning("Not fetching what git HEAD's locks record: %s", e)
+        return set()
+    blobs = set[str]()
+    for committed in committed_locks.values():
+        if committed is None:
+            continue
+        for entry in committed.data["outs"]:
+            inline = committed.listings.get(entry["key"])
+            blobs |= _blob_hashes(
+                lock.entry_hash_info(entry),
+                lambda record, inline=inline: (
+                    inline if inline is not None else listing.read(None, record, files_dir)
+                ),
+                files_dir,
+                unlisted=unlisted,
+                unstored=unstored,
+            )
+    return blobs
+
+
+def _listed_files(unlisted: Mapping[str, types.DirHash], files_dir: pathlib.Path) -> set[str]:
+    """The file objects named by each listing of ``unlisted`` the cache holds now that a pull's
+    first round fetched it; a listing still missing, or not matching its hash, names none."""
+    files = set[str]()
+    for record in unlisted.values():
+        try:
+            members = listing.read(None, record, files_dir)
+        except (exceptions.ListingMissingError, exceptions.CorruptListingError):
+            continue
+        files.update(entry["hash"] for entry in members["files"])
+    return files
 
 
 async def _pull_async(
@@ -791,6 +921,7 @@ async def _pull_async(
     *,
     templates: Mapping[str, MapTemplate] | None = None,
     prefetched: frozenset[str] | None = None,
+    warned: set[str] | None = None,
 ) -> TransferSummary:
     """Pull cache files from remote (async implementation)."""
     _t = metrics.start()
@@ -798,13 +929,22 @@ async def _pull_async(
     jobs = jobs if jobs is not None else config.get_remote_jobs()
 
     check_remote_url(state_db, remote_name, remote)
-    needed_hashes = await _pull_hashes(cache_dir, state_dir, remote, targets, all_stages, templates)
+    unlisted = dict[str, types.DirHash]()
+    needed_hashes = _pull_hashes(
+        cache_dir, state_dir, targets, all_stages, templates, unlisted, warned=warned
+    )
 
     if not needed_hashes:
         metrics.end("sync.pull_async", _t)
         return TransferSummary(transferred=len(prefetched), skipped=0, failed=0, errors=[])
 
     local_hashes = get_local_cache_hashes(cache_dir)
+    # An untargeted pull asks only for the objects the remote lists: one neither the cache nor
+    # the remote holds is no failure here, and checkout reports the file it cannot restore. A
+    # targeted pull fails naming it.
+    on_remote = None if targets else await remote.list_hashes()
+    if on_remote is not None:
+        needed_hashes -= needed_hashes - local_hashes - on_remote
     missing_locally = needed_hashes - local_hashes
 
     if not missing_locally:
@@ -824,13 +964,15 @@ async def _pull_async(
 
     results = await remote.download_batch(items, concurrency=jobs, callback=callback, readonly=True)
     downloaded = set(missing_locally)
-    if targets and any(r["success"] for r in results):
+    if unlisted and any(r["success"] for r in results):
         # A directory whose listing was neither committed nor cached named only its listing
-        # object; with the listing now cached, its files can be named and fetched.
-        named_now = get_target_hashes(
-            targets, state_dir, all_stages=all_stages, cache_dir=cache_dir, templates=templates
-        )
-        second = sorted(named_now - needed_hashes - get_local_cache_hashes(cache_dir))
+        # object; with the listing now cached, its files can be named and fetched. Only those
+        # listings are read again: every other object was named in the first round.
+        local_now = get_local_cache_hashes(cache_dir)
+        named_now = _listed_files(unlisted, files_dir)
+        if on_remote is not None:
+            named_now -= named_now - local_now - on_remote
+        second = sorted(named_now - needed_hashes - local_now)
         if second:
             needed_hashes |= named_now
             downloaded.update(second)
@@ -869,11 +1011,16 @@ def pull(
     *,
     templates: Mapping[str, MapTemplate] | None = None,
     prefetched: frozenset[str] | None = None,
+    warned: set[str] | None = None,
 ) -> TransferSummary:
-    """Pull cache files from remote storage. ``templates`` are the pipeline's mapped stages
-    (``get_target_hashes``). ``prefetched`` are the objects this command downloaded before the
-    pull (``fetch_objects``: listings mapped stages expand over); the summary counts them
-    transferred, never skipped."""
+    """Pull from remote storage the objects of ``targets`` the cache lacks, or with no targets
+    those of every committed lock file, every tracked path, and the locks at git HEAD of the
+    stages whose lock on disk this pivot can read (``_pull_hashes``). ``templates`` are the
+    pipeline's mapped stages, read for ``targets`` only (``get_target_hashes``). ``prefetched``
+    are the objects this command downloaded before the pull (``fetch_objects``: listings mapped
+    stages expand over); the summary counts them transferred, never skipped. ``warned`` holds
+    the warnings about ``.pvt`` files this command already printed, for a pull whose checkout
+    discovers them again (``track.discover_pvt_files``)."""
     return asyncio.run(
         _pull_async(
             cache_dir,
@@ -887,6 +1034,7 @@ def pull(
             all_stages,
             templates=templates,
             prefetched=prefetched,
+            warned=warned,
         )
     )
 
@@ -942,16 +1090,26 @@ async def _pull_dry_run_async(
     jobs: int,
     all_stages: dict[str, RegistryStageInfo] | None,
     templates: Mapping[str, MapTemplate] | None,
+    listed: set[str] | None,
+    warned: set[str] | None = None,
 ) -> TransferSummary:
     unlisted = dict[str, types.DirHash]()
     unstored = set[str]()
-    needed = await _pull_hashes(
-        cache_dir, state_dir, remote, targets, all_stages, templates, unlisted, unstored
+    needed = _pull_hashes(
+        cache_dir, state_dir, targets, all_stages, templates, unlisted, unstored, warned
     )
     # A listing the pull would store from its committed file is not stored, and counts as local.
     local = get_local_cache_hashes(cache_dir) | unstored
     missing = needed - local
-    on_remote = await _held_by(remote, missing, jobs) if targets else missing
+    if targets:
+        listed = None
+        on_remote = await _held_by(remote, missing, jobs)
+    else:
+        # An untargeted pull asks only for the objects the remote lists (``_pull_async``)
+        listed = listed if listed is not None else await remote.list_hashes()
+        on_remote = missing & listed
+        needed -= missing - on_remote
+        missing = on_remote
     # A directory whose listing is neither committed nor cached names its listing object alone;
     # the pull fetches that listing, then the files it names, so they are counted too.
     listings, _ = await _read_remote_listings_async(
@@ -959,9 +1117,11 @@ async def _pull_dry_run_async(
     )
     files = {entry["hash"] for members in listings.values() for entry in members["files"]}
     extra = files - needed - local
+    if listed is not None:
+        extra &= listed
     needed |= extra
     missing |= extra
-    on_remote |= await _held_by(remote, extra, jobs)
+    on_remote |= extra if listed is not None else await _held_by(remote, extra, jobs)
     absent = sorted(missing - on_remote)
     return TransferSummary(
         transferred=len(on_remote),
@@ -981,12 +1141,21 @@ def pull_dry_run(
     all_stages: dict[str, RegistryStageInfo] | None = None,
     *,
     templates: Mapping[str, MapTemplate] | None = None,
+    listed: set[str] | None = None,
+    warned: set[str] | None = None,
 ) -> TransferSummary:
-    """What ``pull`` would download, downloading nothing into the cache and recording nothing:
-    ``transferred`` counts the objects the cache lacks and the remote holds, the files of a
-    listing only the remote holds included (read into a temporary directory and dropped), and
-    ``failed`` and ``errors`` the objects the remote lacks too. A directory listing ``pull``
-    would store in the cache from its committed file is not stored, and counts as the cache's."""
+    """What ``pull`` would download, downloading nothing into the cache and leaving the remote
+    index as it is: ``transferred`` counts the objects the cache lacks and the remote holds,
+    the files of a listing only the remote holds included (read into a temporary directory and
+    dropped), and ``failed`` and ``errors`` the objects of ``targets`` the remote lacks too.
+    Without targets, a referenced object the remote does not list is neither counted nor
+    failed, as ``pull`` leaves it for checkout; ``listed`` is the remote's objects the cache
+    lacks when the caller has listed them already (``compare_status``'s ``remote_only``), else
+    the remote is listed here. A directory listing ``pull`` would store in the cache from its
+    committed file is not stored, and counts as the cache's. Reading a lock an older pivot
+    wrote stores the listings it holds inline in the cache, creating the cache directory when
+    there is none, as every command that reads such a lock does. ``warned`` is as for
+    ``pull``."""
     return asyncio.run(
         _pull_dry_run_async(
             cache_dir,
@@ -997,6 +1166,8 @@ def pull_dry_run(
             jobs if jobs is not None else config.get_remote_jobs(),
             all_stages,
             templates,
+            listed,
+            warned,
         )
     )
 

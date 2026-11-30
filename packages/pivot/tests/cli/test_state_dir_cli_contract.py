@@ -729,7 +729,10 @@ def test_metrics_diff_treats_a_cache_dir_that_is_a_file_as_missing(tmp_path: pat
 def test_fetch_and_pull_download_under_an_empty_state_dir(
     tmp_path: pathlib.Path, moto_services: dict[str, str], command: str
 ) -> None:
-    """0.5.2 exits 0 with `1 transferred` under a hand-edited `core.state_dir: ''`; so does the head."""
+    """0.5.2 exits 0 with `1 transferred` under a hand-edited `core.state_dir: ''`; so does the head.
+
+    The project tracks the remote's object with a `.pvt` file: a pull or fetch without targets
+    downloads what the checkout references, not an object nothing references."""
     import xxhash
 
     s3 = boto3.client(
@@ -757,6 +760,7 @@ def test_fetch_and_pull_download_under_an_empty_state_dir(
         f"core:\n  state_dir: ''\nremotes:\n  origin: s3://{bucket}/cache\ndefault_remote: origin\n"
     )
     (root / "pipeline.py").write_text("from pivot import Pipeline\n\npipeline = Pipeline('test')\n")
+    (root / "data.txt.pvt").write_text(f"path: data.txt\nhash: {digest}\nsize: {len(content)}\n")
     env = {k: v for k, v in helpers.cli_env(home).items() if not k.startswith("AWS")}
     env.update(
         AWS_ENDPOINT_URL=moto_services["s3"],

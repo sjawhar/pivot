@@ -149,12 +149,13 @@ def _expand_mapped_targets(
 ) -> tuple[tuple[str, ...], frozenset[str]]:
     """``targets`` with each mapped stage (``Pipeline.map``) named in them replaced by its
     instances, its producer current (``cli_helpers.expand_mapped_stages``). Without targets
-    nothing is expanded: every cached object, or every remote one, is transferred.
+    nothing is expanded: a fetch or pull reads every committed lock, an instance's included
+    (``transfer.pull``), and a push sends every cached object.
 
     ``fetch_listings`` gets the listings this clone lacks of the directories that the targets'
     mapped stages are mapped over: the mapped stages the targets name (``_mapped_targets``) and
     those these are mapped over (``cli_helpers.templates_and_upstream``), no other. A fetch or
-    pull downloads them into the cache, a dry run reads them into a temporary directory. Then
+    pull downloads them into the cache, a dry run reads them into a temporary directory; then
     the mapped stages expand again. Returns the targets and the hashes downloaded, which the
     transfer that follows counts (``transfer.pull``'s ``prefetched``).
 
@@ -201,6 +202,23 @@ def _templates(pipeline: PipelineLike | None) -> dict[str, MapTemplate] | None:
     return {name: pipeline.get_template(name) for name in pipeline.list_templates()}
 
 
+def _listing_fetch(
+    dry_run: bool,
+    cache_dir: pathlib.Path,
+    state_dir: pathlib.Path,
+    remote_storage: protocol.RemoteStorage,
+    remote_name: str,
+    jobs: int,
+) -> _ListingFetch:
+    """How a fetch or pull gets a listing it lacks: a dry run reads it (``_read_listings``),
+    any other downloads it into the cache (``_fetch_listings``)."""
+    if dry_run:
+        return functools.partial(_read_listings, remote_storage, jobs)
+    return functools.partial(
+        _fetch_listings, cache_dir, state_dir, remote_storage, remote_name, jobs
+    )
+
+
 def _fetch_listings(
     cache_dir: pathlib.Path,
     state_dir: pathlib.Path,
@@ -225,6 +243,29 @@ def _read_listings(
     for a dry run's expansion: nothing is written to the cache (``_ListingFetch``)."""
     listings, errors = transfer.read_remote_listings(remote_storage, records, jobs)
     return listings, frozenset(), errors
+
+
+def untargeted_pull_count(
+    cache_dir: pathlib.Path,
+    remote_storage: protocol.RemoteStorage,
+    remote_name: str,
+    listed: set[str],
+) -> int:
+    """How many objects ``pivot pull`` with no targets downloads into the cache at
+    ``cache_dir``, as its dry run counts them, given ``listed``, the objects the remote lists
+    that the cache lacks: the count ``pivot status --remote`` reports. It reads the committed
+    locks and ``.pvt`` files, so it needs no pipeline (``transfer.pull``)."""
+    pipeline = cli_decorators.get_pipeline_from_context()
+    result = transfer.pull_dry_run(
+        cache_dir,
+        config.locate_state_dir(),
+        remote_storage,
+        remote_name,
+        all_stages=cli_helpers.get_all_stages() if pipeline is not None else None,
+        listed=listed,
+        warned=cli_helpers.warned_in_context(),
+    )
+    return result["transferred"]
 
 
 def _normalize_cli_targets(
@@ -289,10 +330,12 @@ def push(
     quiet = cli_ctx["quiet"]
     jobs = jobs if jobs is not None else config.get_remote_jobs()
 
-    # A dry run uploads and caches nothing and leaves the remote index as it is; it locates the
-    # cache and state directories without creating them. Expanding the mapped stages
-    # (Pipeline.map) its targets name opens the state database, which creates state.lmdb in the
-    # state directory when it has none.
+    # A dry run uploads nothing and leaves the remote index as it is; it locates the cache and
+    # state directories without creating them. Reading a lock an older pivot wrote stores the
+    # listings it holds inline in the cache, creating the cache directory when there is none, as
+    # every command that reads such a lock does. Expanding the mapped stages (Pipeline.map) its
+    # targets name opens the state database, which creates state.lmdb in the state directory
+    # when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
     remote_storage, resolved_name = transfer.create_remote_from_name(remote_name)
@@ -383,7 +426,8 @@ def fetch(
 
     TARGETS can be stage names or file paths. If specified, fetches those
     outputs: what 'pivot checkout' of the same targets restores. Otherwise,
-    fetches all available files from remote.
+    fetches what the .pvt files and stage locks reference: what 'pivot checkout'
+    restores, and the objects the stages read by hash.
 
     This command only downloads to the local cache. Use 'pivot pull' to also
     restore files to your workspace, or 'pivot checkout' to restore from cache.
@@ -392,9 +436,11 @@ def fetch(
     quiet = cli_ctx["quiet"]
     jobs = jobs if jobs is not None else config.get_remote_jobs()
 
-    # A dry run downloads and caches nothing and leaves the remote index as it is; it locates the
-    # cache and state directories without creating them, and reads a listing it needs from the
-    # remote into a temporary directory (_read_listings). Expanding the mapped stages
+    # A dry run downloads nothing into the cache and leaves the remote index as it is; it locates
+    # the cache and state directories without creating them, and reads a listing it needs from
+    # the remote into a temporary directory (_read_listings). Reading a lock an older pivot wrote
+    # stores the listings it holds inline in the cache, creating the cache directory when there
+    # is none, as every command that reads such a lock does. Expanding the mapped stages
     # (Pipeline.map) its targets name opens the state database, which creates state.lmdb in the
     # state directory when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
@@ -407,10 +453,8 @@ def fetch(
     targets, prefetched = _expand_mapped_targets(
         targets,
         pipeline,
-        fetch_listings=functools.partial(_read_listings, remote_storage, jobs)
-        if dry_run
-        else functools.partial(
-            _fetch_listings, cache_dir, state_dir, remote_storage, resolved_name, jobs
+        fetch_listings=_listing_fetch(
+            dry_run, cache_dir, state_dir, remote_storage, resolved_name, jobs
         ),
     )
     all_stages = cli_helpers.get_all_stages() if pipeline is not None else None
@@ -503,7 +547,8 @@ def pull(
 
     TARGETS can be stage names or file paths. If specified, pulls those
     outputs: what 'pivot checkout' of the same targets restores. Otherwise,
-    pulls all available files.
+    pulls what the .pvt files and stage locks reference: what 'pivot checkout'
+    restores, and the objects the stages read by hash.
     """
     if force and only_missing:
         raise click.ClickException("--force and --only-missing are mutually exclusive")
@@ -512,11 +557,13 @@ def pull(
     quiet = cli_ctx["quiet"]
     jobs = jobs if jobs is not None else config.get_remote_jobs()
 
-    # A dry run downloads, caches and restores nothing and leaves the remote index as it is; it
-    # locates the cache and state directories without creating them, and reads a listing it
-    # needs from the remote into a temporary directory (_read_listings). Expanding the mapped
-    # stages (Pipeline.map) its targets name opens the state database, which creates state.lmdb
-    # in the state directory when it has none.
+    # A dry run downloads nothing into the cache, restores nothing and leaves the remote index as
+    # it is; it locates the cache and state directories without creating them, and reads a
+    # listing it needs from the remote into a temporary directory (_read_listings). Reading a
+    # lock an older pivot wrote stores the listings it holds inline in the cache, creating the
+    # cache directory when there is none, as every command that reads such a lock does.
+    # Expanding the mapped stages (Pipeline.map) its targets name opens the state database,
+    # which creates state.lmdb in the state directory when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
     remote_storage, resolved_name = transfer.create_remote_from_name(remote_name)
@@ -527,10 +574,8 @@ def pull(
     targets, prefetched = _expand_mapped_targets(
         targets,
         pipeline,
-        fetch_listings=functools.partial(_read_listings, remote_storage, jobs)
-        if dry_run
-        else functools.partial(
-            _fetch_listings, cache_dir, state_dir, remote_storage, resolved_name, jobs
+        fetch_listings=_listing_fetch(
+            dry_run, cache_dir, state_dir, remote_storage, resolved_name, jobs
         ),
     )
     all_stages = cli_helpers.get_all_stages() if pipeline is not None else None
@@ -584,6 +629,8 @@ def pull(
             all_stages=all_stages,
             templates=templates,
             prefetched=prefetched,
+            # the checkout below discovers the .pvt files again and says nothing twice
+            warned=cli_helpers.warned_in_context(),
         )
 
     if not quiet:

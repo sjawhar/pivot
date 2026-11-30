@@ -293,7 +293,7 @@ pivot status [STAGES...] [OPTIONS]
 | `--stages-only` | Show only pipeline status |
 | `--tracked-only` | Show only tracked files |
 | `--remote-only` | Show only remote status |
-| `--remote` / `-r` | Include remote sync status: the files an untargeted `pivot push` would upload, and the files on the remote the local cache lacks, which an untargeted `pivot pull` would download (it lists the remote) |
+| `--remote` / `-r` | Include remote sync status: the files an untargeted `pivot push` would upload (it lists the remote), and the files an untargeted `pivot pull` would download, as `pivot pull --dry-run` counts them: those the `.pvt` files and stage locks reference that the local cache lacks and the remote holds |
 | `--check-imports` | Check for import updates (requires network). JSON adds an `imports` field. |
 | `--all` | Show status across all pipelines in the project |
 
@@ -553,7 +553,7 @@ pivot checkout [TARGETS...] [OPTIONS]
 
 **Arguments:**
 
-- `TARGETS` - Targets to restore (optional, restores all if not specified)
+- `TARGETS` - Targets to restore (optional, restores all if not specified). Without targets, a stage mapped over a directory output restores its instances' outputs when its producer is current, a tracked file the workspace lacks and whose objects the cache holds counting as present at the hash its `.pvt` records, since the same checkout restores it
 
 **Options:**
 
@@ -873,7 +873,7 @@ A file the remote lacks and the local cache does not hold fails the push (exit 1
 | Option | Description |
 |--------|-------------|
 | `--remote` / `-r NAME` | Remote name (uses default if not specified) |
-| `--dry-run` / `-n` | Show how many files a push would upload, asking the remote which it holds; fails as the push would for a file it could not send. A committed listing the push would store in the cache before uploading it counts as the cache's and is not stored: the dry run writes nothing to the cache |
+| `--dry-run` / `-n` | Show how many files a push would upload, asking the remote which it holds; fails as the push would for a file it could not send. A committed listing the push would store in the cache before uploading it counts as the cache's and is not stored; reading a lock an older pivot wrote stores in the cache the directory listings that lock holds inline, creating the cache directory when there is none, as every command that reads such a lock does |
 | `--jobs` / `-j N` | Parallel upload jobs (default: 20) |
 | `--all` | Push all stages (ignore target filtering) |
 
@@ -889,19 +889,21 @@ pivot pull [TARGETS...] [OPTIONS]
 
 **Arguments:**
 
-- `TARGETS` - Stage names or file paths to pull (optional, pulls all if not specified). A target fetches what `pivot checkout` of it restores, and for a stage the objects its lock lists under `reads`; not the outputs of the stages upstream of it or its tracked inputs, so a later `pivot repro` recomputes those stages or stops naming a missing tracked input unless they are pulled too. A mapped stage's instance, named by its stage name or by an output path it writes (`data/p/cut@a.yaml`), fetches the producer listing it needs to expand; no listing of a mapped stage the targets do not need is fetched, and a needed one the remote lacks fails the pull, naming it. An instance whose key the listing lacks (`p/cut@zz`) fails, naming the instance, and no output is transferred: a pull or fetch keeps in the cache the producer listing it downloaded to check the key, and a dry run stores nothing. The summary counts every file the pull downloaded. A target that is not a stage, stage output or tracked path fails, naming it.
+- `TARGETS` - Stage names or file paths to pull (optional). A target fetches what `pivot checkout` of it restores, and for a stage the objects its lock lists under `reads`; not the outputs of the stages upstream of it or its tracked inputs, so a later `pivot repro` recomputes those stages or stops naming a missing tracked input unless they are pulled too. A mapped stage's instance, named by its stage name or by an output path it writes (`data/p/cut@a.yaml`), fetches the producer listing it needs to expand; no listing of a mapped stage the targets do not need is fetched, and a needed one the remote lacks fails the pull, naming it. An instance whose key the listing lacks (`p/cut@zz`) fails, naming the instance, and no output is transferred: a pull or fetch keeps in the cache the producer listing it downloaded to check the key, and a dry run stores no listing it read from the remote. The summary counts every file the pull downloaded. A target that is not a stage, stage output or tracked path fails, naming it.
+
+Without targets, a pull fetches what is committed on disk, read without loading or expanding the pipelines: the outputs and `reads` of every stage lock under the state directory (each instance of a mapped stage included, and a stage the pipeline no longer has), the file or directory every `.pvt` file tracks, and, for each of those locks this pivot can read, the outputs its stage's lock records at git HEAD, so that `pivot diff` can compare an output a local run changed with HEAD's. A lock a newer pivot wrote is read as missing, with a warning that no pull fetches what it records. A pipeline that cannot be imported, or a mapped stage that cannot expand now (its producer edited, or not fingerprintable), still has its committed outputs fetched, so a later run reuses them. A file on the remote that nothing references, such as an output a later run superseded, is not fetched. Of the referenced files, the pull asks only for those the remote lists: one the remote lacks (a metric included, which git carries) is not a failure of the transfer, and checkout then names what it could not restore and exits 1. Without a pipeline, a pull with no targets needs `--all` to restore stage outputs, and `pivot status` suggests `pivot pull --all` there; `pivot fetch` needs no pipeline.
 
 **Options:**
 
 | Option | Description |
 |--------|-------------|
 | `--remote` / `-r NAME` | Remote name (uses default if not specified) |
-| `--dry-run` / `-n` | Show how many files a pull would download; with targets, asks the remote which it holds and fails naming each file it lacks. It reads from the remote into a temporary directory the listings the clone lacks that the pull would fetch, a mapped stage's producer listing (to expand the stage) and a directory's listing (to count its files). It writes nothing to the cache, not even a committed listing the pull would store there, and leaves the remote index as it is; expanding a mapped stage opens the state database, which creates it when the project has none |
+| `--dry-run` / `-n` | Show how many files a pull would download; with targets, asks the remote which it holds and fails naming each file it lacks, and without targets counts the referenced files the remote lists. It reads from the remote into a temporary directory the listings the clone lacks that the pull would fetch, a mapped stage's producer listing (to expand the stage) and a directory's listing (to count its files). It downloads nothing into the cache and stores no committed listing file there; reading a lock an older pivot wrote stores in the cache the directory listings that lock holds inline, creating the cache directory when there is none, as every command that reads such a lock does. It leaves the remote index as it is; expanding a mapped stage opens the state database, which creates it when the project has none |
 | `--jobs` / `-j N` | Parallel download jobs |
 | `--force` / `-f` | Overwrite existing workspace files |
 | `--only-missing` | Only restore files that don't exist in workspace (the default without `--force`). A directory is replaced when every changed or extra file is pivot's own earlier output (an extra empty directory holds nothing to lose), and refused (naming the files) when one holds a local change the cache lacks |
 | `--checkout-mode MODE` | `symlink`, `hardlink`, or `copy` |
-| `--all` | Pull all stages (ignore target filtering) |
+| `--all` | Load every pipeline in the project: targets may name any of their stages, and the checkout after the fetch restores all of their outputs (needed where no `pipeline.py` is found) |
 
 ---
 
@@ -915,16 +917,16 @@ pivot fetch [TARGETS...] [OPTIONS]
 
 **Arguments:**
 
-- `TARGETS` - Stage names or file paths to fetch (optional, fetches all if not specified), as `pivot pull` takes them
+- `TARGETS` - Stage names or file paths to fetch (optional), as `pivot pull` takes them; without targets, fetches what `pivot pull` without targets fetches
 
 **Options:**
 
 | Option | Description |
 |--------|-------------|
 | `--remote` / `-r NAME` | Remote name (uses default if not specified) |
-| `--dry-run` / `-n` | Show how many files a fetch would download, as `pivot pull --dry-run` counts them |
+| `--dry-run` / `-n` | Show how many files a fetch would download, as `pivot pull --dry-run` counts them; it writes to the cache only what that dry run writes |
 | `--jobs` / `-j N` | Parallel download jobs |
-| `--all` | Fetch all stages (ignore target filtering) |
+| `--all` | Load every pipeline in the project, as `pivot pull --all` does |
 
 ---
 

@@ -301,7 +301,8 @@ with Pipeline("plan") as pipeline:
 - **Pulling.** `pivot pull <stage>` fetches the objects its lock records under
   `reads`, beside the stage's outputs, so the stage can run again in the clone;
   `pivot push <stage>` sends the same objects. An untargeted `pivot pull`
-  fetches every object on the remote.
+  fetches the objects every stage's lock records under `reads`, beside what
+  `pivot checkout` restores.
 - **A read that fails** raises `pivot.exceptions.ObjectReadError` naming the hash:
   a value that is not a content hash (16 lowercase hex characters), an object
   neither the cache nor the remote holds, or bytes that hash to something else.
