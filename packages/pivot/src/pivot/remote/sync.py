@@ -11,7 +11,6 @@ from pivot import config, exceptions, expansion, metrics, names, project, regist
 from pivot import state_dir as state_dir_mod
 from pivot.remote import config as remote_config
 from pivot.remote import protocol
-from pivot.show import common as show_common
 from pivot.storage import cache, listing, lock, member_skip, track
 from pivot.storage import store as store_mod
 from pivot.types import HashInfo, LockData, RemoteStatus, TransferSummary, is_dir_hash
@@ -850,7 +849,13 @@ def _head_output_blobs(
     lacks HEAD's content: an untargeted fetch or pull gets it. A directory's listing is read
     from the lock itself (an older pivot's) or the cache, else its object is named alone and
     added to ``unlisted``, for the pull to fetch its files next. Without a lock at HEAD (no
-    commit yet, a state directory outside the project) this names nothing."""
+    commit yet, a state directory outside the project) this names nothing.
+
+    ``show.common`` is imported here, not at module level: it reads a lock as a table to show,
+    so it loads ``tabulate``, which every command that imports this module would otherwise
+    pay for at startup, a pull or not."""
+    from pivot.show import common as show_common
+
     try:
         committed_locks = show_common.read_lock_files_from_head(stage_names)
     except exceptions.ConfigError:
