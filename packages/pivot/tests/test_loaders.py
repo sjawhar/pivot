@@ -1697,8 +1697,8 @@ _TABLE_LOADER_METHOD_HASHES = {
 @pytest.mark.usefixtures("set_project_root")
 @pytest.mark.parametrize(("loader", "method"), sorted(_TABLE_LOADER_METHOD_HASHES))
 def test_the_table_loaders_keep_the_method_hashes_locks_record(loader: str, method: str) -> None:
-    """The CSV and DataFrame loaders' `load`, `save` and `empty` hash as they did when pandas
-    was imported at the top of the module, so a project's locks stay valid."""
+    """The CSV and DataFrame loaders' `load`, `save` and `empty` keep the hashes a project's
+    locks record, so the locks stay valid."""
     function = getattr(getattr(loaders, loader), method)
 
     assert fingerprint.hash_function_ast(function) == _TABLE_LOADER_METHOD_HASHES[loader, method]

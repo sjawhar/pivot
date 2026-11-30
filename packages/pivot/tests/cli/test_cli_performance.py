@@ -11,17 +11,18 @@ calls of one function.
 
 from __future__ import annotations
 
-import pathlib
 import re
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 import pytest
 
 from pivot.cli import _LAZY_COMMANDS
 from tests import helpers
 
-_PIVOT_BIN = pathlib.Path(sys.executable).parent / "pivot"
+if TYPE_CHECKING:
+    import pathlib
 
 # The engine, the executor's worker and the data libraries they bring in.
 _HEAVY_MODULES = frozenset(
@@ -48,7 +49,7 @@ def _helper_imported_modules(stderr: str) -> set[str]:
 def _helper_help_imports(*args: str) -> set[str]:
     """Run ``pivot <args> --help`` in a fresh interpreter; return the modules it imported."""
     proc = subprocess.run(
-        [sys.executable, "-X", "importtime", str(_PIVOT_BIN), *args, "--help"],
+        [sys.executable, "-X", "importtime", helpers.PIVOT, *args, "--help"],
         capture_output=True,
         text=True,
         timeout=60,
@@ -167,6 +168,6 @@ def test_status_reads_the_mount_table_once_per_mount_change(tmp_path: pathlib.Pa
         pytest.skip("this platform has no pollable procfs mount table")
     opens, changes = int(counted[1]), int(counted[2])
     if changes >= stages // 2:
-        # With fewer changes than half the stages, a read per stage (the old cost) still fails.
+        # With fewer changes than half the stages, a read per stage still fails.
         pytest.skip(f"the mount table changed {changes} times during one status: too often to tell")
     assert 1 <= opens <= 1 + changes, proc.stderr
