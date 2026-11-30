@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 
     from anyio.streams.memory import MemoryObjectSendStream
 
+    from pivot.remote.run_cache import RemoteRef
     from pivot.types import ArtifactIdentity, CompletionType, OnError, StageExplanation
 
 __all__ = [
@@ -114,6 +115,10 @@ class RunRequested(TypedDict):
     cache_dir: pathlib.Path | None
     allow_uncached_incremental: bool
     checkout_missing: bool
+    # The remote whose run-cache rows the run reads (`pivot repro --remote-run-cache`), or None
+    remote_run_cache: RemoteRef | None
+    # The remote the run pushes each stage it finishes to (`pivot repro --push`), or None
+    push: RemoteRef | None
 
 
 class CancelRequested(TypedDict):

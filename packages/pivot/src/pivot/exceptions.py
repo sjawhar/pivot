@@ -578,6 +578,12 @@ class RemoteUnreachableError(RemoteConnectionError):
     that answered."""
 
 
+class RemoteAccessDeniedError(RemoteConnectionError):
+    """Raised when the remote answered and refused the request (HTTP 403): the credentials
+    work and lack the permission the message names. A caller that catches
+    ``RemoteConnectionError`` catches it too."""
+
+
 class InvalidRemoteURLError(RemoteError):
     """Raised when remote URL is malformed or uses unsupported scheme."""
 

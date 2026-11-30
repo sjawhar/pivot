@@ -39,7 +39,7 @@ from pivot import cli, config, loaders, run_history, skip, types
 from pivot.engine import engine as engine_mod
 from pivot.engine import worker_pool
 from pivot.executor import worker
-from pivot.remote import gcs, run_cache, storage
+from pivot.remote import gcs, protocol, run_cache, storage
 from pivot.storage import cache, listing, lock, state
 from tests import conftest, test_reads
 from tests.cli import test_shared_run_cache as shared
@@ -1211,6 +1211,32 @@ def test_a_corrupt_remote_object_is_a_named_miss(
     assert in_cache == corrupt, "the cache object is the stage's own output"
 
 
+def test_a_row_whose_directory_listing_cannot_be_read_is_a_named_miss(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+) -> None:
+    """The row names the stage's directory output by an object the remote holds whose bytes hash
+    to its key but are no listing. The object is downloaded, and its listing cannot be read:
+    nothing else is fetched, the stage runs, and the miss names the listing and why."""
+    plain = _info(clone_a, _TREE)
+    (output,) = _row(_produce(clone_a, plain, output_queue))["output_hashes"]
+    not_a_listing = test_reads._helper_put(clone_a.files, b"not a listing\n")
+    _upload(remote, clone_a, [not_a_listing])
+    key = _run_key(clone_a, plain)
+    row = {"run_id": "clone-a-run", "output_hashes": [{**output, "hash": not_a_listing}]}
+    _put_row(remote, key, _json(row))
+
+    result = _execute(clone_b, _info(clone_b, _TREE, remote=_ref(remote)), output_queue)
+
+    _ran_after_a_miss(result, clone_b)
+    detail = _miss_detail(result, remote.url, key)
+    head = f"the listing {not_a_listing} of a directory the row names cannot be read: "
+    assert detail.startswith(head), detail
+    assert shared._cached(clone_b.root) == {not_a_listing, *_objects(_row(result), clone_b)}
+
+
 # =============================================================================
 # A remote that refuses, fails or cannot be reached (A14-A16)
 # =============================================================================
@@ -1308,6 +1334,65 @@ def test_a_remote_error_on_the_row_read_is_a_named_miss(
     reads_raise(mocker, monkeypatch, error)
 
     _row_read_fails(clone_b, output_queue, url, named)
+
+
+@pytest.mark.parametrize(
+    ("url", "reads_raise", "error", "kind"),
+    [
+        pytest.param(
+            "s3://row-bucket/test-prefix",
+            _s3_reads_raise,
+            rows._s3_error("AccessDenied", 403, "GetObject"),
+            "refused",
+            id="s3-403",
+        ),
+        pytest.param(
+            "s3://row-bucket/test-prefix",
+            _s3_reads_raise,
+            rows._s3_error("InternalError", 500, "GetObject"),
+            "error",
+            id="s3-500",
+        ),
+        pytest.param(
+            "gs://row-bucket/test-prefix",
+            _gcs_reads_raise,
+            test_gcs_remote._response_error(403, rows._GCS_GET_DENIED),
+            "refused",
+            id="gcs-403",
+        ),
+        pytest.param(
+            "gs://row-bucket/test-prefix",
+            _gcs_reads_raise,
+            test_gcs_remote._response_error(503, "Backend Error"),
+            "error",
+            id="gcs-503",
+        ),
+    ],
+)
+def test_a_failed_row_read_is_a_miss_of_its_kind(
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    reads_raise: Callable[[MockerFixture, pytest.MonkeyPatch, Exception], None],
+    error: Exception,
+    kind: str,
+) -> None:
+    """A14 and A16 by the miss's kind: ``fetch_row`` calls a row read the remote refused (403)
+    ``refused`` and one that failed otherwise ``error``, names the row, and downloads nothing.
+    Neither is ``unreachable``, which would stop the run reading the remote."""
+    reads_raise(mocker, monkeypatch, error)
+    run_key = "0" * 64
+
+    hit, downloaded = asyncio.run(
+        run_cache.fetch_row(
+            protocol.open_remote(url), _STAGE, run_key, [contracts._ref(_STAGE)], tmp_path
+        )
+    )
+
+    assert isinstance(hit, run_cache.RowMiss)
+    assert (hit.kind, downloaded) == (kind, [])
+    assert f"/ac/{_STAGE}/{run_key}.json" in hit.detail, hit.detail
 
 
 class _Submitted(NamedTuple):

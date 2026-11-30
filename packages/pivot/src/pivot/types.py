@@ -232,6 +232,13 @@ class StageResult(TypedDict):
     display_reason: NotRequired[str]
     reason: str
     input_hash: str | None  # None only for early failures before dep hashing
+    # The 64-hex run key whose first 16 characters are ``input_hash``; set wherever it is
+    run_key: NotRequired[str]
+    # The line naming why the stage's remote run-cache row restored nothing
+    # (`remote.run_cache.describe_miss`); absent when no row was read or the remote holds none
+    remote_miss: NotRequired[str]
+    # The read of the stage's remote run-cache row found the remote unreachable
+    remote_unreachable: NotRequired[bool]
     output_lines: list[tuple[str, bool]]
     metrics: NotRequired[list[tuple[str, float]]]  # (name, duration_ms) for cross-process
     deferred_writes: NotRequired[DeferredWrites]

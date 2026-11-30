@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from pivot.cli import console as tui_console
     from pivot.cli.status import Explained
     from pivot.executor import ExecutionSummary
+    from pivot.remote.run_cache import RemoteRef
 
 
 _logger = logging.getLogger(__name__)
@@ -107,6 +108,7 @@ def _configure_oneshot_source(
     on_error: OnError,
     allow_uncached_incremental: bool,
     checkout_missing: bool,
+    remote_run_cache: RemoteRef | None,
 ) -> None:
     """Configure OneShotSource for non-watch mode."""
     eng.add_source(
@@ -120,6 +122,7 @@ def _configure_oneshot_source(
             on_error=on_error,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            remote_run_cache=remote_run_cache,
         )
     )
 
@@ -362,6 +365,7 @@ def _run_pipeline(
     resource_capacity: dict[str, int],
     allow_uncached_incremental: bool,
     checkout_missing: bool,
+    remote_run_cache: RemoteRef | None,
 ) -> dict[str, ExecutionSummary] | None:
     """Run pipeline with unified watch/non-watch execution.
 
@@ -461,6 +465,7 @@ def _run_pipeline(
         console=console,
         jsonl_callback=jsonl_callback,
         cancel_event=cancel_event,
+        remote_run_cache=remote_run_cache,
     )
 
 
@@ -786,6 +791,7 @@ def _run_oneshot_mode(
     console: tui_console.Console | None,
     jsonl_callback: Callable[[dict[str, object]], None] | None,
     cancel_event: threading.Event | None,
+    remote_run_cache: RemoteRef | None,
 ) -> dict[str, ExecutionSummary]:
     """Run non-watch (one-shot) mode with unified event-driven execution.
 
@@ -860,6 +866,8 @@ def _run_oneshot_mode(
                     on_error=on_error,
                     allow_uncached_incremental=allow_uncached_incremental,
                     checkout_missing=checkout_missing,
+                    # A --tui run reads no remote run-cache rows
+                    remote_run_cache=None,
                 )
                 await eng.run(exit_on_completion=True)
                 left_out.update(eng.left_out_targets)
@@ -902,6 +910,7 @@ def _run_oneshot_mode(
                 on_error=on_error,
                 allow_uncached_incremental=allow_uncached_incremental,
                 checkout_missing=checkout_missing,
+                remote_run_cache=remote_run_cache,
             )
             await eng.run(exit_on_completion=True)
             left_out.update(eng.left_out_targets)
@@ -1049,6 +1058,15 @@ def _run_oneshot_mode(
     + "--explain. Refused with --all --keep-going unless --watch is given, or --explain is "
     + "given with --fail-fast.",
 )
+@click.option(
+    "--remote-run-cache/--no-remote-run-cache",
+    "remote_run_cache",
+    default=None,
+    help="Restore a stage that no lock matches and the local run cache has no row for from the "
+    + "default remote's run-cache row, with no run; a row that cannot restore it is named and the "
+    + "stage runs. Read by a run without --dry-run, --explain, --watch or --tui. Default: the "
+    + "remote.run_cache config key.",
+)
 @click.pass_context
 def repro(
     ctx: click.Context,
@@ -1070,6 +1088,7 @@ def repro(
     allow_uncached_incremental: bool,
     checkout_missing: bool,
     allow_missing: bool,
+    remote_run_cache: bool | None,
 ) -> None:
     """Reproduce pipeline stages with full dependency resolution.
 
@@ -1242,6 +1261,11 @@ def repro(
         )
         return
 
+    # The remote whose rows the run reads, resolved once, before any stage. Only a one-shot run
+    # without --tui reads them: a --watch, --serve or --tui run reads none.
+    run_cache_remote = (
+        None if watch or tui_flag else cli_helpers.remote_run_cache_ref(remote_run_cache)
+    )
     try:
         results = _run_pipeline(
             stages_list,
@@ -1259,6 +1283,7 @@ def repro(
             resource_capacity=resource_capacity,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            remote_run_cache=run_cache_remote,
         )
     except KeyboardInterrupt:
         if show_human_output:

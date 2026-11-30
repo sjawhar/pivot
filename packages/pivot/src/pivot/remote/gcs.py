@@ -97,7 +97,8 @@ def _remote_error(
 ) -> exceptions.RemoteConnectionError:
     """An actionable error for a failed GCS request to ``action`` (read/list/write) ``location``.
 
-    ``RemoteUnreachableError`` when no connection could be made (``_cannot_connect``); any other
+    ``RemoteUnreachableError`` when no connection could be made (``_cannot_connect``);
+    ``RemoteAccessDeniedError`` for a refusal (403), naming the permission Google names; any other
     failure, an HTTP status or a reply that broke off included, is this request's error.
     Raise it ``from None``, so a traceback does not print the client exception either.
     """
@@ -105,7 +106,7 @@ def _remote_error(
         if exc.status == 401:
             return exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE)
         if exc.status == 403:
-            return exceptions.RemoteConnectionError(
+            return exceptions.RemoteAccessDeniedError(
                 f"Permission denied to {action} {location}: {_google_message(exc)}"
             )
         return exceptions.RemoteConnectionError(

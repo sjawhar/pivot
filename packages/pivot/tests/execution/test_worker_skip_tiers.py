@@ -715,6 +715,7 @@ def _stage_info(
         unsafe_fingerprint=False,
         no_fingerprint=False,
         loaded_sources_token="",
+        remote_run_cache=None,
     )
 
 
@@ -738,7 +739,9 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
     )
     dep_hashes: dict[str, HashInfo] = {"raw": FileHash(hash="0123456789abcdef")}
 
-    _, _, input_hash, _ = worker._check_skip_or_run(info, None, dict(_FINGERPRINT), {}, dep_hashes)
+    _, _, input_hash, _, _ = worker._check_skip_or_run(
+        info, None, dict(_FINGERPRINT), {}, dep_hashes
+    )
 
     assert input_hash == run_history.compute_input_hash(
         dict(_FINGERPRINT),

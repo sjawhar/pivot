@@ -785,6 +785,8 @@ async def test_engine_stores_orchestration_params_on_run_requested() -> None:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            remote_run_cache=None,
+            push=None,
         )
 
         # Mock _orchestrate_execution before calling _handle_run_requested.
@@ -915,6 +917,8 @@ async def test_engine_cancel_during_active_execution() -> None:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            remote_run_cache=None,
+            push=None,
         )
 
         # Provide a task group for spawning execution tasks
@@ -1173,6 +1177,8 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            remote_run_cache=None,
+            push=None,
         )
         event2 = RunRequested(
             type="run_requested",
@@ -1188,6 +1194,8 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            remote_run_cache=None,
+            push=None,
         )
 
         # Handle both events as the input loop would
@@ -1227,6 +1235,8 @@ def _helper_run_request(stages: list[str] | None, *, force: bool = False) -> Run
         cache_dir=None,
         allow_uncached_incremental=False,
         checkout_missing=False,
+        remote_run_cache=None,
+        push=None,
     )
 
 

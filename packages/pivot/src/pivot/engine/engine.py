@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
     from pivot.registry import RegistryStageInfo
+    from pivot.remote.run_cache import RemoteRef
     from pivot.storage.cache import CheckoutMode
 
 __all__ = ["Engine"]
@@ -249,6 +250,8 @@ def _merge_run_requests(earlier: RunRequested, later: RunRequested) -> RunReques
         cache_dir=later["cache_dir"],
         allow_uncached_incremental=later["allow_uncached_incremental"],
         checkout_missing=later["checkout_missing"],
+        remote_run_cache=later["remote_run_cache"],
+        push=later["push"],
     )
 
 
@@ -289,10 +292,13 @@ def _deferred_writes_to_apply(
 
     Only RAN/CACHED stages persist. A normal run persists its whole deferred dict, file hashes
     included, in the one ``apply_deferred_writes`` transaction. Under ``--no-commit`` only the
-    ``nocommit:`` record and the remote index entries for what the run's reads fetched (the
-    remote holds those whether or not the run is committed) are authoritative, and the file
-    hashes are returned for the best-effort ``state.save_file_hashes``.
+    ``nocommit:`` record, the remote index entries for what the run's reads fetched, and a
+    run-cache row restored from the remote (run id ``run_history.REMOTE_RUN_ID``) are
+    authoritative: the remote holds those whether or not the run is committed. The file hashes
+    are returned for the best-effort ``state.save_file_hashes``.
     """
+    from pivot import run_history
+
     if result["status"] not in (StageStatus.RAN, StageStatus.CACHED):
         return None, []
     if "deferred_writes" not in result:
@@ -305,6 +311,13 @@ def _deferred_writes_to_apply(
         writes["no_commit_record"] = deferred["no_commit_record"]
     if "remote_hashes" in deferred:
         writes["remote_hashes"] = deferred["remote_hashes"]
+    if (
+        "run_cache_input_hash" in deferred
+        and "run_cache_entry" in deferred
+        and deferred["run_cache_entry"]["run_id"] == run_history.REMOTE_RUN_ID
+    ):
+        writes["run_cache_input_hash"] = deferred["run_cache_input_hash"]
+        writes["run_cache_entry"] = deferred["run_cache_entry"]
     return writes or None, deferred["file_hash_entries"] if "file_hash_entries" in deferred else []
 
 
@@ -678,6 +691,8 @@ class Engine:
     _stored_parallel: bool
     _stored_max_workers: int | None
     _stored_resource_capacity: dict[str, int]
+    _stored_remote_run_cache: RemoteRef | None
+    _stored_push: RemoteRef | None
 
     # Track whether run() has completed to prevent re-use
     _run_completed: bool
@@ -699,6 +714,10 @@ class Engine:
     _reload_done: anyio.Event
     # The running run's templates, or None when it has none
     _map_run: _MapRun | None
+    # The remote whose run-cache rows the running run's stages read, or None: the run's own
+    # (``RunRequested.remote_run_cache``) until a stage finds it unreachable, then None for the
+    # rest of that run
+    _run_remote_run_cache: RemoteRef | None
     # Each source directory's (key, file key) pairs that the running or latest run read to
     # expand its templates (Pipeline.map); emptied when a run starts
     _expansion_keys: dict[types.ArtifactIdentity, list[tuple[str, str]]]
@@ -764,6 +783,8 @@ class Engine:
         self._stored_parallel = True
         self._stored_max_workers = None
         self._stored_resource_capacity = dict[str, int]()
+        self._stored_remote_run_cache = None
+        self._stored_push = None
         self._current_overrides: parameters.ParamsOverrides | None = None
 
         # Track whether run() has completed to prevent re-use
@@ -778,6 +799,7 @@ class Engine:
         self._reload_done = anyio.Event()
         self._reload_done.set()
         self._map_run = None
+        self._run_remote_run_cache = None
         self._expansion_keys = dict[types.ArtifactIdentity, list[tuple[str, str]]]()
         self._expansion_failures = dict[str, str]()
         self._left_out_targets = dict[str, exceptions.DependencyNotFoundError]()
@@ -1266,6 +1288,8 @@ class Engine:
         self._stored_parallel = event["parallel"]
         self._stored_max_workers = event["max_workers"]
         self._stored_resource_capacity = dict(event["resource_capacity"])
+        self._stored_remote_run_cache = event["remote_run_cache"]
+        self._stored_push = event["push"]
 
         if self._pipeline_error is not None:
             missing = self._missing_dependency_run
@@ -1348,6 +1372,7 @@ class Engine:
                     cache_dir=event["cache_dir"],
                     allow_uncached_incremental=event["allow_uncached_incremental"],
                     checkout_missing=event["checkout_missing"],
+                    remote_run_cache=event["remote_run_cache"],
                 )
         finally:
             self._running_request = None
@@ -1563,8 +1588,11 @@ class Engine:
         cache_dir: pathlib.Path | None,
         allow_uncached_incremental: bool = False,
         checkout_missing: bool = False,
+        remote_run_cache: RemoteRef | None = None,
     ) -> dict[str, executor_core.ExecutionSummary]:
-        """Orchestrate parallel stage execution with the async event loop."""
+        """Orchestrate parallel stage execution with the async event loop. Each stage sent to a
+        worker reads its run-cache row from ``remote_run_cache`` (None: none) when it has no lock
+        that matches and no local row, until a stage finds that remote unreachable."""
         import datetime
 
         from pivot import discovery, run_history
@@ -1888,6 +1916,7 @@ class Engine:
             if run_templates
             else None
         )
+        self._run_remote_run_cache = remote_run_cache
 
         try:
             # Ensure default StateDB exists before skip checks
@@ -1941,6 +1970,7 @@ class Engine:
 
                                 try:
                                     result = future.result()
+                                    self._report_remote_read(result)
                                     if "user_code_files" in result:
                                         self._worker_pool.record_user_code_files(
                                             result["user_code_files"]
@@ -2106,6 +2136,7 @@ class Engine:
             if self._worker_pool is not None and self._worker_pool.in_run:
                 self._worker_pool.end_run()
             self._map_run = None
+            self._run_remote_run_cache = None
 
         # Write run history after execution completes. The record's order holds each instance
         # the run added (stage_order grows with every expansion), and no template; its targets
@@ -2467,6 +2498,7 @@ class Engine:
                     default_state_dir=state_dir,
                     store_spec=store_spec,
                     pickle_trials=pickle_trials,
+                    remote_run_cache=self._run_remote_run_cache,
                 )
 
                 active_after_parent = len(self._futures)
@@ -2837,19 +2869,19 @@ class Engine:
                 )
                 if not can_skip:
                     return _SkipOutcome.RUN, None
-                input_hash = run_history.stage_input_hash(
+                run_key = run_history.stage_run_key(
                     current_fingerprint,
                     current_params,
                     deps.values(),
                     lock_data["dep_hashes"],
                     stage_info["outs"],
                 )
-                return _use_outputs(state_db), input_hash
+                return _use_outputs(state_db), run_key
             finally:
                 if skip_state_dbs is None:
                     state_db.close()
 
-        generation_outcome, generation_input_hash = await anyio.to_thread.run_sync(
+        generation_outcome, generation_run_key = await anyio.to_thread.run_sync(
             _try_generation_skip
         )
         if generation_outcome is _SkipOutcome.NEEDS_RESTORE:
@@ -2858,7 +2890,7 @@ class Engine:
             await self._record_cached_stage(
                 stage_name,
                 "unchanged (generation)",
-                generation_input_hash,
+                generation_run_key,
                 state_dir,
                 results,
                 run_id=run_id,
@@ -2907,7 +2939,7 @@ class Engine:
         if decision["changed"]:
             return _SkipOutcome.RUN
 
-        input_hash = run_history.stage_input_hash(
+        run_key = run_history.stage_run_key(
             current_fingerprint,
             current_params,
             deps.values(),
@@ -2930,29 +2962,46 @@ class Engine:
         await self._record_cached_stage(
             stage_name,
             "unchanged",
-            input_hash,
+            run_key,
             state_dir,
             results,
             run_id=run_id,
         )
         return outcome
 
+    def _report_remote_read(self, result: StageResult) -> None:
+        """Log at WARNING what the read of a finished stage's remote run-cache row found
+        (``StageResult.remote_miss``), so it reaches stderr in every output mode. A remote the
+        stage could not reach is named once in the run: the stages the run starts from then on
+        are sent no remote (``_run_remote_run_cache``), and another stage that was already
+        reading it when it was found unreachable is not named again."""
+        if "remote_unreachable" in result and result["remote_unreachable"]:
+            if self._run_remote_run_cache is None:
+                return
+            self._run_remote_run_cache = None
+        if "remote_miss" in result:
+            _logger.warning("%s", result["remote_miss"])
+
     async def _record_cached_stage(
         self,
         stage_name: str,
         reason: str,
-        input_hash: str | None,
+        run_key: str | None,
         state_dir: pathlib.Path,
         results: dict[str, executor_core.ExecutionSummary],
         *,
         run_id: str,
     ) -> None:
+        """Record a stage the coordinator skipped on its matching lock, with its 64-hex run key
+        (``run_key``), whose first 16 characters are its local run-cache key."""
         result = StageResult(
             status=StageStatus.CACHED,
             reason=reason,
-            input_hash=input_hash,
+            input_hash=None if run_key is None else run_key[:16],
             output_lines=[],
         )
+        if run_key is not None:
+            result["run_key"] = run_key
         start_time = time.perf_counter()
         _ = await self._handle_stage_completion(
             stage_name,
@@ -3692,6 +3741,8 @@ class Engine:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            remote_run_cache=self._stored_remote_run_cache,
+            push=self._stored_push,
         )
         await self._handle_run_requested(event)
 

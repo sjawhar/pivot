@@ -108,8 +108,8 @@ def _row_error(
 
     ``RemoteUnreachableError`` when no connection could be made after ``remote.retries`` retries
     (botocore's ``ConnectionError``: DNS, refused, connect timeout, proxy, TLS, a reset); the
-    credentials message for missing or rejected credentials; the location and the fix for a
-    refusal (403); any other failure with S3's answer.
+    credentials message for missing or rejected credentials; ``RemoteAccessDeniedError`` with the
+    location and the fix for a refusal (403); any other failure with S3's answer.
     """
     from botocore import exceptions as botocore_exc
 
@@ -123,7 +123,7 @@ def _row_error(
         if _is_auth_error(e):
             return exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE)
         if _http_status(e) == 403:
-            return exceptions.RemoteConnectionError(
+            return exceptions.RemoteAccessDeniedError(
                 f"Access denied to {action} {location}. Check AWS credentials."
             )
     return exceptions.RemoteConnectionError(f"S3 {action} error for {location}: {e}")

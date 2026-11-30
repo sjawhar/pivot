@@ -428,6 +428,8 @@ def test_a_restart_after_a_reload_keeps_its_mapped_targets(
         cache_dir=None,
         allow_uncached_incremental=False,
         checkout_missing=False,
+        remote_run_cache=None,
+        push=None,
     )
     engine = engine_mod.Engine(pipeline=_chain_pipeline(root))
 
