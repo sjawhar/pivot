@@ -560,10 +560,12 @@ or directory the stage returned as a `pathlib.Path` output is moved back where
 the stage left it. When Pivot cannot move it back, because part of it is still
 where the stage left it (a move from another filesystem stopped part way), it
 keeps the whole copy beside the output as `<name>.pivot-kept-<hex>` and names
-it in a warning. The copy stays there until you move or delete it; while it
-holds a `.pvt` file that is not tracking data, `pivot gc` refuses to collect
-and `pivot status` warns that it skips that file, as for any such file in the
-project.
+it in a warning. For an output name of 236 to 241 bytes that kept name is
+longer than the filesystem allows, so the copy stays under its staging name,
+`.pivot-staged.<name>`, which the warning names. The copy stays there until you
+move or delete it; while it holds a `.pvt` file that is not tracking data,
+`pivot gc` refuses to collect and `pivot status` warns that it skips that
+file, as for any such file in the project.
 
 ---
 
