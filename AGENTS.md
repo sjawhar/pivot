@@ -73,10 +73,16 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
   head still reads untested and no Tests run of it is going, push again or run
   `gh pr ready --undo <n> && gh pr ready <n>`.
 - A regression found on main gets a line in `.github/known-regressions`, by pull request. Main then stays red and
-  nothing publishes until the fix's pull request deletes the line.
+  nothing publishes until the fix's pull request deletes the line. A red weekly Benchmark run opens a GitHub issue
+  with each project's comparison: triage it into such a line, a fix, or a recalibration.
+- A pull request that changes `docs/`, `mkdocs.yml`, the docs workflow, `packages/pivot/src`, a `pyproject.toml` or
+  `uv.lock` builds the docs with `mkdocs build --strict` (`docs.yml`): a broken link or a link to a missing anchor
+  fails it. The check is not required to merge: a path filter keeps it from reporting on a pull request that
+  changes none of those paths, and a required check that never reports blocks that pull request for good. Read
+  the failure and fix the link; nothing else stops it from reaching main.
 - A pull request that changes `packages/*/src`, `benchmarks/`, `.github/workflows/benchmark.yaml` or `uv.lock` gets
   the `benchmark` label before its final review (`gh pr edit <n> --add-label benchmark`), so the gate runs on the
-  final head. Without the label Benchmark skips every job. The run costs about 140 job-minutes of a cap all of the
+  final head. Without the label Benchmark skips every job. The run costs about 130 job-minutes of a cap all of the
   account's repositories share, so add it when the change is ready for that review, not earlier.
 - The gate's rule and the threshold commands are in the `benchmarks/compare.py` docstring. A change under
   `benchmarks/` changes the gate itself, because the job runs `compare.py` and `threshold.json` from the merge
@@ -84,6 +90,8 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
 - To recalibrate, take four or more A/A samples, each from its own `workflow_dispatch` run of Benchmark with `base`
   and `head` set to the same ref (not a re-run: GitHub keeps artifacts only for a run's last attempt), write a new
   `benchmarks/calibration.json` with `compare.py --write-calibration`, then derive `benchmarks/threshold.json`
-  from it.
+  from it. To give new scenarios limits, run those samples with the `projects` input naming only the projects
+  that have them, write their samples with `--write-calibration` to a separate file, add them to the `samples` of
+  `benchmarks/calibration.json` under new sample numbers, and derive `threshold.json` from the whole file.
 - Never pin `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS` or `MKL_NUM_THREADS` for a measurement: the benchmark runs
   pivot with a user's environment.
