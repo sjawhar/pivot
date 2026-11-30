@@ -108,7 +108,6 @@ def _stage_info(
             cast(
                 "object",
                 {
-                    "kind": "workspace",
                     "cache_dir": str(worker_env / "files"),
                     "project_root": str(project),
                     "pipeline_name": "skip",

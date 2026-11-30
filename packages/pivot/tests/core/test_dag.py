@@ -1,7 +1,6 @@
 # pyright: reportMissingImports=false
-import os
-from dataclasses import dataclass, field
 from pathlib import Path
+from typing import override
 
 import pytest
 
@@ -9,9 +8,8 @@ from pivot import loaders
 from pivot.engine import graph as engine_graph
 from pivot.exceptions import CyclicGraphError
 from pivot.registry import RegistryStageInfo
-from pivot.storage import listing, ownership
-from pivot.storage import state as state_mod
-from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, HashInfo
+from pivot.storage import store as store_mod
+from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 
 
 def _artifact_ref(identity: ArtifactIdentity) -> ArtifactRef:
@@ -54,55 +52,30 @@ def _create_stage(name: str, deps: list[str], outs: list[str]) -> RegistryStageI
     )
 
 
-@dataclass
-class _DependencyStore:
-    """Minimal Store fake for dependency-source validation."""
+class _DependencyStore(store_mod.WorkspaceStore):
+    """A workspace whose answers to the two questions dependency-source validation asks, whether
+    a dependency exists and where it is, are given."""
 
     exists_value: bool
     checkout_path: Path | None
-    exists_calls: list[ArtifactRef] = field(default_factory=list)
+    exists_calls: list[ArtifactRef]
 
+    def __init__(self, exists_value: bool, checkout_path: Path | None) -> None:
+        super().__init__(Path("/project"), "p", {})
+        self.exists_value = exists_value
+        self.checkout_path = checkout_path
+        self.exists_calls = []
+
+    @override
     def exists(self, ref: ArtifactRef) -> bool:
         self.exists_calls.append(ref)
         return self.exists_value
 
+    @override
     def checkout(self, ref: ArtifactRef) -> Path:
         if self.checkout_path is None:
             raise FileNotFoundError(ref)
         return self.checkout_path
-
-    def prepare_output(
-        self,
-        ref: ArtifactRef,
-        claims: ownership.StageClaims | None = None,
-        returned: ownership.StageMembers | None = None,
-        *,
-        state_dir: Path | None = None,
-    ) -> Path:
-        raise AssertionError(
-            f"not used by dependency validation: {ref} {claims} {returned} {state_dir}"
-        )
-
-    def commit(
-        self,
-        ref: ArtifactRef,
-        path: Path,
-        *,
-        hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-    ) -> HashInfo:
-        raise AssertionError(f"not used by dependency validation: {ref} {path} {hashed_dirs}")
-
-    def hash_artifact(
-        self,
-        ref: ArtifactRef,
-        state_db: state_mod.StateDB | None = None,
-        *,
-        pending: list[tuple[Path, os.stat_result, str]] | None = None,
-        hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-    ) -> HashInfo:
-        raise AssertionError(
-            f"not used by dependency validation: {ref} {state_db} {pending} {hashed_dirs}"
-        )
 
 
 # --- Basic DAG construction tests ---

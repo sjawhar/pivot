@@ -65,10 +65,8 @@ def present(
 
 
 def _ref_path(refs_dir: pathlib.Path, ref: types.ArtifactRef) -> pathlib.Path:
-    """Compute the CAS ref path for an artifact.
-
-    Mirrors CacheStore._ref_path: uses SINGLE_OUTPUT_KEY for key=None.
-    """
+    """Compute the CAS ref path for an artifact: ``<refs>/<producer>/<key>``, with
+    SINGLE_OUTPUT_KEY for key=None."""
     key = ref.identity.key or compose.SINGLE_OUTPUT_KEY
     return refs_dir / ref.identity.producer / key
 

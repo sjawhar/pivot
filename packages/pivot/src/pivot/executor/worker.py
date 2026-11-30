@@ -1080,12 +1080,6 @@ def _execute_stage(
     project_root = stage_info["project_root"]
     project_state_dir = state_dir_mod.locate_state_dir(project_root)
     store = store_mod.store_from_spec(stage_info["store_spec"])
-    if not isinstance(store, store_mod.WorkspaceStore):
-        # Every path below writes the project's workspace: its outputs, their `*.pvt` members
-        # and the lock beside them. The engine builds only a workspace spec.
-        raise RuntimeError(
-            f"Running a stage requires a workspace store, not {type(store).__name__}."
-        )
 
     def register_before_restore() -> None:
         """Register the project in the cache the store restores from, before a skipped stage
@@ -1767,7 +1761,7 @@ def _outputs_unusable_reason(restoration: OutputRestoreResult) -> str:
 
 
 def stage_claims(
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     outs: list[types.ArtifactRef],
     lock_data: LockData | None,
     no_commit_record: types.NoCommitRecord | None,
@@ -1775,13 +1769,10 @@ def stage_claims(
     recorder: ownership.MemberRecorder | None = None,
     *,
     stage_lock: lock.StageLock,
-) -> ownership.StageClaims | None:
+) -> ownership.StageClaims:
     """The stage's claims on the ``*.pvt`` files in its workspace outputs
     (``ownership.StageClaims``), from its lock (``stage_lock``, which read ``lock_data``; a
-    directory's members from the listing committed beside it) and its ``nocommit:`` record; None
-    for a store that writes outside the workspace."""
-    if not isinstance(store, store_mod.WorkspaceStore):
-        return None
+    directory's members from the listing committed beside it) and its ``nocommit:`` record."""
     locked = lock_data["output_hashes"] if lock_data is not None else {}
     paths = {out.identity: store.resolve_display_path(out) for out in outs}
     return ownership.stage_claims(
@@ -1798,7 +1789,7 @@ def stage_claims(
 
 @overload
 def restore_outputs_to_hashes(
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     outs: list[types.ArtifactRef],
     output_hashes: dict[types.ArtifactIdentity, HashInfo],
     state_db: state.StateDB | None,
@@ -1815,7 +1806,7 @@ def restore_outputs_to_hashes(
 
 @overload
 def restore_outputs_to_hashes(
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     outs: list[types.ArtifactRef],
     output_hashes: dict[types.ArtifactIdentity, HashInfo],
     state_db: state.StateDB | None,
@@ -1831,7 +1822,7 @@ def restore_outputs_to_hashes(
 
 
 def restore_outputs_to_hashes(
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     outs: list[types.ArtifactRef],
     output_hashes: dict[types.ArtifactIdentity, HashInfo],
     state_db: state.StateDB | None,
@@ -1861,84 +1852,81 @@ def restore_outputs_to_hashes(
     empty_dirs_unrecorded = list[types.ArtifactRef]()
     to_restore = list[types.ArtifactRef]()
     outputs_restored = False
-    if not isinstance(store, store_mod.WorkspaceStore):
-        unavailable = [ref for ref in outs if not store.exists(ref)]
-    else:
-        for ref in outs:
-            expected_hash = output_hashes.get(ref.identity)
-            if expected_hash is not None:
-                output_path = store.resolve_display_path(ref)
-                read = list[tuple[pathlib.Path, os.stat_result, str]]()
-                actual_hash: HashInfo | None
-                actual_listing: listing.DirListing | None
+    for ref in outs:
+        expected_hash = output_hashes.get(ref.identity)
+        if expected_hash is not None:
+            output_path = store.resolve_display_path(ref)
+            read = list[tuple[pathlib.Path, os.stat_result, str]]()
+            actual_hash: HashInfo | None
+            actual_listing: listing.DirListing | None
+            try:
+                actual_hash, actual_listing = hash_output(
+                    output_path,
+                    state_db,
+                    cache_dir=store.cache_dir,
+                    pending=None if file_hash_entries is None else read,
+                )
+            except OSError:
+                # An output the check cannot read differs from its lock. A symlink it cannot
+                # classify raises UnreadableLinkError instead, so a caller refuses rather
+                # than restoring over a link that may be a user's.
+                actual_hash, actual_listing = None, None
+            if file_hash_entries is not None:
+                file_hash_entries.extend(cache.deferred_file_hash_entries(read))
+            if actual_hash == expected_hash:
+                continue
+            members = None
+            if is_dir_hash(expected_hash):
                 try:
-                    actual_hash, actual_listing = hash_output(
-                        output_path,
-                        state_db,
-                        cache_dir=store.cache_dir,
-                        pending=None if file_hash_entries is None else read,
-                    )
-                except OSError:
-                    # An output the check cannot read differs from its lock. A symlink it cannot
-                    # classify raises UnreadableLinkError instead, so a caller refuses rather
-                    # than restoring over a link that may be a user's.
-                    actual_hash, actual_listing = None, None
-                if file_hash_entries is not None:
-                    file_hash_entries.extend(cache.deferred_file_hash_entries(read))
-                if actual_hash == expected_hash:
-                    continue
-                members = None
-                if is_dir_hash(expected_hash):
-                    try:
-                        members = (
-                            listing.read(
-                                listing_lock.output_listing_path(ref.identity),
-                                expected_hash,
-                                store.cache_dir,
-                            )
-                            if listing_lock is not None
-                            else store.cached_listing(expected_hash)
+                    members = (
+                        listing.read(
+                            listing_lock.output_listing_path(ref.identity),
+                            expected_hash,
+                            store.cache_dir,
                         )
-                    except exceptions.ListingMissingError:
-                        pass
-                    except exceptions.CorruptListingError as e:
-                        # The output cannot be restored from this listing: the stage runs,
-                        # which rewrites it.
-                        logger.warning("%s. %s", e, e.REMEDY)
-                if (
-                    members is not None
-                    and actual_listing is not None
-                    and unrecorded_empty_dirs_only(members, actual_listing)
-                ):
-                    empty_dirs_unrecorded.append(ref)
-                    if restore:
-                        break
+                        if listing_lock is not None
+                        else store.cached_listing(expected_hash)
+                    )
+                except exceptions.ListingMissingError:
+                    pass
+                except exceptions.CorruptListingError as e:
+                    # The output cannot be restored from this listing: the stage runs,
+                    # which rewrites it.
+                    logger.warning("%s. %s", e, e.REMEDY)
+            if (
+                members is not None
+                and actual_listing is not None
+                and unrecorded_empty_dirs_only(members, actual_listing)
+            ):
+                empty_dirs_unrecorded.append(ref)
+                if restore:
+                    break
+                continue
+            if (members is not None or not is_dir_hash(expected_hash)) and (
+                store.cache_contains(ref, expected_hash, members)
+            ):
+                to_restore.append(ref)
+                if not restore:
                     continue
-                if (members is not None or not is_dir_hash(expected_hash)) and (
-                    store.cache_contains(ref, expected_hash, members)
+                restored = list[tuple[pathlib.Path, os.stat_result, str]]()
+                if register is not None:
+                    register()
+                    register = None
+                if store.restore_from_cache(
+                    ref,
+                    expected_hash,
+                    state_dir=state_dir,
+                    members=members,
+                    recorded=restored,
+                    claims=claims,
                 ):
-                    to_restore.append(ref)
-                    if not restore:
-                        continue
-                    restored = list[tuple[pathlib.Path, os.stat_result, str]]()
-                    if register is not None:
-                        register()
-                        register = None
-                    if store.restore_from_cache(
-                        ref,
-                        expected_hash,
-                        state_dir=state_dir,
-                        members=members,
-                        recorded=restored,
-                        claims=claims,
-                    ):
-                        outputs_restored = True
-                        if file_hash_entries is not None:
-                            file_hash_entries.extend(cache.deferred_file_hash_entries(restored))
-                        continue
-            unavailable.append(ref)
-            if restore:
-                break
+                    outputs_restored = True
+                    if file_hash_entries is not None:
+                        file_hash_entries.extend(cache.deferred_file_hash_entries(restored))
+                    continue
+        unavailable.append(ref)
+        if restore:
+            break
     available = not unavailable and not empty_dirs_unrecorded
     if report_changes:
         return OutputRestoreResult(
@@ -1986,9 +1974,9 @@ def _check_skip_or_run(
     return "unchanged", "", input_hash, decision["run_cache_allowed"]
 
 
-def store_cache_dir(store: store_mod.Store) -> pathlib.Path | None:
+def store_cache_dir(store: store_mod.WorkspaceStore) -> pathlib.Path | None:
     """The cache object root whose symlinks count as directory content for ``store``."""
-    return store.cache_dir if isinstance(store, store_mod.WorkspaceStore) else None
+    return store.cache_dir
 
 
 def hash_output(
@@ -2013,12 +2001,10 @@ def hash_output(
 
 def lock_output_paths(
     outs: list[types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
 ) -> dict[types.ArtifactIdentity, str]:
     """Project-relative, POSIX output paths for a production workspace lock."""
-    if not isinstance(store, store_mod.WorkspaceStore):
-        return {}
     root = project_root.resolve()
     return {
         ref.identity: store.resolve_display_path(ref).relative_to(root).as_posix() for ref in outs
@@ -2867,7 +2853,7 @@ class _QueueWriter:
 
 def hash_dependencies(
     deps: dict[str, types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     state_db: state.StateDB | None = None,
     *,
     hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
@@ -2929,7 +2915,7 @@ def can_skip_via_generation(
     current_params: dict[str, Any],
     lock_data: LockData,
     state_db: state.StateDB,
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
 ) -> bool:
     """Check generation counters and cached dependency hashes without rehashing. A lock that
     records objects its run read by hash that are now unavailable (``reads.lock_unavailable``)
@@ -3003,15 +2989,13 @@ def compute_dep_generation_map(
 
 def input_listing_paths(
     deps: dict[str, types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     dep_hashes: Mapping[types.ArtifactIdentity, HashInfo],
 ) -> dict[types.ArtifactIdentity, str]:
     """Each pipeline input dependency's project-relative path, which names the listing file of
     one that is a directory. Empty when ``dep_hashes``, the lock's, records no directory: the
     lock writer reads a path only for a directory."""
-    if not isinstance(store, store_mod.WorkspaceStore) or not any(
-        is_dir_hash(hash_info) for hash_info in dep_hashes.values()
-    ):
+    if not any(is_dir_hash(hash_info) for hash_info in dep_hashes.values()):
         return {}
     return {
         ref.identity: store.input_relpath(ref)
@@ -3059,7 +3043,7 @@ def _commit_lock_and_build_deferred(
     production_lock: lock.StageLock,
     state_db: state.StateDB,
     *,
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     hashed_dirs: Mapping[str, listing.HashedDirectory],
     reusable: bool = True,
     file_hash_entries: list[FileHashEntry] | None = None,
@@ -3235,7 +3219,7 @@ def _try_skip_via_run_cache_with_store(
     stage_name: str,
     input_hash: str,
     stage_outs: list[types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     state_db: state.StateDB,
     *,
     state_dir: pathlib.Path,

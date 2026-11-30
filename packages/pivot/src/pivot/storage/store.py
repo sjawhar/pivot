@@ -1,18 +1,15 @@
 from __future__ import annotations
 
-import contextlib
 import os
 import pathlib
-import tempfile
-from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, TypedDict
 
-from pivot import config, ignore, stage_def, types
-from pivot import state_dir as state_dir_mod
+from pivot import config, ignore, types
 from pivot.storage import cache, listing, ownership
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
 
 def _record(
@@ -24,168 +21,14 @@ def _record(
     return hashed["record"]
 
 
-@runtime_checkable
-class Store(Protocol):
-    def checkout(self, ref: types.ArtifactRef) -> pathlib.Path: ...
-
-    def prepare_output(
-        self,
-        ref: types.ArtifactRef,
-        claims: ownership.StageClaims | None = None,
-        returned: ownership.StageMembers | None = None,
-        *,
-        state_dir: pathlib.Path | None = None,
-    ) -> pathlib.Path: ...
-
-    def commit(
-        self,
-        ref: types.ArtifactRef,
-        path: pathlib.Path,
-        *,
-        hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-    ) -> types.HashInfo: ...
-
-    def hash_artifact(
-        self,
-        ref: types.ArtifactRef,
-        state_db: state_mod.StateDB | None = None,
-        *,
-        pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
-        hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-    ) -> types.HashInfo: ...
-
-    def exists(self, ref: types.ArtifactRef) -> bool: ...
-
-
 class StoreSpec(TypedDict):
-    kind: str
+    """What a worker needs to build the project's ``WorkspaceStore`` (``store_from_spec``)."""
+
     cache_dir: str
     project_root: str
     pipeline_name: str
     input_bindings: dict[str, str]
     checkout_modes: list[config.CheckoutMode]
-
-
-class CacheStore:
-    _cache_dir: pathlib.Path
-    _state_dir: pathlib.Path | None
-    _ref_dir: pathlib.Path
-
-    def __init__(self, cache_dir: pathlib.Path, state_dir: pathlib.Path | None) -> None:
-        self._cache_dir = cache_dir
-        self._state_dir = state_dir
-        self._ref_dir = cache_dir / "refs"
-
-    @contextlib.contextmanager
-    def _state_db(self) -> Generator[state_mod.StateDB | None]:
-        if self._state_dir is None:
-            yield None
-            return
-        with state_mod.StateDB(self._state_dir) as db:
-            yield db
-
-    def _ref_path(self, ref: types.ArtifactRef) -> pathlib.Path:
-        key = ref.identity.key or stage_def.SINGLE_OUTPUT_KEY
-        return self._ref_dir / ref.identity.producer / key
-
-    def checkout(self, ref: types.ArtifactRef) -> pathlib.Path:
-        ref_path = self._ref_path(ref)
-        if not ref_path.exists() and not ref_path.is_symlink():
-            raise FileNotFoundError(ref_path)
-
-        with self._state_db() as db:
-            is_directory = ref_path.is_dir()
-            if is_directory:
-                ref_hash = cache.hash_directory(ref_path, db)["record"]["hash"]
-            else:
-                ref_hash, _ = cache.hash_file(ref_path, db)
-
-        cache_path = (
-            cache.resolve_cache_tree_path(self._cache_dir, ref_hash)
-            if is_directory
-            else cache.resolve_cache_object_path(self._cache_dir, ref_hash)
-        )
-        if cache_path is None:
-            raise FileNotFoundError(ref_hash)
-        return cache_path
-
-    def prepare_output(
-        self,
-        ref: types.ArtifactRef,
-        claims: ownership.StageClaims | None = None,
-        returned: ownership.StageMembers | None = None,
-        *,
-        state_dir: pathlib.Path | None = None,
-    ) -> pathlib.Path:
-        """A fresh path in the cache for the output. Nothing in the workspace is replaced, so
-        ``claims`` and ``returned`` (the stage's ``*.pvt`` files there) and ``state_dir`` (for
-        a workspace path's restore lock) do not apply."""
-        _ = claims, returned, state_dir
-        state_dir_mod.make_dirs(self._cache_dir)
-        if ref.tag == types.ArtifactTag.DIRECTORY:
-            return pathlib.Path(tempfile.mkdtemp(prefix="pivot_cache_out_", dir=self._cache_dir))
-
-        fd, tmp_path = tempfile.mkstemp(prefix="pivot_cache_out_", dir=self._cache_dir)
-        os.close(fd)
-        return pathlib.Path(tmp_path)
-
-    def commit(
-        self,
-        ref: types.ArtifactRef,
-        path: pathlib.Path,
-        *,
-        state_dir: pathlib.Path | None = None,
-        hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-    ) -> types.HashInfo:
-        _ = state_dir
-        with self._state_db() as db:
-            output_hash = cache.save_to_cache(
-                path,
-                self._cache_dir,
-                state_db=db,
-                checkout_mode=config.CheckoutMode.SYMLINK,
-                hashed_dirs=hashed_dirs,
-            )
-
-        cache_path = (
-            cache.tree_path(self._cache_dir, output_hash["hash"])
-            if types.is_dir_hash(output_hash)
-            else cache.get_cache_path(self._cache_dir, output_hash["hash"])
-        )
-        ref_path = self._ref_path(ref)
-        cache.remove_output(ref_path)
-        ref_path.parent.mkdir(parents=True, exist_ok=True)
-        ref_path.symlink_to(cache_path.resolve())
-        return output_hash
-
-    def hash_artifact(
-        self,
-        ref: types.ArtifactRef,
-        state_db: state_mod.StateDB | None = None,
-        *,
-        pending: list[tuple[pathlib.Path, os.stat_result, str]] | None = None,
-        hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-    ) -> types.HashInfo:
-        ref_path = self._ref_path(ref)
-        if not ref_path.exists() and not ref_path.is_symlink():
-            raise FileNotFoundError(ref_path)
-
-        with contextlib.ExitStack() as stack:
-            db = state_db if state_db is not None else stack.enter_context(self._state_db())
-            if ref_path.is_dir():
-                return _record(cache.hash_directory(ref_path, db, pending=pending), hashed_dirs)
-            file_hash, _ = cache.hash_file(ref_path, db, pending=pending)
-            return types.FileHash(hash=file_hash)
-
-    def exists(self, ref: types.ArtifactRef) -> bool:
-        ref_path = self._ref_path(ref)
-        if not ref_path.exists() and not ref_path.is_symlink():
-            return False
-        try:
-            cache_path = self.checkout(ref)
-        except FileNotFoundError:
-            return False
-        return cache_path.exists()
 
 
 class WorkspaceStore:
@@ -519,36 +362,6 @@ class WorkspaceStore:
             )
         return hashed["record"] if "listing" in hashed else hashed
 
-    def commit(
-        self,
-        ref: types.ArtifactRef,
-        path: pathlib.Path,
-        *,
-        state_dir: pathlib.Path | None = None,
-        warn_left_out_symlinks: bool = True,
-        hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
-        claims: ownership.StageClaims | None = None,
-        written: ownership.StageMembers | None = None,
-    ) -> types.HashInfo:
-        """Hash a written output once and, unless it is a metric, place it in the cache.
-
-        For a caller that holds no naming-lock unit. A pivot commit site calls
-        ``prepare_commit`` before its unit and ``finish_commit`` inside it. ``hashed_dirs``,
-        ``claims`` and ``written`` are as ``prepare_commit`` says.
-        """
-        hashed = self.prepare_commit(
-            ref,
-            path,
-            state_dir=state_dir,
-            warn_left_out_symlinks=warn_left_out_symlinks,
-            hashed_dirs=hashed_dirs,
-            claims=claims,
-            written=written,
-        )
-        return self.finish_commit(
-            ref, path, hashed, state_dir=state_dir, claims=claims, written=written
-        )
-
     def cached_listing(self, output_hash: types.DirHash) -> listing.DirListing | None:
         """The listing this store's cache holds for a directory, or None."""
         if self._cache_dir is None:
@@ -746,24 +559,17 @@ def relative_output_path(ref: types.ArtifactRef) -> pathlib.Path:
     return pathlib.Path(prefix) / stage_name / f"{key}.{ext}"
 
 
-def store_from_spec(spec: StoreSpec, *, ignore_filter: ignore.IgnoreFilter | None = None) -> Store:
+def store_from_spec(
+    spec: StoreSpec, *, ignore_filter: ignore.IgnoreFilter | None = None
+) -> WorkspaceStore:
     """Build the store ``spec`` describes; ``ignore_filter`` is the command's ``.pivotignore``
-    filter for a workspace store, as ``WorkspaceStore`` takes it."""
-    kind = spec["kind"]
-    if kind == "cache":
-        project_root = pathlib.Path(spec["project_root"])
-        return CacheStore(
-            cache_dir=pathlib.Path(spec["cache_dir"]),
-            state_dir=state_dir_mod.ensure_state_dir(project_root),
-        )
-    if kind == "workspace":
-        cache_dir_str = spec.get("cache_dir")
-        return WorkspaceStore(
-            project_root=pathlib.Path(spec["project_root"]),
-            pipeline_name=spec["pipeline_name"],
-            input_bindings=spec["input_bindings"],
-            cache_dir=pathlib.Path(cache_dir_str) if cache_dir_str else None,
-            checkout_modes=spec["checkout_modes"],
-            ignore_filter=ignore_filter,
-        )
-    raise ValueError(f"Unknown store kind: {kind}")
+    filter, as ``WorkspaceStore`` takes it."""
+    cache_dir_str = spec.get("cache_dir")
+    return WorkspaceStore(
+        project_root=pathlib.Path(spec["project_root"]),
+        pipeline_name=spec["pipeline_name"],
+        input_bindings=spec["input_bindings"],
+        cache_dir=pathlib.Path(cache_dir_str) if cache_dir_str else None,
+        checkout_modes=spec["checkout_modes"],
+        ignore_filter=ignore_filter,
+    )

@@ -1803,7 +1803,6 @@ async def test_deferred_events_multi_level_redeferral(
 
 def _helper_store_spec(cache_dir: pathlib.Path, project_root: pathlib.Path) -> store_mod.StoreSpec:
     return store_mod.StoreSpec(
-        kind="workspace",
         cache_dir=str(cache_dir / "files"),
         project_root=str(project_root),
         pipeline_name="watch",

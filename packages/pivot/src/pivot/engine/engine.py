@@ -2373,7 +2373,6 @@ class Engine:
 
         pipeline = self._require_pipeline()
         store_spec = store_mod.StoreSpec(
-            kind="workspace",
             cache_dir=str(cache_dir / "files"),
             project_root=str(project_root),
             pipeline_name=pipeline.name,
@@ -2750,7 +2749,7 @@ class Engine:
         current_fingerprint: dict[str, str],
         current_params: dict[str, Any],
         out_paths: list[str],
-        store: store_mod.Store,
+        store: store_mod.WorkspaceStore,
         stage_state_dir: pathlib.Path,
         state_dir: pathlib.Path,
         results: dict[str, executor_core.ExecutionSummary],

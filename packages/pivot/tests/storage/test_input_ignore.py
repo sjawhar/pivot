@@ -12,6 +12,7 @@ from hypothesis import strategies as st
 
 from pivot import ignore, loaders, types
 from pivot.storage import cache, listing, store
+from tests import helpers
 
 _PYC_PATTERNS = "*.pyc\n__pycache__/\n"
 _SETTINGS = hypothesis.settings(max_examples=200, deadline=None, derandomize=True, database=None)
@@ -234,7 +235,7 @@ def test_workspace_store_hashes_a_directory_output_whole_as_a_dependency(
     _helper_source_tree(output, bytecode=True)
 
     dep_hash = workspace.hash_artifact(ref)
-    recorded = workspace.commit(ref, output)
+    recorded = helpers.commit_output(workspace, ref, output)
 
     assert dep_hash == recorded == cache.hash_directory(output)["record"]
     assert types.is_dir_hash(dep_hash)
