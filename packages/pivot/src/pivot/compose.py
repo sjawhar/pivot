@@ -459,14 +459,8 @@ def _emit_stage_info(
     node: _StageNode,
     qualified_name: str,
     state_dir: pathlib.Path,
-    root: pathlib.Path,
 ) -> registry.RegistryStageInfo:
     func = node.original_func
-    if node.no_fingerprint:
-        # Refuse a code file outside the project root here, where the stage is declared, so
-        # every command that loads the pipeline refuses it, not only a run that fingerprints
-        # the stage. The fingerprint records the keys this returns (`registry.code_files`).
-        registry.code_files(func, node.code_deps, root, qualified_name)
     deps = dict[str, types.ArtifactRef]()
     input_paths = dict[str, str]()
 
@@ -919,10 +913,7 @@ class Pipeline:
         for foreign_pipeline, foreign_node in closure:
             qualified_name = f"{foreign_pipeline._name}/{foreign_node.name}"
             stage_info = _emit_stage_info(
-                foreign_node,
-                qualified_name,
-                stage_state_dirs[foreign_pipeline._root],
-                foreign_pipeline._root,
+                foreign_node, qualified_name, stage_state_dirs[foreign_pipeline._root]
             )
             _register_node(new_registry, foreign_node, stage_info)
 
@@ -930,9 +921,7 @@ class Pipeline:
 
         for node in self._stages:
             qualified_name = f"{self._name}/{node.name}"
-            stage_info = _emit_stage_info(
-                node, qualified_name, stage_state_dirs[self._root], self._root
-            )
+            stage_info = _emit_stage_info(node, qualified_name, stage_state_dirs[self._root])
             _register_node(new_registry, node, stage_info)
 
         materialized_stages = set(new_registry.list_stages())
@@ -1272,6 +1261,12 @@ class Pipeline:
             incremental_inputs=incremental_inputs,
             map_source=map_source,
         )
+        if node.no_fingerprint:
+            # A code file outside the project is refused where the stage is declared, so every
+            # command that loads the pipeline refuses it, each one named in the same error.
+            self._validation_errors.extend(
+                registry.code_file_errors(original_func, node.code_deps, self._root, qualified_name)
+            )
         self._stages.append(node)
 
         return ArtifactHandle(

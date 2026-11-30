@@ -658,9 +658,9 @@ class CodeFile(NamedTuple):
 
     # What the manifest records for it: its path relative to the project root (``file:<key>``).
     key: str
-    # Where its content is read: the file the key names, with the symlinks on the way followed,
-    # so a module this process loaded is found by its real path (``loaded_source.digest``).
-    path: pathlib.Path
+    # The file as it is spelled, absolute: the stage's ``co_filename``, or the root joined with
+    # a ``code_deps`` entry. A module this process loaded from it is found by this name first.
+    spelled: pathlib.Path
     # The entry as the stage declared it, for an error that names what its author wrote.
     declared: str
 
@@ -669,7 +669,8 @@ def code_files(
     func: Callable[..., Any], code_deps: Iterable[str], root: pathlib.Path, stage_name: str
 ) -> list[CodeFile]:
     """The files a ``@no_fingerprint`` stage hashes: the file that defines ``func``, then each
-    entry of ``code_deps``, each recorded by its path relative to ``root``.
+    entry of ``code_deps``, each recorded by its path relative to ``root``. Raises
+    ``StageDefinitionError`` naming every file outside ``root`` (``code_file_errors``).
 
     Decorators are unwrapped (``fingerprint.unwrap``, ``inspect.unwrap``'s reading), so the
     stage's own source file is found through a stack of them.
@@ -679,25 +680,55 @@ def code_files(
     Containment is by the entry's spelling (``project.relative_within``): a link inside the
     project is recorded as it is spelled. A ``..`` is placed where the kernel places it
     (``_place_dotdot``): ``sub/../inside.py`` is ``inside.py``, and ``linked/../x`` lies beside
-    the directory ``linked`` leads to, not where ``normpath`` puts it. Compose
-    calls this where the stage is declared, so every command that loads the pipeline refuses such
-    an entry, and the fingerprint records the keys it returns.
+    the directory ``linked`` leads to, not where ``normpath`` puts it.
     """
+    files, errors = _placed_code_files(func, code_deps, root, stage_name)
+    if errors:
+        raise exceptions.StageDefinitionError("\n".join(errors))
+    return files
+
+
+def code_file_errors(
+    func: Callable[..., Any], code_deps: Iterable[str], root: pathlib.Path, stage_name: str
+) -> list[str]:
+    """Why each file of ``code_files`` that lies outside ``root`` is refused, one message each.
+    Compose collects them where the stage is declared, so one load names them all."""
+    return _placed_code_files(func, code_deps, root, stage_name)[1]
+
+
+def _placed_code_files(
+    func: Callable[..., Any], code_deps: Iterable[str], root: pathlib.Path, stage_name: str
+) -> tuple[list[CodeFile], list[str]]:
+    """The ``CodeFile`` of each file inside ``root``, and a refusal for each file outside it."""
     source = pathlib.Path(inspect.getfile(fingerprint.unwrap(func)))
-    files = [
-        _code_file(
+    entries = [
+        (
             source,
             str(source),
-            root,
             f"Stage '{stage_name}': the file that defines it, '{source}', which "
             + "@no_fingerprint hashes,",
-        )
+        ),
+        *(
+            (root / dep, dep, f"Stage '{stage_name}': the code_deps entry '{dep}'")
+            for dep in code_deps
+        ),
     ]
-    files.extend(
-        _code_file(root / dep, dep, root, f"Stage '{stage_name}': the code_deps entry '{dep}'")
-        for dep in code_deps
-    )
-    return files
+    files = list[CodeFile]()
+    errors = list[str]()
+    for spelled, declared, subject in entries:
+        placed = _place_dotdot(spelled) if ".." in spelled.parts else spelled
+        relative = project.relative_within(placed, root)
+        if relative is None:
+            errors.append(
+                f"{subject} is outside the project root '{root}'. A stage's fingerprint records "
+                + "each of its code files by the path it has in the project, so one outside the "
+                + "project would tie the stage's run cache to this machine. Move the file into "
+                + "the project, or, for an installed library, drop @no_fingerprint so Pivot "
+                + "records the library by its distribution."
+            )
+        else:
+            files.append(CodeFile(key=str(relative), spelled=spelled, declared=declared))
+    return files, errors
 
 
 def _place_dotdot(path: pathlib.Path) -> pathlib.Path:
@@ -718,24 +749,6 @@ def _place_dotdot(path: pathlib.Path) -> pathlib.Path:
     return placed
 
 
-def _code_file(path: pathlib.Path, declared: str, root: pathlib.Path, subject: str) -> CodeFile:
-    """``path``'s ``CodeFile``, or a refusal reading ``<subject> is outside ...`` when it lies
-    outside ``root``."""
-    if ".." in path.parts:
-        # Where the file is read, so the key names the file that is hashed.
-        path = _place_dotdot(path)
-    relative = project.relative_within(path, root)
-    if relative is None:
-        raise exceptions.StageDefinitionError(
-            f"{subject} is outside the project root '{root}'. A stage's fingerprint records "
-            + "each of its code files by the path it has in the project, so one outside the "
-            + "project would tie the stage's run cache to this machine. Move the file into the "
-            + "project, or, for an installed library, drop @no_fingerprint so pivot records "
-            + "the library by its distribution."
-        )
-    return CodeFile(key=str(relative), path=path.resolve(), declared=declared)
-
-
 def _compute_file_fingerprint(
     func: Callable[..., Any], code_deps: list[str], stage_name: str
 ) -> dict[str, str]:
@@ -745,13 +758,17 @@ def _compute_file_fingerprint(
     ``code_files``: the stage function's source file and each of ``code_deps``.
 
     A file this process loaded a module from is hashed as it was loaded (``loaded_source``), the
-    code a worker receives, not as it is on disk now.
+    code a worker receives, not as it is on disk now. It is looked up by the name it was loaded
+    under first: a link on the way may lead elsewhere by now, and its real path with it.
     """
     result = dict[str, str]()
     for code_file in code_files(func, code_deps, project.get_project_root(), stage_name):
-        if not code_file.path.exists():
-            raise FileNotFoundError(f"code file not found: {code_file.declared}")
-        digest = loaded_source.digest(str(code_file.path)) or cache.hash_file(code_file.path)[0]
+        resolved = code_file.spelled.resolve()
+        digest = loaded_source.digest(str(code_file.spelled)) or loaded_source.digest(str(resolved))
+        if digest is None:
+            if not resolved.exists():
+                raise FileNotFoundError(f"code file not found: {code_file.declared}")
+            digest = cache.hash_file(resolved)[0]
         result[f"file:{code_file.key}"] = digest
     return result
 

@@ -8,6 +8,7 @@ import sys
 from typing import TYPE_CHECKING
 
 import pytest
+import xxhash
 import yaml
 from tests import helpers
 
@@ -286,9 +287,8 @@ def test_a_code_deps_entry_inside_the_project_root_spelled_with_dotdot_is_kept(
     tmp_path: pathlib.Path,
 ) -> None:
     """``sub/../inside.py``, relative or joined to ``__file__``'s directory, names a file inside
-    the project (``sub`` is a real directory). Pivot 0.11.6 records it as ``file:inside.py``, a
-    lock with no absolute path, so it is not outside the project root: every command loads the
-    pipeline and the lock keeps the key 0.11.6 wrote."""
+    the project (``sub`` is a real directory), so it is not outside the project root: every
+    command loads the pipeline, and the lock records ``file:inside.py``, with no absolute path."""
     home = tmp_path / "home"
     project = tmp_path / "proj"
     (project / "data" / "raw").mkdir(parents=True)
@@ -411,3 +411,126 @@ def test_a_dotdot_before_a_link_keeps_the_link_as_it_is_spelled(tmp_path: pathli
     for stage_name, key in expected.items():
         files = sorted(entry for entry in manifests[stage_name] if entry.startswith("file:"))
         assert files == sorted([key, "file:pipeline.py"]), (stage_name, files)
+
+
+_INLINK_SUB_DOTDOT_PIPELINE = """\
+from pivot import Pipeline, no_fingerprint, stage
+
+
+@no_fingerprint(code_deps=["inlink/sub/../x.py"])
+@stage
+def through_inlink(text: str) -> str:
+    return text
+
+
+with Pipeline("q") as pipeline:
+    through_inlink(pipeline.input("in.txt"))
+"""
+
+
+def test_a_dotdot_after_a_directory_reached_through_a_link_keeps_the_link(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``inlink/sub/../x.py``, where ``sub`` is a real directory, steps back over ``sub`` only,
+    so it is ``inlink/x.py`` and gets that key; resolving it would key ``realdir/x.py``, a second
+    key for the one file."""
+    root = tmp_path / "project"
+    (root / "realdir" / "sub").mkdir(parents=True)
+    (root / "realdir" / "x.py").write_text("# x\n")
+    (root / "inlink").symlink_to("realdir")
+    pipeline = helpers.discover_project(tmp_path, monkeypatch, {}, _INLINK_SUB_DOTDOT_PIPELINE)
+
+    manifest = pipeline.ensure_fingerprint("q/through_inlink")
+
+    files = sorted(key for key in manifest if key.startswith("file:"))
+    assert files == ["file:inlink/x.py", "file:pipeline.py"], files
+
+
+_EVERY_OUTSIDE_ENTRY_PIPELINE = """\
+from pivot import Pipeline, no_fingerprint, stage
+
+
+@no_fingerprint(code_deps=["../one.py", "inside.py", "../two.py"])
+@stage
+def first(text: str) -> str:
+    return text
+
+
+@no_fingerprint(code_deps=["../three.py"])
+@stage
+def second(text: str) -> str:
+    return text
+
+
+with Pipeline("q") as pipeline:
+    text = pipeline.input("in.txt")
+    first(text)
+    second(text)
+"""
+
+
+def test_every_code_file_outside_the_project_root_is_reported_at_once(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One load names every outside entry, of every stage, so fixing them takes one pass."""
+    with pytest.raises(discovery.DiscoveryError) as refused:
+        helpers.discover_project(
+            tmp_path, monkeypatch, {"inside.py": ""}, _EVERY_OUTSIDE_ENTRY_PIPELINE
+        )
+
+    message = str(refused.value)
+    for entry in ("../one.py", "../two.py", "../three.py"):
+        assert f"the code_deps entry '{entry}' is outside the project root" in message, message
+    assert "'inside.py'" not in message, message
+
+
+_RETARGET_STAGES = """\
+from pivot import no_fingerprint, stage
+
+
+@no_fingerprint()
+@stage
+def s() -> str:
+    return "{value}"
+"""
+
+_RETARGET_PIPELINE = """\
+from pivot import Pipeline
+from retarget_stages import s
+
+with Pipeline("q") as pipeline:
+    s()
+"""
+
+
+@pytest.fixture
+def retarget_stages_unloaded() -> Generator[None]:
+    """``retarget_stages`` is not in ``sys.modules`` before or after the test."""
+    sys.modules.pop("retarget_stages", None)
+    yield
+    sys.modules.pop("retarget_stages", None)
+
+
+@pytest.mark.usefixtures("retarget_stages_unloaded")
+def test_a_no_fingerprint_stage_is_hashed_as_it_was_loaded_through_a_link_retargeted_since(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker runs the code this process loaded. When the link the stage's module was imported
+    through now leads to another version, the fingerprint must still hash the loaded one: a hash
+    of the new file would record the new code over the old code's output, and later runs would
+    serve that output as current."""
+    root = tmp_path / "project"
+    loaded = _RETARGET_STAGES.format(value="one")
+    for version, text in (("v1", loaded), ("v2", _RETARGET_STAGES.format(value="two"))):
+        (root / version).mkdir(parents=True)
+        (root / version / "retarget_stages.py").write_text(text)
+    (root / "current").symlink_to("v1")
+    monkeypatch.syspath_prepend(str(root / "current"))
+    pipeline = helpers.discover_project(tmp_path, monkeypatch, {}, _RETARGET_PIPELINE)
+    (root / "current").unlink()
+    (root / "current").symlink_to("v2")
+
+    manifest = pipeline.ensure_fingerprint("q/s")
+
+    loaded_digest = xxhash.xxh64(loaded.encode()).hexdigest()
+    assert manifest["file:current/retarget_stages.py"] == loaded_digest, manifest

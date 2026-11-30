@@ -1450,6 +1450,8 @@ def _make_stage_info(
     name: str = "s",
     deps: dict[str, types.ArtifactRef] | None = None,
     outs: list[types.ArtifactRef] | None = None,
+    *,
+    no_fingerprint: bool = False,
 ) -> RegistryStageInfo:
     return RegistryStageInfo(
         func=func,
@@ -1465,7 +1467,7 @@ def _make_stage_info(
         params_arg_name=None,
         state_dir=None,
         collection_params={},
-        no_fingerprint=False,
+        no_fingerprint=no_fingerprint,
         code_deps=[],
         input_paths={},
         unsafe_fingerprint=False,
@@ -1564,34 +1566,45 @@ def test_output_tag_change_changes_the_fingerprint(after_tag: types.ArtifactTag)
     assert fp_before != fp_after
 
 
+_NO_FINGERPRINT_OUTPUT_STAGE = """\
+from pivot.decorators import no_fingerprint
+
+
+@no_fingerprint()
+def nofp_stage() -> dict:
+    return {}
+"""
+
+
 def test_no_fingerprint_output_loader_collision(set_project_root: pathlib.Path) -> None:
     """@no_fingerprint() file-hash path must also prevent loader config collisions."""
-    from pivot.decorators import no_fingerprint
-
-    @no_fingerprint()
-    def _nofp_stage() -> dict:
-        return {}
+    nofp_stage = helpers.project_module(
+        set_project_root, _NO_FINGERPRINT_OUTPUT_STAGE, "nofp_stages"
+    ).nofp_stage
 
     fp_before = _compute_fingerprint(
         "s",
         _make_stage_info(
-            _nofp_stage,
+            nofp_stage,
             outs=[
                 _make_out("a", loaders.CSV(index_col=[0, 1])),
                 _make_out("b", loaders.CSV(index_col=0)),
             ],
+            no_fingerprint=True,
         ),
     ).manifest
     fp_after = _compute_fingerprint(
         "s",
         _make_stage_info(
-            _nofp_stage,
+            nofp_stage,
             outs=[
                 _make_out("a", loaders.CSV(index_col=0)),
                 _make_out("b", loaders.CSV(index_col=0)),
             ],
+            no_fingerprint=True,
         ),
     ).manifest
+    assert "file:nofp_stages.py" in fp_before, f"Expected the file-hash branch, got: {fp_before}"
     assert fp_before != fp_after
 
 
