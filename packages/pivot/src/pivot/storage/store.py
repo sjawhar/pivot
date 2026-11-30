@@ -563,12 +563,13 @@ _OPEN_KEY = "\x00"
 
 class InstancePlacement(TypedDict):
     """Where every instance of one output of a mapped stage is placed (``instance_placement``):
-    ``data/p/cut@<key>.yaml`` is ``directory`` ``data/p``, ``leaf`` ``cut@`` and ``tail`` ``.yaml``.
+    ``data/p/cut@<key>.yaml`` is ``directory`` ``data/p``, ``name_prefix`` ``cut@`` and ``tail``
+    ``.yaml``.
     """
 
     directory: pathlib.Path
     """The directory every instance output lies in: a key holds no ``/``."""
-    leaf: str
+    name_prefix: str
     """The start of the name the key goes in, in ``directory``."""
     tail: str
     """The path after the key: an extension, a keyed output's ``/<key>.<ext>``, a keyed
@@ -582,8 +583,8 @@ def instance_placement(template: str, ref: types.ArtifactRef) -> InstancePlaceme
     open_identity = types.ArtifactIdentity(f"{template}@{_OPEN_KEY}", ref.identity.key)
     placed = relative_output_path(dataclasses.replace(ref, identity=open_identity))
     head, _, tail = placed.as_posix().partition(_OPEN_KEY)
-    directory, _, leaf = head.rpartition("/")
-    return InstancePlacement(directory=pathlib.Path(directory), leaf=leaf, tail=tail)
+    directory, _, name_prefix = head.rpartition("/")
+    return InstancePlacement(directory=pathlib.Path(directory), name_prefix=name_prefix, tail=tail)
 
 
 def store_from_spec(

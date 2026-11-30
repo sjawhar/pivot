@@ -75,7 +75,7 @@ def _instance_output(target: str, pipeline: PipelineLike) -> str | None:
     for name in pipeline.list_templates():
         for out in pipeline.get_template(name)["info"]["outs"]:
             placement = store_mod.instance_placement(name, out)
-            head = f"{placement['directory'].as_posix()}/{placement['leaf']}"
+            head = f"{placement['directory'].as_posix()}/{placement['name_prefix']}"
             tail = placement["tail"]
             if not path.startswith(head):
                 continue

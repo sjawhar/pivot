@@ -658,8 +658,7 @@ def _require_project_state(pipeline: PipelineLike, project_root: pathlib.Path) -
     files and half its StateDB, so a ``root=`` other than the project root splits one stage's
     state across two directories. Stages from another pipeline carry that pipeline's root.
     While the project config cannot be read or its state directory cannot be used, stages keep
-    0.5.2's ``.pivot`` (``state_dir.state_dir_or_default``), and that is what is checked. Its
-    workspace paths are checked against the cache (``refuse_cache_overlaps``).
+    0.5.2's ``.pivot`` (``state_dir.state_dir_or_default``), and that is what is checked.
     """
     advice = (
         "but a pipeline always uses the project's .pivot and data/ (with state in its configured "
@@ -684,9 +683,7 @@ def refuse_cache_overlaps(pipeline: PipelineLike, project_root: pathlib.Path) ->
     """Refuse a pipeline whose workspace paths a cache in the project would hide
     (``config.refuse_workspace_paths_in_cache``): each stage output and pipeline input, and for
     each mapped stage, whose instances exist only once a run expands it, where every instance
-    output is placed with its key left open (``store.instance_placement``). Discovery checks a
-    pipeline it loads (``_require_project_state``), and every run checks its pipeline when it
-    starts (``Engine._orchestrate_execution``), a pipeline a library caller built included.
+    output is placed with its key left open (``store.instance_placement``).
 
     Raises:
         exceptions.PipelineConfigError: As the other refusals of a pipeline do, naming the cache
@@ -710,13 +707,10 @@ def refuse_cache_overlaps(pipeline: PipelineLike, project_root: pathlib.Path) ->
     instances = (
         (
             f"the outputs of the instances of mapped stage '{name}'",
-            placement["directory"],
-            placement["leaf"],
-            placement["tail"],
+            store_mod.instance_placement(name, out),
         )
         for name in pipeline.list_templates()
         for out in pipeline.get_template(name)["info"]["outs"]
-        for placement in (store_mod.instance_placement(name, out),)
     )
     try:
         config.refuse_workspace_paths_in_cache(

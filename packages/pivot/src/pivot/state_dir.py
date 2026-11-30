@@ -656,8 +656,7 @@ def report_cache_stage_overlap(
 
 def report_cache_without_ignore_file(cache_dir: pathlib.Path) -> None:
     """Warn once per invocation that the cache ``cache_dir``, inside the project, has no ignore
-    file, and give the line that adds one. Pivot writes that file only into a cache root it
-    creates, never into a directory that exists, which may hold the user's own files."""
+    file, and give the line that adds one."""
     reported = _reported()
     if reported is None or cache_dir in reported["unignored_caches"]:
         return

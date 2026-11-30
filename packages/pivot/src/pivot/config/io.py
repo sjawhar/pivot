@@ -6,13 +6,16 @@ import os
 import pathlib
 import tempfile
 from collections.abc import Generator, Iterable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import ruamel.yaml
 
 from pivot import config_files, exceptions, project
 from pivot import state_dir as state_dir_mod
 from pivot.config import models
+
+if TYPE_CHECKING:
+    from pivot.storage.store import InstancePlacement
 
 logger = logging.getLogger(__name__)
 
@@ -416,17 +419,14 @@ def _gets_ignore_file(root: pathlib.Path, state_dir: pathlib.Path, cache_dir: pa
 def _create_cache_root(
     root: pathlib.Path, state_dir: pathlib.Path, cache_dir: pathlib.Path
 ) -> None:
-    """Create the missing cache root ``cache_dir``, the configured state directory first (with
-    its ``.gitignore``) when the cache lies inside it, and give it the cache's own ignore file
-    when it gets one (``_gets_ignore_file``).
+    """Create the missing cache root ``cache_dir`` and give it the cache's own ignore file when
+    it gets one (``_gets_ignore_file``).
 
     The file is written only by the call whose ``mkdir`` created the cache root, so Pivot never
     writes it into a directory it did not make: one that exists, a person's or another process's,
     is left as it is. Writing it is best effort; a cache root this call cannot create is left to
     the caller's own ``mkdir``, which reports why.
     """
-    if state_dir != root / ".pivot" and cache_dir.is_relative_to(state_dir):
-        state_dir_mod.ensure_state_dir(root)
     try:
         cache_dir.mkdir(parents=True)
     except OSError:
@@ -486,6 +486,7 @@ def _missing_cache_root(
     recorded = state_dir_mod.recorded_cache_roots()
     known = None if recorded is None else recorded.get(root)
     cache_dir, exists = (_located_cache_or_none(root, state_dir), False) if known is None else known
+    missing = None
     if cache_dir is not None and not exists:
         cache_name = os.fspath(cache_dir)
         target = os.fspath(resolved)
@@ -493,10 +494,10 @@ def _missing_cache_root(
         if target == cache_name or target.startswith(os.path.join(cache_name, "")):
             exists = os.path.lexists(cache_dir)
             if not exists:
-                return cache_dir
+                missing = cache_dir
     if recorded is not None:
         recorded[root] = (cache_dir, exists)
-    return None
+    return missing
 
 
 def make_dirs(path: pathlib.Path) -> None:
@@ -513,7 +514,7 @@ def make_dirs(path: pathlib.Path) -> None:
     path the instance outputs of a mapped stage can take, each judged by where it stands; and
     ``pivot track``, ``pivot import`` and ``pivot get`` refuse a destination inside the cache. No
     other path is checked: a ``pivot plots show -o`` or ``--tui-log`` path below a missing cache
-    root creates that root with its file. Otherwise a missing directory inside the configured
+    root creates that root with its file. A missing directory inside the configured
     state directory is created after that directory, through ``ensure_state_dir``, so it gets its
     ``.gitignore`` before anything is written inside it; that takes only the local
     ``core.state_dir``, so it holds when the rest of the config names no cache
@@ -533,18 +534,18 @@ def make_dirs(path: pathlib.Path) -> None:
             pass
         else:
             cache_dir = _missing_cache_root(root, state_dir, resolved)
+            if state_dir != root / ".pivot" and resolved.is_relative_to(state_dir):
+                state_dir_mod.ensure_state_dir(root)
             if cache_dir is not None:
                 _create_cache_root(root, state_dir, cache_dir)
-            elif state_dir != root / ".pivot" and resolved.is_relative_to(state_dir):
-                state_dir_mod.ensure_state_dir(root)
     path.mkdir(parents=True, exist_ok=True)
 
 
 def refuse_workspace_paths_in_cache(
     paths: Iterable[tuple[str, pathlib.Path]],
-    root: pathlib.Path | None = None,
+    root: pathlib.Path,
     *,
-    instances: Iterable[tuple[str, pathlib.Path, str, str]] = (),
+    instances: Iterable[tuple[str, "InstancePlacement"]] = (),
 ) -> None:
     """Refuse workspace paths that a cache in the project would hide, when that cache gets its
     own ignore file (``_gets_ignore_file``): the ``*`` file would hide them from git, and
@@ -552,23 +553,20 @@ def refuse_workspace_paths_in_cache(
 
     Each of ``paths`` (a stage output, a pipeline input, a ``pivot track``, ``pivot import`` or
     ``pivot get`` destination, with what it is) is refused when it lies inside the cache root.
-    Each of ``instances`` (where the instance outputs of a mapped stage are placed, whose
-    instances are not known until a run expands them: the directory they lie in, the start of
-    the name the key goes in, and what follows the key, ``data/p``, ``cut@`` and ``.yaml`` for
-    ``data/p/cut@<key>.yaml``) is refused when the cache root is that directory or holds it, or
-    lies inside it in an entry whose name starts as an instance output's does; a key holds no
-    ``/``, so no instance output lies anywhere else. The directory is resolved whole, its own
-    link followed. Each other path is judged by where it stands, its own name kept and its parent
-    resolved (``_workspace_location``), as the cache is resolved: an output that a symlink
-    checkout made a link into the cache stands where it was declared, not where it links. A
-    relative path is taken from the project root. A config that names no usable cache refuses
-    nothing here
+    Each of ``instances`` (where the instance outputs of a mapped stage are placed,
+    ``store.InstancePlacement``, whose instances are not known until a run expands them) is
+    refused when the cache root is the placement's ``directory`` or holds it, or lies inside it
+    in an entry whose name starts with its ``name_prefix``; a key holds no ``/``, so no instance
+    output lies anywhere else. The directory is resolved whole, its own link followed. Each
+    other path is judged by where it stands, its own name kept and its parent resolved
+    (``_workspace_location``), as the cache is resolved: an output that a symlink checkout made
+    a link into the cache stands where it was declared, not where it links. A relative path is
+    taken from the project root. A config that names no usable cache refuses nothing here
     (``_located_cache_or_none``).
 
     Raises:
         exceptions.ConfigError: Naming the cache root and each path it overlaps.
     """
-    root = project.get_project_root() if root is None else root
     state_dir = state_dir_mod.state_dir_or_default(root)
     cache_dir = _located_cache_or_none(root, state_dir)
     if cache_dir is None or not _gets_ignore_file(root, state_dir, cache_dir):
@@ -578,15 +576,19 @@ def refuse_workspace_paths_in_cache(
         for what, path in paths
         if _workspace_location(root, path).is_relative_to(cache_dir)
     ]
-    for what, directory, leaf, tail in instances:
+    for what, placement in instances:
+        directory = placement["directory"]
+        name_prefix = placement["name_prefix"]
         # Resolved whole, its own link followed: no output sits at an instance directory's own
         # path, and a link there would carry every instance output into the cache.
         located = pathlib.Path(os.path.realpath(root / directory))
         if located.is_relative_to(cache_dir) or (
             cache_dir.is_relative_to(located)
-            and cache_dir.relative_to(located).parts[0].startswith(leaf)
+            and cache_dir.relative_to(located).parts[0].startswith(name_prefix)
         ):
-            refused.append(f"  - {what} {directory.as_posix()}/{leaf}<key>{tail}")
+            refused.append(
+                f"  - {what} {directory.as_posix()}/{name_prefix}<key>{placement['tail']}"
+            )
     if refused:
         raise exceptions.ConfigError(
             f"The cache directory {cache_dir} holds paths Pivot reads or writes in the "
@@ -604,7 +606,7 @@ def _workspace_location(root: pathlib.Path, path: pathlib.Path) -> pathlib.Path:
     so a link the path itself is (a symlink checkout's output) is not followed. A last component
     ``..`` is resolved with the rest, since it names no entry of its own."""
     full = root / path
-    if full.name in ("", ".."):
+    if full.name == "..":
         return pathlib.Path(os.path.realpath(full))
     return pathlib.Path(os.path.realpath(full.parent)) / full.name
 
