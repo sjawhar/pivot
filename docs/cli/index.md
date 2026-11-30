@@ -553,7 +553,7 @@ pivot checkout [TARGETS...] [OPTIONS]
 
 **Arguments:**
 
-- `TARGETS` - Targets to restore (optional, restores all if not specified). Without targets, a stage mapped over a directory output restores its instances' outputs when its producer is current, a tracked file the workspace lacks counting as present at the hash its `.pvt` records, since the same checkout restores it
+- `TARGETS` - Targets to restore (optional, restores all if not specified). Without targets, a stage mapped over a directory output restores its instances' outputs when its producer is current, a tracked file the workspace lacks and whose objects the cache holds counting as present at the hash its `.pvt` records, since the same checkout restores it
 
 **Options:**
 
@@ -891,7 +891,7 @@ pivot pull [TARGETS...] [OPTIONS]
 
 - `TARGETS` - Stage names or file paths to pull (optional). A target fetches what `pivot checkout` of it restores, and for a stage the objects its lock lists under `reads`; not the outputs of the stages upstream of it or its tracked inputs, so a later `pivot repro` recomputes those stages or stops naming a missing tracked input unless they are pulled too. A mapped stage's instance, named by its stage name or by an output path it writes (`data/p/cut@a.yaml`), fetches the producer listing it needs to expand; no listing of a mapped stage the targets do not need is fetched, and a needed one the remote lacks fails the pull, naming it. An instance whose key the listing lacks (`p/cut@zz`) fails, naming the instance, and no output is transferred: a pull or fetch keeps in the cache the producer listing it downloaded to check the key, and a dry run stores nothing. The summary counts every file the pull downloaded. A target that is not a stage, stage output or tracked path fails, naming it.
 
-Without targets, a pull fetches what the `.pvt` files and the stage locks reference: every file `pivot checkout` without targets restores, and the objects each stage's lock lists under `reads`. Each mapped stage whose producer is current expands first, its producer listing fetched when the clone lacks it, so its instances' outputs are fetched too; a tracked file the clone lacks counts as present at the hash its `.pvt` records, since the pull restores it, so a producer that reads one still expands. A file on the remote that nothing references, such as an output a later run superseded, is not fetched. Of the referenced files, the pull asks only for those the remote lists: one the remote lacks (a producer listing included) is not a failure of the transfer, and checkout then names what it could not restore and exits 1. Without a pipeline, a pull or fetch with no targets needs `--all`, and `pivot status` suggests `pivot pull --all` there.
+Without targets, a pull fetches what is committed on disk, read without loading or expanding the pipelines: the outputs and `reads` of every stage lock under the state directory (each instance of a mapped stage included, and a stage the pipeline no longer has), the file or directory every `.pvt` file tracks, and the outputs each of those stages' locks records at git HEAD, so that `pivot diff` can compare an output a local run changed with HEAD's. A pipeline that cannot be imported, or a mapped stage that cannot expand now (its producer edited, or not fingerprintable), still has its committed outputs fetched, so a later run reuses them. A file on the remote that nothing references, such as an output a later run superseded, is not fetched. Of the referenced files, the pull asks only for those the remote lists: one the remote lacks (a metric included, which git carries) is not a failure of the transfer, and checkout then names what it could not restore and exits 1. Without a pipeline, a pull with no targets needs `--all` to restore stage outputs, and `pivot status` suggests `pivot pull --all` there; `pivot fetch` needs no pipeline.
 
 **Options:**
 
@@ -903,7 +903,7 @@ Without targets, a pull fetches what the `.pvt` files and the stage locks refere
 | `--force` / `-f` | Overwrite existing workspace files |
 | `--only-missing` | Only restore files that don't exist in workspace (the default without `--force`). A directory is replaced when every changed or extra file is pivot's own earlier output (an extra empty directory holds nothing to lose), and refused (naming the files) when one holds a local change the cache lacks |
 | `--checkout-mode MODE` | `symlink`, `hardlink`, or `copy` |
-| `--all` | Load every pipeline in the project: targets may name any of their stages, and without targets the pull fetches what all of them reference (needed where no `pipeline.py` is found) |
+| `--all` | Load every pipeline in the project: targets may name any of their stages, and the checkout after the fetch restores all of their outputs (needed where no `pipeline.py` is found) |
 
 ---
 

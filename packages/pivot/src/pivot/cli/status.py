@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import click
 import tqdm
 
-from pivot import config, discovery, display, exceptions, expansion, project
+from pivot import config, display, exceptions, expansion, project
 from pivot import status as status_mod
 from pivot.cli import completion, console
 from pivot.cli import decorators as cli_decorators
@@ -240,16 +240,6 @@ def status(
                 pbar.close()
 
     if show_remote:
-        if pipeline is None and not cli_decorators.get_all_pipelines_from_context():
-            # With no pipeline found the suggested pull is `pivot pull --all`: the count covers
-            # what it downloads, every pipeline's objects (the multi-pipeline layout keeps none at
-            # the root). Nothing after this reads the pipeline in context.
-            try:
-                every_pipeline = discovery.discover_pipeline(all_pipelines=True)
-            except discovery.DiscoveryError as e:
-                raise click.ClickException(str(e)) from e
-            if every_pipeline is not None:
-                cli_decorators.store_pipeline_in_context(every_pipeline)
         try:
             remote_status = status_mod.get_remote_status(
                 None,

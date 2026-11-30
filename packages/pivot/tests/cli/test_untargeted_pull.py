@@ -413,3 +413,65 @@ def test_status_without_a_root_pipeline_counts_what_its_suggested_pull_downloads
     assert pulled.returncode == 0, f"{suggested[0]!r} refused: {out}"
     assert "1 transferred, 0 skipped, 0 failed" in out, out
     assert (clone / "data" / "sub" / "shout.txt").read_text() == "WORDS\n", out
+
+
+def test_untargeted_fetch_gets_the_outputs_of_a_pipeline_that_cannot_be_imported(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """Pipelines `one` and `two` ran and were pushed. In a fresh clone `two/pipeline.py` imports
+    a module that is not installed, so `--all` discovery skips it. `pivot fetch --all` reads the
+    committed locks, not the pipelines, so it still fetches `two`'s output beside `one`'s."""
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "source"
+    (root / "data" / "raw").mkdir(parents=True)
+    env = {
+        "AWS_ENDPOINT_URL": moto_services["s3"],
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
+    bucket = f"untargeted-{uuid.uuid4().hex[:8]}"
+    cast(
+        "_MotoS3Client",
+        boto3.client(
+            "s3",
+            endpoint_url=moto_services["s3"],
+            region_name="us-east-1",
+            aws_access_key_id="x",
+            aws_secret_access_key="x",
+        ),
+    ).create_bucket(Bucket=bucket)
+    for args in (
+        ("git", "init", "-q"),
+        ("git", "config", "user.email", "t@example.com"),
+        ("git", "config", "user.name", "t"),
+    ):
+        _ok(helpers.run_cli(root, home, *args))
+    _ok(helpers.run_pivot(root, home, "init"))
+    for name, raw in (("one", "words"), ("two", "other")):
+        (root / name).mkdir()
+        (root / name / "pipeline.py").write_text(
+            _SUB_PIPELINE.replace('Pipeline("sub")', f'Pipeline("{name}")').replace(
+                "words.txt", f"{raw}.txt"
+            )
+        )
+        (root / "data" / "raw" / f"{raw}.txt").write_text(f"{raw}\n")
+    (root / ".gitignore").write_text("/data/one/\n/data/two/\n")
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "default_remote", "origin"))
+    _ok(helpers.run_pivot(root, home, "repro", "--all", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", "--all", extra_env=env))
+    outputs = {_helper_hash(root / "data" / name / "shout.txt") for name in ("one", "two")}
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "base"))
+    clone = tmp_path / "clone"
+    _ok(helpers.run_cli(tmp_path, home, "git", "clone", "-q", str(root), str(clone)))
+    two = clone / "two" / "pipeline.py"
+    two.write_text("import a_module_that_is_not_installed  # noqa: F401\n" + two.read_text())
+
+    out = _ok(helpers.run_pivot(clone, home, "fetch", "--all", extra_env=env))
+
+    assert len(outputs) == 2, "the two outputs should differ"
+    assert _helper_cache_objects(clone) == outputs, out
+    assert "2 transferred, 0 skipped, 0 failed" in out, out

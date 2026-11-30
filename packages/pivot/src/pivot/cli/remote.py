@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import click
 
-from pivot import config, display, exceptions, names, project, types
+from pivot import config, display, names, project, types
 from pivot.cli import completion
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
@@ -16,7 +16,7 @@ from pivot.remote import sync as transfer
 from pivot.storage import state, track
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable
 
     from pivot.expansion import Expansion
     from pivot.registry import MapTemplate, PipelineLike
@@ -142,18 +142,14 @@ def _refuse_mapped_targets(mapped: dict[str, tuple[str, str | None]], result: Ex
 
 
 def _expand_fetching_listings(
-    templates: Iterable[str],
-    fetch_listings: _ListingFetch | None,
-    *,
-    restorable: Mapping[str, track.PvtData] | None = None,
+    templates: Iterable[str], fetch_listings: _ListingFetch | None
 ) -> tuple[Expansion, frozenset[str], list[str]]:
     """Expand the mapped stages (``Pipeline.map``) of the Pipeline in context whose producer is
-    current (``cli_helpers.expand_mapped_stages``, the missing tracked files of ``restorable``
-    counted as present), after ``fetch_listings`` got the listings this clone lacks of the
-    directories that ``templates`` are mapped over, no other. A fetch or pull downloads them
-    into the cache, a dry run reads them into a temporary directory. Returns the expansion, the
-    hashes downloaded, and why each listing missing was not had."""
-    result, _ = cli_helpers.expand_mapped_stages(restorable=restorable)
+    current (``cli_helpers.expand_mapped_stages``), after ``fetch_listings`` got the listings
+    this clone lacks of the directories that ``templates`` are mapped over, no other. A fetch
+    or pull downloads them into the cache, a dry run reads them into a temporary directory.
+    Returns the expansion, the hashes downloaded, and why each listing missing was not had."""
+    result, _ = cli_helpers.expand_mapped_stages()
     records = {
         result["listings"][name]["hash"]: result["listings"][name]
         for name in templates
@@ -162,7 +158,7 @@ def _expand_fetching_listings(
     if not records or fetch_listings is None:
         return result, frozenset(), []
     fetched, downloaded, errors = fetch_listings(records)
-    result, _ = cli_helpers.expand_mapped_stages(fetched=fetched, restorable=restorable)
+    result, _ = cli_helpers.expand_mapped_stages(fetched=fetched)
     return result, downloaded, errors
 
 
@@ -174,7 +170,8 @@ def _expand_mapped_targets(
 ) -> tuple[tuple[str, ...], frozenset[str]]:
     """``targets`` with each mapped stage (``Pipeline.map``) named in them replaced by its
     instances, its producer current (``cli_helpers.expand_mapped_stages``). Without targets
-    nothing is expanded.
+    nothing is expanded: a fetch or pull reads every committed lock, an instance's included
+    (``transfer.pull``), and a push sends every cached object.
 
     ``fetch_listings`` gets the listings this clone lacks of the directories that the targets'
     mapped stages are mapped over: the mapped stages the targets name (``_mapped_targets``) and
@@ -207,65 +204,6 @@ def _expand_mapped_targets(
         )
     _refuse_mapped_targets(mapped, result)
     return cli_helpers.require_expanded_targets(targets, result), downloaded
-
-
-def _expand_every_mapped_stage(
-    pipeline: PipelineLike | None, fetch_listings: _ListingFetch
-) -> frozenset[str]:
-    """For a fetch or pull with no targets, expand every mapped stage (``Pipeline.map``) whose
-    producer is current, as ``pivot checkout`` with no targets expands it once the tracked files
-    are restored, after ``fetch_listings`` got each listing this clone lacks that one is mapped
-    over (``_expand_fetching_listings``): the stages then listed hold the instances whose
-    objects the transfer fetches. A tracked file the workspace lacks counts as present at the
-    hash its ``.pvt`` records, since the transfer fetches it and checkout restores it before
-    anything reads it; so a producer that reads one is current when only that file is missing.
-    A mapped stage whose listing could not be got stays unexpanded, as checkout leaves it, and
-    checkout reports the producer's output missing. When deciding whether a producer is current
-    fails (a stage whose fingerprint cannot be taken), every mapped stage stays unexpanded,
-    with a warning naming why, and the transfer goes on without their instances; checkout and a
-    run report the error. Returns the hashes downloaded."""
-    if pipeline is None or not pipeline.list_templates():
-        return frozenset()
-    restorable = cli_helpers.missing_tracked_files(config.locate_cache_dir() / "files")
-    try:
-        _, downloaded, _ = _expand_fetching_listings(
-            pipeline.list_templates(), fetch_listings, restorable=restorable
-        )
-    except exceptions.PivotError as e:
-        pipeline.reset_expansions()
-        click.echo(
-            f"Warning: mapped stages are not expanded, so their instances are left out: {e}",
-            err=True,
-        )
-        return frozenset()
-    return downloaded
-
-
-def _expand_transfer_targets(
-    targets: tuple[str, ...], pipeline: PipelineLike | None, fetch_listings: _ListingFetch
-) -> tuple[tuple[str, ...], frozenset[str]]:
-    """The targets of a fetch or pull with their mapped stages expanded
-    (``_expand_mapped_targets``), or with no targets every mapped stage expanded
-    (``_expand_every_mapped_stage``), and the hashes downloaded doing so."""
-    if targets:
-        return _expand_mapped_targets(targets, pipeline, fetch_listings=fetch_listings)
-    return targets, _expand_every_mapped_stage(pipeline, fetch_listings)
-
-
-def _refuse_untargeted_without_pipeline(
-    command: str, targets: tuple[str, ...], pipeline: PipelineLike | None
-) -> None:
-    """Refuse a fetch or pull with no targets when no pipeline was found and ``--all`` was not
-    given: it would read no stage lock, and so leave out every stage output.
-
-    Raises:
-        click.UsageError: Suggesting ``--all`` or file targets.
-    """
-    if pipeline is None and not targets and not cli_decorators.get_all_pipelines_from_context():
-        raise click.UsageError(
-            f"No pipeline found. Use --all to {command} from all pipelines, "
-            + "or specify file targets."
-        )
 
 
 def _templates(pipeline: PipelineLike | None) -> dict[str, MapTemplate] | None:
@@ -326,10 +264,10 @@ def untargeted_pull_count(
 ) -> int:
     """How many objects ``pivot pull`` with no targets downloads into the cache at
     ``cache_dir``, as its dry run counts them, given ``listed``, the objects the remote lists
-    that the cache lacks: the count ``pivot status --remote`` reports."""
+    that the cache lacks: the count ``pivot status --remote`` reports. It reads the committed
+    locks and ``.pvt`` files, so it needs no pipeline (``transfer.pull``)."""
     jobs = config.get_remote_jobs()
     pipeline = cli_decorators.get_pipeline_from_context()
-    _expand_every_mapped_stage(pipeline, functools.partial(_read_listings, remote_storage, jobs))
     result = transfer.pull_dry_run(
         cache_dir,
         config.locate_state_dir(),
@@ -513,8 +451,8 @@ def fetch(
     # A dry run downloads and caches nothing and leaves the remote index as it is; it locates the
     # cache and state directories without creating them, and reads a listing it needs from the
     # remote into a temporary directory (_read_listings). Expanding the mapped stages
-    # (Pipeline.map) its targets name, or every one without targets, opens the state database,
-    # which creates state.lmdb in the state directory when it has none.
+    # (Pipeline.map) its targets name opens the state database, which creates state.lmdb in the
+    # state directory when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
     remote_storage, resolved_name = transfer.create_remote_from_name(remote_name)
@@ -522,11 +460,12 @@ def fetch(
     # Per-stage state_dir lookup when pipeline is available (e.g., --all mode). A mapped stage
     # whose producer is current but whose listing this clone lacks expands once fetch fetched it.
     pipeline = cli_decorators.get_pipeline_from_context()
-    _refuse_untargeted_without_pipeline("fetch", targets, pipeline)
-    targets, prefetched = _expand_transfer_targets(
+    targets, prefetched = _expand_mapped_targets(
         targets,
         pipeline,
-        _listing_fetch(dry_run, cache_dir, state_dir, remote_storage, resolved_name, jobs),
+        fetch_listings=_listing_fetch(
+            dry_run, cache_dir, state_dir, remote_storage, resolved_name, jobs
+        ),
     )
     all_stages = cli_helpers.get_all_stages() if pipeline is not None else None
     templates = _templates(pipeline)
@@ -631,8 +570,8 @@ def pull(
     # A dry run downloads, caches and restores nothing and leaves the remote index as it is; it
     # locates the cache and state directories without creating them, and reads a listing it
     # needs from the remote into a temporary directory (_read_listings). Expanding the mapped
-    # stages (Pipeline.map) its targets name, or every one without targets, opens the state
-    # database, which creates state.lmdb in the state directory when it has none.
+    # stages (Pipeline.map) its targets name opens the state database, which creates state.lmdb
+    # in the state directory when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
     remote_storage, resolved_name = transfer.create_remote_from_name(remote_name)
@@ -640,11 +579,12 @@ def pull(
     # Per-stage state_dir lookup when pipeline is available (e.g., --all mode). A mapped stage
     # whose producer is current but whose listing this clone lacks expands once pull fetched it.
     pipeline = cli_decorators.get_pipeline_from_context()
-    _refuse_untargeted_without_pipeline("pull", targets, pipeline)
-    targets, prefetched = _expand_transfer_targets(
+    targets, prefetched = _expand_mapped_targets(
         targets,
         pipeline,
-        _listing_fetch(dry_run, cache_dir, state_dir, remote_storage, resolved_name, jobs),
+        fetch_listings=_listing_fetch(
+            dry_run, cache_dir, state_dir, remote_storage, resolved_name, jobs
+        ),
     )
     all_stages = cli_helpers.get_all_stages() if pipeline is not None else None
     templates = _templates(pipeline)
@@ -652,6 +592,13 @@ def pull(
     stage_names = set(all_stages) if all_stages is not None else None
     normalized = _normalize_cli_targets(targets, known_stages=stage_names)
     targets_list = _get_targets_list(normalized)
+
+    # Fail early if no pipeline and no targets specified (unless --all was used)
+    use_all = cli_decorators.get_all_pipelines_from_context()
+    if pipeline is None and not targets_list and not use_all:
+        raise click.UsageError(
+            "No pipeline found. Use --all to pull from all pipelines, or specify file targets."
+        )
 
     # Dry-run: show what would be fetched, don't proceed to checkout
     if dry_run:

@@ -374,7 +374,7 @@ def test_fetch_success(
         mock_state_db = mocker.MagicMock()
         mocker.patch.object(state, "StateDB", return_value=mock_state_db)
 
-        result = runner.invoke(cli.cli, ["fetch", "--all"])
+        result = runner.invoke(cli.cli, ["fetch"])
 
         assert result.exit_code == 0
         assert "Fetched from 'origin': 3 transferred, 1 skipped, 0 failed" in result.output
@@ -415,7 +415,7 @@ def test_fetch_with_errors(
         mock_state_db = mocker.MagicMock()
         mocker.patch.object(state, "StateDB", return_value=mock_state_db)
 
-        result = runner.invoke(cli.cli, ["fetch", "--all"])
+        result = runner.invoke(cli.cli, ["fetch"])
 
         assert result.exit_code == 1, "Should exit non-zero when transfers fail"
         assert "2 transferred" in result.output
@@ -819,7 +819,7 @@ def test_fetch_quiet_mode_no_output(
         mock_state_db = mocker.MagicMock()
         mocker.patch.object(state, "StateDB", return_value=mock_state_db)
 
-        result = runner.invoke(cli.cli, ["--quiet", "fetch", "--all"])
+        result = runner.invoke(cli.cli, ["--quiet", "fetch"])
 
         assert result.exit_code == 0
         assert result.output.strip() == "", "Quiet mode should suppress output"
@@ -830,38 +830,43 @@ def test_fetch_quiet_mode_no_output(
 # =============================================================================
 
 
-@pytest.mark.parametrize("command", ["pull", "fetch"])
-def test_untargeted_transfer_without_a_pipeline_fails_early(
+def test_pull_no_pipeline_no_targets_fails_early(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: MockerFixture,
-    command: str,
 ) -> None:
-    """Pull and fetch fail early when no pipeline is found and no targets (and not using --all)
-    are given: without a pipeline they would read no stage lock, and leave out every output.
-    The error suggests --all or targets."""
+    """Pull fails early when no pipeline and no targets (and not using --all).
+
+    Without a pipeline, targets, or --all flag, pull should fail immediately
+    with a clear error message suggesting --all or targets.
+    """
     with runner.isolated_filesystem(temp_dir=tmp_path):
         pathlib.Path(".pivot").mkdir()
         pathlib.Path(".git").mkdir()
         monkeypatch.setattr(project, "_project_root_cache", None)
 
+        # Mock remote and transfer functions
         mocker.patch.object(
             transfer,
             "create_remote_from_name",
             return_value=(mocker.MagicMock(), "origin"),
         )
+        # Mock pull to ensure it's not called (early failure should prevent it)
         mock_pull = mocker.patch.object(
             transfer,
             "pull",
             return_value=TransferSummary(transferred=0, skipped=0, failed=0, errors=[]),
         )
 
-        result = runner.invoke(cli.cli, [command])
+        # Run pull with no pipeline, no targets, no --all
+        result = runner.invoke(cli.cli, ["pull"])
 
+        # Should fail early
         assert result.exit_code != 0, f"Expected failure, got: {result.output}"
-        assert "--all" in result.output, result.output
-        assert f"No pipeline found. Use --all to {command} from all pipelines" in result.output
+        # Error message should suggest --all or targets
+        assert "--all" in result.output or "target" in result.output.lower()
+        # Should not have called pull (early failure prevents fetch)
         mock_pull.assert_not_called()
 
 

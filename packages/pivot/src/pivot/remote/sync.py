@@ -11,6 +11,7 @@ from pivot import config, exceptions, expansion, metrics, names, project, regist
 from pivot import state_dir as state_dir_mod
 from pivot.remote import config as remote_config
 from pivot.remote import protocol
+from pivot.show import common as show_common
 from pivot.storage import cache, listing, lock, member_skip, track
 from pivot.storage import store as store_mod
 from pivot.types import HashInfo, LockData, RemoteStatus, TransferSummary, is_dir_hash
@@ -197,13 +198,7 @@ def _get_file_hash_from_stages(
     from pivot.cli import helpers as cli_helpers
 
     stages_dir = lock.get_stages_dir(state_dir)
-    stage_names = set[str]()
-    for scanned_dir in (stages_dir, state_dir_mod.other_stages_dir_for(stages_dir)):
-        if scanned_dir is not None and scanned_dir.is_dir():
-            stage_names.update(
-                lock_file.relative_to(scanned_dir).with_suffix("").as_posix()
-                for lock_file in scanned_dir.rglob("*.lock")
-            )
+    stage_names = _locked_stage_names(stages_dir)
 
     for stage_name in sorted(stage_names):
         try:
@@ -761,6 +756,20 @@ def push_dry_run(
     )
 
 
+def _locked_stage_names(stages_dir: pathlib.Path) -> set[str]:
+    """The stage of each lock file under ``stages_dir`` and its legacy counterpart
+    (``state_dir_mod.other_stages_dir_for``), an instance of a mapped stage included, by its
+    path there; ``lock.StageLock`` reads each from ``stages_dir``, the legacy one beside it."""
+    names = set[str]()
+    for scanned_dir in (stages_dir, state_dir_mod.other_stages_dir_for(stages_dir)):
+        if scanned_dir is not None and scanned_dir.is_dir():
+            names.update(
+                lock_file.relative_to(scanned_dir).with_suffix("").as_posix()
+                for lock_file in scanned_dir.rglob("*.lock")
+            )
+    return names
+
+
 def _pull_hashes(
     cache_dir: pathlib.Path,
     state_dir: pathlib.Path,
@@ -774,33 +783,94 @@ def _pull_hashes(
     (``get_target_hashes``, which adds each directory whose listing is not local to
     ``unlisted``, and to ``unstored`` a listing it would store).
 
-    With no targets, the objects of every stage of ``all_stages`` and of every path a ``.pvt``
-    file tracks (a stage's own member of its output left out, as ``pivot checkout`` leaves it):
-    what ``pivot checkout`` with no targets restores, and what the stages' locks record they
-    read. An object on the remote that no current lock or ``.pvt`` file names is not fetched.
+    With no targets, what is committed on disk, read without loading or expanding a pipeline:
+    the outputs and ``reads`` of every lock file in the stages directory of ``state_dir`` and of
+    each stage of ``all_stages`` (an instance of a mapped stage, and a stage the pipeline no
+    longer has, included), the path every ``.pvt`` file tracks (a stage's own member of its
+    output left out, as ``pivot checkout`` leaves it), and the outputs those stages' locks
+    record at git HEAD (``_head_output_blobs``). A metric, which git tracks, is named too and
+    is on no remote. An object on the remote that none of these names is not fetched.
 
     Raises:
         UnknownTargetError: A target is not a stage, stage output or tracked path.
     """
-    hashes = get_target_hashes(
-        targets or list(all_stages or {}),
-        state_dir,
-        all_stages=all_stages,
-        cache_dir=cache_dir,
-        templates=templates,
-        unlisted=unlisted,
-        unstored=unstored,
-    )
     if targets:
-        return hashes
-    proj_root = project.get_project_root()
+        return get_target_hashes(
+            targets,
+            state_dir,
+            all_stages=all_stages,
+            cache_dir=cache_dir,
+            templates=templates,
+            unlisted=unlisted,
+            unstored=unstored,
+        )
     files_dir = cache_dir / "files"
+    stages_dirs = {lock.get_stages_dir(state_dir)} | {
+        lock.get_stages_dir(registry.get_stage_state_dir(info, state_dir))
+        for info in (all_stages or {}).values()
+    }
+    hashes = set[str]()
+    locked = set[str]()
+    for stages_dir in sorted(stages_dirs):
+        for stage_name in sorted(_locked_stage_names(stages_dir)):
+            lock_data = lock.StageLock(stage_name, stages_dir).read(cache_dir=files_dir)
+            if lock_data is None:
+                continue
+            locked.add(stage_name)
+            for identity, out_hash in lock_data["output_hashes"].items():
+                hashes |= _output_blobs(
+                    out_hash,
+                    stages_dir,
+                    identity,
+                    files_dir,
+                    lock_data,
+                    unlisted=unlisted,
+                    unstored=unstored,
+                )
+            if "reads" in lock_data:
+                hashes.update(lock_data["reads"])
+    proj_root = project.get_project_root()
     skip = member_skip.own_member_skip(proj_root, all_stages or {}, state_dir, files_dir)
     for data_path, pvt_data in track.discover_pvt_files(proj_root, skip=skip).items():
         hashes |= _tracked_blobs(
             pathlib.Path(data_path), pvt_data, files_dir, unlisted=unlisted, unstored=unstored
         )
-    return hashes
+    return hashes | _head_output_blobs(sorted(locked), files_dir, unlisted, unstored)
+
+
+def _head_output_blobs(
+    stage_names: list[str],
+    files_dir: pathlib.Path,
+    unlisted: dict[str, types.DirHash] | None,
+    unstored: set[str] | None,
+) -> set[str]:
+    """The cache objects of the outputs each of ``stage_names``' locks records at git HEAD. A run
+    since the last commit changes the workspace's lock, and ``pivot diff`` compares the
+    workspace's outputs with git HEAD's, telling the user to run ``pivot fetch`` when the cache
+    lacks HEAD's content: an untargeted fetch or pull gets it. A directory's listing is read
+    from the lock itself (an older pivot's) or the cache, else its object is named alone and
+    added to ``unlisted``, for the pull to fetch its files next. Without a lock at HEAD (no
+    commit yet, a state directory outside the project) this names nothing."""
+    try:
+        committed_locks = show_common.read_lock_files_from_head(stage_names)
+    except exceptions.ConfigError:
+        return set()
+    blobs = set[str]()
+    for committed in committed_locks.values():
+        if committed is None:
+            continue
+        for entry in committed.data["outs"]:
+            inline = committed.listings.get(entry["key"])
+            blobs |= _blob_hashes(
+                lock.entry_hash_info(entry),
+                lambda record, inline=inline: (
+                    inline if inline is not None else listing.read(None, record, files_dir)
+                ),
+                files_dir,
+                unlisted=unlisted,
+                unstored=unstored,
+            )
+    return blobs
 
 
 async def _pull_async(

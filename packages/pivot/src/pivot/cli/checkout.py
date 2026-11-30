@@ -788,7 +788,7 @@ def checkout(
     output_state_dirs = dict[str, pathlib.Path]()
     if pipeline is not None:
         restorable = (
-            cli_helpers.missing_tracked_files(cache_dir)
+            cli_helpers.restorable_tracked_files(cache_dir)
             if not targets and pipeline.list_templates()
             else None
         )

@@ -761,13 +761,13 @@ def test_pull_of_a_mapped_stage_fails_naming_a_listing_the_remote_lacks(
 
 
 @pytest.mark.usefixtures("moto_services")
-def test_untargeted_fetch_warns_and_goes_on_when_a_producer_cannot_be_fingerprinted(
+def test_untargeted_fetch_gets_the_instances_when_a_producer_cannot_be_fingerprinted(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """In a clone whose producer p/plan now reads a module-level dict, which fingerprinting
-    refuses, no mapped stage can be expanded. `pivot fetch` and `pivot status --remote` with no
-    targets warn naming the error and go on without the instances, as they did before they
-    expanded mapped stages; checkout and a run still report the error."""
+    refuses, no mapped stage can be expanded. `pivot fetch` with no targets reads the committed
+    locks, not the pipeline, so it still fetches every instance's output, and `pivot status
+    --remote` counts the same files; checkout and a run still report the error."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -780,14 +780,44 @@ def test_untargeted_fetch_warns_and_goes_on_when_a_producer_cannot_be_fingerprin
         .replace('{"value": value}', '{"value": value * SCALE["factor"]}', 1)
     )
 
+    status = json.loads(
+        _stdout(helpers.run_pivot(clone, home, "status", "--remote-only", "--json", extra_env=env))
+    )
     fetched = _ok(helpers.run_pivot(clone, home, "fetch", extra_env=env))
-    status = helpers.run_pivot(clone, home, "status", "--remote-only", "--json", extra_env=env)
 
-    assert "mapped stages are not expanded" in fetched, fetched
-    assert "fingerprinting failed" in fetched, fetched
-    assert "Fetched from 'origin':" in fetched, fetched
-    assert status.returncode == 0, status.stdout + status.stderr
-    assert "remote" in json.loads(status.stdout), status.stdout
+    # p/plan's two files and p/cut's and p/build's two outputs each; the listing is committed
+    assert status["remote"]["pull_count"] == 6, status
+    assert "6 transferred, 1 skipped, 0 failed" in fetched, fetched
+    assert len(_cache_objects(clone)) == 7, fetched
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_lets_a_rerun_of_an_edited_producer_reuse_the_instances(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """The clone edits p/plan's code without changing what it writes, so p/plan is not current
+    and its mapped stages do not expand before it runs again. `pivot pull` with no targets
+    still fetches the outputs the instances' committed locks record, so the run that follows
+    reruns p/plan alone and finds every instance cached."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    clone = _clone(root, home, tmp_path / "clone")
+    pipeline_py = clone / "pipeline.py"
+    pipeline_py.write_text(
+        pipeline_py.read_text().replace(
+            'return {f"{name}.yaml": {"value": value} for name, value in entries.items()}',
+            'return {f"{key}.yaml": {"value": count} for key, count in entries.items()}',
+            1,
+        )
+    )
+
+    pulled = _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
+    rerun = _ok(helpers.run_pivot(clone, home, "repro", extra_env=env))
+
+    assert "6 transferred, 1 skipped, 0 failed" in pulled, pulled
+    assert "1 ran, 4 cached" in rerun, rerun
 
 
 @pytest.mark.usefixtures("moto_services")
