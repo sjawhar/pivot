@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import xxhash
+import yaml
 
 from pivot import exceptions, project
 from pivot.remote import config as remote_config
@@ -621,6 +622,49 @@ async def test_pull_async_without_targets_requests_only_referenced_objects(
     assert requested == {out_hash, tracked_hash}, "Should request the referenced objects only"
     assert result["transferred"] == 2
     mock_remote.list_hashes.assert_awaited_once()
+
+
+async def test_untargeted_dry_run_counts_the_files_of_an_older_pivots_inline_listing(
+    lock_project: Path, mocker: MockerFixture
+) -> None:
+    """A lock an older pivot wrote holds its directory's listing inline, and no git HEAD covers
+    it. The dry run counts that directory's two files, which the remote lists and the pull
+    fetches; the listing object this pivot computes from the inline list is on no remote an
+    older pivot pushed to."""
+    cache_dir = lock_project / ".pivot" / "cache"
+    state_dir = lock_project / ".pivot"
+    files = [
+        {"relpath": "a.txt", "hash": "1" * 16, "size": 1, "isexec": False},
+        {"relpath": "b.txt", "hash": "2" * 16, "size": 1, "isexec": False},
+    ]
+    (state_dir / "stages" / "my_stage.lock").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 2,
+                "code_manifest": {"self:stage": "h"},
+                "params": {},
+                "deps": [],
+                "outs": [{"key": None, "hash": "a" * 16, "manifest": files, "empty_dirs": []}],
+            }
+        )
+    )
+    mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
+
+    result = await transfer._pull_dry_run_async(
+        cache_dir,
+        state_dir,
+        mock_remote,
+        "origin",
+        None,
+        1,
+        _helper_make_all_stages("my_stage"),
+        None,
+        {"1" * 16, "2" * 16},
+    )
+    named = transfer._pull_hashes(cache_dir, state_dir, None, None, None)
+
+    assert result["transferred"] == 2, result
+    assert {"1" * 16, "2" * 16} <= named, named
 
 
 async def test_pull_async_handles_failures(lock_project: Path, mocker: MockerFixture) -> None:

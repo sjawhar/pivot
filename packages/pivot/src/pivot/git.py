@@ -45,8 +45,10 @@ def _open_repo() -> tuple[dulwich.repo.Repo, Path, Path] | None:
         ConfigError: The repository declares a format this reader cannot read: an
             ``extensions.*`` key it does not know (``partialClone``, ``relativeWorktrees``,
             ``preciousObjects``), or a ``core.repositoryformatversion`` above 1. Git itself
-            reads such a repository, so a command that only wants git's copy of a file says so
-            and goes on without it, rather than failing with the reader's own exception.
+            reads such a repository, so the error says that pivot cannot, rather than the
+            reader's own exception. A bare pull or fetch and ``pivot status --remote`` warn and
+            go on without git HEAD's locks; a command that needs git's copy of a file stops
+            with this message.
     """
     proj_root = project.get_project_root()
     git_root = _find_git_root(proj_root)
@@ -106,15 +108,28 @@ def _read_blobs(
     it. The lock files of one stages directory differ only in their last component, and a
     lookup from the commit root reads every directory of the path again, the one holding them
     included: with one entry of that directory read at a time, parsing it costs as much as
-    every other lookup in it put together."""
-    root = repo[commit.tree]
+    every other lookup in it put together.
+
+    A path is left out when the commit has no such file, when its entry is no file (a
+    directory, or a submodule's commit), and when the repository lacks an object on the way to
+    it: a blobless or treeless clone holds only the objects of what it checked out, and this
+    reader cannot fetch the rest as git does. Empty components (``d//x.txt``) are skipped."""
+
+    def _object(sha: dulwich.objects.ObjectID) -> dulwich.objects.ShaFile | None:
+        try:
+            return repo[sha]
+        except KeyError:
+            logger.debug(f"Object not in the repository: {sha.decode()}")
+            return None
+
+    root = _object(commit.tree)
     trees: dict[str, dulwich.objects.Tree | None] = {
         "": root if isinstance(root, dulwich.objects.Tree) else None
     }
 
     def _tree(directory: str) -> dulwich.objects.Tree | None:
-        """The tree of ``directory`` (relative to the commit root, ``/`` separated); None when
-        the commit holds no such directory."""
+        """The tree of ``directory`` (relative to the commit root, ``/`` separated, no empty
+        component); None when the commit or the repository holds no such directory."""
         if directory in trees:
             return trees[directory]
         parent, _, name = directory.rpartition("/")
@@ -126,7 +141,7 @@ def _read_blobs(
             except KeyError:
                 mode, sha = 0, None
             if sha is not None and stat.S_ISDIR(mode):
-                entry = repo[sha]
+                entry = _object(sha)
                 found = entry if isinstance(entry, dulwich.objects.Tree) else None
         trees[directory] = found
         return found
@@ -134,17 +149,20 @@ def _read_blobs(
     result = dict[str, bytes]()
     for rel_path in rel_paths:
         full_path = _resolve_path(proj_prefix, rel_path)
-        directory, _, name = full_path.replace(os.sep, "/").rpartition("/")
-        tree = _tree(directory)
+        parts = [part for part in full_path.replace(os.sep, "/").split("/") if part]
+        tree = _tree("/".join(parts[:-1])) if parts else None
         if tree is None:
             logger.debug(f"File not found: {full_path}")
             continue
         try:
-            _mode, sha = tree[name.encode()]
+            mode, sha = tree[parts[-1].encode()]
         except KeyError:
             logger.debug(f"File not found: {full_path}")
             continue
-        blob = repo[sha]
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            logger.debug(f"Not a file: {full_path}")
+            continue
+        blob = _object(sha)
         if isinstance(blob, dulwich.objects.Blob):
             result[rel_path] = blob.data
     return result

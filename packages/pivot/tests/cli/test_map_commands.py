@@ -10,6 +10,7 @@ it shows the mapped stage as not yet expanded.
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
 from typing import TYPE_CHECKING
 
@@ -555,13 +556,14 @@ def test_pull_fetches_a_listing_the_clone_lacks_before_it_expands(
 
 
 @pytest.mark.usefixtures("moto_services")
-def test_untargeted_pull_fetches_a_listing_the_clone_lacks_before_it_expands(
+def test_untargeted_pull_fetches_a_producer_listing_the_clone_lacks_then_its_files(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
-    """`pivot pull` with no targets expands every mapped stage, as checkout does: in a clone
-    without the producer's committed listing it fetches that listing first, then the
-    instances' outputs, and its dry run counts the same files: the listing, p/plan's two files,
-    and the outputs of p/cut's and p/build's two instances."""
+    """`pivot pull` with no targets reads the committed locks, the instances' included, and
+    expands nothing: in a clone without the producer's committed listing it names that listing
+    and the instances' outputs in its first round, then p/plan's files once the listing is in
+    the cache. Its dry run counts the same files: the listing, p/plan's two files, and the
+    outputs of p/cut's and p/build's two instances."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -818,6 +820,77 @@ def test_untargeted_pull_lets_a_rerun_of_an_edited_producer_reuse_the_instances(
 
     assert "6 transferred, 1 skipped, 0 failed" in pulled, pulled
     assert "1 ran, 4 cached" in rerun, rerun
+
+
+def test_untargeted_checkout_restores_the_rest_beside_a_tracked_directory_whose_listing_is_corrupt(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A tracked directory `images/` holds one file, but its `.pvt` records two, so its listing
+    is corrupt. With both it and the stage outputs removed, `pivot checkout` with no targets
+    names `images` as not restorable and exits 1, and still restores the mapped stage's
+    outputs: one corrupt tracked path does not stop the checkout before the others."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    (root / "images").mkdir()
+    (root / "images" / "one.png").write_text("image\n")
+    _ok(helpers.run_pivot(root, home, "track", "images"))
+    pvt = root / "images.pvt"
+    pvt.write_text(pvt.read_text().replace("nfiles: 1", "nfiles: 2"))
+    assert "nfiles: 2" in pvt.read_text(), pvt.read_text()
+    for removed in (root / "images", root / "data" / "p"):
+        shutil.rmtree(removed)
+
+    proc = helpers.run_pivot(root, home, "checkout")
+    out = proc.stdout + proc.stderr
+
+    assert proc.returncode == 1, out
+    assert "images" in out, out
+    assert _read(root, "cut@a") == {"cut": 2}, out
+    assert _read(root, "build@b") == {"built": 1004}, out
+    assert not (root / "images").exists(), out
+
+
+def test_get_rev_restores_from_the_cache_in_a_blobless_clone(tmp_path: pathlib.Path) -> None:
+    """A blobless clone (`--filter=blob:none`) holds only the git objects it checked out, so
+    p/plan's committed listing at the first commit is an object it lacks. With the cache
+    holding that revision's files, as a cache shared with another checkout does, `pivot get
+    --rev` of the first commit reads the listing it lacks as not in git, and restores p/plan's
+    files from the cache."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    (root / ".gitignore").write_text("/data/p/\n")
+    _ok(helpers.run_pivot(root, home, "repro"))
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "v1"))
+    first = _stdout(helpers.run_cli(root, home, "git", "rev-parse", "HEAD")).strip()
+    _write_plan(root, {"a": 5, "b": 6})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "v2"))
+    _ok(helpers.run_cli(root, home, "git", "config", "uploadpack.allowFilter", "true"))
+    clone = tmp_path / "blobless"
+    _ok(
+        helpers.run_cli(
+            tmp_path, home, "git", "clone", "-q", "--filter=blob:none", f"file://{root}", str(clone)
+        )
+    )
+    # git fetches the first commit's lock on demand, as a `git diff` of it does; its listing
+    # stays an object the clone lacks. `ls-tree` names the listing's blob without fetching it.
+    lock_path = ".pivot/stages/p/plan.lock"
+    _ok(helpers.run_cli(clone, home, "git", "diff", first, "HEAD", "--", lock_path))
+    entries = _stdout(helpers.run_cli(clone, home, "git", "ls-tree", first, ".pivot/stages/p/"))
+    listing_blobs = [line.split()[2] for line in entries.splitlines() if line.endswith(".listing")]
+    missing = _stdout(
+        helpers.run_cli(clone, home, "git", "rev-list", "--objects", "--missing=print", first)
+    )
+    assert listing_blobs, entries
+    assert all(f"?{blob}" in missing.splitlines() for blob in listing_blobs), missing
+    shutil.copytree(root / ".pivot" / "cache", clone / ".pivot" / "cache", dirs_exist_ok=True)
+
+    proc = helpers.run_pivot(clone, home, "get", "--rev", first, "p/plan", "-o", "old-plan")
+    out = proc.stdout + proc.stderr
+
+    assert proc.returncode == 0, out
+    assert yaml.safe_load((clone / "old-plan" / "b.yaml").read_text()) == {"value": 2}, out
 
 
 @pytest.mark.usefixtures("moto_services")

@@ -809,13 +809,14 @@ def _pull_hashes(
     hashes = set[str]()
     locked = set[str]()
     for stage_name in sorted(_locked_stage_names(stages_dir)):
-        # A dry run (``unstored``) writes nothing: it does not store in the cache the listings
-        # an older pivot's lock holds inline, and names that directory's listing object alone.
-        # The warning that the next lock write uses this format belongs to the command that
-        # writes it; this walk reads a lock only to collect its hashes, and reads the lock of a
-        # stage the pipeline no longer has, which is never written again.
+        # A lock an older pivot wrote holds its directory listings inline; reading it stores
+        # them in the cache, in a dry run too, as every other lock read does, so the dry run
+        # names the same files the pull fetches. The warning that the next lock write uses this
+        # format belongs to the command that writes it; this walk reads a lock only to collect
+        # its hashes, and reads the lock of a stage the pipeline no longer has, which is never
+        # written again.
         lock_data = lock.StageLock(stage_name, stages_dir).read(
-            cache_dir=None if unstored is not None else files_dir, warn_old_format=False
+            cache_dir=files_dir, warn_old_format=False
         )
         if lock_data is None:
             continue
@@ -913,9 +914,9 @@ async def _pull_async(
         return TransferSummary(transferred=len(prefetched), skipped=0, failed=0, errors=[])
 
     local_hashes = get_local_cache_hashes(cache_dir)
-    # An untargeted pull asks only for the objects the remote lists, as it did when it fetched
-    # every listed object: one neither the cache nor the remote holds is no failure here, and
-    # checkout reports the file it cannot restore. A targeted pull fails naming it.
+    # An untargeted pull asks only for the objects the remote lists: one neither the cache nor
+    # the remote holds is no failure here, and checkout reports the file it cannot restore. A
+    # targeted pull fails naming it.
     on_remote = None if targets else await remote.list_hashes()
     if on_remote is not None:
         needed_hashes &= local_hashes | on_remote
@@ -986,10 +987,11 @@ def pull(
     prefetched: frozenset[str] | None = None,
 ) -> TransferSummary:
     """Pull from remote storage the objects of ``targets`` the cache lacks, or with no targets
-    those of every stage of ``all_stages`` and every tracked path (``_pull_hashes``).
-    ``templates`` are the pipeline's mapped stages (``get_target_hashes``). ``prefetched`` are
-    the objects this command downloaded before the pull (``fetch_objects``: listings mapped
-    stages expand over); the summary counts them transferred, never skipped."""
+    those of every committed lock file, every tracked path and git HEAD's locks
+    (``_pull_hashes``). ``templates`` are the pipeline's mapped stages, read for ``targets``
+    only (``get_target_hashes``). ``prefetched`` are the objects this command downloaded before
+    the pull (``fetch_objects``: listings mapped stages expand over); the summary counts them
+    transferred, never skipped."""
     return asyncio.run(
         _pull_async(
             cache_dir,

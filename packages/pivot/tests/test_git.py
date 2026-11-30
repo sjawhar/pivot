@@ -233,6 +233,68 @@ def test_read_file_from_revision_file_not_found(
     assert content is None
 
 
+def _blobless_clone(git_repo: GitRepo, tmp_path: Path) -> tuple[Path, str]:
+    """A blobless clone (``--filter=blob:none``) of a repository whose ``file.txt`` changed in
+    its second commit, and the first commit's SHA: the clone holds only the blobs it checked
+    out, so ``file.txt`` at the first commit is an object it lacks."""
+    repo_path, commit = git_repo
+    (repo_path / "file.txt").write_text("original content")
+    first_sha = commit("first")
+    (repo_path / "file.txt").write_text("modified content")
+    commit("second")
+    subprocess.run(["git", "config", "uploadpack.allowFilter", "true"], cwd=repo_path, check=True)
+    clone = tmp_path / "blobless"
+    subprocess.run(
+        ["git", "clone", "-q", "--filter=blob:none", f"file://{repo_path}", str(clone)],
+        check=True,
+    )
+    missing = subprocess.run(
+        ["git", "rev-list", "--objects", "--missing=print", "--all"],
+        cwd=clone,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert any(line.startswith("?") for line in missing.splitlines()), "no object is missing"
+    return clone, first_sha
+
+
+def test_read_file_from_revision_is_none_for_a_blob_a_blobless_clone_lacks(
+    git_repo: GitRepo, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """In a blobless clone the first commit's ``file.txt`` is an object the clone lacks: it
+    reads as not found, as a path the commit lacks does, and HEAD's copy still reads."""
+    clone, first_sha = _blobless_clone(git_repo, tmp_path)
+    monkeypatch.setattr(project, "_project_root_cache", clone)
+
+    assert git.read_file_from_revision("file.txt", first_sha) is None
+    assert git.read_file_from_head("file.txt") == b"modified content"
+
+
+def test_read_file_from_head_is_none_for_a_submodule_path(
+    git_repo: GitRepo, monkeypatch: MonkeyPatch
+) -> None:
+    """A submodule's entry names a commit of another repository, which this one does not
+    hold: it is no file, so it reads as not found, beside a file that reads."""
+    repo_path, _commit = git_repo
+    (repo_path / "file.txt").write_text("content")
+    for args in (
+        ["git", "add", "file.txt"],
+        ["git", "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},sub"],
+        # not the fixture's commit: its `git add .` stages the removal of `sub`, absent on disk
+        ["git", "commit", "-qm", "with a submodule"],
+    ):
+        subprocess.run(args, cwd=repo_path, check=True, capture_output=True)
+    tree = subprocess.run(
+        ["git", "ls-tree", "HEAD"], cwd=repo_path, check=True, capture_output=True, text=True
+    ).stdout
+    assert "160000 commit" in tree, tree
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+
+    assert git.read_file_from_head("sub") is None
+    assert git.read_files_from_head(["sub", "file.txt"]) == {"file.txt": b"content"}
+
+
 def test_read_file_from_revision_invalid_rev(git_repo: GitRepo, monkeypatch: MonkeyPatch) -> None:
     """Returns None for invalid revision."""
     repo_path, commit = git_repo

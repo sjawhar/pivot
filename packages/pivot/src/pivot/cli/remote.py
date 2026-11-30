@@ -265,7 +265,6 @@ def untargeted_pull_count(
         None,
         jobs,
         all_stages=cli_helpers.get_all_stages() if pipeline is not None else None,
-        templates=_templates(pipeline),
         listed=listed,
     )
     return result["transferred"]
