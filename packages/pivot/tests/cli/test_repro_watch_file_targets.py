@@ -1,10 +1,3 @@
-"""`pivot repro --watch <dir>/pipeline.py` and stages added to the named file.
-
-A watch session given a pipeline.py target runs what that file holds at each reload: a stage
-added to it while the session runs runs too, as `pivot repro --watch` in that file's directory
-runs it after the same edit.
-"""
-
 from __future__ import annotations
 
 import json

@@ -1,10 +1,3 @@
-"""`pivot repro <dir>/pipeline.py` and the mapped stages of the file it names.
-
-A plain `pivot repro` in <dir> expands a mapped stage (`pipeline.map`) and runs each instance,
-so a path target naming that file runs them too; before this, the target left them out and
-exited 0, and the outputs and locks differed.
-"""
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING

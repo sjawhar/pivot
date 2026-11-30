@@ -2036,7 +2036,9 @@ def test_repro_included_pipeline_file_target_runs(
 def test_params_holding_sets_and_nan_stay_one_stage_in_every_process(
     tmp_path: pathlib.Path, hash_seed: int
 ) -> None:
-    """include() deep-copies a set, which may reorder it, and a re-import makes a new NaN."""
+    """`pivot repro prep/pipeline.py` includes prep's pipeline in the one that already holds a
+    deep copy of its stage. The copy may hold the set in another order (its NaN is the same
+    object), and in every process the two are one stage."""
     home = tmp_path / "home"
     _write_prep_report_project(
         tmp_path,

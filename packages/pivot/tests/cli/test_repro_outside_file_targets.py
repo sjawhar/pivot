@@ -1,11 +1,3 @@
-"""`pivot repro` given two pipeline.py files from outside the project.
-
-A pipeline.py outside the project loads in an import session of its own, so it runs only when
-named alone. Two such files from different directories would each need their own session, and
-the second load would end the first one's: the first file's stage, which calls an
-`lru_cache` function, would then fail with a PicklingError.
-"""
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
