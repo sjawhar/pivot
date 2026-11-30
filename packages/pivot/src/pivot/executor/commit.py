@@ -331,28 +331,29 @@ def _commit_stages(
                     failed.append(stage_name)
                     continue
 
-            # The "trust me" commit records the fingerprint, and only a run's import hook sees an
-            # import the fingerprint does not cover. The rerun marks of the previous lock and of
-            # the --no-commit record were set for their own static code: the commit keeps those
-            # set for the code on disk now, but after a code edit nothing can say which apply, and
-            # the bare fingerprint would let an edit to a module only that run saw serve these
-            # outputs as cached. Refuse the stage before the unit instead: a run decides its marks
-            # afresh. A lock of the code on disk now decides that code's marks, or their absence;
-            # a record of other code beside it is stale (a run that skips the stage from its lock
-            # leaves it, and would leave it again), so it refuses nothing.
+            # The "trust me" commit records the fingerprint. Only a run's import hook sees an
+            # import the fingerprint does not cover, or a module whose source pivot cannot read.
+            # The previous lock and the --no-commit record each speak for a run of their own
+            # static code: when either is of the code on disk now, the commit keeps its marks. When
+            # neither is, and one holds such a mark, nothing can say whether it applies to the code
+            # now, and the bare fingerprint would let an edit to a module only that run saw serve
+            # these outputs as cached. Refuse the stage before the unit instead: a run decides its
+            # marks afresh. An `edited-source:` mark alone refuses nothing: the modules it names
+            # are in the fingerprint, so an edit to them changes it and reruns the stage.
             lock_manifest = previous_lock["code_manifest"] if previous_lock is not None else None
-            if writer_manifest is None and (
-                lock_manifest is None or skip.strip_rerun_marks(lock_manifest) != fingerprint
+            if writer_manifest is None and not any(
+                manifest is not None and skip.strip_rerun_marks(manifest) == fingerprint
+                for manifest in (lock_manifest, run_manifest)
             ):
                 refusal: tuple[str, str] | None = None
                 for source, manifest in (
                     ("its lock records", lock_manifest),
                     ("its --no-commit record holds", run_manifest),
                 ):
-                    if manifest is None:
-                        continue
-                    mark_reason = skip.rerun_mark_reason(manifest)
-                    if mark_reason is not None and skip.strip_rerun_marks(manifest) != fingerprint:
+                    mark_reason = (
+                        None if manifest is None else skip.unseen_code_mark_reason(manifest)
+                    )
+                    if mark_reason is not None:
                         refusal = (source, mark_reason)
                         break
                 if refusal is not None:
@@ -472,7 +473,7 @@ def _commit_stages(
                     if (
                         previous_lock is not None
                         and "reads" in previous_lock
-                        and previous_lock["code_manifest"] == code_manifest
+                        and skip.strip_rerun_marks(previous_lock["code_manifest"]) == fingerprint
                         and lock_records_these
                     ):
                         read_hashes = previous_lock["reads"]

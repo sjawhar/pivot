@@ -9,6 +9,8 @@ import pytest
 import yaml
 from tests import helpers
 
+from pivot.storage import cache
+
 _REPO = pathlib.Path(__file__).resolve().parents[4]
 _UNCOVERED = "imported user modules its fingerprint does not cover"
 _LIB = {"helpers/__init__.py": "", "helpers/lib.py": "VALUE = 1\n"}
@@ -270,6 +272,17 @@ def test_d3_hand_commit_after_a_code_edit_over_a_flagged_lock_is_refused(
     assert yaml.safe_load(_output(project))["v"] == 14
 
 
+def _assert_committed_the_output_on_disk(
+    result: subprocess.CompletedProcess[str], project: pathlib.Path
+) -> None:
+    """`pivot commit` recorded `t/count`: it says so, and its lock records the output on disk."""
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Committed 1 stage(s): t/count" in _flat(result), _flat(result)
+    file_hash, _ = cache.hash_file(project / "data" / "t" / "count.yaml", None)
+    outs = yaml.safe_load(_lock_path(project).read_text())["outs"]
+    assert [out["hash"] for out in outs] == [file_hash], outs
+
+
 def test_d3_hand_commit_over_a_flagged_lock_of_the_same_code_keeps_the_mark(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -284,7 +297,7 @@ def test_d3_hand_commit_over_a_flagged_lock_of_the_same_code_keeps_the_mark(
 
     committed = helpers.run_pivot(project, home, "commit")
 
-    assert committed.returncode == 0, committed.stdout + committed.stderr
+    _assert_committed_the_output_on_disk(committed, project)
     assert "uncovered-import:helpers" in _lock_path(project).read_text()
     _edit_lib(project)
     edited = helpers.run_pivot(project, home, "repro", "--json")
@@ -381,12 +394,64 @@ def test_d3_hand_commit_over_a_lock_of_the_code_now_ignores_a_stale_record_of_ot
 
     committed = helpers.run_pivot(project, home, "commit")
 
-    assert committed.returncode == 0, committed.stdout + committed.stderr
+    _assert_committed_the_output_on_disk(committed, project)
     assert "uncovered-import:" not in _lock_path(project).read_text()
     _edit_lib(project)
     edited = helpers.run_pivot(project, home, "repro", "--json")
     assert '"stage": "t/count", "status": "ran"' in edited.stdout, edited.stdout
     assert yaml.safe_load(_output(project))["v"] == 103
+
+
+def test_d3_hand_commit_over_a_flagged_lock_beside_a_record_of_the_code_now_commits(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The warning's fix applied (the module imported statically and read by name), then a
+    `repro --no-commit` of that code: its record speaks for a run of the code on disk now, which
+    imported nothing the fingerprint misses. Outputs placed by hand commit without the old lock's
+    mark, and an edit to the module, which the walk now covers, reruns the stage."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT})
+    flagged = helpers.run_pivot(project, home, "repro")
+    assert _UNCOVERED in _flat(flagged), flagged.stdout + flagged.stderr
+    (project / "pipeline.py").write_text(_STATIC_IMPORT)
+    fixed = helpers.run_pivot(project, home, "repro", "--no-commit")
+    assert fixed.returncode == 0, fixed.stdout + fixed.stderr
+    assert _UNCOVERED not in _flat(fixed)
+    _place_output_by_hand(project, "v: 0\n")
+
+    committed = helpers.run_pivot(project, home, "commit")
+
+    _assert_committed_the_output_on_disk(committed, project)
+    assert "uncovered-import:" not in _lock_path(project).read_text()
+    _edit_lib(project)
+    edited = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in edited.stdout, edited.stdout
+    assert yaml.safe_load(_output(project))["v"] == 103
+
+
+def test_d3_hand_commit_over_a_flagged_lock_beside_a_flagged_record_of_the_code_now_keeps_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An edit that keeps the runtime import, then a flagged `repro --no-commit` of it: the record
+    speaks for a run of the code on disk now and holds its mark. Outputs placed by hand commit with
+    that mark, and an edit to the imported module reruns the stage."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT})
+    flagged = helpers.run_pivot(project, home, "repro")
+    assert _UNCOVERED in _flat(flagged), flagged.stdout + flagged.stderr
+    (project / "pipeline.py").write_text(_RUNTIME_IMPORT_EDITED)
+    again = helpers.run_pivot(project, home, "repro", "--no-commit")
+    assert _UNCOVERED in _flat(again), again.stdout + again.stderr
+    _place_output_by_hand(project, "v: 99\n")
+
+    committed = helpers.run_pivot(project, home, "commit")
+
+    _assert_committed_the_output_on_disk(committed, project)
+    assert "uncovered-import:helpers" in _lock_path(project).read_text()
+    _edit_lib(project)
+    edited = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in edited.stdout, edited.stdout
+    assert yaml.safe_load(_output(project))["v"] == 113
 
 
 # Two independent stages: `count` reads the module at run time, `plain` reads nothing.

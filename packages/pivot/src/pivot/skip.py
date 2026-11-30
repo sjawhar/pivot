@@ -46,10 +46,22 @@ def _is_rerun_mark(key: str) -> bool:
 def rerun_mark_reason(manifest: dict[str, str]) -> str | None:
     """The rerun reason for a lock written by a run that executed code its fingerprint does not
     describe (a rerun mark), or None."""
+    return _mark_reason(manifest, tuple(_RERUN_MARK_REASONS))
+
+
+def unseen_code_mark_reason(manifest: dict[str, str]) -> str | None:
+    """The rerun reason for a mark that records code no fingerprint describes: a module the run
+    imported that the fingerprint does not cover, or one whose source pivot cannot read; or None.
+    An `edited-source:` mark is not one: the modules it names are in the fingerprint, so an edit to
+    them changes it."""
+    return _mark_reason(manifest, (UNCOVERED_IMPORT_KEY_PREFIX, UNREADABLE_SOURCE_KEY_PREFIX))
+
+
+def _mark_reason(manifest: dict[str, str], prefixes: tuple[str, ...]) -> str | None:
     for key in manifest:
-        for prefix, reason in _RERUN_MARK_REASONS.items():
+        for prefix in prefixes:
             if key.startswith(prefix):
-                return f"{reason}: {key.removeprefix(prefix)}"
+                return f"{_RERUN_MARK_REASONS[prefix]}: {key.removeprefix(prefix)}"
     return None
 
 
@@ -67,10 +79,10 @@ def carry_rerun_marks(previous: dict[str, str] | None, manifest: dict[str, str])
     describe, so the code still needs it. Committing outputs of the same static code keeps it, so
     the stage still reruns. Marks set for other static code are not carried: they describe a run
     of that code. `manifest` then stands alone, which is sound only when it carries its own marks,
-    as a lock's manifest does. The fingerprint never sees an uncovered import, so the "trust me"
-    commit refuses a stage whose marked lock, or marked `--no-commit` record beside no lock of the
-    code now, is of other static code, instead of recording the bare fingerprint
-    (`executor.commit`).
+    as a lock's manifest does. The fingerprint never sees an uncovered import or an unreadable
+    source, so the "trust me" commit refuses a stage when its lock or `--no-commit` record holds
+    such a mark for other static code and neither is of the code now, instead of recording the bare
+    fingerprint (`executor.commit`).
     """
     if previous is None:
         return manifest

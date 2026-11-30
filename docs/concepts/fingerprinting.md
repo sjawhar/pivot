@@ -97,9 +97,11 @@ cannot match; `pivot status --explain` and `pivot repro --dry-run --explain`
 show the stage as stale with that reason, and `pivot verify` reports it as
 failed with that reason until it reruns without an uncovered import.
 `pivot commit` keeps that mark when it
-records the same outputs, so the stage still reruns. After an edit to the
-stage's code, `pivot commit` of outputs placed by hand over that lock refuses
-the stage, naming it, and records nothing for it: the mark was set for the old
+records outputs against the code it was set for, so the stage still reruns.
+After an edit to the stage's code, a `pivot commit` that records outputs
+against the code on disk now (placed by hand, or the run's own outputs)
+refuses the stage, naming it, and records nothing for it, unless a
+`--no-commit` run of the code now left a record: the mark was set for the old
 code and the fingerprint never sees the import, so there is no mark to record;
 run the stage instead. A user class reached only
 through a loaded input (an object in a `loaders.Pickle()` input whose class the
@@ -170,8 +172,9 @@ and a thread native code starts outside `_thread`:
 - `pivot repro --no-commit` followed by `pivot commit` of outputs edited by
   hand after that run: `pivot commit` records them against the static
   fingerprint, the "trust me" path, with the lock's or the run's mark when it
-  was set for the same code (and refuses the stage over a mark set for other
-  code, unless the lock is of the code on disk now: then the lock decides).
+  was set for the same code (and refuses the stage over an uncovered-import or
+  unreadable-source mark set for other code, unless the lock or the record is
+  of the code on disk now: then that one decides).
   Outputs the run wrote, unchanged since, are recorded with the manifest the
   run recorded, the mark included, or refused when an input or a param of that
   run changed since (or the run recorded no inputs), unless the stage's lock
@@ -456,7 +459,7 @@ loader, or accept that the stage reruns on every run. After a run of the
 stage's current code that used such a module, Pivot never reports the stage as
 cached: a `pivot commit` of outputs that no run recorded keeps the mark the
 stage's lock or `--no-commit` record holds for the code on disk now, and
-refuses the stage when that mark was set for code edited since. A lock written
+refuses the stage when neither is of that code and one holds the mark. A lock written
 before the loader was installed, or by an earlier Pivot, can still be reported
 cached until a run uses the module. Each rerun runs whatever that loader runs:
 if the loader runs old bytecode, the output is still the old code's. Pivot
@@ -500,11 +503,11 @@ loaded or edited code reruns on the next run, as it would without
 lock does not already record those outputs with the current inputs), it refuses
 the stage instead. Outputs edited by hand since that run are recorded against
 the code on disk now, the "trust me" path, with the run's mark, or the lock's,
-when it was set for that code; when the code changed since the run that set a
-mark, `pivot commit` refuses the stage, naming it: run it instead. A record of
-other code beside a lock of the code on disk now is stale (a run that skips
-the stage from its lock leaves it): the lock decides, and the record refuses
-nothing.
+when it was set for that code: the lock and the record each speak for a run of
+their own code. When neither is of the code on disk now and one holds a mark of
+a module the fingerprint does not cover, or cannot read, `pivot commit` refuses
+the stage, naming it: run it instead. A mark that a module changed after Pivot
+loaded it refuses nothing, since the fingerprint covers that module.
 
 ### Same Module in the Worker
 
