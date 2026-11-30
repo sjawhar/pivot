@@ -146,6 +146,40 @@ def is_executor_usable(
     )
 
 
+def _reduce_bound_method(
+    method: _stdlib_types.MethodType,
+) -> tuple[typing.Callable[..., object], tuple[object, object]]:
+    """Pickle a bound method as loky does, by its name on the object it is bound to, unless the
+    worker rebuilds that object's class from its dictionary and the class's bases do not give the
+    method by that name; then as cloudpickle does, as the function and the object.
+
+    loky's pickler replaces cloudpickle's reducer for bound methods with ``getattr(obj, name)``.
+    cloudpickle sends a class by value when it is defined in ``__main__`` or in a registered
+    module (discovery registers the project's modules, ``discovery._track_root_modules``): the
+    worker rebuilds the class empty and sets its attributes only after its whole dictionary
+    unpickles. A bound method of the class held in that dictionary, as a pydantic model holds
+    each classmethod validator in its schema, would read an attribute the class does not have
+    yet, unless its bases, which the worker holds whole, already give it. cloudpickle's form for
+    every bound method would fail elsewhere: pickle finds a Cython function, such as the one
+    behind ``pd.Timestamp.now``, only through its class.
+    """
+    owner = method.__self__
+    owner_class: type = owner if isinstance(owner, type) else type(owner)
+    module = owner_class.__module__
+    by_value = module == "__main__" or loaded_source.pickled_by_value(
+        module, cloudpickle.list_registry_pickle_by_value()
+    )
+    bases = cast("object", super(owner_class, owner))
+    if by_value and getattr(bases, method.__name__, None) != method:
+        return _stdlib_types.MethodType, (method.__func__, owner)
+    return getattr, (owner, method.__name__)
+
+
+_JOB_REDUCERS: Final[Mapping[type, typing.Callable[[_stdlib_types.MethodType], object]]] = {
+    _stdlib_types.MethodType: _reduce_bound_method,
+}
+
+
 def _requested_reusable_executor_kwargs(
     idle_timeout_s: float | None, user_code_root: pathlib.Path | None
 ) -> dict[str, object]:
@@ -153,12 +187,14 @@ def _requested_reusable_executor_kwargs(
 
     The initializer arguments carry the digests of the user code this process loaded
     (``loaded_source.digests()``): each worker gets them once, when it starts, and loky replaces
-    a pool whose workers started with other digests.
+    a pool whose workers started with other digests. ``_JOB_REDUCERS`` pickles the bound methods
+    of each call, and of each result (loky uses the job reducers for results when
+    ``result_reducers`` is None), with ``_reduce_bound_method``.
     """
     return {
         "context": None,
         "timeout": idle_timeout_s,
-        "job_reducers": None,
+        "job_reducers": _JOB_REDUCERS,
         "result_reducers": None,
         "initializer": _init_worker,
         "initargs": (
@@ -220,6 +256,7 @@ def _get_executor(
         timeout=idle_timeout_s,
         kill_workers=kill_workers,
         reuse=False if kill_workers else "auto",
+        job_reducers=_JOB_REDUCERS,
         initializer=_init_worker,
         initargs=typing.cast("tuple[object, ...]", requested_kwargs["initargs"]),
     )

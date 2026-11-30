@@ -12,6 +12,13 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   pickled: stage functions, output TypedDicts and loader instances are module-level, and queues
   are manager queues, not `multiprocessing.Queue()` (`docs/contributing/gotchas.md`,
   Multiprocessing).
+- loky's pickler replaces cloudpickle's reducer for bound methods with `getattr(obj, name)`, which
+  fails for a class sent by value: the worker rebuilds it empty and sets its attributes last, so a
+  pydantic model's classmethod validator, held in its own schema, is not there yet. The
+  executor's `job_reducers` (`core._reduce_bound_method`), which loky also uses for results,
+  pickle a bound method as cloudpickle does only when its class is sent by value (`__main__` or a
+  registered module) and the class's bases do not give the method by that name; every other
+  keeps loky's form, since a Cython classmethod such as `pd.Timestamp.now` pickles no other way.
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker
