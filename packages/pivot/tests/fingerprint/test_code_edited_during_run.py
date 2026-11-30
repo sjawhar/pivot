@@ -439,7 +439,7 @@ def test_commit_over_an_edited_source_mark_of_other_code_records_the_code_on_dis
     tmp_path: pathlib.Path,
 ) -> None:
     """An `edited-source:` mark says only that the run's modules changed after pivot loaded them:
-    a new run of the code on disk now records the same fingerprint without it. So `pivot commit`
+    a run in a new pivot process records the same fingerprint without it. So `pivot commit`
     is not refused over that mark alone, as it is over an uncovered import: it records the code on
     disk now, the next run reports that code's output as cached, and a further edit to the helper
     reruns the stage."""

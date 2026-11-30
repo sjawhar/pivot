@@ -544,6 +544,62 @@ def test_d3_hand_commit_beside_a_record_of_the_code_now_on_other_inputs_is_refus
     assert yaml.safe_load(_output(project))["v"] == 113
 
 
+def test_d3_hand_commit_over_a_lock_of_the_code_now_on_other_inputs_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A lock of the code now speaks only for the inputs it ran on. A run on `a…` imports nothing
+    and writes an unmarked lock; after an edit, a `repro --no-commit` on `use…` imports the module
+    and leaves a marked record of that code. Back on the first code but still on `use…`, neither
+    the lock nor the record speaks for the code and the inputs now, so outputs placed by hand are
+    refused, and `pivot repro` then runs the stage and takes the import."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _IMPORT_FOR_USE})
+    first = helpers.run_pivot(project, home, "repro")
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _UNCOVERED not in _flat(first)
+    (project / "pipeline.py").write_text(
+        _IMPORT_FOR_USE.replace("len(text.splitlines())}", "len(text.splitlines()) + 10}")
+    )
+    (project / "data" / "raw" / "lines.txt").write_text("use\nb\nc\n")
+    other = helpers.run_pivot(project, home, "repro", "--no-commit")
+    assert _UNCOVERED in _flat(other), other.stdout + other.stderr
+    (project / "pipeline.py").write_text(_IMPORT_FOR_USE)
+    _place_output_by_hand(project, "v: 4\n")
+
+    committed = helpers.run_pivot(project, home, "commit")
+
+    assert committed.returncode == 1, committed.stdout + committed.stderr
+    message = _flat(committed)
+    assert "Stage 't/count': its code changed since the run its --no-commit record" in message
+    _edit_lib(project)
+    rerun = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in rerun.stdout, rerun.stdout
+    assert yaml.safe_load(_output(project))["v"] == 103
+
+
+def test_d3_hand_commit_over_a_flagged_lock_of_the_code_now_on_other_inputs_keeps_its_mark(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A flagged lock of the code now, then only an input changed, and outputs placed by hand: the
+    lock does not speak for the inputs now, but the commit carries its mark, so the stage reruns
+    anyway. The commit goes through with the mark, and an edit to the module reruns the stage."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT})
+    flagged = helpers.run_pivot(project, home, "repro")
+    assert _UNCOVERED in _flat(flagged), flagged.stdout + flagged.stderr
+    (project / "data" / "raw" / "lines.txt").write_text("a\nb\nc\nd\n")
+    _place_output_by_hand(project, "v: 5\n")
+
+    committed = helpers.run_pivot(project, home, "commit")
+
+    _assert_committed_the_output_on_disk(committed, project)
+    assert "uncovered-import:helpers" in _lock_path(project).read_text()
+    _edit_lib(project)
+    edited = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in edited.stdout, edited.stdout
+    assert yaml.safe_load(_output(project))["v"] == 104
+
+
 # Two independent stages: `count` reads the module at run time, `plain` reads nothing.
 _TWO_STAGES = """\
 from pivot import Pipeline, stage

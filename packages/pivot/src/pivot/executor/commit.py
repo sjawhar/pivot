@@ -341,8 +341,8 @@ def _commit_stages(
             # only that run saw serve these outputs as cached. Refuse the stage before the unit
             # instead: a run decides its marks afresh. A manifest that already carries such a mark
             # reruns the stage anyway. An `edited-source:` mark alone refuses nothing: it says
-            # only that the run's modules changed after pivot loaded them, and a new run of the
-            # code on disk now would record the same fingerprint without it. A lock of the code
+            # only that the run's modules changed after pivot loaded them, and a run in a new
+            # pivot process would record the same fingerprint without it. A lock of the code
             # now on other inputs, with no mark anywhere, commits unmarked: no run saw the code now
             # on the inputs now, so there is no mark to keep (a stated limit).
             lock_manifest = previous_lock["code_manifest"] if previous_lock is not None else None

@@ -53,7 +53,7 @@ def unseen_code_mark_reason(manifest: dict[str, str]) -> str | None:
     """The rerun reason for a mark that records code no fingerprint describes: a module the run
     imported that the fingerprint does not cover, or one whose source pivot cannot read; or None.
     An `edited-source:` mark is not one: it says only that the run's modules changed after pivot
-    loaded them, and a new run of the code on disk now records the same fingerprint without it."""
+    loaded them, and a run in a new pivot process records the same fingerprint without it."""
     return _mark_reason(manifest, (UNCOVERED_IMPORT_KEY_PREFIX, UNREADABLE_SOURCE_KEY_PREFIX))
 
 
