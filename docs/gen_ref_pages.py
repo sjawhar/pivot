@@ -12,6 +12,7 @@ PUBLIC_MODULES: list[tuple[str, str, list[str] | None]] = [
     ("pivot.stage_def", "Stage Parameters", ["StageParams"]),
     ("pivot.loaders", "Loaders", None),
     ("pivot.decorators", "Decorators", ["no_fingerprint", "fingerprint_by_name"]),
+    ("pivot.api", "Programmatic API", None),
 ]
 
 for module_path, display_name, members in PUBLIC_MODULES:

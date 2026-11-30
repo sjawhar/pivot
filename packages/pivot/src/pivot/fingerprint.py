@@ -4029,6 +4029,75 @@ def _function_defaults(func: Callable[..., Any]) -> list[tuple[str, Any]]:
     return pairs
 
 
+_LOADER_METHOD_KEY = re.compile(r":loader:[^:]+:(?:load|save|empty)$")
+
+_OBJECT_KEY_KINDS = frozenset({"func", "class", "schema", "ext", "const", "default"})
+
+_WALK_ONLY_DEFAULTS = frozenset({"cache_parameters", "__wrapped__", "model_config"})
+
+
+def manifest_value(key: str, obj: Any) -> str | None:
+    """The value a stage's manifest records under `key` for `obj`, computed without a walk, the
+    way the walk computes it: `pivot.api.manifest_value` says what `obj` is for each kind of key.
+    None where the walk records no text for `obj`; LookupError for a `default:` key whose owner
+    has no such default; ValueError for a key no single object gives."""
+    from pivot import compose
+
+    kind, _, ref = key.partition(":")
+    if kind in ("dep", "out") and _LOADER_METHOD_KEY.search(key):
+        return hash_function_ast(_method_function(obj))
+    if kind not in _OBJECT_KEY_KINDS:
+        raise ValueError(f"{key!r}: no object gives the value of a {kind!r} key")
+    if kind in ("func", "class"):
+        # A property or a cached_property is recorded by the code of its getter
+        # (`_process_user_methods`, `_class_member_parts`), not of the descriptor; a decorated
+        # function by the code of the function it wraps, unless the key is the wrapper's own
+        # (`<binding>.<wrapper>`, `_callable_ref`).
+        member = _class_member_parts("", obj)[0][1]
+        wrapper_key = ref.endswith(".<wrapper>")
+        return hash_function_ast(member if wrapper_key else unwrap(member))
+    if kind == "schema":
+        return _schema_hash(obj)
+    if kind == "ext":
+        return _library_name(obj)
+    if kind == "const":
+        return _enum_member_text(obj) if _is_user_enum_member(obj) else _immutable_value_text(obj)
+    name = ref.rpartition(".")[2]
+    if isinstance(obj, type) and "__dataclass_fields__" in _class_namespace(obj):
+        # `_process_dataclass_defaults`: each field the class itself declares, by the digest of
+        # its default's form; a default factory is walked as code, and its key is not
+        # `default:`. A field a base declares is that base's key, so this class records none.
+        fields, own = _own_dataclass_fields(obj)
+        field = fields.get(name)
+        if field is None:
+            raise LookupError(f"{_class_qualname(obj)} has no field {name!r}")
+        if name not in own or field.default is dataclasses.MISSING:
+            return None
+        return xxhash.xxh64(_form(field.default).text.encode()).hexdigest()
+    # `_process_default_values`: a scalar by its repr, a formed default by the digest of its
+    # form, handles and a literal the code hash records by nothing, anything else by its
+    # immutable text. A decorated function's defaults are keyed under the function it wraps,
+    # a wrapper's own under its `<binding>.<wrapper>` key.
+    wrapper_key = ref.rpartition(".")[0].endswith(".<wrapper>")
+    owner = obj if wrapper_key else unwrap(obj)
+    defaults = dict(_function_defaults(owner))
+    if name not in defaults:
+        if name in _WALK_ONLY_DEFAULTS:
+            raise ValueError(f"{key!r}: no object gives the value of a {name!r} default")
+        raise LookupError(f"{getattr(obj, '__qualname__', obj)!r} has no default {name!r}")
+    value = defaults[name]
+    if issubclass(type(value), _SCALAR_TYPES):
+        return repr(value)
+    if _is_formed_default(value):
+        return xxhash.xxh64(_form(value).text.encode()).hexdigest()
+    if _is_artifact_handles(value, compose.ArtifactHandle):
+        return None
+    expression = _default_expressions(owner).get(name)
+    if expression is not None and _is_literal(expression):
+        return None
+    return _immutable_value_text(value)
+
+
 def _default_expressions(func: Callable[..., Any]) -> dict[str, ast.expr]:
     """Map each defaulted parameter to its default expression in the hashed source.
 

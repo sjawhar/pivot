@@ -1,6 +1,8 @@
+import contextlib
 import logging
 import os
 import pathlib
+from collections.abc import Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,25 @@ def get_project_root() -> pathlib.Path:
     if _project_root_cache is None:
         _project_root_cache = find_project_root()
     return _project_root_cache
+
+
+@contextlib.contextmanager
+def bound_root(root: pathlib.Path) -> Iterator[None]:
+    """Answer ``get_project_root()`` with ``root``, resolved as ``find_project_root`` resolves
+    one, inside the block; the root this process read before, or none, comes back after it.
+    Raises ``ProjectNotInitializedError`` when ``root`` holds no ``.pivot`` directory."""
+    from pivot import exceptions
+
+    global _project_root_cache
+    resolved = root.resolve()
+    if not (resolved / ".pivot").is_dir():
+        raise exceptions.ProjectNotInitializedError(f"No .pivot directory in '{resolved}'")
+    previous = _project_root_cache
+    _project_root_cache = resolved
+    try:
+        yield
+    finally:
+        _project_root_cache = previous
 
 
 def resolve_path(path: str | pathlib.Path) -> pathlib.Path:
