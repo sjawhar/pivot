@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
+import random
+import struct
 import typing
 from typing import TYPE_CHECKING
 
+import numpy
 import pandas
 import pytest
 
@@ -60,7 +64,7 @@ def test_load_dataframe_csv(tmp_path: Path) -> None:
     csv_file = tmp_path / "data.csv"
     csv_file.write_text("id,name,value\n1,alice,10\n2,bob,20\n")
 
-    df = data.load_dataframe(csv_file)
+    df = data.load_dataframe(csv_file, DataFileFormat.CSV)
 
     assert len(df) == 2
     assert list(df.columns) == ["id", "name", "value"]
@@ -72,11 +76,469 @@ def test_load_dataframe_json(tmp_path: Path) -> None:
     json_file = tmp_path / "data.json"
     json_file.write_text(json.dumps([{"id": 1, "name": "alice"}, {"id": 2, "name": "bob"}]))
 
-    df = data.load_dataframe(json_file)
+    df = data.load_dataframe(json_file, DataFileFormat.JSON)
 
     assert len(df) == 2
     assert "id" in df.columns
     assert "name" in df.columns
+
+
+def test_load_dataframe_reads_a_json_object_of_plain_values_as_one_record(tmp_path: Path) -> None:
+    """A JSON object of plain values, such as a summary, loads as the list holding it does: one
+    record. pandas alone reads an object as columns and refuses one of plain values."""
+    json_object = tmp_path / "object.json"
+    json_object.write_text(json.dumps({"rows": 3, "ok": True, "name": "summary"}))
+    json_list = tmp_path / "list.json"
+    json_list.write_text(json.dumps([{"rows": 3, "ok": True, "name": "summary"}]))
+
+    df = data.load_dataframe(json_object, DataFileFormat.JSON)
+
+    pandas.testing.assert_frame_equal(df, data.load_dataframe(json_list, DataFileFormat.JSON))
+    assert df.to_dict("records") == [{"rows": 3, "ok": True, "name": "summary"}]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("3", id="number"),
+        pytest.param("{not json", id="malformed"),
+        pytest.param("[" * 100_000 + "]" * 100_000, id="deeper-than-the-parser"),
+    ],
+)
+def test_load_dataframe_refuses_json_that_is_no_table(tmp_path: Path, text: str) -> None:
+    """JSON that holds no table, and is no object of plain values, is refused with pandas' own
+    error."""
+    json_file = tmp_path / "data.json"
+    json_file.write_text(text)
+
+    with pytest.raises(ValueError) as refused:
+        data.load_dataframe(json_file, DataFileFormat.JSON)
+
+    assert not isinstance(refused.value, json.JSONDecodeError), refused.value
+
+
+def test_load_dataframe_reads_every_double_of_a_headerless_jsonl_file_exactly(
+    tmp_path: Path,
+) -> None:
+    """A float, subnormal ones included, is read as the exact double the file holds."""
+    rng = random.Random(1901)
+    doubles = [5e-324, 1e-310, -2.2250738585072014e-308, 1.7976931348623157e308, 0.1]
+    while len(doubles) < 2000:
+        [value] = struct.unpack("<d", rng.getrandbits(64).to_bytes(8, "little"))
+        if math.isfinite(value):
+            doubles.append(value)
+    jsonl_file = tmp_path / "doubles.jsonl"
+    jsonl_file.write_text("".join(json.dumps({"v": value}) + "\n" for value in doubles))
+
+    read = data.load_dataframe(jsonl_file, DataFileFormat.JSONL)["v"].tolist()
+
+    assert [struct.pack("<d", value) for value in read] == [
+        struct.pack("<d", value) for value in doubles
+    ], "each double must be read bit for bit"
+
+
+_VALUES_OLD = (
+    '{"acc": 0.3, "date": "2023-01-01", "n": "1.10", "id": "0042", "updated_at": 1700000000}'
+)
+_VALUES_NEW = (
+    '{"acc": 0.30000000000000004, "date": "2023-01-01T00:00:00", "n": "1.1", "id": "0042",'
+    ' "updated_at": 1700000000}'
+)
+
+
+_HISTORY_OLD = '{"train": [1, 2, 3], "val": [1, 2]}'
+_HISTORY_NEW = '{"train": [1, 2, 3], "val": [1, 3]}'
+
+
+@pytest.mark.parametrize(
+    ("data_format", "old", "new", "key_columns", "columns", "changes"),
+    [
+        pytest.param(
+            DataFileFormat.JSON,
+            _VALUES_OLD,
+            _VALUES_NEW,
+            None,
+            ["acc", "date", "n", "id", "updated_at"],
+            [(0, json.loads(_VALUES_OLD), json.loads(_VALUES_NEW))],
+            id="json-values",
+        ),
+        pytest.param(
+            DataFileFormat.JSONL,
+            _VALUES_OLD + "\n",
+            _VALUES_NEW + "\n",
+            None,
+            ["acc", "date", "n", "id", "updated_at"],
+            [(0, json.loads(_VALUES_OLD), json.loads(_VALUES_NEW))],
+            id="headerless-jsonl-values",
+        ),
+        *[
+            pytest.param(
+                DataFileFormat.JSON,
+                json.dumps({first: 1, second: 2}),
+                json.dumps({first: 1, second: 3}),
+                None,
+                [first, second],
+                [(0, {first: 1, second: 2}, {first: 1, second: 3})],
+                id=f"json-keys-{first}-{second}",
+            )
+            for first, second in [
+                ("0.5", "01"),
+                ("01", "1"),
+                ("nan", "1"),
+                ("02134", "007"),
+                ("2023-01-01", "2023-01-02"),
+            ]
+        ],
+        pytest.param(
+            DataFileFormat.JSON,
+            '[{"0.5": 1, "1": 1}]',
+            '[{"0.5": 1, "1": 2}]',
+            ["0.5"],
+            ["0.5", "1"],
+            [("[1]", {"0.5": 1, "1": 1}, {"0.5": 1, "1": 2})],
+            id="key-named-like-a-number",
+        ),
+        pytest.param(
+            DataFileFormat.JSON,
+            '{"accuracy": 0.90, "rows": 3, "warnings": []}',
+            '{"accuracy": 0.95, "rows": 3, "warnings": []}',
+            None,
+            ["accuracy", "rows", "warnings"],
+            [
+                (
+                    0,
+                    {"accuracy": 0.9, "rows": 3, "warnings": list[str]()},
+                    {"accuracy": 0.95, "rows": 3, "warnings": list[str]()},
+                )
+            ],
+            id="summary-with-empty-list",
+        ),
+        pytest.param(
+            DataFileFormat.JSON,
+            '{"accuracy": 0.90, "rows": 3, "warnings": {}}',
+            '{"accuracy": 0.95, "rows": 3, "warnings": {}}',
+            None,
+            ["accuracy", "rows", "warnings"],
+            [
+                (
+                    0,
+                    {"accuracy": 0.9, "rows": 3, "warnings": dict[str, str]()},
+                    {"accuracy": 0.95, "rows": 3, "warnings": dict[str, str]()},
+                )
+            ],
+            id="summary-with-empty-object",
+        ),
+        pytest.param(
+            DataFileFormat.JSON,
+            '{"accuracy": 0.90, "rows": 3, "warnings": ["slow"]}',
+            '{"accuracy": 0.95, "rows": 3, "warnings": ["slow"]}',
+            None,
+            ["accuracy", "rows", "warnings"],
+            [
+                (
+                    0,
+                    {"accuracy": 0.9, "rows": 3, "warnings": ["slow"]},
+                    {"accuracy": 0.95, "rows": 3, "warnings": ["slow"]},
+                )
+            ],
+            id="summary-with-list",
+        ),
+        pytest.param(
+            DataFileFormat.JSON,
+            '{"a": 1, "tags": ["x", "y"]}',
+            '{"a": 1, "tags": ["y", "x"]}',
+            None,
+            ["a", "tags"],
+            [(0, {"a": 1, "tags": ["x", "y"]}, {"a": 1, "tags": ["y", "x"]})],
+            id="reordered-list-value",
+        ),
+        pytest.param(
+            DataFileFormat.JSON,
+            '{"a": [1, 2], "b": [3, 4]}',
+            '{"a": [1, 2], "b": [3, 5]}',
+            None,
+            ["a", "b"],
+            [(1, {"a": 2, "b": 4}, {"a": 2, "b": 5})],
+            id="control-columns-of-lists",
+        ),
+        pytest.param(
+            DataFileFormat.JSON,
+            _HISTORY_OLD,
+            _HISTORY_NEW,
+            None,
+            ["train", "val"],
+            [(0, json.loads(_HISTORY_OLD), json.loads(_HISTORY_NEW))],
+            id="history-of-unequal-lists",
+        ),
+        pytest.param(
+            DataFileFormat.JSON,
+            '{"a": {"x": 1}, "b": {"x": 2}}',
+            '{"a": {"x": 1}, "b": {"x": 3}}',
+            None,
+            ["a", "b"],
+            [(0, {"a": 1, "b": 2}, {"a": 1, "b": 3})],
+            id="control-columns-of-objects",
+        ),
+    ],
+)
+def test_diff_data_files_compares_keys_and_values_as_the_file_holds_them(
+    tmp_path: Path,
+    data_format: DataFileFormat,
+    old: str,
+    new: str,
+    key_columns: list[str] | None,
+    columns: list[str],
+    changes: list[tuple[str | int, dict[str, object], dict[str, object]]],
+) -> None:
+    """No key or value is guessed into another type: a date, a number-like text and a float's
+    last digit stay as written, a summary holding a list or object is one record, and an
+    object of all lists or all objects is a table of columns, as pandas reads it."""
+    old_file = tmp_path / "old"
+    new_file = tmp_path / "new"
+    old_file.write_text(old)
+    new_file.write_text(new)
+
+    result = data.diff_data_files(
+        old_file,
+        new_file,
+        "out",
+        data_format=data_format,
+        change_type=ChangeType.MODIFIED,
+        key_columns=key_columns,
+    )
+
+    assert (result["old_cols"], result["new_cols"]) == (columns, columns), result
+    assert result["reorder_only"] is False, result
+    assert result["row_changes"] == [
+        RowChange(key=key, change_type=ChangeType.MODIFIED, old_values=old_row, new_values=new_row)
+        for key, old_row, new_row in changes
+    ], "each changed value must be shown as the file holds it"
+
+
+_FINISHED_NS = 1732982400123456789
+_METRICS = [{"metric": "loss", "value": 0.5}, {"metric": "finished_ns", "value": _FINISHED_NS}]
+_METRICS_LATER = [
+    {"metric": "loss", "value": 0.5},
+    {"metric": "finished_ns", "value": _FINISHED_NS + 1},
+]
+
+
+def _helper_write_records(path: Path, data_format: DataFileFormat, records: list[object]) -> None:
+    if data_format is DataFileFormat.JSON:
+        path.write_text(json.dumps(records))
+    else:
+        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+
+@pytest.mark.parametrize("data_format", [DataFileFormat.JSON, DataFileFormat.JSONL])
+@pytest.mark.parametrize(
+    ("old", "new", "changes"),
+    [
+        pytest.param(
+            _METRICS,
+            _METRICS_LATER,
+            [(1, _METRICS[1], _METRICS_LATER[1])],
+            id="long-format-metrics",
+        ),
+        pytest.param(
+            [{"x": 1}, {"x": 1.5}],
+            [{"x": 2}, {"x": 1.5}],
+            [(0, {"x": 1}, {"x": 2})],
+            id="int-and-float-in-one-column",
+        ),
+    ],
+)
+def test_diff_data_files_keeps_an_int_in_a_column_that_also_holds_a_float(
+    tmp_path: Path,
+    data_format: DataFileFormat,
+    old: list[object],
+    new: list[object],
+    changes: list[tuple[int, dict[str, object], dict[str, object]]],
+) -> None:
+    """A column that holds an int and a float keeps each value as written, so the int is not
+    shown as a float and an int above 2**53 is not rounded; such a column's dtype is object."""
+    old_file = tmp_path / "old"
+    new_file = tmp_path / "new"
+    _helper_write_records(old_file, data_format, old)
+    _helper_write_records(new_file, data_format, new)
+
+    result = data.diff_data_files(
+        old_file, new_file, "out", data_format=data_format, change_type=ChangeType.MODIFIED
+    )
+
+    assert result["reorder_only"] is False, result
+    expected = [
+        {"key": key, "change_type": "modified", "old_values": old_row, "new_values": new_row}
+        for key, old_row, new_row in changes
+    ]
+    # Compared as JSON text, so 1.0 for an int 1 fails
+    assert json.dumps(result["row_changes"], default=data.json_default, sort_keys=True) == (
+        json.dumps(expected, sort_keys=True)
+    ), result
+    column = list(changes[0][1])[-1]
+    assert data.get_schema(new_file, data_format)[column] == "object", (
+        "a column of ints and floats keeps the object dtype"
+    )
+
+
+@pytest.mark.parametrize("data_format", [DataFileFormat.JSON, DataFileFormat.JSONL])
+def test_diff_data_files_reads_a_reorder_of_ints_and_floats_as_a_reorder(
+    tmp_path: Path, data_format: DataFileFormat
+) -> None:
+    """Records of ints and floats in one column that only changed order read as a reorder."""
+    old_file = tmp_path / "old"
+    new_file = tmp_path / "new"
+    _helper_write_records(old_file, data_format, list(_METRICS))
+    _helper_write_records(new_file, data_format, list(reversed(_METRICS)))
+
+    result = data.diff_data_files(
+        old_file, new_file, "out", data_format=data_format, change_type=ChangeType.MODIFIED
+    )
+
+    assert (result["reorder_only"], result["row_changes"]) == (True, []), result
+
+
+@pytest.mark.parametrize("data_format", [DataFileFormat.JSON, DataFileFormat.JSONL])
+@pytest.mark.parametrize(
+    ("old", "new", "key_columns", "changes"),
+    [
+        pytest.param(
+            [{"x": 1}, {"x": True}, {"x": 2}],
+            [{"x": True}, {"x": True}, {"x": 2}],
+            None,
+            [(0, {"x": 1}, {"x": True})],
+            id="int-to-true-in-a-mixed-column",
+        ),
+        pytest.param(
+            [{"k": "a", "x": 1}, {"k": "b", "x": True}],
+            [{"k": "a", "x": True}, {"k": "b", "x": True}],
+            None,
+            [(0, {"k": "a", "x": 1}, {"k": "a", "x": True})],
+            id="int-to-true-by-position",
+        ),
+        pytest.param(
+            [{"k": "a", "x": 1}, {"k": "b", "x": True}],
+            [{"k": "a", "x": True}, {"k": "b", "x": True}],
+            ["k"],
+            [('["a"]', {"k": "a", "x": 1}, {"k": "a", "x": True})],
+            id="int-to-true-by-key",
+        ),
+        pytest.param(
+            [{"n": 3, "v": [1]}],
+            [{"n": 3, "v": [True]}],
+            None,
+            [(0, {"n": 3, "v": [1]}, {"n": 3, "v": [True]})],
+            id="int-to-true-in-a-list-cell",
+        ),
+    ],
+)
+def test_diff_data_files_tells_a_bool_from_an_int(
+    tmp_path: Path,
+    data_format: DataFileFormat,
+    old: list[object],
+    new: list[object],
+    key_columns: list[str] | None,
+    changes: list[tuple[str | int, dict[str, object], dict[str, object]]],
+) -> None:
+    """Python's ``True == 1`` does not hide a change from 1 to true, in a column or a list."""
+    old_file = tmp_path / "old"
+    new_file = tmp_path / "new"
+    _helper_write_records(old_file, data_format, old)
+    _helper_write_records(new_file, data_format, new)
+
+    result = data.diff_data_files(
+        old_file,
+        new_file,
+        "out",
+        data_format=data_format,
+        change_type=ChangeType.MODIFIED,
+        key_columns=key_columns,
+    )
+
+    assert result["reorder_only"] is False, result
+    expected = [
+        {"key": key, "change_type": "modified", "old_values": old_row, "new_values": new_row}
+        for key, old_row, new_row in changes
+    ]
+    # Compared as JSON text, so true for an int 1 fails
+    assert json.dumps(result["row_changes"], default=data.json_default, sort_keys=True) == (
+        json.dumps(expected, sort_keys=True)
+    ), result
+
+
+@pytest.mark.parametrize("data_format", [DataFileFormat.JSON, DataFileFormat.JSONL])
+def test_diff_data_files_reads_a_reorder_of_ints_and_bools_as_a_reorder(
+    tmp_path: Path, data_format: DataFileFormat
+) -> None:
+    """Ints and bools in one column that only changed order read as a reorder."""
+    old_file = tmp_path / "old"
+    new_file = tmp_path / "new"
+    _helper_write_records(old_file, data_format, [{"x": 1}, {"x": True}, {"x": 2}])
+    _helper_write_records(new_file, data_format, [{"x": 2}, {"x": True}, {"x": 1}])
+
+    result = data.diff_data_files(
+        old_file, new_file, "out", data_format=data_format, change_type=ChangeType.MODIFIED
+    )
+
+    assert (result["reorder_only"], result["row_changes"]) == (True, []), result
+
+
+def test_diff_data_files_compares_an_int_and_its_float_as_equal(tmp_path: Path) -> None:
+    """A CSV column that gains a null turns its ints into floats; 10 and 10.0 stay equal, so
+    only the row that changed is reported."""
+    old_file = tmp_path / "old.csv"
+    new_file = tmp_path / "new.csv"
+    old_file.write_text("id,v\n1,10\n2,20\n")
+    new_file.write_text("id,v\n1,10\n2,\n")
+
+    result = data.diff_data_files(
+        old_file,
+        new_file,
+        "out.csv",
+        data_format=DataFileFormat.CSV,
+        change_type=ChangeType.MODIFIED,
+    )
+
+    assert [change["key"] for change in result["row_changes"]] == [1], result
+
+
+@pytest.mark.parametrize("data_format", [DataFileFormat.JSON, DataFileFormat.JSONL])
+@pytest.mark.parametrize(
+    ("new", "reorder_only"),
+    [
+        pytest.param([{"x": 1}, {"x": 2.0}], False, id="in-place"),
+        pytest.param([{"x": 2.0}, {"x": 1}], True, id="moved"),
+    ],
+)
+def test_diff_data_files_reads_a_type_change_as_a_reorder_only_when_a_row_moved(
+    tmp_path: Path, data_format: DataFileFormat, new: list[object], reorder_only: bool
+) -> None:
+    """Values that only changed type (2 -> 2.0) are the same rows: they read as a reorder only
+    when a row moved, and the dtype change shows either way."""
+    old_file = tmp_path / "old"
+    new_file = tmp_path / "new"
+    _helper_write_records(old_file, data_format, [{"x": 1}, {"x": 2}])
+    _helper_write_records(new_file, data_format, new)
+
+    result = data.diff_data_files(
+        old_file, new_file, "out", data_format=data_format, change_type=ChangeType.MODIFIED
+    )
+
+    assert (result["reorder_only"], result["row_changes"]) == (reorder_only, []), result
+    summary = data.format_diff_summary(result)
+    assert ("REORDER ONLY" in summary) is reorder_only, summary
+    assert "~ x: int64 -> object" in summary, summary
+
+
+def test_get_schema_and_row_count_read_a_json_object_as_one_record(tmp_path: Path) -> None:
+    """The summary path reads a JSON object of plain values as one record too."""
+    json_file = tmp_path / "summary.json"
+    json_file.write_text(json.dumps({"rows": 3, "ok": True}))
+
+    assert data.get_schema(json_file, DataFileFormat.JSON) == {"rows": "int64", "ok": "bool"}, (
+        "the object's keys must be the columns"
+    )
+    assert data.get_row_count(json_file, DataFileFormat.JSON) == 1, "the object must be one row"
 
 
 def test_load_dataframe_jsonl(tmp_path: Path) -> None:
@@ -84,7 +546,7 @@ def test_load_dataframe_jsonl(tmp_path: Path) -> None:
     jsonl_file = tmp_path / "data.jsonl"
     jsonl_file.write_text('{"id": 1, "name": "alice"}\n{"id": 2, "name": "bob"}\n')
 
-    df = data.load_dataframe(jsonl_file)
+    df = data.load_dataframe(jsonl_file, DataFileFormat.JSONL)
 
     assert len(df) == 2
     assert df.iloc[0]["name"] == "alice"
@@ -100,14 +562,14 @@ def test_dataframe_jsonl_metadata_is_excluded_from_data_readers(tmp_path: Path) 
     )
     loaders.DataFrameJSONL().save(frame, jsonl_file)
 
-    loaded = data.load_dataframe(jsonl_file)
+    loaded = data.load_dataframe(jsonl_file, DataFileFormat.JSONL)
 
     pandas.testing.assert_frame_equal(loaded, frame)
-    assert data.get_schema(jsonl_file) == {
+    assert data.get_schema(jsonl_file, DataFileFormat.JSONL) == {
         "timestamp": "datetime64[ns]",
         "value": "int64",
     }
-    assert data.get_row_count(jsonl_file) == 2
+    assert data.get_row_count(jsonl_file, DataFileFormat.JSONL) == 2
 
 
 def test_dataframe_jsonl_schema_and_count_are_bounded(
@@ -132,7 +594,7 @@ def test_dataframe_jsonl_schema_and_count_are_bounded(
         return original_load(self, path, max_rows=max_rows)
 
     monkeypatch.setattr(loaders.DataFrameJSONL, "load", load_without_full_read)
-    assert data.get_schema(jsonl_file) == {
+    assert data.get_schema(jsonl_file, DataFileFormat.JSONL) == {
         "timestamp": "datetime64[ns]",
         "value": "int64",
     }
@@ -141,7 +603,7 @@ def test_dataframe_jsonl_schema_and_count_are_bounded(
         raise AssertionError("row count must stream JSONL without loading it")
 
     monkeypatch.setattr(loaders.DataFrameJSONL, "load", fail_load)
-    assert data.get_row_count(jsonl_file) == 101
+    assert data.get_row_count(jsonl_file, DataFileFormat.JSONL) == 101
 
 
 def test_load_dataframe_unsupported(tmp_path: Path) -> None:
@@ -150,7 +612,7 @@ def test_load_dataframe_unsupported(tmp_path: Path) -> None:
     file.write_bytes(b"fake parquet data")
 
     with pytest.raises(data.DataError, match="Unsupported data format"):
-        data.load_dataframe(file)
+        data.load_dataframe(file, DataFileFormat.UNKNOWN)
 
 
 # =============================================================================
@@ -163,7 +625,7 @@ def test_get_schema_csv(tmp_path: Path) -> None:
     csv_file = tmp_path / "data.csv"
     csv_file.write_text("id,name,value\n1,alice,10.5\n2,bob,20.5\n")
 
-    schema = data.get_schema(csv_file)
+    schema = data.get_schema(csv_file, DataFileFormat.CSV)
 
     assert "id" in schema
     assert "name" in schema
@@ -175,7 +637,7 @@ def test_get_schema_json(tmp_path: Path) -> None:
     json_file = tmp_path / "data.json"
     json_file.write_text(json.dumps([{"id": 1, "name": "alice"}]))
 
-    schema = data.get_schema(json_file)
+    schema = data.get_schema(json_file, DataFileFormat.JSON)
 
     assert "id" in schema
     assert "name" in schema
@@ -186,7 +648,7 @@ def test_get_row_count_csv(tmp_path: Path) -> None:
     csv_file = tmp_path / "data.csv"
     csv_file.write_text("id,name\n1,alice\n2,bob\n3,charlie\n")
 
-    count = data.get_row_count(csv_file)
+    count = data.get_row_count(csv_file, DataFileFormat.CSV)
 
     assert count == 3
 
@@ -196,7 +658,7 @@ def test_get_row_count_jsonl(tmp_path: Path) -> None:
     jsonl_file = tmp_path / "data.jsonl"
     jsonl_file.write_text('{"id": 1}\n{"id": 2}\n')
 
-    count = data.get_row_count(jsonl_file)
+    count = data.get_row_count(jsonl_file, DataFileFormat.JSONL)
 
     assert count == 2
 
@@ -368,8 +830,8 @@ def test_diff_rows_by_key_added() -> None:
 
     assert len(changes) == 1
     assert changes[0]["change_type"] == ChangeType.ADDED
-    # Key is JSON-serialized (numpy int64 -> str via default=str)
-    assert changes[0]["key"] == '["3"]'
+    # Key is JSON-serialized from the row's own values, so an int key reads as an int
+    assert changes[0]["key"] == "[3]"
 
 
 def test_diff_rows_by_key_removed() -> None:
@@ -383,8 +845,8 @@ def test_diff_rows_by_key_removed() -> None:
 
     assert len(changes) == 1
     assert changes[0]["change_type"] == ChangeType.REMOVED
-    # Key is JSON-serialized (numpy int64 -> str via default=str)
-    assert changes[0]["key"] == '["3"]'
+    # Key is JSON-serialized from the row's own values, so an int key reads as an int
+    assert changes[0]["key"] == "[3]"
 
 
 def test_diff_rows_by_key_modified() -> None:
@@ -533,7 +995,9 @@ def test_diff_data_files_new_file(tmp_path: Path) -> None:
     new_file = tmp_path / "data.csv"
     new_file.write_text("id,name\n1,alice\n2,bob\n")
 
-    result = data.diff_data_files(None, new_file, "data.csv", change_type=ChangeType.ADDED)
+    result = data.diff_data_files(
+        None, new_file, "data.csv", data_format=DataFileFormat.CSV, change_type=ChangeType.ADDED
+    )
 
     assert result["old_rows"] is None
     assert result["new_rows"] == 2
@@ -548,7 +1012,9 @@ def test_diff_data_files_deleted_file(tmp_path: Path) -> None:
     old_file = tmp_path / "data.csv"
     old_file.write_text("id,name\n1,alice\n2,bob\n")
 
-    result = data.diff_data_files(old_file, None, "data.csv", change_type=ChangeType.REMOVED)
+    result = data.diff_data_files(
+        old_file, None, "data.csv", data_format=DataFileFormat.CSV, change_type=ChangeType.REMOVED
+    )
 
     assert result["old_rows"] == 2
     assert result["new_rows"] is None
@@ -576,7 +1042,9 @@ def test_diff_data_files_reports_an_unreadable_old_side_as_unknown(
         new_file = tmp_path / "data.csv"
         new_file.write_text(new_text)
 
-    result = data.diff_data_files(None, new_file, "data.csv", change_type=change_type)
+    result = data.diff_data_files(
+        None, new_file, "data.csv", data_format=DataFileFormat.CSV, change_type=change_type
+    )
 
     assert result["change_type"] == change_type
     assert (result["old_rows"], result["new_rows"]) == (None, new_rows)
@@ -593,7 +1061,13 @@ def test_diff_data_files_reorder_only(tmp_path: Path) -> None:
     old_file.write_text("id,name\n1,alice\n2,bob\n3,charlie\n")
     new_file.write_text("id,name\n3,charlie\n1,alice\n2,bob\n")
 
-    result = data.diff_data_files(old_file, new_file, "data.csv", change_type=ChangeType.MODIFIED)
+    result = data.diff_data_files(
+        old_file,
+        new_file,
+        "data.csv",
+        data_format=DataFileFormat.CSV,
+        change_type=ChangeType.MODIFIED,
+    )
 
     assert result["reorder_only"] is True
     assert result["row_changes"] == []
@@ -607,7 +1081,12 @@ def test_diff_data_files_with_key(tmp_path: Path) -> None:
     new_file.write_text("id,name\n1,alice\n2,bobby\n")
 
     result = data.diff_data_files(
-        old_file, new_file, "data.csv", change_type=ChangeType.MODIFIED, key_columns=["id"]
+        old_file,
+        new_file,
+        "data.csv",
+        data_format=DataFileFormat.CSV,
+        change_type=ChangeType.MODIFIED,
+        key_columns=["id"],
     )
 
     assert result["reorder_only"] is False
@@ -624,7 +1103,12 @@ def test_diff_data_files_missing_key_column_old(tmp_path: Path) -> None:
 
     with pytest.raises(data.DataError, match="Key column.*not in old file"):
         data.diff_data_files(
-            old_file, new_file, "data.csv", change_type=ChangeType.MODIFIED, key_columns=["extra"]
+            old_file,
+            new_file,
+            "data.csv",
+            data_format=DataFileFormat.CSV,
+            change_type=ChangeType.MODIFIED,
+            key_columns=["extra"],
         )
 
 
@@ -637,7 +1121,12 @@ def test_diff_data_files_missing_key_column_new(tmp_path: Path) -> None:
 
     with pytest.raises(data.DataError, match="Key column.*not in new file"):
         data.diff_data_files(
-            old_file, new_file, "data.csv", change_type=ChangeType.MODIFIED, key_columns=["extra"]
+            old_file,
+            new_file,
+            "data.csv",
+            data_format=DataFileFormat.CSV,
+            change_type=ChangeType.MODIFIED,
+            key_columns=["extra"],
         )
 
 
@@ -654,7 +1143,12 @@ def test_diff_data_files_large_file_summary_only(
     monkeypatch.setattr(data, "_MAX_IN_MEMORY_SIZE", 1)
 
     result = data.diff_data_files(
-        old_file, new_file, "data.csv", change_type=ChangeType.MODIFIED, key_columns=None
+        old_file,
+        new_file,
+        "data.csv",
+        data_format=DataFileFormat.CSV,
+        change_type=ChangeType.MODIFIED,
+        key_columns=None,
     )
 
     assert result["summary_only"] is True
@@ -668,6 +1162,187 @@ def test_diff_data_files_large_file_summary_only(
     assert result["schema_changes"][0]["change_type"] == ChangeType.ADDED
 
 
+def test_diff_data_files_summarises_large_json_objects_as_one_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the in-memory size, two JSON objects of plain values are summarised as one record
+    each, with their keys as columns."""
+    old_file = tmp_path / "old.json"
+    new_file = tmp_path / "new.json"
+    old_file.write_text(json.dumps({"rows": 3, "ok": True}))
+    new_file.write_text(json.dumps({"rows": 4, "ok": True}))
+    monkeypatch.setattr(data, "_MAX_IN_MEMORY_SIZE", 1)
+
+    result = data.diff_data_files(
+        old_file,
+        new_file,
+        "summary.json",
+        data_format=DataFileFormat.JSON,
+        change_type=ChangeType.MODIFIED,
+    )
+
+    assert result["summary_only"] is True
+    assert (result["old_cols"], result["new_cols"]) == (["rows", "ok"], ["rows", "ok"])
+    assert (result["old_rows"], result["new_rows"]) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("limit", "summary_only"),
+    [
+        pytest.param(100 * 1024 * 1024, False, id="in-memory"),
+        pytest.param(1, True, id="summary"),
+    ],
+)
+def test_diff_data_files_reads_both_sides_in_the_format_it_is_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int, summary_only: bool
+) -> None:
+    """A plain JSONL output is written as .dat, and its HEAD side is restored to a temp file
+    with that suffix, so the caller's format, not either path, decides how both are read."""
+    old_file = tmp_path / "old.dat"
+    new_file = tmp_path / "new.dat"
+    old_file.write_text('{"id": 1, "name": "alice"}\n')
+    new_file.write_text('{"id": 1, "name": "alice"}\n{"id": 2, "name": "bob"}\n')
+    monkeypatch.setattr(data, "_MAX_IN_MEMORY_SIZE", limit)
+
+    result = data.diff_data_files(
+        old_file,
+        new_file,
+        "data/p/lines.dat",
+        data_format=DataFileFormat.JSONL,
+        change_type=ChangeType.MODIFIED,
+    )
+
+    assert (result["old_rows"], result["new_rows"]) == (1, 2)
+    assert result["new_cols"] == ["id", "name"]
+    assert result["summary_only"] is summary_only
+
+
+@pytest.mark.parametrize(
+    ("key_columns", "key"),
+    [pytest.param(None, 0, id="positional"), pytest.param(["id"], "[1]", id="by-key")],
+)
+@pytest.mark.parametrize(
+    ("old_tags", "new_tags"),
+    [
+        pytest.param(["a", "b"], ["a", "c"], id="lists"),
+        pytest.param([], ["a"], id="empty-list"),
+        pytest.param([None], ["a"], id="list-holding-null"),
+    ],
+)
+def test_diff_data_files_compares_list_values_as_values(
+    tmp_path: Path,
+    key_columns: list[str] | None,
+    key: str | int,
+    old_tags: list[str | None],
+    new_tags: list[str],
+) -> None:
+    """A JSONL record may hold a list; the diff shows it as it is, not tested as a missing value."""
+    old_file = tmp_path / "old.dat"
+    new_file = tmp_path / "new.dat"
+    loaders.JSONL().save([{"id": 1, "tags": old_tags}], old_file)
+    loaders.JSONL().save([{"id": 1, "tags": new_tags}], new_file)
+
+    result = data.diff_data_files(
+        old_file,
+        new_file,
+        "data/p/lines.dat",
+        data_format=DataFileFormat.JSONL,
+        change_type=ChangeType.MODIFIED,
+        key_columns=key_columns,
+    )
+
+    assert result["row_changes"] == [
+        RowChange(
+            key=key,
+            change_type=ChangeType.MODIFIED,
+            old_values={"id": 1, "tags": old_tags},
+            new_values={"id": 1, "tags": new_tags},
+        )
+    ], "each side's list must be shown as written"
+
+
+def test_diff_data_files_keys_rows_by_a_column_of_lists(tmp_path: Path) -> None:
+    """A key column may hold lists, an empty one too; each is a key, not tested as a missing
+    value."""
+    old_file = tmp_path / "old.dat"
+    new_file = tmp_path / "new.dat"
+    loaders.JSONL().save([{"tags": ["a", "b"], "v": 1}, {"tags": [], "v": 2}], old_file)
+    loaders.JSONL().save([{"tags": ["a", "b"], "v": 3}, {"tags": [], "v": 2}], new_file)
+
+    result = data.diff_data_files(
+        old_file,
+        new_file,
+        "data/p/lines.dat",
+        data_format=DataFileFormat.JSONL,
+        change_type=ChangeType.MODIFIED,
+        key_columns=["tags"],
+    )
+
+    assert result["row_changes"] == [
+        RowChange(
+            key='[["a", "b"]]',
+            change_type=ChangeType.MODIFIED,
+            old_values={"tags": ["a", "b"], "v": 1},
+            new_values={"tags": ["a", "b"], "v": 3},
+        )
+    ], result
+
+
+@pytest.mark.parametrize(
+    ("loader", "data_format", "old", "new"),
+    [
+        pytest.param(
+            loaders.JSON[object](),
+            DataFileFormat.JSON,
+            {"2023": 5, "2024": 7},
+            {"2023": 5, "2024": 8},
+            id="json-object",
+        ),
+        pytest.param(
+            loaders.JSONL(),
+            DataFileFormat.JSONL,
+            [{"2023": 5, "2024": 7}],
+            [{"2023": 5, "2024": 8}],
+            id="plain-jsonl",
+        ),
+        pytest.param(
+            loaders.DataFrameJSONL(),
+            DataFileFormat.JSONL,
+            pandas.DataFrame({2023: [5], 2024: [7]}),
+            pandas.DataFrame({2023: [5], 2024: [8]}),
+            id="dataframe-int-labels",
+        ),
+    ],
+)
+def test_diff_data_files_names_number_like_columns_by_their_text(
+    tmp_path: Path,
+    loader: loaders.Writer[object],
+    data_format: DataFileFormat,
+    old: object,
+    new: object,
+) -> None:
+    """A column named like a number, such as a year key that pandas reads as an int, is
+    compared and shown under its text."""
+    old_file = tmp_path / "old"
+    new_file = tmp_path / "new"
+    loader.save(old, old_file)
+    loader.save(new, new_file)
+
+    result = data.diff_data_files(
+        old_file, new_file, "counts", data_format=data_format, change_type=ChangeType.MODIFIED
+    )
+
+    assert result["new_cols"] == ["2023", "2024"], result
+    assert result["row_changes"] == [
+        RowChange(
+            key=0,
+            change_type=ChangeType.MODIFIED,
+            old_values={"2023": 5, "2024": 7},
+            new_values={"2023": 5, "2024": 8},
+        )
+    ], "each changed value must be shown under its column's text"
+
+
 def test_diff_data_files_positional_diff(tmp_path: Path) -> None:
     """Positional diff when no key columns specified."""
     old_file = tmp_path / "old.csv"
@@ -676,7 +1351,12 @@ def test_diff_data_files_positional_diff(tmp_path: Path) -> None:
     new_file.write_text("id,name\n1,alice\n2,bobby\n3,carol\n")
 
     result = data.diff_data_files(
-        old_file, new_file, "data.csv", change_type=ChangeType.MODIFIED, key_columns=None
+        old_file,
+        new_file,
+        "data.csv",
+        data_format=DataFileFormat.CSV,
+        change_type=ChangeType.MODIFIED,
+        key_columns=None,
     )
 
     assert result["reorder_only"] is False
@@ -700,6 +1380,7 @@ def test_diff_data_files_positional_truncation(tmp_path: Path) -> None:
         old_file,
         new_file,
         "data.csv",
+        data_format=DataFileFormat.CSV,
         change_type=ChangeType.MODIFIED,
         key_columns=None,
         max_rows=2,
@@ -840,6 +1521,35 @@ def test_select_data_files_expands_a_path_directory_output(
     selection = _select(["."])
 
     assert list(selection["workspace_hashes"]) == ["data/results.dat/one.csv"]
+
+
+def test_select_data_files_gives_each_path_the_format_its_output_is_read_in(
+    mock_discovery: PipelineLike, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file output's format is its loader's, also when its path names none (a plain JSONL
+    output is written as .dat); a directory output's member takes its own extension's."""
+    _register_stage(
+        mock_discovery, "lines", [_ref("lines", None, ArtifactTag.DATA, loaders.JSONL())]
+    )
+    _register_stage(
+        mock_discovery,
+        "results",
+        [_ref("results", None, ArtifactTag.DATA, loaders.PathOnly())],
+    )
+    _mock_head_lock(monkeypatch, None)
+    lines = mock_discovery.root / "data" / "lines.dat"
+    lines.parent.mkdir(parents=True)
+    lines.write_text('{"id": 1}\n')
+    directory = mock_discovery.root / "data" / "results.dat"
+    directory.mkdir()
+    (directory / "one.csv").write_text("id\n1\n")
+
+    selection = _select(["."])
+
+    assert selection["formats"] == {
+        "data/lines.dat": DataFileFormat.JSONL,
+        "data/results.dat/one.csv": DataFileFormat.CSV,
+    }
 
 
 def test_select_data_files_warns_about_a_target_that_names_no_output(
@@ -1155,7 +1865,7 @@ def test_get_row_count_json(tmp_path: Path) -> None:
     json_file = tmp_path / "data.json"
     json_file.write_text(json.dumps([{"id": 1}, {"id": 2}, {"id": 3}]))
 
-    count = data.get_row_count(json_file)
+    count = data.get_row_count(json_file, DataFileFormat.JSON)
 
     assert count == 3
 
@@ -1165,7 +1875,7 @@ def test_get_row_count_csv_empty(tmp_path: Path) -> None:
     csv_file = tmp_path / "data.csv"
     csv_file.write_text("")
 
-    count = data.get_row_count(csv_file)
+    count = data.get_row_count(csv_file, DataFileFormat.CSV)
 
     assert count == 0
 
@@ -1175,7 +1885,7 @@ def test_get_row_count_csv_header_only(tmp_path: Path) -> None:
     csv_file = tmp_path / "data.csv"
     csv_file.write_text("id,name\n")
 
-    count = data.get_row_count(csv_file)
+    count = data.get_row_count(csv_file, DataFileFormat.CSV)
 
     assert count == 0
 
@@ -1185,7 +1895,7 @@ def test_get_row_count_csv_embedded_newlines(tmp_path: Path) -> None:
     csv_file = tmp_path / "data.csv"
     csv_file.write_text('id,note\n1,"line1\nline2"\n2,"simple"\n')
 
-    count = data.get_row_count(csv_file)
+    count = data.get_row_count(csv_file, DataFileFormat.CSV)
 
     assert count == 2, "Embedded newlines should not inflate row count"
 
@@ -1206,15 +1916,51 @@ def test_check_reorder_only_unsortable_with_counter() -> None:
     assert result is True
 
 
-def test_check_reorder_only_unhashable_returns_false() -> None:
-    """Unhashable values (dicts/lists) return False as fallback."""
-    # DataFrames with list values can't be sorted or hashed
+def test_check_reorder_only_reads_rows_with_list_cells_as_a_reorder() -> None:
+    """Rows whose cells hold lists, as JSON records may, compare by value, so a reorder of them
+    is a reorder."""
     old_df = pandas.DataFrame({"id": [1, 2], "data": [[1, 2], [3, 4]]})
     new_df = pandas.DataFrame({"id": [2, 1], "data": [[3, 4], [1, 2]]})
 
-    # Should return False due to unhashable types
-    result = data.check_reorder_only(old_df, new_df)
-    assert result is False
+    assert data.check_reorder_only(old_df, new_df) is True
+
+
+def test_check_reorder_only_unhashable_returns_false() -> None:
+    """A cell with no comparable form, such as an array, returns False."""
+    old_df = pandas.DataFrame({"id": [1, 2], "data": [numpy.array([1, 2]), numpy.array([3])]})
+    new_df = pandas.DataFrame({"id": [2, 1], "data": [numpy.array([3]), numpy.array([1, 2])]})
+
+    assert data.check_reorder_only(old_df, new_df) is False
+
+
+def test_check_reorder_only_tells_a_bool_column_from_an_int_column() -> None:
+    """A bool column is not an int column of the same values in another order."""
+    old_df = pandas.DataFrame({"x": [1, 0]})
+    new_df = pandas.DataFrame({"x": [False, True]})
+
+    assert data.check_reorder_only(old_df, new_df) is False
+
+
+def test_check_reorder_only_reads_a_reorder_of_missing_values_as_a_reorder() -> None:
+    """NaN, None and NaT are each one missing value, so rows that hold them can move."""
+    old_df = pandas.DataFrame(
+        {
+            "id": [1, 2],
+            "v": [0.5, numpy.nan],
+            "s": [None, "x"],
+            "t": pandas.to_datetime(pandas.Series(["2024-01-01", None])),
+        }
+    )
+    new_df = pandas.DataFrame(
+        {
+            "id": [2, 1],
+            "v": [numpy.nan, 0.5],
+            "s": ["x", numpy.nan],
+            "t": pandas.to_datetime(pandas.Series([None, "2024-01-01"])),
+        }
+    )
+
+    assert data.check_reorder_only(old_df, new_df) is True
 
 
 # =============================================================================
@@ -1411,7 +2157,7 @@ def test_get_schema_jsonl(tmp_path: Path) -> None:
     jsonl_file = tmp_path / "data.jsonl"
     jsonl_file.write_text('{"id": 1, "name": "alice"}\n{"id": 2, "name": "bob"}\n')
 
-    schema = data.get_schema(jsonl_file)
+    schema = data.get_schema(jsonl_file, DataFileFormat.JSONL)
 
     assert "id" in schema
     assert "name" in schema
@@ -1423,7 +2169,7 @@ def test_get_schema_unsupported(tmp_path: Path) -> None:
     file.write_bytes(b"fake parquet")
 
     with pytest.raises(data.DataError, match="Unsupported data format"):
-        data.get_schema(file)
+        data.get_schema(file, DataFileFormat.UNKNOWN)
 
 
 # =============================================================================

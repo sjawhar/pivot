@@ -50,7 +50,7 @@ Example response:
 | `explain` | Query | `stage` | Get explanation of why a stage will run |
 | `events_since` | Query | `version` | Poll for events since a version cursor |
 | `commit` | Query | - | Commit pending output changes |
-| `diff_output` | Query | `path`, `old_hash?`, `new_hash?`, `max_rows?` | Get diff of an output file |
+| `diff_output` | Query | `path`, `old_hash?`, `new_hash?`, `max_rows?` | Get diff of an output file, read in the format its path's extension names (CSV, JSON or JSONL) |
 
 ### run
 

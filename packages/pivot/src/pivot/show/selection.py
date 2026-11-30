@@ -40,14 +40,19 @@ class _DiffOutput(TypedDict):
     # The StateDB of the output's stage, which holds its files' hash entries (the configured
     # one for a path only HEAD recorded, which is never read)
     state_dir: pathlib.Path
+    data_format: DataFileFormat | None
 
 
 class DataSelection(TypedDict):
-    """The hashes and workspace paths a diff's targets select."""
+    """The hashes, workspace paths and formats a diff's targets select."""
 
     head_hashes: dict[str, str | None]
     workspace_hashes: dict[str, str]
     workspace_paths: dict[str, pathlib.Path]
+    # Each path's format, one for every key of head_hashes and workspace_hashes: neither side's
+    # suffix can carry it, since a plain JSONL output is written as .dat and its git HEAD side
+    # is restored under the same suffix
+    formats: dict[str, DataFileFormat]
 
 
 def _format_from_loader(
@@ -167,37 +172,42 @@ def _diff_outputs(
             and head_is_directory != workspace_is_directory
         ):
             changed_kind = (_kind(head_is_directory), _kind(workspace_is_directory))
-        if (
-            is_directory
-            or _format_from_loader(out.format) is not None
-            or data_module.detect_format(pathlib.Path(rel_path)) is not DataFileFormat.UNKNOWN
-        ):
-            result[rel_path] = _DiffOutput(
-                path=rel_path,
-                head=head,
-                head_listing=head_listing,
-                in_workspace=True,
-                is_directory=is_directory,
-                changed_kind=changed_kind,
-                state_dir=state_dir,
-            )
+        data_format = None
+        if not is_directory:
+            data_format = _format_from_loader(out.format)
+            if data_format is None:
+                data_format = data_module.detect_format(pathlib.Path(rel_path))
+            if data_format is DataFileFormat.UNKNOWN:
+                continue
+        result[rel_path] = _DiffOutput(
+            path=rel_path,
+            head=head,
+            head_listing=head_listing,
+            in_workspace=True,
+            is_directory=is_directory,
+            changed_kind=changed_kind,
+            state_dir=state_dir,
+            data_format=data_format,
+        )
 
     for head_path, (head, moved_paths, head_listing) in moved_heads.items():
         head_is_directory = types.is_dir_hash(head)
-        if (
-            head_is_directory
-            or data_module.detect_format(pathlib.Path(head_path)) is not DataFileFormat.UNKNOWN
-        ):
-            moved_paths.append(head_path)
-            result[head_path] = _DiffOutput(
-                path=head_path,
-                head=head,
-                head_listing=head_listing,
-                in_workspace=False,
-                is_directory=head_is_directory,
-                changed_kind=None,
-                state_dir=default_state_dir,
-            )
+        data_format = None
+        if not head_is_directory:
+            data_format = data_module.detect_format(pathlib.Path(head_path))
+            if data_format is DataFileFormat.UNKNOWN:
+                continue
+        moved_paths.append(head_path)
+        result[head_path] = _DiffOutput(
+            path=head_path,
+            head=head,
+            head_listing=head_listing,
+            in_workspace=False,
+            is_directory=head_is_directory,
+            changed_kind=None,
+            state_dir=default_state_dir,
+            data_format=data_format,
+        )
     return result, paths_by_identity
 
 
@@ -388,8 +398,10 @@ def select_data_files(targets: Sequence[str]) -> DataSelection | None:
     that moved is removed at the path git HEAD recorded and added at its current one. A path
     that holds a file at git HEAD and a directory in the workspace, or the reverse, is named in
     a warning and not compared, and every target that selects no CSV, JSON or JSONL file on
-    either side is named in one warning. Returns None when no registered stage has an output
-    `pivot diff` can compare.
+    either side is named in one warning. A file output's path is read in its output's format
+    (its loader's, else its extension's); a directory output's member, and the git HEAD path of
+    an output that moved, in its extension's.
+    Returns None when no registered stage has an output `pivot diff` can compare.
 
     Workspace files are hashed through `cache.hash_read_only`: each output's stage StateDB is read
     without creating one; a damaged one is not used, and hashes read from files are saved
@@ -407,6 +419,7 @@ def select_data_files(targets: Sequence[str]) -> DataSelection | None:
     head_hashes = dict[str, str | None]()
     workspace_hashes = dict[str, str]()
     workspace_paths = dict[str, pathlib.Path]()
+    formats = dict[str, DataFileFormat]()
     cache_dir = config.locate_cache_dir() / "files"
     selection, unresolved = _select_outputs(
         targets, outputs, paths_by_identity, stage_infos, proj_root
@@ -424,6 +437,8 @@ def select_data_files(targets: Sequence[str]) -> DataSelection | None:
             )
             continue
         head_hashes.update(_head_members(output, prefixes))
+        if output["data_format"] is not None:
+            formats[path] = output["data_format"]
         if output["in_workspace"]:
             by_state_dir.setdefault(output["state_dir"], []).append((output, prefixes))
     for state_dir, selected in by_state_dir.items():
@@ -431,6 +446,8 @@ def select_data_files(targets: Sequence[str]) -> DataSelection | None:
         for member, (file_hash, file_path) in cache.hash_read_only(state_dir, hash_members).items():
             workspace_hashes[member] = file_hash
             workspace_paths[member] = file_path
+    for member in (head_hashes.keys() | workspace_hashes.keys()) - formats.keys():
+        formats[member] = data_module.detect_format(pathlib.Path(member))
 
     covered = set[str]()
     if any(path is not None for _, path in unresolved):
@@ -447,4 +464,5 @@ def select_data_files(targets: Sequence[str]) -> DataSelection | None:
         head_hashes=head_hashes,
         workspace_hashes=workspace_hashes,
         workspace_paths=workspace_paths,
+        formats=formats,
     )

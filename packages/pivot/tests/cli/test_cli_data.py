@@ -34,6 +34,115 @@ def make_output() -> str:
     return "stage output content"
 
 
+@compose.stage
+def make_json_object() -> Annotated[dict[str, object], loaders.JSON[dict[str, object]]()]:
+    return {"rows": 3, "ok": True}
+
+
+@compose.stage
+def make_json_records() -> Annotated[
+    list[dict[str, object]], loaders.JSON[list[dict[str, object]]](empty_factory=list)
+]:
+    return [{"rows": 3, "ok": True}]
+
+
+@compose.stage
+def make_jsonl_records() -> Annotated[list[dict[str, object]], loaders.JSONL()]:
+    return [{"rows": 3, "ok": True}]
+
+
+@compose.stage
+def make_dataframe() -> pd.DataFrame:
+    return pd.DataFrame({"rows": [3], "ok": [True]})
+
+
+@compose.stage
+def make_json_directory() -> Annotated[
+    dict[str, dict[str, int]], compose.directory, loaders.JSON[dict[str, int]]()
+]:
+    return {"summary.json": {"rows": 1}}
+
+
+@compose.stage
+def make_json_summary() -> Annotated[dict[str, object], loaders.JSON[dict[str, object]]()]:
+    return {"acc": 0.3, "run_id": "0042", "updated_at": 1700000000}
+
+
+@compose.stage
+def make_jsonl_summary() -> Annotated[list[dict[str, object]], loaders.JSONL()]:
+    return [{"acc": 0.3, "run_id": "0042", "updated_at": 1700000000}]
+
+
+@compose.stage
+def make_json_by_day() -> Annotated[dict[str, object], loaders.JSON[dict[str, object]]()]:
+    return {"2024-01-01": 3, "2024-01-02": 1}
+
+
+@compose.stage
+def make_jsonl_by_zip() -> Annotated[list[dict[str, object]], loaders.JSONL()]:
+    return [{"02134": 3, "10001": 1}]
+
+
+# A time.time_ns() value: an int above 2**53, which a float64 cannot hold exactly
+_NS = 1732982400123456789
+
+
+@compose.stage
+def make_json_metrics() -> Annotated[dict[str, object], loaders.JSON[dict[str, object]]()]:
+    return {"loss": 0.5, "rows": 3}
+
+
+@compose.stage
+def make_json_timed() -> Annotated[dict[str, object], loaders.JSON[dict[str, object]]()]:
+    return {"loss": 0.5, "finished_ns": _NS}
+
+
+@compose.stage
+def make_jsonl_timed() -> Annotated[list[dict[str, object]], loaders.JSONL()]:
+    return [{"loss": 0.5, "finished_ns": _NS}]
+
+
+@compose.stage
+def make_json_ids_with_null() -> Annotated[
+    list[dict[str, object]], loaders.JSON[list[dict[str, object]]](empty_factory=list)
+]:
+    return [{"id": _NS, "v": 1}, {"id": None, "v": 2}]
+
+
+@compose.stage
+def make_jsonl_ids_with_null() -> Annotated[list[dict[str, object]], loaders.JSONL()]:
+    return [{"id": _NS, "v": 1}, {"id": None, "v": 2}]
+
+
+@compose.stage
+def make_jsonl_big_id() -> Annotated[list[dict[str, object]], loaders.JSONL()]:
+    return [{"id": 10**20, "v": 1}]
+
+
+@compose.stage
+def make_json_scores() -> Annotated[
+    list[dict[str, object]], loaders.JSON[list[dict[str, object]]](empty_factory=list)
+]:
+    return [{"score": 0, "step": 1}, {"score": 0.5, "step": 2}]
+
+
+@compose.stage
+def make_jsonl_facts() -> Annotated[list[dict[str, object]], loaders.JSONL()]:
+    return [{"name": "finished_ns", "value": _NS}, {"name": "loss", "value": 0.5}]
+
+
+@compose.stage
+def make_jsonl_tiny() -> Annotated[list[dict[str, object]], loaders.JSONL()]:
+    return [{"v": 1e-310}]
+
+
+@compose.stage
+def make_jsonl_tiny_directory() -> Annotated[
+    dict[str, list[dict[str, object]]], compose.directory, loaders.JSONL()
+]:
+    return {"p.jsonl": [{"v": 1e-310}]}
+
+
 # make_csv writes its output here (WorkspaceStore layout data/<pipeline>/<stage>.<ext>)
 _CSV_REL = "data/test/make_csv.csv"
 
@@ -403,6 +512,25 @@ def test_diff_positional(
     assert "Same content, different row order" in result.output
 
 
+def test_diff_does_not_label_a_type_change_in_place_a_reorder(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    mock_discovery: compose.Pipeline,
+) -> None:
+    """A column whose values only changed type, with no row moved, shows its schema change and
+    no reorder label."""
+    _, commit = git_repo
+    csv_file = _run_csv_stage(mock_discovery, commit, "id,value\n1,10\n2,20\n")
+
+    _rewrite(csv_file, "id,value\n1,10.0\n2,20.0\n")
+
+    result = runner.invoke(cli.cli, ["diff", "--no-tui", _CSV_REL])
+
+    assert result.exit_code == 0, f"Failed: {result.output}"
+    assert "REORDER ONLY" not in result.output, result.output
+    assert "~ value: int64 -> float64" in result.output, result.output
+
+
 def test_diff_no_changes_message(
     runner: click.testing.CliRunner,
     git_repo: GitRepo,
@@ -435,6 +563,428 @@ def test_diff_json_empty_returns_valid_json(
     # With --json flag, should always return valid JSON (empty list when no changes)
     data: list[dict[str, object]] = json.loads(result.output)
     assert data == []
+
+
+@pytest.mark.parametrize(
+    ("make", "rel_path", "loader", "changed"),
+    [
+        pytest.param(
+            make_json_object,
+            "data/test/make_json_object.json",
+            loaders.JSON[dict[str, object]](),
+            {"rows": 4, "ok": True},
+            id="json-object",
+        ),
+        pytest.param(
+            make_jsonl_records,
+            "data/test/make_jsonl_records.dat",
+            loaders.JSONL(),
+            [{"rows": 4, "ok": True}],
+            id="plain-jsonl-dat",
+        ),
+        pytest.param(
+            make_json_records,
+            "data/test/make_json_records.json",
+            loaders.JSON[list[dict[str, object]]](empty_factory=list),
+            [{"rows": 4, "ok": True}],
+            id="json-records",
+        ),
+        pytest.param(
+            make_dataframe,
+            "data/test/make_dataframe.jsonl",
+            loaders.DataFrameJSONL(),
+            pd.DataFrame({"rows": [4], "ok": [True]}),
+            id="dataframe-jsonl",
+        ),
+    ],
+)
+def test_diff_shows_the_changed_values_of_a_one_record_output(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    mock_discovery: compose.Pipeline,
+    make: Callable[[], object],
+    rel_path: str,
+    loader: loaders.Writer[object],
+    changed: object,
+) -> None:
+    """A JSON object of plain values, and a plain JSONL output (written as .dat), diff as one
+    changed record, as a JSON list of records and a DataFrame output do."""
+    _, commit = git_repo
+    with mock_discovery:
+        make()
+    results = executor.run(pipeline=mock_discovery)
+    assert [result["status"] for result in results.values()] == ["ran"], results
+    output = mock_discovery.root / rel_path
+    assert output.is_file(), f"the stage must write its output at {rel_path}"
+    [stage_name] = results
+    lock_data = lock.StageLock(stage_name, mock_discovery.root / ".pivot" / "stages").read()
+    assert lock_data is not None, "the run must write the stage's lock"
+    assert "output_paths" in lock_data, lock_data
+    assert list(lock_data["output_paths"].values()) == [rel_path], "the lock records that path"
+    commit("Initial output")
+    output.unlink()  # The workspace file may be a link into the cache
+    loader.save(changed, output)
+
+    as_json = runner.invoke(cli.cli, ["diff", "--json", rel_path])
+    as_text = runner.invoke(cli.cli, ["diff", "--no-tui", rel_path])
+
+    assert as_json.exit_code == 0, as_json.output
+    assert json.loads(as_json.output) == [
+        {
+            "path": rel_path,
+            "change_type": "modified",
+            "old_rows": 1,
+            "new_rows": 1,
+            "old_cols": ["rows", "ok"],
+            "new_cols": ["rows", "ok"],
+            "schema_changes": [],
+            "row_changes": [
+                {
+                    "key": 0,
+                    "change_type": "modified",
+                    "old_values": {"rows": 3, "ok": True},
+                    "new_values": {"rows": 4, "ok": True},
+                }
+            ],
+            "reorder_only": False,
+            "truncated": False,
+            "summary_only": False,
+        }
+    ]
+    assert as_text.exit_code == 0, as_text.output
+    assert f"{rel_path}:\n  Rows: 1 -> 1 (0)\n" in as_text.output, as_text.output
+    assert "Row changes: ~1 modified" in as_text.output, as_text.output
+
+
+def test_diff_shows_a_directory_members_json_object(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    mock_discovery: compose.Pipeline,
+) -> None:
+    """A directory output's JSON file that holds one object of plain values diffs as one
+    changed record."""
+    _, commit = git_repo
+    with mock_discovery:
+        make_json_directory()
+    results = executor.run(pipeline=mock_discovery)
+    assert [result["status"] for result in results.values()] == ["ran"], results
+    rel_path = "data/test/make_json_directory/summary.json"
+    member = mock_discovery.root / rel_path
+    assert member.is_file(), f"the stage must write its member at {rel_path}"
+    commit("Initial output")
+    member.unlink()  # The workspace file may be a link into the cache
+    member.write_text(json.dumps({"rows": 2}))
+
+    result = runner.invoke(cli.cli, ["diff", "--json", "test/make_json_directory"])
+
+    assert result.exit_code == 0, result.output
+    assert [
+        (entry["path"], entry["change_type"], entry["row_changes"])
+        for entry in json.loads(result.output)
+    ] == [
+        (
+            rel_path,
+            "modified",
+            [
+                {
+                    "key": 0,
+                    "change_type": "modified",
+                    "old_values": {"rows": 1},
+                    "new_values": {"rows": 2},
+                }
+            ],
+        )
+    ], result.output
+
+
+@pytest.mark.parametrize(
+    ("make", "rel_path", "loader", "changed", "old_values", "new_values"),
+    [
+        pytest.param(
+            make_json_summary,
+            "data/test/make_json_summary.json",
+            loaders.JSON[dict[str, object]](),
+            {"acc": 0.30000000000000004, "run_id": "0042", "updated_at": 1700000000},
+            {"acc": 0.3, "run_id": "0042", "updated_at": 1700000000},
+            {"acc": 0.30000000000000004, "run_id": "0042", "updated_at": 1700000000},
+            id="json-object-float-text-int",
+        ),
+        pytest.param(
+            make_jsonl_summary,
+            "data/test/make_jsonl_summary.dat",
+            loaders.JSONL(),
+            [{"acc": 0.30000000000000004, "run_id": "0042", "updated_at": 1700000000}],
+            {"acc": 0.3, "run_id": "0042", "updated_at": 1700000000},
+            {"acc": 0.30000000000000004, "run_id": "0042", "updated_at": 1700000000},
+            id="plain-jsonl-float-text-int",
+        ),
+        pytest.param(
+            make_json_by_day,
+            "data/test/make_json_by_day.json",
+            loaders.JSON[dict[str, object]](),
+            {"2024-01-01": 4, "2024-01-02": 1},
+            {"2024-01-01": 3, "2024-01-02": 1},
+            {"2024-01-01": 4, "2024-01-02": 1},
+            id="json-object-date-keys",
+        ),
+        pytest.param(
+            make_jsonl_by_zip,
+            "data/test/make_jsonl_by_zip.dat",
+            loaders.JSONL(),
+            [{"02134": 4, "10001": 1}],
+            {"02134": 3, "10001": 1},
+            {"02134": 4, "10001": 1},
+            id="plain-jsonl-zip-keys",
+        ),
+    ],
+)
+def test_diff_shows_each_key_and_value_as_the_file_holds_it(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    mock_discovery: compose.Pipeline,
+    make: Callable[[], object],
+    rel_path: str,
+    loader: loaders.Writer[object],
+    changed: object,
+    old_values: dict[str, object],
+    new_values: dict[str, object],
+) -> None:
+    """A JSON object of plain values and a plain JSONL output show each key and value as the
+    file holds it: a float that changed in its last digit is a change (not "reorder only"), a
+    number-like string stays that string, an int in a field named like a date stays that int,
+    and date- or number-like keys keep their text."""
+    _, commit = git_repo
+    with mock_discovery:
+        make()
+    results = executor.run(pipeline=mock_discovery)
+    assert [result["status"] for result in results.values()] == ["ran"], results
+    output = mock_discovery.root / rel_path
+    assert output.is_file(), f"the stage must write its output at {rel_path}"
+    commit("Initial output")
+    output.unlink()  # The workspace file may be a link into the cache
+    loader.save(changed, output)
+
+    result = runner.invoke(cli.cli, ["diff", "--json", rel_path])
+
+    assert result.exit_code == 0, result.output
+    [entry] = json.loads(result.output)
+    assert (entry["old_cols"], entry["new_cols"]) == (list(old_values), list(new_values)), entry
+    assert entry["reorder_only"] is False, entry
+    assert entry["row_changes"] == [
+        {"key": 0, "change_type": "modified", "old_values": old_values, "new_values": new_values}
+    ], entry
+
+
+@pytest.mark.parametrize(
+    ("make", "rel_path", "loader", "changed", "old_values", "new_values"),
+    [
+        pytest.param(
+            make_json_metrics,
+            "data/test/make_json_metrics.json",
+            loaders.JSON[dict[str, object]](),
+            {"loss": 0.6, "rows": 3},
+            {"loss": 0.5, "rows": 3},
+            {"loss": 0.6, "rows": 3},
+            id="json-object-int-beside-a-float",
+        ),
+        pytest.param(
+            make_json_timed,
+            "data/test/make_json_timed.json",
+            loaders.JSON[dict[str, object]](),
+            {"loss": 0.5, "finished_ns": _NS + 1},
+            {"loss": 0.5, "finished_ns": _NS},
+            {"loss": 0.5, "finished_ns": _NS + 1},
+            id="json-object-big-int-beside-a-float",
+        ),
+        pytest.param(
+            make_jsonl_timed,
+            "data/test/make_jsonl_timed.dat",
+            loaders.JSONL(),
+            [{"loss": 0.5, "finished_ns": _NS + 1}],
+            {"loss": 0.5, "finished_ns": _NS},
+            {"loss": 0.5, "finished_ns": _NS + 1},
+            id="plain-jsonl-big-int-beside-a-float",
+        ),
+        pytest.param(
+            make_json_ids_with_null,
+            "data/test/make_json_ids_with_null.json",
+            loaders.JSON[list[dict[str, object]]](empty_factory=list),
+            [{"id": _NS + 1, "v": 1}, {"id": None, "v": 2}],
+            {"id": _NS, "v": 1},
+            {"id": _NS + 1, "v": 1},
+            id="json-records-big-int-column-with-a-null",
+        ),
+        pytest.param(
+            make_jsonl_ids_with_null,
+            "data/test/make_jsonl_ids_with_null.dat",
+            loaders.JSONL(),
+            [{"id": _NS + 1, "v": 1}, {"id": None, "v": 2}],
+            {"id": _NS, "v": 1},
+            {"id": _NS + 1, "v": 1},
+            id="plain-jsonl-big-int-column-with-a-null",
+        ),
+        pytest.param(
+            make_jsonl_big_id,
+            "data/test/make_jsonl_big_id.dat",
+            loaders.JSONL(),
+            [{"id": 10**20 + 1, "v": 1}],
+            {"id": 10**20, "v": 1},
+            {"id": 10**20 + 1, "v": 1},
+            id="plain-jsonl-int-beyond-64-bits",
+        ),
+    ],
+)
+def test_diff_shows_each_int_as_the_file_holds_it(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    mock_discovery: compose.Pipeline,
+    make: Callable[[], object],
+    rel_path: str,
+    loader: loaders.Writer[object],
+    changed: object,
+    old_values: dict[str, object],
+    new_values: dict[str, object],
+) -> None:
+    """An int in a JSON or plain JSONL output is shown as that int: not as a float when its
+    record also holds a float, and not rounded when it is above 2**53, beside a float or a
+    null, so a change in its last digit is shown as a change of its first record."""
+    _, commit = git_repo
+    with mock_discovery:
+        make()
+    results = executor.run(pipeline=mock_discovery)
+    assert [result["status"] for result in results.values()] == ["ran"], results
+    output = mock_discovery.root / rel_path
+    assert output.is_file(), f"the stage must write its output at {rel_path}"
+    commit("Initial output")
+    output.unlink()  # The workspace file may be a link into the cache
+    loader.save(changed, output)
+
+    result = runner.invoke(cli.cli, ["diff", "--json", rel_path])
+
+    assert result.exit_code == 0, result.output
+    [entry] = json.loads(result.output)
+    assert entry["reorder_only"] is False, entry
+    expected = [
+        {"key": 0, "change_type": "modified", "old_values": old_values, "new_values": new_values}
+    ]
+    # Compared as JSON text, so 3.0 for an int 3 fails
+    assert json.dumps(entry["row_changes"], sort_keys=True) == json.dumps(
+        expected, sort_keys=True
+    ), entry
+
+
+@pytest.mark.parametrize(
+    ("make", "rel_path", "target"),
+    [
+        pytest.param(
+            make_jsonl_tiny, "data/test/make_jsonl_tiny.dat", "test/make_jsonl_tiny", id="plain"
+        ),
+        pytest.param(
+            make_jsonl_tiny_directory,
+            "data/test/make_jsonl_tiny_directory/p.jsonl",
+            "test/make_jsonl_tiny_directory",
+            id="directory-member",
+        ),
+    ],
+)
+def test_diff_shows_a_subnormal_float_of_a_headerless_jsonl_file(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    mock_discovery: compose.Pipeline,
+    make: Callable[[], object],
+    rel_path: str,
+    target: str,
+) -> None:
+    """A float below the smallest normal double, such as 1e-310, is read exactly, so its
+    change to 5e-324 is shown."""
+    _, commit = git_repo
+    with mock_discovery:
+        make()
+    results = executor.run(pipeline=mock_discovery)
+    assert [result["status"] for result in results.values()] == ["ran"], results
+    output = mock_discovery.root / rel_path
+    assert output.is_file(), f"the stage must write its output at {rel_path}"
+    commit("Initial output")
+    output.unlink()  # The workspace file may be a link into the cache
+    output.write_text('{"v": 5e-324}\n')
+
+    result = runner.invoke(cli.cli, ["diff", "--json", target])
+
+    assert result.exit_code == 0, result.output
+    [entry] = json.loads(result.output)
+    assert (entry["path"], entry["row_changes"]) == (
+        rel_path,
+        [
+            {
+                "key": 0,
+                "change_type": "modified",
+                "old_values": {"v": 1e-310},
+                "new_values": {"v": 5e-324},
+            }
+        ],
+    ), entry
+
+
+@pytest.mark.parametrize(
+    ("make", "rel_path", "loader", "changed", "old_values", "new_values"),
+    [
+        pytest.param(
+            make_json_scores,
+            "data/test/make_json_scores.json",
+            loaders.JSON[list[dict[str, object]]](empty_factory=list),
+            [{"score": 0, "step": 9}, {"score": 0.5, "step": 2}],
+            {"score": 0, "step": 1},
+            {"score": 0, "step": 9},
+            id="json-records-int-in-a-column-with-a-float",
+        ),
+        pytest.param(
+            make_jsonl_facts,
+            "data/test/make_jsonl_facts.dat",
+            loaders.JSONL(),
+            [{"name": "finished_ns", "value": _NS + 1}, {"name": "loss", "value": 0.5}],
+            {"name": "finished_ns", "value": _NS},
+            {"name": "finished_ns", "value": _NS + 1},
+            id="plain-jsonl-big-int-in-a-column-with-a-float",
+        ),
+    ],
+)
+def test_diff_shows_an_int_in_a_column_that_also_holds_a_float(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    mock_discovery: compose.Pipeline,
+    make: Callable[[], object],
+    rel_path: str,
+    loader: loaders.Writer[object],
+    changed: object,
+    old_values: dict[str, object],
+    new_values: dict[str, object],
+) -> None:
+    """An int keeps its type when another record holds a float in the same field, as in a
+    facts table of names and values: 0 is shown as 0, not 0.0, and an int above 2**53 is not
+    rounded, so a change in its last digit is shown as a change of its record."""
+    _, commit = git_repo
+    with mock_discovery:
+        make()
+    results = executor.run(pipeline=mock_discovery)
+    assert [result["status"] for result in results.values()] == ["ran"], results
+    output = mock_discovery.root / rel_path
+    assert output.is_file(), f"the stage must write its output at {rel_path}"
+    commit("Initial output")
+    output.unlink()  # The workspace file may be a link into the cache
+    loader.save(changed, output)
+
+    result = runner.invoke(cli.cli, ["diff", "--json", rel_path])
+
+    assert result.exit_code == 0, result.output
+    [entry] = json.loads(result.output)
+    assert entry["reorder_only"] is False, entry
+    expected = [
+        {"key": 0, "change_type": "modified", "old_values": old_values, "new_values": new_values}
+    ]
+    # Compared as JSON text, so 0.0 for an int 0 fails
+    assert json.dumps(entry["row_changes"], sort_keys=True) == json.dumps(
+        expected, sort_keys=True
+    ), entry
 
 
 # =============================================================================
