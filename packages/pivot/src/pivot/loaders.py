@@ -4,6 +4,7 @@ import abc
 import collections.abc as collections_abc
 import dataclasses
 import datetime
+import importlib
 import itertools
 import json
 import math
@@ -16,16 +17,58 @@ import tempfile
 import warnings
 from typing import IO, TYPE_CHECKING, Any, Literal, cast, override
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    from matplotlib.figure import Figure
-
-import numpy
-import pandas
 import yaml
 
 from pivot import stage_io
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    import numpy
+    import pandas
+    from matplotlib.figure import Figure
+
+
+class _ImportedAtFirstRead:
+    """A module this module names as a global, imported at the first attribute read: that read
+    imports it and binds the module itself in its place, so later reads cost nothing.
+
+    Importing numpy starts one OpenBLAS thread per core, several CPU-seconds on a 288-core host,
+    and every command imports this module, most of them never reading or writing a table. The
+    loaders' own ``load``, ``save`` and ``empty`` keep naming ``pandas`` and ``numpy`` as
+    globals: a stage's fingerprint hashes their source, so an import moved into them would rerun
+    every stage that reads or writes YAML, CSV or a DataFrame.
+    """
+
+    def __init__(self, name: str) -> None:
+        self._name: str = name
+
+    def __getattr__(self, attribute: str) -> object:
+        module = importlib.import_module(self._name)
+        globals()[self._name] = module
+        return getattr(module, attribute)
+
+
+if not TYPE_CHECKING:
+    numpy = _ImportedAtFirstRead("numpy")
+    pandas = _ImportedAtFirstRead("pandas")
+
+__all__ = [
+    "CSV",
+    "JSON",
+    "JSONL",
+    "YAML",
+    "DataFrameJSONL",
+    "Loader",
+    "LossyOutputWarning",
+    "MatplotlibFigure",
+    "PathOnly",
+    "Pickle",
+    "Reader",
+    "Text",
+    "Writer",
+    "format_extension",
+]
 
 
 class LossyOutputWarning(UserWarning):
@@ -595,7 +638,7 @@ def _write_old_jsonl_format(
 
 
 @dataclasses.dataclass(frozen=True)
-class DataFrameJSONL(Loader[pandas.DataFrame, pandas.DataFrame]):
+class DataFrameJSONL(Loader["pandas.DataFrame", "pandas.DataFrame"]):
     """JSONL (JSON Lines) file loader that returns a pandas DataFrame.
 
     One JSON object per row; the index is not written. The first line is a

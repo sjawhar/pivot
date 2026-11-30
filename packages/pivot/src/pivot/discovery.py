@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple, cast, override
 
 import cloudpickle
 
-from pivot import exceptions, fingerprint, loaded_source, metrics, project, types
+from pivot import exceptions, fingerprint, hooks, loaded_source, metrics, project, types
 from pivot import state_dir as state_dir_mod
 from pivot.registry import PipelineLike, RegistryStageInfo
 from pivot.storage import ownership
@@ -767,7 +767,7 @@ def discover_pipeline(
     the exclusion of the state directory, the pipeline's load, the cache entries the import
     produces and the check of its stages all read one resolution of ``core.state_dir``.
     """
-    with state_dir_mod.entry_invocation():
+    with state_dir_mod.entry_invocation(), hooks.around_load():
         return _discover_pipeline(project_root, all_pipelines=all_pipelines, strict_all=strict_all)
 
 
@@ -1129,8 +1129,26 @@ def declared_outputs(project_root: pathlib.Path) -> DeclaredOutputs:
     return DeclaredOutputs(resolved, stages)
 
 
-def load_pipeline_from_path(path: pathlib.Path) -> PipelineLike | None:
-    """Load a Pipeline from a pipeline.py file in a fresh direct-load session."""
+def load_pipeline_from_path(
+    path: pathlib.Path, *, beside_discovered: bool = False, strict: bool = False
+) -> PipelineLike | None:
+    """Load a Pipeline from a pipeline.py file.
+
+    The load starts a fresh direct-load session, which ends the session the last discovery
+    left: that session's modules leave ``sys.modules``, so an object a stage of its pipeline
+    sends by reference (an ``lru_cache`` function) can no longer be pickled for a worker.
+
+    ``beside_discovered`` loads into that session instead, when the session is for the same
+    import root, so one command can run the stages of both pipelines (``pivot repro
+    <dir>/pipeline.py``). A file the session already imported is not imported again: its
+    pipeline is the one the session built. Another file imports beside it and shares its
+    modules. A load that fails, in its import or in ``_require_project_state``, leaves the
+    session's modules as they were.
+
+    ``strict`` raises what the load raised, a ``sys.exit()`` in the file included, as a
+    ``DiscoveryError``, instead of logging it and returning None, so a caller that names the
+    file (a CLI target, a watch reload) can report why it failed and keep running.
+    """
     if path.name != PIPELINE_PY_NAME:
         logger.debug(f"Unknown pipeline file type: {path}")
         return None
@@ -1143,23 +1161,47 @@ def load_pipeline_from_path(path: pathlib.Path) -> PipelineLike | None:
     import_root = (
         project_root if resolved_path.is_relative_to(project_root) else resolved_path.parent
     )
-    session = _start_import_session(import_root, selected_from=pathlib.Path.cwd().resolve())
+    session = _import_session
+    if beside_discovered and session is not None and session.root == import_root:
+        joined = True
+        session.path_hook = _install_path_hook(import_root)
+    else:
+        joined = False
+        session = _start_import_session(import_root, selected_from=pathlib.Path.cwd().resolve())
+    owned_before = set(session.owned_modules)
+    displaced_before = set(session.displaced_modules)
+    pickle_by_value_before = set(session.pickle_by_value_modules)
     loaded = False
     try:
         try:
             pipeline = _load_pipeline_from_module(resolved_path, session)
         except DiscoveryError as e:
+            if strict:
+                raise
             logger.warning(f"Pipeline discovery issue in {path}: {e}")
             pipeline = None
+        except SystemExit as e:
+            if strict:
+                raise DiscoveryError(f"Pipeline {path} called sys.exit({e.code})") from e
+            raise
         except Exception as e:
+            if strict:
+                raise DiscoveryError(f"Failed to load {path}: {e}") from e
             logger.debug(f"Failed to load pipeline from {path}: {e}")
             pipeline = None
         if pipeline is not None:
-            _require_project_state(pipeline, project_root)
+            try:
+                _require_project_state(pipeline, project_root)
+            except BaseException:
+                if joined:
+                    _rollback_import_attempt(
+                        session, owned_before, displaced_before, pickle_by_value_before
+                    )
+                raise
         loaded = pipeline is not None
         return pipeline
     finally:
-        if loaded:
+        if loaded or joined:
             _remove_import_hooks(session)
         else:
             _close_import_session(session)

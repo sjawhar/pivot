@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import click
 
-from pivot import discovery, exceptions, metrics
+from pivot import discovery, exceptions, hooks, metrics
 from pivot.cli import errors
 
 logger = logging.getLogger(__name__)
@@ -183,6 +183,7 @@ def store_pipeline_in_context(pipeline: PipelineLike) -> None:
         ctx.obj = {}
     # TypedDict is a dict, so we can add extra keys
     ctx.obj[PIPELINE_CONTEXT_KEY] = pipeline  # type: ignore[literal-required]
+    hooks.after_load(pipeline)
 
 
 def get_pipeline_from_context() -> PipelineLike | None:

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import hashlib
 import json
+import re
 import uuid
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
@@ -20,7 +22,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from pivot.types import ArtifactIdentity, ArtifactRef
 
@@ -178,6 +180,11 @@ def run_cache_entry_error(row: object) -> str | None:
     return None
 
 
+# A run ID ``generate_run_id`` makes: the UTC time it was made, then 8 hex digits. IDs of this
+# form sort by that time.
+_RUN_ID = re.compile(r"([0-9]{8}_[0-9]{6})_[0-9a-f]{8}")
+
+
 def generate_run_id() -> str:
     """Generate unique run ID: YYYYMMDD_HHMMSS_<uuid8>."""
     timestamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
@@ -185,9 +192,36 @@ def generate_run_id() -> str:
     return f"{timestamp}_{short_uuid}"
 
 
+def run_id_time(run_id: str) -> str | None:
+    """The UTC time (``YYYYMMDD_HHMMSS``) a ``generate_run_id`` ID carries; None for any other."""
+    match = _RUN_ID.fullmatch(run_id)
+    return match[1] if match else None
+
+
+def run_cache_keeps(kept_run_ids: frozenset[str]) -> Callable[[str], bool]:
+    """Whether a prune of run history that keeps the runs ``kept_run_ids`` keeps a run-cache row,
+    by the run ID the row is filed under: a row no run filed (``__`` prefix, as an old database's
+    ``__committed__``), a kept run's row, or a row whose run ID carries a time (``run_id_time``)
+    no older than the oldest kept run's. `pivot commit`, and a run still going in another
+    process, file rows under the ID of no recorded run; the age rule keeps each such row as long
+    as the rows of runs of its age. ``StateDB.prune_run_cache`` deletes the other rows, and the
+    plan of ``pivot gc`` counts them as deleted (``storage.gc._run_cache_keys``). The IDs are a
+    frozenset, as the rule reads their oldest time once."""
+    oldest_time = min(filter(None, map(run_id_time, kept_run_ids)), default=None)
+    return functools.partial(_run_cache_row_kept, kept_run_ids, oldest_time)
+
+
+def _run_cache_row_kept(kept_run_ids: frozenset[str], oldest_time: str | None, run_id: str) -> bool:
+    """``run_cache_keeps``'s rule, given the oldest time of the kept runs' IDs."""
+    if run_id.startswith("__") or run_id in kept_run_ids:
+        return True
+    time = run_id_time(run_id)
+    return time is not None and oldest_time is not None and time >= oldest_time
+
+
 # The run id of a run-cache row restored from the remote. No run has it; no prune of run history
-# drops a row whose run id starts with ``__`` (``StateDB.prune_run_cache``), and ``pivot gc``
-# keeps such a row's objects (``gc._run_cache_keys``).
+# drops a row whose run id starts with ``__`` (``run_cache_keeps``), and ``pivot gc`` keeps such a
+# row's objects (``gc._run_cache_keys``).
 REMOTE_RUN_ID = "__remote__"
 
 

@@ -235,7 +235,7 @@ def _include_both(
 def test_include_keeps_one_stage_whose_definition_was_imported_twice(
     tmp_path: pathlib.Path,
 ) -> None:
-    """`pivot repro path/pipeline.py` imports a discovered file again: new objects, one stage."""
+    """Two direct loads of one file (`load_pipeline_from_path`): new objects, one stage."""
     first, again = _train_info(), _train_info()
     assert first["func"] is not again["func"]
     assert first["params"] != again["params"], "pydantic == needs one class object"
@@ -265,6 +265,42 @@ def test_include_keeps_one_stage_whose_params_encode_alike(
     assert first.model_dump(mode="json") != again.model_dump(mode="json")
 
     combined = _include_both(tmp_path, _train_info(params=first), _train_info(params=again))
+
+    assert combined.list_stages() == ["same/train"]
+
+
+def _nan_default() -> Callable[..., float]:
+    """A new function on every call, whose default is a new NaN, as a re-import makes."""
+    nan = float("nan")
+
+    def drop_low(ceiling: float = nan) -> float:
+        return ceiling
+
+    return drop_low
+
+
+def _nan_closure_cell() -> Callable[..., float]:
+    """A new function on every call, closing over a new NaN, as a re-import makes."""
+    threshold = float("nan")
+
+    def drop_low() -> float:
+        return threshold
+
+    return drop_low
+
+
+@pytest.mark.parametrize("make", [_nan_default, _nan_closure_cell], ids=["default", "closure-cell"])
+def test_include_keeps_one_stage_whose_function_binds_a_new_nan(
+    tmp_path: pathlib.Path, make: Callable[[], Callable[..., float]]
+) -> None:
+    """nan != nan, so closure values and defaults compare by their canonical JSON text."""
+    first, again = make(), make()
+
+    combined = _include_both(
+        tmp_path,
+        _make_stage_info("same/train", func=first),
+        _make_stage_info("same/train", func=again),
+    )
 
     assert combined.list_stages() == ["same/train"]
 

@@ -19,8 +19,8 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 | `inode:` | `(st_dev, st_ino)` → the `hash:` key of one path with that identity; served only after the stat and the recorded path's device, inode and change time match |
 | `gen:` | artifact identity (`stage` or `stage:key`) → output generation counter |
 | `dep:` | `stage:dep_identity` → the dependency's generation when the stage ran; a file of a directory output records its directory's identity |
-| `runcache:` | `stage:input_hash` → the run's output hashes (`run_history.RunCacheEntry`); a row restored from the remote's run cache has the run id `__remote__` |
-| `run:` | run id → run history manifest |
+| `runcache:` | `stage:input_hash` → the run's output hashes (`run_history.RunCacheEntry`), filed under the run's ID (`pivot commit`: a new ID of no recorded run; a row restored from the remote's run cache: `__remote__`) |
+| `run:` | run id → run history manifest; `StateDB.prune_runs` keeps the newest `core.run_history_retention` runs, and the `runcache:` rows `run_history.run_cache_keeps` keeps: a row no run filed (`__` prefix), a kept run's, or one whose ID carries a time no older than the oldest kept run's |
 | `sm:` | fingerprint manifest cache (stage manifests and source maps); best-effort, never needed for correctness |
 | `fp:` | AST fingerprint and hash cache |
 | `remote:` | `remote_name:hash` → present when the remote is known to hold the object |
@@ -42,12 +42,12 @@ own and drops only a malformed one. Only a written lock removes the record
 (`DeferredWrites.clear_no_commit_record`).
 
 A `runcache:` row's run id names the run that filed it, and pruning run history drops the rows
-of the runs it drops (`StateDB.prune_run_cache`). A run id that starts with `__` names no run
-and is never pruned: `__remote__` (`run_history.REMOTE_RUN_ID`) marks a row read from the
-remote, filed by a restore under `pivot repro --remote-run-cache` (also with `--no-commit`) or by
-`pivot pull --remote-run-cache`, so the row outlives the history retention, and `pivot gc` keeps
-the objects it names (`gc._run_cache_keys`). The remote's own rows
-(`<prefix>/ac/<stage>/<run key>.json`) are in
+`run_history.run_cache_keeps` does not keep (`StateDB.prune_run_cache`). A run id that starts
+with `__` names no run and is never pruned: `__remote__` (`run_history.REMOTE_RUN_ID`) marks a
+row read from the remote, filed by a restore under `pivot repro --remote-run-cache` (also with
+`--no-commit`) or by `pivot pull --remote-run-cache`, so the row outlives the history retention,
+and `pivot gc` keeps the objects it names (`gc._run_cache_keys`). The remote's own rows
+(`<prefix>ac/<stage>/<run key>.json`) are in
 [Remote Storage](../guides/remote-storage.md#sharing-run-cache-rows).
 
 A write waits for `StateDB._write_transaction` up to the StateDB's `write_timeout` (30 s by
@@ -68,7 +68,11 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
   (`cache.deferred_file_hash_entries`). In a normal run they share the run's own transaction with
   the stage's generations; under `--no-commit` the coordinator saves them best-effort.
 - Every `hash:` write also writes the `inode:` entries, after the hash entries. Which filesystems
-  the identity index trusts is decided in `storage/mounts.py`.
+  the identity index trusts is decided in `storage/mounts.py`, from `/proc/self/mountinfo`. A
+  process reads that table once (`mounts.read_mounts`), not once per StateDB, and again only
+  after its watch on the table (`mounts.mount_generation`) reports a mount or an unmount. A
+  superblock reconfiguration through `fsconfig(2)` (`FSCONFIG_CMD_RECONFIGURE`) is not a mount
+  event, so the process's table can miss it; the one input it can change is tmpfs `inode64`.
 - The `hash:` cache holds one content hash per file, shared by filtered and whole directory
   walks; no directory hash is cached by path.
 

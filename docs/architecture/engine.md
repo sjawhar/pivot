@@ -164,7 +164,7 @@ async with Engine(pipeline=pipeline, no_commit=True, on_error=OnError.KEEP_GOING
 | Event | Trigger | Action |
 |-------|---------|--------|
 | `DataArtifactChanged` | File modified | Run affected stages |
-| `CodeOrConfigChanged` | Python/config modified, with the same watch batch's data files | Reload registry, run all |
+| `CodeOrConfigChanged` | Python/config modified, with the same watch batch's data files | Reload registry, run all (a session started with targets runs those) |
 | `RunRequested` | CLI/RPC command | Run specified stages |
 | `CancelRequested` | User interrupt | Stop starting new stages |
 

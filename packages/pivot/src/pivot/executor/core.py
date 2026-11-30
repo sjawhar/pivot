@@ -8,18 +8,20 @@ import multiprocessing as mp
 import multiprocessing.resource_tracker
 import os
 import pathlib
+import pickle
 import signal
 import sys
 import threading
 import types as _stdlib_types
 import typing
 from multiprocessing import managers
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, TypedDict, cast, final, override
 
 import cloudpickle
 import loky
 import loky.backend.resource_tracker
 import loky.reusable_executor
+from cloudpickle import cloudpickle as cloudpickle_module
 
 from pivot import (
     config,
@@ -176,12 +178,13 @@ def _reduce_bound_method(
     loky's pickler replaces cloudpickle's reducer for bound methods with ``getattr(obj, name)``.
     The worker rebuilds each class cloudpickle sends by value (``_sent_by_value``) empty and sets
     its attributes only after its whole dictionary unpickles, and a base sent by value whose
-    dictionary reaches its subclass (an ``__init_subclass__`` registry) is itself still empty
-    then. So a method bound to such a class keeps loky's form only when the first class of its
-    MRO that defines the name is sent by reference, which the worker imports whole, and that
-    class gives this method by the name: a validator a pydantic model's own dictionary binds under
-    a name ``BaseModel`` also defines (``validate``) is not ``BaseModel.validate``. Every other
-    bound method keeps loky's form: pickle finds a Cython function, such as the one behind
+    dictionary reaches its subclass (an ``__init_subclass__`` registry is one way) gets the
+    attributes that reach the subclass only after the worker rebuilds it (``Pickler``). So a
+    method bound to such a class keeps loky's form only when the first class of its MRO that
+    defines the name is sent by reference, which the worker imports whole, and that class gives
+    this method by the name: a validator a pydantic model's own dictionary binds under a name
+    ``BaseModel`` also defines (``validate``) is not ``BaseModel.validate``. Every other bound
+    method keeps loky's form: pickle finds a Cython function, such as the one behind
     ``pd.Timestamp.now``, only through its class.
     """
     owner = method.__self__
@@ -198,6 +201,204 @@ def _reduce_bound_method(
 _JOB_REDUCERS: Final[Mapping[type, typing.Callable[[_stdlib_types.MethodType], object]]] = {
     _stdlib_types.MethodType: _reduce_bound_method,
 }
+
+
+# What a class runs as each subclass is created: ``type.__new__`` calls ``__init_subclass__``, and
+# pydantic's metaclass calls ``__pydantic_init_subclass__``.
+_SUBCLASS_HOOKS: Final = frozenset({"__init_subclass__", "__pydantic_init_subclass__"})
+
+# The state cloudpickle sets on a class it sends by value: its dictionary and its slot state.
+type _ClassState = tuple[dict[str, object], object]
+
+# A state setter of cloudpickle's: it sets a class's state on the class.
+type _SetState = typing.Callable[[type, _ClassState], object]
+
+# The reduce value cloudpickle's pickler gives a class it sends by value (its private
+# ``_dynamic_class_reduce``): ``(make, args, state, None, None, set_state)``, where ``make(*args)``
+# builds the class and ``args`` ends with the class's tracker id and one more value.
+type _ClassReduce = tuple[
+    typing.Callable[..., type], tuple[object, ...], _ClassState, None, None, _SetState
+]
+
+# cloudpickle's record of the classes it sends by value that this process holds, by tracker id
+# (its private ``_DYNAMIC_CLASS_TRACKER_BY_ID``). Read without a fallback: a release without it
+# is refused here, at import, where one would otherwise load registries of empty classes silently.
+try:
+    _TRACKED_CLASSES: Final[Mapping[str, type]] = cloudpickle_module._DYNAMIC_CLASS_TRACKER_BY_ID  # pyright: ignore[reportPrivateUsage] - cloudpickle keeps no public class tracker
+except AttributeError as error:
+    raise ImportError(
+        f"Pivot supports cloudpickle>=3.0,<3.2, and cloudpickle {cloudpickle.__version__} is "
+        + "installed: it has no _DYNAMIC_CLASS_TRACKER_BY_ID, which Pivot's executor reads. "
+        + "Install a supported cloudpickle."
+    ) from error
+
+
+class Pickler(cloudpickle.Pickler):
+    """loky's pickler for each call and its result (``_get_executor`` names this module to
+    ``loky.set_loky_pickler``): cloudpickle's, except for a class cloudpickle sends by value. The
+    worker builds such a class only where it does not hold it yet (``_make_class_once``), and sets
+    its state in two steps where its dictionary reaches a subclass cloudpickle also sends by value
+    (``_class_state_in_two_steps``)."""
+
+    @override
+    def reducer_override(self, obj: object) -> object:
+        reduced = super().reducer_override(obj)
+        if not isinstance(obj, type) or not _is_class_reduce(reduced):
+            return reduced
+        make, args, state, _, _, set_state = reduced
+        steps = _class_state_in_two_steps(obj, state, set_state, self)
+        if steps is None:
+            return _make_class_once, (make, args), state, None, None, set_state
+        return _make_class_once, (make, args), steps, None, None, _keep_class
+
+
+def _is_class_reduce(reduced: object) -> typing.TypeGuard[_ClassReduce]:
+    """Whether ``reduced`` has the form of ``_ClassReduce``."""
+    parts = cast("tuple[object, ...]", reduced) if isinstance(reduced, tuple) else ()
+    if len(parts) != 6 or parts[3] is not None or parts[4] is not None:
+        return False
+    make, args, state, _, _, set_state = parts
+    arguments = cast("tuple[object, ...]", args) if isinstance(args, tuple) else ()
+    halves = cast("tuple[object, ...]", state) if isinstance(state, tuple) else ()
+    return (
+        callable(make)
+        and callable(set_state)
+        and len(arguments) >= 2
+        and isinstance(arguments[-2], str)
+        and len(halves) == 2
+        and isinstance(halves[0], dict)
+    )
+
+
+def _make_class_once(make: typing.Callable[..., type], args: tuple[object, ...]) -> type:
+    """The class ``make(*args)`` gives (``_ClassReduce``), built only where this process does not
+    hold it yet.
+
+    ``make`` builds a new, empty class through its metaclass, and only then returns the class this
+    process holds under the tracker id in ``args``, if it holds one. The bases' hooks
+    (``_SUBCLASS_HOOKS``) run on the empty class: a registry, or a class variable a hook sets,
+    kept it in place of the class the worker uses, and a hook that reads what a subclass's body or
+    class statement sets failed the worker with ``BrokenProcessPool``. A warm worker unpickles each
+    class again with each call, and pickle runs ``make`` a second time for a class that its own
+    base's state reaches while that class is still being pickled. The first build of a class still
+    runs its bases' hooks on the empty class, as cloudpickle does."""
+    held = _TRACKED_CLASSES.get(cast("str", args[-2]))
+    return make(*args) if held is None else held
+
+
+def _class_state_in_two_steps(
+    cls: type, state: _ClassState, set_state: _SetState, pickler: pickle.Pickler
+) -> _ClassStateInTwoSteps | None:
+    """``state``, cloudpickle's state of ``cls``, in two steps where its dictionary reaches a
+    subclass cloudpickle also sends by value: first every attribute that reaches none, then the
+    attributes that reach one, with ``cls``'s ``_SUBCLASS_HOOKS``; None where it reaches none.
+
+    The worker builds a class cloudpickle sends by value as an empty class through its metaclass,
+    and sets the class's whole dictionary only after it unpickles all of it. A subclass that
+    dictionary reaches (an ``__init_subclass__`` registry, a classmethod that names it, a class
+    variable that holds it) is built while the class is still empty, and pydantic's metaclass
+    reads the bases of the class it builds: a validator of a middle class for a field the base
+    declares, or the base's own validator, which a subclass of a subclass inherits, fails the
+    worker with ``BrokenProcessPool``. Set in two steps, the class lacks only the attributes that
+    reach its subclasses while the worker builds them, and its hooks come with those attributes,
+    so they do not run on the subclasses it builds empty.
+    """
+    subclasses = {id(subclass) for subclass in type.__subclasses__(cls)}
+    if not subclasses:
+        return None
+    class_dict, slot_state = state
+    probe = _SubclassProbe(cls, subclasses, pickler)
+    reaching = {name for name, value in class_dict.items() if probe.reaches(value)}
+    if not reaching:
+        return None
+    later = {
+        name: value
+        for name, value in class_dict.items()
+        if name in reaching or name in _SUBCLASS_HOOKS
+    }
+    first = {name: value for name, value in class_dict.items() if name not in later}
+    return _ClassStateInTwoSteps(set_state, cls, (first, slot_state), (later, {}))
+
+
+class _SubclassReachedError(Exception):
+    """``_SubclassProbe`` would pickle one of the subclasses it looks for."""
+
+
+@final
+class _SubclassProbe(cloudpickle.Pickler):
+    """A pickler that writes nothing and tells whether pickling a value from ``cls``'s state would
+    pickle a direct subclass of ``cls`` (by ``id`` in ``subclasses``) that cloudpickle sends by
+    value (``_sent_by_value``). A deeper one sent by value reaches a direct one through its bases.
+    It pickles with the dispatch table of ``pickler``, which it probes for, and does not pickle the
+    classes of ``cls``'s MRO, which that pickler's stream holds before ``cls``'s state. It keeps its
+    memo across the values it found reaching no such subclass, so within one class's state each
+    object is pickled once; an object that several classes' states hold is pickled once per class
+    (``executor/AGENTS.md`` gives the measured worst case)."""
+
+    def __init__(self, cls: type, subclasses: set[int], pickler: pickle.Pickler) -> None:
+        # The C pickler reads its dispatch table as it is initialized, not later.
+        self.dispatch_table = pickler.dispatch_table
+        super().__init__(_Discarded(), protocol=pickle.HIGHEST_PROTOCOL)
+        self._in_stream = {id(base) for base in cls.__mro__}
+        self._subclasses = subclasses
+
+    def reaches(self, value: object) -> bool:
+        """Whether pickling ``value`` would pickle one of the subclasses."""
+        try:
+            self.dump(value)
+        except _SubclassReachedError:
+            # The memo may hold a container the raise left half pickled.
+            self.clear_memo()
+            return True
+        return False
+
+    @override
+    def reducer_override(self, obj: object) -> object:
+        if isinstance(obj, type):
+            if id(obj) in self._subclasses and _sent_by_value(obj):
+                raise _SubclassReachedError
+            if id(obj) in self._in_stream:
+                return str, ()
+        return super().reducer_override(obj)
+
+
+@final
+class _ClassStateInTwoSteps:
+    """The state of a class cloudpickle sends by value, which the worker sets in two steps:
+    ``first`` as soon as it unpickles it, then ``then``, once it has unpickled ``then`` and so
+    built the subclasses ``then`` reaches."""
+
+    def __init__(
+        self, set_state: _SetState, cls: type, first: _ClassState, then: _ClassState
+    ) -> None:
+        self._set_state = set_state
+        self._cls = cls
+        self._first = first
+        self._then = then
+
+    @override
+    def __reduce__(self) -> tuple[object, ...]:
+        return (
+            _set_first_step,
+            (self._set_state, self._cls, self._first),
+            self._then,
+            None,
+            None,
+            self._set_state,
+        )
+
+
+def _set_first_step(set_state: _SetState, cls: type, state: _ClassState) -> type:
+    """Set the first step of ``cls``'s state in the worker; ``set_state`` then sets the second
+    (``_ClassStateInTwoSteps``)."""
+    set_state(cls, state)
+    return cls
+
+
+def _keep_class(cls: type, _steps: object) -> type:
+    """The state setter of a class whose state ``_ClassStateInTwoSteps`` has set: pickle calls a
+    state setter whenever a reduce value carries a state."""
+    return cls
 
 
 def _requested_reusable_executor_kwargs(
@@ -261,10 +462,12 @@ def _get_executor(
     Every worker starts with ``_init_worker``. While a discovery's import session lasts, it
     also imports user code as that discovery did (``discovery.install_user_code_loader``), so a
     worker never runs an edited module's previous code; loky replaces a live pool whose
-    initializer arguments differ.
+    initializer arguments differ. loky pickles each call and result with ``Pickler``: its
+    pickler is process-wide, and each call carries its name to the worker.
     """
     _ensure_deterministic_environment()
     _ensure_cleanup_registered()
+    loky.set_loky_pickler(__name__)
     root = discovery.import_session_root()
     requested_kwargs = _requested_reusable_executor_kwargs(idle_timeout_s, root)
     return loky.get_reusable_executor(

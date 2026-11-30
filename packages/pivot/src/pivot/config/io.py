@@ -228,6 +228,21 @@ def clear_config_cache() -> None:
     state_dir_mod.clear_state_dir_cache()
 
 
+@contextlib.contextmanager
+def project_bound(root: pathlib.Path) -> Generator[None]:
+    """Read the project at ``root`` inside the block: its root (``project.bound_root``) and its
+    merged configuration, whatever this process read before. The root and the merged
+    configuration read before come back when the block ends, however it ends."""
+    global _merged_config_cache
+    previous = _merged_config_cache
+    with project.bound_root(root):
+        _merged_config_cache = None
+        try:
+            yield
+        finally:
+            _merged_config_cache = previous
+
+
 def get_config_value(key: str) -> tuple[Any, models.ConfigSource]:
     """Get value for dotted key, returns (value, source).
 
