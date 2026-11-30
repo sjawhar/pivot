@@ -276,11 +276,17 @@ def _walk_unlocked(
     if not unlocked:
         return _Unlocked([], walked or status_mod.no_walk(), {})
     graph = engine_graph.build_graph(all_stages)
-    order = engine_graph.get_execution_order(
-        engine_graph.get_stage_dag(graph), unlocked, single_stage=False
-    )
+    stage_dag = engine_graph.get_stage_dag(graph)
+    order = engine_graph.get_execution_order(stage_dag, unlocked, single_stage=False)
     result = status_mod.walk_run_cache(
-        order, all_stages, pipeline, remote, force=False, allow_missing=False, known=walked
+        order,
+        all_stages,
+        pipeline,
+        remote,
+        stage_dag=stage_dag,
+        force=False,
+        allow_missing=False,
+        known=walked,
     )
     for miss in result.misses.values():
         if miss.kind == "unreachable":
@@ -408,11 +414,11 @@ def _checked_out_targets(targets: tuple[str, ...], unlocked: list[str]) -> tuple
         return targets
     all_stages = cli_helpers.get_all_stages()
     left_out = set(unlocked)
+    stages = transfer.target_row_stages(list(targets), all_stages)
     return tuple(
         target
-        for target in targets
-        if not (stages := transfer.row_stages([target], all_stages))
-        or not left_out.issuperset(stages)
+        for target, stage in zip(targets, stages, strict=True)
+        if stage is None or stage not in left_out
     )
 
 

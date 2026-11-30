@@ -129,7 +129,7 @@ async def test_run_cache_key_accepts_only_64_lower_hex(
 ) -> None:
     """A row's key ends in the whole run key: 64 lower-case hex characters are accepted; 63, 65
     or upper case are refused with ``ValueError`` by ``keys.run_cache_key``, and each backend's
-    three row calls refuse such a key the same way before they send any request."""
+    four row calls refuse such a key the same way before they send any request."""
     if accepted:
         assert keys.run_cache_key("cache/", "train", run_key) == f"cache/ac/train/{run_key}.json"
         return
@@ -151,6 +151,8 @@ async def test_run_cache_key_accepts_only_64_lower_hex(
             await remote.put_run_cache_entry("train", run_key, b"{}")
         with pytest.raises(ValueError):
             await remote.get_run_cache_entry("train", run_key)
+        with pytest.raises(ValueError):
+            await remote.get_run_cache_body("train", run_key)
         with pytest.raises(ValueError):
             await remote.replace_run_cache_entry("train", run_key, b"{}", "1")
 

@@ -94,7 +94,43 @@ def stages_dir(
     return lock.get_stages_dir(registry.get_stage_state_dir(stage_info, default_state_dir))
 
 
+type ReadListings = dict[
+    tuple[pathlib.Path | None, str],
+    listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError,
+]
+"""Each directory listing read (``listing.read``), by its committed listing file and its
+directory hash: the listing, or why it could not be read (``listed_file_hashes``)."""
+
+
 def producer_output_hashes(
+    locks: Mapping[str, LockData | None],
+    deps: Iterable[types.ArtifactRef],
+    stages_dirs: Mapping[str, pathlib.Path],
+    cache_dir: pathlib.Path | None,
+    unreadable: dict[ArtifactIdentity, str] | None = None,
+) -> dict[ArtifactIdentity, HashInfo]:
+    """Merge the locked output hashes of already-read producer locks (by stage name)
+    (``merged_output_hashes``), with the hash of each dependency in ``deps`` on one file of a
+    directory output (``listed_file_hashes``)."""
+    hashes = merged_output_hashes(locks.values())
+    hashes.update(listed_file_hashes(hashes, locks, deps, stages_dirs, cache_dir, unreadable))
+    return hashes
+
+
+def merged_output_hashes(
+    locks: Iterable[LockData | None],
+) -> dict[ArtifactIdentity, HashInfo]:
+    """The output hashes of each of ``locks`` (None: a stage that has not run), merged: each
+    identity names its own stage, so no two locks hold one."""
+    hashes = dict[ArtifactIdentity, HashInfo]()
+    for lock_data in locks:
+        if lock_data is not None:
+            hashes.update(lock_data["output_hashes"])
+    return hashes
+
+
+def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can come from
+    outputs: Mapping[ArtifactIdentity, HashInfo],
     locks: Mapping[str, LockData | None],
     deps: Iterable[types.ArtifactRef],
     stages_dirs: Mapping[str, pathlib.Path],
@@ -102,49 +138,76 @@ def producer_output_hashes(
     unreadable: dict[ArtifactIdentity, str] | None = None,
     *,
     fetched: Mapping[str, listing.DirListing] | None = None,
+    read: ReadListings | None = None,
 ) -> dict[ArtifactIdentity, HashInfo]:
-    """Merge the locked output hashes of already-read producer locks (by stage name).
+    """The hash of each dependency in ``deps`` on one file of a directory output, by the
+    directory's record in ``outputs`` (its producer's lock in ``locks``, merged by
+    ``merged_output_hashes``).
 
-    A dependency in ``deps`` on one file of a directory output finds that file's hash in the
-    directory's listing: its producer's committed listing file (in ``stages_dirs``), else the
-    cache's object, else ``fetched``, which holds listings read from the remote, by directory
-    hash, already checked against their records (``status.walk_run_cache``'s). A listing is read
-    only for such a dependency, once per directory, so a fresh clone needs no pull. A directory
-    whose listing none holds, or whose committed listing cannot be used (``listing.read``),
-    leaves its files to be hashed on disk; for the latter, ``unreadable`` receives why, naming
-    the file, by each file dependency on it: it is the consumer's problem, not every stage's.
+    The file's hash is in the directory's listing: its producer's committed listing file (in
+    ``stages_dirs``), else the cache's object, else ``fetched``, which holds listings read from
+    the remote, by directory hash, already checked against their records
+    (``status.walk_run_cache``'s). A listing is read only for such a dependency, once per
+    directory, so a fresh clone needs no pull; ``read``, when given, keeps each listing read, so
+    a caller that asks for many stages reads each one once. A directory whose listing none holds,
+    or whose committed listing cannot be used (``listing.read``), leaves its files to be hashed
+    on disk; for the latter, ``unreadable`` receives why, naming the file, by each file dependency
+    on it: it is the consumer's problem, not every stage's.
     """
     hashes = dict[ArtifactIdentity, HashInfo]()
-    for lock_data in locks.values():
-        if lock_data is not None:
-            hashes.update(lock_data["output_hashes"])
     wanted = dict[ArtifactIdentity, set[ArtifactIdentity]]()
     for ref in deps:
         if ref.directory is not None:
             wanted.setdefault(ref.directory, set[ArtifactIdentity]()).add(ref.identity)
     for directory, files in wanted.items():
-        record = hashes.get(directory)
+        record = outputs.get(directory)
         if record is None or not types.is_dir_hash(record) or directory.producer not in stages_dirs:
             continue
         committed = listing.output_listing_path(stages_dirs[directory.producer], directory)
         producer_lock = locks.get(directory.producer)
-        if producer_lock is not None:
-            committed = lock.committed_listing(producer_lock, committed)
-        try:
-            members = listing.read(committed, record, cache_dir)
-        except exceptions.ListingMissingError:
+        members = _read_listing(
+            committed
+            if producer_lock is None
+            else lock.committed_listing(producer_lock, committed),
+            record,
+            cache_dir,
+            read,
+        )
+        if isinstance(members, exceptions.ListingMissingError):
             if fetched is None or record["hash"] not in fetched:
                 continue
             members = fetched[record["hash"]]
-        except exceptions.CorruptListingError as e:
+        elif isinstance(members, exceptions.CorruptListingError):
             if unreadable is not None:
-                unreadable.update(dict.fromkeys(files, str(e)))
+                unreadable.update(dict.fromkeys(files, str(members)))
             continue
         for entry in members["files"]:
             file_identity = types.directory_file_identity(directory, entry["relpath"])
             if file_identity in files:
                 hashes[file_identity] = types.FileHash(hash=entry["hash"])
     return hashes
+
+
+def _read_listing(
+    committed: pathlib.Path | None,
+    record: types.DirHash,
+    cache_dir: pathlib.Path | None,
+    read: ReadListings | None,
+) -> listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError:
+    """The listing ``record`` names (``listing.read``), or why it cannot be read; the one in
+    ``read`` when it holds it, else read and kept there."""
+    key = (committed, record["hash"])
+    if read is not None and key in read:
+        return read[key]
+    try:
+        members: (
+            listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError
+        ) = listing.read(committed, record, cache_dir)
+    except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
+        members = e
+    if read is not None:
+        read[key] = members
+    return members
 
 
 def _to_identity_keyed(str_hashes: dict[str, HashInfo]) -> dict[ArtifactIdentity, HashInfo]:

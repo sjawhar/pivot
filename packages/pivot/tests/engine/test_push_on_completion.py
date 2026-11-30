@@ -1,5 +1,6 @@
 """`pivot repro --push`: the run's coordinator (``Engine``) pushes each stage it finishes, the rows
-of Table B that an engine run shows (B16-B18, B45, B49) of BET-1792's plan.
+of Table B that an engine run shows (B16-B18, B45, B49) of BET-1792's plan, and the bound on the
+requests its pushes make at once.
 
 Each test runs `pivot repro` in this process (``CliRunner``) on the chain project of
 ``test_shared_run_cache`` (p/first -> p/second -> p/third, each stage function adding its name to
@@ -18,7 +19,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import cli, exceptions
-from pivot.remote import protocol, storage
+from pivot.remote import protocol, run_cache, storage
 from tests import conftest
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
@@ -227,3 +228,69 @@ def test_repro_push_to_an_unreachable_remote_names_each_failed_push(
     assert result.stderr.splitlines()[-3:] == expected
     for text in restores._CLIENT_TEXTS:
         assert text not in result.output, text
+
+
+def test_repro_push_keeps_its_requests_at_once_within_remote_jobs(
+    remote: _Remote,
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+) -> None:
+    """With ``remote.jobs`` 4, the chain ran before without pushing, so `pivot repro --push` skips
+    each stage on its lock in quick succession and pushes each: two stages at once, each asking
+    the backend for 2 requests at once (``run_cache.push_slots``), so no more than 4 requests are
+    ever in flight, not 4 stages of 4 requests each."""
+    log = tmp_path / "stage-runs.log"
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        restores._chain_project(root, log, remote.url, jobs=4)
+        _ok(runner.invoke(cli.cli, ["repro"]))
+        load = restores._track_load(mocker, remote, "put_run_cache_entry")
+        calls = restores._record(mocker, remote)
+        result = _ok(runner.invoke(cli.cli, ["repro", "--push"]))
+
+    assert shared._ran(log) == list(_CHAIN), "the second run ran no stage"
+    assert result.stdout.splitlines()[-1] == shared.pushed_line(_REMOTE, created=3)
+    assert load.peak_held == 2, "two stages' rows were written at once"
+    assert load.peak <= 4
+    assert {call.arguments["concurrency"] for call in calls if "concurrency" in call.arguments} == {
+        2
+    }, "each stage's push asks for 2 requests at once"
+
+
+def test_push_slots_share_remote_jobs() -> None:
+    """``run_cache.push_slots`` gives the stage pushes at once and the requests at once of each:
+    their product never exceeds ``remote.jobs`` and falls short of it by less than its square
+    root, each at least 1."""
+    for jobs in range(1, 401):
+        slots = run_cache.push_slots(jobs)
+        assert min(slots) >= 1, (jobs, slots)
+        assert jobs - jobs**0.5 < slots.stages * slots.jobs <= jobs, (jobs, slots)
+    assert run_cache.push_slots(20) == run_cache.PushSlots(4, 5), "remote.jobs' default"
+
+
+def test_push_sends_rows_of_two_stages_at_once_within_remote_jobs(
+    remote: _Remote,
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+) -> None:
+    """A clone ran the chain, with ``remote.jobs`` 4. `pivot push --remote-run-cache` sends the
+    objects (4 requests at once), then the three stages' rows, two stages at once, each asking
+    the backend for 2 requests at once (``run_cache.push_slots``): never more than 4 requests in
+    flight. The row line counts the three rows created."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        restores._chain_project(root, tmp_path / "stage-runs.log", remote.url, jobs=4)
+        _ok(runner.invoke(cli.cli, ["repro"]))
+        load = restores._track_load(mocker, remote, "put_run_cache_entry")
+        calls = restores._record(mocker, remote)
+        result = _ok(runner.invoke(cli.cli, ["push", "--remote-run-cache"]))
+
+    assert load.peak_held == 2, "two stages' rows were written at once"
+    assert load.peak <= 4
+    assert [call.arguments["concurrency"] for call in calls if call.method == "bulk_exists"] == [
+        4,
+        2,
+        2,
+        2,
+    ], "the objects' check, then each stage's"
+    assert result.stdout.splitlines()[-1] == shared.rows_line(_REMOTE, created=3)

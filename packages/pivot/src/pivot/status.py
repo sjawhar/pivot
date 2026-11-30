@@ -285,6 +285,7 @@ def _explanations_for(  # noqa: PLR0913 - the walk's options beside the explanat
     assume_restored: Mapping[str, Collection[ArtifactIdentity]] | None = None,
     remote: run_cache.RemoteRef | None = None,
     walked: WalkResult | None = None,
+    stage_dag: nx.DiGraph[str] | None = None,
 ) -> dict[str, StageExplanation]:
     """Each stage of ``execution_order``'s own explanation, before its upstream is counted
     (``_compute_explanations_with_upstream``): ``known``'s where it holds one, computed with the
@@ -295,15 +296,21 @@ def _explanations_for(  # noqa: PLR0913 - the walk's options beside the explanat
     as ``_get_explanations_in_parallel`` takes it.
 
     With ``remote`` (``--remote-run-cache``), the walk of the run-cache tiers decides them
-    instead (``walk_run_cache``), taking ``walked`` (``expand_current_walked``'s) as known, and
-    ``known`` is None."""
+    instead (``walk_run_cache``, on ``stage_dag``, the stage graph the order comes from), taking
+    ``walked`` (``expand_current_walked``'s) as known, and ``known`` is None. A ``walked`` that
+    already decided every stage of the order gives its explanations, with no walk: the walk
+    would keep each one."""
     if remote is not None:
         assert known is None, "the walk takes what it knows as `walked`"
+        if walked is not None and walked.explanations.keys() >= set(execution_order):
+            return {name: walked.explanations[name] for name in execution_order}
+        assert stage_dag is not None, "the walk takes the stage graph the order comes from"
         result = walk_run_cache(
             execution_order,
             all_stages,
             pipeline,
             remote,
+            stage_dag=stage_dag,
             force=force,
             allow_missing=allow_missing,
             known=walked,
@@ -386,6 +393,12 @@ class _Walk:
     overrides: parameters.ParamsOverrides | None
     default_state_dir: pathlib.Path
     locks: dict[str, LockData | None]
+    # The output hashes of ``locks``, merged (``explain.merged_output_hashes``)
+    lock_outputs: dict[ArtifactIdentity, HashInfo]
+    # ``locks``, each stage a row resolved holding the lock a restore of it writes
+    # (``WalkResult.restored_locks``), and their output hashes, merged; kept as stages resolve
+    producer_locks: dict[str, LockData | None]
+    producer_outputs: dict[ArtifactIdentity, HashInfo]
     stages_dirs: dict[str, pathlib.Path]
     force: bool
     allow_missing: bool
@@ -396,6 +409,8 @@ class _Walk:
     result: WalkResult
     stale: set[str]
     entries: list[tuple[pathlib.Path, list[FileHashEntry]]]
+    # Each directory listing the walk read, once (``explain.listed_file_hashes``)
+    read_listings: explain.ReadListings
     storage: protocol.RemoteStorage | None = None
 
     def decide(self, stage_name: str) -> None:
@@ -471,8 +486,8 @@ class _Walk:
                 info,
                 state_dir,
                 entries,
-                explain.producer_output_hashes(
-                    self.locks, deps.values(), self.stages_dirs, self.store.cache_dir, unreadable
+                self._producer_hashes(
+                    deps.values(), self.lock_outputs, self.locks, unreadable, fetched=None
                 ),
                 unreadable,
             )
@@ -480,16 +495,14 @@ class _Walk:
         outs = list(info["outs"])
         # Each stage the walk called cached gives its output hashes: its lock's, or the lock a
         # restore from its row writes, whose directories' listings the remote's may hold alone
-        producer_hashes = explain.producer_output_hashes(
-            {**self.locks, **self.result.restored_locks},
+        producer_hashes = self._producer_hashes(
             deps.values(),
-            self.stages_dirs,
-            self.store.cache_dir,
+            self.producer_outputs,
+            self.producer_locks,
             unreadable,
             fetched=self.result.listings,
         )
         hashed_dirs = dict[str, listing.HashedDirectory]()
-        dep_entries = list[FileHashEntry]()
         with state_mod.open_readonly(state_dir, create=False) as state_db:
             hashed = explain.dependency_hashes(
                 deps,
@@ -500,28 +513,20 @@ class _Walk:
                 allow_missing=self.allow_missing,
                 tracked_files=self.tracked_files,
                 tracked_trie=self.tracked_trie,
-                file_hash_entries=dep_entries,
+                file_hash_entries=entries,
                 hashed_dirs=hashed_dirs,
             )
-        # With every dependency hashed, the explanation reads none again; else it names those
-        # it cannot hash, as it does without the walk
-        complete = not hashed.missing and not hashed.unreadable
-        if complete:
-            entries.extend(dep_entries)
+        # The explanation hashes no dependency again: it hashes only those this could not, and
+        # names them as it does without the walk
         explanation = self._explanation(
-            stage_name,
-            info,
-            state_dir,
-            entries,
-            hashed.hashes if complete else producer_hashes,
-            unreadable,
+            stage_name, info, state_dir, entries, hashed.hashes, unreadable
         )
         if not explanation["will_run"]:
             assert lock_data is not None, "only a lock makes a stage current on its own"
             self.result.outputs[stage_name] = lock_data["output_hashes"]
             explanation["source"] = "local"
             return explanation
-        if not complete:
+        if hashed.missing or hashed.unreadable:
             return explanation
         try:
             params = parameters.get_effective_params(info["params"], stage_name, self.overrides)
@@ -569,6 +574,12 @@ class _Walk:
             return missed
         self.result.outputs[stage_name] = taken.lock_data["output_hashes"]
         self.result.restored_locks[stage_name] = taken.lock_data
+        replaced = self.producer_locks.get(stage_name)
+        if replaced is not None:
+            for identity in replaced["output_hashes"]:
+                self.producer_outputs.pop(identity, None)
+        self.producer_locks[stage_name] = taken.lock_data
+        self.producer_outputs.update(taken.lock_data["output_hashes"])
         self.result.listings.update(listings)
         self.result.run_keys[stage_name] = taken.run_key
         if taken.hit is not None:
@@ -585,6 +596,37 @@ class _Walk:
             upstream_stale=[],
             source=taken.source,
         )
+
+    def _producer_hashes(
+        self,
+        deps: Iterable[ArtifactRef],
+        outputs: Mapping[ArtifactIdentity, HashInfo],
+        locks: Mapping[str, LockData | None],
+        unreadable: dict[ArtifactIdentity, str],
+        *,
+        fetched: Mapping[str, listing.DirListing] | None,
+    ) -> dict[ArtifactIdentity, HashInfo]:
+        """What ``explain.producer_output_hashes`` gives a stage whose dependencies are
+        ``deps``, for the producers' ``locks`` whose output hashes ``outputs`` holds merged: the
+        hash of each dependency ``outputs`` holds, then of each file of a directory output, from
+        its listing (``explain.listed_file_hashes``, with ``fetched``), each listing read once in
+        the walk. Only the stage's own dependencies are looked up, so no stage copies every
+        output."""
+        refs = list(deps)
+        hashes = {ref.identity: outputs[ref.identity] for ref in refs if ref.identity in outputs}
+        hashes.update(
+            explain.listed_file_hashes(
+                outputs,
+                locks,
+                refs,
+                self.stages_dirs,
+                self.store.cache_dir,
+                unreadable,
+                fetched=fetched,
+                read=self.read_listings,
+            )
+        )
+        return hashes
 
     def _lookup(
         self,
@@ -621,16 +663,18 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
     pipeline: registry.PipelineLike,
     remote: run_cache.RemoteRef,
     *,
+    stage_dag: nx.DiGraph[str],
     force: bool,
     allow_missing: bool,
     known: WalkResult | None,
     restorable: Mapping[str, PvtData] | None = None,
     assume_restored: Mapping[str, Collection[ArtifactIdentity]] | None = None,
 ) -> WalkResult:
-    """Decide each stage of ``order`` (an execution order) as `pivot repro --remote-run-cache`
-    would, one stage at a time, since each run key needs the output hashes above it: the one
-    walk `pivot status`, `status --explain`, `repro --explain`, `repro --dry-run` and the
-    leave-out dry run take under ``--remote-run-cache``, and `pivot pull --remote-run-cache`.
+    """Decide each stage of ``order`` (an execution order of ``stage_dag``, the stage graph of
+    ``all_stages``) as `pivot repro --remote-run-cache` would, one stage at a time, since each
+    run key needs the output hashes above it: the one walk `pivot status`, `status --explain`,
+    `repro --explain`, `repro --dry-run` and the leave-out dry run take under
+    ``--remote-run-cache``, and `pivot pull --remote-run-cache`.
 
     A stage ``known`` holds (``expand_current_walked``'s) keeps what it decided. A stage below a
     stage the walk calls stale is stale, its reason ``Upstream stale (...)``: no key is computed
@@ -670,13 +714,17 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                     dict(known.hits),
                 )
             )
+            producer_locks = {**locks, **result.restored_locks}
             walk = _Walk(
                 all_stages=all_stages,
-                stage_dag=engine_graph.get_stage_dag(engine_graph.build_graph(all_stages)),
+                stage_dag=stage_dag,
                 store=store,
                 overrides=parameters.load_params_yaml(pipeline),
                 default_state_dir=default_state_dir,
                 locks=locks,
+                lock_outputs=explain.merged_output_hashes(locks.values()),
+                producer_locks=producer_locks,
+                producer_outputs=explain.merged_output_hashes(producer_locks.values()),
                 stages_dirs={
                     name: explain.stages_dir(all_stages[name], default_state_dir) for name in locks
                 },
@@ -692,6 +740,7 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                 result=result,
                 stale=set[str](),
                 entries=[],
+                read_listings={},
             )
             for stage_name in order:
                 walk.decide(stage_name)
@@ -743,6 +792,7 @@ def get_pipeline_explanations(  # noqa: PLR0913 - the walk's options beside the 
                 restorable=restorable,
                 remote=remote,
                 walked=walked,
+                stage_dag=stage_graph,
             )
             explanations = [explanations_by_name[name] for name in execution_order]
             return _compute_explanations_with_upstream(explanations, stage_graph)
@@ -893,6 +943,7 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
                     all_stages,
                     pipeline,
                     remote,
+                    stage_dag=stage_graph,
                     force=force,
                     allow_missing=allow_missing,
                     known=None,
@@ -1203,6 +1254,7 @@ def get_pipeline_status(  # noqa: PLR0913 - the walk's options beside the status
                 known=known,
                 remote=remote,
                 walked=walked,
+                stage_dag=stage_graph,
             )
             explanations = [explanations_by_name[name] for name in execution_order]
             enriched = _compute_explanations_with_upstream(explanations, stage_graph)

@@ -639,14 +639,27 @@ class PushDryRunSummary(TransferSummary):
 
 def row_stages(targets: list[str] | None, all_stages: dict[str, RegistryStageInfo]) -> list[str]:
     """The stages whose rows a push of ``targets`` sends, or a pull fetches, each once, in
-    target order: every stage when there are none; for a stage, or an output of one named by its
-    identity or by its workspace path, that stage, resolved as ``get_target_hashes`` resolves the
-    target; for a tracked path, none, as it has no row."""
+    target order: every stage when there are none, else each target's (``target_row_stages``)."""
     if not targets:
         return list(all_stages)
+    return list(
+        dict.fromkeys(
+            stage for stage in target_row_stages(targets, all_stages) if stage is not None
+        )
+    )
+
+
+def target_row_stages(
+    targets: list[str], all_stages: dict[str, RegistryStageInfo]
+) -> list[str | None]:
+    """The stage whose row a push of each of ``targets`` sends, or a pull fetches, in target
+    order: for a stage, or an output of one named by its identity or by its workspace path, that
+    stage, resolved as ``get_target_hashes`` resolves the target; for a tracked path, None, as it
+    has no row. The map of the outputs' paths is built once, for the first target that is a
+    path."""
     proj_root = project.get_project_root()
     output_identities: dict[str, types.ArtifactIdentity] | None = None
-    stages = dict[str, None]()
+    stages = list[str | None]()
     for target in targets:
         stage_name = names.resolve_stage_name(types.identity_from_key(target).producer, all_stages)
         if stage_name not in all_stages:
@@ -654,12 +667,10 @@ def row_stages(targets: list[str] | None, all_stages: dict[str, RegistryStageInf
                 output_identities = _output_identities(proj_root, all_stages)
             _, rel_path = _relative_target(target, proj_root)
             identity = output_identities.get(rel_path)
-            if identity is None:
-                continue
-            stage_name = names.resolve_stage_name(identity.producer, all_stages)
-        if stage_name in all_stages:
-            stages[stage_name] = None
-    return list(stages)
+            if identity is not None:
+                stage_name = names.resolve_stage_name(identity.producer, all_stages)
+        stages.append(stage_name if stage_name in all_stages else None)
+    return stages
 
 
 def _stage_row(
@@ -692,17 +703,31 @@ async def _push_rows(
     all_stages: dict[str, RegistryStageInfo],
     jobs: int,
 ) -> dict[str, run_cache_mod.RowPush]:
-    """Push the row of each stage of ``targets`` (``row_stages``) that has a lock, one stage
-    after another, each through ``run_cache.push_stage``; a stage whose records cannot be read
-    fails alone."""
+    """Push the row of each stage of ``targets`` (``row_stages``) that has a lock, each through
+    ``run_cache.push_stage``, the stages at once as ``run_cache.push_slots`` shares ``jobs``
+    between them; a stage whose records cannot be read fails alone. The pushes are returned in
+    ``row_stages`` order, and an error a push raises is raised once every push has ended, the
+    first stage's in that order."""
+    stages = row_stages(targets, all_stages)
+    slots = run_cache_mod.push_slots(jobs)
+    limiter = asyncio.Semaphore(slots.stages)
+
+    async def push_one(stage_name: str) -> run_cache_mod.RowPush | None:
+        async with limiter:
+            row = await asyncio.to_thread(_stage_row, stage_name, all_stages, state_dir, cache_dir)
+            if row is None:
+                return None
+            return await run_cache_mod.push_stage(
+                remote, cache_dir / "files", stage_name, row, jobs=slots.jobs
+            )
+
+    results = await asyncio.gather(*(push_one(name) for name in stages), return_exceptions=True)
     pushed = dict[str, run_cache_mod.RowPush]()
-    for stage_name in row_stages(targets, all_stages):
-        row = _stage_row(stage_name, all_stages, state_dir, cache_dir)
-        if row is None:
-            continue
-        pushed[stage_name] = await run_cache_mod.push_stage(
-            remote, cache_dir / "files", stage_name, row, jobs=jobs
-        )
+    for stage_name, result in zip(stages, results, strict=True):
+        if isinstance(result, BaseException):
+            raise result
+        if result is not None:
+            pushed[stage_name] = result
     return pushed
 
 

@@ -42,7 +42,8 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   `ifGenerationMatch=<generation>`; a 412, or S3's 404 for a row deleted since, returns `False`).
   Each attempt is one S3 `put_object` or one GCS simple media upload, never a multipart or
   resumable upload. GCS reads the generation before the bytes, so a version is never newer than
-  the bytes it comes with.
+  the bytes it comes with. A read that writes nothing back (`run_cache.lookup_row`, `fetch_row`)
+  takes the bytes alone (`get_run_cache_body`: GCS one media download, no metadata request).
 - Raise `RemoteUnreachableError` only when no connection could be made after the retries (DNS,
   refused, connect timeout, TLS, proxy connect; on S3 also a connection reset, which botocore
   reports as `ConnectionError`): `get` then stops using the remote for the rest of the command.

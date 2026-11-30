@@ -281,7 +281,12 @@ _NEVER_TOUCH_A_ROW = (
     "update",
 )
 # The backend's calls on a run-cache row
-_ROW_CALLS = ("get_run_cache_entry", "put_run_cache_entry", "replace_run_cache_entry")
+_ROW_CALLS = (
+    "get_run_cache_entry",
+    "get_run_cache_body",
+    "put_run_cache_entry",
+    "replace_run_cache_entry",
+)
 # Each form of a command of the first list, without the option: the commands that run before it
 # in its clone, and its own arguments. A push runs where the project ran, so it has each stage's
 # objects and local row to send; every other form runs in a clone that holds the project alone,
@@ -508,11 +513,12 @@ def test_without_the_option_no_command_touches_a_row(
     """Table H: the remote holds a valid row at each stage's current key (with the option,
     `pivot status --remote-run-cache` takes each). Each form of a command that takes the option,
     run without it (``remote.run_cache`` unset) in a fresh clone, with the backend's row calls
-    (``S3Remote.get_run_cache_entry``, ``put_run_cache_entry``, ``replace_run_cache_entry``)
-    patched to raise, exits 0 and ends as the same form ends in a fresh clone once the rows are
-    gone: the same exit code and output, the same stage runs, files and local rows, and the
-    remote the same but for the rows, which stay as placed. No row call was made. The JSONL
-    schema version stays 3, its value at v0.11.3 and on main (``cli/repro.py``).
+    (``S3Remote.get_run_cache_entry``, ``get_run_cache_body``, ``put_run_cache_entry``,
+    ``replace_run_cache_entry``) patched to raise, exits 0 and ends as the same form ends in a
+    fresh clone once the rows are gone: the same exit code and output, the same stage runs,
+    files and local rows, and the remote the same but for the rows, which stay as placed. No row
+    call was made. The JSONL schema version stays 3, its value at v0.11.3 and on main
+    (``cli/repro.py``).
 
     The patch reaches this process alone; a worker that read a row would restore its stage
     instead of running it, which the stage runs and the output would show."""
@@ -544,7 +550,7 @@ def test_without_the_option_no_command_touches_a_row(
         bucket.client.delete_object(Bucket=bucket.name, Key=name)
     without_rows = _run_form(runner, tmp_path, bucket, before, argv)
 
-    assert [patched.call_args_list for patched in raising] == [[], [], []]
+    assert [patched.call_args_list for patched in raising] == [[] for _ in _ROW_CALLS]
     assert with_rows.exit_code == 0, with_rows.stdout + with_rows.stderr
     assert with_rows._replace(remote={}) == without_rows._replace(remote={})
     assert with_rows.remote == {**without_rows.remote, **placed}

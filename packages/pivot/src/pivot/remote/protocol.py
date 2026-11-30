@@ -89,6 +89,12 @@ class RemoteStorage(Protocol):
         failure of the read, whatever raised it, the backend's ``RemoteError``."""
         ...
 
+    async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
+        """The row's bytes alone, or None when there is no row: a read that writes nothing back
+        needs no version, so it takes the fewest requests the backend allows. A row over
+        ``MAX_ROW_BYTES`` and any failure raise as ``get_run_cache_entry``'s do."""
+        ...
+
     async def replace_run_cache_entry(
         self, stage_name: str, run_key: str, body: bytes, version: str
     ) -> bool:

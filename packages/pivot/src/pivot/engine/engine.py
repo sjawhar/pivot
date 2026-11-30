@@ -219,8 +219,9 @@ class _MapRun:
 class _RunPush:
     """The pushes of one run (`pivot repro --push`): the remote storage each stage the run
     finishes is pushed to, opened once, and the run's push task group, whose pushes ``limiter``
-    bounds to ``remote.jobs`` at once. ``stop`` tells the group that no push starts any more;
-    ``finished`` is set once its last push has ended."""
+    bounds to ``run_cache.push_slots``' stages at once, each with its ``jobs`` requests at once,
+    so the run's requests at once stay within ``remote.jobs``. ``stop`` tells the group that no
+    push starts any more; ``finished`` is set once its last push has ended."""
 
     storage: protocol.RemoteStorage
     tasks: TaskGroup
@@ -3176,12 +3177,12 @@ class Engine:
         stop = anyio.Event()
         finished = anyio.Event()
         tasks: TaskGroup = await self._run_task_group.start(self._run_pushes, stop, finished)
-        jobs = config.get_remote_jobs()
+        slots = run_cache.push_slots(config.get_remote_jobs())
         return _RunPush(
             storage=protocol.open_remote(push.url),
             tasks=tasks,
-            limiter=anyio.CapacityLimiter(jobs),
-            jobs=jobs,
+            limiter=anyio.CapacityLimiter(slots.stages),
+            jobs=slots.jobs,
             objects_root=cache_dir / "files",
             no_commit=no_commit,
             stop=stop,

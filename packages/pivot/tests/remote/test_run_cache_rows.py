@@ -1,6 +1,6 @@
 """Each backend's run-cache row calls: ``put_run_cache_entry`` (create-only),
-``get_run_cache_entry`` (the bytes with the version they were read at) and
-``replace_run_cache_entry`` (a replace only at that version).
+``get_run_cache_entry`` (the bytes with the version they were read at), ``get_run_cache_body``
+(the bytes alone) and ``replace_run_cache_entry`` (a replace only at that version).
 
 Rows E1-E5, E8, E11-E13 and E16 of Table E in BET-1792's plan run on S3 (moto) and on GCS
 (fake-gcs-server, which needs Docker: skipped without it, run in CI). B9's backend half runs on
@@ -131,15 +131,18 @@ def _row(run_id: str) -> bytes:
 
 async def test_a_row_put_creates_and_a_get_reads_it(backend: _Backend) -> None:
     """E1: a put where no row is creates it and returns True; a get returns its bytes with the
-    version the backend gives them (S3: the ETag as S3 returns it; GCS: the generation)."""
+    version the backend gives them (S3: the ETag as S3 returns it; GCS: the generation), and a
+    read of the bytes alone returns the same bytes."""
     body = _row("first")
 
     created = await backend.remote.put_run_cache_entry(_STAGE, _RUN_KEY, body)
     row = await backend.remote.get_run_cache_entry(_STAGE, _RUN_KEY)
+    alone = await backend.remote.get_run_cache_body(_STAGE, _RUN_KEY)
 
     assert created is True
     assert await backend.read(_key(backend)) == body
     assert row == protocol.RowVersion(body, await backend.version(_key(backend)))
+    assert alone == body
 
 
 async def test_a_second_row_put_keeps_the_first(backend: _Backend) -> None:
@@ -154,8 +157,9 @@ async def test_a_second_row_put_keeps_the_first(backend: _Backend) -> None:
 
 
 async def test_a_get_of_no_row_is_none(backend: _Backend) -> None:
-    """E3: a get where no row is returns None."""
+    """E3: a get, or a read of the bytes alone, where no row is returns None."""
     assert await backend.remote.get_run_cache_entry(_STAGE, _RUN_KEY) is None
+    assert await backend.remote.get_run_cache_body(_STAGE, _RUN_KEY) is None
 
 
 async def test_a_replace_at_the_read_version_writes(backend: _Backend) -> None:
@@ -317,10 +321,11 @@ def _helper_texts(exc: BaseException) -> list[str]:
 async def test_a_refused_row_call_names_the_permission(
     backend: _Backend, mocker: MockerFixture
 ) -> None:
-    """E4: a 403 on a put or a get raises a ``RemoteError`` that is not ``RemoteUnreachableError``
-    (the remote answered), naming the action (``write``, ``read``), the row's location and the
-    fix (S3: check the AWS credentials, as a refused download says; GCS: the permission Google
-    names), and carrying no HTTP client exception, whose repr holds the request headers."""
+    """E4: a 403 on a put, a get or a read of the bytes alone raises a ``RemoteError`` that is not
+    ``RemoteUnreachableError`` (the remote answered), naming the action (``write``, ``read``), the
+    row's location and the fix (S3: check the AWS credentials, as a refused download says; GCS:
+    the permission Google names), and carrying no HTTP client exception, whose repr holds the
+    request headers."""
     key = _key(backend)
     if backend.name == "s3":
         assert isinstance(backend.remote, storage.S3Remote)
@@ -347,8 +352,14 @@ async def test_a_refused_row_call_names_the_permission(
         await backend.remote.put_run_cache_entry(_STAGE, _RUN_KEY, _row("first"))
     with pytest.raises(exceptions.RemoteError) as get_refused:
         await backend.remote.get_run_cache_entry(_STAGE, _RUN_KEY)
+    with pytest.raises(exceptions.RemoteError) as body_refused:
+        await backend.remote.get_run_cache_body(_STAGE, _RUN_KEY)
 
-    for action, refused in (("write", put_refused.value), ("read", get_refused.value)):
+    for action, refused in (
+        ("write", put_refused.value),
+        ("read", get_refused.value),
+        ("read", body_refused.value),
+    ):
         message = str(refused)
         assert not isinstance(refused, exceptions.RemoteUnreachableError), message
         assert re.search(rf"\b{action}\b", message), message
@@ -362,8 +373,9 @@ async def test_a_refused_row_call_names_the_permission(
 async def test_an_unreachable_row_call_raises_unreachable(
     backend: _Backend, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """E5: a put, a get and a replace that can make no connection, after ``remote.retries``
-    retries, raise ``RemoteUnreachableError``, so a run stops asking that remote."""
+    """E5: a put, a get, a read of the bytes alone and a replace that can make no connection,
+    after ``remote.retries`` retries, raise ``RemoteUnreachableError``, so a run stops asking that
+    remote."""
     remote: storage.S3Remote | gcs.GCSRemote
     if backend.name == "s3":
         assert isinstance(backend.remote, storage.S3Remote)
@@ -380,6 +392,8 @@ async def test_an_unreachable_row_call_raises_unreachable(
         await remote.put_run_cache_entry(_STAGE, _RUN_KEY, _row("first"))
     with pytest.raises(exceptions.RemoteUnreachableError):
         await remote.get_run_cache_entry(_STAGE, _RUN_KEY)
+    with pytest.raises(exceptions.RemoteUnreachableError):
+        await remote.get_run_cache_body(_STAGE, _RUN_KEY)
     with pytest.raises(exceptions.RemoteUnreachableError):
         await remote.replace_run_cache_entry(_STAGE, _RUN_KEY, _row("second"), "1")
 

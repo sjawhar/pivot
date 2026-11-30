@@ -23,13 +23,15 @@ A push test runs the stage in clone A (and, for a row another clone pushed first
 pushes its row as `pivot push --remote-run-cache` and `pivot repro --push` do, with
 ``_record`` logging every backend call in order. A test that has another writer change the row
 between two of the push's calls does it from a hook on the row read, with the backend's own
-client, so the push's own calls alone are recorded.
+client, so the push's own calls alone are recorded. ``_track_load`` counts the requests in flight
+at once, for the pushes of many stages, which share ``remote.jobs`` (``run_cache.push_slots``).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 import inspect
 import json
@@ -272,12 +274,75 @@ def _record(mocker: MockerFixture, remote: _Remote) -> list[_Call]:
     return calls
 
 
+@dataclasses.dataclass
+class _Load:
+    """What ``_track_load`` saw of a backend's calls. A call that takes a ``concurrency`` makes
+    at most that many requests at once; any other call makes one."""
+
+    requests: int = 0  # the requests in flight now
+    peak: int = 0  # the most requests in flight at once
+    held: int = 0  # the calls of the held method in flight now
+    peak_held: int = 0  # the most calls of the held method in flight at once
+
+
+# How long ``_track_load`` holds a call of its held method for another to start beside it
+_HOLD_SECONDS = 10.0
+
+
+def _loaded(
+    method: Callable[..., Awaitable[object]], load: _Load, together: asyncio.Event | None
+) -> Callable[..., Awaitable[object]]:
+    signature = inspect.signature(method)
+
+    @functools.wraps(method)
+    async def loaded(*args: object, **kwargs: object) -> object:
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        weight: int = bound.arguments.get("concurrency", 1)
+        load.requests += weight
+        load.peak = max(load.peak, load.requests)
+        try:
+            if together is None:
+                return await method(*args, **kwargs)
+            load.held += 1
+            load.peak_held = max(load.peak_held, load.held)
+            if load.held > 1:
+                together.set()
+            try:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(together.wait(), _HOLD_SECONDS)
+                return await method(*args, **kwargs)
+            finally:
+                load.held -= 1
+        finally:
+            load.requests -= weight
+
+    return loaded
+
+
+def _track_load(mocker: MockerFixture, remote: _Remote, held: str) -> _Load:
+    """Count, from now on, the requests in flight on the backend class of ``remote`` (``_Load``)
+    for every call of a public coroutine method. Until two calls of its method ``held`` are in
+    flight at once, each such call waits for that, at most ``_HOLD_SECONDS``: two pushes that
+    may run at once then do. Installed before ``_record``, every call is still recorded."""
+    load = _Load()
+    together = asyncio.Event()
+    backend = type(remote)
+    for name, method in inspect.getmembers(backend, inspect.iscoroutinefunction):
+        if not name.startswith("_"):
+            mocker.patch.object(
+                backend, name, _loaded(method, load, together if name == held else None)
+            )
+    return load
+
+
 def _rows_read(calls: list[_Call]) -> list[tuple[str, str]]:
-    """The stage name and run key of each row read (``get_run_cache_entry``), in call order."""
+    """The stage name and run key of each row a restore or a walk read (``get_run_cache_body``,
+    the bytes alone), in call order."""
     return [
         (call.arguments["stage_name"], call.arguments["run_key"])
         for call in calls
-        if call.method == "get_run_cache_entry"
+        if call.method == "get_run_cache_body"
     ]
 
 
@@ -1573,15 +1638,19 @@ def _submitted(submit: MockType) -> dict[str, _Submitted]:
     return sent
 
 
-def _chain_project(root: pathlib.Path, log: pathlib.Path, url: str) -> None:
+def _chain_project(
+    root: pathlib.Path, log: pathlib.Path, url: str, *, jobs: int | None = None
+) -> None:
     """Make ``root`` the chain project of ``test_shared_run_cache``: p/first -> p/second ->
     p/third over in.txt, each stage function adding its stage's name to ``log``. Its one remote,
-    ``origin``, is ``url``, and a failed request to it is not retried."""
+    ``origin``, is ``url``, and a failed request to it is not retried; ``jobs``, when given, is
+    its ``remote.jobs``."""
     (root / "pipeline.py").write_text(shared._pipeline(log))
     (root / "data" / "raw").mkdir(parents=True)
     (root / "data" / "raw" / "in.txt").write_text("hello\n")
+    transfer = {"retries": 0} if jobs is None else {"retries": 0, "jobs": jobs}
     (root / ".pivot" / "config.yaml").write_text(
-        yaml.safe_dump({"remotes": {_REMOTE: url}, "remote": {"retries": 0}})
+        yaml.safe_dump({"remotes": {_REMOTE: url}, "remote": transfer})
     )
 
 
@@ -2142,6 +2211,32 @@ def test_a_second_push_with_other_outputs_keeps_a_complete_first_row(
     ]
     assert calls[-1].arguments["hashes"] == first.objects
     assert _stored(remote, first.key) == first.body
+
+
+@pytest.mark.parametrize("stage", [_SHOUT, _TREE], ids=["file", "directory"])
+def test_a_push_asks_the_remote_once_for_objects_another_writers_row_shares(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+    stage: _Stage,
+) -> None:
+    """Another writer's row is at the stage's key, with clone A's outputs and another run id
+    (as a row restored from the remote is filed with another), and the remote holds its objects.
+    Clone A's push asks the backend once for its objects, which are that row's too, finds that
+    row, and asks nothing more before it keeps it: already on the remote, nothing sent."""
+    ran = _ran(clone_a, output_queue, stage)
+    _upload(remote, clone_a, ran.objects)
+    theirs = _rewritten(ran.entry, "other-writer")
+    assert theirs != ran.body
+    _put_row(remote, ran.key, theirs)
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    assert pushed == run_cache.RowPush("already", 0, "")
+    assert _methods(calls) == ["bulk_exists", "put_run_cache_entry", "get_run_cache_entry"]
+    assert _stored(remote, ran.key) == theirs
 
 
 def test_a_push_resends_the_lost_object_of_an_existing_row(

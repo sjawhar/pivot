@@ -235,7 +235,8 @@ its first 16 characters.
 - A row is written create-only (S3 `If-None-Match: *`, GCS `ifGenerationMatch=0`): the first
   writer's row stays.
 - A push that finds a row already at the key asks the remote the same way for each object that
-  row names, and sends again each one the remote lacks and the local cache holds (`repaired`).
+  row names, but for the push's own objects, which it just confirmed, and sends again each one
+  the remote lacks and the local cache holds (`repaired`).
 - A row that then still names an object the remote lacks is replaced by the push's own row,
   only while it is still the version the push read (S3 `If-Match` on its ETag, GCS
   `ifGenerationMatch` on its generation; `replaced`). A row another writer rewrites before each
@@ -246,6 +247,9 @@ its first 16 characters.
   an object in neither the local cache nor the remote, fails the push (exit 1), naming the stage
   and why. A row this Pivot cannot read, a row over 16 MiB among them, is left and counted
   `unreadable` (see below).
+- `pivot push --remote-run-cache` and `pivot repro --push` push several stages at once and share
+  `remote.jobs` between them: about its square root of stages at once, each with as many
+  requests at once, so the requests in flight stay within `remote.jobs`.
 
 ### Options and keys
 
@@ -353,7 +357,9 @@ Run-cache rows ([Sharing Run-Cache Rows](#sharing-run-cache-rows)) need object c
 both clouds: a row is read with a get (`storage.objects.get`; S3 `s3:GetObject`) and written
 only where no object is (`storage.objects.create`; S3 `s3:PutObject`). A push that replaces a
 row naming a lost object overwrites it, which on GCS also needs `storage.objects.delete`, as an
-object upload that overwrites does.
+object upload that overwrites does. On S3, rows also need `s3:ListBucket` on the bucket: without
+it S3 answers a get of a key that holds no row with 403, not 404, so each stage with no row on
+the remote still runs but is named on stderr as a read the remote refused.
 
 `remote.retries`, `remote.connect_timeout`, and `remote.jobs` apply to both clouds.
 

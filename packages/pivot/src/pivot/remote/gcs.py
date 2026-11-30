@@ -577,12 +577,43 @@ class GCSRemote:
         when created, False on 412 (a row is already there)."""
         return await self._write_row(stage_name, run_key, body, "0")
 
+    async def _row_body(self, client: Storage, key: str, location: str) -> bytes:
+        """The bytes of the row at ``key`` (``location``, its URL), from one media download, the
+        request and its body one attempt of ``_with_retries``. A row whose answer names a
+        ``Content-Length`` over ``protocol.MAX_ROW_BYTES`` is refused (``protocol.row_too_large``)
+        before its bytes are read; one that sends more than that without naming its length (an
+        object Cloud Storage decompresses as it sends it) is refused once more than that has come,
+        by the bytes that came. Any other failure is the client library's error, for the caller to
+        report (``_remote_error``)."""
+
+        async def attempt() -> bytes:
+            stream = await client.download_stream(
+                self._bucket,
+                key,
+                timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
+            )
+            async with stream:
+                if stream.content_length > protocol.MAX_ROW_BYTES:
+                    raise protocol.row_too_large(location, stream.content_length)
+                chunks = list[bytes]()
+                size = 0
+                while chunk := await asyncio.wait_for(
+                    stream.read(STREAM_CHUNK_SIZE), timeout=STREAM_READ_TIMEOUT
+                ):
+                    size += len(chunk)
+                    if size > protocol.MAX_ROW_BYTES:
+                        raise protocol.row_too_large(location, size)
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
+        return await self._with_retries(attempt)
+
     async def get_run_cache_entry(
         self, stage_name: str, run_key: str
     ) -> protocol.RowVersion | None:
         """The row's bytes with the generation they were read at; None on 404 (no row).
 
-        The generation is read first (``download_metadata``), then the bytes (``download``): a
+        The generation is read first (``download_metadata``), then the bytes (``_row_body``): a
         row rewritten between the two reads pairs the newer bytes with the older generation, so
         a replace at it answers 412 and keeps the newer row. Read the other way round, older
         bytes could pair with a newer generation, and a replace at it would overwrite a row
@@ -614,13 +645,7 @@ class GCSRemote:
                 size = str(resource.get("size"))
                 if size.isdigit() and int(size) > protocol.MAX_ROW_BYTES:
                     raise protocol.row_too_large(location, int(size))
-                body = await self._with_retries(
-                    lambda: client.download(
-                        self._bucket,
-                        key,
-                        timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
-                    )
-                )
+                body = await self._row_body(client, key, location)
             except aiohttp.ClientResponseError as e:
                 if e.status == 404:
                     return None
@@ -633,6 +658,22 @@ class GCSRemote:
                 f"GCS read error for {location}: its metadata holds no generation"
             )
         return protocol.RowVersion(body, generation)
+
+    async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
+        """The row's bytes alone, from one media download (``_row_body``) and no metadata
+        request; None on 404 (no row). A row over ``protocol.MAX_ROW_BYTES`` is refused, and any
+        failure raised, as ``get_run_cache_entry`` does."""
+        key = keys.run_cache_key(self._prefix, stage_name, run_key)
+        location = self._location(key)
+        async with self._client() as client:
+            try:
+                return await self._row_body(client, key, location)
+            except aiohttp.ClientResponseError as e:
+                if e.status == 404:
+                    return None
+                raise _remote_error(e, "read", location) from None
+            except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
+                raise _remote_error(e, "read", location) from None
 
     async def replace_run_cache_entry(
         self, stage_name: str, run_key: str, body: bytes, version: str

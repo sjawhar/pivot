@@ -9,7 +9,7 @@ a fresh bucket on the in-process moto server. Clone A runs the project with `piv
 clone B, at another path, holds the project alone: no lock, cache or state. A test then asks
 `pivot status --remote-run-cache` (and the other commands) in a clone, or calls
 ``status.walk_run_cache`` there. ``test_remote_run_cache._record`` records every call the S3
-backend receives from then on, so a test sees which rows were read (``get_run_cache_entry``)
+backend receives from then on, so a test sees which rows were read (``get_run_cache_body``)
 and what was downloaded.
 """
 
@@ -25,6 +25,7 @@ import pytest
 import yaml
 
 from pivot import cli, discovery, skip, status, types
+from pivot.engine import graph as engine_graph
 from pivot.remote import keys, run_cache, storage
 from pivot.storage import listing, lock
 from tests import conftest
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
     import click.testing
+    import networkx as nx
     from pytest_mock import MockerFixture
 
     from pivot.registry import PipelineLike, RegistryStageInfo
@@ -282,6 +284,11 @@ def _loaded(root: pathlib.Path) -> tuple[PipelineLike, dict[str, RegistryStageIn
     return pipeline, {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
 
 
+def _stage_dag(all_stages: dict[str, RegistryStageInfo]) -> nx.DiGraph[str]:
+    """The stage graph of ``all_stages``, as a command that walks builds it."""
+    return engine_graph.get_stage_dag(engine_graph.build_graph(all_stages))
+
+
 def _miss_line(url: str, stage: str, run_key: str, detail: str) -> str:
     """The warning a miss other than an unreachable remote logs (``run_cache.describe_miss``)."""
     return (
@@ -446,6 +453,7 @@ def test_walk_a_remote_row_is_a_remote_hit(
             all_stages,
             pipeline,
             _ref(url),
+            stage_dag=_stage_dag(all_stages),
             force=False,
             allow_missing=False,
             known=None,
@@ -774,6 +782,7 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
             all_stages,
             pipeline,
             _ref(url),
+            stage_dag=_stage_dag(all_stages),
             force=False,
             allow_missing=False,
             known=None,
@@ -791,6 +800,34 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
     ]
     assert restores._downloaded(calls) == [record["hash"]]
     assert _cache_objects(root) == set()
+
+
+def test_pull_walks_the_run_cache_tiers_once(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    bucket: shared._Bucket,
+) -> None:
+    """Clone A ran the chain with `pivot repro --push`. In clone B, with no lock, `pivot pull
+    --remote-run-cache` walks the run-cache tiers once (``status.walk_run_cache``): the walk that
+    decided every stage gives their explanations too, with no second walk. It reads each stage's
+    row once and fetches each."""
+    url = bucket.remote.url
+    clone_a = _pushed_clone(runner, tmp_path, url)
+    walk = mocker.spy(status, "walk_run_cache")
+    with _clone(runner, tmp_path, url):
+        calls = _record(mocker, url)
+        result = _invoke(runner, "pull", "--remote-run-cache")
+
+    assert walk.call_count == 1, "the explanations take the walk's"
+    assert restores._rows_read(calls) == [
+        (stage, shared._run_key(clone_a, stage)) for stage in _CHAIN
+    ]
+    lines = result.stdout.splitlines()
+    assert shared._row_counts(3, 0) in lines, result.stdout
+    assert [line for line in lines if line.startswith("  ")] == [
+        shared._fetched_note(stage) for stage in _CHAIN
+    ]
 
 
 @pytest.mark.parametrize("tracked", [False, True], ids=["plain", "tracked"])

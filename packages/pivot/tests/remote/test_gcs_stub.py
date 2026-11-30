@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
+import contextlib
 import datetime
 import gc
 import hashlib
@@ -1281,3 +1282,95 @@ async def test_a_gcs_row_read_whose_answer_is_not_json_is_a_remote_error(
     assert not isinstance(exc_info.value, exceptions.RemoteUnreachableError)
     assert str(exc_info.value).startswith(f"GCS read error for {_ROW_LOCATION}: "), exc_info.value
     assert google.counts["media"] == 0
+
+
+async def test_a_gcs_row_body_read_asks_for_the_bytes_alone(google: _Google) -> None:
+    """A read of a row's bytes alone (``get_run_cache_body``, what a restore and a walk read a
+    row by) is one media download, with no metadata request; a versioned read
+    (``get_run_cache_entry``, a push's) is the metadata and then the media. Where no row is, the
+    one download's 404 gives None."""
+    stored = _StoredRow(_CAPTURED_CREATE_BODY)
+
+    async def metadata(request: web.Request) -> web.StreamResponse:
+        return stored.metadata()
+
+    async def media(request: web.Request) -> web.StreamResponse:
+        return stored.media()
+
+    google.routes.update(metadata=metadata, media=media)
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    body = await remote.get_run_cache_body("train", _RUN_KEY)
+    alone = (google.counts["metadata"], google.counts["media"])
+    row = await remote.get_run_cache_entry("train", _RUN_KEY)
+    stored.body = None
+    missing = await remote.get_run_cache_body("train", _RUN_KEY)
+
+    assert (body, alone) == (_CAPTURED_CREATE_BODY, (0, 1))
+    assert row == protocol.RowVersion(_CAPTURED_CREATE_BODY, str(stored.generation))
+    assert missing is None
+    assert (google.counts["metadata"], google.counts["media"]) == (1, 3)
+
+
+async def test_a_gcs_row_body_over_the_size_limit_is_refused_before_its_bytes_are_read(
+    google: _Google,
+) -> None:
+    """C7, for a read of the bytes alone: the media answer's ``Content-Length`` is one byte over
+    the size a row may hold, and the answer then breaks off. The read refuses the row by that
+    length, naming the row and both sizes, before it reads a byte: reading would have failed on
+    the broken answer instead."""
+    limit = protocol.MAX_ROW_BYTES
+
+    async def too_large(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Length": str(limit + 1)})
+        await response.prepare(request)
+        await response.write(b" " * 10)
+        assert request.transport is not None
+        request.transport.close()
+        return response
+
+    google.routes["media"] = too_large
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    with pytest.raises(exceptions.RemoteError) as exc_info:
+        await remote.get_run_cache_body("train", _RUN_KEY)
+
+    assert type(exc_info.value) is exceptions.RemoteRowTooLargeError
+    assert str(exc_info.value) == (
+        f"{_ROW_LOCATION} holds {limit + 1} bytes, more than the {limit} bytes a run-cache row "
+        + "may hold"
+    )
+    assert google.counts["metadata"] == 0
+
+
+async def test_a_gcs_row_body_that_names_no_length_is_refused_past_the_size_limit(
+    google: _Google,
+) -> None:
+    """C7, for a read of the bytes alone: the media answer names no length (chunked, as Cloud
+    Storage sends an object it decompresses) and sends more than the size a row may hold. The
+    read stops once more than that has come and refuses the row, naming it and the bytes that
+    came."""
+    limit = protocol.MAX_ROW_BYTES
+    chunk = b" " * (1024 * 1024)
+
+    async def endless(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()
+        response.enable_chunked_encoding()
+        await response.prepare(request)
+        with contextlib.suppress(ConnectionError):
+            for _ in range(limit // len(chunk) + 2):
+                await response.write(chunk)
+        return response
+
+    google.routes["media"] = endless
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    with pytest.raises(exceptions.RemoteError) as exc_info:
+        await remote.get_run_cache_body("train", _RUN_KEY)
+
+    assert type(exc_info.value) is exceptions.RemoteRowTooLargeError
+    message = str(exc_info.value)
+    assert message.startswith(f"{_ROW_LOCATION} holds "), message
+    assert message.endswith(f" bytes, more than the {limit} bytes a run-cache row may hold")
+    came = int(message.removeprefix(f"{_ROW_LOCATION} holds ").split(" ", 1)[0])
+    assert limit < came <= limit + gcs.STREAM_CHUNK_SIZE, message

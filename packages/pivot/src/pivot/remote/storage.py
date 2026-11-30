@@ -526,9 +526,7 @@ class S3Remote:
             _CREATE_REFUSALS,
         )
 
-    async def get_run_cache_entry(
-        self, stage_name: str, run_key: str
-    ) -> protocol.RowVersion | None:
+    async def _read_row(self, stage_name: str, run_key: str) -> protocol.RowVersion | None:
         """The row's bytes and the ETag S3 returned with them, from one ``get_object``; None on
         404 (no row). A row whose ``ContentLength`` is over ``protocol.MAX_ROW_BYTES`` is refused
         (``protocol.row_too_large``) before its body is read. Any other failure raises
@@ -560,6 +558,19 @@ class S3Remote:
         except (aiohttp.ClientError, OSError, TimeoutError) as e:
             raise _row_stream_error(e, location) from e
         return protocol.RowVersion(body, response["ETag"])
+
+    async def get_run_cache_entry(
+        self, stage_name: str, run_key: str
+    ) -> protocol.RowVersion | None:
+        """The row's bytes and the ETag S3 returned with them, from one ``get_object``
+        (``_read_row``, which says what it refuses and raises)."""
+        return await self._read_row(stage_name, run_key)
+
+    async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
+        """The row's bytes, from the same one ``get_object`` (``_read_row``): S3 returns the
+        ETag with the bytes, so a read without the version costs no request less."""
+        row = await self._read_row(stage_name, run_key)
+        return None if row is None else row.body
 
     async def replace_run_cache_entry(
         self, stage_name: str, run_key: str, body: bytes, version: str
