@@ -448,19 +448,22 @@ def test_edit_that_keeps_file_timestamps_restarts_before_next_run(
 
 
 def _helper_process_table() -> dict[int, tuple[int, str]]:
-    """Map every live, non-zombie pid to (parent pid, start time) from /proc."""
+    """Map every live, non-zombie pid to (parent pid, start time) from /proc.
+
+    A process's name is any bytes and may hold ``)``, so the fields are read as bytes after the
+    last ``)``."""
     table = dict[int, tuple[int, str]]()
     for entry in pathlib.Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
         try:
-            stat = (entry / "stat").read_text()
+            stat = (entry / "stat").read_bytes()
         except OSError:
             continue
-        fields = stat[stat.rindex(")") + 2 :].split()
-        if fields[0] == "Z":
+        fields = stat[stat.rindex(b")") + 2 :].split()
+        if fields[0] == b"Z":
             continue
-        table[int(entry.name)] = (int(fields[1]), fields[19])
+        table[int(entry.name)] = (int(fields[1]), fields[19].decode())
     return table
 
 

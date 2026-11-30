@@ -146,6 +146,59 @@ def is_executor_usable(
     )
 
 
+def _sent_by_value(cls: type) -> bool:
+    """Whether ``cls`` is a class cloudpickle's ``_should_pickle_by_reference`` would pickle by
+    value, decided through public interfaces only: no module in ``sys.modules`` holds the class by
+    its qualified name (one defined in ``__main__``, or built at run time by a class statement in
+    a function or by ``pydantic.create_model``), or its module is registered by value (discovery
+    registers the project's modules, ``discovery._track_root_modules``). cloudpickle still sends a
+    few builtin types this answers ``True`` for (``types.FunctionType``, ``types.ModuleType``,
+    ``NoneType``) by name; nothing binds a method to ``None``, and a method bound to a function
+    or a module loads from the form ``_reduce_bound_method`` gives it."""
+    module_name = cls.__module__
+    module = None if module_name == "__main__" else sys.modules.get(module_name)
+    found: object = module
+    for part in cls.__qualname__.split("."):
+        found = getattr(found, part, None)
+    return found is not cls or loaded_source.pickled_by_value(
+        module_name, cloudpickle.list_registry_pickle_by_value()
+    )
+
+
+def _reduce_bound_method(
+    method: _stdlib_types.MethodType,
+) -> tuple[typing.Callable[..., object], tuple[object, object]]:
+    """Pickle a bound method as loky does, by its name on the object it is bound to, only when the
+    worker can find it by that name before anything sent by value is rebuilt; otherwise as
+    cloudpickle does, as the function and the object.
+
+    loky's pickler replaces cloudpickle's reducer for bound methods with ``getattr(obj, name)``.
+    The worker rebuilds each class cloudpickle sends by value (``_sent_by_value``) empty and sets
+    its attributes only after its whole dictionary unpickles, and a base sent by value whose
+    dictionary reaches its subclass (an ``__init_subclass__`` registry) is itself still empty
+    then. So a method bound to such a class keeps loky's form only when the first class of its
+    MRO that defines the name is sent by reference, which the worker imports whole, and that
+    class gives this method by the name: a validator a pydantic model's own dictionary binds under
+    a name ``BaseModel`` also defines (``validate``) is not ``BaseModel.validate``. Every other
+    bound method keeps loky's form: pickle finds a Cython function, such as the one behind
+    ``pd.Timestamp.now``, only through its class.
+    """
+    owner = method.__self__
+    owner_class: type = owner if isinstance(owner, type) else type(owner)
+    name = method.__name__
+    if _sent_by_value(owner_class):
+        definer = next((cls for cls in owner_class.__mro__ if name in vars(cls)), None)
+        bases = cast("object", super(owner_class, owner))
+        if definer is None or _sent_by_value(definer) or getattr(bases, name, None) != method:
+            return _stdlib_types.MethodType, (method.__func__, owner)
+    return getattr, (owner, name)
+
+
+_JOB_REDUCERS: Final[Mapping[type, typing.Callable[[_stdlib_types.MethodType], object]]] = {
+    _stdlib_types.MethodType: _reduce_bound_method,
+}
+
+
 def _requested_reusable_executor_kwargs(
     idle_timeout_s: float | None, user_code_root: pathlib.Path | None
 ) -> dict[str, object]:
@@ -153,12 +206,14 @@ def _requested_reusable_executor_kwargs(
 
     The initializer arguments carry the digests of the user code this process loaded
     (``loaded_source.digests()``): each worker gets them once, when it starts, and loky replaces
-    a pool whose workers started with other digests.
+    a pool whose workers started with other digests. ``_JOB_REDUCERS`` pickles the bound methods
+    of each call, and of each result (loky uses the job reducers for results when
+    ``result_reducers`` is None), with ``_reduce_bound_method``.
     """
     return {
         "context": None,
         "timeout": idle_timeout_s,
-        "job_reducers": None,
+        "job_reducers": _JOB_REDUCERS,
         "result_reducers": None,
         "initializer": _init_worker,
         "initargs": (
@@ -220,6 +275,7 @@ def _get_executor(
         timeout=idle_timeout_s,
         kill_workers=kill_workers,
         reuse=False if kill_workers else "auto",
+        job_reducers=_JOB_REDUCERS,
         initializer=_init_worker,
         initargs=typing.cast("tuple[object, ...]", requested_kwargs["initargs"]),
     )
