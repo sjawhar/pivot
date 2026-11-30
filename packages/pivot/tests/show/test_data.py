@@ -502,6 +502,34 @@ def test_diff_data_files_compares_an_int_and_its_float_as_equal(tmp_path: Path) 
     assert [change["key"] for change in result["row_changes"]] == [1], result
 
 
+@pytest.mark.parametrize("data_format", [DataFileFormat.JSON, DataFileFormat.JSONL])
+@pytest.mark.parametrize(
+    ("new", "reorder_only"),
+    [
+        pytest.param([{"x": 1}, {"x": 2.0}], False, id="in-place"),
+        pytest.param([{"x": 2.0}, {"x": 1}], True, id="moved"),
+    ],
+)
+def test_diff_data_files_reads_a_type_change_as_a_reorder_only_when_a_row_moved(
+    tmp_path: Path, data_format: DataFileFormat, new: list[object], reorder_only: bool
+) -> None:
+    """Values that only changed type (2 -> 2.0) are the same rows: they read as a reorder only
+    when a row moved, and the dtype change shows either way."""
+    old_file = tmp_path / "old"
+    new_file = tmp_path / "new"
+    _helper_write_records(old_file, data_format, [{"x": 1}, {"x": 2}])
+    _helper_write_records(new_file, data_format, new)
+
+    result = data.diff_data_files(
+        old_file, new_file, "out", data_format=data_format, change_type=ChangeType.MODIFIED
+    )
+
+    assert (result["reorder_only"], result["row_changes"]) == (reorder_only, []), result
+    summary = data.format_diff_summary(result)
+    assert ("REORDER ONLY" in summary) is reorder_only, summary
+    assert "~ x: int64 -> object" in summary, summary
+
+
 def test_get_schema_and_row_count_read_a_json_object_as_one_record(tmp_path: Path) -> None:
     """The summary path reads a JSON object of plain values as one record too."""
     json_file = tmp_path / "summary.json"
@@ -1233,6 +1261,33 @@ def test_diff_data_files_compares_list_values_as_values(
     ], "each side's list must be shown as written"
 
 
+def test_diff_data_files_keys_rows_by_a_column_of_lists(tmp_path: Path) -> None:
+    """A key column may hold lists, an empty one too; each is a key, not tested as a missing
+    value."""
+    old_file = tmp_path / "old.dat"
+    new_file = tmp_path / "new.dat"
+    loaders.JSONL().save([{"tags": ["a", "b"], "v": 1}, {"tags": [], "v": 2}], old_file)
+    loaders.JSONL().save([{"tags": ["a", "b"], "v": 3}, {"tags": [], "v": 2}], new_file)
+
+    result = data.diff_data_files(
+        old_file,
+        new_file,
+        "data/p/lines.dat",
+        data_format=DataFileFormat.JSONL,
+        change_type=ChangeType.MODIFIED,
+        key_columns=["tags"],
+    )
+
+    assert result["row_changes"] == [
+        RowChange(
+            key='[["a", "b"]]',
+            change_type=ChangeType.MODIFIED,
+            old_values={"tags": ["a", "b"], "v": 1},
+            new_values={"tags": ["a", "b"], "v": 3},
+        )
+    ], result
+
+
 @pytest.mark.parametrize(
     ("loader", "data_format", "old", "new"),
     [
@@ -1876,6 +1931,36 @@ def test_check_reorder_only_unhashable_returns_false() -> None:
     new_df = pandas.DataFrame({"id": [2, 1], "data": [numpy.array([3]), numpy.array([1, 2])]})
 
     assert data.check_reorder_only(old_df, new_df) is False
+
+
+def test_check_reorder_only_tells_a_bool_column_from_an_int_column() -> None:
+    """A bool column is not an int column of the same values in another order."""
+    old_df = pandas.DataFrame({"x": [1, 0]})
+    new_df = pandas.DataFrame({"x": [False, True]})
+
+    assert data.check_reorder_only(old_df, new_df) is False
+
+
+def test_check_reorder_only_reads_a_reorder_of_missing_values_as_a_reorder() -> None:
+    """NaN, None and NaT are each one missing value, so rows that hold them can move."""
+    old_df = pandas.DataFrame(
+        {
+            "id": [1, 2],
+            "v": [0.5, numpy.nan],
+            "s": [None, "x"],
+            "t": pandas.to_datetime(pandas.Series(["2024-01-01", None])),
+        }
+    )
+    new_df = pandas.DataFrame(
+        {
+            "id": [2, 1],
+            "v": [numpy.nan, 0.5],
+            "s": ["x", numpy.nan],
+            "t": pandas.to_datetime(pandas.Series([None, "2024-01-01"])),
+        }
+    )
+
+    assert data.check_reorder_only(old_df, new_df) is True
 
 
 # =============================================================================

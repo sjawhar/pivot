@@ -512,6 +512,25 @@ def test_diff_positional(
     assert "Same content, different row order" in result.output
 
 
+def test_diff_does_not_label_a_type_change_in_place_a_reorder(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    mock_discovery: compose.Pipeline,
+) -> None:
+    """A column whose values only changed type, with no row moved, shows its schema change and
+    no reorder label."""
+    _, commit = git_repo
+    csv_file = _run_csv_stage(mock_discovery, commit, "id,value\n1,10\n2,20\n")
+
+    _rewrite(csv_file, "id,value\n1,10.0\n2,20.0\n")
+
+    result = runner.invoke(cli.cli, ["diff", "--no-tui", _CSV_REL])
+
+    assert result.exit_code == 0, f"Failed: {result.output}"
+    assert "REORDER ONLY" not in result.output, result.output
+    assert "~ value: int64 -> float64" in result.output, result.output
+
+
 def test_diff_no_changes_message(
     runner: click.testing.CliRunner,
     git_repo: GitRepo,

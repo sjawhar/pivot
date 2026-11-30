@@ -419,8 +419,6 @@ class AgentRpcHandler:
                                 max_rows=_max_rows,
                             )
                         except data_mod.DataError as e:
-                            # A file the diff cannot read gets an error reply, as a bad param
-                            # does, not a dropped connection
                             raise ValueError(str(e)) from e
                     finally:
                         if old_path_file:

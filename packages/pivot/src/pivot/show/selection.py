@@ -40,9 +40,6 @@ class _DiffOutput(TypedDict):
     # The StateDB of the output's stage, which holds its files' hash entries (the configured
     # one for a path only HEAD recorded, which is never read)
     state_dir: pathlib.Path
-    # A file's format: its output's loader's, else its path's extension's (the HEAD path of an
-    # output that moved: its extension's only); None for a directory output, whose members take
-    # their extensions' formats
     data_format: DataFileFormat | None
 
 

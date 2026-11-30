@@ -24,7 +24,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     import pandas
 
@@ -121,13 +121,7 @@ def _parsed_frame(data: list[object] | dict[str, object]) -> pandas.DataFrame:
 
 
 def _json_frame(value: object) -> pandas.DataFrame | None:
-    """The table a parsed JSON value holds, or None for one that holds no table.
-
-    A list is its records. An object whose values are all objects, or all lists of one length,
-    is a table of columns, as pandas reads it; any other object, such as a summary or a
-    training history of lists of different lengths, is one record, its lists and objects kept
-    as values.
-    """
+    """The table a parsed JSON value holds, or None for one that holds no table."""
     if isinstance(value, list):
         return _parsed_frame(cast("list[object]", value))
     if not isinstance(value, dict):
@@ -143,13 +137,7 @@ def _json_frame(value: object) -> pandas.DataFrame | None:
 
 
 def _read_json(path: pathlib.Path) -> pandas.DataFrame:
-    """Read a JSON data file with its keys and values as the file holds them.
-
-    pandas' defaults would guess: "0042" read as 42, an int in a field named like a date read
-    as a timestamp, a key such as "007" or "2023-01-01" read as a number or a date, and a float
-    rounded in its last digit, which hides a change. The file is parsed once; a file that holds
-    no table is left to pandas, for its own error.
-    """
+    """Read a JSON data file with its keys and values as the file holds them."""
     import pandas
 
     text = path.read_text(encoding="utf-8")
@@ -198,8 +186,6 @@ def load_dataframe(path: pathlib.Path, data_format: DataFileFormat) -> pandas.Da
             df = _read_jsonl(path)
         case _:
             raise DataError(f"Unsupported data format: {path.suffix}")
-    # The diff names and reads each column by its text: a DataFrameJSONL output may have int
-    # labels, and a list of lists or of plain values has positional ones
     df.columns = df.columns.map(str)
     return df
 
@@ -241,55 +227,87 @@ def get_row_count(path: pathlib.Path, data_format: DataFileFormat) -> int:
             return len(df)
 
 
-def _comparable(value: object) -> object:
-    """``value`` in a hashable form that compares as the file's values do.
+def _comparer() -> Callable[[object], object]:
+    """The function that gives a value a hashable form that compares as the file's values do.
 
     Python's ``True == 1``, so a bool is tagged apart from the numbers, inside list and object
     cells too; ``1 == 1.0`` stays, as JSON and a column that gains a null do not separate them.
     A missing value is None.
     """
-    import numpy
     import pandas
 
-    if isinstance(value, (bool, numpy.bool_)):
-        return ("bool", bool(value))
-    if isinstance(value, list):
-        return ("list", tuple(_comparable(item) for item in cast("list[object]", value)))
-    if isinstance(value, dict):
-        items = cast("dict[object, object]", value).items()
-        return (
-            "dict",
-            tuple(
-                (str(key), _comparable(item))
-                for key, item in sorted(items, key=lambda entry: str(entry[0]))
-            ),
-        )
-    if pandas.api.types.is_scalar(value) and pandas.isna(cast("Any", value)):
-        return None
-    return value
+    is_bool = pandas.api.types.is_bool
+    is_scalar = pandas.api.types.is_scalar
+    isna = pandas.isna
+
+    def comparable(value: object) -> object:
+        if isinstance(value, str):
+            return value
+        if is_bool(value):
+            return ("bool", bool(value))
+        if isinstance(value, list):
+            return ("list", tuple(comparable(item) for item in cast("list[object]", value)))
+        if isinstance(value, dict):
+            items = cast("dict[object, object]", value).items()
+            return (
+                "dict",
+                tuple(
+                    (str(key), comparable(item))
+                    for key, item in sorted(items, key=lambda entry: str(entry[0]))
+                ),
+            )
+        if is_scalar(value) and isna(cast("Any", value)):
+            return None
+        return value
+
+    return comparable
+
+
+def _comparable_column(column: pandas.Series[Any]) -> list[object]:
+    """A column's values as ``_comparer`` gives them, which for numbers, dates and durations
+    are the values with each missing one made None."""
+    values = cast("list[object]", column.tolist())
+    if column.dtype.kind not in "iufcmM":
+        comparable = _comparer()
+        return [comparable(value) for value in values]
+    if not column.hasnans:
+        return values
+    missing = column.isna().tolist()
+    return [
+        None if is_missing else value for value, is_missing in zip(values, missing, strict=True)
+    ]
+
+
+def _comparable_rows(df: pandas.DataFrame) -> Iterator[tuple[object, ...]]:
+    """Each row of ``df`` as the tuple of its values as ``_comparer`` gives them."""
+    return zip(*(_comparable_column(column) for _, column in df.items()), strict=True)
 
 
 def check_reorder_only(old_df: pandas.DataFrame, new_df: pandas.DataFrame) -> bool:
-    """Check if two dataframes have identical content but different row order."""
+    """Check if two dataframes hold the same rows, counting duplicates, in any order."""
     if old_df.shape != new_df.shape:
         return False
     if list(old_df.columns) != list(new_df.columns):
         return False
 
-    # Compare the rows as multisets (Counter keeps duplicate counts) of comparable values
     try:
-        old_counter = collections.Counter(
-            tuple(_comparable(value) for value in row)
-            for row in old_df.astype(object).itertuples(index=False)
-        )
-        new_counter = collections.Counter(
-            tuple(_comparable(value) for value in row)
-            for row in new_df.astype(object).itertuples(index=False)
-        )
+        unmatched = collections.Counter(_comparable_rows(old_df))
+        for row in _comparable_rows(new_df):
+            if not unmatched[row]:
+                return False
+            unmatched[row] -= 1
     except TypeError:
-        # A cell no comparable form can hash, such as an array: can't determine reorder
         return False
-    return old_counter == new_counter
+    return True
+
+
+def _rows_in_place(old_df: pandas.DataFrame, new_df: pandas.DataFrame) -> bool:
+    """Whether each row of two frames that hold the same rows (``check_reorder_only``)
+    compares equal to the row at its position."""
+    return all(
+        _comparable_column(old_column) == _comparable_column(new_column)
+        for (_, old_column), (_, new_column) in zip(old_df.items(), new_df.items(), strict=True)
+    )
 
 
 def _diff_schema(
@@ -341,7 +359,6 @@ def _row_to_dict(row: pandas.Series[Any], columns: list[str]) -> dict[str, Any]:
     result = dict[str, Any]()
     for col in columns:
         val = row[col]
-        # Convert NaN to None for cleaner output; a list or object cell (from JSON) is a value
         if pandas.api.types.is_scalar(val) and pandas.isna(val):
             result[col] = None
         else:
@@ -355,8 +372,8 @@ def _make_row_key(row: pandas.Series[Any], key_columns: list[str]) -> str:
 
     # Convert to list, handling NaN values explicitly
     vals = [
-        None if pandas.api.types.is_scalar(row[k]) and pandas.isna(row[k]) else row[k]
-        for k in key_columns
+        None if pandas.api.types.is_scalar(value) and pandas.isna(value) else value
+        for value in (row[k] for k in key_columns)
     ]
     return display.to_json(vals, default=str, sort_keys=True)
 
@@ -374,6 +391,7 @@ def _diff_rows_by_key(
     # float (rounded above 2**53); an object copy keeps each value's own type
     old_df = old_df.astype(object)
     new_df = new_df.astype(object)
+    comparable = _comparer()
 
     # Build key -> row index mapping, checking for duplicates
     old_keys = dict[str, int]()
@@ -430,7 +448,7 @@ def _diff_rows_by_key(
             new_row = new_df.iloc[new_keys[key]]
             old_dict = _row_to_dict(old_row, common_cols)
             new_dict = _row_to_dict(new_row, common_cols)
-            if _comparable(old_dict) != _comparable(new_dict):
+            if comparable(old_dict) != comparable(new_dict):
                 changes.append(
                     RowChange(
                         key=key,
@@ -451,9 +469,9 @@ def _diff_rows_positional(
 ) -> tuple[list[RowChange], bool]:
     """Diff rows by position (row-by-row). Returns (changes, truncated)."""
     changes = list[RowChange]()
-    # Each value keeps its own type (see _diff_rows_by_key)
     old_df = old_df.astype(object)
     new_df = new_df.astype(object)
+    comparable = _comparer()
     truncated = False
 
     max_len = max(len(old_df), len(new_df))
@@ -490,7 +508,7 @@ def _diff_rows_positional(
             new_row = new_df.iloc[i]
             old_dict = _row_to_dict(old_row, common_cols)
             new_dict = _row_to_dict(new_row, common_cols)
-            if _comparable(old_dict) != _comparable(new_dict):
+            if comparable(old_dict) != comparable(new_dict):
                 changes.append(
                     RowChange(
                         key=i,
@@ -607,8 +625,7 @@ def diff_data_files(
     schema_changes = _diff_schema(old_cols, new_cols, old_dtypes, new_dtypes)
 
     # Check for reorder-only case
-    reorder_only = check_reorder_only(old_df, new_df)
-    if reorder_only:
+    if check_reorder_only(old_df, new_df):
         return DataDiffResult(
             path=path_display,
             change_type=change_type,
@@ -618,7 +635,7 @@ def diff_data_files(
             new_cols=new_cols,
             schema_changes=schema_changes,
             row_changes=[],
-            reorder_only=True,
+            reorder_only=not _rows_in_place(old_df, new_df),
             truncated=False,
             summary_only=False,
         )
