@@ -14,6 +14,8 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 _SCRIPT = _REPO_ROOT / "scripts" / "private_uses.py"
 
@@ -289,20 +291,63 @@ def test_a_scan_that_cannot_read_the_repository_is_unknown_not_clean(
     assert "app/gone.py" in gone.stdout
 
 
-def test_a_program_in_a_string_that_cannot_be_parsed_is_unknown_not_clean(
-    tmp_path: pathlib.Path,
+# A module docstring with an indented example that imports pivot, and prose with `_` words.
+_DOCSTRING_EXAMPLE = '''\
+"""Helpers for the build.
+
+Example::
+
+    from pivot import stage
+
+    @stage
+    def make() -> str: ...
+
+The _cache is cleared on reload, and my_value stays.
+"""
+from pivot import stage
+'''
+
+
+@pytest.mark.parametrize(
+    ("program", "unknown"),
+    [
+        pytest.param(_UNPARSABLE_PROBE, True, id="private-read"),
+        pytest.param(
+            _UNPARSABLE_PROBE.replace(
+                "print(fingerprint._admit)", "fingerprint.get_stage_fingerprint_cached = None"
+            ),
+            True,
+            id="public-assign",
+        ),
+        pytest.param(
+            _UNPARSABLE_PROBE.replace(
+                "print(fingerprint._admit)", 'setattr(fingerprint, "get_stage_fingerprint", 1)'
+            ),
+            True,
+            id="setattr",
+        ),
+        pytest.param(
+            _UNPARSABLE_PROBE.replace("print(fingerprint._admit)", "print(123)"),
+            False,
+            id="public-template",
+        ),
+        pytest.param(_DOCSTRING_EXAMPLE, False, id="docstring-example"),
+    ],
+)
+def test_a_program_in_a_string_that_cannot_be_parsed_is_unknown_only_when_it_shows_a_use(
+    tmp_path: pathlib.Path, program: str, unknown: bool
 ) -> None:
-    """A string that imports pivot, holds a private name and does not parse could hide a use,
-    so the scan says so. One with no private name in it (a template of public uses) cannot."""
-    clean = _UNPARSABLE_PROBE.replace("print(fingerprint._admit)", "print(123)")
-    private = _repository(
-        tmp_path / "private", {"app/tmpl.py": _UNPARSABLE_PROBE, "app/clean.py": _PUBLIC_ONLY}
+    """A string that imports pivot and does not parse is UNKNOWN when its text shows a use the
+    scan lists: a private pivot name read, or an attribute assigned or `setattr` on a pivot
+    name. A template of public uses, or prose with an example and `_` words, shows none."""
+    root = _repository(
+        tmp_path / "consumer", {"app/tmpl.py": program, "app/clean.py": _PUBLIC_ONLY}
     )
-    public = _repository(tmp_path / "public", {"app/tmpl.py": clean, "app/clean.py": _PUBLIC_ONLY})
 
-    unreadable = _scan(private)
-    readable = _scan(public)
+    result = _scan(root)
 
-    assert unreadable.returncode == 2, unreadable.stdout + unreadable.stderr
-    assert "a string that imports pivot" in unreadable.stdout, unreadable.stdout
-    assert readable.returncode == 0, readable.stdout + readable.stderr
+    if unknown:
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert "a string that imports pivot" in result.stdout, result.stdout
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr

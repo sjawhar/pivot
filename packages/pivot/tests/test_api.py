@@ -78,6 +78,11 @@ class Bolt(Part):
     length: int = 2
 
 
+@dataclasses.dataclass(frozen=True)
+class Washer:
+    size: int
+
+
 class Opts(stage_def.StageParams):
     n: int = 1
 
@@ -90,8 +95,21 @@ def mark(func):
     return wrapper
 
 
+def mark_scaled(func):
+    @functools.wraps(func)
+    def wrapper(x, scale=10):
+        return func(x)
+
+    return wrapper
+
+
 @mark
 def decorated(x, scale=SCALE):
+    return x * scale
+
+
+@mark_scaled
+def rescaled(x, scale=SCALE):
     return x * scale
 
 
@@ -114,9 +132,11 @@ def use(x):
         + (Shape.TONE is Color.RED)
         + Part().owner
         + Bolt().length
+        + Washer(1).size
         + Shape().area
         + Shape().perimeter
         + decorated(x)
+        + rescaled(x)
         + floor(1.5)
         + cached(x)
     )
@@ -245,6 +265,9 @@ def test_manifest_value_is_none_where_pivot_records_no_text(
     assert api.manifest_value(f"default:{_MODULE}.Bolt.owner", module.Bolt) is None
     assert f"default:{_MODULE}.Bolt.owner" not in manifest
     assert f"default:{_MODULE}.Part.owner" in manifest
+    # A field with no default: the walk records no `default:` key, and the value is None.
+    assert api.manifest_value(f"default:{_MODULE}.Washer.size", module.Washer) is None
+    assert not any(key.startswith(f"default:{_MODULE}.Washer.") for key in manifest)
 
 
 def test_manifest_value_raises_lookup_error_for_a_default_its_owner_lacks(
@@ -261,12 +284,19 @@ def test_manifest_value_raises_lookup_error_for_a_default_its_owner_lacks(
 def test_manifest_value_reads_a_decorated_functions_default_through_its_wrapper(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The walk keys the wrapped function's default; a wrapper whose own parameter of the same
+    name has another default (`scale=10`) does not change what that key holds."""
     module = _keys_module(tmp_path, monkeypatch)
     manifest = fingerprint.get_stage_fingerprint(module.use)
-    key = f"default:{_MODULE}.decorated.scale"
 
-    assert manifest[key] == "3"
-    assert api.manifest_value(key, module.decorated) == "3"
+    for name in ("decorated", "rescaled"):
+        key = f"default:{_MODULE}.{name}.scale"
+        assert manifest[key] == "3", (key, sorted(manifest))
+        assert api.manifest_value(key, getattr(module, name)) == "3", key
+        assert api.manifest_value(key, inspect.unwrap(getattr(module, name))) == "3", key
+    wrapper_key = f"default:{_MODULE}.rescaled.<wrapper>.scale"
+    assert manifest[wrapper_key] == "10", sorted(manifest)
+    assert api.manifest_value(wrapper_key, module.rescaled) == "10"
 
 
 @pytest.mark.parametrize(
@@ -281,6 +311,12 @@ def test_manifest_value_reads_a_decorated_functions_default_through_its_wrapper(
         "out:result:tag",
         "partial:api_keys.helper.args",
         "default:api_keys.Model.model_config",
+        # A loader's keys other than its methods', whatever the dependency or output is named:
+        # a name that is itself a kind would make the inner key ambiguous.
+        "dep:const:func:pipeline.helper",
+        "dep:data:func:pipeline.helper",
+        "out:demo/make:schema:const:pipeline.SCALE",
+        "out:keyed/make:left:func:pipeline.decorate",
     ],
 )
 def test_manifest_value_refuses_a_key_no_object_gives(key: str) -> None:
@@ -541,6 +577,8 @@ def after_load(pipeline):
 
 def before_run(request):
     note("before-run", json.dumps(request, sort_keys=True))
+    if MODE == "passthrough":
+        return api.RunPlan(targets=request["targets"], refused={})
     kept, refused = PLANS[MODE]
     if request["targets"] is not None:
         kept = type(kept)(target for target in kept if target in request["targets"])
@@ -839,8 +877,25 @@ def test_a_pipeline_file_target_with_no_stages_runs_the_project_without_hooks(
     assert log == []
 
 
-# A stage of several outputs, written by a user loader whose `save` reads a helper and a
-# constant: each of its loader's keys is recorded under `out:<producer>:<key>:`.
+def test_a_hook_passing_an_empty_request_through_runs_nothing(tmp_path: pathlib.Path) -> None:
+    """Documented in `pivot.api.main`: `repro <dir>/pipeline.py` whose pipeline has no stage of
+    its own asks with `targets: []`, and a plan's empty list runs nothing, so a hook that passes
+    the request through runs nothing where the command without a hook runs the project."""
+    root, home = _driven_project(tmp_path)
+    (root / "sub").mkdir()
+    (root / "sub" / "pipeline.py").write_text(_EMPTY_PIPELINE)
+
+    code, stdout, stderr, log = _drive(root, home, "passthrough", "repro", "sub/pipeline.py")
+
+    assert code == 0, stdout + stderr
+    request = {"force": False, "single_stage": False, "targets": []}
+    assert f"before-run {json.dumps(request, sort_keys=True)}" in log, log
+    assert _outputs(root) == set(), sorted(_outputs(root))
+
+
+# A stage of several outputs named after kinds (`schema`, `default`), written by a user loader
+# whose `save` reads a helper and a constant, and a stage whose dependency is named after a kind
+# (`const`): each loader's keys are recorded under `out:<producer>:<key>:` and `dep:<name>:`.
 _KEYED_OUTPUT_PIPELINE = """\
 from typing import Annotated, TypedDict
 
@@ -864,25 +919,32 @@ class Shout(loaders.Loader[str, str]):
 
 
 class Both(TypedDict):
-    left: Annotated[str, Shout()]
-    right: Annotated[str, Shout()]
+    schema: Annotated[str, Shout()]
+    default: Annotated[str, Shout()]
 
 
 @stage
 def make() -> Both:
-    return {"left": "l", "right": "r"}
+    return {"schema": "s", "default": "d"}
+
+
+@stage
+def consume(const: Annotated[str, Shout()]) -> Annotated[str, Shout()]:
+    return const + "?"
 
 
 with Pipeline("keyed") as pipeline:
-    make()
+    consume(make()["schema"])
 """
 
 
-def test_manifest_value_reads_every_loader_key_of_a_stage_with_several_outputs(
+def test_manifest_value_reads_loader_methods_under_kind_named_dependencies_and_outputs(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An output of such a stage carries its own name in the key
-    (`out:keyed/make:left:func:...`), and each of those keys is read against the real lock."""
+    """A dependency's or an output's name may be a kind (`dep:const:`, `out:<stage>:schema:`),
+    so only the loader-method keys, whose form is anchored at the key's end, are read; each
+    equals the real lock's. Every other key under a dependency or an output raises
+    `ValueError`, never a wrong value."""
     root, home = tmp_path / "project", tmp_path / "home"
     root.mkdir()
     home.mkdir()
@@ -894,36 +956,34 @@ def test_manifest_value_reads_every_loader_key_of_a_stage_with_several_outputs(
 
     monkeypatch.chdir(root)
     monkeypatch.setattr(project, "_project_root_cache", root)
-    sys.path.insert(0, str(root))
-    monkeypatch.setattr(sys, "path", sys.path)
-    module = importlib.import_module("pipeline")
-    (lock,) = (root / ".pivot" / "stages").rglob("make.lock")
-    recorded = yaml.safe_load(lock.read_text())["code_manifest"]
-    objects = {
-        "func:pipeline.decorate": module.decorate,
-        "const:pipeline.SHOUT": module.SHOUT,
-        "func:pipeline.Shout.save": module.Shout.save,
-        "func:pipeline.Shout.load": module.Shout.load,
-    }
+    spec = importlib.util.spec_from_file_location("pipeline", root / "pipeline.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "pipeline", module)
+    spec.loader.exec_module(module)
+    methods = {"load": module.Shout.load, "save": module.Shout.save}
 
-    checked = dict[str, str]()
-    for key, value in recorded.items():
-        inner = next((tail for tail in objects if key.endswith(tail)), None)
-        if inner is None or not key.startswith("out:keyed/make:"):
-            continue
-        assert api.manifest_value(key, objects[inner]) == value, key
-        checked[key] = value
+    read, refused = list[str](), list[str]()
+    for lock in sorted((root / ".pivot" / "stages").rglob("*.lock")):
+        for key, value in yaml.safe_load(lock.read_text())["code_manifest"].items():
+            if not key.startswith(("dep:", "out:")) or key.endswith(":tag"):
+                continue
+            method = key.rpartition(":")[2]
+            if ":loader:pipeline.Shout:" in key and method in methods:
+                assert api.manifest_value(key, methods[method]) == value, key
+                read.append(key)
+            elif ":loader:" not in key:
+                with pytest.raises(ValueError, match="no object gives"):
+                    api.manifest_value(key, module.decorate)
+                refused.append(key)
 
-    assert sorted(checked) == [
-        "out:keyed/make:left:const:pipeline.SHOUT",
-        "out:keyed/make:left:func:pipeline.Shout.load",
-        "out:keyed/make:left:func:pipeline.Shout.save",
-        "out:keyed/make:left:func:pipeline.decorate",
-        "out:keyed/make:right:const:pipeline.SHOUT",
-        "out:keyed/make:right:func:pipeline.Shout.load",
-        "out:keyed/make:right:func:pipeline.Shout.save",
-        "out:keyed/make:right:func:pipeline.decorate",
-    ], sorted(recorded)
-    # The anchored loader-method form still reads the method itself
-    method_key = "out:keyed/make:left:loader:pipeline.Shout:save"
-    assert api.manifest_value(method_key, module.Shout.save) == recorded[method_key]
+    assert {
+        "dep:const:loader:pipeline.Shout:load",
+        "out:keyed/make:schema:loader:pipeline.Shout:save",
+        "out:keyed/make:default:loader:pipeline.Shout:save",
+    } <= set(read), read
+    assert {
+        "dep:const:func:pipeline.decorate",
+        "out:keyed/make:schema:func:pipeline.decorate",
+        "out:keyed/make:default:const:pipeline.SHOUT",
+    } <= set(refused), refused

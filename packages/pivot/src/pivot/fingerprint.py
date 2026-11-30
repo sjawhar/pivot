@@ -4056,20 +4056,11 @@ def manifest_value(key: str, obj: Any) -> str | None:
     from pivot import compose
 
     kind, _, ref = key.partition(":")
-    if kind in ("dep", "out"):
-        if _LOADER_METHOD_KEY.search(key):
-            return hash_function_ast(_method_function(obj))
-        # A loader's own keys, under `dep:<name>:` or `out:<key>:`
-        # (`merge_loader_fingerprint`). An output key holds the producer and, for a stage of
-        # several outputs, the output's own name (`types.identity_key`), and neither is a kind,
-        # so the inner key starts at the first segment that is one.
-        parts = ref.split(":")
-        inner = next(
-            (":".join(parts[at:]) for at, part in enumerate(parts) if part in _OBJECT_KEY_KINDS),
-            None,
-        )
-        if inner is not None:
-            return manifest_value(inner, obj)
+    if kind in ("dep", "out") and _LOADER_METHOD_KEY.search(key):
+        return hash_function_ast(_method_function(obj))
+    # A loader's other keys under `dep:<name>:` or `out:<key>:` (`merge_loader_fingerprint`)
+    # are not read: a dependency's or an output's name may be a kind itself, so the key does
+    # not say where its inner key starts.
     if kind not in _OBJECT_KEY_KINDS:
         raise ValueError(f"{key!r}: no object gives the value of a {kind!r} key")
     if kind in ("func", "class"):
@@ -4100,9 +4091,10 @@ def manifest_value(key: str, obj: Any) -> str | None:
         return xxhash.xxh64(_form(field.default).text.encode()).hexdigest()
     # `_process_default_values`: a scalar by its repr, a formed default by the digest of its
     # form, handles and a literal the code hash records by nothing, anything else by its
-    # immutable text. A decorated function's defaults are the wrapped function's, which is
-    # what the walk keyed.
-    owner = obj if name in dict(_function_defaults(obj)) else unwrap(obj)
+    # immutable text. A decorated function's defaults are keyed under the function it wraps,
+    # a wrapper's own under its `<binding>.<wrapper>` key.
+    wrapper_key = ref.rpartition(".")[0].endswith(".<wrapper>")
+    owner = obj if wrapper_key else unwrap(obj)
     defaults = dict(_function_defaults(owner))
     if name not in defaults:
         if name in _WALK_ONLY_DEFAULTS:

@@ -85,10 +85,14 @@ def main(hooks: Hooks | None = None) -> None:
       place of the run's ``index`` and ``total`` (``docs/architecture/watch.md``). A plan that
       would still run a refused target (kept and refused, refused beside the whole pipeline, or
       a dependency of a kept target, an instance of a mapped stage the run expands included)
-      or adds a target the command did not name is an error. ``--dry-run`` and ``--explain``
-      start no run and ask no hook; a watch session asks it for its first run only, and neither
-      its later runs nor runs a client requests over its RPC socket count a refusal, so such a
-      session ends as it would without one; a TUI quit early exits as it quits.
+      or adds a target the command did not name is an error. A plan's empty target list runs
+      nothing, also when the request's own list is empty: ``repro <dir>/pipeline.py`` whose
+      pipeline registers no stage of its own asks with ``targets: []``, so a hook that passes
+      the request's targets through unchanged runs nothing there, where the command without a
+      hook runs the whole project. ``--dry-run`` and ``--explain`` start no run and ask no
+      hook; a watch session asks it for its first run only, and neither its later runs nor
+      runs a client requests over its RPC socket count a refusal, so such a session ends as it
+      would without one; a TUI quit early exits as it quits.
 
     Pivot's workers start by importing the main module, so a script calls this under
     ``if __name__ == "__main__":``, with its hooks defined at module level.
@@ -134,28 +138,31 @@ def manifest_value(key: str, obj: Any) -> str | None:
       wrapper will do: the hash is the wrapped function's, which is what the walk records,
       unless the key is the wrapper's own (``<binding>.<wrapper>``). A property or a
       cached_property is its getter's hash, and the descriptor itself may be passed.
-    - ``dep:``/``out:``: a loader's key under the dependency or the output it belongs to; the
-      object its inner kind names (a loader method for ``:loader:<class>:<load|save|empty>``).
-      An output of a stage with several outputs carries its own name in the key, which is read.
+    - ``dep:``/``out:`` ``<name>:loader:<class>:<load|save|empty>``: the loader method; its
+      hash. A loader's other keys under ``dep:<name>:`` or ``out:<key>:`` are not read (a
+      dependency's or an output's name may itself be a kind, so the key does not say where the
+      inner key starts): they raise ``ValueError``.
     - ``schema:``: the pydantic model; its schema hash.
     - ``const:``: the constant's value: a scalar's repr, the form of a tuple or frozenset of
       scalars or of a compiled regex, or a user Enum member's class, name and value.
     - ``ext:``: the library object; where it is defined, ``<module>.<qualname>``.
     - ``default:<owner>.<name>``: the OWNER of the default, the function whose parameter
-      ``name`` it is (its wrapper will do: the defaults are read through it) or the dataclass
-      whose field ``name`` it is. A parameter's scalar default is its repr, a ``StageParams``
-      default the digest of its form, a tuple, frozenset or regex its form; a dataclass field's
-      default is the digest of its form.
+      ``name`` it is or the dataclass whose field ``name`` it is. For a decorated function the
+      defaults read are the wrapped function's, whichever of the two is passed, unless the key
+      is the wrapper's own (``<binding>.<wrapper>.<name>``). A parameter's scalar default is its
+      repr, a ``StageParams`` default the digest of its form, a tuple, frozenset or regex its
+      form; a dataclass field's default is the digest of its form.
 
     None where Pivot records no such text for ``obj``: a list as a constant, a dataclass field
-    with a default factory or one a base class declares (its key is that base's), a parameter
-    default the source spells as a literal (the code hash covers it). Raises ``LookupError``
-    for a ``default:`` key whose owner has no such default or field, and ``ValueError`` for a
-    key no single object gives: ``self:``, ``wire:``, ``dist:``, ``module:``, ``byname:``,
-    ``partial:``, ``file:``, a loader's ``config``, an output's ``tag``, and the ``default:``
-    keys of an lru_cache's ``cache_parameters``, a wrapper's ``__wrapped__`` and a pydantic
-    model's ``model_config``, whose values the walk computes from the stage's own objects and
-    not from the owner this function is given.
+    with no default, with a default factory (whose code is walked instead) or that a base class
+    declares (its key is that base's), and a parameter default the source spells as a literal
+    (the code hash covers it); the walk records no ``default:`` key for any of them. Raises
+    ``LookupError`` for a ``default:`` key whose function has no default of that name or whose
+    dataclass has no field of that name, and ``ValueError`` for a key this function does not
+    compute: ``self:``, ``wire:``, ``dist:``, ``module:``, ``byname:``, ``partial:``,
+    ``file:``, a loader's keys other than its methods' (its ``config`` among them), an output's
+    ``tag``, and the ``default:`` keys of an lru_cache's ``cache_parameters``, a wrapper's
+    ``__wrapped__`` and a pydantic model's ``model_config``.
 
     The ``const:`` and ``default:`` texts of tuples, frozensets and regexes may change when Pivot
     narrows module constants and defaults to scalars (a ``feat!`` to this module).
