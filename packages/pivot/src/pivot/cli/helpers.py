@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import enum
 import importlib
 import sys
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
     from pivot.cli import CliContext
     from pivot.expansion import Expansion, InstanceChecks
     from pivot.registry import PipelineLike, RegistryStageInfo
-    from pivot.remote.run_cache import RemoteRef
+    from pivot.remote.run_cache import RemoteRef, RowPush
     from pivot.storage import listing, track
     from pivot.storage.store import WorkspaceStore
     from pivot.types import StageExplanation
@@ -501,16 +502,16 @@ def resolve_stage_names(stages: list[str] | None) -> list[str] | None:
     return resolved
 
 
-def remote_run_cache_ref(flag: bool | None) -> RemoteRef | None:
+def remote_run_cache_ref(flag: bool | None, *, remote_name: str | None = None) -> RemoteRef | None:
     """The remote whose run-cache rows the command reads (`pivot repro`, `status`, `pull`) or
-    sends (`pivot push`): the default remote when ``--remote-run-cache`` is given (``flag``
-    True), or when neither it nor ``--no-remote-run-cache`` is (``flag`` None) and
-    ``remote.run_cache`` is true; None otherwise. A remote it cannot open is refused
-    (``_default_remote_ref``)."""
+    sends (`pivot push`): the remote ``remote_name`` (`push -r NAME`; None: the default remote)
+    when ``--remote-run-cache`` is given (``flag`` True), or when neither it nor
+    ``--no-remote-run-cache`` is (``flag`` None) and ``remote.run_cache`` is true; None
+    otherwise. A remote it cannot open is refused (``_remote_ref``)."""
     from pivot import config
 
-    return _default_remote_ref(
-        flag, "--remote-run-cache", "remote.run_cache", config.get_remote_run_cache
+    return _remote_ref(
+        flag, "--remote-run-cache", "remote.run_cache", config.get_remote_run_cache, remote_name
     )
 
 
@@ -521,20 +522,25 @@ def push_ref(flag: bool | None) -> RemoteRef | None:
     refuses."""
     from pivot import config
 
-    return _default_remote_ref(
-        flag, "--push", "remote.push_on_repro", config.get_remote_push_on_repro
+    return _remote_ref(
+        flag, "--push", "remote.push_on_repro", config.get_remote_push_on_repro, None
     )
 
 
-def _default_remote_ref(
-    flag: bool | None, option: str, key: str, configured: Callable[[], bool]
+def _remote_ref(
+    flag: bool | None,
+    option: str,
+    key: str,
+    configured: Callable[[], bool],
+    remote_name: str | None,
 ) -> RemoteRef | None:
-    """The default remote when ``flag`` asks for it (``option`` given: True; its ``--no-`` form:
-    False), or when there is no flag (None) and the config ``key`` is true (``configured``, read
-    only then); None otherwise. The remote is opened once (``sync.create_remote_from_name``); one
-    it cannot open (no remote configured, several and no ``default_remote``, the backend's
-    library not installed) is refused, exit 1, naming what asked for it (and, for ``key``, how to
-    turn it off), then the cause, which names the setting to fix."""
+    """The remote ``remote_name`` (None: the default remote) when ``flag`` asks for it
+    (``option`` given: True; its ``--no-`` form: False), or when there is no flag (None) and the
+    config ``key`` is true (``configured``, read only then); None otherwise. The remote is opened
+    once (``sync.create_remote_from_name``); one it cannot open (no remote configured, several
+    and no ``default_remote``, no remote of that name, the backend's library not installed) is
+    refused, exit 1, naming what asked for it (and, for ``key``, how to turn it off), then the
+    cause, which names the setting to fix."""
     from pivot.remote import run_cache, sync
 
     if flag is None:
@@ -549,10 +555,81 @@ def _default_remote_ref(
     else:
         return None
     try:
-        remote, name = sync.create_remote_from_name(None)
+        remote, name = sync.create_remote_from_name(remote_name)
     except exceptions.RemoteError as e:
         raise click.ClickException(f"{asked_by}: {e.format_user_message()}") from e
     return run_cache.RemoteRef(name, remote.url)
+
+
+# A --watch, --serve or --tui session takes neither remote option: the refusal of either one
+# there, and the note for a config key that would turn one on
+_REMOTE_OPTIONS_IN_A_SESSION = (
+    "--push and --remote-run-cache do not work with --watch, --serve or --tui: Pivot gives those "
+    + 'modes bug fixes only (docs/design/decisions.md, "Consumers and deletion")'
+)
+_REMOTE_KEYS_IN_A_SESSION = (
+    "remote.run_cache and remote.push_on_repro do not apply with --watch, --serve or --tui: this "
+    + "session reads and pushes no run-cache row."
+)
+
+
+def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
+    remote_run_cache: bool | None,
+    push: bool | None,
+    *,
+    watch: bool,
+    serve: bool,
+    tui: bool,
+    dry_run: bool,
+    explain: bool,
+) -> tuple[RemoteRef | None, RemoteRef | None]:
+    """The remotes a `pivot repro` run reads run-cache rows from (``remote_run_cache_ref``) and
+    pushes each stage it finishes to (``push_ref``), from ``--remote-run-cache`` and ``--push``
+    (None: neither form given) and their config keys, each resolved once, before any stage.
+
+    --dry-run and --explain finish no stage: ``--push`` with either is refused (exit 2), and
+    ``remote.push_on_repro`` there is named once on stderr and pushes nothing; neither reads a
+    remote row. A --watch, --serve or --tui session takes neither option: either one given is
+    refused (exit 2), and a config key that would turn one on there is named once on stderr and
+    gives no remote. Only a one-shot run gets the remotes."""
+    from pivot import config
+
+    if dry_run or explain:
+        option = "--explain" if explain else "--dry-run"
+        if push:
+            why = "it finishes no stage" if explain else "a dry run finishes no stage"
+            raise click.UsageError(f"--push cannot be used with {option}: {why}")
+        if push is None and config.get_remote_push_on_repro():
+            click.echo(
+                f"remote.push_on_repro does not apply to {option}: it pushes nothing", err=True
+            )
+        return None, None
+    if watch or serve or tui:
+        if remote_run_cache or push:
+            raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)
+        if (remote_run_cache is None and config.get_remote_run_cache()) or (
+            push is None and config.get_remote_push_on_repro()
+        ):
+            click.echo(_REMOTE_KEYS_IN_A_SESSION, err=True)
+        return None, None
+    return remote_run_cache_ref(remote_run_cache), push_ref(push)
+
+
+def row_pushes_line(head: str, pushes: Iterable[RowPush], *, not_committed: bool) -> str:
+    """``head``, then how many of ``pushes`` had each outcome, in the order of
+    ``RowPush.outcome``; ``not committed`` only where a run counts it (`pivot repro --push`)."""
+    counts = collections.Counter(pushed.outcome for pushed in pushes)
+    parts = [
+        f"{counts['created']} created",
+        f"{counts['already']} already on the remote",
+        f"{counts['repaired']} repaired",
+        f"{counts['replaced']} replaced",
+        f"{counts['unreadable']} unreadable",
+        f"{counts['no_row']} without a row",
+        *([f"{counts['not_committed']} not committed"] if not_committed else []),
+        f"{counts['failed']} failed",
+    ]
+    return f"{head}: {', '.join(parts)}"
 
 
 class TransferProgress:

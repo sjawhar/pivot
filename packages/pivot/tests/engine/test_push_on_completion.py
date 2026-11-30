@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import cli, exceptions
-from pivot.remote import protocol
+from pivot.remote import protocol, storage
 from tests import conftest
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     import click.testing
     from pytest_mock import MockerFixture
 
-type _Remote = restores._Remote  # pyright: ignore[reportPrivateUsage]
+type _Remote = restores._Remote
 
 _REMOTE = restores._REMOTE
 _CHAIN = shared._CHAIN
@@ -173,10 +173,11 @@ def test_no_commit_push_sends_only_committed_stages(
 
 def _unreachable_detail(url: str, objects: set[str]) -> str:
     """The cause a push names when the backend at ``url`` cannot be reached to ask for
-    ``objects``: the backend's own message, on one line."""
+    ``objects``: the backend's own message (a ``RemoteConnectionError`` once its retries are
+    spent), on one line."""
     try:
         asyncio.run(protocol.open_remote(url).bulk_exists(sorted(objects)))
-    except exceptions.RemoteUnreachableError as error:
+    except exceptions.RemoteConnectionError as error:
         why = " ".join(exceptions.describe_error(error).split()).rstrip(".")
         return f"the remote could not say which of the stage's objects it holds: {why}"
     raise AssertionError(f"{url} answered")
@@ -207,6 +208,10 @@ def test_repro_push_to_an_unreachable_remote_names_each_failed_push(
     once-per-run rule is for row reads alone), and the command exits 1."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
+    # The pushes run in this process, whose S3 client settings an earlier test may have built
+    # (``storage._get_s3_config`` keeps them for the process): this run builds its own from the
+    # project's `remote.retries: 0`, as a `pivot repro` process does
+    monkeypatch.setattr(storage, "_cached_s3_config", None)
     log = tmp_path / "stage-runs.log"
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         restores._chain_project(root, log, url)

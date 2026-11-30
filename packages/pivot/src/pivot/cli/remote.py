@@ -271,6 +271,15 @@ def _normalize_cli_targets(
 @click.option("-r", "--remote", "remote_name", help="Remote name (uses default if not specified)")
 @click.option("--dry-run", "-n", is_flag=True, help="Show what would be pushed")
 @click.option("-j", "--jobs", type=click.IntRange(min=1), default=None, help="Parallel upload jobs")
+@click.option(
+    "--remote-run-cache/--no-remote-run-cache",
+    "remote_run_cache",
+    default=None,
+    help="Also push the run-cache row of each stage pushed that has a lock and a local row at its "
+    + "key, once the remote itself holds every object the row names, so that `pivot repro "
+    + "--remote-run-cache` in another clone restores the stage with no run. Default: the "
+    + "remote.run_cache config key.",
+)
 @click.pass_context
 def push(
     ctx: click.Context,
@@ -278,12 +287,15 @@ def push(
     remote_name: str | None,
     dry_run: bool,
     jobs: int | None,
+    remote_run_cache: bool | None,
 ) -> None:
     """Push cached outputs to remote storage.
 
     TARGETS can be stage names or file paths. If specified, pushes those outputs: what
     'pivot pull' of the same targets fetches. Otherwise, pushes all cached files. An object the
-    remote lacks and the local cache does not hold fails the push, naming it.
+    remote lacks and the local cache does not hold fails the push, naming it. With
+    --remote-run-cache, the run-cache row of each stage pushed follows its objects; a row that
+    cannot be pushed fails the push, naming its stage.
     """
     cli_ctx = cli_helpers.get_cli_context(ctx)
     quiet = cli_ctx["quiet"]
@@ -295,6 +307,10 @@ def push(
     # state directory when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
+    # The rows go where the objects go, with -r NAME too
+    rows_on = (
+        cli_helpers.remote_run_cache_ref(remote_run_cache, remote_name=remote_name) is not None
+    )
     remote_storage, resolved_name = transfer.create_remote_from_name(remote_name)
 
     # Per-stage state_dir lookup when pipeline is available (e.g., --all mode)
@@ -307,6 +323,13 @@ def push(
     normalized = _normalize_cli_targets(targets, known_stages=stage_names)
     targets_list = _get_targets_list(normalized)
 
+    shown = display.escape_control(resolved_name)
+    # Under the option: the row line, whether any stage has a row to push, each row's error,
+    # and whether a row push failed
+    row_line: str | None = None
+    has_rows = False
+    row_errors = list[str]()
+    rows_failed = False
     if dry_run:
         with state.open_readonly(state_dir, create=False) as readonly_db:
             result = transfer.push_dry_run(
@@ -319,6 +342,16 @@ def push(
                 jobs,
                 all_stages=all_stages,
                 templates=templates,
+                run_cache=rows_on,
+            )
+        if "rows" in result:
+            staged = result["rows"]
+            has_rows = bool(staged)
+            row_line = (
+                f"Would push run-cache rows to '{shown}': "
+                + ", ".join(display.escape_control(stage) for stage in staged)
+                if staged
+                else f"Would push no run-cache rows to '{shown}'"
             )
     else:
         # Remote hash tracking is project-level (not per-stage), so use the
@@ -327,7 +360,7 @@ def push(
             state.StateDB(state_dir) as state_db,
             cli_helpers.TransferProgress("Uploaded", quiet=quiet) as progress,
         ):
-            result = transfer.push(
+            pushed = transfer.push(
                 cache_dir,
                 state_dir,
                 remote_storage,
@@ -338,7 +371,21 @@ def push(
                 progress.callback,
                 all_stages=all_stages,
                 templates=templates,
+                run_cache=rows_on,
             )
+        result = pushed
+        if "rows" in pushed:
+            rows = pushed["rows"]
+            has_rows = bool(rows)
+            row_line = cli_helpers.row_pushes_line(
+                f"Run-cache rows to '{shown}'", rows.values(), not_committed=False
+            )
+            row_errors = [
+                f"{stage}: {row.detail}"
+                for stage, row in rows.items()
+                if row.outcome in ("unreadable", "failed")
+            ]
+            rows_failed = any(row.outcome == "failed" for row in rows.values())
 
     transferred = result["transferred"]
     skipped = result["skipped"]
@@ -346,10 +393,10 @@ def push(
     if not transferred + skipped + failed:
         if not quiet:
             click.echo("No files to push")
-        return
-
-    if not quiet:
-        shown = display.escape_control(resolved_name)
+        # With no file to push, a row to push still goes
+        if not has_rows:
+            return
+    elif not quiet:
         if dry_run:
             click.echo(f"Would push {transferred} file(s) to '{shown}'")
         else:
@@ -357,10 +404,13 @@ def push(
                 f"Pushed to '{shown}': {transferred} transferred, {skipped} skipped, "
                 + f"{failed} failed"
             )
+    if row_line is not None and not quiet:
+        click.echo(row_line)
 
     # Always print errors to stderr and exit non-zero on failures
     cli_helpers.print_transfer_errors(result["errors"])
-    if failed > 0:
+    cli_helpers.print_transfer_errors(row_errors)
+    if failed > 0 or rows_failed:
         raise SystemExit(1)
 
 

@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from pivot.cli import console as tui_console
     from pivot.cli.status import Explained
     from pivot.executor import ExecutionSummary
-    from pivot.remote.run_cache import RemoteRef
+    from pivot.remote.run_cache import RemoteRef, RowPush
 
 
 _logger = logging.getLogger(__name__)
@@ -103,6 +103,7 @@ def _configure_oneshot_source(
     allow_uncached_incremental: bool,
     checkout_missing: bool,
     remote_run_cache: RemoteRef | None,
+    push: RemoteRef | None,
 ) -> None:
     """Configure OneShotSource for non-watch mode."""
     eng.add_source(
@@ -117,6 +118,7 @@ def _configure_oneshot_source(
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
             remote_run_cache=remote_run_cache,
+            push=push,
         )
     )
 
@@ -360,6 +362,7 @@ def _run_pipeline(
     allow_uncached_incremental: bool,
     checkout_missing: bool,
     remote_run_cache: RemoteRef | None,
+    push: RemoteRef | None,
 ) -> dict[str, ExecutionSummary] | None:
     """Run pipeline with unified watch/non-watch execution.
 
@@ -460,6 +463,7 @@ def _run_pipeline(
         jsonl_callback=jsonl_callback,
         cancel_event=cancel_event,
         remote_run_cache=remote_run_cache,
+        push=push,
     )
 
 
@@ -789,12 +793,16 @@ def _run_oneshot_mode(
     jsonl_callback: Callable[[dict[str, object]], None] | None,
     cancel_event: threading.Event | None,
     remote_run_cache: RemoteRef | None,
+    push: RemoteRef | None,
 ) -> dict[str, ExecutionSummary]:
-    """Run non-watch (one-shot) mode with unified event-driven execution.
+    """Run non-watch (one-shot) mode with unified event-driven execution. With ``push``, after
+    the summary, the push line (text mode) and a line on stderr for each failed push (every
+    mode) are printed.
 
     Raises:
         TargetsLeftOutError: The run left out named targets for a missing input
             (``Engine.left_out_targets``), after it ran the others and reported its results.
+        SystemExit: Exit 1 when a push failed (``Engine.push_failures``), after the summary.
     """
     from pivot.executor import core as executor_core
 
@@ -805,6 +813,10 @@ def _run_oneshot_mode(
     use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
     # The targets the engine left out, copied from it once its run returns
     left_out = dict[str, exceptions.DependencyNotFoundError]()
+    # What each stage's push did, and each failed push's cause, copied from the engine once its
+    # run returns
+    pushed: dict[str, RowPush] = {}
+    push_failures = dict[str, str]()
 
     # TUI mode for oneshot via RPC
     if tui and run_id:
@@ -869,8 +881,9 @@ def _run_oneshot_mode(
                     on_error=on_error,
                     allow_uncached_incremental=allow_uncached_incremental,
                     checkout_missing=checkout_missing,
-                    # A --tui run reads no remote run-cache rows
+                    # A --tui run takes neither option (`cli_helpers.repro_remote_refs`)
                     remote_run_cache=None,
+                    push=None,
                 )
                 await eng.run(exit_on_completion=True)
                 left_out.update(eng.left_out_targets)
@@ -914,9 +927,12 @@ def _run_oneshot_mode(
                 allow_uncached_incremental=allow_uncached_incremental,
                 checkout_missing=checkout_missing,
                 remote_run_cache=remote_run_cache,
+                push=push,
             )
             await eng.run(exit_on_completion=True)
             left_out.update(eng.left_out_targets)
+            pushed.update(eng.push_outcomes)
+            push_failures.update(eng.push_failures)
             stage_results = await result_sink.get_results()
             return _run_common.convert_results(stage_results)
 
@@ -960,8 +976,26 @@ def _run_oneshot_mode(
         )
         console.failed_stages(failed_stage_names)
 
+    # The push line, after the summary, in text mode
+    if push is not None and console and results:
+        click.echo(
+            cli_helpers.row_pushes_line(
+                f"Run-cache rows pushed to '{display.escape_control(push.name)}'",
+                pushed.values(),
+                not_committed=True,
+            )
+        )
+    # Each failed push, named after the summary in every output mode
+    for stage in sorted(push_failures):
+        click.echo(
+            display.safe_message(f"Run-cache push failed for {stage}: {push_failures[stage]}"),
+            err=True,
+        )
+
     if left_out:
         raise exceptions.TargetsLeftOutError(left_out)
+    if push_failures:
+        raise SystemExit(1)
     return results
 
 
@@ -1067,8 +1101,18 @@ def _run_oneshot_mode(
     default=None,
     help="Restore a stage that no lock matches and the local run cache has no row for from the "
     + "default remote's run-cache row, with no run; a row that cannot restore it is named and the "
-    + "stage runs. Read by a run without --dry-run, --explain, --watch or --tui. Default: the "
-    + "remote.run_cache config key.",
+    + "stage runs. --dry-run and --explain read no row; refused with --watch, --serve and --tui. "
+    + "Default: the remote.run_cache config key.",
+)
+@click.option(
+    "--push/--no-push",
+    "push",
+    default=None,
+    help="Push each stage's objects and run-cache row to the default remote as soon as the stage "
+    + "finishes, so that `pivot repro --remote-run-cache` in another clone restores it with no "
+    + "run; a push that fails is named after the summary and the command exits 1. Refused with "
+    + "--dry-run, --explain, --watch, --serve and --tui. Default: the remote.push_on_repro "
+    + "config key.",
 )
 @click.pass_context
 def repro(
@@ -1092,6 +1136,7 @@ def repro(
     checkout_missing: bool,
     allow_missing: bool,
     remote_run_cache: bool | None,
+    push: bool | None,
 ) -> None:
     """Reproduce pipeline stages with full dependency resolution.
 
@@ -1234,6 +1279,18 @@ def repro(
     if not has_stages and not dry_run and not as_json:
         raise click.ClickException("No pipeline found (pipeline.py)")
 
+    # The remotes the run reads rows from and pushes to, resolved once, before any stage: only a
+    # one-shot run takes them (`cli_helpers.repro_remote_refs`)
+    run_cache_remote, push_remote = cli_helpers.repro_remote_refs(
+        remote_run_cache,
+        push,
+        watch=watch,
+        serve=serve,
+        tui=tui_flag,
+        dry_run=dry_run,
+        explain=explain,
+    )
+
     # Handle explain mode
     if explain:
         _output_explain(
@@ -1264,11 +1321,6 @@ def repro(
         )
         return
 
-    # The remote whose rows the run reads, resolved once, before any stage. Only a one-shot run
-    # without --tui reads them: a --watch, --serve or --tui run reads none.
-    run_cache_remote = (
-        None if watch or tui_flag else cli_helpers.remote_run_cache_ref(remote_run_cache)
-    )
     try:
         results = _run_pipeline(
             stages_list,
@@ -1287,6 +1339,7 @@ def repro(
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
             remote_run_cache=run_cache_remote,
+            push=push_remote,
         )
     except KeyboardInterrupt:
         if show_human_output:

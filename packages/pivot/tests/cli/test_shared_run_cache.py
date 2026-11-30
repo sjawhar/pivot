@@ -969,8 +969,8 @@ def test_push_on_repro_is_ignored_with_a_note_where_push_is_refused(
     tmp_path: pathlib.Path, moto_services: dict[str, str], option: str
 ) -> None:
     """B20: with `remote.push_on_repro: true`, `pivot repro --dry-run` (or --explain) goes on and
-    prints what it prints with the key off, and one note on stderr before it; nothing reaches
-    the remote."""
+    prints what it prints with the key off, and one note on stderr besides; nothing reaches the
+    remote."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     plain = helpers.run_pivot(made.a, made.home, "repro", option, extra_env=bucket.remote.env)
@@ -983,9 +983,11 @@ def test_push_on_repro_is_ignored_with_a_note_where_push_is_refused(
     helpers.ok(plain)
     helpers.ok(noted)
     assert noted.stdout == plain.stdout
-    assert noted.stderr == (
-        f"remote.push_on_repro does not apply to {option}: it pushes nothing\n" + plain.stderr
-    )
+    note = f"remote.push_on_repro does not apply to {option}: it pushes nothing"
+    stderr = noted.stderr.splitlines()
+    assert stderr.count(note) == 1, noted.stderr
+    stderr.remove(note)
+    assert stderr == plain.stderr.splitlines()
     assert _ran(made.log) == []
     assert _bucket_keys(bucket, _PREFIX) == []
 
