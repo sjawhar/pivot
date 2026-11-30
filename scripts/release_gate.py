@@ -16,7 +16,7 @@ comes with a notice that names the reason:
 - Main changed ``.github/workflows`` after the commit. GitHub refuses a ``GITHUB_TOKEN`` push of
   a tag whose commit carries workflow files that no branch carries.
 
-A held commit is in the release of the first commit tested after the change that held it.
+A held commit is in the first release of a commit that contains the change that held it.
 
 ## Usage
 
