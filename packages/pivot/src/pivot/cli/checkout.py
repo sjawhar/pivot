@@ -753,7 +753,8 @@ def checkout(
     If no targets specified, restores all tracked files and stage outputs.
     Use --only-missing to skip files that already exist (safe for local modifications).
     A stage mapped over a directory output restores its instances' outputs once its producer
-    is current; naming one whose producer is not current is refused.
+    is current; naming one whose producer is not current is refused. Without targets, a
+    tracked file the checkout restores counts as present for that.
     """
     if force and only_missing:
         raise click.ClickException("--force and --only-missing are mutually exclusive")
@@ -779,12 +780,19 @@ def checkout(
     )
 
     # Get stage output info from lock files (cached outputs only), each mapped stage expanded
-    # into its instances when its producer is current, as a run would expand it
+    # into its instances when its producer is current, as a run would expand it. A checkout with
+    # no targets restores the tracked files the workspace lacks before any stage reads them, so
+    # a producer that reads one is explained as if it were there, as the run after it would be.
     pipeline = cli_decorators.get_pipeline_from_context()
     stage_outputs = dict[str, Expected]()
     output_state_dirs = dict[str, pathlib.Path]()
     if pipeline is not None:
-        result, _ = cli_helpers.expand_mapped_stages()
+        restorable = (
+            cli_helpers.missing_tracked_files(cache_dir)
+            if not targets and pipeline.list_templates()
+            else None
+        )
+        result, _ = cli_helpers.expand_mapped_stages(restorable=restorable)
         targets = cli_helpers.require_expanded_targets(targets, result)
         stage_outputs, output_state_dirs = _get_stage_output_info(cache_dir)
 

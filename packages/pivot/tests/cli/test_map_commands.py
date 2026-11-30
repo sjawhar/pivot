@@ -620,6 +620,34 @@ def test_untargeted_pull_restores_the_instances_when_the_producer_reads_a_tracke
 
 
 @pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_alone_restores_the_instances_when_the_producer_reads_a_tracked_input(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """`pivot pull` is a fetch and then a checkout. p/plan's input, data/raw/plan.yaml, is
+    tracked with `pivot track` and git ignores it, so a fresh clone lacks it until the pull
+    restores it. One `pivot pull` with no targets restores the instances' outputs itself,
+    as it restores every other output: no later `pivot checkout` has anything to restore."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    (root / ".gitignore").write_text("/data/p/\n/data/raw/plan.yaml\n")
+    _ok(helpers.run_pivot(root, home, "track", "data/raw/plan.yaml"))
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "base"))
+    clone = tmp_path / "clone"
+    _ok(helpers.run_cli(root.parent, home, "git", "clone", "-q", str(root), str(clone)))
+
+    pulled = _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
+    outputs = ("cut@a", "cut@b", "build@a", "build@b")
+    restored = {stage: (clone / "data" / "p" / f"{stage}.yaml").is_file() for stage in outputs}
+    checkout = _ok(helpers.run_pivot(clone, home, "checkout", extra_env=env))
+
+    assert restored == dict.fromkeys(outputs, True), pulled
+    assert "Restored" not in checkout, checkout
+
+
+@pytest.mark.usefixtures("moto_services")
 def test_push_of_a_mapped_stage_sends_the_listing_a_clone_needs_to_expand_it(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:

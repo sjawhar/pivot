@@ -327,3 +327,89 @@ def test_status_without_a_pipeline_suggests_a_pull_that_downloads_what_it_counts
     assert pulled.returncode == 0, f"{suggested[0]!r} refused: {out}"
     assert "1 transferred, 0 skipped, 0 failed" in out, out
     assert (clone / _NOTES).read_text() == "notes v2\n", out
+
+
+_SUB_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def shout(words: str) -> str:
+    return words.upper()
+
+
+with Pipeline("sub") as pipeline:
+    shout(pipeline.input("words.txt", t=str))
+"""
+
+
+@pytest.mark.parametrize("status_args", [(), ("--all",)], ids=["plain", "all"])
+def test_status_without_a_root_pipeline_counts_what_its_suggested_pull_downloads(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], status_args: tuple[str, ...]
+) -> None:
+    """The project root holds no `pipeline.py`; its one pipeline lives in `sub/`, the layout of
+    the multi-pipeline guide. Its stage ran and was pushed, and a fresh clone runs from the
+    root. `pivot status --remote` there counts the files a pull of every pipeline downloads,
+    as `pivot pull --all --dry-run` counts them, and suggests a pull that runs and transfers
+    that many."""
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "source"
+    (root / "sub").mkdir(parents=True)
+    (root / "data" / "raw").mkdir(parents=True)
+    env = {
+        "AWS_ENDPOINT_URL": moto_services["s3"],
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
+    bucket = f"untargeted-{uuid.uuid4().hex[:8]}"
+    s3 = cast(
+        "_MotoS3Client",
+        boto3.client(
+            "s3",
+            endpoint_url=moto_services["s3"],
+            region_name="us-east-1",
+            aws_access_key_id="x",
+            aws_secret_access_key="x",
+        ),
+    )
+    s3.create_bucket(Bucket=bucket)
+    for args in (
+        ("git", "init", "-q"),
+        ("git", "config", "user.email", "t@example.com"),
+        ("git", "config", "user.name", "t"),
+    ):
+        _ok(helpers.run_cli(root, home, *args))
+    _ok(helpers.run_pivot(root, home, "init"))
+    (root / "sub" / "pipeline.py").write_text(_SUB_PIPELINE)
+    (root / "data" / "raw" / "words.txt").write_text("words\n")
+    (root / ".gitignore").write_text("/data/sub/\n")
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "default_remote", "origin"))
+    _ok(helpers.run_pivot(root, home, "repro", "--all", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", "--all", extra_env=env))
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "base"))
+    clone = tmp_path / "clone"
+    _ok(helpers.run_cli(tmp_path, home, "git", "clone", "-q", str(root), str(clone)))
+
+    dry_run = _ok(helpers.run_pivot(clone, home, "pull", "--all", "--dry-run", extra_env=env))
+    proc = helpers.run_pivot(
+        clone, home, "status", "--remote-only", "--json", *status_args, extra_env=env
+    )
+    _ok(proc)
+    status = json.loads(proc.stdout)
+    suggestions = list[str](status["suggestions"]) if "suggestions" in status else list[str]()
+    suggested = [s for s in suggestions if "`pivot pull" in s]
+
+    assert "Would pull 1 file(s) from 'origin'" in dry_run, dry_run
+    assert status["remote"]["pull_count"] == 1, status
+    assert len(suggested) == 1, status
+    command = suggested[0].split("`")[1].split()
+    assert command[:2] == ["pivot", "pull"], suggested
+    pulled = helpers.run_pivot(clone, home, *command[1:], extra_env=env)
+    out = pulled.stdout + pulled.stderr
+    assert pulled.returncode == 0, f"{suggested[0]!r} refused: {out}"
+    assert "1 transferred, 0 skipped, 0 failed" in out, out
+    assert (clone / "data" / "sub" / "shout.txt").read_text() == "WORDS\n", out

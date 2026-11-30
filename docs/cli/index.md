@@ -553,7 +553,7 @@ pivot checkout [TARGETS...] [OPTIONS]
 
 **Arguments:**
 
-- `TARGETS` - Targets to restore (optional, restores all if not specified)
+- `TARGETS` - Targets to restore (optional, restores all if not specified). Without targets, a stage mapped over a directory output restores its instances' outputs when its producer is current, a tracked file the workspace lacks counting as present at the hash its `.pvt` records, since the same checkout restores it
 
 **Options:**
 

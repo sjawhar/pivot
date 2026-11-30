@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import enum
 import importlib
+import os
 import sys
 from typing import TYPE_CHECKING, Any, cast, override
 
@@ -447,6 +448,19 @@ def own_member_skip(cache_dir: pathlib.Path) -> track.PvtSkip:
         config.locate_state_dir(),
         cache_dir,
     )
+
+
+def missing_tracked_files(cache_dir: pathlib.Path) -> dict[str, track.PvtData]:
+    """The tracked paths the workspace lacks, with their ``.pvt`` data (the discovery
+    ``own_member_skip`` applies, with ``cache_dir`` the cache object root): those a bare pull or
+    checkout restores before anything reads them, so its expansion of the mapped stages
+    (``expand_mapped_stages``'s ``restorable``) counts them as present at their recorded hash."""
+    from pivot.storage import track as track_mod
+
+    tracked = track_mod.discover_pvt_files(
+        project.get_project_root(), skip=own_member_skip(cache_dir)
+    )
+    return {path: data for path, data in tracked.items() if not os.path.exists(path)}
 
 
 def _json_default(obj: Any) -> Any:  # noqa: ANN401 - json.dumps default requires Any

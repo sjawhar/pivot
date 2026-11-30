@@ -224,13 +224,9 @@ def _expand_every_mapped_stage(
     fails (a stage whose fingerprint cannot be taken), every mapped stage stays unexpanded,
     with a warning naming why, and the transfer goes on without their instances; checkout and a
     run report the error. Returns the hashes downloaded."""
-    if pipeline is None:
+    if pipeline is None or not pipeline.list_templates():
         return frozenset()
-    tracked = track.discover_pvt_files(
-        project.get_project_root(),
-        skip=cli_helpers.own_member_skip(config.locate_cache_dir() / "files"),
-    )
-    restorable = {path: data for path, data in tracked.items() if not pathlib.Path(path).exists()}
+    restorable = cli_helpers.missing_tracked_files(config.locate_cache_dir() / "files")
     try:
         _, downloaded, _ = _expand_fetching_listings(
             pipeline.list_templates(), fetch_listings, restorable=restorable
