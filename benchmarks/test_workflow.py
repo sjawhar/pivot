@@ -55,20 +55,25 @@ def _helper_commit(repo: pathlib.Path, name: str, files: tuple[str, ...] = ()) -
     return _helper_git(repo, "rev-parse", "HEAD")
 
 
+def _helper_items(value: object) -> list[object]:
+    """What GitHub's object filter reads: an array's items, or an object's values."""
+    if isinstance(value, list):
+        return cast("list[object]", value)
+    if isinstance(value, dict):
+        return list(cast("dict[str, object]", value).values())
+    return []
+
+
 def _helper_lookup(context: dict[str, Any], path: str) -> object:
-    """Resolve a property path. A `*` part maps the rest of the path over an array, as GitHub's
-    object filter does: `labels.*.name` is the list of the label names."""
+    """Resolve a property path. A `*` part maps the rest of the path over a collection, as
+    GitHub's object filter does: `labels.*.name` is the list of the label names, and
+    `needs.*.result` the list of the needed jobs' results."""
     values: list[object] = [context]
     mapped = False
     for part in path.split("."):
         if part == "*":
             mapped = True
-            values = [
-                item
-                for value in values
-                if isinstance(value, list)
-                for item in cast("list[object]", value)
-            ]
+            values = [item for value in values for item in _helper_items(value)]
             continue
         values = [
             cast("dict[str, object]", value).get(part) if isinstance(value, dict) else None
@@ -92,10 +97,10 @@ def _helper_contains(haystack: object, needle: object) -> bool:
 
 
 def _helper_evaluate_expression(text: str, context: dict[str, Any]) -> object:
-    """Evaluate the `||`, `&&`, `==`, `!=`, `contains()`, `fromJSON()`, `failure()`, literal and
+    """Evaluate the `||`, `&&`, `==`, `!=`, `contains()`, `fromJSON()`, `always()`, literal and
     property subset of GitHub expressions: `&&` binds tighter than `||`, and each returns one of
-    its operands. `failure()` is the context's `failure`: whether a job the evaluated one needs
-    failed."""
+    its operands. `always()` is true, as it is in a job's `if`; which jobs a condition lets run
+    then follows from `needs.<job>.result` in the context."""
     tokens: list[str] = _TOKEN.findall(text)
     if "".join(tokens).replace(" ", "") != re.sub(r"\s", "", text):
         raise NotImplementedError(f"unsupported expression: {text!r}")
@@ -123,9 +128,9 @@ def _helper_evaluate_expression(text: str, context: dict[str, Any]) -> object:
             return {"true": True, "false": False, "null": None}[token]
         if position < len(tokens) and tokens[position] == "(":
             take("(")
-            if token == "failure":
+            if token == "always":
                 take(")")
-                return bool(context["failure"])
+                return True
             if token == "fromJSON":
                 value = either()
                 take(")")
@@ -612,26 +617,52 @@ def test_every_scenario_a_bench_job_times_has_both_limits(
 
 
 @pytest.mark.parametrize(
-    ("context", "failed", "opens"),
+    ("context", "results", "opens"),
     [
-        pytest.param(_helper_other_event("schedule"), True, True, id="weekly-red"),
-        pytest.param(_helper_other_event("schedule"), False, False, id="weekly-green"),
-        pytest.param(_helper_dispatch_event(report=True), True, True, id="manual-report-red"),
-        pytest.param(_helper_dispatch_event(report=False), True, False, id="manual-red"),
-        pytest.param(_helper_dispatch_event(report=True), False, False, id="manual-report-green"),
         pytest.param(
-            _helper_pull_request_event("synchronize", "benchmark"), True, False, id="pr-red"
+            _helper_other_event("schedule"), ("success", "failure"), True, id="weekly-red"
+        ),
+        pytest.param(
+            _helper_other_event("schedule"), ("success", "success"), False, id="weekly-green"
+        ),
+        # GitHub ends a job it stops at timeout-minutes as cancelled, not failed: the issue has
+        # to open for that too, or a regression large enough to time the job out is the one
+        # nobody hears about.
+        pytest.param(
+            _helper_other_event("schedule"), ("success", "cancelled"), True, id="weekly-timeout"
+        ),
+        pytest.param(
+            _helper_dispatch_event(report=True),
+            ("success", "failure"),
+            True,
+            id="manual-report-red",
+        ),
+        pytest.param(
+            _helper_dispatch_event(report=False), ("success", "failure"), False, id="manual-red"
+        ),
+        pytest.param(
+            _helper_dispatch_event(report=True),
+            ("success", "success"),
+            False,
+            id="manual-report-green",
+        ),
+        pytest.param(
+            _helper_pull_request_event("synchronize", "benchmark"),
+            ("success", "failure"),
+            False,
+            id="pr-red",
         ),
     ],
 )
 def test_a_red_weekly_run_opens_an_issue_and_a_pull_request_run_does_not(
-    context: dict[str, Any], failed: bool, opens: bool
+    context: dict[str, Any], results: tuple[str, str], opens: bool
 ) -> None:
     workflow: dict[str, Any] = yaml.safe_load(_WORKFLOW.read_text())
     report = workflow["jobs"]["report"]
+    needs = {job: {"result": result} for job, result in zip(report["needs"], results, strict=True)}
 
     assert set(report["needs"]) == {"unit", "bench"}
-    assert _helper_job_runs(report, {**context, "failure": failed}) is opens
+    assert _helper_job_runs(report, {**context, "needs": needs}) is opens
 
 
 _RED = "REGRESSION chain-100/pipeline/status cpu_s: base 0.874 head 1.383 (+58.2%, limit +4%)"
@@ -688,6 +719,7 @@ def test_the_report_opens_one_issue_with_each_projects_comparison(
     result = _helper_run_step(step, tmp_path / "work", context, path=str(bin_dir))
 
     assert result.returncode == 0, result.stderr
+    assert result.stderr == "", "the step read a path that is not there"
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(calls) == 1, "one issue per red run"
     assert calls[0]["args"][:2] == ["issue", "create"]
@@ -695,6 +727,9 @@ def test_the_report_opens_one_issue_with_each_projects_comparison(
     body: str = calls[0]["body"]
     assert "https://github.com/sjawhar/pivot/actions/runs/42" in body
     assert "Harness tests: success. Benchmark jobs: failure." in body
+    assert re.findall(r"^## (.*)$", body, re.MULTILINE) == sorted(sections), (
+        f"the issue names projects the run has no artifact for:\n{body}"
+    )
     for project, text in sections.items():
         assert f"\n## {project}\n" in body, f"{project} is not named"
         section = body.split(f"\n## {project}\n", 1)[1].split("\n## ", 1)[0]

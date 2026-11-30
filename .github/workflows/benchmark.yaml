@@ -202,10 +202,15 @@ jobs:
           path: results/
 
   # A red weekly run, or a manual run with `report` set, opens one issue that holds each
-  # project's comparison, so that a regression on main reaches a person.
+  # project's comparison, so that a regression on main reaches a person. The condition reads the
+  # jobs' results instead of `failure()`: a job GitHub stops at `timeout-minutes` ends
+  # `cancelled`, and `failure()` is false then, so the regression large enough to run a bench job
+  # out of its 240 minutes would be the one nobody hears about.
   report:
     needs: [unit, bench]
-    if: failure() && (github.event_name == 'schedule' || inputs.report)
+    if: >-
+      always() && (github.event_name == 'schedule' || inputs.report) &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-24.04
     permissions:
       issues: write
@@ -236,6 +241,9 @@ jobs:
             echo "Each project's comparison follows. A project without one stopped before it compared; its job log says why."
             # One artifact downloads into artifacts/ itself, several into a directory each.
             for project in artifacts/project artifacts/*/project; do
+              # `nullglob` drops only the glob that matches nothing; the first word is a plain
+              # path, and a run with several artifacts has no file there.
+              [ -f "$project" ] || continue
               dir=$(dirname "$project")
               echo
               echo "## $(cat "$project")"
