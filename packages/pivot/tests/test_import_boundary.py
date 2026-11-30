@@ -145,45 +145,37 @@ def test_core_engine_modules_importable() -> None:
 # =============================================================================
 
 
+def _helper_cli_modules() -> list[str]:
+    """Every module of `pivot.cli`, read from the package beside this file, so a module added
+    later is covered the day it is added."""
+    modules = sorted(
+        ".".join(("pivot", *path.relative_to(_CORE).parts[:-1], path.stem)).removesuffix(
+            ".__init__"
+        )
+        for path in (_CORE / "cli").rglob("*.py")
+    )
+    assert modules, f"read no CLI module under {_CORE / 'cli'}"
+    return modules
+
+
 def test_core_cli_imports_are_lazy() -> None:
-    """Importing core CLI modules must NOT load pivot_tui or textual."""
-    saved_modules = {
-        mod: sys.modules[mod]
-        for mod in list(sys.modules.keys())
-        if mod.startswith(("pivot_tui", "textual"))
-    }
+    """Importing a core CLI module must NOT load pivot_tui or textual. Every module of the
+    package, in a fresh interpreter: a module another test already imported keeps its own
+    top-level imports out of `sys.modules` here, so reloading a few of them saw nothing."""
+    modules = _helper_cli_modules()
+    probe = (
+        "import importlib, sys\n"
+        f"for name in {modules!r}:\n"
+        "    importlib.import_module(name)\n"
+        "print(sorted(m for m in sys.modules if m.startswith(('pivot_tui', 'textual'))))"
+    )
 
-    try:
-        # Clear any existing imports
-        for mod in list(saved_modules.keys()):
-            del sys.modules[mod]
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
 
-        # Re-import core CLI modules (force fresh import)
-        for mod_name in (
-            "pivot.cli.run",
-            "pivot.cli.repro",
-            "pivot.cli.data",
-            "pivot.cli._run_common",
-        ):
-            if mod_name in sys.modules:
-                importlib.reload(sys.modules[mod_name])
-            else:
-                importlib.import_module(mod_name)
-
-        # Assert pivot_tui and textual were NOT loaded
-        loaded_modules = set(sys.modules.keys())
-
-        pivot_tui_loaded = [m for m in loaded_modules if m.startswith("pivot_tui")]
-        textual_loaded = [m for m in loaded_modules if m.startswith("textual")]
-
-        assert not pivot_tui_loaded, f"pivot_tui modules loaded: {pivot_tui_loaded}"
-        assert not textual_loaded, f"textual modules loaded: {textual_loaded}"
-    finally:
-        # Remove any new modules and restore previous state to avoid class identity issues.
-        for mod in list(sys.modules.keys()):
-            if mod.startswith(("pivot_tui", "textual")):
-                del sys.modules[mod]
-        sys.modules.update(saved_modules)
+    assert result.returncode == 0, f"a CLI module did not import:\n{result.stderr}"
+    assert result.stdout.strip() == "[]", (
+        f"importing {len(modules)} CLI modules loaded the TUI: {result.stdout}"
+    )
 
 
 def test_importing_path_policy_does_not_import_rich() -> None:
