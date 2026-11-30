@@ -68,13 +68,14 @@ def test_pivot_tui_requires_a_released_pivot() -> None:
     """pivot-tui imports pivot modules beyond ``pivot.types``, so the pivot-tui a release
     publishes must require the pivot released beside it.
 
-    The release writes that bound: ``[tool.semantic_release] build_command`` runs
-    ``scripts/set_tui_pivot_bound.py``, so a published pivot-tui vX requires pivot>=vX
-    (``test_release_bound.py``). What a tree carries between releases is the previous release's
-    value, and this test keeps it from naming a pivot that is not released yet — which is what
-    a hand-written ``pivot>=0.5.12`` in a 0.5.11 tree did. ``[tool.uv.sources] pivot =
-    { workspace = true }`` makes such a bound inert in the workspace, so ``uv lock --check`` and
-    every CI job stay green while a wheel of that tree is unresolvable.
+    The release writes that bound into the wheels: ``[tool.semantic_release] build_command``
+    runs ``scripts/set_tui_pivot_bound.py``, so a published pivot-tui vX requires pivot>=vX
+    (``test_release_workflow.py``). The release commits neither the version nor the bound, so
+    the tree keeps the last committed values, 0.11.4, and this test keeps the bound from naming
+    a pivot newer than the tree's version — which is what a hand-written ``pivot>=0.5.12`` in a
+    0.5.11 tree did. ``[tool.uv.sources] pivot = { workspace = true }`` makes such a bound inert
+    in the workspace, so ``uv lock --check`` and every CI job stay green while a wheel of that
+    tree is unresolvable.
     """
     pivot_version = tomllib.loads(
         (_REPO_ROOT / "packages" / "pivot" / "pyproject.toml").read_text("utf-8")

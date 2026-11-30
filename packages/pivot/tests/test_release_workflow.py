@@ -1,0 +1,496 @@
+"""The Release workflow releases the commit its ``Tests`` run passed, while main moves on.
+
+``.github/workflows/release.yaml`` runs when a ``Tests`` run on main passes and checks out that
+run's commit. ``scripts/release_gate.py`` then decides whether the commit releases now: not when
+a ``v*`` tag already contains it, and not while ``.github/known-regressions`` holds releases.
+semantic-release runs ``version --no-commit``: it writes the version into the working tree for
+the build, tags the tested commit and pushes only the tag. The command before it committed the
+version and pushed that commit to main, which semantic-release refuses once another pull request
+has merged during the ``Tests`` run, and one usually has.
+
+The gate tests run everywhere. The semantic-release tests need uv and PyPI, so they run in CI,
+which names uv in ``PIVOT_TEST_UV``. Every test works on a temporary repository and a bare
+remote, with no GitHub variable or token in its environment: nothing reaches GitHub or PyPI.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import pathlib
+import shlex
+import subprocess
+import sys
+import tarfile
+import tomllib
+import zipfile
+from typing import TYPE_CHECKING, Any, TypedDict
+
+import pytest
+import yaml
+
+from tests import helpers
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+_GATE = _REPO_ROOT / "scripts" / "release_gate.py"
+_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "release.yaml"
+_REGRESSIONS = ".github/known-regressions"
+_REGRESSIONS_HEADER = "# Known regressions on main, one line each.\n"
+_A_REGRESSION = "pivot status crashes on an empty lock file (#900); fix in #901\n"
+_HEAD_SHA = "${{ github.event.workflow_run.head_sha }}"
+
+_NEEDS_UV = pytest.mark.skipif(
+    not os.environ.get("CI"), reason="runs semantic-release and builds wheels; runs in CI"
+)
+
+# What semantic-release and its build command read: the version files, the two packages the build
+# makes wheels of, and the script that writes pivot-tui's bound.
+_RELEASE_FILES = (
+    "pyproject.toml",
+    "scripts/set_tui_pivot_bound.py",
+    "packages/pivot/pyproject.toml",
+    "packages/pivot/README.md",
+    "packages/pivot/LICENSE",
+    "packages/pivot/src/pivot",
+    "packages/pivot-tui/pyproject.toml",
+    "packages/pivot-tui/README.md",
+    "packages/pivot-tui/LICENSE",
+    "packages/pivot-tui/src/pivot_tui",
+)
+# A module whose text differs between the tested commit and main's head, so a wheel shows which
+# of the two it was built from.
+_PROBE = "packages/pivot/src/pivot/_release_probe.py"
+
+
+@pytest.fixture
+def git_env(tmp_path: pathlib.Path) -> dict[str, str]:
+    """This process's environment without the developer's git config, any ``GIT_*`` variable,
+    any GitHub variable or any token, so semantic-release finds no GitHub repository to reach."""
+    config = tmp_path / "gitconfig"
+    config.write_text(
+        "[user]\n\tname = test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n",
+        encoding="utf-8",
+    )
+    env = {
+        key: value
+        for key, value in helpers.clean_env().items()
+        if not key.startswith(("GIT_", "GITHUB_", "GH_")) and "TOKEN" not in key
+    }
+    env["GIT_CONFIG_GLOBAL"] = str(config)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
+def _git(cwd: pathlib.Path, env: Mapping[str, str], *args: str) -> str:
+    ran = subprocess.run(
+        ["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=False
+    )
+    assert ran.returncode == 0, f"git {shlex.join(args)}: {ran.stdout}{ran.stderr}"
+    return ran.stdout.strip()
+
+
+def _commit(
+    work: pathlib.Path,
+    env: Mapping[str, str],
+    message: str,
+    *,
+    regressions: str = "",
+    files: Mapping[str, str] | None = None,
+) -> str:
+    """Commit ``files`` and a ``.github/known-regressions`` recording ``regressions``; return the
+    commit."""
+    for rel, text in {_REGRESSIONS: _REGRESSIONS_HEADER + regressions, **(files or {})}.items():
+        path = work / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    _git(work, env, "add", "--all")
+    _git(work, env, "commit", "--quiet", "--allow-empty", "-m", message)
+    return _git(work, env, "rev-parse", "HEAD")
+
+
+class _Moved(TypedDict):
+    origin: pathlib.Path
+    work: pathlib.Path
+    tested: str
+    head: str
+
+
+def _main_moved_past_the_tested_commit(
+    tmp_path: pathlib.Path,
+    env: Mapping[str, str],
+    *,
+    tested_regressions: str = "",
+    head_regressions: str = "",
+    files: Mapping[str, str] | None = None,
+    released: str = "v0.1.0",
+) -> _Moved:
+    """A bare ``origin`` whose main has a release tagged ``released``, the tested commit, and a
+    commit merged during the tested commit's ``Tests`` run (main's head)."""
+    origin = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    _git(tmp_path, env, "init", "--quiet", "--bare", str(origin))
+    _git(tmp_path, env, "init", "--quiet", str(work))
+    _git(work, env, "remote", "add", "origin", str(origin))
+    _commit(work, env, "chore: the tree of the last release", files=files)
+    _git(work, env, "tag", released)
+    tested = _commit(
+        work,
+        env,
+        "fix: the commit whose Tests run passed",
+        regressions=tested_regressions,
+        files={_PROBE: "COMMIT = 'tested'\n"},
+    )
+    head = _commit(
+        work,
+        env,
+        "fix: a pull request merged during that Tests run",
+        regressions=head_regressions,
+        files={_PROBE: "COMMIT = 'head'\n"},
+    )
+    _git(work, env, "push", "--quiet", "origin", "main", released)
+    return _Moved(origin=origin, work=work, tested=tested, head=head)
+
+
+def _release_checkout(
+    tmp_path: pathlib.Path, env: Mapping[str, str], origin: pathlib.Path, commit: str
+) -> pathlib.Path:
+    """A clone of ``origin`` at ``commit`` on a branch named main, as the Release job makes it."""
+    checkout = tmp_path / "release-checkout"
+    _git(tmp_path, env, "clone", "--quiet", str(origin), str(checkout))
+    _git(checkout, env, "checkout", "--quiet", commit)
+    _git(checkout, env, "checkout", "--quiet", "-B", "main")
+    return checkout
+
+
+def _outputs(path: pathlib.Path) -> dict[str, str]:
+    """The single-line step outputs a command appended to the ``GITHUB_OUTPUT`` file ``path``.
+    semantic-release writes its one multi-line output, ``release_notes``, after all of them."""
+    outputs = dict[str, str]()
+    for line in path.read_text("utf-8").splitlines():
+        key, _, value = line.partition("=")
+        if "<<" in key:
+            break
+        outputs[key] = value
+    return outputs
+
+
+def _run_gate(
+    checkout: pathlib.Path, env: Mapping[str, str], commit: str
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    output = checkout.parent / "gate-output"
+    output.write_text("", encoding="utf-8")
+    ran = subprocess.run(
+        [sys.executable, str(_GATE), commit],
+        cwd=checkout,
+        env={**env, "GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    return ran, _outputs(output)
+
+
+# =============================================================================
+# The gate
+# =============================================================================
+
+
+def test_the_gate_releases_a_commit_main_moved_past(
+    tmp_path: pathlib.Path, git_env: dict[str, str]
+) -> None:
+    """The control for each hold below: main moved past the tested commit, no tag contains it and
+    ``.github/known-regressions`` records nothing, so the commit releases."""
+    moved = _main_moved_past_the_tested_commit(tmp_path, git_env)
+    checkout = _release_checkout(tmp_path, git_env, moved["origin"], moved["tested"])
+
+    _, outputs = _run_gate(checkout, git_env, moved["tested"])
+
+    assert outputs == {"release": "true"}
+
+
+@pytest.mark.parametrize("tagged", ["tested", "head"], ids=["rerun_of_its_tests", "later_release"])
+def test_the_gate_names_the_tag_that_already_contains_the_commit(
+    tmp_path: pathlib.Path, git_env: dict[str, str], tagged: str
+) -> None:
+    """``Tests`` runs finish out of order, and a re-run of an old one starts a Release too. A
+    commit a tag contains must not release again: semantic-release would tag it with a version
+    below the release that contains it. The tag reaches ``origin`` after the job's checkout, as a
+    release that finished while this run waited would."""
+    moved = _main_moved_past_the_tested_commit(tmp_path, git_env)
+    checkout = _release_checkout(tmp_path, git_env, moved["origin"], moved["tested"])
+    _git(moved["work"], git_env, "tag", "v0.1.1", moved["head" if tagged == "head" else "tested"])
+    _git(moved["work"], git_env, "push", "--quiet", "origin", "v0.1.1")
+
+    ran, outputs = _run_gate(checkout, git_env, moved["tested"])
+
+    assert outputs == {"release": "false"}
+    assert "v0.1.1" in ran.stdout, ran.stdout
+
+
+def test_the_gate_holds_a_commit_tested_before_a_known_regression_was_recorded(
+    tmp_path: pathlib.Path, git_env: dict[str, str]
+) -> None:
+    """Main's head records a regression the tested commit's copy does not: the commit waits for
+    the release of the commit that deletes the line."""
+    moved = _main_moved_past_the_tested_commit(tmp_path, git_env, head_regressions=_A_REGRESSION)
+    checkout = _release_checkout(tmp_path, git_env, moved["origin"], moved["tested"])
+
+    ran, outputs = _run_gate(checkout, git_env, moved["tested"])
+
+    assert outputs == {"release": "false"}
+    assert _REGRESSIONS in ran.stdout, ran.stdout
+
+
+def test_the_gate_holds_a_commit_tested_before_a_known_regression_was_removed(
+    tmp_path: pathlib.Path, git_env: dict[str, str]
+) -> None:
+    """Main's head records nothing, but the tested commit's copy differs from it: only the rule
+    that compares the two copies holds this commit."""
+    moved = _main_moved_past_the_tested_commit(tmp_path, git_env, tested_regressions=_A_REGRESSION)
+    checkout = _release_checkout(tmp_path, git_env, moved["origin"], moved["tested"])
+
+    ran, outputs = _run_gate(checkout, git_env, moved["tested"])
+
+    assert outputs == {"release": "false"}
+    assert _REGRESSIONS in ran.stdout, ran.stdout
+
+
+def test_the_gate_holds_a_commit_while_main_records_a_regression_it_records_too(
+    tmp_path: pathlib.Path, git_env: dict[str, str]
+) -> None:
+    """Both copies record the same regression: only the rule that reads main's copy holds this
+    commit, whatever the commit's own ``Tests`` run reported."""
+    moved = _main_moved_past_the_tested_commit(
+        tmp_path, git_env, tested_regressions=_A_REGRESSION, head_regressions=_A_REGRESSION
+    )
+    checkout = _release_checkout(tmp_path, git_env, moved["origin"], moved["tested"])
+
+    ran, outputs = _run_gate(checkout, git_env, moved["tested"])
+
+    assert outputs == {"release": "false"}
+    assert _REGRESSIONS in ran.stdout, ran.stdout
+
+
+# =============================================================================
+# The workflow
+# =============================================================================
+
+
+def _release_job() -> dict[str, Any]:
+    return yaml.safe_load(_WORKFLOW.read_text("utf-8"))["jobs"]["release"]
+
+
+def _step(step_id: str) -> dict[str, Any]:
+    return next(step for step in _release_job()["steps"] if step.get("id") == step_id)
+
+
+def test_the_release_job_tags_and_publishes_only_what_the_gate_lets_through() -> None:
+    """The gate's rules hold only if the job runs it on the tested commit before it tags, and
+    publishes only the tag it made. A ``Tests`` run that did not pass on a push to main of this
+    repository releases nothing."""
+    job = _release_job()
+    for clause in (
+        "github.event.workflow_run.conclusion == 'success'",
+        "github.event.workflow_run.event == 'push'",
+        "github.event.workflow_run.head_repository.full_name == github.repository",
+    ):
+        assert clause in job["if"], job["if"]
+    steps = job["steps"]
+    order = [step.get("id") for step in steps]
+    assert steps[0]["with"]["ref"] == _HEAD_SHA, steps[0]
+    assert order.index("gate") < order.index("version") < order.index("publish")
+    assert order.index("version") < order.index("pypi")
+
+    gate, version, publish, pypi = (_step(name) for name in ("gate", "version", "publish", "pypi"))
+    assert gate["env"]["TESTED_SHA"] == _HEAD_SHA, gate
+    assert shlex.split(gate["run"]) == ["python3", "scripts/release_gate.py", "$TESTED_SHA"]
+    assert version["if"] == "steps.gate.outputs.release == 'true'", version
+    released = "steps.version.outputs.released == 'true'"
+    assert publish["if"] == released and pypi["if"] == released, (publish, pypi)
+    assert publish["env"]["TAG"] == "${{ steps.version.outputs.tag }}", publish
+    assert shlex.split(publish["run"])[-3:] == ["publish", "--tag", "$TAG"], publish
+
+
+# =============================================================================
+# semantic-release
+# =============================================================================
+
+
+def _semantic_release(*args: str) -> list[str]:
+    """``semantic-release args``, from the version the version step pins, through ``uv tool
+    run`` (which is what ``uvx`` runs)."""
+    pin = next(a for a in shlex.split(_step("version")["run"]) if a.startswith("--from="))
+    return [helpers.uv_executable(), "tool", "run", pin, "semantic-release", *args]
+
+
+def _version_step_command() -> list[str]:
+    """The version step's command, with ``--no-vcs-release``: these tests make no GitHub
+    release."""
+    argv = shlex.split(_step("version")["run"])
+    assert argv[0] == "uvx" and argv[2] == "semantic-release" and "--vcs-release" in argv, argv
+    return _semantic_release(
+        *("--no-vcs-release" if arg == "--vcs-release" else arg for arg in argv[3:])
+    )
+
+
+def _copy_release_files() -> dict[str, str]:
+    files = dict[str, str]()
+    for rel in _RELEASE_FILES:
+        source = _REPO_ROOT / rel
+        paths = sorted(source.rglob("*")) if source.is_dir() else [source]
+        for path in paths:
+            if path.is_file() and "__pycache__" not in path.parts:
+                files[str(path.relative_to(_REPO_ROOT))] = path.read_text("utf-8")
+    return files
+
+
+def _tree_version() -> str:
+    path = _REPO_ROOT / "packages" / "pivot" / "pyproject.toml"
+    pyproject = tomllib.loads(path.read_text("utf-8"))
+    return pyproject["project"]["version"]
+
+
+def _next_patch(version: str) -> str:
+    major, minor, patch = version.split(".")
+    return f"{major}.{minor}.{int(patch) + 1}"
+
+
+class _Release(TypedDict):
+    moved: _Moved
+    checkout: pathlib.Path
+    ran: subprocess.CompletedProcess[str]
+    outputs: dict[str, str]
+    version: str
+
+
+def _release_after_main_moved(
+    tmp_path: pathlib.Path, env: Mapping[str, str], command: list[str]
+) -> _Release:
+    """Run ``command`` at the tested commit of a copy of this tree's release files, tagged with
+    the version the tree carries, after a ``fix:`` commit merged during its ``Tests`` run."""
+    moved = _main_moved_past_the_tested_commit(
+        tmp_path,
+        env,
+        files=_copy_release_files(),
+        released=f"v{_tree_version()}",
+    )
+    checkout = _release_checkout(tmp_path, env, moved["origin"], moved["tested"])
+    output = tmp_path / "version-output"
+    output.write_text("", encoding="utf-8")
+    uv_dir = str(pathlib.Path(helpers.uv_executable()).parent)
+    ran = subprocess.run(
+        command,
+        cwd=checkout,
+        env={
+            **env,
+            # The build command runs uv, which CI's test step takes off PATH.
+            "PATH": f"{uv_dir}{os.pathsep}{env['PATH']}",
+            "GITHUB_OUTPUT": str(output),
+            # The output's release link needs a repository name; no token, so no request.
+            "GITHUB_REPOSITORY": "example/pivot",
+        },
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    return _Release(
+        moved=moved,
+        checkout=checkout,
+        ran=ran,
+        outputs=_outputs(output),
+        version=_next_patch(_tree_version()),
+    )
+
+
+@_NEEDS_UV
+def test_the_command_it_replaced_fails_when_main_moved(
+    tmp_path: pathlib.Path, git_env: dict[str, str]
+) -> None:
+    """The control for the test below: committing the version and pushing it to main fails once
+    a pull request merged during the ``Tests`` run, and tags nothing (Release runs 41172500563,
+    46426981954 and 46433845279)."""
+    release = _release_after_main_moved(
+        tmp_path, git_env, _semantic_release("version", "--skip-build", "--no-vcs-release")
+    )
+
+    assert release["ran"].returncode != 0, release["ran"].stdout
+    assert "Upstream branch 'origin/main' has changed" in release["ran"].stderr
+    origin = release["moved"]["origin"]
+    assert not _git(origin, git_env, "tag", "--list", f"v{release['version']}")
+    assert _git(origin, git_env, "rev-parse", "main") == release["moved"]["head"]
+
+
+@_NEEDS_UV
+def test_the_release_tags_the_tested_commit_after_main_moved(
+    tmp_path: pathlib.Path, git_env: dict[str, str]
+) -> None:
+    """The version step tags the tested commit, pushes only the tag, and leaves main and the
+    checkout's history as they were."""
+    release = _release_after_main_moved(tmp_path, git_env, _version_step_command())
+
+    ran = release["ran"]
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    tag = f"v{release['version']}"
+    moved = release["moved"]
+    origin = moved["origin"]
+    assert _git(origin, git_env, "rev-parse", f"{tag}^{{commit}}") == moved["tested"]
+    assert _git(origin, git_env, "rev-parse", "main") == moved["head"]
+    assert _git(release["checkout"], git_env, "rev-parse", "HEAD") == moved["tested"]
+    outputs = release["outputs"]
+    assert (outputs["released"], outputs["tag"], outputs["commit_sha"]) == (
+        "true",
+        tag,
+        moved["tested"],
+    ), outputs
+
+
+@_NEEDS_UV
+def test_the_release_wheels_carry_the_tested_tree_and_the_released_version(
+    tmp_path: pathlib.Path, git_env: dict[str, str]
+) -> None:
+    """The tree keeps the last committed version; the wheels carry the released one. The pivot
+    wheel's ``pivot/`` files are the tagged commit's ``packages/pivot/src/pivot``, and pivot-tui
+    requires the pivot released beside it."""
+    release = _release_after_main_moved(tmp_path, git_env, _version_step_command())
+    assert release["ran"].returncode == 0, release["ran"].stdout + release["ran"].stderr
+    version = release["version"]
+    dist = release["checkout"] / "dist"
+
+    with zipfile.ZipFile(dist / f"pivot-{version}-py3-none-any.whl") as wheel:
+        metadata = wheel.read(f"pivot-{version}.dist-info/METADATA").decode()
+        built = {
+            name: wheel.read(name)
+            for name in wheel.namelist()
+            if name.startswith("pivot/") and not name.endswith("/")
+        }
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", f"v{version}", "packages/pivot/src/pivot"],
+        cwd=release["checkout"],
+        env=git_env,
+        capture_output=True,
+        check=True,
+    ).stdout
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tagged = dict[str, bytes]()
+        for member in tar.getmembers():
+            extracted = tar.extractfile(member)
+            if extracted is not None:  # None for a directory
+                tagged[member.name.removeprefix("packages/pivot/src/")] = extracted.read()
+    assert f"\nVersion: {version}\n" in metadata, metadata
+    assert built == tagged
+    assert built["pivot/_release_probe.py"] == b"COMMIT = 'tested'\n"
+
+    with zipfile.ZipFile(dist / f"pivot_tui-{version}-py3-none-any.whl") as wheel:
+        tui_metadata = wheel.read(f"pivot_tui-{version}.dist-info/METADATA").decode()
+    assert f"\nRequires-Dist: pivot>={version}\n" in tui_metadata, tui_metadata
+    # The tagged tree keeps the version it had; only the wheels carry the released one.
+    committed = _git(
+        release["checkout"], git_env, "show", f"v{version}:packages/pivot/pyproject.toml"
+    )
+    assert tomllib.loads(committed)["project"]["version"] == _tree_version()

@@ -6,10 +6,6 @@ on:
     types: [completed]
     branches: [main]
 
-concurrency:
-  group: release
-  cancel-in-progress: false
-
 env:
   UV_VERSION: 0.9.18
 
@@ -19,12 +15,19 @@ jobs:
     environment: pypi
     # Only a push to main of this repository releases. `branches: [main]` matches the triggering
     # run's branch, and a pull request run's branch is the pull request's head branch, which a
-    # fork can name main; this job checks out that run's head with DEPLOY_KEY and a PyPI token.
+    # fork can name main; this job checks out that run's head with a token that can push tags
+    # and a PyPI token.
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      !startsWith(github.event.workflow_run.head_commit.message || '', 'chore(release):')
+      github.event.workflow_run.head_repository.full_name == github.repository
+    # One release at a time, so each run reads the tags the run before it pushed. `queue: max`
+    # keeps every waiting run: by default GitHub keeps one pending entry per group and cancels it
+    # when another arrives, and a cancelled run leaves its commit for a later release.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
       id-token: write
@@ -34,8 +37,6 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.workflow_run.head_sha }}
-          ssh-key: ${{ secrets.DEPLOY_KEY }}
-          persist-credentials: true
 
       - name: Configure git for semantic-release
         run: |
@@ -57,20 +58,36 @@ jobs:
         with:
           python-version-file: pyproject.toml
 
-      - name: Run semantic-release
-        id: release
+      - name: Skip a released commit and hold while main records a known regression
+        id: gate
+        env:
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: python3 scripts/release_gate.py "$TESTED_SHA"
+
+      # --no-commit: semantic-release writes the version into the working tree for the build,
+      # tags the tested commit and pushes only the tag. With a commit it pushes that commit to
+      # main, and refuses once another pull request has merged during the Tests run. --push and
+      # --vcs-release are written out because the docs say --no-commit turns them off; the 10.5.3
+      # source keeps them on.
+      - name: Tag the tested commit and build its distributions
+        id: version
+        if: steps.gate.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -uo pipefail
-          uvx --from="python-semantic-release==10.5.3" semantic-release version || exit $?
-          uvx --from="python-semantic-release==10.5.3" semantic-release publish || exit $?
-          if [ -d dist ] && [ -n "$(ls -A dist/)" ]; then
-            echo "released=true" >> "$GITHUB_OUTPUT"
-          fi
+        run: uvx --from="python-semantic-release==10.5.3" semantic-release version --no-commit --no-changelog --push --vcs-release
+
+      # --tag names the release this run made; without it, publish takes the highest tag.
+      - name: Attach the distributions to the GitHub release
+        id: publish
+        if: steps.version.outputs.released == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: uvx --from="python-semantic-release==10.5.3" semantic-release publish --tag "$TAG"
 
       - name: Publish to PyPI
-        if: steps.release.outputs.released == 'true'
+        id: pypi
+        if: steps.version.outputs.released == 'true'
         run: |
           # Publishes all distributions in dist/ (pivot and pivot-tui sdists + wheels)
           # via PyPI trusted publishing (OIDC).
