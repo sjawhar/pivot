@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
 import functools
 import pathlib
 from typing import TYPE_CHECKING
@@ -58,17 +57,12 @@ def _get_targets_list(targets: tuple[str, ...]) -> list[str] | None:
     return list(targets) if targets else None
 
 
-# The key an instance output's path is placed with, to find where a key goes in that path. A
-# key holds no NUL (``lock.variant_name_error``), so it is never mistaken for one.
-_OPEN_KEY = "\x00"
-
-
 def _instance_output(target: str, pipeline: PipelineLike) -> str | None:
     """The instance of a mapped stage (``Pipeline.map``) that writes output path ``target``,
     from the working directory, or a file inside it when the output is a directory:
     ``data/p/cut@a.yaml`` is written by ``p/cut@a``. None for any other path. The instances
     need not be expanded: the path is matched against where each output of the mapped stage is
-    placed (``store.relative_output_path``), the key left open, so the key need not exist."""
+    placed with the key left open (``store.instance_placement``), so the key need not exist."""
     from pivot import registry
     from pivot.storage import store as store_mod
 
@@ -80,11 +74,9 @@ def _instance_output(target: str, pipeline: PipelineLike) -> str | None:
     path = relative.as_posix()
     for name in pipeline.list_templates():
         for out in pipeline.get_template(name)["info"]["outs"]:
-            open_identity = types.ArtifactIdentity(f"{name}@{_OPEN_KEY}", out.identity.key)
-            placed = store_mod.relative_output_path(
-                dataclasses.replace(out, identity=open_identity)
-            )
-            head, _, tail = placed.as_posix().partition(_OPEN_KEY)
+            placement = store_mod.instance_placement(name, out)
+            head = f"{placement['directory'].as_posix()}/{placement['leaf']}"
+            tail = placement["tail"]
             if not path.startswith(head):
                 continue
             segment, slash, inner = path[len(head) :].partition("/")

@@ -7,6 +7,7 @@ import pytest
 
 from pivot import cli, ignore, project
 from pivot import state_dir as state_dir_mod
+from tests import helpers
 
 # --- basic initialization tests ---
 
@@ -464,6 +465,22 @@ def test_init_creates_valid_project_structure(
     gitignore_content = (pivot_dir / ".gitignore").read_text()
     assert "cache/" in gitignore_content
     assert "state.lmdb/" in gitignore_content
+
+
+def test_init_runs_with_an_invalid_config_value(tmp_path: pathlib.Path) -> None:
+    """Like 0.5.2, init does not fail on the config: a value the config refuses (here in the
+    global file) leaves it creating every file, and a later command reports the value."""
+    home = tmp_path / "home"
+    (home / ".config" / "pivot").mkdir(parents=True)
+    (home / ".config" / "pivot" / "config.yaml").write_text("core:\n  max_workers: abc\n")
+    root = tmp_path / "project"
+    root.mkdir()
+
+    result = helpers.run_pivot(root, home, "init")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (root / ".pivot" / "stages" / ".gitignore").is_file()
+    assert (root / ".pivotignore").is_file()
 
 
 # --- quiet mode tests ---

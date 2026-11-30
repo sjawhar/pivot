@@ -29,8 +29,7 @@ from typing import (
 import anyio
 import click
 
-from pivot import discovery, display, hooks
-from pivot import state_dir as state_dir_mod
+from pivot import config, discovery, display, hooks
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import engine, sinks
@@ -324,7 +323,7 @@ def validate_tui_log(
     # Validate path upfront (fail fast)
     resolved = tui_log.expanduser().resolve()
     try:
-        state_dir_mod.make_dirs(resolved.parent)
+        config.make_dirs(resolved.parent)
         resolved.touch()  # Verify writable
     except OSError as e:
         raise click.ClickException(f"Cannot write to {resolved}: {e}") from e

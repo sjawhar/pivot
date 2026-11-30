@@ -7,6 +7,7 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import itertools
 import logging
 import os
 import pathlib
@@ -18,7 +19,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple, cast, override
 
 import cloudpickle
 
-from pivot import exceptions, fingerprint, hooks, loaded_source, metrics, project, types
+from pivot import config, exceptions, fingerprint, hooks, loaded_source, metrics, project, types
 from pivot import state_dir as state_dir_mod
 from pivot.registry import PipelineLike, RegistryStageInfo
 from pivot.storage import ownership
@@ -650,13 +651,15 @@ def _rollback_import_attempt(
 
 
 def _require_project_state(pipeline: PipelineLike, project_root: pathlib.Path) -> None:
-    """Refuse a pipeline whose stages keep state outside the project configuration.
+    """Refuse a pipeline whose stages keep state outside the project configuration, or whose
+    workspace paths lie inside a cache in the project.
 
     Inputs and outputs resolve against the project root, but ``root=`` moves a stage's lock
     files and half its StateDB, so a ``root=`` other than the project root splits one stage's
     state across two directories. Stages from another pipeline carry that pipeline's root.
     While the project config cannot be read or its state directory cannot be used, stages keep
-    0.5.2's ``.pivot`` (``state_dir.state_dir_or_default``), and that is what is checked.
+    0.5.2's ``.pivot`` (``state_dir.state_dir_or_default``), and that is what is checked. Its
+    workspace paths are checked against the cache (``refuse_cache_overlaps``).
     """
     advice = (
         "but a pipeline always uses the project's .pivot and data/ (with state in its configured "
@@ -674,6 +677,53 @@ def _require_project_state(pipeline: PipelineLike, project_root: pathlib.Path) -
                 f"Stage '{stage_name}' comes from a pipeline that sets root={state_dir.parent}, "
                 + advice
             )
+    refuse_cache_overlaps(pipeline, project_root)
+
+
+def refuse_cache_overlaps(pipeline: PipelineLike, project_root: pathlib.Path) -> None:
+    """Refuse a pipeline whose workspace paths a cache in the project would hide
+    (``config.refuse_workspace_paths_in_cache``): each stage output and pipeline input, and for
+    each mapped stage, whose instances exist only once a run expands it, where every instance
+    output is placed with its key left open (``store.instance_placement``). Discovery checks a
+    pipeline it loads (``_require_project_state``), and every run checks its pipeline when it
+    starts (``Engine._orchestrate_execution``), a pipeline a library caller built included.
+
+    Raises:
+        exceptions.PipelineConfigError: As the other refusals of a pipeline do, naming the cache
+            and each path it overlaps.
+    """
+    workspace = store_mod.WorkspaceStore(
+        project_root=project_root,
+        pipeline_name=pipeline.name,
+        input_bindings=pipeline.input_bindings,
+    )
+    # Lazy: a cache that keeps no ignore file of its own (the default) reads none of them.
+    outputs = (
+        (f"the output of stage '{stage_name}'", workspace.resolve_display_path(out))
+        for stage_name in pipeline.list_stages()
+        for out in pipeline.get_stage(stage_name)["outs"]
+    )
+    inputs = (
+        (f"the pipeline input '{name}'", pathlib.Path(path))
+        for name, path in pipeline.input_bindings.items()
+    )
+    instances = (
+        (
+            f"the outputs of the instances of mapped stage '{name}'",
+            placement["directory"],
+            placement["leaf"],
+            placement["tail"],
+        )
+        for name in pipeline.list_templates()
+        for out in pipeline.get_template(name)["info"]["outs"]
+        for placement in (store_mod.instance_placement(name, out),)
+    )
+    try:
+        config.refuse_workspace_paths_in_cache(
+            itertools.chain(outputs, inputs), project_root, instances=instances
+        )
+    except exceptions.ConfigError as exc:
+        raise exceptions.PipelineConfigError(str(exc)) from exc
 
 
 def require_project_roots(pipeline: PipelineLike, project_root: pathlib.Path) -> None:

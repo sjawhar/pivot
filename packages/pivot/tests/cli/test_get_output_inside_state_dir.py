@@ -2,7 +2,7 @@
 yet, makes that directory with its `.gitignore`, so git ignores the restore lock `get` leaves
 there.
 
-Every directory Pivot creates for cache, locks, state or plots comes from `state_dir.make_dirs`
+Every directory Pivot creates for cache, locks, state or plots comes from `config.make_dirs`
 or `state_dir.make_state_dir`, and the first of those writes the ignore file. `get` locates the
 state directory and creates nothing until it writes, so the destination's own parent is the first
 directory it may create inside the state directory, and it goes through the same creator. A

@@ -5,7 +5,7 @@ import pathlib
 
 import click
 
-from pivot import exceptions, ignore
+from pivot import config, exceptions, ignore
 from pivot import state_dir as state_dir_mod
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
@@ -18,17 +18,8 @@ _GITATTRIBUTES_CONTENT = f"""\
 # Pivot listing files: never merge one line by line; take it and its lock from one side
 {_GITATTRIBUTES_LINE}
 """
+# The stages directory's own ignore file: it keeps locks and listings visible to git.
 _STAGES_GITIGNORE_CONTENT = "!/**\n"
-
-
-def _create_stages_gitignore(path: pathlib.Path) -> None:
-    """Create the stages-level negation that keeps locks and listings visible to Git."""
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-    except FileExistsError:
-        return
-    with os.fdopen(descriptor, "w") as gitignore:
-        gitignore.write(_STAGES_GITIGNORE_CONTENT)
 
 
 def _ensure_gitattributes(path: pathlib.Path) -> bool:
@@ -100,8 +91,8 @@ def init(ctx: click.Context, force: bool) -> None:
         created_gitignores.append(marker_gitignore)
 
     stages_dir = state_dir / "stages"
-    state_dir_mod.make_dirs(stages_dir)
-    _create_stages_gitignore(stages_dir / ".gitignore")
+    config.make_dirs(stages_dir)
+    state_dir_mod.create_gitignore_if_absent(stages_dir / ".gitignore", _STAGES_GITIGNORE_CONTENT)
 
     # Create .pivotignore with default patterns if it doesn't exist
     pivotignore_path = pathlib.Path.cwd() / ".pivotignore"

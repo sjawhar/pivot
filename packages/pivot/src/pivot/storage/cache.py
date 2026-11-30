@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, NewType, TypedDict
 import lmdb
 import xxhash
 
-from pivot import exceptions, ignore, metrics
+from pivot import config, exceptions, ignore, metrics
 from pivot import state_dir as state_dir_mod
 from pivot.config import CheckoutMode as CheckoutMode
 from pivot.storage import listing, regular_file
@@ -68,7 +68,7 @@ def restore_staging_path(path: pathlib.Path, token: str | None = None) -> pathli
 def _get_lock_path_from_token(token: str, state_dir: pathlib.Path) -> pathlib.Path:
     """Get a restore lock path from a previously resolved target token."""
     lock_dir = state_dir / "locks"
-    state_dir_mod.make_dirs(lock_dir)
+    config.make_dirs(lock_dir)
     return lock_dir / f"{_RESTORE_LOCK_PREFIX}{token}"
 
 
@@ -129,7 +129,7 @@ def atomic_write_file(
         The written file's stat, taken before it replaced ``dest`` (the same inode), so a
         write after the replacement does not match it.
     """
-    state_dir_mod.make_dirs(dest.parent)
+    config.make_dirs(dest.parent)
     if staging_path is None:
         fd, tmp_path = tempfile.mkstemp(dir=dest.parent, suffix=".tmp")
         tmp = pathlib.Path(tmp_path)
@@ -1141,7 +1141,7 @@ def staged_cache_file(cache_path: pathlib.Path) -> Generator[pathlib.Path]:
     """An empty temporary file beside cache object ``cache_path`` to publish it from
     (``publish_cache_object``), removed on exit. A killed process's is swept (``_staging_in``).
     """
-    state_dir_mod.make_dirs(cache_path.parent)
+    config.make_dirs(cache_path.parent)
     with _staging_in(cache_path.parent):
         fd, name = tempfile.mkstemp(prefix=_CACHE_TEMP_PREFIX, dir=cache_path.parent)
         os.close(fd)
@@ -2162,7 +2162,7 @@ def _publish_tree(
             and _cache_object_key(link, cache_root) is None
         ]
 
-    state_dir_mod.make_dirs(cache_dir_path.parent)
+    config.make_dirs(cache_dir_path.parent)
     with _staging_in(cache_dir_path.parent):
         staged = pathlib.Path(
             tempfile.mkdtemp(prefix=_CACHE_TEMP_PREFIX, dir=cache_dir_path.parent)

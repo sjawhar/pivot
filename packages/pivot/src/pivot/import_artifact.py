@@ -14,7 +14,6 @@ import aiohttp
 import yaml
 
 from pivot import config, discovery, exceptions, project, types
-from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
 from pivot.remote import config as remote_config
 from pivot.remote import git_archive, github, protocol
@@ -558,13 +557,15 @@ async def import_artifact(
     no_download: bool = False,
     project_root: pathlib.Path | None = None,
 ) -> ImportResult:
-    resolved = await resolve_remote_path(repo_url, path, rev, None)
-
     if project_root is None:
         project_root = project.get_project_root()
 
     dest = out if out is not None else path.replace(":", "/")
     data_path = project.normalize_path(dest, base=project_root)
+    # Before anything is fetched or written: the target and its .pvt would sit in a cache kept
+    # out of git as a whole.
+    config.refuse_workspace_paths_in_cache([("the pivot import target", data_path)], project_root)
+    resolved = await resolve_remote_path(repo_url, path, rev, None)
     if not data_path.is_relative_to(project_root.absolute()):
         raise exceptions.PivotError(
             f"Import destination must be within project root. Got: {data_path}"
@@ -600,8 +601,8 @@ async def import_artifact(
     if force and data_path.exists() and data_path.is_dir():
         raise exceptions.PivotError("Cannot overwrite directory with import")
 
-    state_dir_mod.make_dirs(pvt_path.parent)
-    state_dir_mod.make_dirs(data_path.parent)
+    config.make_dirs(pvt_path.parent)
+    config.make_dirs(data_path.parent)
 
     downloaded = False
     file_size = resolved["size"]

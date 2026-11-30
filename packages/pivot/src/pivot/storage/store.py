@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import os
 import pathlib
 from typing import TYPE_CHECKING, TypedDict
@@ -553,6 +554,36 @@ def relative_output_path(ref: types.ArtifactRef) -> pathlib.Path:
     if key is None:
         return pathlib.Path(prefix) / f"{stage_name}.{ext}"
     return pathlib.Path(prefix) / stage_name / f"{key}.{ext}"
+
+
+# The key an instance output is placed with, to find where a key goes in its path. A key holds no
+# NUL (``lock.variant_name_error``), so it is never mistaken for one.
+_OPEN_KEY = "\x00"
+
+
+class InstancePlacement(TypedDict):
+    """Where every instance of one output of a mapped stage is placed (``instance_placement``):
+    ``data/p/cut@<key>.yaml`` is ``directory`` ``data/p``, ``leaf`` ``cut@`` and ``tail`` ``.yaml``.
+    """
+
+    directory: pathlib.Path
+    """The directory every instance output lies in: a key holds no ``/``."""
+    leaf: str
+    """The start of the name the key goes in, in ``directory``."""
+    tail: str
+    """The path after the key: an extension, a keyed output's ``/<key>.<ext>``, a keyed
+    directory output's ``/<key>``, or nothing (a directory output)."""
+
+
+def instance_placement(template: str, ref: types.ArtifactRef) -> InstancePlacement:
+    """Where each instance of mapped stage ``template`` places its output ``ref``, the key left
+    open: ``relative_output_path`` of the output with the instance key ``_OPEN_KEY``, split at
+    the key. The instances need not be expanded, so it holds for keys that do not exist yet."""
+    open_identity = types.ArtifactIdentity(f"{template}@{_OPEN_KEY}", ref.identity.key)
+    placed = relative_output_path(dataclasses.replace(ref, identity=open_identity))
+    head, _, tail = placed.as_posix().partition(_OPEN_KEY)
+    directory, _, leaf = head.rpartition("/")
+    return InstancePlacement(directory=pathlib.Path(directory), leaf=leaf, tail=tail)
 
 
 def store_from_spec(

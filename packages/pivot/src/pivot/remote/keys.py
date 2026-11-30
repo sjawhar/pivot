@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 import xxhash
 
-from pivot import exceptions, project
+from pivot import config, exceptions, project
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache
 
@@ -126,7 +126,7 @@ async def atomic_download(
     """
     with contextlib.ExitStack() as stack:
         if overwrite:
-            state_dir_mod.make_dirs(local_path.parent)
+            config.make_dirs(local_path.parent)
             fd, name = tempfile.mkstemp(dir=local_path.parent, prefix=".pivot_download_")
             os.close(fd)
             tmp_path = local_path.with_name(os.path.basename(name))

@@ -138,9 +138,41 @@ and `push` take the file beside the
 
 **`PIVOT_CACHE_DIR`** takes precedence over the `cache.dir` config setting. Relative paths are
 resolved against the project root. Empty or whitespace-only values are treated as unset, falling
-back to the config file or `<state dir>/cache`. A cache directory that Pivot creates inside a
-configured state directory, other than `<state dir>/cache`, gets its own `.gitignore` that
-ignores everything in it. A cache directory that equals, contains, or is inside
+back to the config file or `<state dir>/cache`.
+
+A cache directory below the project root (never the root itself), other than the state
+directory's own `cache` directory (which the state directory's `.gitignore` covers), gets its own
+`.gitignore` that ignores everything in it. Pivot writes that file only when it creates the cache
+directory, whichever command creates it, a read-only command such as `status` included when it
+stores the listings of a lock an older Pivot wrote. It never writes the file into a directory that
+already exists, which may hold your own files: a command that writes into such a cache without the
+file (one made with `mkdir`, or by an older Pivot), such as `repro`, `checkout`, `track`, `get` or
+`pull`, warns once and gives the line to add, `echo '*' > <cache>/.gitignore`, which you run only
+when the directory holds nothing but the cache. `status` and `verify` give no warning, though
+storing an older lock's listings writes into the cache. Pivot never replaces a `.gitignore` you
+wrote, and uses a cache it cannot write without the file. A cache directory in the project must
+not hold paths Pivot reads or writes in the
+workspace. Pivot refuses a pipeline, when it loads it and when a run starts, whose stage outputs
+or inputs lie inside it, or whose mapped stage would write its instance outputs inside it: a cache
+that is or holds the directory those outputs lie in, or that is named as one of them
+(`cache.dir: data/p/cut@a`, where the instances of `p/cut` write `data/p/cut@<key>`). It also
+refuses a `pivot track`, `pivot import` or `pivot get` destination inside it. Each refusal names
+the cache and the path. A path is judged by where it stands, so an output a symlink checkout made
+a link into the cache is not refused.
+
+Pivot compares the cache, the project root, `<state dir>/stages` and `<state dir>/cache` after it
+resolves symbolic links, so a `<state dir>/cache` that links to another directory in the project
+is a cache of its own. A cache outside the project root gets no file, a custom cache inside a
+configured state directory outside the project included, so such a cache inside the project's
+git work tree (a project in a subdirectory of a repository) stays visible to git. So does a
+store that the cache's `files/` links to elsewhere in the project: the objects and the register
+then live beside that store, which gets no file. In the default layout, a deleted
+`.pivot/.gitignore` stays deleted until `pivot init --force` writes it again, so `.pivot/cache` is
+visible to git until then. When two projects share one cache inside one of them, a cache the
+other project creates while a command of the first runs gets no file, and that command gives no
+warning; the next writer command does. A `pivot plots show -o` or `--tui-log` path you point into
+a missing cache directory is not refused: writing it creates the cache directory with its file,
+which then hides that path from git. A cache directory that equals, contains, or is inside
 `<state dir>/stages` instead warns once and uses `<state dir>/cache`, so it cannot hide committed
 stage locks.
 
