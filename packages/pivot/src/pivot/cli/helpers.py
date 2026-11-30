@@ -10,13 +10,14 @@ from tqdm.asyncio import tqdm as async_tqdm
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
     from networkx import DiGraph
 
     from pivot.cli import CliContext
     from pivot.expansion import Expansion, InstanceChecks
     from pivot.registry import PipelineLike, RegistryStageInfo
+    from pivot.remote.run_cache import RemoteRef
     from pivot.storage import listing, track
     from pivot.storage.store import WorkspaceStore
     from pivot.types import StageExplanation
@@ -498,6 +499,60 @@ def resolve_stage_names(stages: list[str] | None) -> list[str] | None:
     if unknown:
         raise exceptions.StageNotFoundError(unknown, available_stages=registered)
     return resolved
+
+
+def remote_run_cache_ref(flag: bool | None) -> RemoteRef | None:
+    """The remote whose run-cache rows the command reads (`pivot repro`, `status`, `pull`) or
+    sends (`pivot push`): the default remote when ``--remote-run-cache`` is given (``flag``
+    True), or when neither it nor ``--no-remote-run-cache`` is (``flag`` None) and
+    ``remote.run_cache`` is true; None otherwise. A remote it cannot open is refused
+    (``_default_remote_ref``)."""
+    from pivot import config
+
+    return _default_remote_ref(
+        flag, "--remote-run-cache", "remote.run_cache", config.get_remote_run_cache
+    )
+
+
+def push_ref(flag: bool | None) -> RemoteRef | None:
+    """The remote `pivot repro` pushes each stage it finishes to: the default remote when
+    ``--push`` is given (``flag`` True), or when neither it nor ``--no-push`` is (``flag`` None)
+    and ``remote.push_on_repro`` is true; None otherwise. Refused as ``remote_run_cache_ref``
+    refuses."""
+    from pivot import config
+
+    return _default_remote_ref(
+        flag, "--push", "remote.push_on_repro", config.get_remote_push_on_repro
+    )
+
+
+def _default_remote_ref(
+    flag: bool | None, option: str, key: str, configured: Callable[[], bool]
+) -> RemoteRef | None:
+    """The default remote when ``flag`` asks for it (``option`` given: True; its ``--no-`` form:
+    False), or when there is no flag (None) and the config ``key`` is true (``configured``, read
+    only then); None otherwise. The remote is opened once (``sync.create_remote_from_name``); one
+    it cannot open (no remote configured, several and no ``default_remote``, the backend's
+    library not installed) is refused, exit 1, naming what asked for it (and, for ``key``, how to
+    turn it off), then the cause, which names the setting to fix."""
+    from pivot.remote import run_cache, sync
+
+    if flag is None:
+        if not configured():
+            return None
+        asked_by = (
+            f"{key} is true and needs a usable remote (turn it off with "
+            + f"--no-{option.removeprefix('--')} or 'pivot config set {key} false')"
+        )
+    elif flag:
+        asked_by = f"{option} needs a usable remote"
+    else:
+        return None
+    try:
+        remote, name = sync.create_remote_from_name(None)
+    except exceptions.RemoteError as e:
+        raise click.ClickException(f"{asked_by}: {e.format_user_message()}") from e
+    return run_cache.RemoteRef(name, remote.url)
 
 
 class TransferProgress:

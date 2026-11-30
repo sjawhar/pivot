@@ -463,6 +463,19 @@ def get_remote_connect_timeout() -> int:
     return merged.remote.connect_timeout
 
 
+def get_remote_run_cache() -> bool:
+    """Whether commands read and send run-cache rows when no flag says (``remote.run_cache``)."""
+    merged = get_merged_config()
+    return merged.remote.run_cache
+
+
+def get_remote_push_on_repro() -> bool:
+    """Whether `pivot repro` pushes each stage it finishes when no flag says
+    (``remote.push_on_repro``)."""
+    merged = get_merged_config()
+    return merged.remote.push_on_repro
+
+
 def get_watch_debounce() -> int:
     """Get watch mode debounce delay in milliseconds from merged config."""
     merged = get_merged_config()

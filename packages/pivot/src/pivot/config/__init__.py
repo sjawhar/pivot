@@ -11,7 +11,9 @@ from pivot.config.io import get_max_workers as get_max_workers
 from pivot.config.io import get_merged_config as get_merged_config
 from pivot.config.io import get_remote_connect_timeout as get_remote_connect_timeout
 from pivot.config.io import get_remote_jobs as get_remote_jobs
+from pivot.config.io import get_remote_push_on_repro as get_remote_push_on_repro
 from pivot.config.io import get_remote_retries as get_remote_retries
+from pivot.config.io import get_remote_run_cache as get_remote_run_cache
 from pivot.config.io import get_resource_capacities as get_resource_capacities
 from pivot.config.io import get_run_history_retention as get_run_history_retention
 from pivot.config.io import get_state_dir as get_state_dir
