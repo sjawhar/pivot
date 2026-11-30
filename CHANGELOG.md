@@ -2,6 +2,31 @@
 
 <!-- version list -->
 
+## v0.11.6 (2026-11-30)
+
+### Performance Improvements
+
+- Read the mount table once per mount change, and import pandas only where a table is used
+  ([#577](https://github.com/sjawhar/pivot/pull/577),
+  [`4200260`](https://github.com/sjawhar/pivot/commit/4200260acc47d416d461a530359f56b5922b2684))
+
+### Refactoring
+
+- Simplify mount-table docstrings and loader annotations
+  ([#577](https://github.com/sjawhar/pivot/pull/577),
+  [`4200260`](https://github.com/sjawhar/pivot/commit/4200260acc47d416d461a530359f56b5922b2684))
+
+### Testing
+
+- Keep history out of two test comments, and start pivot from helpers.PIVOT
+  ([#577](https://github.com/sjawhar/pivot/pull/577),
+  [`4200260`](https://github.com/sjawhar/pivot/commit/4200260acc47d416d461a530359f56b5922b2684))
+
+- Pin the YAML loader's method hashes beside CSV and DataFrameJSONL
+  ([#577](https://github.com/sjawhar/pivot/pull/577),
+  [`4200260`](https://github.com/sjawhar/pivot/commit/4200260acc47d416d461a530359f56b5922b2684))
+
+
 ## v0.11.5 (2026-11-30)
 
 ### Bug Fixes
