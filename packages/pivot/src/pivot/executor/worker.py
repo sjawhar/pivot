@@ -2256,20 +2256,21 @@ def _write_outputs_with_store(
     there (``_staging_path``, ``_write_staged``), and the ``*.pvt`` files they hold are recorded
     as the stage's (``_record_staged_members``). Only then does each staged output replace the
     previous one (``_place_output``), so a writer that raises or writes nothing leaves every
-    output as the last run left it; what was staged is removed. ``claims`` (the stage's) decide
-    which ``*.pvt`` files already in an output are the stage's, and record each one this run
-    writes before it lands there. ``state_dir`` holds the restore locks under which each old
-    output is removed.
+    output as the last run left it. ``claims`` (the stage's) decide which ``*.pvt`` files
+    already in an output are the stage's, and record each one this run writes before it lands
+    there. ``state_dir`` holds the restore locks under which each old output is removed.
     """
     checked = {
         ref: _check_output_value(ref, value, project_root, dependency_paths)
         for ref, value in output_values.items()
     }
+    output_paths = dict[types.ArtifactRef, pathlib.Path]()
     # A `*.pvt` this run writes at a path is the stage's there if it does not parse as a
     # sidecar; any other is the stage's only if its lock or nocommit: record lists it
     returned = dict[types.ArtifactRef, ownership.StageMembers]()
     for ref, value in checked.items():
-        output_path = ownership.normalized(store.resolve_display_path(ref))
+        output_paths[ref] = store.resolve_display_path(ref)
+        output_path = ownership.normalized(output_paths[ref])
         brought = [
             pvt
             for path, item_value in _output_entries(ref, value, output_path)
@@ -2282,20 +2283,18 @@ def _write_outputs_with_store(
     # directory on the way to an output that the check refuses. prepare_output checks the output
     # it clears, so one output whose directory exists needs no check here: staging adds only its
     # own entry beside it, removed again when prepare_output refuses.
-    if len(checked) > 1 or any(
-        not store.resolve_display_path(ref).parent.is_dir() for ref in checked
-    ):
+    if len(checked) > 1 or any(not path.parent.is_dir() for path in output_paths.values()):
         store.refuse_output_replacements(checked, claims, returned)
     staged = dict[types.ArtifactRef, pathlib.Path]()
     paths = dict[types.ArtifactRef, pathlib.Path]()
     written = dict[types.ArtifactRef, ownership.StageMembers]()
     try:
         for ref, value in checked.items():
-            staged[ref], output_path = _staging_path(ref, store)
-            _write_staged(ref, value, staged[ref], output_path)
+            staged[ref] = _staging_path(ref, output_paths[ref])
+            _write_staged(ref, value, staged[ref], output_paths[ref])
         recorder = claims["recorder"] if claims is not None else None
         if recorder is not None:
-            written = _record_staged_members(staged, returned, store, recorder)
+            written = _record_staged_members(staged, returned, output_paths, recorder)
         for ref in checked:
             paths[ref] = _place_output(
                 ref, staged[ref], store, claims, returned.get(ref), state_dir
@@ -2310,7 +2309,7 @@ def _write_outputs_with_store(
                 _give_back_returned_paths(ref, checked[ref], staged_path)
                 cache.remove_output(staged_path)
             except OSError as error:
-                _keep_staged(ref, staged_path, store.resolve_display_path(ref), error)
+                _keep_staged(ref, staged_path, output_paths[ref], error)
     return WrittenOutputs(paths=paths, pvt_members=written)
 
 
@@ -2370,11 +2369,9 @@ def _give_back_returned_paths(
         shutil.move(path, returned)
 
 
-def _staging_path(
-    ref: types.ArtifactRef, store: store_mod.WorkspaceStore
-) -> tuple[pathlib.Path, pathlib.Path]:
-    """Where the stage's new value of ``ref`` is written before it replaces the output, and the
-    output's path.
+def _staging_path(ref: types.ArtifactRef, output_path: pathlib.Path) -> pathlib.Path:
+    """Where the stage's new value of ``ref`` is written before it replaces the output at
+    ``output_path``.
 
     An unused name beside the output, never inside it: what a killed run leaves there is no file
     of the output, so it never blocks the next write or restore of it. The name ends with the
@@ -2383,7 +2380,6 @@ def _staging_path(
     so the rename into place is atomic. A directory output's staging directory is created here,
     empty.
     """
-    output_path = store.resolve_display_path(ref)
     candidate = output_path.with_name(f".pivot-staged.{output_path.name}")
     count = 0
     while candidate.exists() or candidate.is_symlink():
@@ -2393,7 +2389,7 @@ def _staging_path(
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if ref.tag is types.ArtifactTag.DIRECTORY:
             candidate.mkdir()
-    return candidate, output_path
+    return candidate
 
 
 def _write_staged(
@@ -2456,7 +2452,7 @@ def _write_staged(
 def _record_staged_members(
     staged: Mapping[types.ArtifactRef, pathlib.Path],
     returned: Mapping[types.ArtifactRef, ownership.StageMembers],
-    store: store_mod.WorkspaceStore,
+    output_paths: Mapping[types.ArtifactRef, pathlib.Path],
     recorder: ownership.MemberRecorder,
 ) -> dict[types.ArtifactRef, ownership.StageMembers]:
     """Record the ``*.pvt`` files the staged outputs bring (``returned``) as the stage's, with
@@ -2466,7 +2462,7 @@ def _record_staged_members(
     contents = dict[pathlib.Path, str]()
     written = dict[types.ArtifactRef, ownership.StageMembers]()
     for ref, members in returned.items():
-        output_path = ownership.normalized(store.resolve_display_path(ref))
+        output_path = ownership.normalized(output_paths[ref])
         held = {
             pvt: cache.hash_file(source)[0]
             for pvt in members
@@ -2489,12 +2485,7 @@ def _place_output(
     state_dir: pathlib.Path | None,
 ) -> pathlib.Path:
     """Replace ``ref``'s previous output with the one staged at ``staged_path``; return the
-    output's path.
-
-    ``prepare_output`` checks the previous output and removes it, the at-write refusal
-    (``WorkspaceStore.refuse_output_replacement_at_write``) names a user's file that landed at
-    the path since, and the rename puts the staged output in its place.
-    """
+    output's path."""
     with stage_io.PIVOT_IO:
         output_path = store.prepare_output(ref, claims, returned, state_dir=state_dir)
     store.refuse_output_replacement_at_write(ref, claims, returned)
