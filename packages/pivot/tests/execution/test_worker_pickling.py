@@ -825,8 +825,7 @@ def test_a_base_whose_dictionary_reaches_a_subclass_runs_in_the_worker(
     """A base sent by value whose dictionary reaches one of its subclasses with no registry reaches
     the worker whole: the worker validates a ``params.yaml`` override with the validator the
     stage's class inherits, and the subclass the base holds is the class the stage uses, with its
-    validator. Main fails the first two with ``BrokenProcessPool``, and gives the third a class
-    variable that holds an empty copy of the subclass, without a word."""
+    validator."""
     root, home = helpers.git_project(tmp_path)
     (root / "shapes.py").write_text(shapes)
     (root / "pipeline.py").write_text(_shapes_stage(stage_writes))

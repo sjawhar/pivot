@@ -25,39 +25,42 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   `pd.Timestamp.now` pickles no other way.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
   `loky.set_loky_pickler`; loky's pickler is process-wide, and nothing sets it back. It is
-  cloudpickle's, except for a class sent by value whose dictionary reaches one of its subclasses
-  also sent by value. An `__init_subclass__` registry is one way; a classmethod whose code names
-  the subclass, or a class variable that holds it, are others. Two changes:
-  - Such a class gets its state in two steps (`core._class_state_in_two_steps`): every attribute
-    that reaches no such subclass, then those that do, with its `__init_subclass__` and
-    `__pydantic_init_subclass__`. In one step the worker built those subclasses while the class
-    was empty, and pydantic's metaclass, reading the empty base, failed a middle class's
-    validator for a field the base declares, or a subclass of a subclass that inherits the base's
-    validator. A probe pickler with the same dispatch table finds those attributes: on every
-    submit it pickles the dictionary of each class that has subclasses, and runs the reducers of
-    what it reaches, once per such class. An object that many such classes hold is pickled once
-    for each, so the cost grows with the square of their number: where each of 400 middle classes
-    (each with one subclass) holds the base's registry of all 800 classes, one submit took 8.98 s,
-    against 54 ms on main.
-  - The worker builds such a class only where it does not hold it yet (`core._make_class_once`).
-    cloudpickle builds a new empty class each time, through the metaclass, and only then returns
-    the class it tracks, and the bases' hooks run on the empty class. A warm worker unpickles each
-    class again with each call, and pickle builds a class a second time when its base's state
-    reaches it while the class is still being pickled, so a registry, or a class variable a hook
-    sets, kept empty classes, and a hook that reads what a subclass's body or class statement
-    sets failed.
+  cloudpickle's, except for a class sent by value: the worker builds every such class only where
+  it does not hold it yet, and a class whose dictionary reaches one of its subclasses also sent by
+  value gets its state in two steps. An `__init_subclass__` registry is one way to reach a
+  subclass; a classmethod whose code names the subclass, or a class variable that holds it, are
+  others.
+  - A class whose dictionary reaches such a subclass gets its state in two steps
+    (`core._class_state_in_two_steps`): every attribute that reaches no such subclass, then those
+    that do, with its `__init_subclass__` and `__pydantic_init_subclass__`. In one step the worker
+    built those subclasses while the class was empty, and pydantic's metaclass, reading the empty
+    base, failed a middle class's validator for a field the base declares, or a subclass of a
+    subclass that inherits the base's validator. A probe pickler with the same dispatch table
+    finds those attributes: on every submit it pickles the dictionary of each class that has
+    subclasses, and runs the reducers of what it reaches, once per such class. An object that
+    many such classes hold is pickled once for each, so the cost grows with the square of their
+    number: where each of 400 middle classes (each with one subclass) holds the base's registry of
+    all 800 classes, one submit took 8.98 s, against 54 ms with cloudpickle's pickler.
+  - The worker builds every class sent by value only where it does not hold it yet
+    (`core._make_class_once`). cloudpickle builds a new empty class each time, through the
+    metaclass, and only then returns the class it tracks, and the bases' hooks run on the empty
+    class. A warm worker unpickles each class again with each call, and pickle builds a class a
+    second time when its base's state reaches it while the class is still being pickled, so a
+    registry, or a class variable a hook sets, kept empty classes, and a hook that reads what a
+    subclass's body or class statement sets failed.
 
   So a base whose dictionary reaches its subclasses at any depth works, in cold and warm workers,
   including a registry (a dict or a list, keyed by name, class variable or class keyword, filled
-  by either hook). Still failing, as on main and with cloudpickle alone:
+  by either hook). Still failing, as with cloudpickle alone:
   - The first build of a class runs its bases' hooks on the empty class, so a hook that reads the
     subclass's body or a class keyword fails where the base's dictionary does not reach that
     subclass.
   - A middle class's own `__init_subclass__` that writes the base's registry directly.
   - A hook on a class above the class that holds the registry: it is not in that class's state,
     so it runs on the subclasses the worker builds before the registry is set.
-  - A base validator whose code names a subclass: the validator reaches the subclass, so it comes
-    in the second step, after pydantic built the subclasses without it.
+  - A base validator whose code names a subclass of a subclass, or a base validator in a base
+    whose registry holds one: the second step builds that class after its middle class, and
+    pydantic binds the middle class's validators from a base that lacks them yet.
 
   Both read cloudpickle internals: the reduce value its private `_dynamic_class_reduce` gives a
   class, which any other form leaves alone, and its private class tracker
