@@ -346,6 +346,28 @@ def test_commit_of_a_mapped_stage_commits_its_instances(tmp_path: pathlib.Path) 
     assert rows["p/build@a"] == "stale", rows
 
 
+def test_commit_refuses_an_instance_whose_file_changed_since_its_no_commit_run(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A mapped instance reads one file of its producer's directory. After `repro --no-commit`,
+    the plan changes and the producer is run and committed again: `pivot commit p/cut@a` refuses
+    the instance, naming the file it read, since its output came from the old file."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    _ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
+    _write_plan(root, {"a": 5, "b": 2})
+    _ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+
+    refused = helpers.run_pivot(root, home, "commit", "p/cut@a")
+
+    out = " ".join((refused.stdout + refused.stderr).split())
+    assert refused.returncode == 1, out
+    assert (
+        "Stage 'p/cut@a': inputs changed since the --no-commit run that wrote its outputs: "
+        + "p/plan:a.yaml; run it again — skipping"
+    ) in out
+    assert _status_rows(root, home)["p/cut@a"] != "cached"
+
+
 def test_params_show_takes_a_mapped_stage_once_it_expands(tmp_path: pathlib.Path) -> None:
     root, home = _project(tmp_path, {"a": 1, "b": 2})
 

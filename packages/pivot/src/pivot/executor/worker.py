@@ -25,6 +25,7 @@ import os
 import pathlib
 import queue
 import random
+import shutil
 import signal
 import sys
 import threading
@@ -1323,15 +1324,31 @@ def _execute_stage(
                             )
                             if run_cache_skip is not None:
                                 if no_commit:
-                                    # Nothing is committed; the coordinator saves only the file
-                                    # hashes, the dependencies read and the outputs restored.
-                                    return _make_result(
-                                        StageStatus.CACHED,
-                                        "unchanged (run cache)",
-                                        ring_buffer,
+                                    # Nothing is committed. The coordinator keeps the record of
+                                    # the outputs restored and the inputs that chose them, which
+                                    # `pivot commit` records while those inputs are current, and
+                                    # saves the file hashes of the dependencies read and the
+                                    # outputs restored.
+                                    return StageResult(
+                                        status=StageStatus.CACHED,
+                                        reason="unchanged (run cache)",
                                         input_hash=input_hash,
-                                        file_hash_entries=file_hash_entries
-                                        + run_cache_skip["file_hash_entries"],
+                                        output_lines=ring_buffer.snapshot(),
+                                        metrics=metrics.get_entries(),
+                                        deferred_writes=DeferredWrites(
+                                            file_hash_entries=file_hash_entries
+                                            + run_cache_skip["file_hash_entries"],
+                                            no_commit_record=_no_commit_run(
+                                                stage_outs,
+                                                store,
+                                                project_root,
+                                                code_manifest=current_fingerprint,
+                                                dep_hashes=dep_hashes,
+                                                params=current_params,
+                                                output_hashes=run_cache_skip["output_hashes"],
+                                                read_hashes=run_cache_skip["reads"],
+                                            ),
+                                        ),
                                     )
                                 new_lock_data = LockData(
                                     code_manifest=current_fingerprint,
@@ -1468,29 +1485,24 @@ def _execute_stage(
                     )
                     file_hash_entries.extend(cache.deferred_file_hash_entries(read))
                 # Under --no-commit, write no lock, cache object, generation or run-cache
-                # entry. Leave the record of what ran, which `pivot commit` writes if the outputs
-                # are still these, and hand file-hash cache entries to the coordinator for its
-                # best-effort save. The same record already lists the `*.pvt` members this run
-                # wrote: each was recorded before it was written, and the record stays until a
-                # lock is written.
+                # entry. Leave the record of what ran on which inputs, which `pivot commit` writes
+                # if the outputs are still these and the inputs have not changed, and hand
+                # file-hash cache entries to the coordinator for its best-effort save. The same
+                # record already lists the `*.pvt` members this run wrote: each was recorded
+                # before it was written, and the record stays until a lock is written.
                 if no_commit:
-                    no_commit_record = NoCommitRun(
-                        code_manifest=lock_manifest,
-                        output_hashes={
-                            key: hash_info["hash"]
-                            for key, hash_info in sorted(output_hashes.items())
-                        },
-                        output_paths={
-                            types.identity_key(identity): path
-                            for identity, path in lock_output_paths(
-                                stage_outs, store, project_root
-                            ).items()
-                        },
-                    )
-                    if read_hashes:
-                        no_commit_record["reads"] = read_hashes
                     no_commit_writes = DeferredWrites(
-                        file_hash_entries=file_hash_entries, no_commit_record=no_commit_record
+                        file_hash_entries=file_hash_entries,
+                        no_commit_record=_no_commit_run(
+                            stage_outs,
+                            store,
+                            project_root,
+                            code_manifest=lock_manifest,
+                            dep_hashes=dep_hashes,
+                            params=current_params,
+                            output_hashes=output_hashes,
+                            read_hashes=read_hashes,
+                        ),
                     )
                     if fetched:
                         no_commit_writes["remote_hashes"] = fetched
@@ -1532,7 +1544,6 @@ def _execute_stage(
                                 store,
                                 project_state_dir,
                                 prepared,
-                                hashed_dirs,
                                 claims,
                                 written["pvt_members"],
                             )
@@ -1761,7 +1772,7 @@ def _outputs_unusable_reason(restoration: OutputRestoreResult) -> str:
 
 
 def stage_claims(
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     outs: list[types.ArtifactRef],
     lock_data: LockData | None,
     no_commit_record: types.NoCommitRecord | None,
@@ -1769,13 +1780,10 @@ def stage_claims(
     recorder: ownership.MemberRecorder | None = None,
     *,
     stage_lock: lock.StageLock,
-) -> ownership.StageClaims | None:
+) -> ownership.StageClaims:
     """The stage's claims on the ``*.pvt`` files in its workspace outputs
     (``ownership.StageClaims``), from its lock (``stage_lock``, which read ``lock_data``; a
-    directory's members from the listing committed beside it) and its ``nocommit:`` record; None
-    for a store that writes outside the workspace."""
-    if not isinstance(store, store_mod.WorkspaceStore):
-        return None
+    directory's members from the listing committed beside it) and its ``nocommit:`` record."""
     locked = lock_data["output_hashes"] if lock_data is not None else {}
     paths = {out.identity: store.resolve_display_path(out) for out in outs}
     return ownership.stage_claims(
@@ -1792,7 +1800,7 @@ def stage_claims(
 
 @overload
 def restore_outputs_to_hashes(
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     outs: list[types.ArtifactRef],
     output_hashes: dict[types.ArtifactIdentity, HashInfo],
     state_db: state.StateDB | None,
@@ -1809,7 +1817,7 @@ def restore_outputs_to_hashes(
 
 @overload
 def restore_outputs_to_hashes(
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     outs: list[types.ArtifactRef],
     output_hashes: dict[types.ArtifactIdentity, HashInfo],
     state_db: state.StateDB | None,
@@ -1825,7 +1833,7 @@ def restore_outputs_to_hashes(
 
 
 def restore_outputs_to_hashes(
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     outs: list[types.ArtifactRef],
     output_hashes: dict[types.ArtifactIdentity, HashInfo],
     state_db: state.StateDB | None,
@@ -1855,84 +1863,81 @@ def restore_outputs_to_hashes(
     empty_dirs_unrecorded = list[types.ArtifactRef]()
     to_restore = list[types.ArtifactRef]()
     outputs_restored = False
-    if not isinstance(store, store_mod.WorkspaceStore):
-        unavailable = [ref for ref in outs if not store.exists(ref)]
-    else:
-        for ref in outs:
-            expected_hash = output_hashes.get(ref.identity)
-            if expected_hash is not None:
-                output_path = store.resolve_display_path(ref)
-                read = list[tuple[pathlib.Path, os.stat_result, str]]()
-                actual_hash: HashInfo | None
-                actual_listing: listing.DirListing | None
+    for ref in outs:
+        expected_hash = output_hashes.get(ref.identity)
+        if expected_hash is not None:
+            output_path = store.resolve_display_path(ref)
+            read = list[tuple[pathlib.Path, os.stat_result, str]]()
+            actual_hash: HashInfo | None
+            actual_listing: listing.DirListing | None
+            try:
+                actual_hash, actual_listing = hash_output(
+                    output_path,
+                    state_db,
+                    cache_dir=store.cache_dir,
+                    pending=None if file_hash_entries is None else read,
+                )
+            except OSError:
+                # An output the check cannot read differs from its lock. A symlink it cannot
+                # classify raises UnreadableLinkError instead, so a caller refuses rather
+                # than restoring over a link that may be a user's.
+                actual_hash, actual_listing = None, None
+            if file_hash_entries is not None:
+                file_hash_entries.extend(cache.deferred_file_hash_entries(read))
+            if actual_hash == expected_hash:
+                continue
+            members = None
+            if is_dir_hash(expected_hash):
                 try:
-                    actual_hash, actual_listing = hash_output(
-                        output_path,
-                        state_db,
-                        cache_dir=store.cache_dir,
-                        pending=None if file_hash_entries is None else read,
-                    )
-                except OSError:
-                    # An output the check cannot read differs from its lock. A symlink it cannot
-                    # classify raises UnreadableLinkError instead, so a caller refuses rather
-                    # than restoring over a link that may be a user's.
-                    actual_hash, actual_listing = None, None
-                if file_hash_entries is not None:
-                    file_hash_entries.extend(cache.deferred_file_hash_entries(read))
-                if actual_hash == expected_hash:
-                    continue
-                members = None
-                if is_dir_hash(expected_hash):
-                    try:
-                        members = (
-                            listing.read(
-                                listing_lock.output_listing_path(ref.identity),
-                                expected_hash,
-                                store.cache_dir,
-                            )
-                            if listing_lock is not None
-                            else store.cached_listing(expected_hash)
+                    members = (
+                        listing.read(
+                            listing_lock.output_listing_path(ref.identity),
+                            expected_hash,
+                            store.cache_dir,
                         )
-                    except exceptions.ListingMissingError:
-                        pass
-                    except exceptions.CorruptListingError as e:
-                        # The output cannot be restored from this listing: the stage runs,
-                        # which rewrites it.
-                        logger.warning("%s. %s", e, e.REMEDY)
-                if (
-                    members is not None
-                    and actual_listing is not None
-                    and unrecorded_empty_dirs_only(members, actual_listing)
-                ):
-                    empty_dirs_unrecorded.append(ref)
-                    if restore:
-                        break
+                        if listing_lock is not None
+                        else store.cached_listing(expected_hash)
+                    )
+                except exceptions.ListingMissingError:
+                    pass
+                except exceptions.CorruptListingError as e:
+                    # The output cannot be restored from this listing: the stage runs,
+                    # which rewrites it.
+                    logger.warning("%s. %s", e, e.REMEDY)
+            if (
+                members is not None
+                and actual_listing is not None
+                and unrecorded_empty_dirs_only(members, actual_listing)
+            ):
+                empty_dirs_unrecorded.append(ref)
+                if restore:
+                    break
+                continue
+            if (members is not None or not is_dir_hash(expected_hash)) and (
+                store.cache_contains(ref, expected_hash, members)
+            ):
+                to_restore.append(ref)
+                if not restore:
                     continue
-                if (members is not None or not is_dir_hash(expected_hash)) and (
-                    store.cache_contains(ref, expected_hash, members)
+                restored = list[tuple[pathlib.Path, os.stat_result, str]]()
+                if register is not None:
+                    register()
+                    register = None
+                if store.restore_from_cache(
+                    ref,
+                    expected_hash,
+                    state_dir=state_dir,
+                    members=members,
+                    recorded=restored,
+                    claims=claims,
                 ):
-                    to_restore.append(ref)
-                    if not restore:
-                        continue
-                    restored = list[tuple[pathlib.Path, os.stat_result, str]]()
-                    if register is not None:
-                        register()
-                        register = None
-                    if store.restore_from_cache(
-                        ref,
-                        expected_hash,
-                        state_dir=state_dir,
-                        members=members,
-                        recorded=restored,
-                        claims=claims,
-                    ):
-                        outputs_restored = True
-                        if file_hash_entries is not None:
-                            file_hash_entries.extend(cache.deferred_file_hash_entries(restored))
-                        continue
-            unavailable.append(ref)
-            if restore:
-                break
+                    outputs_restored = True
+                    if file_hash_entries is not None:
+                        file_hash_entries.extend(cache.deferred_file_hash_entries(restored))
+                    continue
+        unavailable.append(ref)
+        if restore:
+            break
     available = not unavailable and not empty_dirs_unrecorded
     if report_changes:
         return OutputRestoreResult(
@@ -1980,9 +1985,9 @@ def _check_skip_or_run(
     return "unchanged", "", input_hash, decision["run_cache_allowed"]
 
 
-def store_cache_dir(store: store_mod.Store) -> pathlib.Path | None:
+def store_cache_dir(store: store_mod.WorkspaceStore) -> pathlib.Path | None:
     """The cache object root whose symlinks count as directory content for ``store``."""
-    return store.cache_dir if isinstance(store, store_mod.WorkspaceStore) else None
+    return store.cache_dir
 
 
 def hash_output(
@@ -2007,16 +2012,44 @@ def hash_output(
 
 def lock_output_paths(
     outs: list[types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
 ) -> dict[types.ArtifactIdentity, str]:
     """Project-relative, POSIX output paths for a production workspace lock."""
-    if not isinstance(store, store_mod.WorkspaceStore):
-        return {}
     root = project_root.resolve()
     return {
         ref.identity: store.resolve_display_path(ref).relative_to(root).as_posix() for ref in outs
     }
+
+
+def _no_commit_run(
+    stage_outs: list[types.ArtifactRef],
+    store: store_mod.WorkspaceStore,
+    project_root: pathlib.Path,
+    *,
+    code_manifest: dict[str, str],
+    dep_hashes: Mapping[str, HashInfo],
+    params: dict[str, Any],
+    output_hashes: Mapping[str, HashInfo],
+    read_hashes: list[str],
+) -> NoCommitRun:
+    """The `nocommit:` record of a `--no-commit` run: the manifest its lock would have held, the
+    inputs it read (``dep_hashes`` by identity key, and ``params``), the outputs it wrote or
+    restored from the run cache (``output_hashes`` by identity key) with their paths, and the
+    objects it read by hash."""
+    record = NoCommitRun(
+        code_manifest=code_manifest,
+        dep_hashes={key: hash_info["hash"] for key, hash_info in sorted(dep_hashes.items())},
+        params=params,
+        output_hashes={key: hash_info["hash"] for key, hash_info in sorted(output_hashes.items())},
+        output_paths={
+            types.identity_key(identity): path
+            for identity, path in lock_output_paths(stage_outs, store, project_root).items()
+        },
+    )
+    if read_hashes:
+        record["reads"] = read_hashes
+    return record
 
 
 def _set_deterministic_seeds() -> None:
@@ -2179,7 +2212,7 @@ def _check_output_value(
 ) -> Any:
     """Refuse an output value that cannot be written, before anything of the stage is written.
 
-    Returns what ``_write_output_with_store`` writes: the value, or for a directory output its
+    Returns what ``_write_staged`` writes: the value, or for a directory output its
     checked ``(path inside the directory, value)`` pairs.
     """
     if ref.tag is types.ArtifactTag.DIRECTORY:
@@ -2217,89 +2250,182 @@ def _output_entries(
 def _brought_pvt_files(
     ref: types.ArtifactRef, path: pathlib.Path, value: Any
 ) -> list[pathlib.Path]:
-    """The ``*.pvt`` files writing ``value`` at ``path`` puts there: ``path`` itself when it is a
-    ``*.pvt`` name, and each one inside a directory a ``PathOnly`` value moves there."""
-    if path.name.endswith(".pvt"):
-        return [path]
+    """The ``*.pvt`` files writing ``value`` at ``path`` puts there: each one inside a directory
+    a ``PathOnly`` value moves there, whatever that directory's own name, else ``path`` itself
+    when it is a ``*.pvt`` name."""
     if (
-        not isinstance(ref.format, loaders.PathOnly)
-        or not isinstance(value, pathlib.Path)
-        or value.is_symlink()
-        or not value.is_dir()
+        isinstance(ref.format, loaders.PathOnly)
+        and isinstance(value, pathlib.Path)
+        and not value.is_symlink()
+        and value.is_dir()
     ):
-        return []
-    return [
-        path / pathlib.Path(dirpath, name).relative_to(value)
-        for dirpath, _dirnames, filenames in os.walk(value)
-        for name in filenames
-        if name.endswith(".pvt")
-    ]
+        return [
+            path / pathlib.Path(dirpath, name).relative_to(value)
+            for dirpath, _dirnames, filenames in os.walk(value)
+            for name in filenames
+            if name.endswith(".pvt")
+        ]
+    return [path] if path.name.endswith(".pvt") else []
 
 
 def _write_outputs_with_store(
     output_values: dict[types.ArtifactRef, Any],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
     dependency_paths: collections_abc.Collection[pathlib.Path] = (),
     claims: ownership.StageClaims | None = None,
     state_dir: pathlib.Path | None = None,
 ) -> WrittenOutputs:
-    """Write a stage's outputs once every one of them has passed its checks.
+    """Write a stage's outputs so that a failure changes none of them.
 
     A refused value (a directory output's key, a PathOnly path inside the project) fails the
-    stage before any output is prepared, so the previous run's outputs stay as they were.
-    ``claims`` (the stage's, for a workspace store) decide which ``*.pvt`` files already in an
-    output are the stage's, and record each one this run writes before it lands there.
-    ``state_dir`` holds the restore locks under which each old output is removed.
+    stage before anything is written. Every output is then written beside its path and checked
+    there (``_staging_path``, ``_write_staged``), and the ``*.pvt`` files they hold are recorded
+    as the stage's (``_record_staged_members``). Only then does each staged output replace the
+    previous one (``_place_output``), so a writer that raises or writes nothing leaves every
+    output as the last run left it. ``claims`` (the stage's) decide which ``*.pvt`` files
+    already in an output are the stage's, and record each one this run writes before it lands
+    there. ``state_dir`` holds the restore locks under which each old output is removed.
     """
     checked = {
         ref: _check_output_value(ref, value, project_root, dependency_paths)
         for ref, value in output_values.items()
     }
+    output_paths = dict[types.ArtifactRef, pathlib.Path]()
+    # A `*.pvt` this run writes at a path is the stage's there if it does not parse as a
+    # sidecar; any other is the stage's only if its lock or nocommit: record lists it
     returned = dict[types.ArtifactRef, ownership.StageMembers]()
-    if isinstance(store, store_mod.WorkspaceStore):
-        # A `*.pvt` this run writes at a path is the stage's there if it does not parse as a
-        # sidecar; any other is the stage's only if its lock or nocommit: record lists it
-        for ref, value in checked.items():
-            output_path = ownership.normalized(store.resolve_display_path(ref))
-            brought = [
-                pvt
-                for path, item_value in _output_entries(ref, value, output_path)
-                for pvt in _brought_pvt_files(ref, path, item_value)
-            ]
-            if brought:
-                returned[ref] = {pvt: frozenset[str]() for pvt in brought}
-        # Check all workspace outputs first, so an ownership refusal changes none of the stage's
-        # previous outputs. Each output is prepared immediately before its writer runs, preserving
-        # sibling outputs if that writer raises. prepare_output checks the output it clears, so a
-        # single output needs no check before it: nothing happens between the two.
-        if len(checked) > 1:
-            store.refuse_output_replacements(checked, claims, returned)
+    for ref, value in checked.items():
+        output_paths[ref] = store.resolve_display_path(ref)
+        output_path = ownership.normalized(output_paths[ref])
+        brought = [
+            pvt
+            for path, item_value in _output_entries(ref, value, output_path)
+            for pvt in _brought_pvt_files(ref, path, item_value)
+        ]
+        if brought:
+            returned[ref] = {pvt: frozenset[str]() for pvt in brought}
+    # Check all outputs first, so an ownership refusal changes none of the stage's previous
+    # outputs (they are replaced one after another once all are staged) and staging creates no
+    # directory on the way to an output that the check refuses. prepare_output checks the output
+    # it clears, so one output whose directory exists needs no check here: staging adds only its
+    # own entry beside it, removed again when prepare_output refuses.
+    if len(checked) > 1 or any(not path.parent.is_dir() for path in output_paths.values()):
+        store.refuse_output_replacements(checked, claims, returned)
+    staged = dict[types.ArtifactRef, pathlib.Path]()
     paths = dict[types.ArtifactRef, pathlib.Path]()
     written = dict[types.ArtifactRef, ownership.StageMembers]()
-    for ref, value in checked.items():
-        paths[ref], members = _write_output_with_store(
-            ref, value, store, claims, returned.get(ref), state_dir
-        )
-        if members:
-            written[ref] = members
+    try:
+        for ref, value in checked.items():
+            staged[ref] = _staging_path(ref, output_paths[ref])
+            _write_staged(ref, value, staged[ref], output_paths[ref])
+        recorder = claims["recorder"] if claims is not None else None
+        if recorder is not None:
+            written = _record_staged_members(staged, returned, output_paths, recorder)
+        for ref in checked:
+            paths[ref] = _place_output(
+                ref, staged[ref], store, claims, returned.get(ref), state_dir
+            )
+            del staged[ref]
+    finally:
+        # What a failed write staged goes: a path the stage returned back where the stage left
+        # it, the rest removed. One Pivot cannot move back or remove is kept under a name no later
+        # run reads as an output, and a warning names it; the stage fails with its own error
+        for ref, staged_path in staged.items():
+            try:
+                _give_back_returned_paths(ref, checked[ref], staged_path)
+                cache.remove_output(staged_path)
+            except OSError as error:
+                _keep_staged(ref, staged_path, output_paths[ref], error)
     return WrittenOutputs(paths=paths, pvt_members=written)
 
 
-def _write_output_with_store(
-    ref: types.ArtifactRef,
-    value: Any,
-    store: store_mod.Store,
-    claims: ownership.StageClaims | None = None,
-    returned: ownership.StageMembers | None = None,
-    state_dir: pathlib.Path | None = None,
-) -> tuple[pathlib.Path, ownership.StageMembers]:
-    """Write one output; return its path and the ``*.pvt`` files written in it, with content."""
+def _keep_staged(
+    ref: types.ArtifactRef, staged_path: pathlib.Path, output_path: pathlib.Path, reason: OSError
+) -> None:
+    """Rename ``staged_path``, which a failed write could not give back or remove, beside
+    ``output_path`` under ``cache.kept_path``, so it is not left under the staging name, which a
+    later writer of the output steps around and an output reader may read by its extension. A
+    warning names where it is now; it stays there until the user moves or deletes it. When the
+    rename fails too (the kept name is longer than the filesystem allows, say), it stays under
+    the staging name and the warning names both paths."""
+    producer = ref.identity.producer
+    kept = cache.kept_path(output_path)
+    try:
+        staged_path.rename(kept)
+    except OSError as e:
+        logger.warning(
+            "Could not clean up %s, written for stage '%s' before it failed (%s), nor keep it "
+            + "at %s: %s",
+            staged_path,
+            producer,
+            reason,
+            kept,
+            e,
+        )
+        return
+    # The reason's own path, when it has one, lies under the staging name, which is gone now
+    logger.warning(
+        "Could not clean up what stage '%s' wrote for %s before it failed (%s); it is at %s",
+        producer,
+        output_path,
+        reason.strerror or reason,
+        kept,
+    )
+
+
+def _give_back_returned_paths(
+    ref: types.ArtifactRef, value: Any, staged_path: pathlib.Path
+) -> None:
+    """Move each path a ``PathOnly`` output's writer moved into ``staged_path`` back where the
+    stage returned it from, so a failed write never deletes what the stage made.
+
+    A move across filesystems copies and then deletes the source, which can stop part way (a
+    directory the stage cannot remove, an interrupt). The source is then no copy of what the
+    stage made, so raising keeps the whole one here, for the caller to name.
+    """
+    if not isinstance(ref.format, loaders.PathOnly):
+        return
+    for path, returned in _output_entries(ref, value, staged_path):
+        if not (path.exists() or path.is_symlink()):
+            continue
+        if returned.exists() or returned.is_symlink():
+            raise FileExistsError(
+                errno.EEXIST, f"{returned}, where the stage made it, is still there"
+            )
+        shutil.move(path, returned)
+
+
+def _staging_path(ref: types.ArtifactRef, output_path: pathlib.Path) -> pathlib.Path:
+    """Where the stage's new value of ``ref`` is written before it replaces the output at
+    ``output_path``.
+
+    An unused name beside the output, never inside it: what a killed run leaves there is no file
+    of the output, so it never blocks the next write or restore of it. The name ends with the
+    output's own name, so a writer that takes the format from the extension (a matplotlib figure)
+    writes that format there, and it is in the output's directory, on the output's filesystem,
+    so the rename into place is atomic. A directory output's staging directory is created here,
+    empty.
+    """
+    candidate = output_path.with_name(f".pivot-staged.{output_path.name}")
+    count = 0
+    while candidate.exists() or candidate.is_symlink():
+        count += 1
+        candidate = output_path.with_name(f".pivot-staged-{count}.{output_path.name}")
     with stage_io.PIVOT_IO:
-        output_path = store.prepare_output(ref, claims, returned, state_dir=state_dir)
-    if isinstance(store, store_mod.WorkspaceStore):
-        store.refuse_output_replacement_at_write(ref, claims, returned)
-    writer = cast("Any", ref.format)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        if ref.tag is types.ArtifactTag.DIRECTORY:
+            candidate.mkdir()
+    return candidate
+
+
+def _write_staged(
+    ref: types.ArtifactRef, value: Any, staged_path: pathlib.Path, output_path: pathlib.Path
+) -> None:
+    """Write ``ref``'s checked value at ``staged_path`` with its writer, and fail, naming its
+    place under ``output_path``, at the first path the writer created nothing at: the output, or
+    a directory output's member."""
+    writer = cast("loaders.Writer[Any]", ref.format)
 
     output_label = (
         f"its {type(writer).__name__} output"
@@ -2339,86 +2465,60 @@ def _write_output_with_store(
                     source=caught_warning.source,
                 )
 
-    # A directory output was just created empty and no key lies inside another key's path, so
-    # every directory on the way to a file is one created here, never a returned path
-    recorder = claims["recorder"] if claims is not None else None
-    recorded_entries = list[tuple[pathlib.Path, Any]]()
-    for path, item_value in _output_entries(ref, value, output_path):
-        if recorder is not None and _brought_pvt_files(ref, path, item_value):
-            recorded_entries.append((path, item_value))
-            continue
+    # A directory output's staging directory was just created empty and no key lies inside
+    # another key's path, so every directory on the way to a file is one created here, never a
+    # returned path
+    for path, item_value in _output_entries(ref, value, staged_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         save_output(item_value, path)
-    if recorder is None or not recorded_entries:
-        return output_path, {}
-    return output_path, _save_recorded(output_path, recorded_entries, save_output, recorder)
+        if not path.exists():
+            missing = output_path / path.relative_to(staged_path)
+            raise exceptions.OutputMissingError(f"Stage did not produce output: {missing}")
 
 
-def _save_recorded(
-    output_path: pathlib.Path,
-    entries: list[tuple[pathlib.Path, Any]],
-    save_output: Callable[[Any, pathlib.Path], None],
+def _record_staged_members(
+    staged: Mapping[types.ArtifactRef, pathlib.Path],
+    returned: Mapping[types.ArtifactRef, ownership.StageMembers],
+    output_paths: Mapping[types.ArtifactRef, pathlib.Path],
     recorder: ownership.MemberRecorder,
-) -> ownership.StageMembers:
-    """Write entries that bring ``*.pvt`` files into the output at ``output_path``: each under a
-    name beside the output (``_staging_path``), then record the ``*.pvt`` files they hold as the
-    stage's, then move each into place. A crash leaves at worst a record without a file in the
-    output, and a staged copy beside it that no check of the output walks. Returns those files,
-    each with its recorded content."""
-    staged = dict[pathlib.Path, pathlib.Path]()
-    try:
-        for path, item_value in entries:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            staged[path] = _staging_path(output_path, staged.values())
-            save_output(item_value, staged[path])
-        recorded = {
+) -> dict[types.ArtifactRef, ownership.StageMembers]:
+    """Record the ``*.pvt`` files the staged outputs bring (``returned``) as the stage's, with
+    the content each staged copy holds, before any of them is at its path in an output; return
+    them by output. A crash leaves at worst a record without a file in the output, and a staged
+    copy beside it that no check of the output walks."""
+    contents = dict[pathlib.Path, str]()
+    written = dict[types.ArtifactRef, ownership.StageMembers]()
+    for ref, members in returned.items():
+        output_path = ownership.normalized(output_paths[ref])
+        held = {
             pvt: cache.hash_file(source)[0]
-            for path, staged_path in staged.items()
-            for pvt, source in _staged_pvt_files(path, staged_path)
+            for pvt in members
+            if (source := staged[ref] / pvt.relative_to(output_path)).is_file()
         }
-        recorder(recorded)
-        for path, staged_path in staged.items():
-            staged_path.replace(path)
-        staged.clear()
-    finally:
-        for staged_path in staged.values():
-            cache.remove_output(staged_path)
-    return {ownership.normalized(pvt): frozenset([content]) for pvt, content in recorded.items()}
+        if held:
+            contents.update(held)
+            written[ref] = {pvt: frozenset([content]) for pvt, content in held.items()}
+    if contents:
+        recorder(contents)
+    return written
 
 
-def _staged_pvt_files(
-    path: pathlib.Path, staged_path: pathlib.Path
-) -> list[tuple[pathlib.Path, pathlib.Path]]:
-    """Each ``*.pvt`` file ``staged_path`` holds, as (its path once moved to ``path``, where it
-    is now)."""
-    if staged_path.is_dir() and not staged_path.is_symlink():
-        found = list[tuple[pathlib.Path, pathlib.Path]]()
-        for dirpath, _dirnames, filenames in os.walk(staged_path):
-            for name in filenames:
-                source = pathlib.Path(dirpath, name)
-                if name.endswith(".pvt") and source.is_file():
-                    found.append((path / source.relative_to(staged_path), source))
-        return found
-    if path.name.endswith(".pvt") and staged_path.is_file():
-        return [(path, staged_path)]
-    return []
-
-
-def _staging_path(
-    output_path: pathlib.Path, taken: collections_abc.Collection[pathlib.Path]
+def _place_output(
+    ref: types.ArtifactRef,
+    staged_path: pathlib.Path,
+    store: store_mod.WorkspaceStore,
+    claims: ownership.StageClaims | None,
+    returned: ownership.StageMembers | None,
+    state_dir: pathlib.Path | None,
 ) -> pathlib.Path:
-    """An unused name beside ``output_path``, not in ``taken`` and not a ``*.pvt`` name.
-
-    Beside the output, never inside it: what a killed run leaves there is no file of the output,
-    so it never blocks the next write or restore of it. The rename into place stays atomic: the
-    name is in the output's parent directory, on the output's filesystem.
-    """
-    candidate = output_path.with_name(f".{output_path.name}.pivot-staged")
-    count = 0
-    while candidate in taken or candidate.exists() or candidate.is_symlink():
-        count += 1
-        candidate = output_path.with_name(f".{output_path.name}.pivot-staged-{count}")
-    return candidate
+    """Replace ``ref``'s previous output with the one staged at ``staged_path``; return the
+    output's path."""
+    with stage_io.PIVOT_IO:
+        output_path = store.prepare_output(ref, claims, returned, state_dir=state_dir)
+    store.refuse_output_replacement_at_write(ref, claims, returned)
+    with stage_io.PIVOT_IO:
+        staged_path.replace(output_path)
+    return output_path
 
 
 def _reconstruct_list_kwargs(
@@ -2452,7 +2552,7 @@ def _prepare_incremental_inputs(
     outs: list[types.ArtifactRef],
     incremental_inputs: dict[str, types.ArtifactIdentity],
     prior_outputs: Mapping[types.ArtifactIdentity, HashInfo] | None,
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     stage_state_dir: pathlib.Path,
     project_state_dir: pathlib.Path,
     claims: ownership.StageClaims | None = None,
@@ -2464,8 +2564,6 @@ def _prepare_incremental_inputs(
     """
     if not incremental_inputs:
         return {}
-    if not isinstance(store, store_mod.WorkspaceStore):
-        raise RuntimeError("Incremental outputs require a workspace store.")
 
     outs_by_identity = {out.identity: out for out in outs}
     values = dict[str, Any]()
@@ -2511,7 +2609,7 @@ def _run_stage_function_with_store(
     params: stage_def.StageParams | None,
     deps: dict[str, types.ArtifactRef],
     outs: list[types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     params_arg_name: str | None,
     collection_params: dict[str, str],
     incremental_inputs: dict[str, types.ArtifactIdentity],
@@ -2588,56 +2686,51 @@ def _hash_output_paths(
 
 def _prepare_outputs_with_store(
     outputs_by_ref: dict[types.ArtifactRef, pathlib.Path],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     project_state_dir: pathlib.Path,
     hashed_dirs: dict[str, listing.HashedDirectory],
     claims: ownership.StageClaims | None = None,
     written: dict[types.ArtifactRef, ownership.StageMembers] | None = None,
 ) -> dict[types.ArtifactRef, types.FileHash | listing.HashedDirectory]:
-    """Hash and publish each output before the naming-lock unit (a workspace store only),
-    refusing first an output whose link would replace a user's ``*.pvt`` file.
+    """Hash and publish each output before the naming-lock unit, refusing first an output whose
+    link would replace a user's ``*.pvt`` file.
     ``hashed_dirs`` receives each hashed directory output, by hash."""
     prepared = dict[types.ArtifactRef, types.FileHash | listing.HashedDirectory]()
     for ref, path in outputs_by_ref.items():
         if not path.exists():
             raise exceptions.OutputMissingError(f"Stage did not produce output: {path}")
-        if isinstance(store, store_mod.WorkspaceStore):
-            prepared[ref] = store.prepare_commit(
-                ref,
-                path,
-                state_dir=project_state_dir,
-                hashed_dirs=hashed_dirs,
-                claims=claims,
-                written=written.get(ref) if written is not None else None,
-            )
+        prepared[ref] = store.prepare_commit(
+            ref,
+            path,
+            state_dir=project_state_dir,
+            hashed_dirs=hashed_dirs,
+            claims=claims,
+            written=written.get(ref) if written is not None else None,
+        )
     return prepared
 
 
 def _commit_outputs_with_store(
     outputs_by_ref: dict[types.ArtifactRef, pathlib.Path],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     project_state_dir: pathlib.Path,
     prepared: dict[types.ArtifactRef, types.FileHash | listing.HashedDirectory],
-    hashed_dirs: dict[str, listing.HashedDirectory],
     claims: ownership.StageClaims | None = None,
     written: dict[types.ArtifactRef, ownership.StageMembers] | None = None,
 ) -> dict[str, HashInfo]:
-    """Inside the naming-lock unit: finish each prepared output, or commit it whole."""
+    """Inside the naming-lock unit: finish each prepared output."""
     output_hashes = dict[str, HashInfo]()
     for ref, path in outputs_by_ref.items():
         if not path.exists():
             raise exceptions.OutputMissingError(f"Stage did not produce output: {path}")
-        if isinstance(store, store_mod.WorkspaceStore):
-            output_hash = store.finish_commit(
-                ref,
-                path,
-                prepared[ref],
-                state_dir=project_state_dir,
-                claims=claims,
-                written=written.get(ref) if written is not None else None,
-            )
-        else:
-            output_hash = store.commit(ref, path, hashed_dirs=hashed_dirs)
+        output_hash = store.finish_commit(
+            ref,
+            path,
+            prepared[ref],
+            state_dir=project_state_dir,
+            claims=claims,
+            written=written.get(ref) if written is not None else None,
+        )
         output_hashes[types.identity_key(ref.identity)] = output_hash
     return output_hashes
 
@@ -2801,7 +2894,7 @@ class _QueueWriter:
 
 def hash_dependencies(
     deps: dict[str, types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     state_db: state.StateDB | None = None,
     *,
     hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
@@ -2863,7 +2956,7 @@ def can_skip_via_generation(
     current_params: dict[str, Any],
     lock_data: LockData,
     state_db: state.StateDB,
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
 ) -> bool:
     """Check generation counters and cached dependency hashes without rehashing. A lock that
     records objects its run read by hash that are now unavailable (``reads.lock_unavailable``)
@@ -2937,15 +3030,13 @@ def compute_dep_generation_map(
 
 def input_listing_paths(
     deps: dict[str, types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     dep_hashes: Mapping[types.ArtifactIdentity, HashInfo],
 ) -> dict[types.ArtifactIdentity, str]:
     """Each pipeline input dependency's project-relative path, which names the listing file of
     one that is a directory. Empty when ``dep_hashes``, the lock's, records no directory: the
     lock writer reads a path only for a directory."""
-    if not isinstance(store, store_mod.WorkspaceStore) or not any(
-        is_dir_hash(hash_info) for hash_info in dep_hashes.values()
-    ):
+    if not any(is_dir_hash(hash_info) for hash_info in dep_hashes.values()):
         return {}
     return {
         ref.identity: store.input_relpath(ref)
@@ -2993,7 +3084,7 @@ def _commit_lock_and_build_deferred(
     production_lock: lock.StageLock,
     state_db: state.StateDB,
     *,
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     hashed_dirs: Mapping[str, listing.HashedDirectory],
     reusable: bool = True,
     file_hash_entries: list[FileHashEntry] | None = None,
@@ -3169,7 +3260,7 @@ def _try_skip_via_run_cache_with_store(
     stage_name: str,
     input_hash: str,
     stage_outs: list[types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     state_db: state.StateDB,
     *,
     state_dir: pathlib.Path,

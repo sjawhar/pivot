@@ -206,11 +206,13 @@ async def test_pipeline_edit_reloads_and_reruns_changed_stages_with_new_code(
     change_output = _helper_output_path(watch_project, pipeline, "reload/change")
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -382,11 +384,13 @@ async def test_watched_startup_fingerprints_each_stage_once(
     monkeypatch.setattr(registry, "_compute_fingerprint", _counting_compute)
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -432,7 +436,7 @@ async def test_watched_startup_serves_rpc_while_fingerprinting(
     socket_path = watch_project / "rpc.sock"
     ready = threading.Event()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         handler = agent_rpc.AgentRpcHandler(engine=eng)
         eng.add_source(
@@ -440,7 +444,9 @@ async def test_watched_startup_serves_rpc_while_fingerprinting(
         )
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -619,11 +625,13 @@ async def test_child_input_edit_reruns_directory_and_file_consumers(
     file_output = _helper_output_path(watch_project, pipeline, "nested/file")
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=2) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=2)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -680,11 +688,13 @@ async def test_change_pivotignore_names_inside_an_input_directory_runs_nothing(
     output = _helper_output_path(watch_project, pipeline, "ignored/directory")
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -792,11 +802,13 @@ async def test_input_edits_reach_consumers_through_symlinked_paths(
     }
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=6) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=6)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -850,12 +862,14 @@ async def test_data_edit_during_reload_still_reruns_the_code_edited_stage(
     b_output = _helper_output_path(watch_project, pipeline, "chains/from_b")
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    # One worker: from_a runs first, so from_b is still queued when the restart cancels
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
-        # One worker: from_a runs first, so from_b is still queued when the restart cancels
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -908,7 +922,11 @@ async def test_data_edit_while_a_run_is_cancelling_waits_for_it(
     async with engine_mod.Engine(pipeline=pipeline) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
-        eng.add_source(sources.OneShotSource(stages=None, force=False, reason="test"))
+        eng.add_source(
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
+        )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_is_idle)
@@ -1190,11 +1208,13 @@ async def test_watch_started_on_refused_pipeline_waits_for_fix(
     change_output = _helper_output_path(watch_project, pipeline, "reload/change")
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -1247,11 +1267,13 @@ async def test_refusal_added_mid_session_waits_for_fix(
     change_output = _helper_output_path(watch_project, pipeline, "reload/change")
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         rpc_source = agent_rpc.AgentRpcSource(
             socket_path=watch_project / "unused.sock",
@@ -1371,11 +1393,13 @@ async def test_watch_started_on_bad_params_yaml_waits_for_fix(
     tag_output = _helper_output_path(watch_project, pipeline, "reload/tag")
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         rpc_source = agent_rpc.AgentRpcSource(
             socket_path=watch_project / "unused.sock",
@@ -1426,13 +1450,15 @@ async def test_run_that_finds_params_yaml_broken_marks_the_pipeline_invalid(
     tag_output = _helper_output_path(watch_project, pipeline, "reload/tag")
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(
             sources.FilesystemSource(watch_paths=[watch_project / "data" / "raw"], debounce_ms=50)
         )
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -1469,11 +1495,13 @@ async def test_reload_adding_a_stage_with_a_missing_input_waits_for_the_file(
     recorder = _Recorder()
     caplog.set_level(logging.DEBUG, logger="pivot.engine.engine")
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         rpc_source = agent_rpc.AgentRpcSource(
             socket_path=watch_project / "unused.sock",
@@ -1615,11 +1643,13 @@ async def test_missing_input_that_arrives_with_its_directory_makes_the_pipeline_
     pipeline = _helper_discover(watch_project)
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -1690,12 +1720,14 @@ async def test_output_written_inside_the_project_does_not_recheck_a_missing_inpu
     pipeline = _helper_discover(watch_project)
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_sink(_FileSink(watch_project / "events.jsonl"))
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -1785,11 +1817,13 @@ async def test_reload_bringing_in_owning_pipeline_keeps_tracked_file_and_sidecar
     assert pipeline is not None
     recorder = _Recorder()
 
-    async with engine_mod.Engine(pipeline=pipeline, all_pipelines=True) as eng:
+    async with engine_mod.Engine(pipeline=pipeline, all_pipelines=True, max_workers=1) as eng:
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource(stages=None, force=False, reason="test", max_workers=1)
+            sources.OneShotSource.from_request(
+                eng.session_request(None, force=False, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -1961,16 +1995,14 @@ async def test_watch_across_all_pipelines_with_keep_going_stops_on_a_missing_tra
     missing_errors = list[exceptions.TrackedFileMissingError]()
 
     try:
-        async with engine_mod.Engine(pipeline=pipeline, all_pipelines=True) as eng:
+        async with engine_mod.Engine(
+            pipeline=pipeline, all_pipelines=True, max_workers=1, on_error=OnError.KEEP_GOING
+        ) as eng:
             eng.add_sink(recorder)
             eng.add_source(sources.FilesystemSource(watch_paths=[watch_project], debounce_ms=50))
             eng.add_source(
-                sources.OneShotSource(
-                    stages=None,
-                    force=False,
-                    reason="test",
-                    max_workers=1,
-                    on_error=OnError.KEEP_GOING,
+                sources.OneShotSource.from_request(
+                    eng.session_request(None, force=False, reason="test")
                 )
             )
             async with anyio.create_task_group() as tg:

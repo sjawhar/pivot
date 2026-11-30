@@ -455,6 +455,19 @@ def test_carry_rerun_marks_without_a_marked_lock_returns_the_fingerprint() -> No
     assert skip.carry_rerun_marks(dict(fingerprint), fingerprint) == fingerprint
 
 
+def test_carry_rerun_marks_onto_a_marked_manifest_of_the_same_static_code_keeps_both() -> None:
+    """`pivot commit` of a stale `--no-commit` record keeps the lock's manifest, its own marks
+    included, and adds the record's marks when the static code is the same on both sides."""
+    lock_manifest = {"self:count": "aa", _EDITED_MARK: ""}
+
+    carried = skip.carry_rerun_marks({"self:count": "aa", _UNCOVERED_MARK: ""}, lock_manifest)
+
+    assert carried == {"self:count": "aa", _EDITED_MARK: "", _UNCOVERED_MARK: ""}
+    assert skip.carry_rerun_marks({"self:count": "bb", _UNCOVERED_MARK: ""}, lock_manifest) == (
+        lock_manifest
+    )
+
+
 @pytest.mark.parametrize(
     ("mark", "reason"),
     [

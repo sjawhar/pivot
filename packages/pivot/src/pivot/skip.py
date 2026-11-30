@@ -58,25 +58,23 @@ def strip_rerun_marks(manifest: dict[str, str]) -> dict[str, str]:
     return {key: value for key, value in manifest.items() if not _is_rerun_mark(key)}
 
 
-def carry_rerun_marks(
-    previous: dict[str, str] | None, fingerprint: dict[str, str]
-) -> dict[str, str]:
-    """The code manifest `pivot commit` records: `fingerprint`, plus the previous lock's rerun
-    marks when the static fingerprint is otherwise unchanged.
+def carry_rerun_marks(previous: dict[str, str] | None, manifest: dict[str, str]) -> dict[str, str]:
+    """The code manifest `pivot commit` records: `manifest` (the fingerprint, or a lock's manifest
+    with its own marks), plus `previous`'s rerun marks when the static code is the same on both
+    sides.
 
     A mark records that the run which produced these outputs executed code its fingerprint does
     not describe. Committing those same outputs keeps the record, so the stage still reruns; a
     code edit since then drops it, because the next run decides afresh.
     """
     if previous is None:
-        return fingerprint
+        return manifest
     markers = {key: value for key, value in previous.items() if _is_rerun_mark(key)}
     if not markers:
-        return fingerprint
-    static = strip_rerun_marks(previous)
-    if static != fingerprint:
-        return fingerprint
-    return {**fingerprint, **markers}
+        return manifest
+    if strip_rerun_marks(previous) != strip_rerun_marks(manifest):
+        return manifest
+    return {**manifest, **markers}
 
 
 def check_stage(

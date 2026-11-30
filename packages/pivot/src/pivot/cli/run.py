@@ -117,7 +117,12 @@ def _run_with_tui(
     async def run_engine_fn(
         socket_ready: threading.Event,
     ) -> dict[str, executor_core.ExecutionSummary]:
-        async with engine.Engine(pipeline=pipeline) as eng:
+        async with engine.Engine(
+            pipeline=pipeline,
+            resource_capacity=resource_capacity,
+            no_commit=no_commit,
+            on_error=on_error,
+        ) as eng:
             result_sink = _run_common.configure_result_collector(eng)
             _run_common.configure_output_sink(
                 eng,

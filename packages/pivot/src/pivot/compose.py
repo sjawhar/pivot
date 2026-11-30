@@ -1235,8 +1235,7 @@ class Pipeline:
 
         variant_str = "@".join(self._variant_stack) if self._variant_stack else None
         map_source = self._call_map_source(
-            qualified_name,
-            [*input_handles.values(), *(h for hs in list_input_handles.values() for h in hs)],
+            qualified_name, input_handles, list_input_handles, collection_params
         )
 
         # Read @no_fingerprint marks from this @stage wrapper, never from the shared function:
@@ -1268,14 +1267,34 @@ class Pipeline:
         )
 
     def _call_map_source(
-        self, qualified_name: str, handles: list[ArtifactHandle]
+        self,
+        qualified_name: str,
+        input_handles: Mapping[str, ArtifactHandle],
+        list_input_handles: Mapping[str, collections.abc.Sequence[ArtifactHandle]],
+        collection_params: Mapping[str, CollectionKind],
     ) -> _MapSource | None:
         """The directory a stage call is mapped over: the one its mapped handles share, or None
         when it has none. Handles mapped over two directories are a validation error."""
-        sources = [handle._map for handle in handles if handle._map is not None]  # pyright: ignore[reportPrivateUsage] - compose owns ArtifactHandle
-        if not sources:
+        own = [m for h in input_handles.values() if (m := h._map) is not None]  # pyright: ignore[reportPrivateUsage] - compose owns ArtifactHandle
+        listed = {
+            param_name: [m for h in handles if (m := h._map) is not None]  # pyright: ignore[reportPrivateUsage] - compose owns ArtifactHandle
+            for param_name, handles in list_input_handles.items()
+        }
+        if not own:
+            for param_name, found in listed.items():
+                if found:
+                    directory = types.identity_key(found[0].identity())
+                    self._validation_errors.append(
+                        f"{qualified_name}: parameter '{param_name}' holds a handle mapped over "
+                        + f"'{directory}' in a {collection_params[param_name]}: collecting every "
+                        + f"instance's output is not supported yet. To run '{qualified_name}' "
+                        + "once per key, pass the mapped handle on its own; to read every file "
+                        + f"of '{directory}' in one run, pass that directory output's handle "
+                        + "without pipeline.map()."
+                    )
             return None
-        first = sources[0]
+        first = own[0]
+        sources = [*own, *(source for found in listed.values() for source in found)]
         other = next((source for source in sources if not source.same(first)), None)
         if other is not None:
             self._validation_errors.append(
@@ -1306,11 +1325,13 @@ class Pipeline:
     def map(self, handle: object) -> Any:
         """Stand for each file of a directory output, one at a time.
 
-        A stage called with the returned handle is mapped: a run that finds the directory's
-        producer current adds one instance of it per file, named ``<stage>@<key>``, where
-        ``key`` is the file's path inside the directory without its extension. Each instance
-        depends on its own file only. A stage called with a mapped stage's handle is mapped
-        over the same files, its instance of each key depending on that key's instance.
+        A stage called with the returned handle on its own is mapped: a run that finds the
+        directory's producer current adds one instance of it per file, named ``<stage>@<key>``,
+        where ``key`` is the file's path inside the directory without its extension. Each
+        instance depends on its own file only. A stage called with a mapped stage's handle is
+        mapped over the same files, its instance of each key depending on that key's instance.
+        In a list or tuple, a mapped handle reads the same key of a stage mapped that way; a list
+        cannot collect every instance, and a call that only a list would map is refused.
         """
         if not isinstance(handle, ArtifactHandle):
             raise exceptions.PipelineConfigError(
@@ -1786,7 +1807,6 @@ class _StageNode:
     code_deps: list[str] = dataclasses.field(default_factory=list)
     incremental_inputs: dict[str, str] = dataclasses.field(default_factory=dict)
     resources: dict[str, int | str] = dataclasses.field(default_factory=dict)
-    # Set on a template: a stage called with a mapped handle (``Pipeline.map``)
     map_source: _MapSource | None = None
 
 

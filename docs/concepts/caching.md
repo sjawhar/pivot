@@ -83,7 +83,6 @@ git records, and keeps every object that any of these names:
 | Run-cache row | `.pivot/state.lmdb/` | the output hashes a previous run can restore without executing, a directory's members included, and the objects that run read by hash |
 | `--no-commit` record | `.pivot/state.lmdb/` | the objects an uncommitted run read by hash, which `pivot commit` writes into the lock |
 | Workspace link | `data/**` and any tracked path | the object a `symlink` checkout points at: a file, or a whole directory's tree under `trees/` |
-| Cache ref | `.pivot/cache/files/refs/**` | the object a `kind: cache` store published |
 
 A directory's members are read from its listing: the cache's object at the directory's hash,
 or, when the cache has lost it (a fresh clone), the listing file committed beside the lock or
@@ -514,13 +513,30 @@ $ pivot checkout --checkout-mode copy
 
 ### `pivot status --explain`
 
-Shows *why* each stage would run or skip, breaking down the three-tier
-decision:
+Shows, for each stage, whether `pivot repro` would run it and why. It compares
+the stage's code, params and input hashes with its lock file (tier 2). It does
+not read generations (tier 1) or look up the run cache (tier 3), so a stage that
+`pivot repro` would restore from the run cache shows as `WILL RUN`. Here
+`params.yaml` sets `min_value: 150`, a value an earlier run used:
 
 ```
 $ pivot status --explain
-train: stale (params changed: learning_rate 0.01 → 0.005)
-clean: up to date (generation match)
+Stage: accept/clean
+  Status: WILL RUN
+  Reason: Params changed
+
+  Param Changes:
+    min_value
+      Old: 0.0
+      New: 150.0
+
+Stage: accept/summarize
+  Status: WILL RUN
+  Reason: Upstream stale (accept/clean)
+
+Summary: 2 will run, 0 unchanged
+$ pivot repro
+  [1–2/2] ○ 2 cached
 ```
 
 ### `pivot checkout`
@@ -553,8 +569,12 @@ $ pivot commit demo/train
 
 Outputs a `pivot repro --no-commit` run wrote, unchanged since, are recorded
 against the code that run ran, so a code edit made during or after it still
-reruns the stage. Other outputs (edited by hand, or written another way) are
-recorded against the code on disk now.
+reruns the stage. They came from the inputs that run read, so when an input or
+a param has changed since, `pivot commit` refuses the stage, naming what
+changed, and records nothing for it: run it again. (A stage whose lock already
+records those outputs with the current inputs is committed as it is.) Other
+outputs (edited by hand, or written another way) are recorded against the code
+on disk now.
 
 ### `pivot gc`
 
