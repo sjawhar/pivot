@@ -677,9 +677,9 @@ def code_files(
     A file outside ``root`` is refused: its key would hold an absolute path, which differs for
     the same project at another path, so a shared run cache would never serve the stage there.
     Containment is by the entry's spelling (``project.relative_within``): a link inside the
-    project is recorded as it is spelled. A ``..`` is placed where the kernel resolves it, which
-    is not where ``normpath`` puts it after a link (``linked/../x``), so the directory that holds
-    a file spelled with one is resolved first: ``sub/../inside.py`` is ``inside.py``. Compose
+    project is recorded as it is spelled. A ``..`` is placed where the kernel places it
+    (``_place_dotdot``): ``sub/../inside.py`` is ``inside.py``, and ``linked/../x`` lies beside
+    the directory ``linked`` leads to, not where ``normpath`` puts it. Compose
     calls this where the stage is declared, so every command that loads the pipeline refuses such
     an entry, and the fingerprint records the keys it returns.
     """
@@ -700,12 +700,30 @@ def code_files(
     return files
 
 
+def _place_dotdot(path: pathlib.Path) -> pathlib.Path:
+    """``path`` with each ``..`` taken as the kernel takes it, and every other part as spelled.
+
+    A ``..`` after a directory steps back over its name; after a link it leads to the parent of
+    where the link leads, which is resolved. A link that no ``..`` follows stays as spelled, so
+    ``sub/../linked/x.py`` is ``linked/x.py``, as ``linked/x.py`` is.
+    """
+    placed = pathlib.Path(path.parts[0])
+    for part in path.parts[1:]:
+        if part != "..":
+            placed /= part
+        elif placed.is_symlink():
+            placed = placed.resolve().parent
+        else:
+            placed = placed.parent
+    return placed
+
+
 def _code_file(path: pathlib.Path, declared: str, root: pathlib.Path, subject: str) -> CodeFile:
     """``path``'s ``CodeFile``, or a refusal reading ``<subject> is outside ...`` when it lies
     outside ``root``."""
     if ".." in path.parts:
         # Where the file is read, so the key names the file that is hashed.
-        path = path.parent.resolve() / path.name
+        path = _place_dotdot(path)
     relative = project.relative_within(path, root)
     if relative is None:
         raise exceptions.StageDefinitionError(

@@ -341,3 +341,73 @@ def test_a_code_deps_entry_with_dotdot_after_a_link_is_placed_where_the_kernel_r
 
     message = str(refused.value)
     assert "'linked/../helper.py' is outside the project root" in message, message
+
+
+_DOTDOT_BEFORE_A_LINK_PIPELINE = """\
+import os
+
+from pivot import Pipeline, no_fingerprint, stage
+
+
+@no_fingerprint(code_deps=["sub/../linked/helper.py"])
+@stage
+def rel_before_link(text: str) -> str:
+    return text
+
+
+@no_fingerprint(
+    code_deps=[os.path.join(os.path.dirname(__file__), "sub", "..", "linked", "helper.py")]
+)
+@stage
+def abs_before_link(text: str) -> str:
+    return text
+
+
+@no_fingerprint(code_deps=["sub/../inlink/x.py"])
+@stage
+def rel_before_inlink(text: str) -> str:
+    return text
+
+
+with Pipeline("q") as pipeline:
+    text = pipeline.input("in.txt")
+    rel_before_link(text)
+    abs_before_link(text)
+    rel_before_inlink(text)
+"""
+
+
+def test_a_dotdot_before_a_link_keeps_the_link_as_it_is_spelled(tmp_path: pathlib.Path) -> None:
+    """``sub/../linked/helper.py`` is ``linked/helper.py`` once its ``..`` is placed where the
+    kernel places it (``sub`` is a real directory). The link after the ``..`` is inside the
+    project by its spelling, as ``linked/helper.py`` is, so the entry is accepted and recorded as
+    ``file:linked/helper.py``, whether it is spelled relative or joined to ``__file__``'s
+    directory; and ``sub/../inlink/x.py`` is recorded as ``file:inlink/x.py``, the key that
+    ``inlink/x.py`` gets. One file, one key, whatever ``..`` its entry holds before the link."""
+    home = tmp_path / "home"
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "helper.py").write_text("# shared helper\n")
+    project = tmp_path / "proj"
+    (project / "data" / "raw").mkdir(parents=True)
+    (project / "sub").mkdir()
+    (project / "realdir").mkdir()
+    (project / "realdir" / "x.py").write_text("# x\n")
+    (project / "inlink").symlink_to("realdir")
+    (project / "linked").symlink_to(pathlib.Path("..") / "shared")
+    (project / "pipeline.py").write_text(_DOTDOT_BEFORE_A_LINK_PIPELINE)
+    (project / "data" / "raw" / "in.txt").write_text("alpha\n")
+    helpers.ok(helpers.run_cli(project, home, "git", "init", "-q"))
+    helpers.ok(helpers.run_pivot(project, home, "init"))
+
+    helpers.ok(helpers.run_pivot(project, home, "list"))
+    helpers.ok(helpers.run_pivot(project, home, "repro"))
+
+    manifests = _manifests(project)
+    expected = {
+        "rel_before_link": "file:linked/helper.py",
+        "abs_before_link": "file:linked/helper.py",
+        "rel_before_inlink": "file:inlink/x.py",
+    }
+    for stage_name, key in expected.items():
+        files = sorted(entry for entry in manifests[stage_name] if entry.startswith("file:"))
+        assert files == sorted([key, "file:pipeline.py"]), (stage_name, files)
