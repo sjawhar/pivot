@@ -174,8 +174,7 @@ checkout_mode_option = click.option(
 
 
 def store_pipeline_in_context(pipeline: PipelineLike) -> None:
-    """Store a Pipeline in the Click context, then hand it to an embedder's ``after_load`` hook
-    (``pivot.api.Hooks``), before the command reads any input of it."""
+    """Store a Pipeline in the Click context."""
     ctx = click.get_current_context(silent=True)
     if ctx is None:
         return

@@ -387,16 +387,11 @@ def _run_pipeline(
     allow_uncached_incremental: bool,
     checkout_missing: bool,
     refused: Mapping[str, str],
-    planned: bool,
+    hook_planned: bool,
 ) -> dict[str, ExecutionSummary] | None:
     """Run pipeline with unified watch/non-watch execution.
 
-    Returns execution results for non-watch mode, None for watch mode. ``refused`` holds the
-    targets an embedder's ``before_run`` hook refused: each is a failed result (and, under
-    ``--jsonl``, a failed ``stage_complete`` event right after the schema version). With
-    ``planned``, a hook planned this run, and an empty ``stages_list`` is its refusal of every
-    target, which runs nothing; without one, an empty list is the command's own, which runs the
-    whole pipeline as it did before.
+    Returns execution results for non-watch mode, None for watch mode.
     """
     from pivot.cli import console as tui_console_mod
     from pivot.engine import graph as engine_graph
@@ -417,7 +412,7 @@ def _run_pipeline(
         if stages_list is None
         else list(dict.fromkeys(registry.template_of(s, templates) or s for s in stages_list))
     )
-    nothing_planned = planned and stages_list == []
+    nothing_planned = hook_planned and stages_list == []
     execution_order = (
         []
         if nothing_planned
@@ -439,7 +434,6 @@ def _run_pipeline(
                 )
             )
         elif refused and not quiet and not tui:
-            # The refused targets are this run's whole result, so they get its summary
             console = tui_console_mod.Console()
             console.summary(0, 0, 0, 0, len(refused), 0.0)
             console.failed_stages(sorted(refused))
@@ -831,8 +825,7 @@ def _run_oneshot_mode(
     cancel_event: threading.Event | None,
     refused: Mapping[str, str],
 ) -> dict[str, ExecutionSummary]:
-    """Run non-watch (one-shot) mode with unified event-driven execution. Each ``refused``
-    target joins the results as failed before they are counted and reported.
+    """Run non-watch (one-shot) mode with unified event-driven execution.
 
     Raises:
         TargetsLeftOutError: The run left out named targets for a missing input
@@ -1311,7 +1304,7 @@ def repro(
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
             refused=refused,
-            planned=plan.planned,
+            hook_planned=plan.hook_planned,
         )
     except KeyboardInterrupt:
         if show_human_output:

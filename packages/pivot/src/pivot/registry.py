@@ -574,8 +574,7 @@ def _compute_fingerprint(
     """Compute a stage's fingerprint (`ComputedFingerprint`), read from the whole manifest on a
     manifest-cache hit or miss alike; wrap errors in one that names the stage once, first: a
     refusal that starts with the stage's name is given without it
-    (`fingerprint.without_stage_prefix`). Without `use_manifest_cache` the stage's code is walked
-    even where the manifest cache holds it."""
+    (`fingerprint.without_stage_prefix`)."""
     try:
         with fingerprint.stage_fingerprint_scope(stage_name) as scope:
             no_fp = info["no_fingerprint"]

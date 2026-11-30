@@ -82,8 +82,6 @@ if TYPE_CHECKING:
 _PACKAGE = "pivot"
 _WALK_MODULE = "pivot.fingerprint"
 _TEST_DIRECTORIES = frozenset({"tests", "test"})
-# A template placeholder (`@ARGV@`, `%(argv)s`, `${argv}`, `$argv`), which a file fills in before
-# it runs the program it holds; each distinct one is read as a name of its own.
 _PLACEHOLDER = re.compile(r"@[A-Za-z_]\w*@|%\([A-Za-z_]\w*\)s|\$\{[A-Za-z_]\w*\}|\$[A-Za-z_]\w*")
 _PLACEHOLDER_NAME = "PLACEHOLDER"
 # A string's text that imports pivot, in the forms the AST analysis resolves: `import`/`from` at
@@ -93,11 +91,10 @@ _PIVOT_IMPORT = re.compile(
     + rf"|import_module\([ \t]*[\"']{_PACKAGE}\b",
     re.MULTILINE,
 )
-# The name an interpolation of an f-string, or an operand of a `+` chain that is no string, is
-# read as, numbered in each string.
 _INTERPOLATION_NAME = "INTERPOLATION"
-# What `ast.parse` raises for text it cannot read: a syntax error, a null byte, and a nesting
-# deep enough to overflow its stack.
+# What `ast.parse` raises for text it cannot read: a syntax error (a null byte among them), a
+# lone surrogate it cannot encode (`UnicodeEncodeError`), and a nesting deep enough to overflow
+# its stack.
 _PARSE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
 # A NamedTuple's public methods and fields, which start with `_` so as not to clash with fields.
 _NAMED_TUPLE_API = frozenset({"_asdict", "_replace", "_make", "_fields", "_field_defaults"})
@@ -435,14 +432,14 @@ def _joined_text(pieces: list[tuple[str | None, ast.expr]]) -> tuple[str, tuple[
     on one line puts every line of its text there."""
     text = ""
     lines = list[int]()
-    read = dict[int, int]()  # the newlines read so far of each node's text
+    newlines_read = dict[int, int]()
     interpolations = 0
     for piece, source in pieces:
         if piece is None:
             interpolations += 1
             piece = f"{_INTERPOLATION_NAME}_{interpolations}"
         first, last = source.lineno, source.end_lineno or source.lineno
-        newlines = read.get(id(source), 0)
+        newlines = newlines_read.get(id(source), 0)
         for index, segment in enumerate(piece.split("\n")):
             if index:
                 newlines += 1
@@ -453,7 +450,7 @@ def _joined_text(pieces: list[tuple[str | None, ast.expr]]) -> tuple[str, tuple[
             elif text.endswith("\n"):
                 lines[-1] = min(first + newlines, last)
             text += segment
-        read[id(source)] = newlines
+        newlines_read[id(source)] = newlines
     return text, tuple(lines)
 
 

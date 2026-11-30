@@ -361,9 +361,9 @@ def resolve_on_error(fail_fast: bool, keep_going: bool) -> OnError:
 class PlannedRun(NamedTuple):
     """What a ``repro`` or ``run`` command runs after its ``before_run`` hook (``planned_run``)."""
 
-    targets: list[str] | None  # None runs the whole pipeline; an empty list runs nothing
-    refused: dict[str, str]  # each refused target, with why
-    planned: bool  # a ``before_run`` hook made this plan
+    targets: list[str] | None
+    refused: dict[str, str]
+    hook_planned: bool
 
 
 def planned_run(
@@ -384,7 +384,7 @@ def planned_run(
     a refused target that a kept target depends on (``refused_dependencies``)."""
     current = hooks.current()
     if "before_run" not in current:
-        return PlannedRun(stages_list, {}, planned=False)
+        return PlannedRun(stages_list, {}, hook_planned=False)
     request_targets = None if stages_list is None else list(stages_list)
     plan = current["before_run"](
         hooks.RunRequest(targets=request_targets, force=force, single_stage=single_stage)
@@ -413,7 +413,7 @@ def planned_run(
             )
     for target, reason in refused.items():
         click.echo(display.escape_control(f"{target}: refused: {reason}"), err=True)
-    return PlannedRun(targets, refused, planned=True)
+    return PlannedRun(targets, refused, hook_planned=True)
 
 
 def emit_refused(refused: Mapping[str, str]) -> None:

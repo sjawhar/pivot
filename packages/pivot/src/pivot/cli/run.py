@@ -74,8 +74,6 @@ def _configure_oneshot_source(
 
 def _run_with_tui(
     stages_list: list[str],
-    *,
-    refused: Mapping[str, str],
     force: bool = False,
     tui_log: pathlib.Path | None = None,
     no_commit: bool = False,
@@ -84,7 +82,7 @@ def _run_with_tui(
     allow_uncached_incremental: bool = False,
     checkout_missing: bool = False,
 ) -> dict[str, ExecutionSummary]:
-    """Run pipeline with TUI display; each ``refused`` target joins the results as failed.
+    """Run pipeline with TUI display.
 
     Uses run_tui_with_engine helper: background thread for engine,
     main thread for TUI (required for signal handlers like SIGTSTP).
@@ -161,10 +159,9 @@ def _run_with_tui(
     )
 
     # Return results (re-raises if engine raised an exception)
-    refused_results = _run_common.refused_results(refused)
     if result_future.done():
-        return result_future.result() | refused_results
-    return refused_results
+        return result_future.result()
+    return {}
 
 
 def _run_json_mode(
@@ -429,11 +426,11 @@ def run(
 
     plan = _run_common.planned_run(stages_list, force=force, single_stage=True)
     # A hook's plan for `run` names its targets (`planned_run`); an empty list runs nothing
-    targets, refused = plan.targets or [], plan.refused
+    stages_list, refused = plan.targets or [], plan.refused
     results: dict[str, ExecutionSummary]
-    if tui_flag and targets:
+    if tui_flag and stages_list:
         results = _run_with_tui(
-            targets,
+            stages_list,
             force=force,
             tui_log=tui_log,
             no_commit=no_commit,
@@ -441,11 +438,10 @@ def run(
             resource_capacity=resource_capacity,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
-            refused=refused,
-        )
+        ) | _run_common.refused_results(refused)
     elif as_json:
         results = _run_json_mode(
-            targets,
+            stages_list,
             force=force,
             no_commit=no_commit,
             on_error=on_error,
@@ -456,7 +452,7 @@ def run(
         )
     else:
         results = _run_plain_mode(
-            targets,
+            stages_list,
             force=force,
             no_commit=no_commit,
             on_error=on_error,

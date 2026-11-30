@@ -4037,14 +4037,10 @@ def _function_defaults(func: Callable[..., Any]) -> list[tuple[str, Any]]:
     return pairs
 
 
-# A loader method's key under a dependency or an output: `dep:<name>:loader:<class>:<method>`.
 _LOADER_METHOD_KEY = re.compile(r":loader:[^:]+:(?:load|save|empty)$")
 
-# The kinds of key whose value comes from one object (`manifest_value`).
 _OBJECT_KEY_KINDS = frozenset({"func", "class", "schema", "ext", "const", "default"})
 
-# The `default:` names whose value only a walk of the stage computes: an lru_cache wrapper's
-# settings, a wrapper's wrapped instance, a pydantic model's configuration.
 _WALK_ONLY_DEFAULTS = frozenset({"cache_parameters", "__wrapped__", "model_config"})
 
 
@@ -4058,9 +4054,6 @@ def manifest_value(key: str, obj: Any) -> str | None:
     kind, _, ref = key.partition(":")
     if kind in ("dep", "out") and _LOADER_METHOD_KEY.search(key):
         return hash_function_ast(_method_function(obj))
-    # A loader's other keys under `dep:<name>:` or `out:<key>:` (`merge_loader_fingerprint`)
-    # are not read: a dependency's or an output's name may be a kind itself, so the key does
-    # not say where its inner key starts.
     if kind not in _OBJECT_KEY_KINDS:
         raise ValueError(f"{key!r}: no object gives the value of a {kind!r} key")
     if kind in ("func", "class"):
