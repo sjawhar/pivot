@@ -667,6 +667,24 @@ def test_commit_records_a_stage_whose_lock_records_a_left_no_commit_runs_outputs
         assert (root / "data" / "demo" / "copy.txt").read_text() == "ALPHA"
 
 
+def test_bare_commit_takes_a_stage_whose_lock_is_current_but_holds_a_no_commit_record(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A bare `pivot commit` commits the stale stages, and a stage whose lock matches the code,
+    params and inputs on disk is one of them while a `--no-commit` record is left for it: only
+    hashing its outputs says whether they are that run's. It is committed, which retires the
+    record, instead of being skipped with the record still in place."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_stale_record(runner, root)
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        assert result.exit_code == 0, result.output
+        assert "Committed 1 stage(s)" in result.output
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            assert db.get_no_commit_record("demo/copy") is None
+
+
 def test_commit_of_a_left_no_commit_record_keeps_the_code_its_lock_records(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
