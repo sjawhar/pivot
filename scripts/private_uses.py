@@ -27,10 +27,12 @@ What the scan resolves, within one file:
   parameter it binds, so a helper that patches the module it is given is listed at its own lines;
 - a string literal of more than one line that parses as a Python program importing pivot (a
   program the file starts elsewhere, such as in a subprocess), with its indentation removed,
-  scanned as code at the lines it spans. One that imports pivot and does not parse is read as
-  text: when it shows a private name imported from pivot or read through a pivot name, or an
-  attribute assigned, ``setattr`` or ``delattr`` on a pivot name, its uses cannot be listed,
-  and the scan says UNKNOWN; a template of public uses or prose with an example is passed over.
+  scanned as code at the lines it spans. A program that does not parse as it stands is parsed
+  again with each template placeholder (``@NAME@``, which the file fills in before it runs the
+  program) read as a plain name. One that still does not parse and has a line at its first
+  column that imports pivot (once its indentation is removed) cannot be read, and the scan says
+  UNKNOWN. Prose whose ``import pivot`` lines are indented examples is no program and is passed
+  over.
 
 What it does not follow: an attribute of a call's result (no types are inferred), a method of
 an object passed a pivot module, ``mock.patch("pivot…")`` strings, ``sys.modules``, and
@@ -58,6 +60,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import dataclasses
 import pathlib
 import re
@@ -73,16 +76,12 @@ if TYPE_CHECKING:
 _PACKAGE = "pivot"
 _WALK_MODULE = "pivot.fingerprint"
 _TEST_DIRECTORIES = frozenset({"tests", "test"})
-# A line that imports pivot, which makes a string worth reading as a program.
-_PIVOT_IMPORT_LINE = re.compile(rf"^[ \t]*(?:import|from)[ \t]+{_PACKAGE}\b", re.MULTILINE)
-# The names an import line of an unparsed program binds: `from pivot… import a, b as c` and
-# `import pivot…[ as d]`.
-_FROM_IMPORT_LINE = re.compile(
-    rf"^[ \t]*from[ \t]+({_PACKAGE}(?:\.\w+)*)[ \t]+import[ \t]+\(?([^\n)#]*)", re.MULTILINE
-)
-_IMPORT_LINE = re.compile(
-    rf"^[ \t]*import[ \t]+({_PACKAGE}(?:\.\w+)*)(?:[ \t]+as[ \t]+(\w+))?", re.MULTILINE
-)
+# A template placeholder (`@ARGV@`), which a file fills in before it runs the program it holds,
+# and the plain name it is read as.
+_PLACEHOLDER = re.compile(r"@[A-Za-z_]\w*@")
+_PLACEHOLDER_NAME = "PLACEHOLDER"
+# A line of a program's top level that imports pivot: at the first column of the dedented text.
+_TOP_LEVEL_PIVOT_IMPORT = re.compile(rf"^(?:import|from)[ \t]+{_PACKAGE}\b", re.MULTILINE)
 # A NamedTuple's public methods and fields, which start with `_` so as not to clash with fields.
 _NAMED_TUPLE_API = frozenset({"_asdict", "_replace", "_make", "_fields", "_field_defaults"})
 
@@ -312,41 +311,26 @@ def _bindings(call: ast.Call, function: _Function, scope: _Scope) -> _Scope | No
     return scope.overlaid(objects, strings)
 
 
-def _unreadable_uses(text: str) -> bool:
-    """Whether a program held in a string that does not parse could hide a use this scan lists:
-    a private name imported from pivot or read through a pivot name (``pivot.x._y``, or an
-    alias an import line of the string binds), or an attribute assigned, ``setattr`` or
-    ``delattr`` on a pivot name. Read from its text alone, without parsing it."""
-    names = {_PACKAGE}
-    for module, imported in _FROM_IMPORT_LINE.findall(text):
-        for item in imported.split(","):
-            name, _, alias = item.strip().partition(" as ")
-            if _private(name.strip()) or _first_private(module):
-                return True
-            if name.strip().isidentifier():
-                names.add(alias.strip() or name.strip())
-    for module, alias in _IMPORT_LINE.findall(text):
-        if _first_private(module):
-            return True
-        names.add(alias or _PACKAGE)
-    bound = "|".join(sorted(re.escape(name) for name in names))
-    chain = rf"(?<![\w.])(?:{bound})(?:\.\w+)*"
-    for match in re.finditer(rf"{chain}\.(\w+)", text):
-        if _private(match.group(1)):
-            return True
-    if re.search(rf"{chain}\.\w+[ \t]*=(?!=)", text):
-        return True
-    return re.search(rf"\b(?:setattr|delattr)\([ \t]*(?:{bound})\b", text) is not None
+def _parse_program(text: str) -> ast.Module | SyntaxError:
+    """``text`` parsed as a program: as it stands, else with each template placeholder read as
+    a plain name (``_PLACEHOLDER``); the error of the second parse when neither parses."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        with contextlib.suppress(SyntaxError):
+            return ast.parse(text)
+        try:
+            return ast.parse(_PLACEHOLDER.sub(_PLACEHOLDER_NAME, text))
+        except SyntaxError as error:
+            return error
 
 
 def _programs(tree: ast.Module) -> tuple[list[tuple[ast.Module, int]], list[str]]:
     """The file's program and each program a string literal of it holds, each with its line
-    offset, and the line and reason of each string this scan cannot read, whose uses would go
-    unlisted. A string indented in its source is read with that indentation removed
-    (``textwrap.dedent``), as the file that writes it elsewhere writes it. A string that
-    imports pivot and does not parse is reported when its text shows a use this scan would
-    list (``_unreadable_uses``); one that shows none (a template of public uses with a
-    placeholder, prose with an example) is passed over."""
+    offset, and the line and reason of each string program this scan cannot read, whose uses
+    would go unlisted. A string is read with its indentation removed (``textwrap.dedent``), as
+    the file that runs it elsewhere writes it, and parsed by ``_parse_program``. One that does
+    not parse is a program this scan cannot read when a line at its first column imports pivot;
+    one whose pivot imports are all indented (an example in prose) is passed over."""
     programs = [(tree, 0)]
     unparsed = list[str]()
     for node in ast.walk(tree):
@@ -354,13 +338,11 @@ def _programs(tree: ast.Module) -> tuple[list[tuple[ast.Module, int]], list[str]
             continue
         if "\n" not in node.value or _PACKAGE not in node.value:
             continue
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                inner = ast.parse(textwrap.dedent(node.value))
-        except SyntaxError as error:
-            if _PIVOT_IMPORT_LINE.search(node.value) and _unreadable_uses(node.value):
-                unparsed.append(f"line {node.lineno}: a string that imports pivot: {error}")
+        text = textwrap.dedent(node.value)
+        inner = _parse_program(text)
+        if isinstance(inner, SyntaxError):
+            if _TOP_LEVEL_PIVOT_IMPORT.search(text):
+                unparsed.append(f"line {node.lineno}: a string that imports pivot: {inner}")
             continue
         if _imports_pivot(inner):
             held, held_unparsed = _programs(inner)

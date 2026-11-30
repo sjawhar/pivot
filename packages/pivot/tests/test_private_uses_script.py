@@ -109,15 +109,13 @@ def run():
     return program
 '''
 
-# A program a placeholder keeps from parsing, holding a private pivot name.
-_UNPARSABLE_PROBE = '''\
-TEMPLATE = """
-from pivot import fingerprint
 
-ARGV = @ARGV@
-print(fingerprint._admit)
-"""
-'''
+def _template(imports: str, body: str, argv: str) -> str:
+    """A file holding a program in a string, as a file that fills in `ARGV` and runs the
+    program elsewhere writes it: `argv` is `@ARGV@` (a template placeholder) or `[]` (the
+    parsable control)."""
+    return f'TEMPLATE = """\nimport importlib\n{imports}\n\nARGV = {argv}\n{body}\n"""\n'
+
 
 # An alias of a pivot module, a module imported by name and used at once, and a NamedTuple's
 # public `_asdict`/`_replace`, which are no private names.
@@ -309,45 +307,134 @@ from pivot import stage
 
 
 @pytest.mark.parametrize(
-    ("program", "unknown"),
+    ("imports", "body", "found"),
     [
-        pytest.param(_UNPARSABLE_PROBE, True, id="private-read"),
         pytest.param(
-            _UNPARSABLE_PROBE.replace(
-                "print(fingerprint._admit)", "fingerprint.get_stage_fingerprint_cached = None"
-            ),
-            True,
+            "from pivot import fingerprint",
+            "print(fingerprint._admit)",
+            {("read", "pivot.fingerprint._admit")},
+            id="private-read",
+        ),
+        pytest.param(
+            "from pivot import fingerprint",
+            "fingerprint._active_source_map.get()",
+            {("read", "pivot.fingerprint._active_source_map")},
+            id="private-mid-chain",
+        ),
+        pytest.param(
+            "from pivot import cli",
+            "cli._run_common.planned_run(1)",
+            {("read", "pivot.cli._run_common")},
+            id="private-module-mid-chain",
+        ),
+        pytest.param(
+            "from pivot.fingerprint import (\n    _admit,\n)",
+            "_admit(1)",
+            {("import", "pivot.fingerprint._admit"), ("read", "pivot.fingerprint._admit")},
+            id="parenthesized-import",
+        ),
+        pytest.param(
+            "from pivot import fingerprint",
+            'getattr(fingerprint, "_admit")(1)',
+            {("read", "pivot.fingerprint._admit")},
+            id="getattr-string",
+        ),
+        pytest.param(
+            "from pivot import discovery",
+            "del discovery.discover_pipeline",
+            {("assign", "pivot.discovery.discover_pipeline")},
+            id="del",
+        ),
+        pytest.param(
+            "from pivot import fingerprint",
+            "fingerprint.LIMIT += 1",
+            {("assign", "pivot.fingerprint.LIMIT")},
+            id="augmented-assignment",
+        ),
+        pytest.param(
+            "from pivot import fingerprint",
+            "fingerprint.get_stage_fingerprint_cached = None",
+            {("assign", "pivot.fingerprint.get_stage_fingerprint_cached")},
             id="public-assign",
         ),
         pytest.param(
-            _UNPARSABLE_PROBE.replace(
-                "print(fingerprint._admit)", 'setattr(fingerprint, "get_stage_fingerprint", 1)'
-            ),
-            True,
+            "from pivot import fingerprint",
+            'setattr(fingerprint, "get_stage_fingerprint", 1)',
+            {("assign", "pivot.fingerprint.get_stage_fingerprint")},
             id="setattr",
         ),
         pytest.param(
-            _UNPARSABLE_PROBE.replace("print(fingerprint._admit)", "print(123)"),
-            False,
-            id="public-template",
+            "from pivot import api",
+            "hooks: api.Hooks = api.Hooks()",
+            set[tuple[str, str]](),
+            id="annotated-public",
         ),
-        pytest.param(_DOCSTRING_EXAMPLE, False, id="docstring-example"),
+        pytest.param(
+            "from pivot import api", "api.main()", set[tuple[str, str]](), id="public-call"
+        ),
     ],
 )
-def test_a_program_in_a_string_that_cannot_be_parsed_is_unknown_only_when_it_shows_a_use(
-    tmp_path: pathlib.Path, program: str, unknown: bool
+def test_a_program_with_a_template_placeholder_is_listed_as_its_parsable_control(
+    tmp_path: pathlib.Path, imports: str, body: str, found: set[tuple[str, str]]
 ) -> None:
-    """A string that imports pivot and does not parse is UNKNOWN when its text shows a use the
-    scan lists: a private pivot name read, or an attribute assigned or `setattr` on a pivot
-    name. A template of public uses, or prose with an example and `_` words, shows none."""
-    root = _repository(
-        tmp_path / "consumer", {"app/tmpl.py": program, "app/clean.py": _PUBLIC_ONLY}
+    """A program held in a string with a placeholder (`ARGV = @ARGV@`) is read with the
+    placeholder taken for a name, so its uses are listed at the same lines as those of the
+    same program with `ARGV = []`, and its exit status is the control's."""
+    held = _repository(
+        tmp_path / "held",
+        {"app/tmpl.py": _template(imports, body, "@ARGV@"), "app/clean.py": _PUBLIC_ONLY},
     )
+    control = _repository(
+        tmp_path / "control",
+        {"app/tmpl.py": _template(imports, body, "[]"), "app/clean.py": _PUBLIC_ONLY},
+    )
+
+    held_result, control_result = _scan(held), _scan(control)
+
+    assert control_result.returncode == (1 if found else 0), control_result.stdout
+    assert held_result.returncode == control_result.returncode, held_result.stdout
+    assert _lists(held_result.stdout) == _lists(control_result.stdout), held_result.stdout
+    assert {(kind, name) for _, kind, name in _lists(held_result.stdout)[1]} == found
+
+
+def test_a_program_in_a_string_that_cannot_be_parsed_is_unknown_not_clean(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A string program that imports pivot and does not parse even with its placeholders read
+    as names (a `%(argv)s` template here) cannot be read, so the scan says UNKNOWN. Its control,
+    the same program with an `@ARGV@` placeholder, parses and lists its use."""
+    unreadable = _repository(
+        tmp_path / "unreadable",
+        {
+            "app/tmpl.py": _template(
+                "from pivot import fingerprint", "print(fingerprint._admit)", "%(argv)s"
+            ),
+            "app/clean.py": _PUBLIC_ONLY,
+        },
+    )
+    readable = _repository(
+        tmp_path / "readable",
+        {
+            "app/tmpl.py": _template(
+                "from pivot import fingerprint", "print(fingerprint._admit)", "@ARGV@"
+            ),
+            "app/clean.py": _PUBLIC_ONLY,
+        },
+    )
+
+    unreadable_result, readable_result = _scan(unreadable), _scan(readable)
+
+    assert unreadable_result.returncode == 2, unreadable_result.stdout + unreadable_result.stderr
+    assert "app/tmpl.py: line 1: a string that imports pivot" in unreadable_result.stdout
+    assert readable_result.returncode == 1, readable_result.stdout + readable_result.stderr
+
+
+def test_a_docstring_with_an_indented_pivot_example_is_no_program(tmp_path: pathlib.Path) -> None:
+    """Prose whose `from pivot import` line is an indented example does not parse, and is no
+    program, so it is passed over: the scan is clean, not UNKNOWN."""
+    root = _repository(tmp_path / "consumer", {"app/doc.py": _DOCSTRING_EXAMPLE})
 
     result = _scan(root)
 
-    if unknown:
-        assert result.returncode == 2, result.stdout + result.stderr
-        assert "a string that imports pivot" in result.stdout, result.stdout
-    else:
-        assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _lists(result.stdout) == ([], [])
