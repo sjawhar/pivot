@@ -380,8 +380,8 @@ def _step(step_id: str) -> dict[str, Any]:
 def test_the_release_job_tags_and_publishes_only_what_the_gate_lets_through() -> None:
     """The gate's rules hold only if the job runs it before it tags, and publishes only the tag
     it made. Only a ``Tests`` run that passed on a push to main of this repository releases: the
-    three conditions must all hold. A re-run of the PyPI upload skips the files PyPI already
-    has."""
+    three conditions must all hold. The PyPI upload skips the files PyPI already has, for a re-run
+    after a partial upload, once the tag and its GitHub release are deleted."""
     job = _release_job()
     assert job["if"] == (
         "github.event.workflow_run.conclusion == 'success' && "

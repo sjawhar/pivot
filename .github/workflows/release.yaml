@@ -90,8 +90,9 @@ jobs:
         run: uvx --from="python-semantic-release==10.5.3" semantic-release publish --tag "$TAG"
 
       # Publishes all distributions in dist/ (pivot and pivot-tui sdists and wheels) through
-      # PyPI trusted publishing (OIDC). --check-url skips the files PyPI already has, so a re-run
-      # after a partial upload uploads the rest.
+      # PyPI trusted publishing (OIDC). After a partial upload, a re-run reaches this step only once
+      # the tag and its GitHub release are deleted; --check-url then skips the files PyPI already
+      # has and uploads the rest.
       - name: Publish to PyPI
         id: pypi
         if: steps.version.outputs.released == 'true'
