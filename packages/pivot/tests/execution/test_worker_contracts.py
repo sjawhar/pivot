@@ -2523,25 +2523,31 @@ def test_output_write_records_a_pvt_member_before_the_file_exists(tmp_path: path
     assert sorted(path.name for path in output_path.iterdir()) == ["notes.pvt", "value.txt"]
 
 
+@pytest.mark.parametrize("previous", [False, True], ids=["first-run", "previous-output"])
 def test_output_write_stages_a_pvt_member_beside_the_output_never_in_it(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, previous: bool
 ) -> None:
     """A directory output's `PathOnly` member, a directory holding a `*.pvt`, is staged beside
     the output while its `*.pvt` is recorded, so a worker killed then leaves no copy inside the
-    output that a later check of it would take for a user's sidecar."""
+    output that a later check of it would take for a user's sidecar. A previous output holds
+    only its own files then, and is replaced whole afterwards."""
     project_root = tmp_path / "project"
     project_root.mkdir()
     store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
     tree = _ref(_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=loaders.PathOnly())
     output_path = store.resolve_display_path(tree)
+    if previous:
+        output_path.mkdir(parents=True)
+        (output_path / "previous.txt").write_text("previous run")
     docs = tmp_path / "scratch" / "docs.d"
     docs.mkdir(parents=True)
     (docs / "notes.pvt").write_text("stage notes")
     staged_at_record = list[list[pathlib.Path]]()
+    output_at_record = list[dict[str, bytes | None] | None]()
 
     def record(members: Mapping[pathlib.Path, str]) -> None:
         assert list(members) == [ownership.normalized(output_path / "docs.d" / "notes.pvt")]
-        assert not output_path.exists()
+        output_at_record.append(_helper_files_under(output_path) if output_path.exists() else None)
         staged_at_record.append(
             sorted(output_path.parent.glob(f".pivot-staged*{output_path.name}"))
         )
@@ -2553,9 +2559,13 @@ def test_output_write_stages_a_pvt_member_beside_the_output_never_in_it(
         claims=ownership.StageClaims(locked={}, no_commit={}, recorder=record, cache_dir=None),
     )
 
+    assert output_at_record == [{"previous.txt": b"previous run"} if previous else None]
     (staged,) = staged_at_record
     assert [path.name for path in staged] == [f".pivot-staged.{output_path.name}"]
-    assert (output_path / "docs.d" / "notes.pvt").read_text() == "stage notes"
+    assert _helper_files_under(output_path) == {
+        "docs.d": None,
+        "docs.d/notes.pvt": b"stage notes",
+    }
     assert not staged[0].exists()
 
 

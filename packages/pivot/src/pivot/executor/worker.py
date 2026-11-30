@@ -2237,7 +2237,7 @@ def _brought_pvt_files(
 
 def _write_outputs_with_store(
     output_values: dict[types.ArtifactRef, Any],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
     dependency_paths: collections_abc.Collection[pathlib.Path] = (),
     claims: ownership.StageClaims | None = None,
@@ -2250,46 +2250,45 @@ def _write_outputs_with_store(
     there (``_staging_path``, ``_write_staged``), and the ``*.pvt`` files they hold are recorded
     as the stage's (``_record_staged_members``). Only then does each staged output replace the
     previous one (``_place_output``), so a writer that raises or writes nothing leaves every
-    output as the last run left it; what was staged is removed. ``claims`` (the stage's, for a
-    workspace store) decide which ``*.pvt`` files already in an output are the stage's, and
-    record each one this run writes before it lands there. ``state_dir`` holds the restore locks
-    under which each old output is removed.
+    output as the last run left it; what was staged is removed. ``claims`` (the stage's) decide
+    which ``*.pvt`` files already in an output are the stage's, and record each one this run
+    writes before it lands there. ``state_dir`` holds the restore locks under which each old
+    output is removed.
     """
     checked = {
         ref: _check_output_value(ref, value, project_root, dependency_paths)
         for ref, value in output_values.items()
     }
+    # A `*.pvt` this run writes at a path is the stage's there if it does not parse as a
+    # sidecar; any other is the stage's only if its lock or nocommit: record lists it
     returned = dict[types.ArtifactRef, ownership.StageMembers]()
-    if isinstance(store, store_mod.WorkspaceStore):
-        # A `*.pvt` this run writes at a path is the stage's there if it does not parse as a
-        # sidecar; any other is the stage's only if its lock or nocommit: record lists it
-        for ref, value in checked.items():
-            output_path = ownership.normalized(store.resolve_display_path(ref))
-            brought = [
-                pvt
-                for path, item_value in _output_entries(ref, value, output_path)
-                for pvt in _brought_pvt_files(ref, path, item_value)
-            ]
-            if brought:
-                returned[ref] = {pvt: frozenset[str]() for pvt in brought}
-        # Check all workspace outputs first, so an ownership refusal changes none of the stage's
-        # previous outputs (they are replaced one after another once all are staged) and staging
-        # creates no directory on the way to an output that the check refuses. prepare_output
-        # checks the output it clears, so one output whose directory exists needs no check here:
-        # staging adds only its own entry beside it, removed again when prepare_output refuses.
-        if len(checked) > 1 or any(
-            not store.resolve_display_path(ref).parent.is_dir() for ref in checked
-        ):
-            store.refuse_output_replacements(checked, claims, returned)
+    for ref, value in checked.items():
+        output_path = ownership.normalized(store.resolve_display_path(ref))
+        brought = [
+            pvt
+            for path, item_value in _output_entries(ref, value, output_path)
+            for pvt in _brought_pvt_files(ref, path, item_value)
+        ]
+        if brought:
+            returned[ref] = {pvt: frozenset[str]() for pvt in brought}
+    # Check all outputs first, so an ownership refusal changes none of the stage's previous
+    # outputs (they are replaced one after another once all are staged) and staging creates no
+    # directory on the way to an output that the check refuses. prepare_output checks the output
+    # it clears, so one output whose directory exists needs no check here: staging adds only its
+    # own entry beside it, removed again when prepare_output refuses.
+    if len(checked) > 1 or any(
+        not store.resolve_display_path(ref).parent.is_dir() for ref in checked
+    ):
+        store.refuse_output_replacements(checked, claims, returned)
     staged = dict[types.ArtifactRef, pathlib.Path]()
     paths = dict[types.ArtifactRef, pathlib.Path]()
     written = dict[types.ArtifactRef, ownership.StageMembers]()
     try:
         for ref, value in checked.items():
-            staged[ref], output_path = _staging_path(ref, store, state_dir)
+            staged[ref], output_path = _staging_path(ref, store)
             _write_staged(ref, value, staged[ref], output_path)
         recorder = claims["recorder"] if claims is not None else None
-        if recorder is not None and isinstance(store, store_mod.WorkspaceStore):
+        if recorder is not None:
             written = _record_staged_members(staged, returned, store, recorder)
         for ref in checked:
             paths[ref] = _place_output(
@@ -2312,23 +2311,18 @@ def _write_outputs_with_store(
 
 
 def _staging_path(
-    ref: types.ArtifactRef, store: store_mod.Store, state_dir: pathlib.Path | None
+    ref: types.ArtifactRef, store: store_mod.WorkspaceStore
 ) -> tuple[pathlib.Path, pathlib.Path]:
     """Where the stage's new value of ``ref`` is written before it replaces the output, and the
     output's path.
 
-    In the workspace, an unused name beside the output, never inside it: what a killed run
-    leaves there is no file of the output, so it never blocks the next write or restore of it.
-    The name ends with the output's own name, so a writer that takes the format from the
-    extension (a matplotlib figure) writes that format there, and it is in the output's
-    directory, on the output's filesystem, so the rename into place is atomic.
-    A directory output's staging directory is created here, empty. Any other store's
-    ``prepare_output`` gives a fresh path that replaces nothing, so the value is written there.
+    An unused name beside the output, never inside it: what a killed run leaves there is no file
+    of the output, so it never blocks the next write or restore of it. The name ends with the
+    output's own name, so a writer that takes the format from the extension (a matplotlib figure)
+    writes that format there, and it is in the output's directory, on the output's filesystem,
+    so the rename into place is atomic. A directory output's staging directory is created here,
+    empty.
     """
-    if not isinstance(store, store_mod.WorkspaceStore):
-        with stage_io.PIVOT_IO:
-            output_path = store.prepare_output(ref, state_dir=state_dir)
-        return output_path, output_path
     output_path = store.resolve_display_path(ref)
     candidate = output_path.with_name(f".pivot-staged.{output_path.name}")
     count = 0
@@ -2429,7 +2423,7 @@ def _record_staged_members(
 def _place_output(
     ref: types.ArtifactRef,
     staged_path: pathlib.Path,
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     claims: ownership.StageClaims | None,
     returned: ownership.StageMembers | None,
     state_dir: pathlib.Path | None,
@@ -2439,11 +2433,8 @@ def _place_output(
 
     ``prepare_output`` checks the previous output and removes it, the at-write refusal
     (``WorkspaceStore.refuse_output_replacement_at_write``) names a user's file that landed at
-    the path since, and the rename puts the staged output in its place. Another store's staged
-    path is its output already.
+    the path since, and the rename puts the staged output in its place.
     """
-    if not isinstance(store, store_mod.WorkspaceStore):
-        return staged_path
     with stage_io.PIVOT_IO:
         output_path = store.prepare_output(ref, claims, returned, state_dir=state_dir)
     store.refuse_output_replacement_at_write(ref, claims, returned)
@@ -2552,6 +2543,8 @@ def _run_stage_function_with_store(
     project_root: pathlib.Path,
     claims: ownership.StageClaims | None = None,
 ) -> WrittenOutputs:
+    if not isinstance(store, store_mod.WorkspaceStore):
+        raise RuntimeError("Running a stage requires a workspace store.")
     with (
         _QueueWriter(stage_name, output_queue, is_stderr=False, ring_buffer=ring_buffer),
         _QueueWriter(stage_name, output_queue, is_stderr=True, ring_buffer=ring_buffer),
