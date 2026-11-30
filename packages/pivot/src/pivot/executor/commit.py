@@ -351,9 +351,8 @@ def _commit_stages(
             )
             current_dep_hashes = {key: info["hash"] for key, info in dep_hashes.items()}
             of_the_code_and_inputs_now = (
-                lock_manifest is not None
-                and previous_lock is not None
-                and skip.strip_rerun_marks(lock_manifest) == fingerprint
+                previous_lock is not None
+                and skip.strip_rerun_marks(previous_lock["code_manifest"]) == fingerprint
                 and skip.params_equal(previous_lock["params"], current_params)
                 and previous_lock["dep_hashes"] == dep_hashes_by_identity
             ) or (
@@ -361,7 +360,7 @@ def _commit_stages(
                 and run_inputs is not None
                 and skip.strip_rerun_marks(run_manifest) == fingerprint
                 and run_inputs[0] == current_dep_hashes
-                and not skip.diff_params(run_inputs[1], current_params)
+                and skip.params_equal(run_inputs[1], current_params)
             )
             if (
                 writer_manifest is None

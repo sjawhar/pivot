@@ -74,14 +74,6 @@ def carry_rerun_marks(previous: dict[str, str] | None, manifest: dict[str, str])
     """The code manifest `pivot commit` records: `manifest` (the fingerprint, or a lock's manifest
     with its own marks), plus `previous`'s rerun marks when the static code is the same on both
     sides.
-
-    A mark records that a run of that static code executed code its fingerprint does not
-    describe. Committing outputs of the same static code keeps it, so the stage still reruns.
-    Marks set for other static code are not carried: they describe a run of that code. The "trust
-    me" commit refuses a stage when its lock or `--no-commit` record holds an `uncovered-import:`
-    or `unreadable-source:` mark for other static code, neither of them is of the code and the
-    inputs now, and nothing carried holds such a mark: the fingerprint never sees that code, so the
-    bare fingerprint would drop a mark a later run needs (`executor.commit`).
     """
     if previous is None:
         return manifest
