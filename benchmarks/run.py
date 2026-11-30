@@ -51,8 +51,9 @@ class Kind(enum.StrEnum):
 
     The first four time `pivot repro`: cold after removing every output, lock and cache entry,
     warm after changing nothing, touch after changing an input, edit after changing one stage's
-    code. The last three time a command that changes nothing, on the project the first four
-    left built, as an agent that polls a pipeline does.
+    code. The last three time a command that writes no output and no lock file, on the project
+    the first four left built, as an agent that polls a pipeline does. They do write: `pivot
+    status` saves the file hashes it reads, so the next command does not read those files again.
     """
 
     COLD = "cold"
@@ -73,7 +74,7 @@ _READ_ONLY_ARGS = {
 }
 # The projects that also time the read-only kinds: a 100-stage chain, which pull requests run,
 # and a 1,000-stage one, which the weekly and manual runs add (.github/workflows/benchmark.yaml).
-# Their cost grows with the stage count; sjawhar/pivot#525 tripled status's CPU at 1,000 stages.
+# Their cost grows with the stage count.
 _READ_ONLY_PROJECTS = frozenset({"chain-100", "chain-1000"})
 
 

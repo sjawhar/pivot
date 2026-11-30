@@ -87,12 +87,13 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
   with each project's comparison: triage it into such a line, a fix, or a recalibration.
 - A pull request that changes `docs/`, `mkdocs.yml`, the docs workflow, `packages/pivot/src`, a `pyproject.toml` or
   `uv.lock` builds the docs with `mkdocs build --strict` (`docs.yml`): a broken link or a link to a missing anchor
-  fails it.
+  fails it. The check is not required to merge: a path filter keeps it from reporting on a pull request that
+  changes none of those paths, and a required check that never reports blocks that pull request for good. Read
+  the failure and fix the link; nothing else stops it from reaching main.
 - A pull request that changes `packages/*/src`, `benchmarks/`, `.github/workflows/benchmark.yaml` or `uv.lock` gets
   the `benchmark` label before its final review (`gh pr edit <n> --add-label benchmark`), so the gate runs on the
-  final head. Without the label Benchmark skips every job. The run costs about 130 job-minutes (131 in run
-  46369313793) of a cap all of the account's repositories share, so add it when the change is ready for that
-  review, not earlier.
+  final head. Without the label Benchmark skips every job. The run costs about 130 job-minutes of a cap all of the
+  account's repositories share, so add it when the change is ready for that review, not earlier.
 - The gate's rule and the threshold commands are in the `benchmarks/compare.py` docstring. A change under
   `benchmarks/` changes the gate itself, because the job runs `compare.py` and `threshold.json` from the merge
   commit: review it as such.
