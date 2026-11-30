@@ -8,8 +8,9 @@ in that dictionary: each classmethod validator, in ``__pydantic_core_schema__``,
 has such a validator runs, from ``pipeline.py`` or a flat ``helpers.py``, as it runs from a
 ``src`` layout, which the worker imports by name, and the worker validates a ``params.yaml``
 override with the class it rebuilt. A library classmethod the stage calls still reaches the
-worker by name. A base whose registry holds its subclasses, a subclass of a subclass among them,
-reaches the worker whole, with the validators its subclasses inherit (``executor.core.Pickler``).
+worker by name. A base whose dictionary reaches its subclasses, a subclass of a subclass among
+them (a registry, a classmethod, a class variable), reaches the worker whole, with the validators
+its subclasses inherit (``executor.core.Pickler``).
 """
 
 from __future__ import annotations
@@ -712,6 +713,130 @@ def test_a_warm_worker_unpickles_a_registry_base_again(tmp_path: pathlib.Path) -
         "compute": "10 [leaf=10,middle=10] True",
         "again": "10 [leaf=10,middle=10] True",
     }, "each stage should get the registry the coordinator built"
+
+
+# A base sent by value whose own dictionary reaches a subclass of a subclass with no registry:
+# through a classmethod's globals, through a class variable set after the classes, or through a
+# hook that records the latest subclass in a class variable.
+_REACHING_BASE = """\
+from typing import ClassVar
+
+import pydantic
+
+from pivot import StageParams
+
+
+class Base(StageParams):
+    default_kind: ClassVar[type | None] = None
+    value: int = 1
+"""
+
+_MIDDLE_AND_LEAF = """
+
+class Middle(Base):
+    pass
+
+
+class Leaf(Middle):
+    pass
+"""
+
+_METHOD_RETURNS_A_GRANDCHILD = (
+    _REACHING_BASE
+    + _DOUBLE
+    + """
+    @classmethod
+    def fallback(cls) -> "Base":
+        return Leaf()
+"""
+    + _MIDDLE_AND_LEAF
+)
+
+_CLASS_VARIABLE_HOLDS_A_GRANDCHILD = (
+    _REACHING_BASE + _DOUBLE + _MIDDLE_AND_LEAF + "\n\nBase.default_kind = Leaf\n"
+)
+
+_HOOK_RECORDS_THE_LATEST_SUBCLASS = (
+    _REACHING_BASE
+    + """
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        Base.default_kind = cls
+
+    @pydantic.field_validator("value")
+    @classmethod
+    def _double(cls, v: int) -> int:
+        return v * 2 if issubclass(cls, Leaf) else v
+
+
+class Leaf(Base):
+    pass
+"""
+)
+
+_FALLBACK = 'f"{params.value} {type(type(params).fallback()) is type(params)}"'
+
+_DEFAULT_KIND = (
+    "f\"{params.value} {type(params).default_kind.model_validate({'value': 5}).value} "
+    + '{type(params).default_kind is type(params)}"'
+)
+
+
+def _shapes_stage(written: str) -> str:
+    """A ``pipeline.py`` whose stage takes ``shapes.Leaf`` params and writes ``written``."""
+    return f"""\
+from shapes import Leaf
+from pivot import Pipeline, stage
+
+
+@stage
+def compute(params: Leaf) -> str:
+    return {written}
+
+
+with Pipeline("demo") as pipeline:
+    compute(params=Leaf())
+"""
+
+
+@pytest.mark.parametrize(
+    ("shapes", "stage_writes", "written"),
+    [
+        pytest.param(
+            _METHOD_RETURNS_A_GRANDCHILD, _FALLBACK, "10 True", id="method-returns-a-grandchild"
+        ),
+        pytest.param(
+            _CLASS_VARIABLE_HOLDS_A_GRANDCHILD,
+            _DEFAULT_KIND,
+            "10 10 True",
+            id="class-variable-holds-a-grandchild",
+        ),
+        pytest.param(
+            _HOOK_RECORDS_THE_LATEST_SUBCLASS,
+            _DEFAULT_KIND,
+            "10 10 True",
+            id="hook-records-the-latest-subclass",
+        ),
+    ],
+)
+def test_a_base_whose_dictionary_reaches_a_subclass_runs_in_the_worker(
+    tmp_path: pathlib.Path, shapes: str, stage_writes: str, written: str
+) -> None:
+    """A base sent by value whose dictionary reaches one of its subclasses with no registry reaches
+    the worker whole: the worker validates a ``params.yaml`` override with the validator the
+    stage's class inherits, and the subclass the base holds is the class the stage uses, with its
+    validator. Main fails the first two with ``BrokenProcessPool``, and gives the third a class
+    variable that holds an empty copy of the subclass, without a word."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "shapes.py").write_text(shapes)
+    (root / "pipeline.py").write_text(_shapes_stage(stage_writes))
+    (root / "params.yaml").write_text("demo/compute:\n  value: 5\n")
+
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+
+    assert (root / "data" / "demo" / "compute.txt").read_text() == written, (
+        "the worker should validate the override and keep the subclass the base holds"
+    )
 
 
 # Classes `executor.core._sent_by_value` judges, each made as a stage's code could make it.

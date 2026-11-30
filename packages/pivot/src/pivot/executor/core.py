@@ -177,14 +177,14 @@ def _reduce_bound_method(
     loky's pickler replaces cloudpickle's reducer for bound methods with ``getattr(obj, name)``.
     The worker rebuilds each class cloudpickle sends by value (``_sent_by_value``) empty and sets
     its attributes only after its whole dictionary unpickles, and a base sent by value whose
-    dictionary reaches its subclass (an ``__init_subclass__`` registry) gets the attributes that
-    reach the subclass only after the worker rebuilds it (``Pickler``). So a method bound to such
-    a class keeps loky's form only when the first class of its MRO that defines the name is sent
-    by reference, which the worker imports whole, and that class gives this method by the name: a
-    validator a pydantic model's own dictionary binds under a name ``BaseModel`` also defines
-    (``validate``) is not ``BaseModel.validate``. Every other bound method keeps loky's form:
-    pickle finds a Cython function, such as the one behind ``pd.Timestamp.now``, only through its
-    class.
+    dictionary reaches its subclass (an ``__init_subclass__`` registry is one way) gets the
+    attributes that reach the subclass only after the worker rebuilds it (``Pickler``). So a
+    method bound to such a class keeps loky's form only when the first class of its MRO that
+    defines the name is sent by reference, which the worker imports whole, and that class gives
+    this method by the name: a validator a pydantic model's own dictionary binds under a name
+    ``BaseModel`` also defines (``validate``) is not ``BaseModel.validate``. Every other bound
+    method keeps loky's form: pickle finds a Cython function, such as the one behind
+    ``pd.Timestamp.now``, only through its class.
     """
     owner = method.__self__
     owner_class: type = owner if isinstance(owner, type) else type(owner)
@@ -275,12 +275,12 @@ def _make_class_once(make: typing.Callable[..., type], args: tuple[object, ...])
 
     ``make`` builds a new, empty class through its metaclass, and only then returns the class this
     process holds under the tracker id in ``args``, if it holds one. The bases' hooks
-    (``_SUBCLASS_HOOKS``) run on the empty class: a registry kept it in place of the class the
-    worker uses, and a hook that reads what a subclass's body or class statement sets failed the
-    worker with ``BrokenProcessPool``. A warm worker unpickles each class again with each call,
-    and pickle runs ``make`` a second time for a class that its own base's state reaches, as a
-    registry holding the subclass whose pickle reached the base does. The first build of a class
-    still runs its bases' hooks on the empty class, as cloudpickle does."""
+    (``_SUBCLASS_HOOKS``) run on the empty class: a registry, or a class variable a hook sets,
+    kept it in place of the class the worker uses, and a hook that reads what a subclass's body or
+    class statement sets failed the worker with ``BrokenProcessPool``. A warm worker unpickles each
+    class again with each call, and pickle runs ``make`` a second time for a class that its own
+    base's state reaches while that class is still being pickled. The first build of a class still
+    runs its bases' hooks on the empty class, as cloudpickle does."""
     held = _TRACKED_CLASSES.get(cast("str", args[-2]))
     return make(*args) if held is None else held
 
@@ -294,12 +294,13 @@ def _class_state_in_two_steps(
 
     The worker builds a class cloudpickle sends by value as an empty class through its metaclass,
     and sets the class's whole dictionary only after it unpickles all of it. A subclass that
-    dictionary reaches (an ``__init_subclass__`` registry) is built while the class is still
-    empty, and pydantic's metaclass reads the bases of the class it builds: a validator of a
-    middle class for a field the base declares, or the base's own validator, which a subclass of
-    a subclass inherits, fails the worker with ``BrokenProcessPool``. Set in two steps, the class
-    lacks only the attributes that reach its subclasses while the worker builds them, and its
-    hooks come with those attributes, so they do not run on the subclasses it builds empty.
+    dictionary reaches (an ``__init_subclass__`` registry, a classmethod that names it, a class
+    variable that holds it) is built while the class is still empty, and pydantic's metaclass
+    reads the bases of the class it builds: a validator of a middle class for a field the base
+    declares, or the base's own validator, which a subclass of a subclass inherits, fails the
+    worker with ``BrokenProcessPool``. Set in two steps, the class lacks only the attributes that
+    reach its subclasses while the worker builds them, and its hooks come with those attributes,
+    so they do not run on the subclasses it builds empty.
     """
     subclasses = {id(subclass) for subclass in type.__subclasses__(cls)}
     if not subclasses:
@@ -329,7 +330,9 @@ class _SubclassProbe(cloudpickle.Pickler):
     value (``_sent_by_value``). A deeper one sent by value reaches a direct one through its bases.
     It pickles with the dispatch table of ``pickler``, which it probes for, and does not pickle the
     classes of ``cls``'s MRO, which that pickler's stream holds before ``cls``'s state. It keeps its
-    memo across the values it found reaching no such subclass, so each object is pickled once."""
+    memo across the values it found reaching no such subclass, so within one class's state each
+    object is pickled once; an object that several classes' states hold is pickled once per class
+    (``executor/AGENTS.md`` gives the measured worst case)."""
 
     def __init__(self, cls: type, subclasses: set[int], pickler: pickle.Pickler) -> None:
         # The C pickler reads its dispatch table as it is initialized, not later.
