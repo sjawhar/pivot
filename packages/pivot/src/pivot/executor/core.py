@@ -153,7 +153,8 @@ def _sent_by_value(cls: type) -> bool:
     a function or by ``pydantic.create_model``), or its module is registered by value (discovery
     registers the project's modules, ``discovery._track_root_modules``). cloudpickle still sends a
     few builtin types this answers ``True`` for (``types.FunctionType``, ``types.ModuleType``,
-    ``NoneType``) by name; either pickle of a method bound to one loads."""
+    ``NoneType``) by name; nothing binds a method to ``None``, and a method bound to a function
+    or a module loads from the form ``_reduce_bound_method`` gives it."""
     module_name = cls.__module__
     module = None if module_name == "__main__" else sys.modules.get(module_name)
     found: object = module
