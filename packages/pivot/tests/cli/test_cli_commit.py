@@ -428,6 +428,62 @@ def test_commit_refuses_a_no_commit_run_whose_inputs_changed_since(
         assert (root / "data" / "demo" / "copy.txt").read_text() == rerun_output
 
 
+_ONE_INPUT_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def copy(text: str) -> str:
+    return text.upper()
+
+
+with Pipeline("demo") as pipeline:
+    copy(pipeline.input("input.txt"))
+"""
+
+_TWO_INPUT_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def copy(text: str, extra: str) -> str:
+    return text.upper()
+
+
+with Pipeline("demo") as pipeline:
+    copy(pipeline.input("input.txt"), pipeline.input("extra.txt"))
+"""
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(_ONE_INPUT_PIPELINE, _TWO_INPUT_PIPELINE, id="dependency-added"),
+        pytest.param(_TWO_INPUT_PIPELINE, _ONE_INPUT_PIPELINE, id="dependency-removed"),
+    ],
+)
+def test_commit_refuses_a_no_commit_run_whose_dependency_set_changed_since(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, before: str, after: str
+) -> None:
+    """A dependency the stage reads now and the `--no-commit` run did not, or one the run read and
+    the stage no longer does, is a changed input: `pivot commit` refuses, naming it."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        raw = root / "data" / "raw"
+        raw.mkdir(parents=True)
+        (raw / "input.txt").write_text("alpha")
+        (raw / "extra.txt").write_text("more")
+        (root / "pipeline.py").write_text(before)
+        pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
+        assert "1 ran, 0 cached" in pending.output, pending.output
+        (root / "pipeline.py").write_text(after)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/copy"])
+
+        assert result.exit_code == 1, result.output
+        assert _helper_refusal("demo/copy", "extra.txt") in " ".join(result.output.split())
+        assert _helper_lock_bytes(root) is None
+
+
 @pytest.mark.parametrize(
     ("prior", "summary"),
     [
