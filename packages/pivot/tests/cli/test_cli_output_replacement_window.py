@@ -6,7 +6,7 @@ A sitecustomize hook on PYTHONPATH runs in the pivot process and in every worker
 - ``incremental``: right after the first ownership check of an incremental output's restore
   (``worker._prepare_incremental_inputs``), the user's tracked ``data/raw/<name>`` is renamed over
   the output, as ``mv`` would, with its sidecar beside it;
-- ``commit``: right after a stage commit's ownership check (``WorkspaceStore.commit``), the
+- ``commit``: right after a stage commit's ownership check (``WorkspaceStore.prepare_commit``), the
   user's tracked ``late.txt`` and its sidecar are copied into the directory output;
 - ``kill``: the process is killed the moment it renames the output named
   ``PIVOT_TEST_LATE_OUTPUT`` to a backup name.

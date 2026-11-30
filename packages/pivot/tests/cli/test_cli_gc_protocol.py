@@ -1207,14 +1207,13 @@ def test_pivot_gc_refuses_when_a_registered_project_subdirectory_mount_is_unmoun
 
 
 def test_pivot_gc_refuses_a_cache_mount_that_is_unmounted(tmp_path: pathlib.Path) -> None:
-    """A cache ref directory on its own mount can hide the ref that keeps an object."""
+    """A cache register on its own mount can hide the projects whose records keep objects."""
     shared = tmp_path / "shared-cache"
     here = _shared_project(tmp_path / "here", shared)
     _cached_link(here, shared, "first.txt", "makes the cache\n")
-    refs = shared / "files" / "refs"
-    with _tmpfs_mount(refs) as unmount:
-        key = _publish(shared / "files", tmp_path, "named only by a mounted cache ref\n")
-        (refs / "store").symlink_to(cache.get_cache_path(shared / "files", key))
+    register = shared / naming.REGISTER_DIR
+    with _tmpfs_mount(register) as unmount:
+        key = _publish(shared / "files", tmp_path, "kept while the register mount is away\n")
         _cached_link(here, shared, "second.txt", "records the cache mounts\n")
         unmount()
 
@@ -1222,8 +1221,8 @@ def test_pivot_gc_refuses_a_cache_mount_that_is_unmounted(tmp_path: pathlib.Path
 
     out = refused.stdout + refused.stderr
     assert refused.returncode != 0, out
-    assert str(refs) in out, out
-    assert cache.get_cache_path(shared / "files", key).exists(), "gc removed a ref-named object"
+    assert str(register) in out, out
+    assert cache.get_cache_path(shared / "files", key).exists(), "gc ran with its register hidden"
 
 
 def _rewrite_entry_host(entry: pathlib.Path, host: str) -> None:
@@ -1679,22 +1678,18 @@ def test_pivot_gc_refuses_a_host_local_copy_at_the_same_path(tmp_path: pathlib.P
 
 
 def test_pivot_gc_refuses_another_views_cache_mount(tmp_path: pathlib.Path) -> None:
-    """The cache's own mounts, per view: another host mounts a disk at the cache's ref
-    directory and publishes a ref there. This host cannot see that mount, so a collection
-    refuses rather than collect the object the ref keeps."""
+    """The cache's own mounts, per view: another host mounts a disk at the cache's register and
+    registers there. This host cannot see that mount, so a collection refuses rather than
+    collect what a project registered only there names."""
     shared = tmp_path / "shared-cache"
     root = _shared_project(tmp_path / "project", shared)
     _cached_link(root, shared, "first.txt", "makes the cache\n")
-    key = _publish(shared / "files", tmp_path, "kept only by node2's ref\n")
-    refs = shared / "files" / "refs"
-    refs.mkdir()
+    key = _publish(shared / "files", tmp_path, "kept while node2's register is away\n")
+    register = shared / naming.REGISTER_DIR
     target = cache.get_cache_path(shared / "files", key)
     (root / "second.txt").write_text("registers node2's view\n")
-    setup = "\n".join(
-        [
-            f"mount -t tmpfs -o uid={os.getuid()},gid={os.getgid()} tmpfs {shlex.quote(str(refs))}",
-            f"ln -s {shlex.quote(str(target))} {shlex.quote(str(refs / 'store'))}",
-        ]
+    setup = (
+        f"mount -t tmpfs -o uid={os.getuid()},gid={os.getgid()} tmpfs {shlex.quote(str(register))}"
     )
     _ok(_in_view(root, "track", "second.txt", hostname="pivot-node2", setup=setup))
 
@@ -1702,8 +1697,8 @@ def test_pivot_gc_refuses_another_views_cache_mount(tmp_path: pathlib.Path) -> N
 
     out = collected.stdout + collected.stderr
     assert collected.returncode != 0, out
-    assert str(refs) in out, out
-    assert target.exists(), "gc removed an object another view's cache mount keeps"
+    assert str(register) in out, out
+    assert target.exists(), "gc removed an object while another view's register mount is hidden"
 
 
 # =============================================================================
@@ -3237,7 +3232,7 @@ def test_cache_roots_that_use_one_object_store_share_its_register(
     register and one lock beside the store, and A's collection reads B too. It keeps B's
     directory output, whose symlink checkout links a tree, and removes only what no record
     names. A stage's commit puts the tree beside the store (`gc.StoreSnapshot.trees`); a command given
-    C2's unresolved `files/` (a `kind: cache` store, a restore) puts it under C2 itself, which
+    C2's unresolved `files/` (a restore) puts it under C2 itself, which
     the test makes by hand: a link there still names the tree's key (`gc._tree_of_store`)."""
     if layout.startswith("two links"):
         store = tmp_path / "shared" / "objects"

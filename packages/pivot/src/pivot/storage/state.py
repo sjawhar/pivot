@@ -44,12 +44,20 @@ _SM_PREFIX = b"sm:"  # Stage manifest cache entries
 # and the `*.pvt` files Pivot wrote into its outputs as its own (`pvt_members`)
 _NOCOMMIT_PREFIX = b"nocommit:"
 # The keys `types.NoCommitRecord` declares that are each a str -> str mapping the reader validates
-# alone; `reads` is a list of content hashes, validated alone too.
-_NO_COMMIT_FIELDS = ("code_manifest", "output_hashes", "output_paths", "pvt_members")
+# alone; `params` is a JSON object and `reads` a list of content hashes, each validated alone too.
+_NO_COMMIT_FIELDS = ("code_manifest", "dep_hashes", "output_hashes", "output_paths", "pvt_members")
+_NO_COMMIT_PARAMS = "params"
 _NO_COMMIT_READS = "reads"
 # The keys a --no-commit run writes (`types.NoCommitRun`): applying its record replaces all of
 # them, so the reads of an earlier run that read more never stay beside this run's outputs.
-_NO_COMMIT_RUN_FIELDS = ("code_manifest", "output_hashes", "output_paths", _NO_COMMIT_READS)
+_NO_COMMIT_RUN_FIELDS = (
+    "code_manifest",
+    "dep_hashes",
+    _NO_COMMIT_PARAMS,
+    "output_hashes",
+    "output_paths",
+    _NO_COMMIT_READS,
+)
 
 # Default LMDB map size (10GB virtual - grows as needed)
 _MAP_SIZE = 10 * 1024 * 1024 * 1024
@@ -1225,9 +1233,9 @@ class StateDB:
     def get_no_commit_record(self, stage_name: str) -> NoCommitRecord | None:
         """The stage's `nocommit:` record, or None (absent, or not a JSON object).
 
-        Each key `types.NoCommitRecord` declares (`code_manifest`, `output_hashes`,
-        `pvt_members`, `reads`) is validated on its own: a malformed one is dropped and hides no
-        other.
+        Each key `types.NoCommitRecord` declares (`code_manifest`, `dep_hashes`, `params`,
+        `output_hashes`, `output_paths`, `pvt_members`, `reads`) is validated on its own: a
+        malformed one is dropped and hides no other.
         Every other key reads as stored, and a record without these keys reads as present.
         """
         self._check_closed()
@@ -1239,6 +1247,8 @@ class StateDB:
         for field in _NO_COMMIT_FIELDS:
             if field in record and not _is_str_dict(record[field]):
                 del record[field]
+        if _NO_COMMIT_PARAMS in record and not isinstance(record[_NO_COMMIT_PARAMS], dict):
+            del record[_NO_COMMIT_PARAMS]
         if _NO_COMMIT_READS in record and not _is_hash_list(record[_NO_COMMIT_READS]):
             del record[_NO_COMMIT_READS]
         return typing.cast("NoCommitRecord", typing.cast("object", record))

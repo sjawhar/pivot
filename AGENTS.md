@@ -27,26 +27,10 @@ fresh venv also run and need `PIVOT_TEST_UV` (`tests.helpers.venv_pivot`), and
 `test_helper_edited_in_the_second_its_process_started_on_a_whole_second_file_system` needs `mkfs.ext4` and
 passwordless `sudo`. Test conventions: `packages/pivot/tests/AGENTS.md`.
 
-## Core design
+## Design
 
-- Artifact-first: the DAG comes from artifact dependencies, not explicit wiring. Ask "this file changed; what has to
-  happen because of it?"
-- The registry, built from `pipeline.py`, is the one source of stage metadata (deps, outs, tags, params). Lock files
-  record execution state (hashes, generations), never stage definitions: do not infer a stage's properties from a
-  lock file.
-- Invalidation is content-addressed: same inputs and same code give the same outputs. Skip detection is generation
-  tracking, then lock-file comparison, then the run cache (`docs/architecture/execution.md`; StateDB prefixes in
-  `docs/architecture/storage.md`).
-- The `explain` and `run` paths use the same skip-decision code; never give one of them its own copy.
-
-## Fingerprinting
-
-- Fingerprint checks are cheap: O(1) shallow or static checks, no deep recursive traversal.
-- A soundness risk (a change could go undetected) is an error; a noise risk (only spurious reruns) is a warning.
-  Unsafe fingerprinting is opt-in through one config flag; the default is strict.
-- Collect every fingerprinting error before reporting. A message names the captured variable or type and suggests
-  `StageParams`.
-- The manifest cache (`sm:`) is best-effort: correctness never depends on it.
+`docs/design/decisions.md` holds the design rules every change follows. Read it before you change how Pivot
+behaves.
 
 ## Architecture
 
@@ -79,15 +63,27 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
 
 ## Pull requests and CI
 
+- Before a pull request merges, an agent that did not write it reviews its final head against
+  `docs/design/decisions.md` and this file, and posts the verdict on the pull request as a review
+  (`gh pr review <n> --comment --body-file <file>`) whose first line is `Design review: approve` or
+  `Design review: changes requested`, so a count over merged pull requests can find it. The pull request
+  merges only when the latest verdict on its final head is `Design review: approve`. Fix each finding; an
+  answer in place of a fix stands only when the reviewer then approves.
 - A draft pull request runs no suite, and a skipped job reads as passed: `draft-marker.yml` sets
   `ci/untested-draft` to failure on a draft's head. Mark it ready (`gh pr ready <n>`) to run Tests. If a ready
   head still reads untested and no Tests run of it is going, push again or run
   `gh pr ready --undo <n> && gh pr ready <n>`.
 - A regression found on main gets a line in `.github/known-regressions`, by pull request. Main then stays red and
-  nothing publishes until the fix's pull request deletes the line.
+  nothing publishes until the fix's pull request deletes the line. A red weekly Benchmark run opens a GitHub issue
+  with each project's comparison: triage it into such a line, a fix, or a recalibration.
+- A pull request that changes `docs/`, `mkdocs.yml`, the docs workflow, `packages/pivot/src`, a `pyproject.toml` or
+  `uv.lock` builds the docs with `mkdocs build --strict` (`docs.yml`): a broken link or a link to a missing anchor
+  fails it. The check is not required to merge: a path filter keeps it from reporting on a pull request that
+  changes none of those paths, and a required check that never reports blocks that pull request for good. Read
+  the failure and fix the link; nothing else stops it from reaching main.
 - A pull request that changes `packages/*/src`, `benchmarks/`, `.github/workflows/benchmark.yaml` or `uv.lock` gets
   the `benchmark` label before its final review (`gh pr edit <n> --add-label benchmark`), so the gate runs on the
-  final head. Without the label Benchmark skips every job. The run costs about 140 job-minutes of a cap all of the
+  final head. Without the label Benchmark skips every job. The run costs about 130 job-minutes of a cap all of the
   account's repositories share, so add it when the change is ready for that review, not earlier.
 - The gate's rule and the threshold commands are in the `benchmarks/compare.py` docstring. A change under
   `benchmarks/` changes the gate itself, because the job runs `compare.py` and `threshold.json` from the merge
@@ -95,6 +91,8 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
 - To recalibrate, take four or more A/A samples, each from its own `workflow_dispatch` run of Benchmark with `base`
   and `head` set to the same ref (not a re-run: GitHub keeps artifacts only for a run's last attempt), write a new
   `benchmarks/calibration.json` with `compare.py --write-calibration`, then derive `benchmarks/threshold.json`
-  from it.
+  from it. To give new scenarios limits, run those samples with the `projects` input naming only the projects
+  that have them, write their samples with `--write-calibration` to a separate file, add them to the `samples` of
+  `benchmarks/calibration.json` under new sample numbers, and derive `threshold.json` from the whole file.
 - Never pin `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS` or `MKL_NUM_THREADS` for a measurement: the benchmark runs
   pivot with a user's environment.

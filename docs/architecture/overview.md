@@ -187,7 +187,7 @@ Lock files use relative paths for portability across machines.
 
 **Problem:** DVC writes entire `dvc.lock` on every stage completion (O(n²) overhead).
 
-**Solution:** Each stage writes only its own lock file. Parallel writes without contention.
+**Solution:** Each stage has its own lock file, so recording one stage rewrites only that file.
 
 ### Content-Addressable Cache
 

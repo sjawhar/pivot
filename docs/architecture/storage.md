@@ -31,11 +31,14 @@ A file-hash key costs no system call to build; the stat in its value decides whe
 hash still applies, so a link re-pointed at another file no longer matches. Generation keys use
 the artifact identity, so they stay the same wherever an output's path points.
 
-A `nocommit:` record holds a `--no-commit` run's code manifest, output hashes and `reads`, for
-`pivot commit`, and the `*.pvt` members Pivot wrote (`pvt_members`). Each writer replaces only its
-own keys, in one write transaction; a run replaces all three of its keys, so an earlier run's
-`reads` never stays beside a later run's outputs. The reader validates each key on its own and
-drops only a malformed one. Only a written lock removes the record
+A `nocommit:` record holds a `--no-commit` run's code manifest, the inputs it read (dependency
+hashes and params), its output hashes and paths and its `reads`, for `pivot commit`, and the
+`*.pvt` members Pivot wrote (`pvt_members`). Each writer replaces only its own keys, in one write
+transaction; a run replaces all of its keys, so an earlier run's `reads` never stays beside a
+later run's outputs. A `--no-commit` run of an older Pivot replaces only the keys it knows, so it
+leaves the inputs of this Pivot's earlier run beside its own outputs: after switching versions,
+run the stage again with this Pivot before `pivot commit`. The reader validates each key on its
+own and drops only a malformed one. Only a written lock removes the record
 (`DeferredWrites.clear_no_commit_record`).
 
 A write waits for `StateDB._write_transaction` up to the StateDB's `write_timeout` (30 s by
@@ -177,12 +180,16 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 - Checked before anything is removed: a stage write (a stage with several outputs checks them all
   first, `worker._write_outputs_with_store` → `WorkspaceStore.refuse_output_replacements`; then
   `WorkspaceStore.prepare_output` checks each one just before clearing it), generation, lock and
-  run-cache restores (`WorkspaceStore.restore_from_cache`), commits (`WorkspaceStore.commit`), an
-  incremental output's restore, `checkout`, `pull`, `get --force` and the presentation layer.
-- A stage write clears its old output with `cache.remove_output_checked`, which renames a
-  directory aside, checks it there (`ownership.swap_refusal`) and puts it back when the check
-  refuses. Then `WorkspaceStore.refuse_output_replacement_at_write` runs before the loader writes.
-  A symlink-mode commit does the same through `cache.store_hashed_output`.
+  run-cache restores (`WorkspaceStore.restore_from_cache`), commits (`WorkspaceStore.prepare_commit`
+  and `finish_commit`), an incremental output's restore, `checkout`, `pull` and `get --force`.
+- A stage write writes each output beside its path first (`worker._staging_path`) and replaces an
+  old output only after every writer of the stage has succeeded, so a writer that raises or writes
+  nothing leaves every output as it was (`worker._write_outputs_with_store`). It then clears each
+  old output with `cache.remove_output_checked`, which renames a directory aside, checks it there
+  (`ownership.swap_refusal`) and puts it back when the check refuses, and runs
+  `WorkspaceStore.refuse_output_replacement_at_write` before it renames the staged output into
+  place (`worker._place_output`). A symlink-mode commit checks a directory output the same way
+  through `cache.store_hashed_output`.
 - A forced restore makes one decision, `ownership.forced_restore_refusal`, over targets built once
   (`checkout._restore_targets`, `restore._restore_targets`), and checks each target three times:
   with every target before any changes, under its restore lock before its replacement is built
@@ -192,11 +199,11 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
   every swap check raises that error itself (`checkout._refuse_swap`).
 - A stage's own `*.pvt` members: `ownership.stage_members` decides from the lock, the hash a
   restore writes, what this run writes and the `nocommit:` record, read once per command
-  (`ownership.StageClaims`). A run stages each entry that brings one beside the output
-  (`worker._staging_path`), records it (`ownership.record_members`, which writes
+  (`ownership.StageClaims`). A run records the members its staged outputs hold
+  (`worker._record_staged_members`, through `ownership.record_members`, which writes
   `StateDB.add_no_commit_pvt_members` from the worker and raises `MemberRecordError` when it
-  cannot), then renames it into place (`worker._save_recorded`). A restore records the members of
-  a hash the lock does not record (`ownership.record_restored`).
+  cannot) before it renames any staged output into place. A restore records the members of a
+  hash the lock does not record (`ownership.record_restored`).
 
 ## Cache objects
 

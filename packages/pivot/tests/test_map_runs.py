@@ -51,6 +51,10 @@ def _stage_build(cut: dict[str, int]) -> dict[str, int]:
     return {"built": cut["cut"] + 1000}
 
 
+def _stage_collect(cut: dict[str, int], built: list[dict[str, int]]) -> dict[str, int | list[int]]:
+    return {"cut": cut["cut"], "built": [item["built"] for item in built]}
+
+
 def _stage_failing_plan(
     plan: dict[str, int],
 ) -> Annotated[dict[str, dict[str, int]], compose.directory, loaders.YAML[dict[str, int]]()]:
@@ -281,6 +285,60 @@ def test_a_no_commit_run_expands_too(
     results = executor.run(pipeline=pipeline, no_commit=True)
 
     assert _statuses(results) == {"p/_stage_plan": _RAN, **_chains(["a", "b"], _RAN)}, results
+
+
+def test_a_list_in_a_mapped_call_holds_the_same_keys_instance(
+    set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`cut` maps the call, so `[build]` holds the instance of each key's own chain, not every
+    instance."""
+    root = set_project_root
+    _project(root, monkeypatch, {"a": 1, "b": 2})
+    with compose.Pipeline("p", root=root) as pipeline:
+        plan = compose.stage(_stage_plan)(_plan_input(pipeline))
+        cut = compose.stage(_stage_cut)(pipeline.map(plan), params=_CutParams())
+        build = compose.stage(_stage_build)(cut)
+        compose.stage(_stage_collect)(cut, [build])
+
+    executor.run(pipeline=pipeline)
+
+    assert _read(root, "_stage_collect@a") == {"cut": 1, "built": [1001]}
+    assert _read(root, "_stage_collect@b") == {"cut": 2, "built": [1002]}
+
+
+def _stage_count(results: list[dict[str, int]]) -> dict[str, int]:
+    return {"count": len(results)}
+
+
+def _stage_count_files(files: dict[str, dict[str, int]]) -> dict[str, int]:
+    return {"count": len(files)}
+
+
+def test_following_the_refusals_advice_reads_every_file_in_one_run(
+    set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`count([build])` is refused. Its advice for one run over every file, the directory
+    output's handle without pipeline.map(), gives the one count its author meant."""
+    root = set_project_root
+    _project(root, monkeypatch, {"a": 1, "b": 2, "c": 3})
+    advice = "pass that directory output's handle without pipeline.map()."
+    with (
+        pytest.raises(exceptions.StageDefinitionError) as refused,
+        compose.Pipeline("p", root=root) as pipeline,
+    ):
+        plan = compose.stage(_stage_plan)(_plan_input(pipeline))
+        cut = compose.stage(_stage_cut)(pipeline.map(plan), params=_CutParams())
+        compose.stage(_stage_count)([compose.stage(_stage_build)(cut)])
+    assert advice in str(refused.value), refused.value
+
+    with compose.Pipeline("p", root=root) as pipeline:
+        plan = compose.stage(_stage_plan)(_plan_input(pipeline))
+        compose.stage(_stage_count_files)(plan)
+
+    results = executor.run(pipeline=pipeline)
+
+    assert _statuses(results) == {"p/_stage_plan": _RAN, "p/_stage_count_files": _RAN}, results
+    assert _read(root, "_stage_count_files") == {"count": 3}
 
 
 # =============================================================================

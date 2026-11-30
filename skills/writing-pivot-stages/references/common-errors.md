@@ -29,6 +29,7 @@ Read this when loading or running a pipeline fails, or when you port a DVC pipel
 | `cannot expand over the files of '<stage>'` (a run, or "not yet expanded" in `pivot status`) | Rename the producer's files so each key (path without extension) is a valid variant name and unique |
 | `'<stage>' is mapped over the files of '<producer>'` | Use `pivot repro <stage>`; `pivot run` cannot expand a mapped stage |
 | `has the name of an instance of mapped stage '<stage>'` | Call the mapped stage, or the stage beside it, inside a `pipeline.variant(...)` block |
+| `parameter 'x' holds a handle mapped over '<output>' in a <kind>` | Pivot cannot collect every instance's output yet. To run the stage once per file, pass the mapped handle on its own (`total(done)`); its parameter then receives one item, not a list. To read every file of the producer at once, pass its `directory` handle unmapped: that reads the producer's files, not the mapped stage's outputs. To read several mapped outputs of the same key, pass one of them on its own as its own parameter; the list items then read that key (`compare(cut, [build])`) |
 | `is tagged directory but its type is <type>` | A `directory` output's type is `dict[str, T]`, from file path to value |
 | `whose loader <loader> cannot read it back` | Give that output a full `Loader`, or stop passing its handle to a stage |
 | `depends on file 'x' of stage '<stage>': key must include file extension` | Index a directory handle by the file's path as the producer writes it, extension included: `parts["train.jsonl"]` |

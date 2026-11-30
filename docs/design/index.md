@@ -1,3 +1,5 @@
-# Design Decisions
+# Design
 
-No active design documents. Past designs have been implemented and archived. See [GitHub Issues](https://github.com/sjawhar/pivot/issues) for planned work.
+[Design Decisions](decisions.md) states the rules Pivot's design follows. Every pull request is
+reviewed against it before it merges. Planned work is in
+[GitHub Issues](https://github.com/sjawhar/pivot/issues).
