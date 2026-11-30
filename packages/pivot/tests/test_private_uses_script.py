@@ -416,6 +416,23 @@ _BLOCK_PROGRAMS = {
     ),
 }
 
+# Programs that import pivot in the other forms the AST analysis resolves: in an `import` list,
+# after a `;`, and by `importlib.import_module`.
+_IMPORT_FORM_PROGRAMS = {
+    "import-list": (
+        "import importlib\nimport os, pivot.fingerprint\n\nARGV = {argv}\n"
+        "print(pivot.fingerprint._admit)\n"
+    ),
+    "semicolon": (
+        "import importlib\nimport os; from pivot import fingerprint\n\nARGV = {argv}\n"
+        "print(fingerprint._admit)\n"
+    ),
+    "import-module": (
+        'import importlib\nfingerprint = importlib.import_module("pivot.fingerprint")\n\n'
+        "ARGV = {argv}\nprint(fingerprint._admit)\n"
+    ),
+}
+
 
 def _held(program: str, argv: str) -> str:
     """A file holding `program`, with `argv` in place of `{argv}`, in a string."""
@@ -448,13 +465,14 @@ def test_a_placeholder_of_each_shape_is_read_as_a_name(
     }
 
 
-@pytest.mark.parametrize("block", sorted(_BLOCK_PROGRAMS))
+@pytest.mark.parametrize("form", sorted({**_BLOCK_PROGRAMS, **_IMPORT_FORM_PROGRAMS}))
 def test_a_program_that_does_not_parse_is_unknown_wherever_it_imports_pivot(
-    tmp_path: pathlib.Path, block: str
+    tmp_path: pathlib.Path, form: str
 ) -> None:
-    """A program that imports pivot only inside a block, held with a placeholder the scan does
-    not read (`<ARGV>`), cannot be parsed, so the scan says UNKNOWN. Its control lists the use."""
-    program = _BLOCK_PROGRAMS[block]
+    """A program that imports pivot inside a block, in an `import` list, after a `;` or by
+    `import_module`, held with a placeholder the scan does not read (`<ARGV>`), cannot be
+    parsed, so the scan says UNKNOWN. Its control lists the use."""
+    program = {**_BLOCK_PROGRAMS, **_IMPORT_FORM_PROGRAMS}[form]
     unreadable = _repository(
         tmp_path / "unreadable",
         {"app/tmpl.py": _held(program, "<ARGV>"), "app/clean.py": _PUBLIC_ONLY},
@@ -499,30 +517,184 @@ def test_two_placeholders_are_two_names(tmp_path: pathlib.Path) -> None:
     assert _lists(held_result.stdout) == _lists(control_result.stdout) == ([], [])
 
 
-def test_text_that_overflows_the_parser_is_unknown_not_a_crash(tmp_path: pathlib.Path) -> None:
-    """A file, and a string program, nested too deep for `ast.parse` (it raises RecursionError
-    or MemoryError) cannot be read: the scan says UNKNOWN (exit 2), not a traceback (exit 1)."""
-    deep_file = _repository(
-        tmp_path / "file",
-        {"app/deep.py": "x = " + "+".join(["1"] * 200_000) + "\n", "app/clean.py": _PUBLIC_ONLY},
-    )
-    deep_string = _repository(
-        tmp_path / "string",
+@pytest.mark.parametrize(
+    ("files", "unknown", "named"),
+    [
+        pytest.param(
+            {"app/deep.py": "x = " + "+".join(["1"] * 200_000) + "\n"},
+            True,
+            "app/deep.py:",
+            id="file-parser-recursion",
+        ),
+        pytest.param({"app/deep.py": "x = 1 + 1\n"}, False, "", id="file-control"),
+        pytest.param(
+            {"app/tmpl.py": _template("from pivot import api", "x = " + "-" * 200_000 + "1", "[]")},
+            True,
+            "app/tmpl.py: line 1: a string that imports pivot",
+            id="string-parser-overflow",
+        ),
+        pytest.param(
+            {"app/tmpl.py": _template("from pivot import api", "x = -1", "[]")},
+            False,
+            "",
+            id="string-control",
+        ),
+        pytest.param(
+            {
+                "app/union.py": "from pivot import api\n\nx: "
+                + " | ".join(["api.Hooks"] * 1_500)
+                + " = None\n"
+            },
+            True,
+            "app/union.py: the scan's analysis: RecursionError",
+            id="analysis-recursion",
+        ),
+        pytest.param(
+            {"app/union.py": "from pivot import api\n\nx: api.Hooks | api.Hooks = None\n"},
+            False,
+            "",
+            id="analysis-control",
+        ),
+    ],
+)
+def test_text_too_deep_to_read_is_unknown_not_a_crash(
+    tmp_path: pathlib.Path, files: dict[str, str], unknown: bool, named: str
+) -> None:
+    """A file or a string program nested too deep for `ast.parse` (RecursionError or
+    MemoryError), or for the scan's own analysis (a 1,500-name `|` annotation), cannot be read:
+    the scan says UNKNOWN (exit 2) and names it, not a traceback (exit 1). Each control, the
+    same shape kept short, scans clean."""
+    root = _repository(tmp_path / "consumer", {**files, "app/clean.py": _PUBLIC_ONLY})
+
+    result = _scan(root)
+
+    assert result.returncode == (2 if unknown else 0), result.stdout + result.stderr
+    assert named in result.stdout, result.stdout
+    assert "Traceback" not in result.stderr, result.stderr
+
+
+# Programs held in other ways than one literal, each beside its control: the same program in one
+# literal at the same lines. An f-string split at an interpolation; a `+` chain of literals on
+# one line; an f-string plus a literal, as a pod probe is built; a chain with a name in it; and a
+# docstring that a file runs as a program.
+_F_STRING_HELD = '''\
+setup = "x = 1"
+PROGRAM = f"""
+import sys
+from pivot import fingerprint
+
+{setup}
+fingerprint._admit(1)
+"""
+'''
+
+_F_STRING_CONTROL = _F_STRING_HELD.replace('f"""', '"""').replace("{setup}", "setup")
+
+_PLUS_CHAIN_HELD = r"""PROGRAM = "from pivot import fingerprint\n" + "fingerprint._admit(1)\n"
+"""
+
+_PLUS_CHAIN_CONTROL = r"""PROGRAM = "from pivot import fingerprint\nfingerprint._admit(1)\n"
+"""
+
+_POD_PROBE_HELD = r'''started = "s"
+PROBE = f"print({started!r}, flush=True)\n" + """
+import json
+from pivot.fingerprint import _is_user_module_name
+print(_is_user_module_name("x"))
+"""
+'''
+
+_POD_PROBE_CONTROL = '''\
+started = "s"
+PROBE = """print(started, flush=True)
+import json
+from pivot.fingerprint import _is_user_module_name
+print(_is_user_module_name("x"))
+"""
+'''
+
+_NAME_CHAIN_HELD = '''\
+header = "#"
+PROBE = header + """
+from pivot import fingerprint
+fingerprint._admit(1)
+"""
+'''
+
+_NAME_CHAIN_CONTROL = _NAME_CHAIN_HELD.replace("header + ", "")
+
+_DOCSTRING_PROGRAM_HELD = '''\
+import subprocess
+import sys
+
+
+def payload():
+    """
+    from pivot import fingerprint
+    fingerprint._admit(1)
+    """
+
+
+subprocess.run([sys.executable, "-c", payload.__doc__])
+'''
+
+_DOCSTRING_PROGRAM_CONTROL = '''\
+import subprocess
+import sys
+
+
+def payload():
+    PAYLOAD = """
+    from pivot import fingerprint
+    fingerprint._admit(1)
+    """
+    return PAYLOAD
+
+subprocess.run([sys.executable, "-c", payload()])
+'''
+
+_ADMIT = {("read", "pivot.fingerprint._admit")}
+
+_JOINED_PROGRAMS = [
+    pytest.param(_F_STRING_HELD, _F_STRING_CONTROL, _ADMIT, id="f-string"),
+    pytest.param(_PLUS_CHAIN_HELD, _PLUS_CHAIN_CONTROL, _ADMIT, id="plus-chain"),
+    pytest.param(
+        _POD_PROBE_HELD,
+        _POD_PROBE_CONTROL,
         {
-            "app/tmpl.py": _template("from pivot import api", "x = " + "-" * 200_000 + "1", "[]"),
-            "app/clean.py": _PUBLIC_ONLY,
+            ("import", "pivot.fingerprint._is_user_module_name"),
+            ("read", "pivot.fingerprint._is_user_module_name"),
         },
+        id="f-string-plus-literal",
+    ),
+    pytest.param(_NAME_CHAIN_HELD, _NAME_CHAIN_CONTROL, _ADMIT, id="plus-chain-with-a-name"),
+    pytest.param(
+        _DOCSTRING_PROGRAM_HELD, _DOCSTRING_PROGRAM_CONTROL, _ADMIT, id="docstring-run-as-a-program"
+    ),
+]
+
+
+@pytest.mark.parametrize(("held_text", "control_text", "found"), _JOINED_PROGRAMS)
+def test_a_program_held_in_parts_lists_what_its_one_literal_control_lists(
+    tmp_path: pathlib.Path, held_text: str, control_text: str, found: set[tuple[str, str]]
+) -> None:
+    """A program built from an f-string, a `+` chain, or held in a docstring is read as one
+    text: it lists the same uses, at the same lines, as the same program in one literal."""
+    held = _repository(tmp_path / "held", {"app/tmpl.py": held_text, "app/clean.py": _PUBLIC_ONLY})
+    control = _repository(
+        tmp_path / "control", {"app/tmpl.py": control_text, "app/clean.py": _PUBLIC_ONLY}
     )
 
-    file_result, string_result = _scan(deep_file), _scan(deep_string)
+    held_result, control_result = _scan(held), _scan(control)
 
-    assert file_result.returncode == 2, file_result.stdout + file_result.stderr
-    assert "app/deep.py:" in file_result.stdout, file_result.stdout
-    assert string_result.returncode == 2, string_result.stdout + string_result.stderr
-    assert "app/tmpl.py: line 1: a string that imports pivot" in string_result.stdout
+    assert control_result.returncode == 1, control_result.stdout + control_result.stderr
+    assert held_result.returncode == 1, held_result.stdout + held_result.stderr
+    assert _lists(held_result.stdout) == _lists(control_result.stdout), held_result.stdout
+    assert {(kind, name) for _, kind, name in _lists(held_result.stdout)[1]} == found
 
 
-# Docstrings, whatever their examples: the AST marks them, and none is read as a program.
+# Docstrings with examples in prose: the AST marks them, and one that does not parse is no
+# program and never UNKNOWN.
 _FIRST_COLUMN_MODULE_DOCSTRING = '''\
 """Embed Pivot.
 
@@ -565,9 +737,11 @@ api.main()
         pytest.param(_FIRST_COLUMN_MEMBER_DOCSTRINGS, id="class-and-function-first-column"),
     ],
 )
-def test_a_docstring_is_never_read_as_a_program(tmp_path: pathlib.Path, text: str) -> None:
-    """A docstring that holds a pivot import, indented or at the first column, is no program:
-    the scan is clean, not UNKNOWN."""
+def test_a_docstring_that_does_not_parse_is_never_unknown(
+    tmp_path: pathlib.Path, text: str
+) -> None:
+    """A docstring that holds a pivot import in prose, indented or at the first column, does
+    not parse, and is no program: the scan is clean, not UNKNOWN."""
     root = _repository(tmp_path / "consumer", {"app/doc.py": text})
 
     result = _scan(root)

@@ -25,16 +25,20 @@ What the scan resolves, within one file:
 - a string a name holds when a ``for`` loop over a tuple or list of literals binds it;
 - a call of a function the file defines: a pivot object or string it passes is read as the
   parameter it binds, so a helper that patches the module it is given is listed at its own lines;
-- a string literal of more than one line that parses as a Python program importing pivot (a
-  program the file starts elsewhere, such as in a subprocess), with its indentation removed,
-  scanned as code at the lines it spans. A program that does not parse as it stands is parsed
+- a string of more than one line that parses as a Python program importing pivot (a program the
+  file starts elsewhere, such as in a subprocess), with its indentation removed, scanned as code
+  at the lines it spans. A string is a literal, an f-string, or a ``+`` chain with a literal or
+  an f-string among its operands, read as one text: each interpolation of an f-string, and each
+  operand of a chain that is no string, is a name of its own (``INTERPOLATION_1``, ...), and
+  none of the parts is read on its own. A program that does not parse as it stands is parsed
   again with each template placeholder (``@name@``, ``%(name)s``, ``${name}``, ``$name``, which
   the file fills in before it runs the program) read as a name of its own, ``PLACEHOLDER_1``,
   ``PLACEHOLDER_2`` and so on by first appearance. A docstring (the first statement of a
-  module, class or function, as the AST marks it) is never read as a program. Any other string
-  that still does not parse and has a line that imports pivot, at any indentation, cannot be
-  read, and the scan says UNKNOWN; prose with an example of a pivot import, outside a
-  docstring, reads so too.
+  module, class or function, as the AST marks it) is read as a program only when it parses and
+  imports pivot, and never reads as UNKNOWN. Any other string that still does not parse and
+  imports pivot (an ``import``/``from`` of pivot at any indentation, after a ``;`` or in an
+  ``import`` list, or an ``import_module("pivot…")``) cannot be read, and the scan says UNKNOWN;
+  prose with an example of a pivot import, outside a docstring, reads so too.
 
 What it does not follow: an attribute of a call's result (no types are inferred), a method of
 an object passed a pivot module, ``mock.patch("pivot…")`` strings, ``sys.modules``, and
@@ -82,8 +86,16 @@ _TEST_DIRECTORIES = frozenset({"tests", "test"})
 # it runs the program it holds; each distinct one is read as a name of its own.
 _PLACEHOLDER = re.compile(r"@[A-Za-z_]\w*@|%\([A-Za-z_]\w*\)s|\$\{[A-Za-z_]\w*\}|\$[A-Za-z_]\w*")
 _PLACEHOLDER_NAME = "PLACEHOLDER"
-# A line that imports pivot, at any indentation (a lazy import in a block included).
-_PIVOT_IMPORT = re.compile(rf"^[ \t]*(?:import|from)[ \t]+{_PACKAGE}\b", re.MULTILINE)
+# A string's text that imports pivot, in the forms the AST analysis resolves: `import`/`from` at
+# any indentation or after a `;`, pivot in an `import` list, and `import_module("pivot…")`.
+_PIVOT_IMPORT = re.compile(
+    rf"(?:^|;)[ \t]*(?:import[ \t]+(?:[\w.]+(?:[ \t]+as[ \t]+\w+)?[ \t]*,[ \t]*)*|from[ \t]+){_PACKAGE}\b"
+    + rf"|import_module\([ \t]*[\"']{_PACKAGE}\b",
+    re.MULTILINE,
+)
+# The name an interpolation of an f-string, or an operand of a `+` chain that is no string, is
+# read as, numbered in each string.
+_INTERPOLATION_NAME = "INTERPOLATION"
 # What `ast.parse` raises for text it cannot read: a syntax error, a null byte, and a nesting
 # deep enough to overflow its stack.
 _PARSE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
@@ -99,6 +111,21 @@ class Use:
     line: int
     kind: str
     name: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _Program:
+    """A program the scan reads: the file's own (``lines`` None), or one a string of the file
+    holds, with the file line of each of its lines in ``lines``."""
+
+    tree: ast.Module
+    lines: tuple[int, ...] | None = None
+
+    def line(self, lineno: int) -> int:
+        """The file line of this program's line ``lineno``."""
+        if not self.lines:
+            return lineno
+        return self.lines[min(max(lineno, 1), len(self.lines)) - 1]
 
 
 @dataclasses.dataclass
@@ -355,31 +382,118 @@ def _docstrings(tree: ast.Module) -> set[int]:
     return found
 
 
-def _programs(tree: ast.Module) -> tuple[list[tuple[ast.Module, int]], list[str]]:
-    """The file's program and each program a string literal of it holds, each with its line
-    offset, and the line and reason of each string program this scan cannot read, whose uses
-    would go unlisted. A string is read with its indentation removed (``textwrap.dedent``), as
-    the file that runs it elsewhere writes it, and parsed by ``_parse_program``; a docstring is
-    never read. One that does not parse is a program this scan cannot read when any of its
-    lines imports pivot (``_PIVOT_IMPORT``)."""
-    programs = [(tree, 0)]
+def _string_pieces(node: ast.AST, consumed: set[int]) -> list[tuple[str | None, ast.expr]] | None:
+    """The pieces of the text a string expression holds, each with the node whose lines it sits
+    on: a literal's text; an f-string's literal parts, and None for each interpolation; or the
+    pieces of each operand of a ``+`` chain with a literal or an f-string among its operands,
+    None for an operand that is no string. Each node read here goes into ``consumed``, so no part
+    is read again on its own. None when ``node`` is no string expression."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        operands, stack = list[ast.expr](), list[ast.expr]([node])
+        while stack:  # a loop, not recursion: a chain may be thousands of operands long
+            item = stack.pop()
+            if isinstance(item, ast.BinOp) and isinstance(item.op, ast.Add):
+                consumed.add(id(item))
+                stack += [item.right, item.left]
+            else:
+                operands.append(item)
+        if not any(_is_string(operand) for operand in operands):
+            return None
+        pieces = list[tuple[str | None, ast.expr]]()
+        for operand in operands:
+            held = _string_pieces(operand, consumed) if _is_string(operand) else None
+            pieces += held if held is not None else [(None, operand)]
+        return pieces
+    if isinstance(node, ast.JoinedStr):
+        consumed.update(id(value) for value in node.values)
+        consumed.add(id(node))
+        return [
+            (
+                value.value
+                if isinstance(value, ast.Constant) and isinstance(value.value, str)
+                else None,
+                node,
+            )
+            for value in node.values
+        ]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        consumed.add(id(node))
+        return [(node.value, node)]
+    return None
+
+
+def _is_string(node: ast.expr) -> bool:
+    return isinstance(node, ast.JoinedStr) or (
+        isinstance(node, ast.Constant) and isinstance(node.value, str)
+    )
+
+
+def _joined_text(pieces: list[tuple[str | None, ast.expr]]) -> tuple[str, tuple[int, ...]]:
+    """The text ``pieces`` make, each None a name of its own (``INTERPOLATION_1``, ...), and the
+    file line of each of its lines: the line where that line's first piece sits. A piece's own
+    line ``j`` is its node's line plus ``j``, at most the node's last line, so a literal written
+    on one line puts every line of its text there."""
+    text = ""
+    lines = list[int]()
+    read = dict[int, int]()  # the newlines read so far of each node's text
+    interpolations = 0
+    for piece, source in pieces:
+        if piece is None:
+            interpolations += 1
+            piece = f"{_INTERPOLATION_NAME}_{interpolations}"
+        first, last = source.lineno, source.end_lineno or source.lineno
+        newlines = read.get(id(source), 0)
+        for index, segment in enumerate(piece.split("\n")):
+            if index:
+                newlines += 1
+                text += "\n"
+                lines.append(min(first + newlines, last))
+            elif not lines:
+                lines.append(min(first + newlines, last))
+            elif text.endswith("\n"):
+                lines[-1] = min(first + newlines, last)
+            text += segment
+        read[id(source)] = newlines
+    return text, tuple(lines)
+
+
+def _programs(tree: ast.Module) -> tuple[list[_Program], list[str]]:
+    """The file's program and each program a string of it holds (see the module docstring), and
+    the line and reason of each string program this scan cannot read, whose uses would go
+    unlisted. A string is read with its indentation removed (``textwrap.dedent``), as the file
+    that runs it elsewhere writes it, and parsed by ``_parse_program``. A docstring is read only
+    when it parses and imports pivot; any other string that does not parse is a program this
+    scan cannot read when it imports pivot (``_PIVOT_IMPORT``)."""
+    programs = [_Program(tree)]
     unparsed = list[str]()
     docstrings = _docstrings(tree)
+    consumed = set[int]()
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+        if id(node) in consumed:
             continue
-        if id(node) in docstrings or "\n" not in node.value or _PACKAGE not in node.value:
+        pieces = _string_pieces(node, consumed)
+        if pieces is None:
             continue
-        text = textwrap.dedent(node.value)
+        joined, lines = _joined_text(pieces)
+        if "\n" not in joined or _PACKAGE not in joined:
+            continue
+        text = textwrap.dedent(joined)
         inner = _parse_program(text)
         if isinstance(inner, Exception):
-            if _PIVOT_IMPORT.search(text):
+            if id(node) not in docstrings and _PIVOT_IMPORT.search(text):
                 reason = f"{type(inner).__name__}: {inner}"
-                unparsed.append(f"line {node.lineno}: a string that imports pivot: {reason}")
+                line = getattr(node, "lineno", 0)
+                unparsed.append(f"line {line}: a string that imports pivot: {reason}")
             continue
         if _imports_pivot(inner):
             held, held_unparsed = _programs(inner)
-            programs += [(program, offset + node.lineno - 1) for program, offset in held]
+            outer = _Program(inner, lines)
+            programs += [
+                _Program(program.tree, tuple(outer.line(line) for line in program.lines))
+                if program.lines
+                else outer
+                for program in held
+            ]
             unparsed += held_unparsed
     return programs, unparsed
 
@@ -395,19 +509,19 @@ def _imports_pivot(tree: ast.Module) -> bool:
     return False
 
 
-def scan_file(path: str, programs: list[tuple[ast.Module, int]]) -> list[Use]:
+def scan_file(path: str, programs: list[_Program]) -> list[Use]:
     """Every private use in the file at ``path``, whose programs (``_programs``) are
     ``programs``."""
     uses = set[Use]()
-    for program, offset in programs:
-        scope = _file_scope(program)
+    for program in programs:
+        scope = _file_scope(program.tree)
         functions = dict[str, list[_Function]]()
-        for node in ast.walk(program):
+        for node in ast.walk(program.tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 functions.setdefault(node.name, []).append(node)
-        for node in ast.walk(program):
+        for node in ast.walk(program.tree):
             for kind, name in _node_uses(node, scope):
-                uses.add(Use(path, offset + getattr(node, "lineno", 0), kind, name))
+                uses.add(Use(path, program.line(getattr(node, "lineno", 0)), kind, name))
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
                 continue
             for function in functions.get(node.func.id, []):
@@ -416,7 +530,7 @@ def scan_file(path: str, programs: list[tuple[ast.Module, int]]) -> list[Use]:
                     continue
                 for inner in ast.walk(function):
                     for kind, name in _node_uses(inner, entered):
-                        uses.add(Use(path, offset + getattr(inner, "lineno", 0), kind, name))
+                        uses.add(Use(path, program.line(getattr(inner, "lineno", 0)), kind, name))
     return sorted(uses)
 
 
@@ -473,11 +587,18 @@ def main(argv: list[str] | None = None) -> int:
         except (*_PARSE_ERRORS, OSError) as error:
             unparsed.append(f"{path}: {error}")
             continue
-        programs, unparsed_strings = _programs(tree)
+        try:
+            programs, unparsed_strings = _programs(tree)
+            imports = any(_imports_pivot(program.tree) for program in programs)
+            found = scan_file(path, programs) if imports else []
+        except RecursionError as error:
+            # The scan's own analysis nests too deep for this file (a long `|` annotation)
+            unparsed.append(f"{path}: the scan's analysis: RecursionError: {error}")
+            continue
         unparsed += [f"{path}: {reason}" for reason in unparsed_strings]
-        if any(_imports_pivot(program) for program, _ in programs):
+        if imports:
             importing += 1
-            uses += scan_file(path, programs)
+            uses += found
 
     print(f"Scanned {len(paths)} tracked Python files outside tests; {importing} import pivot.")
     if unparsed:
