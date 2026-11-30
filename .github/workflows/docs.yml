@@ -8,8 +8,9 @@ on:
   # broken link or anchor shows as a failed check on it; it deploys nothing. The check is not
   # required to merge: a path filter means it reports nothing on a pull request that changes none
   # of these paths, and a required check that never reports blocks that pull request for good.
-  # The API reference is built from the docstrings in packages/pivot/src, and the build syncs the
-  # whole workspace from uv.lock, pivot-tui included.
+  # The API reference is built from the docstrings in packages/pivot/src. `uv sync` installs only
+  # pivot and its docs extra, but it resolves the whole workspace from uv.lock, pivot-tui's
+  # pyproject.toml included.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:

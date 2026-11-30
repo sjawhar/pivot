@@ -37,6 +37,7 @@ _GIT_ENV = {
 _TOKEN = re.compile(r"\s*('(?:[^']|'')*'|\|\||&&|==|!=|\(|\)|,|-?\d+(?:\.\d+)?|[A-Za-z_][\w.*-]*)")
 _EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 _CHECKOUT_PATH = re.compile(r"(?:^|\s)((?:head|base)/\S+)")
+_STATUS_FUNCTION = re.compile(r"\b(?:success|always|failure|cancelled)\s*\(")
 
 
 def _helper_git(cwd: pathlib.Path, *args: str) -> str:
@@ -346,11 +347,22 @@ def _helper_other_event(event_name: str) -> dict[str, Any]:
 
 
 def _helper_job_runs(job: dict[str, Any], context: dict[str, Any]) -> bool:
-    """A job's `if`, which GitHub evaluates as an expression with or without `${{ }}`."""
+    """A job's `if`, which GitHub evaluates as an expression with or without `${{ }}`. A condition
+    that calls no status function gets GitHub's default `success()`: the job runs only when every
+    job it needs succeeded."""
     condition = str(job.get("if", "true")).strip()
     whole = _EXPRESSION.fullmatch(condition)
     expression = whole.group(1).strip() if whole else condition
+    if not _STATUS_FUNCTION.search(expression):
+        needs: dict[str, dict[str, str]] = context.get("needs", {})
+        if any(needs[name]["result"] != "success" for name in _helper_needs(job)):
+            return False
     return bool(_helper_evaluate_expression(expression, context))
+
+
+def _helper_needs(job: dict[str, Any]) -> list[str]:
+    needs: str | list[str] = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else needs
 
 
 @pytest.mark.parametrize(
