@@ -4,6 +4,8 @@ from __future__ import annotations
 import inspect
 import pathlib
 import queue
+import subprocess
+import sys
 import tempfile
 import typing
 from typing import TYPE_CHECKING, Annotated, NotRequired, Required, TypedDict
@@ -64,6 +66,25 @@ def test_infer_format_dict() -> None:
 def test_infer_format_str() -> None:
     fmt = _infer_format(str)
     assert isinstance(fmt, loaders.Text)
+
+
+def test_inferring_a_format_imports_no_table_library() -> None:
+    """Format inference reads only the modules already imported, so defining a stage that
+    returns a dict does not import pandas; a DataFrame stage defined once pandas is imported, in
+    the same process (a second pipeline file that imports it), still infers JSONL."""
+    probe = (
+        "import sys\n"
+        "from pivot import compose, loaders\n"
+        "assert isinstance(compose._infer_format(dict), loaders.YAML)\n"
+        "assert 'pandas' not in sys.modules, 'inferring a dict format imported pandas'\n"
+        "import pandas\n"
+        "print(type(compose._infer_format(pandas.DataFrame)).__name__)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "DataFrameJSONL"
 
 
 def test_format_extension_known_formats() -> None:

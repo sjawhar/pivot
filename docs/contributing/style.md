@@ -37,6 +37,15 @@ from pivot.fingerprint import get_stage_fingerprint
 - `pivot.types`: Import directly (`from pivot.types import StageStatus`)
 - `typing` module: Always direct (`from typing import Any`)
 - CLI modules: Lazy imports acceptable in `pivot.cli` to reduce startup time
+- pandas, numpy and matplotlib: import them where a loader or view uses them, never at the top of
+  a module every command imports. Importing numpy starts one OpenBLAS thread per core, which
+  costs seconds of CPU on a many-core host. `pivot.loaders` names `pandas` and `numpy` as globals
+  that import at their first use (`_ImportedAtFirstRead`), because a stage's fingerprint hashes
+  the source of the loaders' `load`, `save` and `empty`: an import moved into them reruns every
+  stage that uses them. Any read of `pandas.` while a module or class is defined (a base class, a
+  default, a decorator) imports it at once, so name table types as strings there
+  (`Loader["pandas.DataFrame"]`). `packages/pivot/tests/cli/test_cli_performance.py` fails when a
+  cached `pivot repro` or a `pivot status` of a pipeline with no table imports either.
 
 ## Private Functions
 

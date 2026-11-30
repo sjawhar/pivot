@@ -56,7 +56,11 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
   (`cache.deferred_file_hash_entries`). In a normal run they share the run's own transaction with
   the stage's generations; under `--no-commit` the coordinator saves them best-effort.
 - Every `hash:` write also writes the `inode:` entries, after the hash entries. Which filesystems
-  the identity index trusts is decided in `storage/mounts.py`.
+  the identity index trusts is decided in `storage/mounts.py`, from `/proc/self/mountinfo`. A
+  process reads that table once (`mounts.read_mounts`), not once per StateDB, and again only
+  after its watch on the table (`mounts.mount_generation`) reports a mount or an unmount. A
+  superblock reconfiguration through `fsconfig(2)` (`FSCONFIG_CMD_RECONFIGURE`) is not a mount
+  event, so the process's table can miss it; the one input it can change is tmpfs `inode64`.
 - The `hash:` cache holds one content hash per file, shared by filtered and whole directory
   walks; no directory hash is cached by path.
 

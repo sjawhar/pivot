@@ -6,7 +6,7 @@ import pathlib
 import tempfile
 from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
 
-from pivot import config, ignore, stage_def, types
+from pivot import config, ignore, loaders, stage_def, types
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, ownership
 from pivot.storage import state as state_mod
@@ -735,10 +735,6 @@ def relative_output_path(ref: types.ArtifactRef) -> pathlib.Path:
         if key is None:
             return pathlib.Path(prefix) / stage_name
         return pathlib.Path(prefix) / stage_name / key
-
-    from pivot import (
-        loaders,
-    )  # loaders imports pandas; keep it off CLI paths that never place outputs
 
     ext = loaders.format_extension(ref.format)
     if key is None:

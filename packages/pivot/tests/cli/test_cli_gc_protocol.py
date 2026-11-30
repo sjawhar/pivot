@@ -1966,8 +1966,8 @@ def test_a_naming_unit_records_a_mount_that_appeared_since_the_last_one(
     tmp_path: pathlib.Path,
 ) -> None:
     """The registration memo lets a unit skip the mount-table read, so it watches the table
-    instead (`_watch_mount_table`): the kernel reports every mount in this namespace. A unit
-    after a mount under the project must register in full and record that mount, or a
+    instead (`mounts._watch_mount_table`): the kernel reports every mount in this namespace. A
+    unit after a mount under the project must register in full and record that mount, or a
     collection would read a register that no longer describes where this project's records
     are."""
     if subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False).returncode:

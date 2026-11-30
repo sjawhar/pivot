@@ -50,6 +50,28 @@ DepValue = compose.ArtifactHandle | str | list[compose.ArtifactHandle]
 # without uv on PATH, so tests start this path, never `uv run pivot`.
 PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
 
+# The head of a script run in a fresh interpreter: an audit hook that counts the process's opens
+# of /proc/self/mountinfo in `opens`, armed before any pivot import so it counts what the kernel
+# was asked for, not calls of one function. The script's own imports and body follow it.
+COUNT_MOUNTINFO_OPENS = """\
+import os
+import sys
+
+opens = []
+
+
+def count(event, args):
+    if (
+        event == "open"
+        and not isinstance(args[0], int)
+        and os.fsdecode(args[0]) == "/proc/self/mountinfo"
+    ):
+        opens.append(args[0])
+
+
+sys.addaudithook(count)
+"""
+
 # Pipeline p's stage p/plan writes the directory output data/p/plan/, holding a.txt and b.txt
 PRODUCER_PIPELINE = """\
 from typing import Annotated
@@ -894,7 +916,7 @@ def mount_table(
     path: pathlib.Path,
     mount_entries: Sequence[tuple[int, str, str] | tuple[int, str, str, str]],
 ) -> None:
-    """Point the shared mount parser at mountinfo entries.
+    """Point the shared mount parser at mountinfo entries, with an empty memo of the table.
 
     Each entry is ``(device, mount point, filesystem type[, super options])``; options default
     to ``rw``. Tests use ``tmpfs,inode32`` and ``tmpfs,inode64`` to exercise tmpfs's inode rule.
@@ -910,6 +932,7 @@ def mount_table(
         )
     path.write_text("".join(lines))
     monkeypatch.setattr(mounts_module, "_MOUNTINFO", path)
+    monkeypatch.setattr(mounts_module, "_MOUNTS_MEMO", mounts_module._MountsMemo())
 
 
 def hold_write_lock(state_dir: str, held: Event, release: Event) -> None:
