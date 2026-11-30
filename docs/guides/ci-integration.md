@@ -2,6 +2,8 @@
 
 Pivot pipelines are reproducible by design — the same inputs and code always produce the same outputs. This makes CI verification straightforward: check that stages are cached and outputs exist, without re-running anything.
 
+PLANTED FOR THE DOCS-CHECK ACCEPTANCE OF sjawhar/pivot#568, REMOVED IN THE NEXT COMMIT: [no such heading](#planted-anchor-that-does-not-exist).
+
 ## Core Workflow
 
 A typical CI pipeline has three steps:
