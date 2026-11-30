@@ -712,13 +712,33 @@ class Engine:
     # while none does: no run start or expansion changes the registry under them
     _registry_readers: int
     _registry_unread: anyio.Event
+    # The pipeline.py files named as targets, loaded again beside each reload
+    _pipeline_files: list[pathlib.Path]
 
     def __init__(
-        self, *, pipeline: registry.PipelineLike | None = None, all_pipelines: bool = False
+        self,
+        *,
+        pipeline: registry.PipelineLike | None = None,
+        all_pipelines: bool = False,
+        pipeline_files: list[pathlib.Path] | None = None,
+        targets: list[str] | None = None,
     ) -> None:
-        """Initialize the async engine in IDLE state."""
+        """Initialize the async engine in IDLE state.
+
+        ``pipeline_files`` are the pipeline.py files a command named as targets beside the
+        discovered pipeline (``pivot repro extra/pipeline.py``). A watch session loads them
+        again beside every reload, so its targets stay in the pipeline it re-runs.
+
+        ``targets`` are the stages the command named, resolved (None: every stage). A watch
+        reload re-runs them, and each named file's stages as the file holds them then.
+        """
         self._pipeline = pipeline
         self._all_pipelines = all_pipelines
+        self._pipeline_files = list(pipeline_files or [])
+        self._session_targets: list[str] | None = list(targets) if targets else None
+        # The stages and mapped stages the named pipeline.py files hold at the latest reload: a
+        # file target runs what the file holds now, a stage added to it included
+        self._pipeline_file_stages: set[str] = set()
         self._state = EngineState.IDLE
         self._sources = list[EventSource]()
         self._sinks = list[EventSink]()
@@ -1408,23 +1428,29 @@ class Engine:
             return restart
         return _merge_run_requests(cancelled, restart)
 
-    def _drop_removed_stages(self, request: RunRequested) -> RunRequested | None:
-        """``request`` without stages a reload removed since it was made; None if none remain.
+    def _current_targets(self, names: list[str]) -> list[str]:
+        """The names of ``names`` the loaded pipeline still holds, in their order.
 
-        A template (``Pipeline.map``) the reloaded pipeline holds stays, and so does an instance
-        of one, which the run reaches through its template. An empty stage list would mean every
-        stage, so a request left with none is dropped.
+        A stage stays, and so does a template (``Pipeline.map``) the pipeline holds and an
+        instance of one, which the run reaches through its template.
         """
-        if request["stages"] is None:
-            return request
         pipeline = self._require_pipeline()
         templates = pipeline.list_templates()
         current = {*pipeline.list_stages(), *templates}
-        stages = [
-            stage
-            for stage in request["stages"]
-            if stage in current or registry.template_of(stage, templates) is not None
+        return [
+            name
+            for name in names
+            if name in current or registry.template_of(name, templates) is not None
         ]
+
+    def _drop_removed_stages(self, request: RunRequested) -> RunRequested | None:
+        """``request`` without stages a reload removed since it was made; None if none remain
+        (``_current_targets``). An empty stage list would mean every stage, so a request left
+        with none is dropped.
+        """
+        if request["stages"] is None:
+            return request
+        stages = self._current_targets(request["stages"])
         if not stages:
             return None
         kept = request.copy()
@@ -3567,10 +3593,12 @@ class Engine:
         )
 
     async def _reload_and_rerun(self, event: CodeOrConfigChanged) -> bool:
-        """Reload the edited pipeline off the event loop, then re-run every stage.
+        """Reload the edited pipeline off the event loop, then re-run every stage, or the
+        targets the session was started with (``targets``).
 
-        Returns whether a re-run started: none does when the edit leaves the pipeline invalid
-        or it has no stages.
+        Returns whether a re-run started: none does when the edit leaves the pipeline invalid,
+        when it has no stages, or when a session started with targets has none of them left
+        (logged with each target's reason).
         """
         _logger.info("Code/config changed - reloading pipeline")
 
@@ -3623,10 +3651,13 @@ class Engine:
                 if isinstance(source, FilesystemSource):
                     source.set_watch_paths(watch_paths)
 
-        # Re-run every stage. Across all pipelines with keep-going, leave out the stages a
-        # missing dependency breaks, unless none is left; any other run checks dependencies
-        # when it starts.
+        # Re-run every stage, or the session's targets where it has them: a targeted session
+        # keeps its targets across a reload, an instance of a mapped stage as given and a named
+        # pipeline.py as what the file holds now. Across all pipelines with keep-going, leave
+        # out the stages a missing dependency breaks, unless none is left; any other run checks
+        # dependencies when it starts.
         stages = list(all_stages)
+        left_out = dict[str, exceptions.DependencyNotFoundError]()
         if engine_graph.skips_missing_dependencies(
             all_pipelines=self._all_pipelines, on_error=self._stored_on_error
         ):
@@ -3638,8 +3669,28 @@ class Engine:
             )
             runnable = engine_graph.get_runnable_stages(
                 all_stages, store, all_pipelines=True, on_error=self._stored_on_error
-            ).stages
-            stages = list(runnable or all_stages)
+            )
+            left_out = runnable.left_out
+            stages = list(runnable.stages or all_stages)
+        templates = self._require_pipeline().list_templates()
+        if self._session_targets is not None:
+            schedulable = set(stages)
+            wanted = dict.fromkeys([*self._session_targets, *sorted(self._pipeline_file_stages)])
+            stages = [
+                name
+                for name in self._current_targets(list(wanted))
+                if registry.run_target(name, templates) in schedulable
+            ]
+            if not stages:
+                reasons = list[str]()
+                for name in wanted:
+                    cause = left_out.get(registry.run_target(name, templates))
+                    reason = cause.format_user_message() if cause else "no longer in the pipeline"
+                    reasons.append(f"{name}: {reason}")
+                _logger.info(
+                    "No target of this watch session is left after the reload (%s)",
+                    "; ".join(reasons),
+                )
 
         if stages:
             # Restart the worker pool with the re-run's width of fresh workers so the next run
@@ -3653,7 +3704,7 @@ class Engine:
             ):
                 width = engine_graph.get_width(
                     engine_graph.get_stage_dag(self._graph),
-                    stages,
+                    list(dict.fromkeys(registry.run_target(name, templates) for name in stages)),
                     limit=executor_core.configured_worker_count(self._stored_max_workers),
                 )
                 if self._worker_pool is None:
@@ -3821,12 +3872,14 @@ class Engine:
         """
         old_pipeline = self._pipeline
         old_stages = old_pipeline.snapshot() if old_pipeline else {}
-        # A good reload re-runs every stage and a rejected one waits for its own fix, so neither
-        # replays the run a missing input stopped
+        # A good reload re-runs every stage (or the session's targets) and a rejected one waits
+        # for its own fix, so neither replays the run a missing input stopped
         self._missing_dependency_run = None
         root = project.get_project_root()
         try:
-            new_pipeline, errors = await _run_in_daemon_thread(lambda: self._load_pipeline(root))
+            new_pipeline, errors, file_stages = await _run_in_daemon_thread(
+                lambda: self._load_pipeline(root)
+            )
         except Exception as e:
             return self._reject_reload(old_pipeline, [str(e)])
         if new_pipeline is None:
@@ -3836,22 +3889,44 @@ class Engine:
 
         self._pipeline = new_pipeline
         self._pipeline_error = None
+        self._pipeline_file_stages = file_stages
         return old_stages
 
-    def _load_pipeline(self, root: pathlib.Path) -> tuple[registry.PipelineLike | None, list[str]]:
+    def _load_pipeline(
+        self, root: pathlib.Path
+    ) -> tuple[registry.PipelineLike | None, list[str], set[str]]:
         """Re-import the project's pipeline, fingerprint every stage and check ``params.yaml``.
 
         Runs in a daemon thread. All of a reload's ``sys.modules`` changes happen in this one
         call, on one thread: discovery's import session drops the project modules the previous
-        load imported, then imports the edited ones. Returns the new pipeline, or None if the
-        project defines none, and the errors that make it invalid.
+        load imported, then imports the edited ones. A pipeline.py the command named as a
+        target (``_pipeline_files``) is loaded again beside the discovered one and included, so
+        the session keeps the stages it was given to run. Returns the new pipeline, or None if
+        the project defines none, the errors that make it invalid, and the stages and mapped
+        stages the named files hold now.
         """
         from pivot import discovery
 
+        file_stages = set[str]()
         new_pipeline = discovery.discover_pipeline(root, all_pipelines=self._all_pipelines)
         if new_pipeline is None:
-            return None, list[str]()
+            return None, list[str](), file_stages
         errors = list[str]()
+        for path in self._pipeline_files:
+            try:
+                named = discovery.load_pipeline_from_path(path, beside_discovered=True, strict=True)
+            except (discovery.DiscoveryError, exceptions.PivotError) as exc:
+                errors.append(f"{path}: {exc}")
+                continue
+            if named is None:
+                continue
+            file_stages.update(named.list_stages())
+            file_stages.update(named.list_templates())
+            if named is not new_pipeline:
+                try:
+                    new_pipeline.include(named)
+                except exceptions.PivotError as exc:
+                    errors.append(f"{path}: {exc}")
         with fingerprint.fingerprint_pass():
             for stage_name in new_pipeline.list_stages():
                 try:
@@ -3862,7 +3937,7 @@ class Engine:
             _ = parameters.load_params_yaml(new_pipeline)
         except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
             errors.append(str(exc))
-        return new_pipeline, errors
+        return new_pipeline, errors, file_stages
 
     def _reject_reload(self, old_pipeline: registry.PipelineLike | None, errors: list[str]) -> str:
         """Keep the last loaded pipeline but mark it invalid; return the error message."""

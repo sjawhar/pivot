@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import pathlib
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
 
 import click
 
@@ -107,35 +107,92 @@ def validate_targets(targets: tuple[str, ...]) -> list[str]:
 _PIPELINE_FILENAMES = frozenset((discovery.PIPELINE_PY_NAME,))
 
 
-def resolve_pipeline_file_targets(
-    targets: list[str],
-) -> tuple[set[str], list[str], list[PipelineLike]]:
+def _is_pipeline_file(target: str) -> bool:
+    path = pathlib.Path(target)
+    return path.is_file() and path.name in _PIPELINE_FILENAMES
+
+
+def _require_outside_files_alone(targets: list[str]) -> None:
+    """Refuse a pipeline.py target outside the project when any other target comes with it.
+
+    One command loads one import root's pipelines into one import session. A file under another
+    root is loaded in a session of its own, which drops the modules the stages of every earlier
+    load (the discovered pipeline's, or another outside file's) were built from, so those stages
+    could then not be sent to a worker. Named alone, such a file runs: only its own stages do.
+    """
+    root = project.get_project_root().resolve()
+    outside = [
+        target
+        for target in targets
+        if _is_pipeline_file(target) and not pathlib.Path(target).resolve().is_relative_to(root)
+    ]
+    if not outside or len(targets) == 1:
+        return
+    from pivot.cli import decorators as cli_decorators
+
+    discovered = cli_decorators.get_pipeline_from_context()
+    beside = (
+        "another pipeline file outside the project"
+        if all(target in outside for target in targets)
+        else f"pipeline '{discovered.name}'"
+        if discovered is not None
+        else "this project's stages"
+    )
+    raise TargetValidationError(
+        f"Pipeline file '{outside[0]}' is outside the project at {root}, so its stages cannot "
+        + f"run beside {beside}: one command loads one project's pipelines. Name it alone, or "
+        + "move it under this project."
+    )
+
+
+class PipelineFileTargets(NamedTuple):
+    """What the pipeline.py targets of a command resolved to."""
+
+    stages: set[str]
+    remaining: list[str]
+    pipelines: list[PipelineLike]
+    # The files loaded, so a watch session can load them again beside each reload
+    files: list[pathlib.Path]
+
+
+def resolve_pipeline_file_targets(targets: list[str]) -> PipelineFileTargets:
     """Resolve targets that are paths to pipeline config files.
 
-    For each target, checks if it's an existing file whose name matches
-    pipeline.py. If so, loads the pipeline and extracts all stage names.
-
-    Returns:
-        Tuple of (resolved stage names, remaining unresolved targets, loaded pipelines).
+    For each target, checks if it's an existing file whose name matches pipeline.py. If so,
+    loads it beside the pipeline the command discovered, sharing that discovery's modules
+    (``discovery.load_pipeline_from_path``), and takes its stages and its mapped stages, whose
+    instances exist only once they expand. The discovered file itself is not imported again:
+    its pipeline is the discovered one. A file that fails to load fails the command with the
+    load's error; one outside the project runs only when it is named alone
+    (``_require_outside_files_alone``).
     """
     resolved = set[str]()
     remaining = list[str]()
     pipelines: list[PipelineLike] = []
-
+    files = list[pathlib.Path]()
+    _require_outside_files_alone(targets)
     for target in targets:
         path = pathlib.Path(target)
-        if path.is_file() and path.name in _PIPELINE_FILENAMES:
-            pipeline = discovery.load_pipeline_from_path(path)
+        if _is_pipeline_file(target):
+            try:
+                pipeline = discovery.load_pipeline_from_path(
+                    path, beside_discovered=True, strict=True
+                )
+            except discovery.DiscoveryError as exc:
+                raise TargetValidationError(
+                    f"Pipeline file '{target}' failed to load: {exc}"
+                ) from exc
             if pipeline is not None:
-                for name in pipeline.list_stages():
-                    resolved.add(name)
+                resolved.update(pipeline.list_stages())
+                resolved.update(pipeline.list_templates())
                 pipelines.append(pipeline)
+                files.append(path)
             else:
                 remaining.append(target)
         else:
             remaining.append(target)
 
-    return resolved, remaining, pipelines
+    return PipelineFileTargets(resolved, remaining, pipelines, files)
 
 
 def resolve_targets_to_stages(

@@ -1408,8 +1408,11 @@ with Pipeline("all") as pipeline:
         pytest.param(_NAN_PREP_FACTORY, id="nan-closure-cell"),
     ],
 )
-def test_reimported_stage_with_a_nan_value_is_one_stage(tmp_path: pathlib.Path, prep: str) -> None:
-    """`pivot repro prep/pipeline.py` imports prep again; its new NaN is the same value."""
+def test_stage_with_a_nan_value_from_a_pipeline_file_target_is_one_stage(
+    tmp_path: pathlib.Path, prep: str
+) -> None:
+    """`pivot repro prep/pipeline.py` runs a stage whose params hold a NaN, from the file the
+    root pipeline imported: one stage, one run."""
     home = tmp_path / "home"
     root = _helper_project(
         tmp_path,

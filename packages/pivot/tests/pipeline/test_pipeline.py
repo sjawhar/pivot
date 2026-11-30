@@ -235,7 +235,7 @@ def _include_both(
 def test_include_keeps_one_stage_whose_definition_was_imported_twice(
     tmp_path: pathlib.Path,
 ) -> None:
-    """`pivot repro path/pipeline.py` imports a discovered file again: new objects, one stage."""
+    """Two direct loads of one file (`load_pipeline_from_path`): new objects, one stage."""
     first, again = _train_info(), _train_info()
     assert first["func"] is not again["func"]
     assert first["params"] != again["params"], "pydantic == needs one class object"

@@ -1506,7 +1506,8 @@ def test_repro_included_stage_whose_loader_holds_a_plain_object_runs_then_stays_
 def test_repro_pipeline_file_target_whose_loader_holds_a_user_function_runs(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """Importing prep again re-creates `JSON(empty_factory=make_empty)`: still one stage."""
+    """The discovered pipeline imported prep, so naming it loads no second
+    `JSON(empty_factory=make_empty)`: still one stage."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / "data" / "raw").mkdir(parents=True)
         (cwd / "data" / "raw" / "rows.json").write_text('{"a": 1}\n')
@@ -1547,7 +1548,7 @@ def test_repro_pipeline_file_target_already_discovered_runs(
     monkeypatch: pytest.MonkeyPatch,
     run_from: str,
 ) -> None:
-    """`pivot repro pipeline.py` imports the discovered file again; its stages are the same."""
+    """`pivot repro pipeline.py` names the discovered file: its pipeline is the discovered one."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / "data" / "raw").mkdir(parents=True)
         (cwd / "data" / "raw" / "numbers.csv").write_text("n\n1\n2\n")
@@ -1562,6 +1563,171 @@ def test_repro_pipeline_file_target_already_discovered_runs(
         assert result.exit_code == 0, result.output
         assert "1 ran" in result.output, result.output
         assert (cwd / "data" / run_from / "scale.jsonl").exists()
+
+
+# pickle sends an lru_cache function by reference and checks that its module still holds it
+_MEMO = "import functools\n\n\n@functools.lru_cache\ndef triple(n: int) -> int:\n    return n * 3\n"
+
+_MEMO_SUB_PIPELINE = (
+    "import memo\nfrom pivot import Pipeline, stage\n\n\n"
+    + '@stage\ndef part() -> dict:\n    return {"part": memo.triple(1)}\n\n\n'
+    + 'with Pipeline("sub") as pipeline:\n    part()\n'
+)
+
+_MEMO_ROOT_PIPELINE = (
+    "import memo\nfrom pivot import Pipeline, stage\nfrom sub.pipeline import pipeline as sub\n\n\n"
+    + '@stage\ndef total() -> dict:\n    return {"total": memo.triple(2)}\n\n\n'
+    + 'with Pipeline("root") as pipeline:\n    total()\n    pipeline.include(sub)\n'
+)
+
+
+def _write_memo_project(root: pathlib.Path) -> None:
+    (root / "memo.py").write_text(_MEMO)
+    (root / "sub").mkdir()
+    (root / "sub" / "pipeline.py").write_text(_MEMO_SUB_PIPELINE)
+    (root / "pipeline.py").write_text(_MEMO_ROOT_PIPELINE)
+
+
+def _outputs_and_locks(root: pathlib.Path) -> dict[str, bytes]:
+    """Every file a run wrote under data/ and .pivot/stages/, by its path from root."""
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for top in ("data", ".pivot/stages")
+        for path in sorted((root / top).rglob("*"))
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize(
+    ("target", "plain_from", "outputs"),
+    [
+        pytest.param("pipeline.py", ".", ["data/root/total.yaml", "data/sub/part.yaml"], id="root"),
+        pytest.param("sub/pipeline.py", "sub", ["data/sub/part.yaml"], id="subdir"),
+    ],
+)
+def test_repro_pipeline_file_target_writes_what_repro_in_its_directory_writes(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    plain_from: str,
+    outputs: list[str],
+) -> None:
+    """`pivot repro <dir>/pipeline.py` runs the stages `pivot repro` in <dir> runs, and writes
+    the same outputs and locks, though each stage calls a function pickled by reference."""
+    with isolated_pivot_dir(runner, tmp_path) as plain:
+        _write_memo_project(plain)
+        monkeypatch.chdir(plain / plain_from)
+        expected = runner.invoke(cli.cli, ["repro"])
+    with isolated_pivot_dir(runner, tmp_path) as targeted:
+        _write_memo_project(targeted)
+        result = runner.invoke(cli.cli, ["repro", target])
+
+    assert expected.exit_code == 0, expected.output
+    assert result.exit_code == 0, result.output
+    written = _outputs_and_locks(targeted)
+    assert [path for path in written if path.startswith("data/")] == outputs
+    assert written == _outputs_and_locks(plain)
+
+
+def test_repro_two_pipeline_file_targets_without_a_discovered_pipeline_run(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """Each target loads into the session the one before it left, so every pipeline keeps the
+    modules its stages were built from."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "memo.py").write_text(_MEMO)
+        for name, number in (("a", 1), ("b", 2)):
+            (cwd / name).mkdir()
+            (cwd / name / "pipeline.py").write_text(
+                "import memo\nfrom pivot import Pipeline, stage\n\n\n"
+                + f'@stage\ndef only() -> dict:\n    return {{"n": memo.triple({number})}}\n\n\n'
+                + f'with Pipeline("{name}") as pipeline:\n    only()\n'
+            )
+
+        result = runner.invoke(cli.cli, ["repro", "a/pipeline.py", "b/pipeline.py"])
+
+        assert result.exit_code == 0, result.output
+        assert "2 ran" in result.output, result.output
+        assert (cwd / "data" / "a" / "only.yaml").exists()
+        assert (cwd / "data" / "b" / "only.yaml").exists()
+
+
+def test_repro_refuses_a_pipeline_file_target_outside_the_project(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A file under another root cannot share the project's import session, so its stages and
+    the project's cannot run together: refuse it before the run, naming both."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "pipeline.py").write_text(
+        "from pivot import Pipeline, stage\n\n\n"
+        + '@stage\ndef only() -> dict:\n    return {"n": 1}\n\n\n'
+        + 'with Pipeline("outside") as pipeline:\n    only()\n'
+    )
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "memo.py").write_text(_MEMO)
+        (cwd / "pipeline.py").write_text(
+            "import memo\nfrom pivot import Pipeline, stage\n\n\n"
+            + '@stage\ndef total() -> dict:\n    return {"total": memo.triple(2)}\n\n\n'
+            + 'with Pipeline("root") as pipeline:\n    total()\n'
+        )
+
+        result = runner.invoke(cli.cli, ["repro", "../outside/pipeline.py", "root/total"])
+
+        assert result.exit_code == 1, result.output
+        assert "is outside the project" in result.output, result.output
+        assert "pipeline 'root'" in result.output, result.output
+        assert not list(cwd.rglob("*.lock")), "no stage may run, so no lock is written"
+        assert not (cwd / "data").exists(), "no output is written"
+
+
+def test_repro_pipeline_file_target_that_fails_to_import_reports_the_error(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A named pipeline.py that raises while it imports is reported with its error, not as a
+    target nothing knows."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(
+            "from pivot import Pipeline, stage\n\n\n"
+            + '@stage\ndef total() -> dict:\n    return {"total": 2}\n\n\n'
+            + 'with Pipeline("root") as pipeline:\n    total()\n'
+        )
+        (cwd / "sub").mkdir()
+        (cwd / "sub" / "pipeline.py").write_text("raise RuntimeError('broken pipeline')\n")
+
+        result = runner.invoke(cli.cli, ["repro", "sub/pipeline.py"])
+
+        assert result.exit_code == 1, result.output
+        assert "broken pipeline" in result.output, result.output
+        assert "Unknown target" not in result.output, result.output
+
+
+def test_repro_pipeline_file_target_outside_the_project_named_alone_runs(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """Named alone, a file outside the project runs its own stages, and no stage of the
+    discovered pipeline."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "pipeline.py").write_text(
+        "from pivot import Pipeline, stage\n\n\n"
+        + '@stage\ndef only() -> dict:\n    return {"n": 1}\n\n\n'
+        + 'with Pipeline("outside") as pipeline:\n    only()\n'
+    )
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(
+            "from pivot import Pipeline, stage\n\n\n"
+            + '@stage\ndef total() -> dict:\n    return {"total": 2}\n\n\n'
+            + 'with Pipeline("root") as pipeline:\n    total()\n'
+        )
+
+        result = runner.invoke(cli.cli, ["repro", "../outside/pipeline.py"])
+
+        assert result.exit_code == 0, result.output
+        assert "1 ran" in result.output, result.output
+        assert "outside/only" in result.output, result.output
+        assert not (cwd / "data" / "root").exists(), "no stage of the discovered pipeline runs"
 
 
 def _prep_pipeline(params_fields: str = "") -> str:
@@ -1613,7 +1779,7 @@ def _write_prep_report_project(cwd: pathlib.Path, prep: str = _PREP_PIPELINE) ->
 def test_repro_included_pipeline_file_target_runs(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, target: str, summary: str
 ) -> None:
-    """A target file the root pipeline already includes is imported again and still runs."""
+    """A target file the root pipeline already includes gives the pipeline it included."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _write_prep_report_project(cwd)
 
@@ -2027,10 +2193,10 @@ with Pipeline("reload") as pipeline:
 
 
 def _start_watch_jsonl(
-    project: pathlib.Path,
+    project: pathlib.Path, *targets: str
 ) -> tuple[subprocess.Popen[str], queue.Queue[str]]:
     process = subprocess.Popen(
-        [helpers.PIVOT, "repro", "--watch", "--jsonl", "--debounce", "50"],
+        [helpers.PIVOT, "repro", "--watch", "--jsonl", "--debounce", "50", *targets],
         cwd=project,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2118,6 +2284,227 @@ def test_repro_watch_reload_with_missing_input_stays_alive_and_recovers(
             and event.get("stage") == "reload/late",
         )
         assert late["status"] == "ran"
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+_WATCH_TARGET_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def only() -> str:
+    return "{text}"
+
+
+with Pipeline("extra") as pipeline:
+    only()
+"""
+
+
+def test_repro_watch_keeps_a_pipeline_file_target_across_a_reload(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A watch session given `extra/pipeline.py` runs that file's stages after a reload too,
+    and no stage the command did not target."""
+    project = tmp_path / "project"
+    (project / "extra").mkdir(parents=True)
+    (project / ".git").mkdir()
+    (project / ".pivot").mkdir()
+    (project / "pipeline.py").write_text(
+        "from pivot import Pipeline, stage\n\n\n"
+        + '@stage\ndef total() -> str:\n    return "root"\n\n\n'
+        + 'with Pipeline("root") as pipeline:\n    total()\n'
+    )
+    target = project / "extra" / "pipeline.py"
+    target.write_text(_WATCH_TARGET_PIPELINE.format(text="first"))
+    process, messages = _start_watch_jsonl(project, "extra/pipeline.py")
+    try:
+
+        def done(event: dict[str, typing.Any]) -> bool:
+            return event.get("type") == "stage_complete" and event.get("stage") == "extra/only"
+
+        _wait_for_watch_event(process, messages, done)
+        target.write_text(_WATCH_TARGET_PIPELINE.format(text="second"))
+        _wait_for_watch_event(
+            process,
+            messages,
+            lambda event: event.get("type") == "pipeline_reloaded" and event.get("error") is None,
+        )
+        _wait_for_watch_event(process, messages, done)
+        _wait_for_watch_event(process, messages, _helper_idle)
+
+        assert (project / "data" / "extra" / "only.txt").read_text() == "second"
+        assert not (project / "data" / "root").exists(), "the run was given one target"
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+_WATCH_STAGE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def part() -> str:
+    return "{text}"
+
+
+@stage
+def other() -> str:
+    return "other"
+
+
+with Pipeline("sub") as pipeline:
+    part()
+    other()
+"""
+
+
+def test_repro_watch_keeps_a_stage_target_across_a_reload(tmp_path: pathlib.Path) -> None:
+    """A watch session given `sub/part` re-runs that stage after a reload, and not the stage
+    beside it the command did not target."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".git").mkdir()
+    (project / ".pivot").mkdir()
+    pipeline_path = project / "pipeline.py"
+    pipeline_path.write_text(_WATCH_STAGE_PIPELINE.format(text="first"))
+    process, messages = _start_watch_jsonl(project, "sub/part")
+    try:
+
+        def done(event: dict[str, typing.Any]) -> bool:
+            return event.get("type") == "stage_complete" and event.get("stage") == "sub/part"
+
+        _wait_for_watch_event(process, messages, done)
+        pipeline_path.write_text(_WATCH_STAGE_PIPELINE.format(text="second"))
+        _wait_for_watch_event(
+            process,
+            messages,
+            lambda event: event.get("type") == "pipeline_reloaded" and event.get("error") is None,
+        )
+        _wait_for_watch_event(process, messages, done)
+        _wait_for_watch_event(process, messages, _helper_idle)
+
+        assert (project / "data" / "sub" / "part.txt").read_text() == "second"
+        assert not (project / "data" / "sub" / "other.txt").exists(), "other was not a target"
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def _helper_idle(event: dict[str, typing.Any]) -> bool:
+    return event.get("type") == "engine_state_changed" and event.get("state") == "idle"
+
+
+_WATCH_MAPPED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    return {{"a.txt": "a", "b.txt": "b"}}
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry * {times}
+
+
+with Pipeline("demo") as pipeline:
+    cut(pipeline.map(plan()))
+"""
+
+
+def test_repro_watch_keeps_an_instance_target_across_a_reload(tmp_path: pathlib.Path) -> None:
+    """A watch session given one instance of a mapped stage re-runs that instance after a
+    reload, and not the instance beside it."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".git").mkdir()
+    (project / ".pivot").mkdir()
+    pipeline_path = project / "pipeline.py"
+    pipeline_path.write_text(_WATCH_MAPPED_PIPELINE.format(times=2))
+    process, messages = _start_watch_jsonl(project, "demo/cut@a")
+    try:
+
+        def done(event: dict[str, typing.Any]) -> bool:
+            return event.get("type") == "stage_complete" and event.get("stage") == "demo/cut@a"
+
+        _wait_for_watch_event(process, messages, done)
+        pipeline_path.write_text(_WATCH_MAPPED_PIPELINE.format(times=3))
+        _wait_for_watch_event(
+            process,
+            messages,
+            lambda event: event.get("type") == "pipeline_reloaded" and event.get("error") is None,
+        )
+        _wait_for_watch_event(process, messages, done)
+        _wait_for_watch_event(process, messages, _helper_idle)
+
+        assert (project / "data" / "demo" / "cut@a.txt").read_text() == "aaa"
+        assert not (project / "data" / "demo" / "cut@b.txt").exists(), "cut@b was not a target"
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def test_repro_watch_reports_a_pipeline_file_target_that_exits(tmp_path: pathlib.Path) -> None:
+    """A named pipeline.py that calls sys.exit() on a reload leaves the session running, with
+    the pipeline reported invalid; fixing the file runs it again."""
+    project = tmp_path / "project"
+    (project / "extra").mkdir(parents=True)
+    (project / ".git").mkdir()
+    (project / ".pivot").mkdir()
+    (project / "pipeline.py").write_text(
+        "from pivot import Pipeline\n\nwith Pipeline('root') as pipeline:\n    pass\n"
+    )
+    target = project / "extra" / "pipeline.py"
+    target.write_text(_WATCH_TARGET_PIPELINE.format(text="first"))
+    process, messages = _start_watch_jsonl(project, "extra/pipeline.py")
+    try:
+
+        def done(event: dict[str, typing.Any]) -> bool:
+            return event.get("type") == "stage_complete" and event.get("stage") == "extra/only"
+
+        _wait_for_watch_event(process, messages, done)
+        target.write_text("import sys\n\nsys.exit(3)\n")
+        invalid = _wait_for_watch_event(
+            process,
+            messages,
+            lambda event: event.get("type") == "pipeline_reloaded"
+            and event.get("error") is not None,
+        )
+        assert "sys.exit(3)" in invalid["error"], invalid
+        assert process.poll() is None, "the session keeps running"
+
+        target.write_text(_WATCH_TARGET_PIPELINE.format(text="fixed"))
+        _wait_for_watch_event(process, messages, done)
+        _wait_for_watch_event(process, messages, _helper_idle)
+
+        assert (project / "data" / "extra" / "only.txt").read_text() == "fixed"
     finally:
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)

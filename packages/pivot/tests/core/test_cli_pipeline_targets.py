@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import pathlib
 
 import pytest
 
 from pivot.cli import targets as cli_targets
 from pivot.compose import Pipeline
-
-if TYPE_CHECKING:
-    import pathlib
-
 
 # =============================================================================
 # resolve_pipeline_file_targets Tests
@@ -44,7 +40,7 @@ with Pipeline("test_pipe") as pipeline:
     (sub / "pipeline.py").write_text(pipeline_code)
 
     target = str(sub / "pipeline.py")
-    resolved, remaining, pipelines = cli_targets.resolve_pipeline_file_targets([target])
+    resolved, remaining, pipelines, files = cli_targets.resolve_pipeline_file_targets([target])
 
     assert resolved == {"test_pipe/stage_a", "test_pipe/stage_b"}, (
         "Should resolve both stages from pipeline file"
@@ -52,17 +48,19 @@ with Pipeline("test_pipe") as pipeline:
     assert remaining == [], "No targets should remain unresolved"
     assert pipelines, "Should return loaded pipeline"
     assert isinstance(pipelines[0], Pipeline), "Loaded pipeline should be returned"
+    assert files == [pathlib.Path(target)], "Should return the file it loaded"
 
 
 def test_resolve_pipeline_file_targets_nonexistent_path() -> None:
     """Non-existent pipeline path falls through (returns empty)."""
-    resolved, remaining, pipelines = cli_targets.resolve_pipeline_file_targets(
+    resolved, remaining, pipelines, files = cli_targets.resolve_pipeline_file_targets(
         ["nonexistent/pipeline.py"]
     )
 
     assert resolved == set(), "Non-existent path should not resolve any stages"
     assert remaining == ["nonexistent/pipeline.py"], "Non-existent path should remain unresolved"
     assert pipelines == [], "Non-existent path should not load pipelines"
+    assert files == [], "Non-existent path loads no file"
 
 
 def test_resolve_pipeline_file_targets_not_pipeline_filename(tmp_path: pathlib.Path) -> None:
@@ -71,11 +69,12 @@ def test_resolve_pipeline_file_targets_not_pipeline_filename(tmp_path: pathlib.P
     other_file.write_text("x = 1\n")
 
     target = str(other_file)
-    resolved, remaining, pipelines = cli_targets.resolve_pipeline_file_targets([target])
+    resolved, remaining, pipelines, files = cli_targets.resolve_pipeline_file_targets([target])
 
     assert resolved == set(), "Non-pipeline filename should not resolve any stages"
     assert remaining == [target], "Non-pipeline filename should remain unresolved"
     assert pipelines == [], "Non-pipeline filename should not load pipelines"
+    assert files == [], "Non-pipeline filename loads no file"
 
 
 @pytest.mark.usefixtures("set_project_root")
@@ -98,8 +97,9 @@ with Pipeline("mixed_test") as pipeline:
     (sub / "pipeline.py").write_text(pipeline_code)
 
     targets = [str(sub / "pipeline.py"), "some_other_target"]
-    resolved, remaining, pipelines = cli_targets.resolve_pipeline_file_targets(targets)
+    resolved, remaining, pipelines, files = cli_targets.resolve_pipeline_file_targets(targets)
 
     assert resolved == {"mixed_test/my_stage"}, "Should resolve stages from the pipeline file"
     assert remaining == ["some_other_target"], "Non-pipeline targets pass through"
     assert pipelines, "Should return loaded pipeline"
+    assert files == [pathlib.Path(targets[0])], "Should return the file it loaded"

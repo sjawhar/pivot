@@ -358,6 +358,7 @@ def _run_pipeline(
     tui_log: pathlib.Path | None,
     no_commit: bool,
     on_error: OnError,
+    pipeline_files: list[pathlib.Path],
     serve: bool,
     resource_capacity: dict[str, int],
     allow_uncached_incremental: bool,
@@ -440,6 +441,7 @@ def _run_pipeline(
             jsonl_callback=jsonl_callback,
             no_commit=no_commit,
             resource_capacity=resource_capacity,
+            pipeline_files=pipeline_files,
         )
 
     return _run_oneshot_mode(
@@ -483,6 +485,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
     jsonl_callback: Callable[[dict[str, object]], None] | None,
     no_commit: bool,
     resource_capacity: dict[str, int],
+    pipeline_files: list[pathlib.Path],
 ) -> None:
     """Run watch mode with unified event-driven execution."""
 
@@ -498,6 +501,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
             debounce=debounce,
             on_error=on_error,
             no_commit=no_commit,
+            pipeline_files=pipeline_files,
             resource_capacity=resource_capacity,
         )
 
@@ -543,7 +547,12 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
 
         async def watch_engine_fn(socket_ready: threading.Event) -> None:
             nonlocal watch_engine
-            async with engine.Engine(pipeline=pipeline, all_pipelines=use_all_pipelines) as eng:
+            async with engine.Engine(
+                pipeline=pipeline,
+                all_pipelines=use_all_pipelines,
+                pipeline_files=pipeline_files,
+                targets=stages_list,
+            ) as eng:
                 watch_engine = eng
                 _run_common.configure_result_collector(eng)
                 _run_common.configure_output_sink(
@@ -588,7 +597,12 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
     else:
         # Non-TUI async mode
         async def watch_main() -> None:
-            async with engine.Engine(pipeline=pipeline, all_pipelines=use_all_pipelines) as eng:
+            async with engine.Engine(
+                pipeline=pipeline,
+                all_pipelines=use_all_pipelines,
+                pipeline_files=pipeline_files,
+                targets=stages_list,
+            ) as eng:
                 # Configure sinks
                 _run_common.configure_result_collector(eng)
                 _run_common.configure_output_sink(
@@ -628,6 +642,7 @@ def _run_serve_mode(
     on_error: OnError,
     no_commit: bool,
     resource_capacity: dict[str, int],
+    pipeline_files: list[pathlib.Path],
 ) -> None:
     """Run serve mode with Engine and agent RPC.
 
@@ -654,7 +669,12 @@ def _run_serve_mode(
         engine_graph.build_graph(all_stages)  # Cycle check only (graph result unused)
         watch_paths = _watch_paths_from_registry(all_stages)
 
-        async with engine.Engine(pipeline=pipeline, all_pipelines=use_all_pipelines) as eng:
+        async with engine.Engine(
+            pipeline=pipeline,
+            all_pipelines=use_all_pipelines,
+            pipeline_files=pipeline_files,
+            targets=stages_list,
+        ) as eng:
             _configure_watch_sources(
                 eng,
                 watch_paths,
@@ -1089,9 +1109,10 @@ def repro(
     debounce_ms = debounce if debounce is not None else config.get_watch_debounce()
 
     stages_list = cli_helpers.stages_to_list(stages)
+    pipeline_files = list[pathlib.Path]()
     if stages_list is not None:
         # Try pipeline-file resolution first (e.g., "pivot repro path/to/pipeline.py")
-        pipeline_resolved, stages_list, loaded_pipelines = (
+        pipeline_resolved, stages_list, loaded_pipelines, pipeline_files = (
             cli_targets.resolve_pipeline_file_targets(stages_list)
         )
 
@@ -1099,7 +1120,10 @@ def repro(
             context_pipeline = cli_decorators.get_pipeline_from_context()
             if context_pipeline is not None:
                 for pipeline in loaded_pipelines:
-                    context_pipeline.include(pipeline)
+                    # Naming the discovered file gives that pipeline itself, and a pipeline
+                    # cannot include itself.
+                    if pipeline is not context_pipeline:
+                        context_pipeline.include(pipeline)
             else:
                 from pivot.compose import Pipeline
 
@@ -1256,6 +1280,7 @@ def repro(
             no_commit=no_commit,
             on_error=on_error,
             serve=serve,
+            pipeline_files=pipeline_files,
             resource_capacity=resource_capacity,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,

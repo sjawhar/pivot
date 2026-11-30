@@ -45,7 +45,7 @@ never left out: a downstream stage depends on that output's whole hash.
 │  │  + WatchCoordinator policy                                       │
 │  │                                                                  │
 │  │  1. DataArtifactChanged → compute affected stages                │
-│  │  2. CodeOrConfigChanged → reload registry, run all               │
+│  │  2. CodeOrConfigChanged → reload registry, run targets/all       │
 │  │  3. CancelRequested → stop starting new stages                   │
 │  └──────────────────┘                                               │
 │                                                                      │
@@ -88,7 +88,10 @@ When Python files or `pipeline.py` change:
 2. Engine invalidates caches and reloads registry
 3. Engine rebuilds bipartite graph and updates WatchCoordinator
 4. Engine updates FilesystemSource watch paths
-5. Engine re-runs all stages
+5. Engine re-runs every stage, or, in a session started with targets, those targets: a stage or
+   an instance of a mapped stage as given, and a `pipeline.py` target as the stages and mapped
+   stages that file holds after the reload. A session left with no target logs it and runs
+   nothing.
 
 The files in `data_paths` changed before the reload starts. If the reload starts a re-run, that re-run checks them and they start no run of their own: an editor that saves several buffers at once, or a checkout that changes `pipeline.py` and an input together, runs each stage once. If the reload starts no re-run, `data_paths` is handled as a data change once the reload ends: a pipeline left invalid drops it with a debug log (see below), and a valid pipeline with no stages finds no stage to run. If a run is in progress, the reload waits for that run to end, and `data_paths` is handled at once as a data change.
 
