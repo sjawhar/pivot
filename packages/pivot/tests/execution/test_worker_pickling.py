@@ -235,3 +235,90 @@ def test_stage_params_a_program_defines_in_main_run_in_the_worker(tmp_path: path
     output = root / "data" / "demo" / "compute.txt"
     assert output.is_file(), f"the stage should run:\n{out}"
     assert output.read_text() == "2.0", "the stage should write its params' rate"
+
+
+# A `src` package that builds a `StageParams` class with a classmethod validator inside a function,
+# as a class statement or through `pydantic.create_model`. The worker cannot import such a class by
+# name, so cloudpickle sends it by value although its module is not registered by value.
+_SRC_FACTORY_CLASS_STATEMENT = """\
+import pydantic
+
+from pivot import StageParams
+
+
+def make_params(default: float) -> type[StageParams]:
+    class RateParams(StageParams):
+        rate: float = default
+
+        @pydantic.field_validator("rate")
+        @classmethod
+        def _positive(cls, v: float) -> float:
+            if v <= 0:
+                raise ValueError("rate must be positive")
+            return round(v, 1)
+
+    return RateParams
+"""
+
+_SRC_FACTORY_CREATE_MODEL = """\
+import pydantic
+
+from pivot import StageParams
+
+
+def _positive(cls: type, v: float) -> float:
+    if v <= 0:
+        raise ValueError("rate must be positive")
+    return round(v, 1)
+
+
+def make_params(default: float) -> type[StageParams]:
+    return pydantic.create_model(
+        "RateParams",
+        __base__=StageParams,
+        __validators__={"_positive": pydantic.field_validator("rate")(_positive)},
+        rate=(float, default),
+    )
+"""
+
+_SRC_FACTORY_PIPELINE = """\
+from factory_pkg import make_params
+from pivot import Pipeline, stage
+
+P = make_params(2.0)
+
+
+@stage
+def compute(params: P) -> str:
+    return str(params.rate)
+
+
+with Pipeline("demo") as pipeline:
+    compute(params=P())
+"""
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(_SRC_FACTORY_CLASS_STATEMENT, id="class-statement"),
+        pytest.param(_SRC_FACTORY_CREATE_MODEL, id="create-model"),
+    ],
+)
+def test_stage_params_a_src_package_builds_in_a_function_run_in_the_worker(
+    tmp_path: pathlib.Path, factory: str
+) -> None:
+    """A ``StageParams`` class with a classmethod validator that a ``src`` package's function
+    builds reaches the worker by value, as a class of ``pipeline.py`` does, and the worker
+    validates a ``params.yaml`` override with it."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "src" / "factory_pkg").mkdir(parents=True)
+    (root / "src" / "factory_pkg" / "__init__.py").write_text(factory)
+    (root / "pipeline.py").write_text(_SRC_FACTORY_PIPELINE)
+    (root / "params.yaml").write_text("demo/compute:\n  rate: 3.04\n")
+
+    helpers.ok(helpers.run_pivot(root, home, "repro", extra_env={"PYTHONPATH": "src"}))
+
+    assert (root / "data" / "demo" / "compute.txt").read_text() == "3.0", (
+        "the worker's validator should round the override"
+    )
