@@ -780,8 +780,9 @@ def checkout(
     )
 
     # Discover tracked files once: a stage's own .pvt member of its output, in any pipeline, is
-    # none. Before the mapped stages expand, an instance's output is decided by the lock it left
-    # on disk (``member_skip.own_member_skip``), as it is after.
+    # none. This runs before the mapped stages expand, so the registry holds no instance yet: an
+    # instance's own members are those its lock or, after a --no-commit run, its nocommit:
+    # record lists (``member_skip.own_member_skip``).
     unreadable = list[tuple[pathlib.Path, str]]()
     tracked_files = track.discover_pvt_files(
         project_root,

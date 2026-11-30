@@ -15,11 +15,15 @@ reads.
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple
 
-from pivot.storage import lock, ownership, track
+import lmdb
+
+from pivot import types
+from pivot.storage import lock, ownership, state, track
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
@@ -27,13 +31,20 @@ if TYPE_CHECKING:
 
     from pivot.registry import RegistryStageInfo
 
+logger = logging.getLogger(__name__)
+
 
 class _Recorded(NamedTuple):
-    """The directory outputs other stages' locks record, and their members."""
+    """The directory outputs other stages' locks record, and their members; and the members
+    other stages' ``nocommit:`` records list."""
 
     outputs: dict[pathlib.Path, lock.RecordedDirectory]
     """By ``ownership.normalized`` path inside the project."""
     members_of: Callable[[pathlib.Path], ownership.StageMembers]
+    no_commit: ownership.StageMembers
+    """The ``*.pvt`` files a ``--no-commit`` run of a stage not declared wrote as its own, that
+    still hold what it wrote (``ownership.stage_claims``): a stage with no lock yet, such as an
+    instance of a mapped stage before the pipeline is expanded, leaves only that record."""
 
 
 def _recorded(
@@ -43,7 +54,8 @@ def _recorded(
     declared: Collection[str],
 ) -> _Recorded:
     """``lock.recorded_directories`` for every stage not ``declared``, placed in the project,
-    with a reader of each output's own members (``ownership.members_reader``)."""
+    with a reader of each output's own members (``ownership.members_reader``), and the members
+    the ``nocommit:`` records of those stages list (``_no_commit_members``)."""
     root = ownership.normalized(project_root)
     outputs = dict[pathlib.Path, lock.RecordedDirectory]()
     stages_dir = lock.get_stages_dir(default_state_dir)
@@ -61,7 +73,41 @@ def _recorded(
             functools.partial(recorded.read_listing, cache_dir),
         )
 
-    return _Recorded(outputs, ownership.members_reader(project_root, locked, cache_dir))
+    return _Recorded(
+        outputs,
+        ownership.members_reader(project_root, locked, cache_dir),
+        _no_commit_members(project_root, default_state_dir, cache_dir, declared),
+    )
+
+
+def _no_commit_members(
+    project_root: pathlib.Path,
+    state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+    declared: Collection[str],
+) -> ownership.StageMembers:
+    """The ``*.pvt`` members the ``nocommit:`` record of each stage not ``declared`` lists in
+    the StateDB at ``state_dir`` (opened read-only, never created), each while it still holds
+    what the stage wrote. A database that cannot be read gives none: such a ``*.pvt`` is then
+    the user's, as ``ownership.read_stage_claims`` takes it."""
+    records = list[types.NoCommitRecord]()
+    try:
+        with state.open_readonly(state_dir, create=False) as state_db:
+            if state_db is not None:
+                for stage_name in state_db.no_commit_stages(""):
+                    if stage_name in declared:
+                        continue
+                    record = state_db.get_no_commit_record(stage_name)
+                    if record is not None:
+                        records.append(record)
+    except (OSError, lmdb.Error) as error:
+        logger.debug("No nocommit: records in %s: %s", state_dir, error)
+    members = dict[pathlib.Path, frozenset[str]]()
+    for record in records:
+        members.update(
+            ownership.stage_claims(project_root, {}, record, cache_dir=cache_dir)["no_commit"]
+        )
+    return members
 
 
 def own_member_skip(
@@ -79,9 +125,11 @@ def own_member_skip(
     A ``*.pvt`` in an output of ``stages`` (the command's) is decided by the registry and the
     stage's lock. Any other is a member when a directory output that another stage's lock
     records holds it, and that lock's listing or the stage's ``nocommit:`` record lists it with
-    its current content. Those locks are read at the first such ``*.pvt``, never for a command
-    that meets none. When ``stages`` is every pipeline's (``--all``, ``track``), only the locks
-    of stages no pipeline declares are read.
+    its current content, or when another stage's ``nocommit:`` record lists it with its current
+    content though that stage has no lock yet (a ``--no-commit`` run of an instance of a mapped
+    stage, read before the pipeline is expanded). Those locks and records are read at the first
+    such ``*.pvt``, never for a command that meets none. When ``stages`` is every pipeline's
+    (``--all``, ``track``), only the locks and records of stages no pipeline declares are read.
 
     Any other ``*.pvt`` in an output is the user's: discovery keeps it, and every restore of that
     output refuses it. A stage's claims are read only for an output that holds a ``*.pvt``.
@@ -106,7 +154,7 @@ def own_member_skip(
                 ownership.is_stage_member(path, data, members_of(output), path) for output in loaded
             )
         other = recorded()
-        return any(
+        return ownership.is_stage_member(path, data, other.no_commit, path) or any(
             ownership.is_stage_member(path, data, other.members_of(output), path)
             for output in path.parents
             if output in other.outputs

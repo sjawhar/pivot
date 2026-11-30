@@ -98,6 +98,24 @@ with Pipeline("p") as pipeline:
 """
 )
 
+# The mapped pipeline with p/own mapped over p/plan's files: each instance writes a directory
+# holding `value.txt` and its own `fake.pvt`, a sidecar-shaped file whose `path:` is NAMED
+_PIPELINE_WITH_OWN_MEMBER = (
+    _PIPELINE.split('with Pipeline("p")')[0]
+    + """@stage
+def own(entry: dict[str, int]) -> Annotated[dict[str, str], directory]:
+    return {
+        "value.txt": str(entry["value"]),
+        "fake.pvt": "path: NAMED\\nhash: 0123456789abcdef\\nsize: 1\\n",
+    }
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    own(pipeline.map(planned))
+"""
+)
+
 _INSTANCES = ["p/cut@a", "p/cut@b", "p/cut@c"]
 _CHAINS = sorted([*_INSTANCES, "p/build@a", "p/build@b", "p/build@c"])
 
@@ -852,9 +870,11 @@ def test_untargeted_pull_and_checkout_warn_once_about_an_unreadable_pvt(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """A committed `junk.pvt` that does not parse is reported once by a bare `pivot pull`, and
-    once by a bare `pivot checkout`, of a pipeline with a mapped stage: each command reads the
-    project's `.pvt` files more than once (to name what to fetch, to expand the mapped stages,
-    to restore), and says each thing it skips one time."""
+    once by a bare `pivot checkout`, of a pipeline with a mapped stage. The pull reads the
+    project's `.pvt` files twice, to name what to fetch and in the checkout it runs, and both
+    reads share the set of warnings the command printed, so without that set the pull's half
+    fails. The checkout reads them once, before the mapped stages expand, so a second read in
+    it would fail its half."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -894,6 +914,57 @@ def test_untargeted_pull_warns_once_about_git_history_it_cannot_read(
 
     assert pulled.count("Not fetching what git HEAD's locks record") == 1, pulled
     assert "7 transferred, 0 skipped, 0 failed" in pulled, pulled
+
+
+def _helper_no_commit_member(
+    tmp_path: pathlib.Path, named: str
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A project whose instances p/own@a and p/own@b each wrote `value.txt` and their own
+    `fake.pvt` (naming ``named``) in a `--no-commit` run: p/plan has a lock, the instances only
+    a `nocommit:` record listing their `fake.pvt`."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    (root / "pipeline.py").write_text(_PIPELINE_WITH_OWN_MEMBER.replace("NAMED", named))
+    _ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    _ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
+    member = root / "data" / "p" / "own@a" / "fake.pvt"
+    assert member.is_file(), "the instance should have written its own fake.pvt"
+    assert not list((root / ".pivot" / "stages" / "p").glob("own@*.lock")), "no instance lock"
+    return root, home
+
+
+@pytest.mark.parametrize("named", ["value.txt", "ghost.txt"])
+def test_untargeted_checkout_leaves_a_no_commit_instances_own_pvt_to_it(
+    tmp_path: pathlib.Path, named: str
+) -> None:
+    """After `repro --no-commit`, each instance's `fake.pvt` is its own member, which only its
+    `nocommit:` record lists: a bare `pivot checkout`, which reads the `.pvt` files before the
+    mapped stages expand, restores nothing it names. Naming `value.txt`, it does not try to
+    replace the instance's `value.txt`; naming `ghost.txt`, which does not exist, it reports
+    nothing missing."""
+    root, home = _helper_no_commit_member(tmp_path, named)
+
+    proc = helpers.run_pivot(root, home, "checkout")
+    out = proc.stdout + proc.stderr
+
+    assert proc.returncode == 0, out
+    assert "already exists" not in out and "Missing" not in out, out
+    assert (root / "data" / "p" / "own@a" / "value.txt").read_text() == "1", out
+    assert not (root / "data" / "p" / "own@a" / "ghost.txt").exists(), out
+
+
+def test_repro_after_no_commit_does_not_take_an_instances_own_pvt_for_a_missing_tracked_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The run's pre-flight reads the `.pvt` files before the mapped stages expand. An
+    instance's own `fake.pvt` naming `ghost.txt`, which only its `nocommit:` record lists, is no
+    tracked file, so `pivot repro` does not stop for a missing `ghost.txt`."""
+    root, home = _helper_no_commit_member(tmp_path, "ghost.txt")
+
+    proc = helpers.run_pivot(root, home, "repro")
+    out = proc.stdout + proc.stderr
+
+    assert proc.returncode == 0, out
+    assert "tracked files are missing" not in out, out
 
 
 def test_untargeted_checkout_restores_the_rest_beside_a_tracked_directory_whose_listing_is_corrupt(

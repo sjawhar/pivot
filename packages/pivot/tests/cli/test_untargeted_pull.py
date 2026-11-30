@@ -230,6 +230,23 @@ def test_untargeted_pull_ignores_an_entry_named_like_a_lock_that_is_not_one(
     assert "2 transferred, 0 skipped, 0 failed" in out, out
 
 
+def test_status_with_its_remote_count_warns_once_about_an_unreadable_pvt(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """`pivot status --remote` reads the `.pvt` files for its tracked files and again for the
+    pull count it shows; the two reads share the warnings the command printed, so a `junk.pvt`
+    that does not parse is reported once."""
+    clone, source = _helper_source(tmp_path, moto_services["s3"])
+    (clone / "junk.pvt").write_text("not a pvt\n")
+
+    proc = helpers.run_pivot(clone, source["home"], "status", "--remote", extra_env=source["env"])
+    out = proc.stdout + proc.stderr
+
+    skipped = [line for line in out.splitlines() if "Skipping" in line and "junk.pvt" in line]
+    assert len(skipped) == 1, out
+    assert "pivot pull" in out, "the remote count ran: it suggests the pull"
+
+
 def test_untargeted_fetch_says_why_it_skips_a_lock_a_newer_pivot_wrote(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
