@@ -629,6 +629,88 @@ def test_commit_of_a_left_no_commit_record_keeps_the_code_its_lock_records(
         assert (root / "data" / "demo" / "copy.txt").read_text() == "alpha"
 
 
+def test_commit_of_a_left_record_of_other_code_with_the_same_inputs_keeps_the_lock_code(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A `--no-commit` run of edited code that wrote the same output, then the edit reverted and a
+    run that skips the stage from its lock, leaves a record of code no longer on disk, with the
+    inputs of now. The lock records these outputs with those inputs, so `pivot commit` records the
+    lock's code, not the record's, and the next run is cached."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_COPY_PIPELINE)
+        raw = root / "data" / "raw" / "input.txt"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("alpha")
+        assert runner.invoke(cli.cli, ["repro"]).exit_code == 0
+        edited = _COPY_PIPELINE.replace("text.upper()", "text.upper().upper()")
+        (root / "pipeline.py").write_text(edited)
+        pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
+        assert "1 ran, 0 cached" in pending.output, pending.output
+        (root / "pipeline.py").write_text(_COPY_PIPELINE)
+        skipped = runner.invoke(cli.cli, ["repro"])
+        assert "0 ran, 1 cached" in skipped.output, skipped.output
+        lock_before = _helper_lock_bytes(root)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/copy"])
+
+        assert result.exit_code == 0, result.output
+        # The run cache would serve the next run either way, so the lock itself is the evidence.
+        assert _helper_lock_bytes(root) == lock_before
+
+
+def test_commit_of_a_fresh_no_commit_run_of_refactored_code_records_its_code(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A refactor that keeps the output, then a `--no-commit` run of it: the lock still records
+    these outputs with the inputs of now, but the record is of the code on disk and those inputs,
+    so it is where the outputs came from. `pivot commit` records the run's code, not the lock's,
+    and the next run is cached."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_COPY_PIPELINE)
+        raw = root / "data" / "raw" / "input.txt"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("alpha")
+        assert runner.invoke(cli.cli, ["repro"]).exit_code == 0
+        (root / "pipeline.py").write_text(
+            _COPY_PIPELINE.replace("text.upper()", "text.upper().upper()")
+        )
+        pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
+        assert "1 ran, 0 cached" in pending.output, pending.output
+
+        result = runner.invoke(cli.cli, ["commit", "demo/copy"])
+
+        assert result.exit_code == 0, result.output
+        rerun = runner.invoke(cli.cli, ["repro"])
+        assert "0 ran, 1 cached" in rerun.output, rerun.output
+        assert (root / "data" / "demo" / "copy.txt").read_text() == "ALPHA"
+
+
+def test_commit_refuses_when_only_a_param_that_changes_no_output_differs_from_the_run(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """The lock records `note: ""`, the `--no-commit` run read `note: x` and wrote the same output,
+    and now `note: y`. The lock does not record these outputs with the params of now, so it vouches
+    for nothing: `pivot commit` refuses, naming the param, and the lock is unchanged."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_COPY_PIPELINE)
+        raw = root / "data" / "raw" / "input.txt"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("alpha")
+        assert runner.invoke(cli.cli, ["repro"]).exit_code == 0
+        params = root / "params.yaml"
+        params.write_text('demo/copy:\n  note: "x"\n')
+        pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
+        assert "1 ran, 0 cached" in pending.output, pending.output
+        params.write_text('demo/copy:\n  note: "y"\n')
+        lock_before = _helper_lock_bytes(root)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/copy"])
+
+        assert result.exit_code == 1, result.output
+        assert _helper_refusal("demo/copy", "params.note") in " ".join(result.output.split())
+        assert _helper_lock_bytes(root) == lock_before
+
+
 # =============================================================================
 # Unknown Stage Error
 # =============================================================================

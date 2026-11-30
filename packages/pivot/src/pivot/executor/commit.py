@@ -162,24 +162,22 @@ def _commit_stages(
             # A --no-commit run left a record of the code it ran on which inputs; it decides once
             # the outputs are hashed, so a stage with one is never skipped here. The run writes
             # its keys together and the reader drops a malformed key on its own, so a record
-            # without all four (one holding only another feature's key, or an older Pivot's run,
-            # which recorded no inputs) decides nothing.
+            # without the manifest and the output hashes (one holding only another feature's key)
+            # decides nothing. One with them but without the inputs (an older Pivot's run) is
+            # refused below while its outputs are on disk: they cannot be checked.
             run_record = stage_db.get_no_commit_record(stage_name)
             run_manifest: dict[str, str] | None = None
             run_outputs: dict[str, str] | None = None
-            run_deps = dict[str, str]()
-            run_params = dict[str, object]()
+            run_inputs: tuple[dict[str, str], dict[str, object]] | None = None
             if (
                 run_record is not None
                 and "code_manifest" in run_record
-                and "dep_hashes" in run_record
-                and "params" in run_record
                 and "output_hashes" in run_record
             ):
                 run_manifest = run_record["code_manifest"]
-                run_deps = run_record["dep_hashes"]
-                run_params = run_record["params"]
                 run_outputs = run_record["output_hashes"]
+                if "dep_hashes" in run_record and "params" in run_record:
+                    run_inputs = (run_record["dep_hashes"], run_record["params"])
             # The stage's own *.pvt files are the ones its lock or its nocommit: record lists.
             # Every other *.pvt in an output is a user's: the commit refuses before it would
             # claim one, so a later run cannot delete it as the stage's.
@@ -256,12 +254,14 @@ def _commit_stages(
 
             # The outputs on disk are the ones a --no-commit run wrote: they came from the inputs
             # it read, so a lock may record them only with those inputs. An input or param that
-            # changed since refuses the stage, before the unit, so nothing names these outputs.
-            # Unless the previous lock records these same outputs with the inputs of now: a run
-            # that skips the stage from its lock leaves an earlier run's record, so that record
-            # is stale (a param that changes no output, set and reverted). The lock then names
-            # where the outputs came from, so the stage commits with its code manifest and reads,
-            # which retires the record; running it again would only skip it again.
+            # changed since refuses the stage, before the unit, so nothing names these outputs,
+            # as does a record that holds no inputs to check. Unless the record is stale (its
+            # inputs or its code are not the ones on disk now; a run that skips the stage from its
+            # lock leaves an earlier run's record) and the previous lock records these same
+            # outputs with the inputs of now: the lock then certifies where the outputs came from,
+            # so the stage commits with its code manifest and reads, which retires the record;
+            # running it again would only skip it again. A record of the inputs and code on disk
+            # now is where the outputs came from, and is recorded as it is.
             output_content_hashes = {
                 types.identity_key(identity): (
                     hashed["record"]["hash"] if "listing" in hashed else hashed["hash"]
@@ -283,19 +283,36 @@ def _commit_stages(
                 run_record["reads"] if run_record is not None and "reads" in run_record else []
             )
             if writer_manifest is not None:
-                current_deps = {key: info["hash"] for key, info in dep_hashes.items()}
-                changed = [
-                    key
-                    for key in sorted(run_deps.keys() | current_deps.keys())
-                    if run_deps.get(key) != current_deps.get(key)
-                ]
-                changed += [
-                    f"params.{change['key']}"
-                    for change in skip.diff_params(run_params, current_params)
-                ]
-                if changed and previous_lock is not None and lock_records_these:
+                changed = list[str]()
+                if run_inputs is not None:
+                    run_deps, run_params = run_inputs
+                    current_deps = {key: info["hash"] for key, info in dep_hashes.items()}
+                    changed = [
+                        key
+                        for key in sorted(run_deps.keys() | current_deps.keys())
+                        if run_deps.get(key) != current_deps.get(key)
+                    ]
+                    changed += [
+                        f"params.{change['key']}"
+                        for change in skip.diff_params(run_params, current_params)
+                    ]
+                fresh = (
+                    run_inputs is not None
+                    and not changed
+                    and skip.strip_rerun_marks(writer_manifest) == fingerprint
+                )
+                if not fresh and previous_lock is not None and lock_records_these:
                     writer_manifest = previous_lock["code_manifest"]
                     writer_reads = previous_lock["reads"] if "reads" in previous_lock else []
+                elif run_inputs is None:
+                    logger.error(
+                        "Stage '%s': its --no-commit record holds no inputs (an older Pivot "
+                        + "wrote it), so its outputs cannot be checked against the inputs of now; "
+                        + "run it again — skipping",
+                        stage_name,
+                    )
+                    failed.append(stage_name)
+                    continue
                 elif changed:
                     logger.error(
                         "Stage '%s': inputs changed since the --no-commit run that wrote its "

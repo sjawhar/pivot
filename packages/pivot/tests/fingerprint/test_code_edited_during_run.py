@@ -1446,6 +1446,22 @@ def test_a_lock_a_later_run_writes_retires_the_no_commit_record(tmp_path: pathli
 _OUTPUT_ON_DISK = "<the output on disk>"
 
 
+_USE_PLAIN_PIPELINE = (
+    "import helpers\nfrom pivot import Pipeline, stage\n\n\n@stage\n"
+    + "def use_plain(seed: str) -> str:\n    return helpers.plain()\n\n\n"
+    + 'with Pipeline("p") as pipeline:\n    use_plain(pipeline.input("seed.txt"))\n'
+)
+
+
+def _helper_store_record(project: pathlib.Path, record: dict[str, object]) -> None:
+    """Store ``record`` as p/use_plain's `nocommit:` record, ``_OUTPUT_ON_DISK`` replaced by the
+    hash of its output on disk."""
+    output_hash = cache.hash_file(project / "data" / "p" / "use_plain.txt")[0]
+    stored = json.dumps(record).replace(json.dumps(_OUTPUT_ON_DISK), json.dumps(output_hash))
+    with state.StateDB(project / ".pivot") as db:
+        db.put_raw(b"nocommit:p/use_plain", stored.encode())
+
+
 @pytest.mark.parametrize(
     "record",
     [
@@ -1454,6 +1470,36 @@ _OUTPUT_ON_DISK = "<the output on disk>"
             {"code_manifest": {"func:helpers.plain": "0" * 16}, "output_hashes": 7},
             id="manifest-with-malformed-outputs",
         ),
+    ],
+)
+def test_commit_reads_a_no_commit_record_without_code_as_no_record(
+    tmp_path: pathlib.Path, record: dict[str, object]
+) -> None:
+    """A Pivot that keeps `.pvt` files in directory outputs leaves a `nocommit:` record with only
+    its own field (`pvt_members`), and the reader drops a malformed key on its own, which can leave
+    the run's manifest without its output hashes. Neither holds a run's code with the outputs it
+    wrote, so `pivot commit` acts as with no record: it leaves a current lock alone, and after an
+    edit records the outputs against the code on disk, which retires the record."""
+    project, _ = _project(tmp_path, _USE_PLAIN_PIPELINE)
+    _repro(project)
+    lock_before = _lock(project, "use_plain")
+    _helper_store_record(project, record)
+
+    unchanged = _run(project, "commit")
+
+    assert "Nothing to commit" in unchanged.stdout, unchanged.stdout
+    assert _lock(project, "use_plain") == lock_before
+    (project / "helpers.py").write_text(_HELPERS.replace("-v1", "-v2"))
+    edited = _run(project, "commit")
+    assert "Committed 1 stage(s)" in edited.stdout, edited.stdout
+    assert _lock(project, "use_plain") != lock_before
+    with state.StateDB(project / ".pivot", readonly=True) as db:
+        assert db.get_no_commit_record("p/use_plain") is None
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
         pytest.param(
             {
                 "code_manifest": {"func:helpers.plain": "0" * 16},
@@ -1479,39 +1525,35 @@ _OUTPUT_ON_DISK = "<the output on disk>"
         ),
     ],
 )
-def test_commit_reads_a_no_commit_record_without_code_as_no_record(
+def test_commit_refuses_a_no_commit_record_that_holds_no_inputs(
     tmp_path: pathlib.Path, record: dict[str, object]
 ) -> None:
-    """A Pivot that keeps `.pvt` files in directory outputs leaves a `nocommit:` record with only
-    its own field (`pvt_members`), the reader drops a malformed key on its own, which can leave
-    the run's manifest without its output hashes, and an older Pivot's run recorded no inputs
-    (here beside the hash of the output on disk, so the run's outputs match). None holds a run's
-    code with the inputs it read and the outputs it wrote, so `pivot commit` acts as with no
-    record: it leaves a current lock alone, and after an edit records the outputs against the code
-    on disk, which retires the record."""
-    pipeline = (
-        "import helpers\nfrom pivot import Pipeline, stage\n\n\n@stage\n"
-        + "def use_plain(seed: str) -> str:\n    return helpers.plain()\n\n\n"
-        + 'with Pipeline("p") as pipeline:\n    use_plain(pipeline.input("seed.txt"))\n'
-    )
-    project, _ = _project(tmp_path, pipeline)
+    """An older Pivot's `--no-commit` run recorded its code and outputs but not the inputs it read
+    (or the reader dropped a malformed one). The outputs on disk are that run's and no lock records
+    them, so `pivot commit` cannot tell whether they came from the inputs of now, nor drop the
+    run's code (and its rerun marks) for the code on disk: it refuses the stage, naming it, and
+    writes no lock."""
+    project, _ = _project(tmp_path, _USE_PLAIN_PIPELINE)
     _repro(project)
-    lock_before = _lock(project, "use_plain")
-    output_hash = cache.hash_file(project / "data" / "p" / "use_plain.txt")[0]
-    stored = json.dumps(record).replace(json.dumps(_OUTPUT_ON_DISK), json.dumps(output_hash))
-    with state.StateDB(project / ".pivot") as db:
-        db.put_raw(b"nocommit:p/use_plain", stored.encode())
+    (project / ".pivot" / "stages" / "p" / "use_plain.lock").unlink()
+    _helper_store_record(project, record)
 
-    unchanged = _run(project, "commit")
+    refused = subprocess.run(
+        [str(_PIVOT), "commit"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env={k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH")},
+    )
 
-    assert "Nothing to commit" in unchanged.stdout, unchanged.stdout
-    assert _lock(project, "use_plain") == lock_before
-    (project / "helpers.py").write_text(_HELPERS.replace("-v1", "-v2"))
-    edited = _run(project, "commit")
-    assert "Committed 1 stage(s)" in edited.stdout, edited.stdout
-    assert _lock(project, "use_plain") != lock_before
-    with state.StateDB(project / ".pivot", readonly=True) as db:
-        assert db.get_no_commit_record("p/use_plain") is None
+    printed = " ".join((refused.stdout + refused.stderr).split())
+    assert refused.returncode == 1, printed
+    assert (
+        "Stage 'p/use_plain': its --no-commit record holds no inputs (an older Pivot wrote it), "
+        + "so its outputs cannot be checked against the inputs of now; run it again — skipping"
+    ) in printed
+    assert not (project / ".pivot" / "stages" / "p" / "use_plain.lock").exists()
 
 
 _EXT_STAGE = (
