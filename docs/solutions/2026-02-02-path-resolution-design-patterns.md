@@ -113,8 +113,10 @@ Path validation has two distinct phases with different responsibilities:
 **What guards an output write:** nothing resolves the output path before the write; the write
 itself never follows a symlink left in its place. A file is built under a temporary name beside
 its target and renamed over it, which replaces a symlink instead of writing through it
-(`storage/cache.py`, `_checkout_from_cache`). A directory output's old content, a symlink
-included, is removed before the worker creates the directories on the way to each file
+(`storage/cache.py`, `_checkout_from_cache`). A stage writes each output beside its path first, in
+a fresh staging entry, so the worker creates the directories on the way to each file of a
+directory output inside that entry, never in the old output; the old output, a symlink included,
+is removed before the staged one is renamed into its place
 (`tests/test_directory_out_integration.py`,
 `test_rerun_writes_inside_the_output_directory_through_no_symlink_left_there`). A manifest
 member whose relative path leaves its directory is refused when the directory is restored.

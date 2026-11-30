@@ -355,9 +355,9 @@ class WorkspaceStore:
         claims: ownership.StageClaims | None = None,
         returned: ownership.StageMembers | None = None,
     ) -> None:
-        """Run the forced-restore refusal after an output is prepared and before its writer
-        writes, so a user file that landed in that window is named instead of becoming a loader
-        error."""
+        """Run the forced-restore refusal after an output is prepared and before the stage's
+        new output, written beside it, is renamed into place, so a user file that landed in that
+        window is named instead of being replaced."""
         target = self._write_target(ref, claims, returned)
         refusal = ownership.forced_restore_refusal(self._project_root, [target])
         if refusal is not None:
@@ -371,8 +371,8 @@ class WorkspaceStore:
         *,
         state_dir: pathlib.Path | None = None,
     ) -> pathlib.Path:
-        """Clear the output's path for the stage to write, refusing first if that would remove
-        a user's file (``refuse_output_replacements``).
+        """Clear the output's path for the stage's new output, refusing first if that would
+        remove a user's file (``refuse_output_replacements``).
 
         The old output is checked again just before it is removed (``cache.remove_output_checked``,
         ``ownership.swap_refusal``): a directory renamed aside, so a user's file copied into it

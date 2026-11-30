@@ -543,16 +543,19 @@ After a stage returns, Pivot:
 1. Checks that a `TypedDict` return value contains every declared key, and
    checks every output's value (a directory output's keys, and that a returned
    `pathlib.Path` lies outside the project) before writing any of them
-2. Replaces each previous output with the new value, written by its writer to
-   the path above, creating directories
-3. Hashes each file and copies it into `<state dir>/cache/` (except metrics)
-4. Records the hashes in the stage's lock file under `<state dir>/stages/`
+2. Writes each output with its writer to a hidden path beside its own
+   (`.pivot-staged.<name>`), creating directories, and checks that the writer
+   created it (each file of a directory output)
+3. Once every output is written, replaces each previous output with its new one
+4. Hashes each file and copies it into `<state dir>/cache/` (except metrics)
+5. Records the hashes in the stage's lock file under `<state dir>/stages/`
 
-The previous output stays on disk while the stage runs, so a stage that reads
-its own output path sees the last run's file. Read a previous output through
-`pipeline.previous()` on an `incremental` output instead. If a check in step 1
-fails, the stage fails and the previous outputs, cache and lock stay as they
-were.
+The previous output stays on disk while the stage runs and while its new
+outputs are written, so a stage that reads its own output path sees the last
+run's file. Read a previous output through `pipeline.previous()` on an
+`incremental` output instead. If a check in step 1 or a writer in step 2 fails
+(a value its format cannot encode, a returned path that does not exist), the
+stage fails and the previous outputs, cache and lock stay as they were.
 
 ---
 

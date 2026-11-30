@@ -2179,7 +2179,7 @@ def _check_output_value(
 ) -> Any:
     """Refuse an output value that cannot be written, before anything of the stage is written.
 
-    Returns what ``_write_output_with_store`` writes: the value, or for a directory output its
+    Returns what ``_write_staged`` writes: the value, or for a directory output its
     checked ``(path inside the directory, value)`` pairs.
     """
     if ref.tag is types.ArtifactTag.DIRECTORY:
@@ -2217,23 +2217,22 @@ def _output_entries(
 def _brought_pvt_files(
     ref: types.ArtifactRef, path: pathlib.Path, value: Any
 ) -> list[pathlib.Path]:
-    """The ``*.pvt`` files writing ``value`` at ``path`` puts there: ``path`` itself when it is a
-    ``*.pvt`` name, and each one inside a directory a ``PathOnly`` value moves there."""
-    if path.name.endswith(".pvt"):
-        return [path]
+    """The ``*.pvt`` files writing ``value`` at ``path`` puts there: each one inside a directory
+    a ``PathOnly`` value moves there, whatever that directory's own name, else ``path`` itself
+    when it is a ``*.pvt`` name."""
     if (
-        not isinstance(ref.format, loaders.PathOnly)
-        or not isinstance(value, pathlib.Path)
-        or value.is_symlink()
-        or not value.is_dir()
+        isinstance(ref.format, loaders.PathOnly)
+        and isinstance(value, pathlib.Path)
+        and not value.is_symlink()
+        and value.is_dir()
     ):
-        return []
-    return [
-        path / pathlib.Path(dirpath, name).relative_to(value)
-        for dirpath, _dirnames, filenames in os.walk(value)
-        for name in filenames
-        if name.endswith(".pvt")
-    ]
+        return [
+            path / pathlib.Path(dirpath, name).relative_to(value)
+            for dirpath, _dirnames, filenames in os.walk(value)
+            for name in filenames
+            if name.endswith(".pvt")
+        ]
+    return [path] if path.name.endswith(".pvt") else []
 
 
 def _write_outputs_with_store(
@@ -2244,13 +2243,17 @@ def _write_outputs_with_store(
     claims: ownership.StageClaims | None = None,
     state_dir: pathlib.Path | None = None,
 ) -> WrittenOutputs:
-    """Write a stage's outputs once every one of them has passed its checks.
+    """Write a stage's outputs so that a failure changes none of them.
 
     A refused value (a directory output's key, a PathOnly path inside the project) fails the
-    stage before any output is prepared, so the previous run's outputs stay as they were.
-    ``claims`` (the stage's, for a workspace store) decide which ``*.pvt`` files already in an
-    output are the stage's, and record each one this run writes before it lands there.
-    ``state_dir`` holds the restore locks under which each old output is removed.
+    stage before anything is written. Every output is then written beside its path and checked
+    there (``_staging_path``, ``_write_staged``), and the ``*.pvt`` files they hold are recorded
+    as the stage's (``_record_staged_members``). Only then does each staged output replace the
+    previous one (``_place_output``), so a writer that raises or writes nothing leaves every
+    output as the last run left it; what was staged is removed. ``claims`` (the stage's, for a
+    workspace store) decide which ``*.pvt`` files already in an output are the stage's, and
+    record each one this run writes before it lands there. ``state_dir`` holds the restore locks
+    under which each old output is removed.
     """
     checked = {
         ref: _check_output_value(ref, value, project_root, dependency_paths)
@@ -2270,36 +2273,82 @@ def _write_outputs_with_store(
             if brought:
                 returned[ref] = {pvt: frozenset[str]() for pvt in brought}
         # Check all workspace outputs first, so an ownership refusal changes none of the stage's
-        # previous outputs. Each output is prepared immediately before its writer runs, preserving
-        # sibling outputs if that writer raises. prepare_output checks the output it clears, so a
-        # single output needs no check before it: nothing happens between the two.
-        if len(checked) > 1:
+        # previous outputs (they are replaced one after another once all are staged) and staging
+        # creates no directory on the way to an output that the check refuses. prepare_output
+        # checks the output it clears, so one output whose directory exists needs no check here:
+        # staging adds only its own entry beside it, removed again when prepare_output refuses.
+        if len(checked) > 1 or any(
+            not store.resolve_display_path(ref).parent.is_dir() for ref in checked
+        ):
             store.refuse_output_replacements(checked, claims, returned)
+    staged = dict[types.ArtifactRef, pathlib.Path]()
     paths = dict[types.ArtifactRef, pathlib.Path]()
     written = dict[types.ArtifactRef, ownership.StageMembers]()
-    for ref, value in checked.items():
-        paths[ref], members = _write_output_with_store(
-            ref, value, store, claims, returned.get(ref), state_dir
-        )
-        if members:
-            written[ref] = members
+    try:
+        for ref, value in checked.items():
+            staged[ref], output_path = _staging_path(ref, store, state_dir)
+            _write_staged(ref, value, staged[ref], output_path)
+        recorder = claims["recorder"] if claims is not None else None
+        if recorder is not None and isinstance(store, store_mod.WorkspaceStore):
+            written = _record_staged_members(staged, returned, store, recorder)
+        for ref in checked:
+            paths[ref] = _place_output(
+                ref, staged[ref], store, claims, returned.get(ref), state_dir
+            )
+            del staged[ref]
+    finally:
+        # A staged output Pivot cannot remove is named; the stage fails with its own error
+        for ref, staged_path in staged.items():
+            try:
+                cache.remove_output(staged_path)
+            except OSError as error:
+                logger.warning(
+                    "Could not remove %s, written for stage '%s' before it failed: %s",
+                    staged_path,
+                    ref.identity.producer,
+                    error,
+                )
     return WrittenOutputs(paths=paths, pvt_members=written)
 
 
-def _write_output_with_store(
-    ref: types.ArtifactRef,
-    value: Any,
-    store: store_mod.Store,
-    claims: ownership.StageClaims | None = None,
-    returned: ownership.StageMembers | None = None,
-    state_dir: pathlib.Path | None = None,
-) -> tuple[pathlib.Path, ownership.StageMembers]:
-    """Write one output; return its path and the ``*.pvt`` files written in it, with content."""
+def _staging_path(
+    ref: types.ArtifactRef, store: store_mod.Store, state_dir: pathlib.Path | None
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Where the stage's new value of ``ref`` is written before it replaces the output, and the
+    output's path.
+
+    In the workspace, an unused name beside the output, never inside it: what a killed run
+    leaves there is no file of the output, so it never blocks the next write or restore of it.
+    The name ends with the output's own name, so a writer that takes the format from the
+    extension (a matplotlib figure) writes that format there, and it is in the output's
+    directory, on the output's filesystem, so the rename into place is atomic.
+    A directory output's staging directory is created here, empty. Any other store's
+    ``prepare_output`` gives a fresh path that replaces nothing, so the value is written there.
+    """
+    if not isinstance(store, store_mod.WorkspaceStore):
+        with stage_io.PIVOT_IO:
+            output_path = store.prepare_output(ref, state_dir=state_dir)
+        return output_path, output_path
+    output_path = store.resolve_display_path(ref)
+    candidate = output_path.with_name(f".pivot-staged.{output_path.name}")
+    count = 0
+    while candidate.exists() or candidate.is_symlink():
+        count += 1
+        candidate = output_path.with_name(f".pivot-staged-{count}.{output_path.name}")
     with stage_io.PIVOT_IO:
-        output_path = store.prepare_output(ref, claims, returned, state_dir=state_dir)
-    if isinstance(store, store_mod.WorkspaceStore):
-        store.refuse_output_replacement_at_write(ref, claims, returned)
-    writer = cast("Any", ref.format)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        if ref.tag is types.ArtifactTag.DIRECTORY:
+            candidate.mkdir()
+    return candidate, output_path
+
+
+def _write_staged(
+    ref: types.ArtifactRef, value: Any, staged_path: pathlib.Path, output_path: pathlib.Path
+) -> None:
+    """Write ``ref``'s checked value at ``staged_path`` with its writer, and fail, naming its
+    place under ``output_path``, at the first path the writer created nothing at: the output, or
+    a directory output's member."""
+    writer = cast("loaders.Writer[Any]", ref.format)
 
     output_label = (
         f"its {type(writer).__name__} output"
@@ -2339,86 +2388,68 @@ def _write_output_with_store(
                     source=caught_warning.source,
                 )
 
-    # A directory output was just created empty and no key lies inside another key's path, so
-    # every directory on the way to a file is one created here, never a returned path
-    recorder = claims["recorder"] if claims is not None else None
-    recorded_entries = list[tuple[pathlib.Path, Any]]()
-    for path, item_value in _output_entries(ref, value, output_path):
-        if recorder is not None and _brought_pvt_files(ref, path, item_value):
-            recorded_entries.append((path, item_value))
-            continue
+    # A directory output's staging directory was just created empty and no key lies inside
+    # another key's path, so every directory on the way to a file is one created here, never a
+    # returned path
+    for path, item_value in _output_entries(ref, value, staged_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         save_output(item_value, path)
-    if recorder is None or not recorded_entries:
-        return output_path, {}
-    return output_path, _save_recorded(output_path, recorded_entries, save_output, recorder)
+        if not path.exists():
+            missing = output_path / path.relative_to(staged_path)
+            raise exceptions.OutputMissingError(f"Stage did not produce output: {missing}")
 
 
-def _save_recorded(
-    output_path: pathlib.Path,
-    entries: list[tuple[pathlib.Path, Any]],
-    save_output: Callable[[Any, pathlib.Path], None],
+def _record_staged_members(
+    staged: Mapping[types.ArtifactRef, pathlib.Path],
+    returned: Mapping[types.ArtifactRef, ownership.StageMembers],
+    store: store_mod.WorkspaceStore,
     recorder: ownership.MemberRecorder,
-) -> ownership.StageMembers:
-    """Write entries that bring ``*.pvt`` files into the output at ``output_path``: each under a
-    name beside the output (``_staging_path``), then record the ``*.pvt`` files they hold as the
-    stage's, then move each into place. A crash leaves at worst a record without a file in the
-    output, and a staged copy beside it that no check of the output walks. Returns those files,
-    each with its recorded content."""
-    staged = dict[pathlib.Path, pathlib.Path]()
-    try:
-        for path, item_value in entries:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            staged[path] = _staging_path(output_path, staged.values())
-            save_output(item_value, staged[path])
-        recorded = {
+) -> dict[types.ArtifactRef, ownership.StageMembers]:
+    """Record the ``*.pvt`` files the staged outputs bring (``returned``) as the stage's, with
+    the content each staged copy holds, before any of them is at its path in an output; return
+    them by output. A crash leaves at worst a record without a file in the output, and a staged
+    copy beside it that no check of the output walks."""
+    contents = dict[pathlib.Path, str]()
+    written = dict[types.ArtifactRef, ownership.StageMembers]()
+    for ref, members in returned.items():
+        output_path = ownership.normalized(store.resolve_display_path(ref))
+        held = {
             pvt: cache.hash_file(source)[0]
-            for path, staged_path in staged.items()
-            for pvt, source in _staged_pvt_files(path, staged_path)
+            for pvt in members
+            if (source := staged[ref] / pvt.relative_to(output_path)).is_file()
         }
-        recorder(recorded)
-        for path, staged_path in staged.items():
-            staged_path.replace(path)
-        staged.clear()
-    finally:
-        for staged_path in staged.values():
-            cache.remove_output(staged_path)
-    return {ownership.normalized(pvt): frozenset([content]) for pvt, content in recorded.items()}
+        if held:
+            contents.update(held)
+            written[ref] = {pvt: frozenset([content]) for pvt, content in held.items()}
+    if contents:
+        recorder(contents)
+    return written
 
 
-def _staged_pvt_files(
-    path: pathlib.Path, staged_path: pathlib.Path
-) -> list[tuple[pathlib.Path, pathlib.Path]]:
-    """Each ``*.pvt`` file ``staged_path`` holds, as (its path once moved to ``path``, where it
-    is now)."""
-    if staged_path.is_dir() and not staged_path.is_symlink():
-        found = list[tuple[pathlib.Path, pathlib.Path]]()
-        for dirpath, _dirnames, filenames in os.walk(staged_path):
-            for name in filenames:
-                source = pathlib.Path(dirpath, name)
-                if name.endswith(".pvt") and source.is_file():
-                    found.append((path / source.relative_to(staged_path), source))
-        return found
-    if path.name.endswith(".pvt") and staged_path.is_file():
-        return [(path, staged_path)]
-    return []
-
-
-def _staging_path(
-    output_path: pathlib.Path, taken: collections_abc.Collection[pathlib.Path]
+def _place_output(
+    ref: types.ArtifactRef,
+    staged_path: pathlib.Path,
+    store: store_mod.Store,
+    claims: ownership.StageClaims | None,
+    returned: ownership.StageMembers | None,
+    state_dir: pathlib.Path | None,
 ) -> pathlib.Path:
-    """An unused name beside ``output_path``, not in ``taken`` and not a ``*.pvt`` name.
+    """Replace ``ref``'s previous output with the one staged at ``staged_path``; return the
+    output's path.
 
-    Beside the output, never inside it: what a killed run leaves there is no file of the output,
-    so it never blocks the next write or restore of it. The rename into place stays atomic: the
-    name is in the output's parent directory, on the output's filesystem.
+    ``prepare_output`` checks the previous output and removes it, the at-write refusal
+    (``WorkspaceStore.refuse_output_replacement_at_write``) names a user's file that landed at
+    the path since, and the rename puts the staged output in its place. Another store's staged
+    path is its output already.
     """
-    candidate = output_path.with_name(f".{output_path.name}.pivot-staged")
-    count = 0
-    while candidate in taken or candidate.exists() or candidate.is_symlink():
-        count += 1
-        candidate = output_path.with_name(f".{output_path.name}.pivot-staged-{count}")
-    return candidate
+    if not isinstance(store, store_mod.WorkspaceStore):
+        return staged_path
+    with stage_io.PIVOT_IO:
+        output_path = store.prepare_output(ref, claims, returned, state_dir=state_dir)
+    store.refuse_output_replacement_at_write(ref, claims, returned)
+    with stage_io.PIVOT_IO:
+        staged_path.replace(output_path)
+    return output_path
 
 
 def _reconstruct_list_kwargs(

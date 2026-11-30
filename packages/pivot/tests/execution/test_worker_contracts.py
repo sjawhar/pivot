@@ -1514,16 +1514,6 @@ def test_output_the_writer_never_created_fails_the_stage(
     )
 
 
-@dataclasses.dataclass(frozen=True)
-class _WriterRaises(loaders.Writer[object]):
-    """A writer whose exception must not clear later sibling outputs."""
-
-    @override
-    def save(self, data: object, path: pathlib.Path) -> None:
-        _ = data, path
-        raise RuntimeError("writer failed")
-
-
 def test_unreadable_state_database_fails_the_stage_without_a_run_cache_key(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
@@ -2226,8 +2216,9 @@ def test_single_output_write_refuses_before_removing_it(tmp_path: pathlib.Path) 
     """A stage with one output is refused at that output, which only ``prepare_output`` checks.
 
     A stage that writes several outputs is checked over all of them first, so a refusal changes
-    none of them; one output needs that pass no more than the check ``prepare_output`` makes
-    just before it clears the output, since nothing happens between the two.
+    none of them. One output whose directory exists needs no such pass: staging adds only its own
+    entry beside the output, which goes again when ``prepare_output`` refuses, before the output
+    is cleared.
     """
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
     tree = _ref(
@@ -2248,23 +2239,250 @@ def test_single_output_write_refuses_before_removing_it(tmp_path: pathlib.Path) 
     assert pvt_path.exists()
     assert (output_path / "previous.txt").read_text() == "previous run"
     assert not (output_path / "generated.txt").exists()
+    assert sorted(path.name for path in output_path.parent.iterdir()) == [output_path.name]
 
 
-def test_writer_failure_keeps_later_sibling_output_unchanged(tmp_path: pathlib.Path) -> None:
-    """A writer exception must not clear a sibling output before that sibling's writer runs."""
+def test_single_output_refused_before_its_directory_is_created(tmp_path: pathlib.Path) -> None:
+    """A tracked file where a single output's directory belongs fails the stage, naming its
+    sidecar, before staging creates any directory on the way to the output."""
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
-    failing = _ref(_STAGE, "failing", loader=_WriterRaises())
-    later = _ref(_STAGE, "later")
-    later_path = store.resolve_display_path(later)
-    later_path.parent.mkdir(parents=True, exist_ok=True)
-    later_path.write_text("previous sibling output")
+    ref = _ref(_STAGE)
+    output_path = store.resolve_display_path(ref)
+    tracked = output_path.parent
+    pvt_path = _helper_track_in_place(tracked, "user input")
+    before = _helper_files_under(tmp_path)
 
-    with pytest.raises(RuntimeError, match="writer failed"):
+    with pytest.raises(exceptions.OutputOwnershipError, match=r"skip\.pvt"):
+        worker._write_outputs_with_store({ref: "new run"}, store, tmp_path)
+
+    assert tracked.read_text() == "user input"
+    assert pvt_path.exists()
+    assert _helper_files_under(tmp_path) == before
+
+
+def _helper_files_under(root: pathlib.Path) -> dict[str, bytes | None]:
+    """Every entry under ``root`` by relative path: a file's bytes, None for a directory."""
+    return {
+        str(path.relative_to(root)): None if path.is_dir() else path.read_bytes()
+        for path in sorted(root.rglob("*"))
+    }
+
+
+@pytest.mark.parametrize("failing", ["first", "tree", "last"])
+def test_writer_failure_leaves_every_output_as_the_last_run_left_it(
+    tmp_path: pathlib.Path, failing: str
+) -> None:
+    """A writer that fails part way (a value JSON cannot encode) changes no output of the stage:
+    not the ones written before it, not its own and not the ones after it, a directory output's
+    other members included. No staged copy is left beside them."""
+    store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
+    json_loader = loaders.JSON[object]()
+    refs = {
+        "first": _ref(_STAGE, "first", loader=json_loader),
+        "tree": _ref(_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=json_loader),
+        "last": _ref(_STAGE, "last", loader=json_loader),
+    }
+    tree = store.resolve_display_path(refs["tree"])
+    tree.mkdir(parents=True)
+    for name in ("a", "b"):
+        (tree / f"{name}.json").write_text(f'"previous {name}"')
+    for key in ("first", "last"):
+        store.resolve_display_path(refs[key]).write_text(f'"previous {key}"')
+    before = _helper_files_under(tree.parent)
+    unencodable = {1, 2}
+    values: dict[str, object] = {
+        "first": unencodable if failing == "first" else "new first",
+        "tree": {"a.json": "new a", "b.json": unencodable if failing == "tree" else "new b"},
+        "last": unencodable if failing == "last" else "new last",
+    }
+
+    with pytest.raises(TypeError, match="not JSON serializable"):
         worker._write_outputs_with_store(
-            {failing: "new failing output", later: "new later output"}, store, tmp_path
+            {refs[key]: value for key, value in values.items()}, store, tmp_path
         )
 
-    assert later_path.read_text() == "previous sibling output"
+    assert _helper_files_under(tree.parent) == before
+
+
+def test_writer_that_writes_nothing_leaves_the_previous_output(tmp_path: pathlib.Path) -> None:
+    """An output its writer never created fails the stage, naming the output, before the
+    previous output is removed."""
+    store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
+    ref = _ref(_STAGE, loader=_WritesNothing())
+    output_path = store.resolve_display_path(ref)
+    output_path.parent.mkdir(parents=True)
+    output_path.write_text("previous run")
+
+    with pytest.raises(exceptions.OutputMissingError) as exc_info:
+        worker._write_outputs_with_store({ref: "new run"}, store, tmp_path)
+
+    assert str(exc_info.value) == f"Stage did not produce output: {output_path}"
+    assert sorted(path.name for path in output_path.parent.iterdir()) == [output_path.name]
+    assert output_path.read_text() == "previous run"
+
+
+def test_directory_member_its_writer_never_created_leaves_the_previous_output(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A directory output's member its writer never created fails the stage, naming the member
+    at its path in the output, before the previous output is removed."""
+    store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
+    tree = _ref(_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=_WritesNothing())
+    output_path = store.resolve_display_path(tree)
+    output_path.mkdir(parents=True)
+    (output_path / "a.txt").write_text("previous run")
+    before = _helper_files_under(output_path.parent)
+
+    with pytest.raises(exceptions.OutputMissingError) as exc_info:
+        worker._write_outputs_with_store({tree: {"sub/a.txt": "new run"}}, store, tmp_path)
+
+    assert str(exc_info.value) == f"Stage did not produce output: {output_path / 'sub' / 'a.txt'}"
+    assert _helper_files_under(output_path.parent) == before
+
+
+def test_later_writer_that_writes_nothing_leaves_every_output(tmp_path: pathlib.Path) -> None:
+    """The check that each writer created its output runs before any output is replaced: a later
+    sibling that writes nothing leaves the earlier output as the last run left it too."""
+    store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
+    first = _ref(_STAGE, "first")
+    second = _ref(_STAGE, "second", loader=_WritesNothing())
+    first_path = store.resolve_display_path(first)
+    first_path.parent.mkdir(parents=True)
+    first_path.write_text("previous first")
+    store.resolve_display_path(second).write_text("previous second")
+    before = _helper_files_under(first_path.parent)
+
+    with pytest.raises(exceptions.OutputMissingError):
+        worker._write_outputs_with_store(
+            {first: "new first", second: "new second"}, store, tmp_path
+        )
+
+    assert _helper_files_under(first_path.parent) == before
+
+
+def test_staged_output_keeps_the_extension_its_writer_reads_the_format_from(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A plot is written beside its path under a name that ends with the output's own name, so
+    matplotlib, which takes the format from the extension, writes a PNG there."""
+    import matplotlib.pyplot as plt
+
+    store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
+    ref = _ref(
+        _STAGE,
+        "chart",
+        tag=types.ArtifactTag.PLOT,
+        loader=cast("loaders.Writer[object]", loaders.MatplotlibFigure()),
+    )
+    fig, ax = plt.subplots()
+    ax.plot([1, 2], [1, 2])
+
+    written = worker._write_outputs_with_store({ref: fig}, store, tmp_path)
+
+    path = written["paths"][ref]
+    assert path.name == "chart.png"
+    assert path.read_bytes().startswith(b"\x89PNG")
+
+
+def test_tracked_file_that_lands_after_the_old_output_is_removed_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tracked file and sidecar moved to the output's path after its old output is removed,
+    before the staged output is renamed there, fail the stage, naming the sidecar, and stay; the
+    rename never replaces them."""
+    store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
+    ref = _ref(_STAGE, "out")
+    output_path = store.resolve_display_path(ref)
+    output_path.parent.mkdir(parents=True)
+    output_path.write_text("previous run")
+    prepare_output = store_mod.WorkspaceStore.prepare_output
+
+    def prepare_then_land(
+        self: store_mod.WorkspaceStore,
+        ref: types.ArtifactRef,
+        claims: ownership.StageClaims | None = None,
+        returned: ownership.StageMembers | None = None,
+        *,
+        state_dir: pathlib.Path | None = None,
+    ) -> pathlib.Path:
+        path = prepare_output(self, ref, claims, returned, state_dir=state_dir)
+        _ = _helper_track_in_place(path, "user input")
+        return path
+
+    monkeypatch.setattr(store_mod.WorkspaceStore, "prepare_output", prepare_then_land)
+
+    with pytest.raises(exceptions.OutputOwnershipError, match=r"out\.txt\.pvt"):
+        worker._write_outputs_with_store({ref: "new run"}, store, tmp_path)
+
+    assert output_path.read_text() == "user input"
+    assert sorted(path.name for path in output_path.parent.iterdir()) == [
+        "out.txt",
+        "out.txt.pvt",
+    ]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root removes a directory it cannot read")
+def test_staged_output_pivot_cannot_remove_never_hides_the_writer_error(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When a sibling's writer fails and a staged output cannot be removed (a returned directory
+    holding one Pivot cannot read), the writer's error is the stage's error, every other staged
+    output is still removed, and a warning names the one left."""
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
+    model = _ref(_STAGE, "model", loader=loaders.PathOnly())
+    metrics = _ref(_STAGE, "metrics", loader=loaders.JSON[object]())
+    last = _ref(_STAGE, "last")
+    returned = tmp_path / "scratch" / "model"
+    (returned / "locked").mkdir(parents=True)
+    (returned / "locked" / "weights.bin").write_text("weights")
+    (returned / "locked").chmod(0)
+
+    with (
+        caplog.at_level(logging.WARNING, logger=worker.logger.name),
+        pytest.raises(TypeError, match="not JSON serializable"),
+    ):
+        worker._write_outputs_with_store(
+            {model: returned, last: "last", metrics: {1, 2}}, store, project_root
+        )
+
+    staged_model = f".pivot-staged.{store.resolve_display_path(model).name}"
+    output_dir = store.resolve_display_path(model).parent
+    assert sorted(path.name for path in output_dir.iterdir()) == [staged_model]
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    assert staged_model in caplog.records[0].getMessage()
+
+
+def test_pvt_files_inside_a_returned_directory_named_like_a_pvt_are_recorded(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A directory output's `PathOnly` member is a directory whose own name ends with `.pvt`:
+    each `*.pvt` file inside it is recorded as the stage's, as one inside any other returned
+    directory is, so the commit does not refuse it as a user's sidecar."""
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
+    tree = _ref(_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=loaders.PathOnly())
+    output_path = store.resolve_display_path(tree)
+    bundle = tmp_path / "scratch" / "bundle.pvt"
+    (bundle / "inner").mkdir(parents=True)
+    (bundle / "inner" / "notes.pvt").write_text("path: other\nhash: 0123456789abcdef\nsize: 1\n")
+    recorded = list[dict[pathlib.Path, str]]()
+
+    written = worker._write_outputs_with_store(
+        {tree: {"bundle.pvt": bundle}},
+        store,
+        project_root,
+        claims=ownership.StageClaims(
+            locked={}, no_commit={}, recorder=lambda m: recorded.append(dict(m)), cache_dir=None
+        ),
+    )
+
+    notes = ownership.normalized(output_path / "bundle.pvt" / "inner" / "notes.pvt")
+    content = cache.hash_file(notes)[0]
+    assert recorded == [{notes: content}]
+    assert written["pvt_members"] == {tree: {notes: frozenset([content])}}
 
 
 def _pvt_member_tree() -> types.ArtifactRef:
@@ -2279,16 +2497,17 @@ def _pvt_member_tree() -> types.ArtifactRef:
 def test_output_write_records_a_pvt_member_before_the_file_exists(tmp_path: pathlib.Path) -> None:
     """A directory output's `*.pvt` member is recorded as the stage's, with the content it will
     hold, before it appears at its path: a crash at any point leaves at worst a record without a
-    file. The output's other members are already written then."""
+    file. The whole output is staged beside its path then, and nothing of it is at that path."""
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
     tree = _pvt_member_tree()
     output_path = store.resolve_display_path(tree)
     notes = output_path / "notes.pvt"
+    staged = output_path.with_name(f".pivot-staged.{output_path.name}")
     recorded = list[dict[pathlib.Path, str]]()
 
     def record(members: Mapping[pathlib.Path, str]) -> None:
-        assert not notes.exists()
-        assert (output_path / "value.txt").read_text() == "v"
+        assert not output_path.exists()
+        assert sorted(path.name for path in staged.iterdir()) == ["notes.pvt", "value.txt"]
         recorded.append(dict(members))
 
     written = worker._write_outputs_with_store(
@@ -2322,8 +2541,10 @@ def test_output_write_stages_a_pvt_member_beside_the_output_never_in_it(
 
     def record(members: Mapping[pathlib.Path, str]) -> None:
         assert list(members) == [ownership.normalized(output_path / "docs.d" / "notes.pvt")]
-        assert not list(output_path.rglob("*pivot-staged*"))
-        staged_at_record.append(sorted(output_path.parent.glob(f".{output_path.name}.pivot-*")))
+        assert not output_path.exists()
+        staged_at_record.append(
+            sorted(output_path.parent.glob(f".pivot-staged*{output_path.name}"))
+        )
 
     _ = worker._write_outputs_with_store(
         {tree: {"docs.d": docs}},
@@ -2333,7 +2554,7 @@ def test_output_write_stages_a_pvt_member_beside_the_output_never_in_it(
     )
 
     (staged,) = staged_at_record
-    assert [path.name for path in staged] == [f".{output_path.name}.pivot-staged"]
+    assert [path.name for path in staged] == [f".pivot-staged.{output_path.name}"]
     assert (output_path / "docs.d" / "notes.pvt").read_text() == "stage notes"
     assert not staged[0].exists()
 
@@ -2365,11 +2586,13 @@ def test_output_write_that_cannot_record_a_pvt_member_leaves_no_member(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, failure: Exception, reason: str
 ) -> None:
     """Recording a `*.pvt` member is not best-effort: when the StateDB write fails, the write
-    raises a Pivot error naming the stage and the reason, the member never appears at its path
-    and no staged copy is left in the output."""
+    raises a Pivot error naming the stage and the reason, the member never appears at its path,
+    the previous output stays as it was and no staged copy is left beside it."""
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
     tree = _pvt_member_tree()
     output_path = store.resolve_display_path(tree)
+    output_path.mkdir(parents=True)
+    (output_path / "previous.txt").write_text("previous run")
     _refuse_record(monkeypatch, failure)
 
     with pytest.raises(exceptions.MemberRecordError) as exc_info:
@@ -2389,7 +2612,40 @@ def test_output_write_that_cannot_record_a_pvt_member_leaves_no_member(
 
     assert f"Stage '{_STAGE}'" in str(exc_info.value)
     assert reason in str(exc_info.value)
-    assert sorted(path.name for path in output_path.iterdir()) == ["value.txt"]
+    assert sorted(path.name for path in output_path.parent.iterdir()) == [output_path.name]
+    assert sorted(path.name for path in output_path.iterdir()) == ["previous.txt"]
+
+
+def test_member_record_failure_on_a_later_output_leaves_an_earlier_one(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The `*.pvt` members of every output are recorded before any output is replaced: a record
+    failure for a later directory output leaves an earlier sibling as the last run left it."""
+    store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
+    first = _ref(_STAGE, "first")
+    tree = _pvt_member_tree()
+    first_path = store.resolve_display_path(first)
+    first_path.parent.mkdir(parents=True)
+    first_path.write_text("previous first")
+    before = _helper_files_under(first_path.parent)
+    _refuse_record(monkeypatch, state.DatabaseFullError("State database is full"))
+
+    with pytest.raises(exceptions.MemberRecordError):
+        worker._write_outputs_with_store(
+            {first: "new first", tree: {"notes.pvt": "stage notes", "value.txt": "v"}},
+            store,
+            tmp_path,
+            claims=ownership.StageClaims(
+                locked={},
+                no_commit={},
+                cache_dir=None,
+                recorder=functools.partial(
+                    ownership.record_members, tmp_path, tmp_path / ".pivot", _STAGE
+                ),
+            ),
+        )
+
+    assert _helper_files_under(first_path.parent) == before
 
 
 def _returns_pvt_member() -> dict[str, str]:
@@ -2408,7 +2664,7 @@ def test_stage_fails_when_its_pvt_member_cannot_be_recorded(
     no_commit: bool,
 ) -> None:
     """A stage whose `*.pvt` member cannot be recorded as its own fails, naming the stage and the
-    reason, and leaves no member and no staged copy in its output."""
+    reason, and writes nothing at its output's path and leaves no staged copy beside it."""
     tree = _ref(
         _STAGE,
         tag=types.ArtifactTag.DIRECTORY,
@@ -2429,7 +2685,8 @@ def test_stage_fails_when_its_pvt_member_cannot_be_recorded(
     assert f"Stage '{_STAGE}'" in result["reason"]
     assert reason in result["reason"]
     output_path = store_mod.WorkspaceStore(project, "skip", {}).resolve_display_path(tree)
-    assert sorted(path.name for path in output_path.iterdir()) == ["value.txt"]
+    assert not output_path.exists()
+    assert not list(output_path.parent.glob(".pivot-staged*"))
 
 
 # =============================================================================

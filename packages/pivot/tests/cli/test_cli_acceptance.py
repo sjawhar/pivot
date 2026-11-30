@@ -3374,12 +3374,17 @@ with Pipeline("r") as pipeline:
 
 
 def _helper_snapshot(root: pathlib.Path) -> dict[str, bytes]:
-    """Every file under the outputs, the cache and the locks, by path.
+    """Every file under the outputs (metrics included), the cache and the locks, by path.
 
     The cache's project register (``cache/projects/``) is pivot's own note that this project
     uses the cache, written by any command that resolves it, so it is not output state.
     """
-    tops = [root / "data", root / ".pivot" / "cache", root / ".pivot" / "stages"]
+    tops = [
+        root / "data",
+        root / "metrics",
+        root / ".pivot" / "cache",
+        root / ".pivot" / "stages",
+    ]
     register = root / ".pivot" / "cache" / naming.REGISTER_DIR
     return {
         str(path.relative_to(root)): path.read_bytes()
@@ -3408,6 +3413,94 @@ def test_refused_directory_key_on_a_rerun_keeps_the_last_good_output(
     assert _helper_snapshot(root) == before
     assert (root / "data" / "r" / "split" / "a.yaml").is_file()
     assert _ok(_pivot(root, "status")) == status_before
+
+
+_BUNDLE_PIPELINE = """\
+import pathlib
+import tempfile
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, StageParams, loaders, metric, stage
+
+
+class BundleParams(StageParams):
+    version: str = "before"
+    broken: str = ""
+
+
+class Bundle(TypedDict):
+    first: str
+    second: Annotated[dict, loaders.JSON()]
+    score: Annotated[dict, metric, loaders.JSON()]
+    model: pathlib.Path
+
+
+@stage
+def bundle(params: BundleParams) -> Bundle:
+    model = pathlib.Path(tempfile.mkdtemp()) / "model.bin"
+    if params.broken != "model":
+        model.write_text(params.version)
+    value = {"v": params.version}
+    unencodable = {"v": {1, 2}}
+    return {
+        "first": params.version,
+        "second": unencodable if params.broken == "second" else value,
+        "score": unencodable if params.broken == "score" else value,
+        "model": model,
+    }
+
+
+with Pipeline("demo") as pipeline:
+    bundle(params=BundleParams())
+"""
+
+
+@pytest.mark.parametrize(
+    ("broken", "reason"),
+    [
+        pytest.param("second", "is not JSON serializable", id="json-value-it-cannot-encode"),
+        pytest.param("score", "is not JSON serializable", id="metric-value-it-cannot-encode"),
+        pytest.param("model", "which does not exist", id="returned-path-that-does-not-exist"),
+    ],
+)
+def test_failed_output_writer_on_a_rerun_keeps_the_last_good_outputs(
+    tmp_path: pathlib.Path, broken: str, reason: str
+) -> None:
+    """A writer that fails on a rerun fails the stage and changes no output (text, JSON, metric
+    and path outputs alike), cache file or lock, and leaves nothing staged beside the outputs. A
+    valid rerun then replaces every output and the lock."""
+    root = tmp_path / "project"
+    root.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    env = _env(TMPDIR=str(scratch))
+    _project(root, {"pipeline.py": _BUNDLE_PIPELINE})
+    _ok(_pivot(root, "repro", env=env))
+    lock_path = root / ".pivot" / "stages" / "demo" / "bundle.lock"
+    lock_before = lock_path.read_bytes()
+    before = _helper_snapshot(root)
+    (root / "params.yaml").write_text(f"demo/bundle:\n  version: after\n  broken: {broken}\n")
+
+    failed = _pivot(root, "repro", env=env)
+
+    out = failed.stdout + failed.stderr
+    assert failed.returncode == 1, out
+    assert "demo/bundle" in out, out
+    assert reason in out, out
+    assert _helper_snapshot(root) == before
+    assert [path for path in root.rglob("*") if "pivot-staged" in path.name] == []
+
+    (root / "params.yaml").write_text("demo/bundle:\n  version: after\n")
+    _ok(_pivot(root, "repro", env=env))
+
+    outputs = root / "data" / "demo" / "bundle"
+    assert (outputs / "first.txt").read_text() == "after"
+    assert json.loads((outputs / "second.json").read_text()) == {"v": "after"}
+    assert json.loads((root / "metrics" / "demo" / "bundle" / "score.json").read_text()) == {
+        "v": "after"
+    }
+    assert (outputs / "model.dat").read_text() == "after"
+    assert lock_path.read_bytes() != lock_before
 
 
 _THREE_FILES_PIPELINE = """\
