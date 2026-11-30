@@ -463,6 +463,22 @@ key's chain only, and a new file runs the producer and the new chain only.
   `p/cut@a` to one, whether or not a run has added it; each is checked against
   the mapped stage's `StageParams`. A mapped variant's own name
   (`p/cut@x`) is refused: its instances read `p/cut` and `p/cut@x@<key>`.
+- **Which files are an instance's.** Each lock and `--no-commit` record of an
+  instance names its mapped stage, `instance_of: p/cut` in `p/cut@a`'s lock:
+  the run, a run-cache restore and `pivot commit` write it from the pipeline as
+  it is registered. Only a leftover lock that names the mapped stage, or with no
+  lock a `nocommit:` record that does, is that stage's instance, and only that
+  one is ever removed as an instance. A lock or record that names none is a
+  removed stage's, whatever its name: a deleted variant `p/cut@b`, a second call
+  `p/cut@1`, or a variant of a loop named after a directory's files keeps its
+  files, and `pivot status` counts its lock and listings among the files of
+  renamed or removed stages. So does a lock that Pivot wrote before locks
+  recorded the field, if its key had already left the plan: nothing proves it an
+  instance. The first committed run after the upgrade adds the field to each
+  current-format instance lock it expands, even when the instance skips, without
+  changing any other recorded field, generation or run-cache entry. A
+  `--no-commit` run changes no lock. A Pivot that does not know the field refuses
+  such a lock in `pivot gc`, so the machines of a project upgrade together.
 - **Keys that leave the plan.** A run that expands a mapped stage removes each
   of its instances whose key the producer's listing no longer holds (`p/cut@b`
   once `p/plan` writes no `b.yaml`): its outputs in the workspace, at the paths
@@ -474,7 +490,7 @@ key's chain only, and a new file runs the producer and the new chain only.
   meanwhile stays. The cache keeps the objects; once no record names them,
   `pivot gc` may remove them. The run says so in its expansion line, `p/cut:
   expanded into 2 stages; removed p/cut@b, whose key left the plan` (`removed`
-  in the `stages_expanded` event of `--json`, schema version 3). Before that run,
+  in the `stages_expanded` event of `--json`, schema version 4). Before that run,
   `pivot status` lists such an instance as `orphaned`, with `Orphaned: its key
   left the listing of 'p/plan'; the next run that expands 'p/cut' removes its lock
   and outputs`, for each mapped stage a run of the same targets expands, and
@@ -483,14 +499,36 @@ key's chain only, and a new file runs the producer and the new chain only.
   not expand: in `pivot repro p/plan`, when `p/plan` is stale and fails, when the
   expansion is refused (the dry-run checks the incremental outputs the run checks),
   and in a `--no-commit` run, which commits no lock. The same eligibility check
-  decides what `pivot status` and the dry-run list. A `--no-commit` record from an
-  older Pivot records no paths, so the run cannot prove which file it owns: it keeps
-  the instance and the record and warns. The same refusal applies to a record with
+  decides what `pivot status` and the dry-run list; `pivot status p/plan` counts
+  dropped keys' locks among the files of renamed or removed stages instead.
+  A `--no-commit` record from an older Pivot records no paths, so the run cannot
+  prove which file it owns: it keeps the instance and the record and warns.
+  The same refusal applies to a record with
   an invalid path, such as one containing `..`. Naming such an instance (`p/cut@b`) is
   refused as any key `p/plan` has no file for. An output that holds a file someone
   tracked there (a `.pvt` the instance did not write) keeps the instance whole,
   every output of it included, and the run warns, naming the file: move the file
   out and run again.
+- **A stage that is no longer mapped.** When a stage keeps its name but drops
+  `pipeline.map` (`count(planned)` in place of `count(pipeline.map(planned))`),
+  a run of it removes the instances it left, `p/count@a` and the others, before
+  any stage starts: their outputs, `nocommit:` records, listings and locks, as
+  for a key that left the plan, with the same refusals and warnings. The run
+  says so, `p/count: no longer mapped; removed p/count@a, p/count@b, p/count@c`
+  (an `instances_removed` event in `--json`, schema version 4). Before that
+  run, `pivot status` lists each as `orphaned`, with `Orphaned: 'p/count' is no
+  longer mapped; the next run of 'p/count' removes its lock and outputs`, and
+  `pivot repro --dry-run` names it under `Would remove:`; a `--no-commit` run, or
+  one that does not run `p/count` (`pivot repro p/plan`), removes nothing, and
+  `pivot status p/plan` counts their locks among the files of renamed or removed
+  stages instead. As for a key that left the plan, a file is one of `p/count`'s
+  instances only when its lock or record names `p/count`, and the pipeline
+  registers no stage of its name: a variant `p/count@x` keeps its files, and so
+  do the `count@a`, `count@b` and `count@c` locks of the silent map Pivot 0.11.3
+  ran, which name no mapped stage. A lock that names `p/count` but records an
+  output path no instance of it writes is kept, with a warning naming the path. A
+  stage that was renamed or deleted keeps its instances' files, which `pivot
+  status` counts among the files of renamed or removed stages.
 
 ## Incremental outputs
 

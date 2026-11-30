@@ -1,15 +1,19 @@
 """What ``pivot status`` reports for a stage mapped over a directory output (``Pipeline.map``).
 
 In a fresh process no template is expanded, so the lock, listing and restart-proof files of its
-instances belong to no registered stage. They are not orphaned lock files: a run expands the
-template again, and removes an instance whose key left the plan at expansion; ``pivot status``
-lists such an instance as orphaned (``tests/cli/test_map_removal.py``).
+instances belong to no registered stage. They are not orphaned lock files when the lock names the
+mapped stage (``instance_of``): a run expands the template again, and removes an instance whose
+key left the plan at expansion; ``pivot status`` lists such an instance as orphaned
+(``tests/cli/test_map_removal.py``). A lock that names no mapped stage is a removed stage's,
+whatever its name.
 """
 
 import pathlib
 from typing import Annotated
 
 from pivot import compose, loaders, status
+from pivot.storage import lock
+from pivot.types import ArtifactIdentity, LockData
 
 
 @compose.stage
@@ -29,13 +33,23 @@ def test_an_unexpanded_instances_files_are_not_orphans(set_project_root: pathlib
     with compose.Pipeline("p", root=root) as pipeline:
         plan = _helper_plan(pipeline.input("plan.yaml", t=dict[str, int]))
         _helper_cut(pipeline.map(plan))
-    stages_dir = root / ".pivot" / "stages" / "p"
-    stages_dir.mkdir(parents=True)
-    for name in ("_helper_cut@a.lock", "_helper_cut@a=.listing", "_helper_cut@a.incremental"):
-        (stages_dir / name).write_text("")
-    (stages_dir / "gone.lock").write_text("")
+    stages_dir = root / ".pivot" / "stages"
+    identity = ArtifactIdentity("p/_helper_cut@a", None)
+    lock.StageLock("p/_helper_cut@a", stages_dir).write(
+        LockData(
+            code_manifest={"self:_helper_cut": "0123456789abcdef"},
+            params={},
+            dep_hashes={},
+            output_hashes={identity: {"hash": "fedcba9876543210"}},
+            output_paths={identity: "data/p/_helper_cut@a.yaml"},
+            instance_of="p/_helper_cut",
+        )
+    )
+    for name in ("_helper_cut@a=.listing", "_helper_cut@a.incremental", "_helper_cut@b.lock"):
+        (stages_dir / "p" / name).write_text("")
+    (stages_dir / "p" / "gone.lock").write_text("")
     all_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
 
-    orphaned = status.find_orphaned_lock_files(all_stages, pipeline)
+    orphaned = status.find_orphaned_lock_files(all_stages, pipeline, {}, [])
 
-    assert orphaned == ["p/gone"], orphaned
+    assert orphaned == ["p/_helper_cut@b", "p/gone"], orphaned

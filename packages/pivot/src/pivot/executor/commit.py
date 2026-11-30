@@ -523,6 +523,8 @@ def _commit_stages(
                 )
                 if read_hashes:
                     new_lock_data["reads"] = read_hashes
+                if "instance_of" in stage_info:
+                    new_lock_data["instance_of"] = stage_info["instance_of"]
                 try:
                     production_lock.write(
                         new_lock_data,

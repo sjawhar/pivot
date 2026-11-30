@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 from pivot import exceptions
-from pivot.storage import listing, lock
+from pivot.storage import cache, listing, lock
 from pivot.types import (
     ArtifactIdentity,
     DepEntry,
@@ -633,6 +633,106 @@ def test_a_lock_from_a_newer_pivot_reads_as_missing_with_a_warning(
         assert stage_lock.read() is None
 
     assert "was written by a newer pivot" in caplog.text
+
+
+def _instance_lock_data() -> LockData:
+    """The lock of `p/pack@a`, an instance of the mapped `p/pack`, without `instance_of`."""
+    identity = _id("p/pack@a")
+    return LockData(
+        code_manifest={"self:pack": "h"},
+        params={"n": 1},
+        dep_hashes={_id("p/plan", "a.yaml"): {"hash": "0123456789abcdef"}},
+        output_hashes={identity: {"hash": "fedcba9876543210"}},
+        output_paths={identity: "data/p/pack@a.yaml"},
+    )
+
+
+def test_an_instance_lock_records_instance_of_and_reads_it_back(tmp_path: Path) -> None:
+    """`instance_of` names no cache object, so `pivot gc` reads the lock as it reads any."""
+    stage_lock = lock.StageLock("p/pack@a", tmp_path)
+    data = _instance_lock_data()
+    data["instance_of"] = "p/pack"
+
+    stage_lock.write(data)
+
+    document = yaml.safe_load(stage_lock.path.read_text())
+    assert document["instance_of"] == "p/pack"
+    assert stage_lock.read() == data
+    recorded = lock.recorded_hashes(document)
+    assert isinstance(recorded, lock.RecordedHashes), recorded
+    assert recorded.keys == {"0123456789abcdef", "fedcba9876543210"}
+
+
+@pytest.mark.parametrize(
+    "value", [3, None, ["p/pack"], {"name": "p/pack"}], ids=["int", "null", "list", "mapping"]
+)
+def test_an_instance_of_that_is_not_a_string_reads_as_no_field(
+    tmp_path: Path, value: object
+) -> None:
+    """Such a lock names no mapped stage, and reads otherwise as it did."""
+    stage_lock = lock.StageLock("p/pack@a", tmp_path)
+    stage_lock.write(_instance_lock_data())
+    document = yaml.safe_load(stage_lock.path.read_text())
+    stage_lock.path.write_text(yaml.safe_dump({**document, "instance_of": value}))
+
+    assert stage_lock.read() == _instance_lock_data()
+    assert isinstance(lock.recorded_hashes({**document, "instance_of": value}), lock.RecordedHashes)
+
+
+def test_record_instance_of_adds_the_field_and_changes_no_other_byte(tmp_path: Path) -> None:
+    """A skipped instance whose lock lacks the field gets it; a lock that has it, or a stage
+    that is no instance (None), is not written."""
+    stage_lock = lock.StageLock("p/pack@a", tmp_path)
+    stage_lock.write(_instance_lock_data())
+    before = stage_lock.path.read_text()
+    data = stage_lock.read()
+    assert data is not None
+
+    stage_lock.record_instance_of(data, None)
+    unwritten = stage_lock.path.stat().st_ino
+    stage_lock.record_instance_of(data, "p/pack")
+
+    after = stage_lock.path.read_text()
+    assert after.count("instance_of: p/pack\n") == 1, after
+    assert after.replace("instance_of: p/pack\n", "") == before
+    assert stage_lock.path.stat().st_ino != unwritten, "the lock was written"
+    recorded = stage_lock.read()
+    assert recorded is not None and "instance_of" in recorded, recorded
+    assert recorded["instance_of"] == "p/pack"
+    written = stage_lock.path.stat().st_ino
+    stage_lock.record_instance_of(recorded, "p/pack")
+    assert stage_lock.path.stat().st_ino == written, "a lock that has the field is left alone"
+
+
+def test_record_instance_of_leaves_a_lock_an_older_pivot_wrote(tmp_path: Path) -> None:
+    """Such a lock is left for its stage's next run, which writes this pivot's format."""
+    stage_lock = lock.StageLock("p/pack@a", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.write_text(yaml.safe_dump(_helper_old_lock(path="data/p/pack@a.yaml")))
+    before = stage_lock.path.read_bytes()
+    data = stage_lock.read(warn_old_format=False)
+    assert data is not None and "older_format" in data
+
+    stage_lock.record_instance_of(data, "p/pack")
+
+    assert stage_lock.path.read_bytes() == before
+
+
+def test_record_instance_of_logs_a_failed_write_and_raises_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, mocker: MockerFixture
+) -> None:
+    stage_lock = lock.StageLock("p/pack@a", tmp_path)
+    stage_lock.write(_instance_lock_data())
+    before = stage_lock.path.read_bytes()
+    data = stage_lock.read()
+    assert data is not None
+    mocker.patch.object(cache, "atomic_write_file", side_effect=OSError("disk full"))
+
+    with caplog.at_level(logging.WARNING, logger="pivot.storage.lock"):
+        stage_lock.record_instance_of(data, "p/pack")
+
+    assert stage_lock.path.read_bytes() == before
+    assert "that 'p/pack@a' is an instance of 'p/pack': disk full" in caplog.text
 
 
 def _directory_lock_data(

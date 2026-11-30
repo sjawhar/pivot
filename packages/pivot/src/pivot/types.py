@@ -161,17 +161,18 @@ class NoCommitRecord(TypedDict, total=False):
     Two features write the record, each its own keys. `code_manifest` is the manifest a
     `--no-commit` run's lock would have held, `dep_hashes` and `params` are the inputs it read
     (each dependency's content hash, by identity key, and its effective params), `output_hashes`
-    and `output_paths` identify the outputs it wrote, and `reads` lists the objects it read by
-    hash (`pivot.read_by_hash`), when it read any. The run writes these (`NoCommitRun`,
-    `StateDB.apply_deferred_writes`), a run the run cache served included. While the outputs on
-    disk still have these hashes, `pivot commit` writes that manifest and those reads when the
-    inputs are these, and refuses the stage when they differ (unless the stage's lock already
-    records those outputs with the inputs of now). `pvt_members` maps each `*.pvt` file Pivot
-    wrote in a directory output (path relative to the project root) to its content hash; the
-    feature that keeps those files owns it.
+    and `output_paths` identify the outputs it wrote, `reads` lists the objects it read by hash
+    (`pivot.read_by_hash`), when it read any, and `instance_of` names the mapped stage
+    (`Pipeline.map`) whose instance ran, when one did, as its lock would. The run writes these
+    (`NoCommitRun`, `StateDB.apply_deferred_writes`), a run the run cache served included. While
+    the outputs on disk still have these hashes, `pivot commit` writes that manifest and those
+    reads when the inputs are these, and refuses the stage when they differ (unless the stage's
+    lock already records those outputs with the inputs of now). `pvt_members` maps each `*.pvt`
+    file Pivot wrote in a directory output (path relative to the project root) to its content
+    hash; the feature that keeps those files owns it.
 
     Every writer replaces only its own keys and keeps every other key, in one write transaction.
-    The reader (`StateDB.get_no_commit_record`) validates each of these seven keys on its own and
+    The reader (`StateDB.get_no_commit_record`) validates each of these eight keys on its own and
     returns every other key as stored, so a record that holds only one feature's keys reads as
     present, and a malformed key hides no other.
     """
@@ -183,12 +184,15 @@ class NoCommitRecord(TypedDict, total=False):
     output_paths: dict[str, str]  # output identity key -> project-relative output path
     pvt_members: dict[str, str]  # `*.pvt` path relative to the project root -> content hash
     reads: list[str]  # content hashes the run read, sorted, each once
+    instance_of: str  # the mapped stage whose instance ran (`LockData.instance_of`)
 
 
 class NoCommitRun(TypedDict):
     """The keys of `NoCommitRecord` a `--no-commit` run writes: the manifest, the inputs it read
-    (dependency hashes and params), output hashes and output paths always, never one alone, and
-    `reads` when it read any. Applying it replaces all six."""
+    (dependency hashes and params), output hashes and output paths always, never one alone,
+    `reads` when it read any, and `instance_of` when an instance of a mapped stage ran. Applying
+    it replaces all seven, so a later run of another stage of the same name (a variant
+    `p/pack@b` after the instance `p/pack@b`) keeps no `instance_of` of the earlier one."""
 
     code_manifest: dict[str, str]
     dep_hashes: dict[str, str]  # dependency identity key -> content hash
@@ -196,6 +200,7 @@ class NoCommitRun(TypedDict):
     output_hashes: dict[str, str]  # output identity key -> content hash
     output_paths: dict[str, str]  # output identity key -> project-relative output path
     reads: NotRequired[list[str]]  # content hashes the run read, sorted, each once
+    instance_of: NotRequired[str]  # the mapped stage whose instance ran
 
 
 class RemoteHashes(TypedDict):
@@ -466,6 +471,9 @@ class StorageLockData(TypedDict):
     # The objects the run read by hash (``pivot.read_by_hash``), sorted, each once; absent when it
     # read none, so the lock of a stage that reads nothing by hash is what it was before.
     reads: NotRequired[list[str]]
+    # The mapped stage whose instance this is (``LockData.instance_of``); absent for any other
+    # stage. A lock file may hold any value here: only a string reads as the field.
+    instance_of: NotRequired[str]
 
 
 class LockData(TypedDict):
@@ -477,6 +485,11 @@ class LockData(TypedDict):
     output_hashes: dict[ArtifactIdentity, HashInfo]
     output_paths: NotRequired[dict[ArtifactIdentity, str]]
     reads: NotRequired[list[str]]  # content hashes the run read by hash, sorted, each once
+    # The mapped stage (``Pipeline.map``) whose instance this lock is, ``<p>/<s>`` for
+    # ``<p>/<s>@<key>``, from the registration that wrote it; absent for every other stage. Only
+    # a leftover lock whose field names a mapped stage is that stage's instance
+    # (``expansion.recorded_instance_of``).
+    instance_of: NotRequired[str]
     # Present for a lock an older pivot wrote: its directories' listings were inline and are in
     # the cache only (``StageLock.read``); a listing file beside it is another lock's
     # (``lock.committed_listing``).
@@ -988,6 +1001,7 @@ WatchJsonEvent = (
 #
 # Event sequence during run:
 #   1. SchemaVersionEvent      Schema version for forward compatibility
+#   InstancesRemovedEvent      Before any stage, for a stage that is no longer mapped
 #   2. StageStartEvent         Before each stage executes
 #   3. StageCompleteEvent      After each stage finishes
 #   ... (repeat 2-3 for each stage)
@@ -1003,6 +1017,7 @@ class RunEventType(enum.StrEnum):
     STAGE_START = "stage_start"
     STAGE_COMPLETE = "stage_complete"
     STAGES_EXPANDED = "stages_expanded"
+    INSTANCES_REMOVED = "instances_removed"
     EXECUTION_RESULT = "execution_result"
 
 
@@ -1052,6 +1067,17 @@ class StagesExpandedEvent(TypedDict):
     removed: NotRequired[list[str]]
 
 
+class InstancesRemovedEvent(TypedDict):
+    """The run removed the instances a stage of it keeps from when it was mapped
+    (``Pipeline.map``), now that the pipeline registers the stage with no map: each
+    ``<stage>@<key>``, its lock, listings and outputs, sorted. It comes before any stage
+    starts."""
+
+    type: Literal[RunEventType.INSTANCES_REMOVED]
+    stage: str
+    removed: list[str]
+
+
 class ExecutionResultEvent(TypedDict):
     """Final summary event after pipeline completes."""
 
@@ -1069,6 +1095,7 @@ RunJsonEvent = (
     | StageStartEvent
     | StageCompleteEvent
     | StagesExpandedEvent
+    | InstancesRemovedEvent
     | ExecutionResultEvent
 )
 

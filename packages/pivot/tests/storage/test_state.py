@@ -1955,6 +1955,12 @@ def _helper_ran_without(key: str) -> dict[str, object]:
         ),
         pytest.param({**_RAN, "reads": ["../etc/passwd"]}, _RAN, id="malformed-reads"),
         pytest.param({**_RAN, "reads": "0123456789abcdef"}, _RAN, id="reads-not-a-list"),
+        pytest.param(
+            {**_RAN, "instance_of": "p/use"},
+            {**_RAN, "instance_of": "p/use"},
+            id="instance-of",
+        ),
+        pytest.param({**_RAN, "instance_of": 7}, _RAN, id="instance-of-not-a-string"),
     ],
 )
 def test_a_no_commit_record_reads_each_valid_field_it_knows(
@@ -1994,6 +2000,11 @@ _OLDER_RUN = {
             {**_RAN, **_PVT},
             id="an-older-run-that-read-by-hash",
         ),
+        pytest.param(
+            json.dumps({**_OLDER_RUN, "instance_of": "p/use", **_PVT}).encode(),
+            {**_RAN, **_PVT},
+            id="an-older-instances-run",
+        ),
         pytest.param(b"not json", _RAN, id="unreadable-record"),
     ],
 )
@@ -2003,7 +2014,8 @@ def test_applying_a_no_commit_record_replaces_its_keys_and_keeps_every_other(
     """Another feature writes its keys into the stage's `nocommit:` record during the run, before
     the coordinator applies the run's record (the worker adds each `*.pvt` member before it writes
     the file). Applying the run's record replaces the code manifest, the dependency hashes and
-    params and the output hashes, an older run's included, and keeps every other key."""
+    params, the output hashes and an instance's `instance_of`, an older run's included, and keeps
+    every other key."""
     deferred: DeferredWrites = {"no_commit_record": _RAN}
     with state.StateDB(tmp_path) as db:
         if stored is not None:

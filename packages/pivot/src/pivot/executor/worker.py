@@ -945,6 +945,9 @@ class WorkerStageInfo(TypedDict):
     # packages while the stage runs (`_sent_submodules_bound`). Why:
     # `docs/architecture/fingerprinting.md`, "Imports a Stage Makes While It Runs".
     sent_submodules: NotRequired[tuple[ModuleType | str, ...]]
+    # For an instance of a mapped stage, that stage's name (`RegistryStageInfo.instance_of`):
+    # each lock and `--no-commit` record of the stage records it.
+    instance_of: NotRequired[str]
 
 
 def _error_on_one_line(exc: BaseException) -> str:
@@ -1107,6 +1110,7 @@ def _execute_stage(
         _sent_submodules_bound(stage_info.get("sent_submodules", ())),
     ):
         no_commit = stage_info["no_commit"]
+        instance_of = stage_info["instance_of"] if "instance_of" in stage_info else None
 
         production_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_info["state_dir"]))
         current_fingerprint = stage_info["fingerprint"]
@@ -1206,6 +1210,8 @@ def _execute_stage(
                                 register=register_before_restore,
                             )
                             if restoration.available:
+                                if not no_commit:
+                                    production_lock.record_instance_of(lock_data, instance_of)
                                 return _make_result(
                                     StageStatus.CACHED,
                                     "unchanged (generation)",
@@ -1269,6 +1275,8 @@ def _execute_stage(
                             register=register_before_restore,
                         )
                         if restoration.available:
+                            if not no_commit:
+                                production_lock.record_instance_of(lock_data, instance_of)
                             # The dependencies read to decide, and the outputs read or restored
                             return _make_result(
                                 StageStatus.CACHED,
@@ -1346,6 +1354,7 @@ def _execute_stage(
                                                 params=current_params,
                                                 output_hashes=run_cache_skip["output_hashes"],
                                                 read_hashes=run_cache_skip["reads"],
+                                                instance_of=instance_of,
                                             ),
                                         ),
                                     )
@@ -1362,6 +1371,8 @@ def _execute_stage(
                                 )
                                 if run_cache_skip["reads"]:
                                     new_lock_data["reads"] = run_cache_skip["reads"]
+                                if instance_of is not None:
+                                    new_lock_data["instance_of"] = instance_of
                                 _raise_if_stopped()
                                 deferred = _commit_lock_and_build_deferred(
                                     stage_info,
@@ -1501,6 +1512,7 @@ def _execute_stage(
                             params=current_params,
                             output_hashes=output_hashes,
                             read_hashes=read_hashes,
+                            instance_of=instance_of,
                         ),
                     )
                     if fetched:
@@ -1570,6 +1582,8 @@ def _execute_stage(
                         )
                         if read_hashes:
                             new_lock_data["reads"] = read_hashes
+                        if instance_of is not None:
+                            new_lock_data["instance_of"] = instance_of
 
                         # Single StateDB open for post-execution work. _open_state_db is #530's
                         # one-line unexpected-error boundary; keep it inside the naming unit.
@@ -2031,11 +2045,12 @@ def _no_commit_run(
     params: dict[str, Any],
     output_hashes: Mapping[str, HashInfo],
     read_hashes: list[str],
+    instance_of: str | None,
 ) -> NoCommitRun:
     """The `nocommit:` record of a `--no-commit` run: the manifest its lock would have held, the
     inputs it read (``dep_hashes`` by identity key, and ``params``), the outputs it wrote or
-    restored from the run cache (``output_hashes`` by identity key) with their paths, and the
-    objects it read by hash."""
+    restored from the run cache (``output_hashes`` by identity key) with their paths, the
+    objects it read by hash, and, for an instance, its mapped stage (``instance_of``)."""
     record = NoCommitRun(
         code_manifest=code_manifest,
         dep_hashes={key: hash_info["hash"] for key, hash_info in sorted(dep_hashes.items())},
@@ -2048,6 +2063,8 @@ def _no_commit_run(
     )
     if read_hashes:
         record["reads"] = read_hashes
+    if instance_of is not None:
+        record["instance_of"] = instance_of
     return record
 
 

@@ -47,7 +47,8 @@ BLOCKED_ROW = console.ExplainRowKind("WILL BE BLOCKED", "red", "will be blocked"
 mapped stages: the run blocks it."""
 ORPHANED_ROW = console.ExplainRowKind("ORPHANED (WILL BE REMOVED)", "red", "orphaned")
 """An instance of a mapped stage whose key left its producer's listing: the run that expands
-the mapped stage removes it."""
+the mapped stage removes it. Or an instance a stage keeps from when it was mapped: the run of
+the stage removes it."""
 
 
 class DryRunShown(NamedTuple):
@@ -81,7 +82,7 @@ class Explained(NamedTuple):
     ``leave_out_dry_run._explain_rows`` gives; otherwise ``NOT_EXPANDED_ROW`` for every row, as
     0.10.4 shows them."""
     orphans: dict[str, str]
-    """Each orphaned instance the run would remove, mapped to its mapped stage."""
+    """Each orphaned instance the run would remove, mapped to its stage or mapped stage."""
     left_out_targets: dict[str, exceptions.DependencyNotFoundError]
     """Each target the run leaves out (leave-out mode), as given, with its cause."""
 
@@ -178,19 +179,19 @@ def status(
     if show_stages and pipeline is not None:
         all_stages = cli_helpers.get_all_stages()
         graph = engine_graph.build_graph(all_stages)
-        orphaned_locks = status_mod.find_orphaned_lock_files(all_stages, pipeline)
         not_expanded = status_mod.not_expanded_status(expansion_result, shown_templates)
-        # An instance whose key left its producer's listing: of each mapped stage a run of the
-        # same targets expands, by the run's own rule
-        orphaned = status_mod.orphaned_status(
+        # An instance whose key left its producer's listing, or that a stage keeps from when it
+        # was mapped: of each stage and mapped stage a run of the same targets reaches, by the
+        # run's own rule. The lock-file report counts every other old instance, so neither
+        # report hides one.
+        orphans = status_mod.orphaned_instances(
             pipeline,
-            status_mod.orphaned_instances(
-                pipeline,
-                expansion_result,
-                cli_helpers.eligible_templates(
-                    expansion_result, cli_helpers.run_order(given_targets)
-                ),
-            ),
+            expansion_result,
+            cli_helpers.removing_stages(expansion_result, cli_helpers.run_order(given_targets)),
+        )
+        orphaned = status_mod.orphaned_status(pipeline, orphans)
+        orphaned_locks = status_mod.find_orphaned_lock_files(
+            all_stages, pipeline, orphans, expansion_result["expanded"]
         )
 
         if explain:

@@ -127,7 +127,7 @@ def test_find_orphaned_lock_files_scans_each_stage_state_dir(
         input_names=("old_corpus",),
     )
 
-    assert status.find_orphaned_lock_files(all_stages, test_pipeline) == [
+    assert status.find_orphaned_lock_files(all_stages, test_pipeline, {}, []) == [
         "=inputs/data%2Fraw%2Fold_corpus.listing",
         "sub/renamed_away",
         "sub/renamed_away=images.listing",
@@ -152,7 +152,7 @@ def test_find_orphaned_lock_files_includes_default_dir_with_only_custom_stages(
     _write_lock(custom_state_dir, "custom/train", hashed, output_keys=("images",))
     _write_lock(default_state_dir, "deleted/train", hashed, output_keys=("images",))
 
-    assert status.find_orphaned_lock_files(all_stages, test_pipeline) == [
+    assert status.find_orphaned_lock_files(all_stages, test_pipeline, {}, []) == [
         "deleted/train",
         "deleted/train=images.listing",
     ]
@@ -174,7 +174,7 @@ def test_find_orphaned_lock_files_detects_a_stage_moved_to_another_state_dir(
     _write_lock(custom_state_dir, "train", hashed, output_keys=("images",))
     _write_lock(default_state_dir, "train", hashed, output_keys=("images",))
 
-    assert status.find_orphaned_lock_files(all_stages, test_pipeline) == [
+    assert status.find_orphaned_lock_files(all_stages, test_pipeline, {}, []) == [
         "train",
         "train=images.listing",
     ]
@@ -197,7 +197,7 @@ def test_find_orphaned_lock_files_scans_default_dir_without_stages(
         input_names=("corpus",),
     )
 
-    assert status.find_orphaned_lock_files({}, test_pipeline) == [
+    assert status.find_orphaned_lock_files({}, test_pipeline, {}, []) == [
         "=inputs/data%2Fraw%2Fcorpus.listing",
         "deleted/train",
         "deleted/train=images.listing",

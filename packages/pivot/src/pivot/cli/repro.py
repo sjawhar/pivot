@@ -54,8 +54,9 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 # JSONL schema version for forward compatibility. 3: `stages_expanded` names the instances the
-# expansion removed (`removed`)
-_JSONL_SCHEMA_VERSION = 3
+# expansion removed (`removed`). 4: `instances_removed` names the instances a run removed of a
+# stage that is no longer mapped
+_JSONL_SCHEMA_VERSION = 4
 
 
 def _configure_watch_sources(
@@ -132,11 +133,11 @@ def _get_explanations(
     mapped stage not yet expanded (``status.not_expanded_status``: the run would expand it
     once its producer is current; a mapped stage the run refuses to expand, or blocks behind
     one, is shown so too, as 0.10.4 shows it), and each orphaned instance the run would remove,
-    mapped to its mapped stage (``status.orphaned_instances``): of each mapped stage the run
-    expands without refusing (``cli_helpers.eligible_templates``), unless it commits nothing.
-    The targets resolve as `pivot status` resolves them (``cli_helpers.resolve_mapped_targets``:
-    a mapped stage not expanded stands for its producer), and a missing dependency stops it
-    unless ``allow_missing``.
+    mapped to its stage or mapped stage (``status.orphaned_instances``): of each stage the run
+    holds and each mapped stage it expands without refusing (``cli_helpers.removing_stages``),
+    unless it commits nothing. The targets resolve as `pivot status` resolves them
+    (``cli_helpers.resolve_mapped_targets``: a mapped stage not expanded stands for its
+    producer), and a missing dependency stops it unless ``allow_missing``.
 
     In leave-out mode (``repro --all --keep-going``, which refuses ``allow_missing``) it shows
     what that run would do instead, with ``checkout_missing``
@@ -161,7 +162,7 @@ def _get_explanations(
     removing = (
         []
         if no_commit
-        else cli_helpers.eligible_templates(
+        else cli_helpers.removing_stages(
             result,
             order,
             force=force,
@@ -264,7 +265,8 @@ def _dry_run(
     run expands it once its producer is current, then runs its instances. A mapped stage the run
     refuses to expand would not run: the run fails it, and blocks each mapped stage behind it
     (``status_cli.DRY_RUN_SHOWN`` says how each such row is listed). An instance whose key left
-    its producer's listing would be removed (``status.orphaned_instances``); nothing is.
+    its producer's listing, or that a stage keeps from when it was mapped, would be removed
+    (``status.orphaned_instances``); nothing is.
 
     Raises:
         TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
@@ -292,8 +294,8 @@ def _dry_run(
     )
     pipeline = cli_helpers.get_pipeline()
     removals = {
-        instance: expansion.orphan_reason(pipeline.get_template(template))
-        for instance, template in explained.orphans.items()
+        instance: expansion.orphan_reason(pipeline, stage)
+        for instance, stage in explained.orphans.items()
     }
 
     if not (explained.explanations or explained.rows or removals):

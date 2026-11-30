@@ -30,7 +30,6 @@ from pivot import (
     ignore,
     incremental_checks,
     parameters,
-    path_policy,
     project,
     registry,
     types,
@@ -51,6 +50,7 @@ from pivot.engine.types import (
     EventSink,
     EventSource,
     InputEvent,
+    InstancesRemoved,
     LogLine,
     OutputChangeSummary,
     OutputEvent,
@@ -85,7 +85,7 @@ from pivot.types import (
 
 if TYPE_CHECKING:
     import multiprocessing as mp
-    from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+    from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
 
     import networkx as nx
     from anyio.abc import TaskGroup
@@ -409,103 +409,42 @@ def _read_map_keys(source: types.ArtifactIdentity, map_run: _MapRun) -> list[tup
         )
 
 
-_OUTPUT_ROOTS = ("data", "metrics", "plots")
-"""The directories ``store.relative_output_path`` places every output under."""
-
-
-def _orphan_outputs(
+def _remove_orphan(
+    info: RegistryStageInfo,
     instance: str,
-    lock_data: LockData | None,
-    records: Iterable[types.NoCommitRecord],
-) -> dict[types.ArtifactIdentity, set[str]]:
-    """Every recorded path of each output of ``instance``, a mapped-stage instance whose key
-    left the plan, relative to the project root. A lock and a later `nocommit:` record may
-    record different paths for the same output; both belong to the instance.
-
-    An older `nocommit:` record has no output paths. It proves a run wrote outputs but cannot
-    prove which paths current code owns, so this refuses its removal rather than infer a current
-    template path and delete a user's file.
-
-    Raises:
-        ValidationError: A record lacks a path, or records a path not under ``data``, ``metrics``
-            or ``plots`` named by ``instance``.
-    """
-    identities = set[types.ArtifactIdentity]()
-    paths = dict[types.ArtifactIdentity, set[str]]()
-    if lock_data is not None:
-        identities.update(lock_data["output_hashes"])
-        if "output_paths" not in lock_data:
-            raise exceptions.ValidationError("its lock records outputs without their paths")
-        for identity, path in lock_data["output_paths"].items():
-            paths.setdefault(identity, set[str]()).add(path)
-    for record in records:
-        if "output_hashes" not in record:
-            continue
-        if "output_paths" not in record:
-            raise exceptions.ValidationError("its --no-commit record records outputs without paths")
-        identities.update(types.identity_from_key(key) for key in record["output_hashes"])
-        for identity, path in record["output_paths"].items():
-            paths.setdefault(types.identity_from_key(identity), set[str]()).add(path)
-    outputs = dict[types.ArtifactIdentity, set[str]]()
-    for identity in identities:
-        recorded = paths.get(identity)
-        if identity.producer != instance:
-            continue
-        if not recorded:
-            raise exceptions.ValidationError(
-                f"its record has no path for '{types.identity_key(identity)}'"
-            )
-        for path in recorded:
-            root, _, rest = path.partition("/")
-            if (
-                path_policy.recorded_path_error(path) is not None
-                or root not in _OUTPUT_ROOTS
-                or not (rest == instance or rest.startswith((f"{instance}.", f"{instance}/")))
-            ):
-                raise exceptions.ValidationError(
-                    f"its record has the output path '{path}', which no output of it can have"
-                )
-        outputs[identity] = recorded
-    return outputs
-
-
-def _remove_orphan(template: registry.MapTemplate, instance: str, map_run: _MapRun) -> bool:
-    """Remove ``instance``, an instance of ``template`` whose key left the plan: its outputs at
-    the paths its lock and `nocommit:` record prove it wrote (``_orphan_outputs``), every
-    `nocommit:` record, then its listings, restart proof and lock, the lock last
-    (``lock.remove_stage_files``), so a removal cut short leaves what names the instance to the
-    next run. The cache keeps every object.
+    orphan: expansion.Orphan,
+    why: str,
+    *,
+    store: store_mod.WorkspaceStore,
+    project_root: pathlib.Path,
+    cache_dir: pathlib.Path,
+    default_state_dir: pathlib.Path,
+) -> bool:
+    """Remove ``instance``, an instance of ``info``'s stage that no plan holds: one whose key left
+    the plan of a mapped stage (``info`` the template's), or one a stage that is no longer mapped
+    keeps from when it was (``why`` says which, for the warning). ``orphan`` is what the scan
+    that found it found (``expansion.orphaned_instances``, ``expansion.old_instances``). Its
+    outputs go at the paths its lock and `nocommit:` record prove it wrote
+    (``expansion.orphan_outputs``), then every `nocommit:` record, then its listings, restart
+    proof and lock, the lock last (``lock.remove_stage_files``), so a removal cut short leaves
+    what names the instance to the next run. The cache keeps every object.
 
     It holds WRITE on the instance's outputs, the lock a run writing them holds, and reads its
-    records again under it, so a run of an older plan still writing the instance finishes first
-    and what it wrote goes too. An output holding a user's file
+    lock and records again under it, so a run of an older plan still writing the instance
+    finishes first and the outputs it wrote go too. An output holding a user's file
     (``WorkspaceStore.remove_outputs`` refuses before it removes anything), a legacy record with
     no paths, or a file that cannot be removed keeps the instance, with a warning; returns
     whether it went.
     """
-    default_state_dir = map_run.default_state_dir
-    state_dir = registry.get_stage_state_dir(template["info"], default_state_dir)
-    files_dir = map_run.cache_dir / "files"
+    state_dir = registry.get_stage_state_dir(info, default_state_dir)
+    files_dir = cache_dir / "files"
     stage_lock = lock.StageLock(instance, lock.get_stages_dir(state_dir))
 
-    def read_records() -> tuple[LockData | None, dict[pathlib.Path, types.NoCommitRecord]]:
-        lock_data = stage_lock.read(
-            cache_dir=files_dir, warn_old_format=False, warn_newer_format=False
-        )
-        records = dict[pathlib.Path, types.NoCommitRecord]()
-        for directory in expansion.no_commit_record_dirs(
-            template, default_state_dir=default_state_dir
-        ).get(instance, []):
-            with state_mod.open_readonly(directory, create=False) as state_db:
-                if state_db is not None:
-                    record = state_db.get_no_commit_record(instance)
-                    if record is not None:
-                        records[directory] = record
-        return lock_data, records
-
     try:
-        before_lock, before_records = read_records()
-        before = _orphan_outputs(instance, before_lock, before_records.values())
+        before_lock, before_records = expansion.instance_records(
+            stage_lock, orphan.record_dirs, cache_dir=files_dir
+        )
+        before = expansion.orphan_outputs(instance, before_lock, before_records.values())
         requests = [
             artifact_lock.LockRequest(
                 key=types.identity_key(identity), mode=artifact_lock.LockMode.WRITE
@@ -514,25 +453,26 @@ def _remove_orphan(template: registry.MapTemplate, instance: str, map_run: _MapR
         ]
         service = artifact_lock.LocalFlockLockService(state_dir / "locks")
         with service.acquire_many(requests):
-            lock_data, records = read_records()
-            outputs = _orphan_outputs(instance, lock_data, records.values())
-            paths = [
-                map_run.project_root / path for recorded in outputs.values() for path in recorded
-            ]
+            lock_data, records = expansion.instance_records(
+                stage_lock, orphan.record_dirs, cache_dir=files_dir
+            )
+            outputs = expansion.orphan_outputs(instance, lock_data, records.values())
+            paths = [project_root / path for recorded in outputs.values() for path in recorded]
             committed_paths = dict[types.ArtifactIdentity, pathlib.Path]()
             if lock_data is not None and "output_paths" in lock_data:
                 for identity, path in lock_data["output_paths"].items():
                     if identity in outputs:
-                        committed_paths[identity] = map_run.project_root / path
+                        committed_paths[identity] = project_root / path
             combined = types.NoCommitRecord(
                 pvt_members={
                     path: hash_
                     for record in records.values()
-                    for path, hash_ in record.get("pvt_members", {}).items()
+                    if "pvt_members" in record
+                    for path, hash_ in record["pvt_members"].items()
                 }
             )
             claims = ownership.stage_claims(
-                map_run.project_root,
+                project_root,
                 {
                     path: lock_data["output_hashes"][identity]
                     for identity, path in committed_paths.items()
@@ -544,16 +484,15 @@ def _remove_orphan(template: registry.MapTemplate, instance: str, map_run: _MapR
                     stage_lock, lock_data, committed_paths, files_dir
                 ),
             )
-            map_run.store.remove_outputs(instance, paths, claims, state_dir=state_dir)
+            store.remove_outputs(instance, paths, claims, state_dir=state_dir)
             for directory in records:
                 with state_mod.StateDB(directory) as state_db:
                     state_db.apply_deferred_writes(
                         instance, [], types.DeferredWrites(clear_no_commit_record=True)
                     )
-            files = expansion.instance_files(template, default_state_dir=default_state_dir)
-            lock.remove_stage_files(files.get(instance, []))
+            lock.remove_stage_files(orphan.files)
     except (exceptions.PivotError, state_mod.StateDBError, OSError) as exc:
-        _logger.warning("Cannot remove '%s', whose key left the plan: %s", instance, exc)
+        _logger.warning("Cannot remove '%s', %s: %s", instance, why, exc)
         return False
     return True
 
@@ -572,8 +511,11 @@ def _remove_orphans(
     """
     name = template["info"]["name"]
     default_state_dir = map_run.default_state_dir
+    files_dir = map_run.cache_dir / "files"
     planned = {f"{name}@{key}" for key, _ in keys}
-    if not expansion.orphaned_instances(template, planned, default_state_dir=default_state_dir):
+    if not expansion.orphaned_instances(
+        template, planned, default_state_dir=default_state_dir, cache_dir=files_dir
+    ):
         return []
     source = template["source"]
     producer = map_run.all_stages[source.producer]
@@ -587,11 +529,9 @@ def _remove_orphans(
             current = expansion.read_keys(
                 source,
                 producer,
-                expansion.stage_lock(producer, default_state_dir).read(
-                    cache_dir=map_run.cache_dir / "files"
-                ),
+                expansion.stage_lock(producer, default_state_dir).read(cache_dir=files_dir),
                 default_state_dir=default_state_dir,
-                cache_dir=map_run.cache_dir / "files",
+                cache_dir=files_dir,
             )
         except exceptions.PivotError as exc:
             _logger.warning(
@@ -603,11 +543,51 @@ def _remove_orphans(
         keep = planned | {f"{name}@{key}" for key, _ in current}
         return [
             instance
-            for instance in expansion.orphaned_instances(
-                template, keep, default_state_dir=default_state_dir
+            for instance, orphan in expansion.orphaned_instances(
+                template, keep, default_state_dir=default_state_dir, cache_dir=files_dir
+            ).items()
+            if _remove_orphan(
+                template["info"],
+                instance,
+                orphan,
+                "whose key left the plan",
+                store=map_run.store,
+                project_root=map_run.project_root,
+                cache_dir=map_run.cache_dir,
+                default_state_dir=default_state_dir,
             )
-            if _remove_orphan(template, instance, map_run)
         ]
+
+
+def _remove_old_instances(
+    stages: Mapping[str, RegistryStageInfo],
+    registered: Collection[str],
+    *,
+    store: store_mod.WorkspaceStore,
+    project_root: pathlib.Path,
+    cache_dir: pathlib.Path,
+    default_state_dir: pathlib.Path,
+) -> dict[str, list[str]]:
+    """Remove each instance a stage of ``stages``, a run's own, keeps from when it was mapped
+    (``expansion.old_instances`` over ``registered``, the pipeline's stages and templates;
+    ``_remove_orphan``); return those removed by stage, each sorted."""
+    removed = dict[str, list[str]]()
+    old = expansion.old_instances(
+        stages, registered, default_state_dir=default_state_dir, cache_dir=cache_dir / "files"
+    )
+    for instance, orphan in old.items():
+        if _remove_orphan(
+            stages[orphan.of],
+            instance,
+            orphan,
+            f"an instance of '{orphan.of}', which is no longer mapped",
+            store=store,
+            project_root=project_root,
+            cache_dir=cache_dir,
+            default_state_dir=default_state_dir,
+        ):
+            removed.setdefault(orphan.of, []).append(instance)
+    return removed
 
 
 def _first_failed(results: dict[str, executor_core.ExecutionSummary]) -> str:
@@ -2017,6 +1997,25 @@ class Engine:
             # Ensure default StateDB exists before skip checks
             _get_state_db(default_state_dir)
 
+            # The instances a stage of the run keeps from when it was mapped go before any stage
+            # starts, unless the run commits nothing: a --no-commit run commits no lock, so it
+            # removes none, as it removes no orphan of a mapped stage
+            if not no_commit:
+                removed = await anyio.to_thread.run_sync(
+                    lambda: _remove_old_instances(
+                        {name: all_stages[name] for name in stage_order},
+                        {*pipeline.list_stages(), *templates},
+                        store=store,
+                        project_root=project_root,
+                        cache_dir=cache_dir,
+                        default_state_dir=default_state_dir,
+                    )
+                )
+                for stage, instances in removed.items():
+                    await self.emit(
+                        InstancesRemoved(type="instances_removed", stage=stage, removed=instances)
+                    )
+
             # Start initial ready stages (may skip all in coordinator, or lazily create pool)
             await self._start_ready_stages(
                 cache_dir=cache_dir,
@@ -2536,6 +2535,7 @@ class Engine:
                         results,
                         run_id,
                         skip_state_dbs=skip_state_dbs,
+                        no_commit=no_commit,
                     )
                 except Exception:
                     _logger.debug(
@@ -2770,16 +2770,22 @@ class Engine:
         results: dict[str, executor_core.ExecutionSummary],
         run_id: str,
         skip_state_dbs: dict[pathlib.Path, state_mod.StateDB] | None = None,
+        *,
+        no_commit: bool,
     ) -> bool:
+        """Skip the stage here, without a worker, when its lock shows it current (generations,
+        then the lock comparison, ``_try_skip_with_locks``); return whether it skipped. An
+        instance of a mapped stage whose lock lacks ``instance_of``, written before locks
+        recorded it, gets it as it skips (``lock.StageLock.record_instance_of``), unless the run
+        commits nothing (``no_commit``)."""
         if force:
             return False
 
         stage_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
         store = store_mod.store_from_spec(store_spec, ignore_filter=self._get_ignore_filter())
+        stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_state_dir))
 
         def _read_lock() -> LockData | None:
-            stages_dir = lock.get_stages_dir(stage_state_dir)
-            stage_lock = lock.StageLock(stage_name, stages_dir)
             return stage_lock.read(cache_dir=worker.store_cache_dir(store))
 
         lock_data = await anyio.to_thread.run_sync(_read_lock)
@@ -2819,7 +2825,7 @@ class Engine:
                 if locked_data is None:
                     return _SkipOutcome.RUN
                 await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
-                return await self._try_skip_with_locks(
+                outcome = await self._try_skip_with_locks(
                     stage_name,
                     stage_info,
                     locked_data,
@@ -2834,6 +2840,17 @@ class Engine:
                     skip_state_dbs,
                     restore=outs_mode is artifact_lock.LockMode.WRITE,
                 )
+                # Under the locks the decision was made under, from the lock read under them
+                if (
+                    outcome is _SkipOutcome.SKIPPED
+                    and not no_commit
+                    and "instance_of" in stage_info
+                    and "instance_of" not in locked_data
+                ):
+                    await anyio.to_thread.run_sync(
+                        stage_lock.record_instance_of, locked_data, stage_info["instance_of"]
+                    )
+                return outcome
             finally:
                 lock_handle.release()
 

@@ -51,6 +51,7 @@ from pivot.executor import worker
 from pivot.storage import artifact_lock, cache, lock, naming, ownership, state, track
 from pivot.storage import store as store_mod
 from pivot.types import (
+    DeferredWrites,
     FileHash,
     LockData,
     LogMessage,
@@ -616,6 +617,52 @@ def test_forced_run_of_unchanged_stage_reports_forced(
     )
 
     assert (forced["status"], forced["reason"]) == (StageStatus.RAN, "forced")
+
+
+def _strip_lock_instance_of(project: pathlib.Path) -> tuple[pathlib.Path, bytes]:
+    """Remove `instance_of` from the stage's lock, as a run before locks recorded it left it."""
+    path = lock.StageLock(_STAGE, lock.get_stages_dir(project / ".pivot")).path
+    written = path.read_text()
+    assert written.count("instance_of: skip/template\n") == 1, written
+    path.write_text(written.replace("instance_of: skip/template\n", ""))
+    return path, path.read_bytes()
+
+
+@pytest.mark.parametrize("no_commit", [False, True], ids=["commit", "no-commit"])
+@pytest.mark.parametrize(
+    ("generation", "reason"),
+    [(True, "unchanged (generation)"), (False, "unchanged")],
+    ids=["generation-tier", "lock-tier"],
+)
+def test_a_skipped_instance_whose_lock_lacks_instance_of_gets_it(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    generation: bool,
+    reason: str,
+    no_commit: bool,
+) -> None:
+    """The worker's run writes an instance's `instance_of`. Either skip tier adds it to a lock
+    that lacks it, in the lock file alone (the result defers nothing but file hashes); a
+    `--no-commit` run writes no lock, so it adds none."""
+    info = _stage_info(_upper, project, worker_env, no_commit=False)
+    info["instance_of"] = "skip/template"
+    _run_and_apply(info, worker_env, output_queue)
+    if generation:
+        _record_dep_generation(project)
+    path, stripped = _strip_lock_instance_of(project)
+    info["no_commit"] = no_commit
+
+    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+
+    assert (result["status"], result["reason"]) == (StageStatus.CACHED, reason)
+    deferred = result["deferred_writes"] if "deferred_writes" in result else DeferredWrites()
+    assert set(deferred) <= {"file_hash_entries"}, result
+    if no_commit:
+        assert path.read_bytes() == stripped
+    else:
+        assert path.read_text().replace("instance_of: skip/template\n", "", 1).encode() == stripped
+        assert "instance_of: skip/template\n" in path.read_text()
 
 
 def test_run_cache_restores_an_earlier_input_version(

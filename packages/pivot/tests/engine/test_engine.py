@@ -2057,6 +2057,7 @@ async def test_try_skip_returns_false_when_force(
             project_root=tmp_path,
             results=results,
             run_id="test",
+            no_commit=False,
         )
         assert skipped is False, "Should not skip when force=True"
         assert results == {}, "No results should be recorded"
@@ -2087,6 +2088,7 @@ async def test_try_skip_returns_false_when_no_lock(
             project_root=tmp_path,
             results=results,
             run_id="test",
+            no_commit=False,
         )
         assert skipped is False, "Should not skip when no lock file"
 
@@ -2125,6 +2127,7 @@ async def test_coordinator_skip_avoids_worker_dispatch(
             project_root=tmp_path,
             results=results,
             run_id="run-test",
+            no_commit=False,
         )
 
     assert skipped is True
@@ -2203,6 +2206,7 @@ async def test_coordinator_tier2_skip_when_generation_unavailable(
             project_root=tmp_path,
             results=results,
             run_id="run-tier2-test",
+            no_commit=False,
         )
 
     assert skipped is True
@@ -2260,6 +2264,7 @@ async def test_coordinator_skip_check_gives_up_its_save_after_2_s_of_a_held_writ
                     project_root=tmp_path,
                     results=results,
                     run_id="run-held-lock",
+                    no_commit=False,
                 )
             elapsed = time.monotonic() - started
     finally:
