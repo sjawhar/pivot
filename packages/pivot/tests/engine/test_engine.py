@@ -1530,6 +1530,39 @@ async def test_engine_deferred_reload_drops_removed_stages_from_every_queued_req
     ]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("on_error", "queued"),
+    [
+        pytest.param(OnError.KEEP_GOING, True, id="other-options-waits-to-replay"),
+        pytest.param(OnError.FAIL, False, id="session-options-covered-by-the-re-run"),
+    ],
+)
+async def test_engine_good_reload_keeps_a_stopped_request_with_other_options(
+    on_error: OnError, queued: bool
+) -> None:
+    """A good reload re-runs every stage with the session's options. The run a missing input
+    stopped replays after it when its options differ, and is covered by it when they match."""
+    stopped = _helper_run_request(["p/c"], on_error=on_error)
+
+    async with Engine() as engine:
+        pipeline = MagicMock()
+        engine._pipeline = pipeline
+        engine._load_pipeline = lambda _root: (pipeline, [])  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        missing = pathlib.Path("/project/data/raw/other.txt")
+        engine._missing_dependency_run = engine_mod._MissingDependencyRun(
+            request=stopped,
+            input_paths=frozenset({missing}),
+            resolved_input_paths=frozenset({missing}),
+        )
+        engine._pipeline_error = "input missing"
+
+        await engine._reload_registry()
+
+        assert engine.pipeline_error is None, "the good reload should clear the stop"
+        assert engine._restart_pending == ([stopped] if queued else [])
+
+
 # =============================================================================
 # Cleanup Tests
 # =============================================================================

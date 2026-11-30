@@ -1340,8 +1340,8 @@ class Engine:
         self._queue_cancelled_request()
         pending = self._take_queued(event)
         if pending is not None:
-            # Only a deferred reload's re-run starts while restarts wait; it runs those with its
-            # options too
+            # A run starts while restarts wait only when a reload's re-run or a missing-input
+            # recovery starts; it runs those with its options too
             pending = self._drop_removed_stages(pending)
             if pending is not None:
                 event = _merge_run_requests(pending, event)
@@ -1419,15 +1419,7 @@ class Engine:
                         )
                     )
 
-                # Replay what waits, the cancelled run's request first, unless a reload's re-run
-                # started; the others wait for the replay to end. While a missing input stops
-                # the session, they wait for the run that finds it. An otherwise invalid pipeline
-                # drops each request, so take the next until one starts or none is left.
-                while self._run_state == _RunState.IDLE and self._missing_dependency_run is None:
-                    restart = self._take_restart()
-                    if restart is None:
-                        break
-                    await self._handle_run_requested(restart)
+                await self._replay_restarts()
 
                 if self._run_state == _RunState.IDLE and not self._has_pending_work():
                     async with self._idle_condition:
@@ -1482,6 +1474,15 @@ class Engine:
         queued request of its options, else the oldest queued request."""
         self._queue_cancelled_request()
         return self._restart_pending.pop(0) if self._restart_pending else None
+
+    async def _replay_restarts(self) -> None:
+        """Replay what waits, the cancelled run's request first, when no run runs; the others
+        wait for the replay to end. While the pipeline is invalid (a missing input, a rejected
+        reload) they wait for the run or reload that fixes it."""
+        if self._run_state == _RunState.IDLE and self._pipeline_error is None:
+            restart = self._take_restart()
+            if restart is not None:
+                await self._handle_run_requested(restart)
 
     def _drop_removed_stages_from_queue(self) -> None:
         """Take the stages a reload removed out of every request waiting to replay, the
@@ -3650,6 +3651,8 @@ class Engine:
         # reload removed; a re-run it started has taken those of its options. A queue a
         # missing input holds reaches here through a reload made while no run runs.
         self._drop_removed_stages_from_queue()
+        # A good reload that starts no run leaves the waiting requests to replay now
+        await self._replay_restarts()
         if not event["data_paths"]:
             return
         if reran:
@@ -3898,8 +3901,14 @@ class Engine:
         """
         old_pipeline = self._pipeline
         old_stages = old_pipeline.snapshot() if old_pipeline else {}
-        # A good reload re-runs every stage and a rejected one waits for its own fix, so neither
-        # replays the run a missing input stopped
+        # A good reload re-runs every stage with the session's options, and a rejected one waits
+        # for its own fix, so neither replays the run a missing input stopped; a run with other
+        # options waits to replay after the re-run instead, which does not cover it
+        missing = self._missing_dependency_run
+        if missing is not None and not _same_options(
+            missing.request, self.session_request(None, force=False, reason="reload")
+        ):
+            self._queue_restart(missing.request)
         self._missing_dependency_run = None
         root = project.get_project_root()
         try:

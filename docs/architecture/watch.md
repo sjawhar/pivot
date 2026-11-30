@@ -82,6 +82,8 @@ Every run of a watch session takes the session's options, which its command line
 
 A change that arrives while a run is in progress cancels that run and queues a restart. Queued requests with the same options merge into one restart, which covers the cancelled run's stages and theirs (all stages if any was all), so it never narrows what was going to run. Requests whose options differ never merge: each set of options replays in its own run, the cancelled run's first, then the oldest. A change that arrives while a run is still cancelling (a running stage has not finished) starts nothing alongside it: it joins the queued restarts. An explicit RPC `cancel`, whether it comes before or after those changes, keeps the cancelled run's own stages out of the restart, so only the changes replay. If a code reload was deferred to the end of that run, the restart with the options of the reload's re-run is folded into that re-run, and every queued restart loses the stages the reload removed.
 
+While the pipeline is invalid (a missing input, or an edit the reload rejected), queued restarts wait for the run or the reload that fixes it, then replay. A run that a missing input stopped, and whose options differ from the session's, replays after a good reload's re-run, which runs with the session's options and so does not cover it.
+
 ### Code or Config Changes
 
 When Python files or `pipeline.py` change:

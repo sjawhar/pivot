@@ -457,3 +457,47 @@ async def test_edit_removing_a_stage_during_a_run_reloads_after_it(
     assert [set(call["stages"] or []) for call in h.calls[1:]] == [{"p/a", "p/c"}], (
         "the reload's re-run should run the stages that are left"
     )
+
+
+@pytest.mark.anyio
+async def test_held_request_loses_a_stage_an_edit_removes_while_no_run_runs(
+    project_root: pathlib.Path,
+) -> None:
+    """A keep-going request for p/c in a fail-fast session waits while the startup run is
+    stopped on a missing input. An edit that removes p/c, reloaded while no run runs, takes p/c
+    out of that request: nothing runs p/c and the session survives the reload's re-run."""
+    input_txt = project_root / "data" / "raw" / "input.txt"
+    input_txt.unlink()
+    pipeline_py = project_root / "pipeline.py"
+    h = _Harness(project_root)
+    h.gates[0] = anyio.Event()
+    async with h:
+        await _helper_wait_until(lambda: len(h.calls) == 1)
+        h.inject(_helper_request(["p/c"], no_commit=False, on_error=OnError.KEEP_GOING))
+        await _helper_wait_until(lambda: bool(h.engine._restart_pending))
+        h.gates[0].set()
+        await _helper_wait_until(
+            lambda: h.engine.pipeline_error is not None
+            and h.idle()
+            and h.recorder.idle_count() >= 1
+        )
+        await _helper_settle()
+        assert ["p/c"] not in [call["stages"] for call in h.calls], "the request should wait"
+        assert h.engine._restart_pending, "the missing input should hold the request"
+
+        input_txt.write_text("x")
+        pipeline_py.write_text(_PIPELINE.replace('    c(pipeline.input("other.txt"))\n', ""))
+        h.inject(
+            CodeOrConfigChanged(
+                type="code_or_config_changed", paths=[str(pipeline_py)], data_paths=[]
+            )
+        )
+        await _helper_wait_until(
+            lambda: h.engine.pipeline_error is None and h.idle() and h.recorder.idle_count() >= 2
+        )
+        await _helper_settle()
+
+    assert ["p/c"] not in [call["stages"] for call in h.calls], (
+        "no replay should name the stage the edit removed"
+    )
+    assert h.engine._restart_pending == [], "the request left with no stage should be dropped"
