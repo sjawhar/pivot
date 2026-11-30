@@ -1114,8 +1114,6 @@ def repro(
             context_pipeline = cli_decorators.get_pipeline_from_context()
             if context_pipeline is not None:
                 for pipeline in loaded_pipelines:
-                    # Naming the discovered file gives that pipeline itself, and a pipeline
-                    # cannot include itself.
                     if pipeline is not context_pipeline:
                         context_pipeline.include(pipeline)
             else:

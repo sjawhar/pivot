@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
 import click
 
 from pivot import discovery, names, project, types
+from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 
 if TYPE_CHECKING:
@@ -109,7 +110,7 @@ _PIPELINE_FILENAMES = frozenset((discovery.PIPELINE_PY_NAME,))
 
 def _is_pipeline_file(target: str) -> bool:
     path = pathlib.Path(target)
-    return path.is_file() and path.name in _PIPELINE_FILENAMES
+    return path.name in _PIPELINE_FILENAMES and path.is_file()
 
 
 def _require_outside_files_alone(targets: list[str]) -> None:
@@ -128,8 +129,6 @@ def _require_outside_files_alone(targets: list[str]) -> None:
     ]
     if not outside or len(targets) == 1:
         return
-    from pivot.cli import decorators as cli_decorators
-
     discovered = cli_decorators.get_pipeline_from_context()
     beside = (
         "another pipeline file outside the project"
@@ -151,7 +150,6 @@ class PipelineFileTargets(NamedTuple):
     stages: set[str]
     remaining: list[str]
     pipelines: list[PipelineLike]
-    # The files loaded, so a watch session can load them again beside each reload
     files: list[pathlib.Path]
 
 

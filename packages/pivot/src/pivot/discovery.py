@@ -1194,7 +1194,6 @@ def load_pipeline_from_path(
                 _require_project_state(pipeline, project_root)
             except BaseException:
                 if joined:
-                    # A fresh session closes below and takes the file's modules with it
                     _rollback_import_attempt(
                         session, owned_before, displaced_before, pickle_by_value_before
                     )

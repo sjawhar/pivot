@@ -731,8 +731,10 @@ class Engine:
     # while none does: no run start or expansion changes the registry under them
     _registry_readers: int
     _registry_unread: anyio.Event
-    # The pipeline.py files named as targets, loaded again beside each reload
+
     _pipeline_files: list[pathlib.Path]
+    _session_targets: list[str] | None
+    _pipeline_file_stages: set[str]
 
     def __init__(
         self,
@@ -765,10 +767,8 @@ class Engine:
         self._pipeline = pipeline
         self._all_pipelines = all_pipelines
         self._pipeline_files = list(pipeline_files or [])
-        self._session_targets: list[str] | None = list(targets) if targets else None
-        # The stages and mapped stages the named pipeline.py files hold at the latest reload: a
-        # file target runs what the file holds now, a stage added to it included
-        self._pipeline_file_stages: set[str] = set()
+        self._session_targets = list(targets) if targets else None
+        self._pipeline_file_stages = set[str]()
         self._state = EngineState.IDLE
         self._sources = list[EventSource]()
         self._sinks = list[EventSink]()
@@ -3662,8 +3662,6 @@ class Engine:
         if reran and self._session_targets is None:
             _logger.debug("Data changed with the code - the reload's re-run covers the change")
             return
-        # A session started with targets re-runs only them, so the batch's data changes run the
-        # stages they affect, as a data change alone does
         await self._handle_data_artifact_changed(
             DataArtifactChanged(type="data_artifact_changed", paths=event["data_paths"])
         )
@@ -3756,15 +3754,17 @@ class Engine:
         templates = self._require_pipeline().list_templates()
         if self._session_targets is not None:
             schedulable = set(stages)
-            wanted = dict.fromkeys([*self._session_targets, *sorted(self._pipeline_file_stages)])
+            targets = list(
+                dict.fromkeys([*self._session_targets, *sorted(self._pipeline_file_stages)])
+            )
             stages = [
                 name
-                for name in self._current_targets(list(wanted))
+                for name in self._current_targets(targets)
                 if registry.run_target(name, templates) in schedulable
             ]
             if not stages:
                 reasons = list[str]()
-                for name in wanted:
+                for name in targets:
                     cause = left_out.get(registry.run_target(name, templates))
                     reason = cause.format_user_message() if cause else "no longer in the pipeline"
                     reasons.append(f"{name}: {reason}")
@@ -3785,7 +3785,7 @@ class Engine:
             ):
                 width = engine_graph.get_width(
                     engine_graph.get_stage_dag(self._graph),
-                    list(dict.fromkeys(registry.run_target(name, templates) for name in stages)),
+                    [registry.run_target(name, templates) for name in stages],
                     limit=executor_core.configured_worker_count(self._session_max_workers),
                 )
                 if self._worker_pool is None:
