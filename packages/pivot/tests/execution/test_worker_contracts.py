@@ -2439,7 +2439,8 @@ def test_staged_output_pivot_cannot_remove_never_hides_the_writer_error(
 ) -> None:
     """When a sibling's writer fails and a staged output cannot be removed (a directory holding
     one Pivot cannot read), the writer's error is the stage's error, every other staged output is
-    still removed, and a warning names the one left."""
+    still removed, and the one left is renamed to `<output>.pivot-kept-<hex>`, a name no later
+    run reads as an output, which a warning names."""
     project_root = tmp_path / "project"
     project_root.mkdir()
     store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
@@ -2455,11 +2456,11 @@ def test_staged_output_pivot_cannot_remove_never_hides_the_writer_error(
             {model: "weights", last: "last", metrics: {1, 2}}, store, project_root
         )
 
-    staged_model = f".pivot-staged.{store.resolve_display_path(model).name}"
-    output_dir = store.resolve_display_path(model).parent
-    assert sorted(path.name for path in output_dir.iterdir()) == [staged_model]
+    output_path = store.resolve_display_path(model)
+    (kept,) = output_path.parent.iterdir()
+    assert kept.name.startswith(f"{output_path.name}.pivot-kept-"), kept
     assert [record.levelno for record in caplog.records] == [logging.WARNING]
-    assert staged_model in caplog.records[0].getMessage()
+    assert str(kept) in caplog.records[0].getMessage()
 
 
 @pytest.mark.parametrize("kind", ["file", "directory", "directory-output-member"])
@@ -2506,8 +2507,9 @@ def test_writer_failure_keeps_a_returned_path_whose_move_stopped_part_way(
 ) -> None:
     """Across filesystems, moving a returned directory into the staging path copies it and then
     deletes the source, which a read-only subdirectory inside it stops part way. The failed
-    stage then keeps the complete copy, at the staging path, and names it in a warning, rather
-    than remove it and leave the stage's half-deleted source as the only copy."""
+    stage then keeps the complete copy beside the output as `<output>.pivot-kept-<hex>`, a name
+    no later run reads as an output, and names it in a warning, rather than remove it and leave
+    the stage's half-deleted source as the only copy."""
     project_root = tmp_path / "project"
     project_root.mkdir()
     store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
@@ -2534,16 +2536,16 @@ def test_writer_failure_keeps_a_returned_path_whose_move_stopped_part_way(
             {model: returned, metrics: {"acc": {0.9}}}, store, project_root
         )
 
-    staged = store.resolve_display_path(model).with_name(
-        f".pivot-staged.{store.resolve_display_path(model).name}"
-    )
-    assert _helper_files_under(staged) == {
+    output_path = store.resolve_display_path(model)
+    (kept,) = output_path.parent.iterdir()
+    assert kept.name.startswith(f"{output_path.name}.pivot-kept-"), kept
+    assert _helper_files_under(kept) == {
         "kept.bin": b"kept",
         "locked": None,
         "locked/weights.bin": b"weights",
     }
     assert [record.levelno for record in caplog.records] == [logging.WARNING]
-    assert str(staged) in caplog.records[0].getMessage()
+    assert str(kept) in caplog.records[0].getMessage()
     assert str(returned) in caplog.records[0].getMessage()
 
 

@@ -559,8 +559,11 @@ stage fails and the previous outputs, cache and lock stay as they were. A file
 or directory the stage returned as a `pathlib.Path` output is moved back where
 the stage left it. When Pivot cannot move it back, because part of it is still
 where the stage left it (a move from another filesystem stopped part way), it
-keeps the whole copy beside the output as `.pivot-staged.<name>` and names it
-in a warning.
+keeps the whole copy beside the output as `<name>.pivot-kept-<hex>` and names
+it in a warning. The copy stays there until you move or delete it; while it
+holds a `.pvt` file that is not tracking data, `pivot gc` refuses to collect
+and `pivot status` warns that it skips that file, as for any such file in the
+project.
 
 ---
 

@@ -2303,20 +2303,46 @@ def _write_outputs_with_store(
             del staged[ref]
     finally:
         # What a failed write staged goes: a path the stage returned back where the stage left
-        # it, the rest removed. One Pivot cannot move back or remove is named and kept; the stage
-        # fails with its own error
+        # it, the rest removed. One Pivot cannot move back or remove is kept under a name no later
+        # run reads as an output, and a warning names it; the stage fails with its own error
         for ref, staged_path in staged.items():
             try:
                 _give_back_returned_paths(ref, checked[ref], staged_path)
                 cache.remove_output(staged_path)
             except OSError as error:
-                logger.warning(
-                    "Could not clean up %s, written for stage '%s' before it failed: %s",
-                    staged_path,
-                    ref.identity.producer,
-                    error,
-                )
+                _keep_staged(ref, staged_path, store.resolve_display_path(ref), error)
     return WrittenOutputs(paths=paths, pvt_members=written)
+
+
+def _keep_staged(
+    ref: types.ArtifactRef, staged_path: pathlib.Path, output_path: pathlib.Path, reason: OSError
+) -> None:
+    """Rename ``staged_path``, which a failed write could not give back or remove, beside
+    ``output_path`` under ``cache.kept_path``: never left under the staging name, which a later
+    writer of the output steps around and an output reader may read by its extension. A warning
+    names where it is; it stays there until the user moves or deletes it."""
+    producer = ref.identity.producer
+    kept = cache.kept_path(output_path)
+    try:
+        staged_path.rename(kept)
+    except OSError as e:
+        logger.warning(
+            "Could not clean up %s, written for stage '%s' before it failed (%s), nor keep it "
+            + "at %s: %s",
+            staged_path,
+            producer,
+            reason,
+            kept,
+            e,
+        )
+        return
+    logger.warning(
+        "Could not clean up what stage '%s' wrote for %s before it failed (%s); it is at %s",
+        producer,
+        output_path,
+        reason,
+        kept,
+    )
 
 
 def _give_back_returned_paths(
