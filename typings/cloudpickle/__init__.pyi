@@ -5,6 +5,8 @@ from typing import override
 
 from _typeshed import SupportsWrite
 
+__version__: str
+
 class Pickler(pickle.Pickler):
     def __init__(
         self,

@@ -51,10 +51,11 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 
   Both read cloudpickle internals: the reduce value its private `_dynamic_class_reduce` gives a
   class, which any other form leaves alone, and its private class tracker
-  `_DYNAMIC_CLASS_TRACKER_BY_ID`, which `core.py` reads at import. `packages/pivot/pyproject.toml`
-  caps cloudpickle below 3.2 for them; check both before widening it. `test_worker_pickling.py`
-  fails on a cloudpickle release that changes either, and its control fails on one that builds
-  such a class by itself.
+  `_DYNAMIC_CLASS_TRACKER_BY_ID`, which `core.py` reads at import, refusing a release without it
+  with an `ImportError` that names the supported range. `packages/pivot/pyproject.toml` caps
+  cloudpickle below 3.2 for them (keep that message in step); check both before widening it.
+  `test_worker_pickling.py` fails on a cloudpickle release that changes either, and its control
+  fails on one that builds such a class by itself.
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker

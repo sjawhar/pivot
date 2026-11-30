@@ -889,3 +889,27 @@ def test_cloudpickle_alone_cannot_send_a_registry_of_subclasses_of_subclasses() 
 
     assert returncode != 0, out
     assert "_double not found" in err, err
+
+
+def test_a_cloudpickle_without_the_class_tracker_is_refused_with_the_supported_range() -> None:
+    """A cloudpickle that lacks the class tracker ``core`` reads (one an installer let past the
+    cap, as pip does for another package's conflicting requirement) is refused as Pivot's
+    executor is imported, with a message that names the cloudpickle range Pivot supports, not a
+    bare ``AttributeError`` on a private name."""
+    load = (
+        "import cloudpickle.cloudpickle as module\n"
+        "del module._DYNAMIC_CLASS_TRACKER_BY_ID\n"
+        "import pivot.executor.core\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", load],
+        capture_output=True,
+        check=False,
+        cwd="/",
+        timeout=60,
+    )
+    err = done.stderr.decode()
+
+    assert done.returncode != 0, "the import should fail without the tracker"
+    assert "cloudpickle" in err, err
+    assert "<3.2" in err, err

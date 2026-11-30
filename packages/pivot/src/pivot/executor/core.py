@@ -221,8 +221,15 @@ type _ClassReduce = tuple[
 
 # cloudpickle's record of the classes it sends by value that this process holds, by tracker id
 # (its private ``_DYNAMIC_CLASS_TRACKER_BY_ID``). Read without a fallback: a release without it
-# fails here, at import, where one would otherwise load registries of empty classes silently.
-_TRACKED_CLASSES: Final[Mapping[str, type]] = cloudpickle_module._DYNAMIC_CLASS_TRACKER_BY_ID  # pyright: ignore[reportPrivateUsage] - cloudpickle keeps no public class tracker
+# is refused here, at import, where one would otherwise load registries of empty classes silently.
+try:
+    _TRACKED_CLASSES: Final[Mapping[str, type]] = cloudpickle_module._DYNAMIC_CLASS_TRACKER_BY_ID  # pyright: ignore[reportPrivateUsage] - cloudpickle keeps no public class tracker
+except AttributeError as error:
+    raise ImportError(
+        f"Pivot supports cloudpickle>=3.0,<3.2, and cloudpickle {cloudpickle.__version__} is "
+        + "installed: it has no _DYNAMIC_CLASS_TRACKER_BY_ID, which Pivot's executor reads. "
+        + "Install a supported cloudpickle."
+    ) from error
 
 
 class Pickler(cloudpickle.Pickler):
