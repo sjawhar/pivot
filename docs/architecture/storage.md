@@ -19,8 +19,8 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 | `inode:` | `(st_dev, st_ino)` → the `hash:` key of one path with that identity; served only after the stat and the recorded path's device, inode and change time match |
 | `gen:` | artifact identity (`stage` or `stage:key`) → output generation counter |
 | `dep:` | `stage:dep_identity` → the dependency's generation when the stage ran; a file of a directory output records its directory's identity |
-| `runcache:` | `stage:input_hash` → the run's output hashes (`run_history.RunCacheEntry`) |
-| `run:` | run id → run history manifest |
+| `runcache:` | `stage:input_hash` → the run's output hashes (`run_history.RunCacheEntry`), filed under the run's ID (`pivot commit`: a new ID of no recorded run) |
+| `run:` | run id → run history manifest; `StateDB.prune_runs` keeps the newest `core.run_history_retention` runs, and the `runcache:` rows `run_history.run_cache_keeps` keeps: a row no run filed (`__` prefix), a kept run's, or one whose ID carries a time no older than the oldest kept run's |
 | `sm:` | fingerprint manifest cache (stage manifests and source maps); best-effort, never needed for correctness |
 | `fp:` | AST fingerprint and hash cache |
 | `remote:` | `remote_name:hash` → present when the remote is known to hold the object |

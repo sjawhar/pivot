@@ -912,11 +912,11 @@ def _pvt_keys(
 
     A ``.pvt`` this pivot cannot fully interpret refuses the collection
     (``_UninterpretableRecordError``, naming it): YAML that does not parse (a git merge's
-    conflict markers), a key or field it does not read, or a hash that is not a cache key. Since
-    #523 a directory's ``.pvt`` names its files only through its listing, so no reading of the
-    text alone can say which objects such a ``.pvt`` keeps.
+    conflict markers), a key or field it does not read, or a hash that is not a cache key. A
+    directory's ``.pvt`` names its files only through its listing, so no reading of the text
+    alone can say which objects such a ``.pvt`` keeps.
 
-    A ``.pvt`` a stage wrote into its own directory output (#540, ``stage_member``) is that
+    A ``.pvt`` a stage wrote into its own directory output (``stage_member``) is that
     stage's data, not a record: nothing restores from it. One that parses keeps its keys, but a
     listing it lacks does not refuse; one that does not parse names nothing. Every other ``.pvt``
     is a tracked file's record.
@@ -1047,7 +1047,7 @@ def _row_keys(output: run_history.OutputHashEntry, source: str, listings: _Listi
 
 
 def _run_cache_keys(
-    state_dir: pathlib.Path, listings: _Listings, valid_run_ids: set[str] | None = None
+    state_dir: pathlib.Path, listings: _Listings, valid_run_ids: frozenset[str] | None = None
 ) -> tuple[set[str], int]:
     """Every key the run-cache rows of one project's database name, and the number of rows.
 
@@ -1060,9 +1060,9 @@ def _run_cache_keys(
     parse, a key it does not know, a field of the wrong type, a hash that is not a cache key)
     refuses the collection, naming it (``_UninterpretableRecordError``).
 
-    ``valid_run_ids`` restricts the rows to those a run-history prune would keep — its sentinel
-    rows (``__``-prefixed) and the rows of runs within the retention — so the plan counts an
-    object whose only record is a row the confirmed run will drop (``StateDB.prune_runs``)."""
+    ``valid_run_ids`` (the run IDs a run-history prune keeps) restricts the rows to those that
+    prune keeps (``run_history.run_cache_keeps``), so the plan counts an object whose only
+    record is a row the confirmed run will drop (``StateDB.prune_runs``)."""
     database = state_dir / "state.lmdb"
     if not database.exists():
         return set(), 0
@@ -1084,11 +1084,8 @@ def _run_cache_keys(
             )
         rows.append((source, cast("run_history.RunCacheEntry", row)))
     if valid_run_ids is not None:
-        rows = [
-            (source, entry)
-            for source, entry in rows
-            if entry["run_id"].startswith("__") or entry["run_id"] in valid_run_ids
-        ]
+        keeps = run_history.run_cache_keeps(valid_run_ids)
+        rows = [(source, entry) for source, entry in rows if keeps(entry["run_id"])]
     keys = set(no_commit_reads)
     for source, entry in rows:
         if "reads" in entry:
@@ -1101,7 +1098,7 @@ def _run_cache_keys(
 def _scope_state_dirs(scope: ProjectScope) -> tuple[pathlib.Path, ...]:
     """Every state layout this project can use to name cache objects.
 
-    #503 keeps a 0.5.2 project's old `.pivot` records readable after it configures another
+    A 0.5.2 project's old `.pivot` records stay readable after it configures another
     state directory. A collection must read both: the newer configuration does not prove that
     the legacy directory names nothing.
     """
@@ -1337,7 +1334,7 @@ def _walk_project(
                     try:
                         key = cache.get_symlink_cache_key(path, object_root)
                     except exceptions.UnreadableLinkError:
-                        # #519 cannot classify the link as a cache object. It may name a live
+                        # The link cannot be classified as a cache object. It may name a live
                         # object, so preserve every object and name this link in the warning.
                         outward.append(path)
                         continue
@@ -1385,7 +1382,7 @@ def _link_target(
     the cache (listed object by object, never walked), with the key of the whole-directory tree
     it links to when it is one.
 
-    ``project.real_location_outside`` is the containment rule (#533); a link it cannot
+    ``project.real_location_outside`` is the containment rule; a link it cannot
     resolve counts as outside, because where it leads is unknown. Only a link into
     ``<cache>/files`` or ``<cache>/trees`` is the cache's own: the cache root can be a broad
     scratch directory that also holds a user's data (``PIVOT_CACHE_DIR=/scratch``), and records
@@ -1425,12 +1422,13 @@ def collect_roots(
     snapshot: StoreSnapshot,
     *,
     prune_state_dir: pathlib.Path | None = None,
-    valid_run_ids: set[str] | None = None,
+    valid_run_ids: frozenset[str] | None = None,
 ) -> Roots:
     """Read every record of every project in scope and return the keys they name.
 
-    ``prune_state_dir`` and ``valid_run_ids`` restrict that project's run-cache rows to the ones
-    a run-history prune keeps, so the plan reflects the confirmed run's prune (B3/B4).
+    ``prune_state_dir`` and ``valid_run_ids`` (the run IDs a run-history prune keeps, None when
+    it drops no row) restrict that project's run-cache rows to the ones the prune keeps, so the
+    plan reflects the confirmed run's prune.
 
     Raises:
         ProjectUnreadableError: a project in scope cannot be read, so what it names is
