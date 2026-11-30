@@ -280,22 +280,6 @@ def test_gc_keeps_an_object_only_a_workspace_symlink_names(
     assert out.resolve().exists(), "the checked-out output must not dangle"
 
 
-def test_gc_keeps_an_object_only_a_cache_ref_names(
-    workspace: Workspace, runner: click.testing.CliRunner
-) -> None:
-    """A `kind: cache` store keeps its refs inside the object root."""
-    referenced = _helper_publish(workspace, "referenced")
-    _helper_publish(workspace, "unnamed")
-    ref = workspace["object_root"] / "refs" / "demo" / "train"
-    ref.parent.mkdir(parents=True)
-    ref.symlink_to(cache.get_cache_path(workspace["object_root"], referenced).resolve())
-
-    result = _helper_run(runner, "--yes", "--grace-hours", "0")
-
-    assert result.exit_code == 0, result.output
-    assert _helper_keys(workspace) == {referenced}, result.output
-
-
 def test_gc_keeps_a_tree_only_a_workspace_symlink_names(
     workspace: Workspace, runner: click.testing.CliRunner
 ) -> None:

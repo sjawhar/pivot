@@ -161,8 +161,8 @@ def gc_cmd(
 ) -> None:
     """Remove the cache objects no record names.
 
-    Pivot keeps every object named by a stage lock, a `.pvt` file, a run-cache row, a
-    workspace link or a cache ref, in this project and in every project the cache records;
+    Pivot keeps every object named by a stage lock, a `.pvt` file, a run-cache row or a
+    workspace link, in this project and in every project the cache records;
     every object published in the last --grace-hours; and every object a directory entry
     outside the cache still hardlinks. It removes the rest, and first prunes this project's
     run history to core.run_history_retention, as every pipeline run does.

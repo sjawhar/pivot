@@ -683,8 +683,8 @@ KILL_MARK = {kill_mark!r}
 @stage
 def bundle() -> Annotated[dict[str, pathlib.Path], directory]:
     if os.path.exists(KILL_MARK):
-        # The worker dies as SIGKILL or the OOM killer would stop it: while it moves the member
-        # it staged, and has recorded, into the output
+        # The worker dies as SIGKILL or the OOM killer would stop it: while it renames the output
+        # it staged, whose `*.pvt` it has recorded, into place
         replace = pathlib.Path.replace
 
         def replace_or_die(self, target):
@@ -705,12 +705,13 @@ with Pipeline("b") as pipeline:
 """
 
 
-def test_worker_killed_while_moving_a_staged_member_leaves_nothing_that_blocks_the_output(
+def test_worker_killed_while_placing_a_staged_output_leaves_nothing_that_blocks_it(
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """A directory output's `PathOnly` member is a directory holding a `*.pvt`. The worker stages
-    it, records the `*.pvt` as the stage's, and is killed while it moves it into the output. The
-    staged copy it leaves is beside the output, not in it, so the next run and a forced checkout
+    the whole output beside its path, records the `*.pvt` as the stage's, and is killed while it
+    renames the staged output into place. The staged copy it leaves, `*.pvt` included, is beside
+    the output, and the output holds no `*.pvt` then, so the next run and a forced checkout
     succeed and keep the stage's file, rather than refuse it as a user's sidecar."""
     kill_mark = tmp_path / "kill-the-worker"
     with isolated_pivot_dir(runner, tmp_path) as root:
@@ -724,8 +725,9 @@ def test_worker_killed_while_moving_a_staged_member_leaves_nothing_that_blocks_t
         kill_mark.unlink()
 
         assert killed.exit_code != 0, killed.output
-        assert list((root / "data" / "b").rglob("*.pivot-staged*")), "no staged copy was left"
-        assert not list(output.rglob("*.pivot-staged*")), "the staged copy is inside the output"
+        (staged,) = output.parent.glob(f".pivot-staged*{output.name}")
+        assert (staged / "docs.d" / "notes.pvt").read_text() == "ordinary stage output"
+        assert not list(output.rglob("*.pvt")), "a `*.pvt` the run staged is inside the output"
         results = [
             runner.invoke(cli.cli, command)
             for command in (["repro", "--force"], ["checkout", "--force"])

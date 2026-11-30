@@ -1,12 +1,12 @@
 """Collect the cache objects no live record names.
 
-Liveness is read from disk, never inferred. Six classes of record name an object: a stage
+Liveness is read from disk, never inferred. Five classes of record name an object: a stage
 lock (``outs``, ``deps`` and the objects its run read by hash, ``reads``), a ``.pvt`` file, a
 run-cache row (its outputs and its ``reads``), a ``nocommit:`` record's ``reads`` (which
-``pivot commit`` writes into the lock), a workspace link into the cache, and a ref under
-``<cache>/files/refs``. Each contributes a file's hash, or, for a directory, the hash of its
-listing — which is itself the cache object at that hash, and the name of its whole-directory
-tree under ``<cache>/trees`` — and every file hash that listing names (``storage/listing.py``).
+``pivot commit`` writes into the lock), and a workspace link into the cache. Each contributes
+a file's hash, or, for a directory, the hash of its listing — which is itself the cache object
+at that hash, and the name of its whole-directory tree under ``<cache>/trees`` — and every file
+hash that listing names (``storage/listing.py``).
 A directory whose listing this collection cannot read refuses it: the members are unknown, and
 a collection that cannot read a record never licences a delete.
 
@@ -97,7 +97,7 @@ class Roots(TypedDict):
 
     named: set[str]  # stage locks and .pvt files
     run_cache: set[str]
-    linked: set[str]  # workspace links and cache refs
+    linked: set[str]  # workspace links
     counts: RootCounts
     # Directories inside a scope that are symlinks leaving the project. The collection does not
     # follow one (the containment rule) and does not read its records, so it keeps every object
@@ -489,7 +489,7 @@ def _other_view_reason(
 def _cache_mount_reasons(
     snapshot: StoreSnapshot, points: frozenset[str] | None
 ) -> list[tuple[str, str]]:
-    """Why the cache's register or refs may be hidden by a mount this view cannot confirm.
+    """Why the cache's register may be hidden by a mount this view cannot confirm.
 
     Each view's record is checked: this view's recorded mounts must be mounted now, and another
     view's record may name no mount under the cache root, since this view cannot check it.
@@ -1488,13 +1488,6 @@ def collect_roots(
             raise ProjectUnreadableError(scope, str(e), REMEDY_LISTING) from e
         except _UninterpretableRecordError as e:
             raise ProjectUnreadableError(scope, str(e), REMEDY_RECORD) from e
-
-    refs = object_root / "refs"
-    if refs.is_dir():
-        roots["counts"]["links"] += len(
-            ref_keys := _walk_project(refs, object_root, trees, None).keys
-        )
-        roots["linked"] |= ref_keys
     return roots
 
 

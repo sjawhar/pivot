@@ -41,8 +41,9 @@ if TYPE_CHECKING:
 
     import click.testing
 
+    from pivot import types
     from pivot.registry import PipelineLike
-    from pivot.storage import listing
+    from pivot.storage import listing, ownership
 
 DepValue = compose.ArtifactHandle | str | list[compose.ArtifactHandle]
 
@@ -87,6 +88,19 @@ def cut(entry: str) -> str:
 with Pipeline("p") as pipeline:
     cut(pipeline.map(plan()))
 """
+
+
+def commit_output(
+    workspace: store.WorkspaceStore,
+    ref: types.ArtifactRef,
+    path: pathlib.Path,
+    *,
+    written: ownership.StageMembers | None = None,
+) -> types.HashInfo:
+    """Commit the output ``ref`` written at ``path`` as a stage run does, outside any naming
+    unit: ``prepare_commit``, then ``finish_commit``; returns the record its lock keeps."""
+    hashed = workspace.prepare_commit(ref, path, written=written)
+    return workspace.finish_commit(ref, path, hashed, written=written)
 
 
 def track_without_data(data_path: pathlib.Path) -> pathlib.Path:

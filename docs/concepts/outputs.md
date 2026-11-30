@@ -551,16 +551,29 @@ After a stage returns, Pivot:
 1. Checks that a `TypedDict` return value contains every declared key, and
    checks every output's value (a directory output's keys, and that a returned
    `pathlib.Path` lies outside the project) before writing any of them
-2. Replaces each previous output with the new value, written by its writer to
-   the path above, creating directories
-3. Hashes each file and copies it into `<state dir>/cache/` (except metrics)
-4. Records the hashes in the stage's lock file under `<state dir>/stages/`
+2. Writes each output with its writer to a hidden path beside its own
+   (`.pivot-staged.<name>`), creating directories, and checks that the writer
+   created it (each file of a directory output)
+3. Once every output is written, replaces each previous output with its new one
+4. Hashes each file and copies it into `<state dir>/cache/` (except metrics)
+5. Records the hashes in the stage's lock file under `<state dir>/stages/`
 
-The previous output stays on disk while the stage runs, so a stage that reads
-its own output path sees the last run's file. Read a previous output through
-`pipeline.previous()` on an `incremental` output instead. If a check in step 1
-fails, the stage fails and the previous outputs, cache and lock stay as they
-were.
+The previous output stays on disk while the stage runs and while its new
+outputs are written, so a stage that reads its own output path sees the last
+run's file. Read a previous output through `pipeline.previous()` on an
+`incremental` output instead. If a check in step 1 or a writer in step 2 fails
+(a value its format cannot encode, a returned path that does not exist), the
+stage fails and the previous outputs, cache and lock stay as they were. A file
+or directory the stage returned as a `pathlib.Path` output is moved back where
+the stage left it. When Pivot cannot move it back, because part of it is still
+where the stage left it (a move from another filesystem stopped part way), it
+keeps the whole copy beside the output as `<name>.pivot-kept-<hex>` and names
+it in a warning. For an output name of 236 to 241 bytes that kept name is
+longer than the filesystem allows, so the copy stays under its staging name,
+`.pivot-staged.<name>`, which the warning names. The copy stays there until you
+move or delete it; while it holds a `.pvt` file that is not tracking data,
+`pivot gc` refuses to collect and `pivot status` warns that it skips that
+file, as for any such file in the project.
 
 ---
 
