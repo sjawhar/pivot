@@ -331,6 +331,27 @@ def _commit_stages(
                     failed.append(stage_name)
                     continue
 
+            # The "trust me" commit records the fingerprint, and only a run's import hook sees an
+            # import the fingerprint does not cover. The previous lock's rerun marks were set for
+            # its static code, so after a code edit nothing can say which apply, and the bare
+            # fingerprint would let an edit to a module only that run saw serve these outputs as
+            # cached. Refuse the stage before the unit instead: a run decides its marks afresh.
+            if writer_manifest is None and previous_lock is not None:
+                mark_reason = skip.rerun_mark_reason(previous_lock["code_manifest"])
+                if (
+                    mark_reason is not None
+                    and skip.strip_rerun_marks(previous_lock["code_manifest"]) != fingerprint
+                ):
+                    logger.error(
+                        "Stage '%s': its code changed since the run its lock records, which "
+                        + "marked it to rerun (%s); committing these outputs would drop that "
+                        + "mark; run it again — skipping",
+                        stage_name,
+                        mark_reason,
+                    )
+                    failed.append(stage_name)
+                    continue
+
             # A read by hash names nothing until a lock does: an object the run read (its
             # nocommit: record's, or the previous lock's that a trust-me commit keeps) may have
             # left the cache since. Fetch each again before the unit (no download inside one);

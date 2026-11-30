@@ -441,7 +441,11 @@ def test_carry_rerun_marks_keeps_marker_when_static_fingerprint_is_unchanged(mar
 
 
 @pytest.mark.parametrize("mark", [_UNCOVERED_MARK, _EDITED_MARK])
-def test_carry_rerun_marks_drops_marker_after_a_code_edit(mark: str) -> None:
+def test_carry_rerun_marks_does_not_carry_the_marks_of_other_static_code(mark: str) -> None:
+    """Marks set for other static code describe a run of that code, so they are not carried. The
+    "trust me" commit never records a bare fingerprint over them: it refuses that stage instead
+    (`fingerprint/test_runtime_import_contract.py`,
+    `test_d3_hand_commit_after_a_code_edit_over_a_flagged_lock_is_refused`)."""
     previous = {"self:count": "aa", mark: ""}
     fingerprint = {"self:count": "bb"}
 

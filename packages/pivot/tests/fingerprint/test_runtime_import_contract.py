@@ -223,6 +223,70 @@ def test_d3_commit_after_a_flagged_committing_repro_is_described(tmp_path: pathl
         )
 
 
+def _lock_path(project: pathlib.Path) -> pathlib.Path:
+    return project / ".pivot" / "stages" / "t" / "count.lock"
+
+
+def _place_output_by_hand(project: pathlib.Path, text: str) -> None:
+    output = project / "data" / "t" / "count.yaml"
+    output.unlink()  # the committed output links to a read-only cache object
+    output.write_text(text)
+
+
+def test_d3_hand_commit_after_a_code_edit_over_a_flagged_lock_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Outputs placed by hand, committed after an edit to the stage's code over a flagged lock: the
+    fingerprint never sees the runtime import, and the lock's mark was set for other code, so a
+    commit has no mark to record, and the bare fingerprint would let an edit to the imported module
+    serve the hand-placed output as cached. `pivot commit`, named or bare, refuses the stage,
+    naming it, and leaves its lock as it was; `pivot repro`, as the refusal says, runs it."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT})
+    flagged = helpers.run_pivot(project, home, "repro")
+    assert flagged.returncode == 0, flagged.stdout + flagged.stderr
+    assert _UNCOVERED in _flat(flagged)
+    lock_before = _lock_path(project).read_bytes()
+    edited_code = _RUNTIME_IMPORT.replace("len(text.splitlines())", "len(text.splitlines()) + 10")
+    (project / "pipeline.py").write_text(edited_code)
+    _place_output_by_hand(project, "v: 14\n")
+
+    named = helpers.run_pivot(project, home, "commit", "t/count")
+    bare = helpers.run_pivot(project, home, "commit")
+
+    for result in (named, bare):
+        assert result.returncode == 1, result.stdout + result.stderr
+        message = _flat(result)
+        assert "Stage 't/count': its code changed since the run its lock" in message, message
+        assert "would drop that mark; run it again — skipping" in message, message
+    assert _lock_path(project).read_bytes() == lock_before
+    rerun = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in rerun.stdout, rerun.stdout
+    assert yaml.safe_load(_output(project))["v"] == 14
+
+
+def test_d3_hand_commit_over_a_flagged_lock_of_the_same_code_keeps_the_mark(
+    tmp_path: pathlib.Path,
+) -> None:
+    """With the stage's code unchanged since the flagged run, outputs placed by hand commit, the
+    lock keeps that run's mark, and an edit to the imported module reruns the stage."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT})
+    flagged = helpers.run_pivot(project, home, "repro")
+    assert flagged.returncode == 0, flagged.stdout + flagged.stderr
+    assert _UNCOVERED in _flat(flagged)
+    _place_output_by_hand(project, "v: 0\n")
+
+    committed = helpers.run_pivot(project, home, "commit")
+
+    assert committed.returncode == 0, committed.stdout + committed.stderr
+    assert "uncovered-import:helpers" in _lock_path(project).read_text()
+    _edit_lib(project)
+    edited = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/count", "status": "ran"' in edited.stdout, edited.stdout
+    assert yaml.safe_load(_output(project))["v"] == 103
+
+
 # D4 -------------------------------------------------------------------------------------------
 
 _ALREADY_IMPORTED = """\
