@@ -389,6 +389,64 @@ def test_d3_hand_commit_over_a_lock_of_the_code_now_ignores_a_stale_record_of_ot
     assert yaml.safe_load(_output(project))["v"] == 103
 
 
+# Two independent stages: `count` reads the module at run time, `plain` reads nothing.
+_TWO_STAGES = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def count(text: str) -> dict:
+    scope = {}
+    exec("import helpers.lib as loaded", scope)
+    return {"v": scope["loaded"].VALUE + len(text.splitlines())}
+
+
+@stage
+def plain(text: str) -> dict:
+    return {"p": len(text.splitlines())}
+
+
+with Pipeline("t") as pipeline:
+    count(pipeline.input("lines.txt", t=str))
+    plain(pipeline.input("lines.txt", t=str))
+"""
+
+
+def test_d3_hand_commit_refusing_one_stage_still_commits_the_stages_after_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Both stages' code edited, outputs placed by hand, `pivot commit t/count t/plain`: the
+    refusal of `t/count` (its flagged lock is of other code) is that stage's failure alone.
+    `t/plain`, named after it, commits its hand-placed output; the command exits 1 naming
+    `t/count`, whose lock is left as it was; the next run reruns `t/count` only."""
+    home = tmp_path / "home"
+    project = _project(tmp_path, {**_LIB, "pipeline.py": _TWO_STAGES})
+    flagged = helpers.run_pivot(project, home, "repro")
+    assert flagged.returncode == 0, flagged.stdout + flagged.stderr
+    assert _UNCOVERED in _flat(flagged)
+    count_lock = _lock_path(project).read_bytes()
+    (project / "pipeline.py").write_text(
+        _TWO_STAGES.replace("len(text.splitlines())}", "len(text.splitlines()) + 10}")
+    )
+    _place_output_by_hand(project, "v: 14\n")
+    plain_output = project / "data" / "t" / "plain.yaml"
+    plain_output.unlink()  # a committed output links to a read-only cache object
+    plain_output.write_text("p: 13\n")
+
+    committed = helpers.run_pivot(project, home, "commit", "t/count", "t/plain")
+
+    assert committed.returncode == 1, committed.stdout + committed.stderr
+    message = _flat(committed)
+    assert "Stage 't/count': its code changed since the run its lock" in message, message
+    assert "Committed 1 stage(s): t/plain Failed 1 stage(s): t/count" in message, message
+    assert _lock_path(project).read_bytes() == count_lock
+    rerun = helpers.run_pivot(project, home, "repro", "--json")
+    assert '"stage": "t/plain", "status": "cached"' in rerun.stdout, rerun.stdout
+    assert '"stage": "t/count", "status": "ran"' in rerun.stdout, rerun.stdout
+    assert yaml.safe_load(plain_output.read_text())["p"] == 13
+    assert yaml.safe_load((project / "data" / "t" / "count.yaml").read_text())["v"] == 14
+
+
 # D4 -------------------------------------------------------------------------------------------
 
 _ALREADY_IMPORTED = """\
