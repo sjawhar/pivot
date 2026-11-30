@@ -1009,9 +1009,6 @@ class Pipeline:
             path, path_policy.PathType.INPUT, self._root, context=f"Input '{name}'"
         )
         if os.path.isabs(path):
-            # A binding spelled absolutely is kept relative to the root, so the stage's key
-            # (`wire:<parameter>:path`) is the same for the project at any path. A spelling
-            # through a symlinked parent of the root is already refused above.
             path = str(normalized.relative_to(self._root))
         if format is None:
             if t is not None:
@@ -1262,8 +1259,6 @@ class Pipeline:
             map_source=map_source,
         )
         if node.no_fingerprint:
-            # A code file outside the project is refused where the stage is declared, so every
-            # command that loads the pipeline refuses it, each one named in the same error.
             self._validation_errors.extend(
                 registry.code_file_errors(original_func, node.code_deps, self._root, qualified_name)
             )

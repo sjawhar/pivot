@@ -542,10 +542,10 @@ def function_identity(func: Callable[..., Any]) -> FunctionIdentity:
     Module, qualname, source file (relative to the project root) and code hash say where the
     function is defined and what it does. A function whose file lies outside the project root
     is named without it: that path differs between two copies of one project, and a stage's key
-    must not. Closure cell values and default values say what it
-    was built with: `make_stage(2)` and `make_stage(5)` share a definition and differ only in
-    a cell. Values take their form (`_form`); an ArtifactHandle default is a wired input and is
-    named only as one. Library code is named by module and qualname only.
+    must not. Closure cell values and default values say what it was built with: `make_stage(2)`
+    and `make_stage(5)` share a definition and differ only in a cell. Values take their form
+    (`_form`); an ArtifactHandle default is a wired input and is named only as one. Library code
+    is named by module and qualname only.
 
     Used by the stage-manifest cache key, the form of a function value (loader config, partial
     arguments), and compose's check that one stage name is one stage. Within one
@@ -4777,9 +4777,6 @@ class _FormBuilder:
         code. Nothing in it is reported: the function's node walks its cells and defaults."""
         file = _project_file(func)
         if file is not None and pathlib.PurePath(file).is_absolute():
-            # A file outside the project root, an install path or a module beside the project,
-            # differs from machine to machine and between two copies of one project, so the
-            # module and qualified name name the function instead; user code keeps its hash.
             file = None
         identity = FunctionIdentity(
             module=getattr(func, "__module__", None) or "<unknown>",
@@ -4790,7 +4787,6 @@ class _FormBuilder:
             defaults=[],
         )
         if not is_user_code(func):
-            # A function the walk records by name is named by its module and qualified name only.
             if _recorded_by_name(func):
                 identity["file"] = None
             return identity
