@@ -555,6 +555,31 @@ def test_pull_fetches_a_listing_the_clone_lacks_before_it_expands(
 
 
 @pytest.mark.usefixtures("moto_services")
+def test_untargeted_pull_fetches_a_listing_the_clone_lacks_before_it_expands(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """`pivot pull` with no targets expands every mapped stage, as checkout does: in a clone
+    without the producer's committed listing it fetches that listing first, then the
+    instances' outputs, and its dry run counts the same files: the listing, p/plan's two files,
+    and the outputs of p/cut's and p/build's two instances."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    clone = _clone(root, home, tmp_path / "clone")
+    for listing in (clone / ".pivot" / "stages" / "p").glob("plan=*.listing"):
+        listing.unlink()  # as if the listing was never committed
+
+    dry_run = _ok(helpers.run_pivot(clone, home, "pull", "--dry-run", extra_env=env))
+    pulled = _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))
+
+    assert "Would pull 7 file(s)" in dry_run, dry_run
+    assert "7 transferred, 0 skipped, 0 failed" in pulled, pulled
+    assert _read(clone, "cut@a") == {"cut": 2}, pulled
+    assert _read(clone, "build@b") == {"built": 1004}, pulled
+
+
+@pytest.mark.usefixtures("moto_services")
 def test_push_of_a_mapped_stage_sends_the_listing_a_clone_needs_to_expand_it(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
@@ -634,7 +659,10 @@ def test_pull_of_a_mapped_stage_fails_naming_a_listing_the_remote_lacks(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """The listing p/cut expands over is neither committed nor on the remote: `pivot pull p/cut`
-    and its dry run exit 1, naming the listing and the mapped stage, and restore nothing."""
+    and its dry run exit 1, naming the listing and the mapped stage, and transfer and restore
+    nothing. `pivot pull` with no targets transfers what the remote holds, p/plain's output,
+    leaves p/cut unexpanded as checkout does, and exits 1 through checkout, which cannot restore
+    p/plan's output; its dry run and `pivot status --remote` count that one file."""
     root, home = _project_with_plain(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -649,7 +677,49 @@ def test_pull_of_a_mapped_stage_fails_naming_a_listing_the_remote_lacks(
         assert proc.returncode == 1, out
         assert "listing" in out and "p/cut" in out and "p/plan" in out, out
     assert _cache_objects(clone) == []
-    assert not (clone / "data" / "p" / "cut@a.yaml").exists()
+    status = json.loads(
+        _stdout(helpers.run_pivot(clone, home, "status", "--remote-only", "--json", extra_env=env))
+    )
+    dry_run = _ok(helpers.run_pivot(clone, home, "pull", "--dry-run", extra_env=env))
+    pulled = helpers.run_pivot(clone, home, "pull", extra_env=env)
+    out = pulled.stdout + pulled.stderr
+
+    assert status["remote"]["pull_count"] == 1, status
+    assert "Would pull 1 file(s)" in dry_run, dry_run
+    assert pulled.returncode == 1, out
+    assert "1 transferred, 0 skipped, 0 failed" in out, out
+    assert (clone / "data" / "p" / "plain.txt").is_file(), out
+    assert not (clone / "data" / "p" / "cut@a.yaml").exists(), out
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_untargeted_fetch_warns_and_goes_on_when_a_producer_cannot_be_fingerprinted(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """In a clone whose producer p/plan now reads a module-level dict, which fingerprinting
+    refuses, no mapped stage can be expanded. `pivot fetch` and `pivot status --remote` with no
+    targets warn naming the error and go on without the instances, as they did before they
+    expanded mapped stages; checkout and a run still report the error."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    clone = _clone(root, home, tmp_path / "clone")
+    pipeline_py = clone / "pipeline.py"
+    pipeline_py.write_text(
+        pipeline_py.read_text()
+        .replace("@stage\ndef plan(", 'SCALE = {"factor": 1}\n\n\n@stage\ndef plan(', 1)
+        .replace('{"value": value}', '{"value": value * SCALE["factor"]}', 1)
+    )
+
+    fetched = _ok(helpers.run_pivot(clone, home, "fetch", extra_env=env))
+    status = helpers.run_pivot(clone, home, "status", "--remote-only", "--json", extra_env=env)
+
+    assert "mapped stages are not expanded" in fetched, fetched
+    assert "fingerprinting failed" in fetched, fetched
+    assert "Fetched from 'origin':" in fetched, fetched
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert "remote" in json.loads(status.stdout), status.stdout
 
 
 @pytest.mark.usefixtures("moto_services")
@@ -699,6 +769,8 @@ def _cache_bytes(root: pathlib.Path) -> dict[str, bytes]:
         ("fetch", "--dry-run", "p/cut"),
         ("push", "--dry-run", "p/cut"),
         ("pull", "--dry-run", "p/plan"),
+        ("pull", "--dry-run"),
+        ("fetch", "--dry-run"),
         ("push", "--dry-run", "p/plan"),
     ],
 )
@@ -706,8 +778,9 @@ def test_a_dry_run_reads_a_committed_listing_without_caching_it(
     tmp_path: pathlib.Path, moto_services: dict[str, str], args: tuple[str, ...]
 ) -> None:
     """A clone holds p/plan's committed listing and nothing in its cache. A dry run of the
-    mapped stage, or of the directory output it is mapped over, reads that listing without
-    storing it as a cache object: the cache is byte for byte as it was."""
+    mapped stage, of the directory output it is mapped over, or of every referenced object,
+    reads that listing without storing it as a cache object: the cache is byte for byte as it
+    was."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))

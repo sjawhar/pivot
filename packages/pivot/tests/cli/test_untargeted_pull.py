@@ -1,0 +1,261 @@
+"""`pivot pull` and `pivot fetch` with no targets, against a remote that also holds superseded
+objects.
+
+Each test drives the installed `pivot` binary in a real git project, as a user does. The source
+project tracks `store/notes.txt` and runs one stage, `p/shout`, then changes both and pushes
+again: its moto S3 remote then holds the objects of the first version, which nothing references
+any more, beside those of the second, which the committed `.pvt` file and stage lock reference.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import TYPE_CHECKING, Protocol, TypedDict, cast
+
+import boto3
+import pytest
+import xxhash
+
+from tests import helpers
+
+if TYPE_CHECKING:
+    import pathlib
+    import subprocess
+
+_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def shout(words: str) -> str:
+    return words.upper()
+
+
+with Pipeline("p") as pipeline:
+    shout(pipeline.input("words.txt", t=str))
+"""
+
+_NOTES = "store/notes.txt"
+_OUTPUT = "data/p/shout.txt"
+
+
+class _MotoS3Client(Protocol):
+    """The boto3 S3 calls these tests make; boto3 ships no stubs."""
+
+    def create_bucket(self, **kwargs: object) -> object: ...
+
+    def delete_object(self, **kwargs: object) -> object: ...
+
+    def list_objects_v2(self, **kwargs: object) -> dict[str, object]: ...
+
+
+def _ok(proc: subprocess.CompletedProcess[str]) -> str:
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    return out
+
+
+def _helper_hash(path: pathlib.Path) -> str:
+    """The cache object name of the file at ``path``: its content hash."""
+    return xxhash.xxh64(path.read_bytes()).hexdigest()
+
+
+def _helper_cache_objects(root: pathlib.Path) -> set[str]:
+    """The content hash of every object in the project's cache."""
+    files = root / ".pivot" / "cache" / "files"
+    if not files.is_dir():
+        return set()
+    return {
+        path.parent.name + path.name
+        for path in files.glob("*/*")
+        if path.is_file() and not path.name.startswith(".")
+    }
+
+
+def _helper_remote_objects(s3: _MotoS3Client, bucket: str) -> set[str]:
+    """The content hash of every object the remote holds under its ``cache/files/`` prefix."""
+    listed = s3.list_objects_v2(Bucket=bucket, Prefix="cache/files/")
+    contents = cast("list[dict[str, str]]", listed.get("Contents", []))
+    return {"".join(item["Key"].split("/")[-2:]) for item in contents}
+
+
+def _helper_write_version(root: pathlib.Path, version: str) -> None:
+    (root / "data" / "raw" / "words.txt").write_text(f"words {version}\n")
+    (root / _NOTES).write_text(f"notes {version}\n")
+
+
+class _Source(TypedDict):
+    """The pushed, committed source project's HOME, remote and the objects of each version."""
+
+    home: pathlib.Path
+    env: dict[str, str]
+    s3: _MotoS3Client
+    bucket: str
+    superseded: set[str]
+    referenced: set[str]
+    notes: str  # the object of the tracked file's current version, one of ``referenced``
+
+
+def _helper_source(tmp_path: pathlib.Path, endpoint: str) -> tuple[pathlib.Path, _Source]:
+    """A source project pushed at two versions and committed at the second, and a fresh clone
+    of it pointed at the same remote, its cache empty."""
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "source"
+    root.mkdir()
+    env = {
+        "AWS_ENDPOINT_URL": endpoint,
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
+    bucket = f"untargeted-{uuid.uuid4().hex[:8]}"
+    s3 = cast(
+        "_MotoS3Client",
+        boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            region_name="us-east-1",
+            aws_access_key_id="x",
+            aws_secret_access_key="x",
+        ),
+    )
+    s3.create_bucket(Bucket=bucket)
+    for args in (
+        ("git", "init", "-q"),
+        ("git", "config", "user.email", "t@example.com"),
+        ("git", "config", "user.name", "t"),
+    ):
+        _ok(helpers.run_cli(root, home, *args))
+    _ok(helpers.run_pivot(root, home, "init"))
+    (root / "pipeline.py").write_text(_PIPELINE)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "store").mkdir()
+    (root / ".gitignore").write_text("/data/p/\n/store/notes.txt\n")
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "default_remote", "origin"))
+
+    _helper_write_version(root, "v1")
+    _ok(helpers.run_pivot(root, home, "track", _NOTES))
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    superseded = {_helper_hash(root / _NOTES), _helper_hash(root / _OUTPUT)}
+
+    _helper_write_version(root, "v2")
+    _ok(helpers.run_pivot(root, home, "track", "--force", _NOTES))
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    notes = _helper_hash(root / _NOTES)
+    referenced = {notes, _helper_hash(root / _OUTPUT)}
+
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "v2"))
+    clone = tmp_path / "clone"
+    _ok(helpers.run_cli(tmp_path, home, "git", "clone", "-q", str(root), str(clone)))
+    source = _Source(
+        home=home,
+        env=env,
+        s3=s3,
+        bucket=bucket,
+        superseded=superseded,
+        referenced=referenced,
+        notes=notes,
+    )
+    assert len(superseded | referenced) == 4, "each version should give two distinct objects"
+    assert _helper_remote_objects(s3, bucket) == superseded | referenced, (
+        "the remote should hold both versions' objects"
+    )
+    assert _helper_cache_objects(clone) == set(), "a fresh clone should hold no cache object"
+    return clone, source
+
+
+@pytest.mark.parametrize("command", ["pull", "fetch"])
+def test_untargeted_transfer_downloads_only_the_objects_the_checkout_references(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], command: str
+) -> None:
+    """With no targets, pull and fetch download what the clone's `.pvt` files and stage locks
+    reference, as `pivot checkout` with no targets restores it, not every object on the
+    remote."""
+    clone, source = _helper_source(tmp_path, moto_services["s3"])
+
+    out = _ok(helpers.run_pivot(clone, source["home"], command, extra_env=source["env"]))
+
+    assert _helper_cache_objects(clone) == source["referenced"], out
+    assert "2 transferred, 0 skipped, 0 failed" in out, out
+
+
+@pytest.mark.parametrize("command", ["pull", "fetch"])
+def test_untargeted_dry_run_counts_only_the_referenced_objects(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], command: str
+) -> None:
+    clone, source = _helper_source(tmp_path, moto_services["s3"])
+
+    out = _ok(
+        helpers.run_pivot(clone, source["home"], command, "--dry-run", extra_env=source["env"])
+    )
+
+    assert f"Would {command} 2 file(s) from 'origin'" in out, out
+    assert _helper_cache_objects(clone) == set(), "the dry run wrote into the cache"
+
+
+def _helper_pull_count(clone: pathlib.Path, source: _Source) -> int:
+    proc = helpers.run_pivot(
+        clone, source["home"], "status", "--remote-only", "--json", extra_env=source["env"]
+    )
+    _ok(proc)
+    return json.loads(proc.stdout)["remote"]["pull_count"]
+
+
+def test_untargeted_pull_restores_the_referenced_version_and_status_counts_it(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """An untargeted pull restores the version the `.pvt` file and stage lock reference, and
+    `pivot status --remote` counts the objects it downloads: none once the pull ran, however many
+    superseded objects the remote still holds."""
+    clone, source = _helper_source(tmp_path, moto_services["s3"])
+
+    before = _helper_pull_count(clone, source)
+    out = _ok(helpers.run_pivot(clone, source["home"], "pull", extra_env=source["env"]))
+    after = _helper_pull_count(clone, source)
+
+    assert (before, after) == (2, 0)
+    assert (clone / _NOTES).read_text() == "notes v2\n", out
+    assert _helper_hash(clone / _OUTPUT) in source["referenced"], out
+
+
+def test_targeted_pull_downloads_only_its_targets_objects(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """Control: a pull of one stage downloads that stage's output alone, as before."""
+    clone, source = _helper_source(tmp_path, moto_services["s3"])
+
+    out = _ok(helpers.run_pivot(clone, source["home"], "pull", "p/shout", extra_env=source["env"]))
+
+    assert _helper_cache_objects(clone) == {_helper_hash(clone / _OUTPUT)}, out
+    assert _helper_hash(clone / _OUTPUT) in source["referenced"], out
+    assert "1 transferred, 0 skipped, 0 failed" in out, out
+
+
+def test_untargeted_pull_leaves_a_referenced_object_the_remote_lacks_to_checkout(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """An untargeted pull asks only for the referenced objects the remote lists, as it asked for
+    every listed object before: one the remote lacks is no transfer failure. The pull restores
+    the rest, and checkout names the file it could not restore and exits 1."""
+    clone, source = _helper_source(tmp_path, moto_services["s3"])
+    notes = source["notes"]
+    source["s3"].delete_object(Bucket=source["bucket"], Key=f"cache/files/{notes[:2]}/{notes[2:]}")
+
+    dry_run = _ok(
+        helpers.run_pivot(clone, source["home"], "pull", "--dry-run", extra_env=source["env"])
+    )
+    proc = helpers.run_pivot(clone, source["home"], "pull", extra_env=source["env"])
+    out = proc.stdout + proc.stderr
+
+    assert "Would pull 1 file(s) from 'origin'" in dry_run, dry_run
+    assert proc.returncode == 1, out
+    assert "1 transferred, 0 skipped, 0 failed" in out, out
+    assert "Missing 1 file(s) from:" in out and "notes.txt" in out, out
+    assert _helper_hash(clone / _OUTPUT) in source["referenced"], out
+    assert not (clone / _NOTES).exists(), out

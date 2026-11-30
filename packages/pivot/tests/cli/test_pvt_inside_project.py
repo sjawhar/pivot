@@ -286,7 +286,9 @@ def test_checkout_restores_a_file_under_an_in_project_symlink_and_names_the_mism
 def test_pull_writes_nothing_outside_the_project_through_a_symlinked_directory(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
-    """`pull` fetches from the remote and then checks out: the same rule holds there."""
+    """`pull` fetches what checkout restores, then checks out: a .pvt that checkout leaves out
+    because its path leads outside the project names nothing to fetch, and nothing is written
+    there."""
     root = _project(tmp_path / "project", {"pipeline.py": _PIPELINE})
     env = _s3_remote(root, moto_services["s3"])
     outside = _escape_link(tmp_path, root, env)
@@ -295,7 +297,7 @@ def test_pull_writes_nothing_outside_the_project_through_a_symlinked_directory(
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 0, out
-    assert "1 transferred" in out, "the content came from the remote"
+    assert "0 transferred, 0 skipped, 0 failed" in out, "the skipped .pvt names nothing to fetch"
     assert "Skipping x.pvt" in out, out
     assert "outside the project root" in out, out
     assert _names(outside.iterdir()) == [], _names(outside.iterdir())

@@ -497,6 +497,24 @@ def test_a_targeted_pull_fetches_the_objects_the_stage_read(
     )
 
 
+def test_an_untargeted_pull_fetches_an_object_only_a_lock_reads(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """No .pvt file tracks the snapshot p/plan read by hash: only its lock's `reads` names it.
+    `pivot pull` with no targets fetches it beside the stage's output, and the stage is
+    current."""
+    root, env, bucket, snapshot = _helper_fetched_project(tmp_path, moto_services["s3"])
+    _ok(_pivot(root, "push", env=env))
+    clone = _helper_clone(tmp_path, root, env, bucket)
+    assert not list(clone.rglob("*.pvt")), "no .pvt file should track the snapshot"
+
+    pulled = _ok(_pivot(clone, "pull", env=env))
+
+    assert "2 transferred, 0 skipped, 0 failed" in pulled, pulled
+    assert _helper_cache_object(clone, snapshot).is_file(), pulled
+    assert _helper_status(clone, env) == ("cached", "")
+
+
 # =============================================================================
 # Targeted remote synchronization
 # =============================================================================
@@ -568,7 +586,8 @@ def test_push_fails_when_a_targeted_object_is_missing_locally(
 def test_status_remote_counts_objects_a_fresh_clone_can_pull(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
-    """Remote status reports every object the remote holds when a fresh clone has none."""
+    """Remote status counts, in a fresh clone, every object an untargeted pull downloads: the
+    tracked snapshot the stage read and the stage's output."""
     root = _project(tmp_path / "source")
     env, _, bucket = _helper_remote(root, moto_services["s3"])
     snapshot = _helper_object(root, "taken: lemma_a\n")

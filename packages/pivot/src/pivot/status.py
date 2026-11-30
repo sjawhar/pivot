@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     from networkx import DiGraph
 
     from pivot.registry import RegistryStageInfo
+    from pivot.remote import protocol
     from pivot.storage.track import PvtData
 
 logger = logging.getLogger(__name__)
@@ -792,9 +793,12 @@ def get_tracked_files_status(
 def get_remote_status(
     remote_name: str | None,
     cache_dir: pathlib.Path,
+    count_pull: Callable[[protocol.RemoteStorage, str, set[str]], int],
 ) -> RemoteSyncInfo:
-    """Get remote sync status: ``push_count`` objects an untargeted ``pivot push`` uploads and
-    ``pull_count`` objects an untargeted ``pivot pull`` downloads (``compare_status``).
+    """Get remote sync status: ``push_count`` objects an untargeted ``pivot push`` uploads
+    (``compare_status``), and ``pull_count`` objects an untargeted ``pivot pull`` downloads, as
+    ``count_pull`` counts them given the remote opened, its resolved name and the objects its
+    listing holds that the cache lacks (``compare_status``'s ``remote_only``).
 
     Raises:
         RemoteNotConfiguredError: If no remotes are configured
@@ -819,7 +823,7 @@ def get_remote_status(
         name=resolved_name,
         url=url,
         push_count=len(status["local_only"]),
-        pull_count=len(status["remote_only"]),
+        pull_count=count_pull(remote_storage, resolved_name, status["remote_only"]),
     )
 
 

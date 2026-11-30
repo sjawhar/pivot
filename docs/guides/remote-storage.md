@@ -131,7 +131,7 @@ pivot checkout
 This is useful when you want to pre-populate the cache without touching the working tree, or restore specific files after fetching.
 
 ```bash
-# Fetch everything, then selectively checkout
+# Fetch everything the checkout references, then selectively checkout
 pivot fetch
 pivot checkout model/best.pkl
 pivot checkout --only-missing
@@ -152,9 +152,9 @@ directory's members are in its committed listing file. Push uploads the listing 
 files it names; pull downloads them. Always commit lock files and their listing files so other
 machines know what to pull.
 
-Pushing and pulling a target transfer the same files: the ones `pivot checkout` of that target restores, plus the objects a stage read with `pivot.read_by_hash` (its lock lists them under `reads`). A mapped stage instance also carries the producer listing a clone needs to expand it; fetch and pull get that listing only for the mapped stages the targets name, count it in their summary, and fail naming it when the remote lacks it. Pulling a stage does not fetch the outputs of the stages upstream of it or its inputs tracked with `pivot track`: checkout does not need them, but without them a later `pivot repro` recomputes those upstream stages, or stops naming a tracked input that is missing. Name them as targets too, or run an untargeted `pivot pull`, which fetches every file on the remote. No pull fetches raw inputs committed to git (`data/raw/...`), metric outputs (git carries both), or files brought in with `pivot import`: those come from the source repo's remote, and `pivot update` refreshes them.
+Pushing and pulling a target transfer the same files: the ones `pivot checkout` of that target restores, plus the objects a stage read with `pivot.read_by_hash` (its lock lists them under `reads`). A mapped stage instance also carries the producer listing a clone needs to expand it; fetch and pull get that listing only for the mapped stages the targets name, count it in their summary, and fail naming it when the remote lacks it. Pulling a stage does not fetch the outputs of the stages upstream of it or its inputs tracked with `pivot track`: checkout does not need them, but without them a later `pivot repro` recomputes those upstream stages, or stops naming a tracked input that is missing. Name them as targets too, or run an untargeted `pivot pull`, which fetches every file the `.pvt` files and stage locks reference: what an untargeted `pivot checkout` restores, and every stage's `reads`, each mapped stage whose producer is current expanded first. A file on the remote that nothing references any more, such as an output a later run superseded, is not fetched, and no command downloads the whole remote. An untargeted pull asks only for the referenced files the remote lists: one the remote lacks is no transfer failure, and checkout then names what it could not restore and exits 1, so `pivot pull || true` in CI still restores everything the remote holds. No pull fetches raw inputs committed to git (`data/raw/...`), metric outputs (git carries both), or files brought in with `pivot import`: those come from the source repo's remote, and `pivot update` refreshes them.
 
-A target that is not a stage, stage output or tracked path fails, naming it. A push that cannot send a file the remote lacks, because the local cache no longer holds it, fails and names the file's hash. `pivot status --remote` counts the files an untargeted push would upload and the files on the remote that the local cache lacks, so a fresh clone sees every file a pull would download.
+A target that is not a stage, stage output or tracked path fails, naming it. A push that cannot send a file the remote lacks, because the local cache no longer holds it, fails and names the file's hash. `pivot status --remote` counts the files an untargeted push would upload and the files an untargeted pull would download, as `pivot pull --dry-run` counts them.
 
 ## Multiple Remotes
 
