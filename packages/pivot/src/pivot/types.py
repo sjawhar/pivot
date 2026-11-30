@@ -1092,22 +1092,6 @@ class AgentRunParams(TypedDict, total=False):
     force: bool
 
 
-class AgentRunStartResult(TypedDict):
-    """Result returned immediately when run() is called."""
-
-    run_id: str
-    status: Literal["started"]
-    stages_queued: list[str]
-
-
-class AgentRunRejection(TypedDict, total=False):
-    """Reason an agent run request was rejected."""
-
-    reason: Required[Literal["not_ready", "queue_full", "busy"]]
-    current_state: Required[str]
-    current_run_id: str | None
-
-
 class AgentStatusResult(TypedDict, total=False):
     """Result of status() RPC method."""
 
