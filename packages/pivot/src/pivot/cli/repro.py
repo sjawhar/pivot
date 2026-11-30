@@ -874,7 +874,8 @@ def _run_oneshot_mode(
     Raises:
         TargetsLeftOutError: The run left out named targets for a missing input
             (``Engine.left_out_targets``), after it ran the others and reported its results.
-        SystemExit: Exit 1 when a push failed (``Engine.push_failures``), after the summary.
+        SystemExit: Exit 1 when a push failed (a ``failed`` outcome of ``Engine.push_outcomes``),
+            after the summary.
     """
     from pivot.executor import core as executor_core
 
@@ -885,10 +886,8 @@ def _run_oneshot_mode(
     use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
     # The targets the engine left out, copied from it once its run returns
     left_out = dict[str, exceptions.DependencyNotFoundError]()
-    # What each stage's push did, and each failed push's cause, copied from the engine once its
-    # run returns
+    # What each stage's push did, copied from the engine once its run returns
     pushed: dict[str, RowPush] = {}
-    push_failures = dict[str, str]()
 
     # TUI mode for oneshot via RPC
     if tui and run_id:
@@ -1006,7 +1005,6 @@ def _run_oneshot_mode(
             await eng.run(exit_on_completion=True)
             left_out.update(eng.left_out_targets)
             pushed.update(eng.push_outcomes)
-            push_failures.update(eng.push_failures)
             stage_results = await result_sink.get_results()
             return _run_common.convert_results(stage_results)
 
@@ -1060,9 +1058,10 @@ def _run_oneshot_mode(
             )
         )
     # Each failed push, named after the summary in every output mode
-    for stage in sorted(push_failures):
+    push_failures = sorted(stage for stage, row in pushed.items() if row.outcome == "failed")
+    for stage in push_failures:
         click.echo(
-            display.safe_message(f"Run-cache push failed for {stage}: {push_failures[stage]}"),
+            display.safe_message(f"Run-cache push failed for {stage}: {pushed[stage].detail}"),
             err=True,
         )
 

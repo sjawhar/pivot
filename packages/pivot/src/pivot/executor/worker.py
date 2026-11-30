@@ -955,10 +955,6 @@ class WorkerStageInfo(TypedDict):
     remote_run_cache: run_cache.RemoteRef | None
 
 
-# The reason of a stage restored from a run-cache row read from the remote
-REMOTE_RUN_CACHE_REASON = "unchanged (remote run cache)"
-
-
 @dataclasses.dataclass(slots=True)
 class _RemoteRowRead:
     """What the read of a stage's remote run-cache row found, which the stage's result reports
@@ -1062,21 +1058,17 @@ def _make_result(
     status: Literal[StageStatus.RAN, StageStatus.CACHED, StageStatus.FAILED],
     reason: str,
     ring_buffer: _OutputRingBuffer,
-    run_key: str | None = None,
+    input_hash: str | None = None,
     file_hash_entries: list[FileHashEntry] | None = None,
 ) -> StageResult:
-    """Build StageResult with collected metrics for cross-process transfer. ``run_key`` is the
-    stage's 64-hex run key, once its dependencies are hashed; its first 16 characters are the
-    local run-cache key (``input_hash``)."""
+    """Build StageResult with collected metrics for cross-process transfer."""
     result = StageResult(
         status=status,
         reason=reason,
-        input_hash=None if run_key is None else run_key[:16],
+        input_hash=input_hash,
         output_lines=ring_buffer.snapshot(),
         metrics=metrics.get_entries(),
     )
-    if run_key is not None:
-        result["run_key"] = run_key
     if file_hash_entries:
         result["deferred_writes"] = DeferredWrites(file_hash_entries=file_hash_entries)
     return result
@@ -1172,8 +1164,7 @@ def _execute_stage(
 
         lock_handle = lock_service.acquire_many(lock_requests, on_status=_on_lock_status)
 
-        # The stage's 64-hex run key, once its dependencies are hashed; a failure's result names it
-        run_key: str | None = None
+        input_hash: str | None = None
         try:
             with lock_handle:
                 with contextlib.suppress(queue.Full):
@@ -1213,7 +1204,7 @@ def _execute_stage(
                             state_db=state_db,
                             store=store,
                         ):
-                            run_key = run_history.stage_run_key(
+                            input_hash = run_history.stage_input_hash(
                                 current_fingerprint,
                                 current_params,
                                 stage_info["deps"].values(),
@@ -1240,7 +1231,7 @@ def _execute_stage(
                                     StageStatus.CACHED,
                                     "unchanged (generation)",
                                     ring_buffer,
-                                    run_key=run_key,
+                                    input_hash=input_hash,
                                     file_hash_entries=restored_entries,
                                 )
                             outputs_unusable = _outputs_unusable_reason(restoration)
@@ -1264,7 +1255,7 @@ def _execute_stage(
                             ring_buffer,
                         )
 
-                    skip_reason, run_reason, input_hash, run_key = _check_skip_or_run(
+                    skip_reason, run_reason, input_hash = _check_skip_or_run(
                         stage_info,
                         lock_data,
                         current_fingerprint,
@@ -1304,7 +1295,7 @@ def _execute_stage(
                                 StageStatus.CACHED,
                                 skip_reason,
                                 ring_buffer,
-                                run_key=run_key,
+                                input_hash=input_hash,
                                 file_hash_entries=file_hash_entries + restored_entries,
                             )
                         run_reason = _outputs_unusable_reason(restoration)
@@ -1312,48 +1303,21 @@ def _execute_stage(
                     # The run-cache tier (`take_run_cache_row`, the walk's rule too): a local
                     # row, else the remote's, read before any naming unit (its objects are
                     # downloaded as a read by hash downloads them, holding no lock a collection
-                    # waits on), then restored inside one: the restore checks whether objects
-                    # exist and creates workspace links, then the lock file names them, and gc
-                    # cannot delete while the unit is open. With no row to restore, nothing is
-                    # named and no unit is taken; the engine registered the project before any
-                    # stage ran (`Engine._orchestrate_execution`).
+                    # waits on), then restored and committed inside one: the restore checks
+                    # whether objects exist and creates workspace links, then the lock file names
+                    # them (`commit_restore`, run inside the unit), and gc cannot delete while the
+                    # unit is open. With no row to restore, nothing is named and no unit is taken;
+                    # the engine registered the project before any stage ran
+                    # (`Engine._orchestrate_execution`).
                     remote_ref = stage_info["remote_run_cache"]
-                    taken = take_run_cache_row(
-                        RunCacheStage(
-                            name=stage_name,
-                            deps=stage_info["deps"],
-                            outs=stage_outs,
-                            incremental=bool(stage_info["incremental_inputs"]),
-                            unsafe_fingerprint=stage_info["unsafe_fingerprint"],
-                            force=stage_info["force"],
-                            code_manifest=current_fingerprint,
-                            params=current_params,
-                            dep_hashes=dep_hashes,
-                            hashed_dirs=hashed_dirs,
-                            lock_data=lock_data,
-                        ),
-                        store,
-                        state_db,
-                        state_dir=project_state_dir,
-                        project_root=project_root,
-                        read_remote=None
-                        if remote_ref is None
-                        else functools.partial(
-                            _read_remote_row, stage_name, remote_ref, stage_outs, remote_read
-                        ),
-                        restore=True,
-                        unit=functools.partial(
-                            naming.naming_unit,
-                            naming_root,
-                            project=(project_root, project_state_dir),
-                        ),
-                        claims=claims,
-                    )
-                    if isinstance(taken, RowRestore):
+
+                    def commit_restore(taken: RowRestore) -> StageResult:
+                        """The result of a stage restored from a run-cache row, its lock written
+                        and its deferred writes built (none committed under --no-commit)."""
                         reason = (
                             "unchanged (run cache)"
                             if taken.source == "local"
-                            else REMOTE_RUN_CACHE_REASON
+                            else "unchanged (remote run cache)"
                         )
                         fetched = _fetched_writes(remote_ref, remote_read.fetched)
                         if no_commit:
@@ -1385,7 +1349,6 @@ def _execute_stage(
                                 status=StageStatus.CACHED,
                                 reason=reason,
                                 input_hash=input_hash,
-                                run_key=run_key,
                                 output_lines=ring_buffer.snapshot(),
                                 metrics=metrics.get_entries(),
                                 deferred_writes=writes,
@@ -1402,18 +1365,52 @@ def _execute_stage(
                             hashed_dirs=hashed_dirs,
                             file_hash_entries=file_hash_entries + taken.file_hash_entries,
                             increment_outputs=taken.outputs_restored,
-                            restored_run_id=taken.entry["run_id"],
+                            remote_row=run_history.is_remote_row(taken.entry),
                         )
                         deferred.update(fetched)
                         return StageResult(
                             status=StageStatus.CACHED,
                             reason=reason,
                             input_hash=input_hash,
-                            run_key=run_key,
                             output_lines=ring_buffer.snapshot(),
                             metrics=metrics.get_entries(),
                             deferred_writes=deferred,
                         )
+
+                    restored = take_run_cache_row(
+                        RunCacheStage(
+                            name=stage_name,
+                            deps=stage_info["deps"],
+                            outs=stage_outs,
+                            incremental=bool(stage_info["incremental_inputs"]),
+                            unsafe_fingerprint=stage_info["unsafe_fingerprint"],
+                            force=stage_info["force"],
+                            code_manifest=current_fingerprint,
+                            params=current_params,
+                            dep_hashes=dep_hashes,
+                            hashed_dirs=hashed_dirs,
+                            lock_data=lock_data,
+                        ),
+                        store,
+                        state_db,
+                        state_dir=project_state_dir,
+                        project_root=project_root,
+                        read_remote=None
+                        if remote_ref is None
+                        else functools.partial(
+                            _read_remote_row, stage_name, remote_ref, stage_outs, remote_read
+                        ),
+                        restore=True,
+                        unit=functools.partial(
+                            naming.naming_unit,
+                            naming_root,
+                            project=(project_root, project_state_dir),
+                        ),
+                        commit=commit_restore,
+                        claims=claims,
+                    )
+                    if restored is not None and not isinstance(restored, run_cache.RowMiss):
+                        return restored
 
                 output_keys = frozenset(types.identity_key(out.identity) for out in stage_outs)
                 covered_modules = frozenset(
@@ -1539,7 +1536,6 @@ def _execute_stage(
                         status=StageStatus.RAN,
                         reason=run_reason,
                         input_hash=input_hash,
-                        run_key=run_key,
                         output_lines=ring_buffer.snapshot(),
                         metrics=metrics.get_entries(),
                         deferred_writes=no_commit_writes,
@@ -1624,7 +1620,6 @@ def _execute_stage(
                                 status=StageStatus.RAN,
                                 reason=run_reason,
                                 input_hash=input_hash,
-                                run_key=run_key,
                                 output_lines=ring_buffer.snapshot(),
                                 metrics=metrics.get_entries(),
                                 deferred_writes=deferred,
@@ -1640,21 +1635,21 @@ def _execute_stage(
             exceptions.MemberRecordError,
         ) as exc:
             return _make_result(
-                StageStatus.FAILED, exc.format_user_message(), ring_buffer, run_key=run_key
+                StageStatus.FAILED, exc.format_user_message(), ring_buffer, input_hash=input_hash
             )
         except SystemExit as e:
             return _make_result(
                 StageStatus.FAILED,
                 f"Stage called sys.exit({e.code})",
                 ring_buffer,
-                run_key=run_key,
+                input_hash=input_hash,
             )
         except KeyboardInterrupt:
             return _make_result(
                 StageStatus.FAILED,
                 "KeyboardInterrupt",
                 ring_buffer,
-                run_key=run_key,
+                input_hash=input_hash,
             )
         except Exception as exc:
             # The record keeps the traceback. The console prints one line only for a failure of
@@ -1666,7 +1661,7 @@ def _execute_stage(
                 StageStatus.FAILED,
                 traceback.format_exc(),
                 ring_buffer,
-                run_key=run_key,
+                input_hash=input_hash,
             )
             if stage_io.raised_by_pivot(exc):
                 result["display_reason"] = exceptions.describe_error(exc)
@@ -1996,21 +1991,20 @@ def _check_skip_or_run(
     dep_hashes: dict[str, HashInfo],
     *,
     unavailable_reads: types.UnavailableReads | None = None,
-) -> tuple[str | None, str, str, str]:
-    """Determine if stage can skip or must run: the skip reason (None: it runs), the run reason,
-    the local run-cache key, and the 64-hex run key it is the start of. Whether the run cache may
-    restore the stage is ``take_run_cache_row``'s to decide. ``unavailable_reads`` is
-    ``reads.lock_unavailable`` of ``lock_data``."""
+) -> tuple[str | None, str, str]:
+    """Determine if stage can skip or must run: the skip reason (None: it runs), the run reason
+    and the local run-cache key. Whether the run cache may restore the stage is
+    ``take_run_cache_row``'s to decide. ``unavailable_reads`` is ``reads.lock_unavailable`` of
+    ``lock_data``."""
     out_identities = [out.identity for out in stage_info["outs"]]
     dep_hashes_by_identity = _to_identity_hashes(dep_hashes)
-    run_key = run_history.stage_run_key(
+    input_hash = run_history.stage_input_hash(
         current_fingerprint,
         current_params,
         stage_info["deps"].values(),
         dep_hashes_by_identity,
         stage_info["outs"],
     )
-    input_hash = run_key[:16]
     decision = skip.check_stage(
         lock_data=lock_data,
         fingerprint=current_fingerprint,
@@ -2020,8 +2014,8 @@ def _check_skip_or_run(
         unavailable_reads=unavailable_reads,
     )
     if decision["changed"]:
-        return None, decision["reason"], input_hash, run_key
-    return "unchanged", "", input_hash, run_key
+        return None, decision["reason"], input_hash
+    return "unchanged", "", input_hash
 
 
 def store_cache_dir(store: store_mod.WorkspaceStore) -> pathlib.Path | None:
@@ -3154,14 +3148,14 @@ def _commit_lock_and_build_deferred(
     reusable: bool = True,
     file_hash_entries: list[FileHashEntry] | None = None,
     increment_outputs: bool = True,
-    restored_run_id: str | None = None,
+    remote_row: bool = False,
 ) -> DeferredWrites:
     """Commit lock file and build deferred writes for StateDB.
 
     Only called in the commit (non --no-commit) path. Writes the production lock file with the
     listing of each directory it records (``hashed_dirs`` holds the ones this run hashed; the
     rest come from the cache) and returns DeferredWrites for the coordinator to apply.
-    ``restored_run_id`` is as ``_build_deferred_writes`` takes it.
+    ``remote_row`` is as ``_build_deferred_writes`` takes it.
     """
     with stage_io.PIVOT_IO:
         production_lock.write(
@@ -3191,7 +3185,7 @@ def _commit_lock_and_build_deferred(
         ),
         file_hash_entries=file_hash_entries,
         increment_outputs=increment_outputs,
-        restored_run_id=restored_run_id,
+        remote_row=remote_row,
     )
 
 
@@ -3206,7 +3200,7 @@ def _build_deferred_writes(
     legacy_input_hash: str | None = None,
     file_hash_entries: list[FileHashEntry] | None = None,
     increment_outputs: bool = True,
-    restored_run_id: str | None = None,
+    remote_row: bool = False,
 ) -> DeferredWrites:
     """Build deferred writes for coordinator to apply.
 
@@ -3217,10 +3211,10 @@ def _build_deferred_writes(
     consults the run cache for it, so no tier skips it. A filed entry carries ``reads``, the
     objects the run read by hash, for the lock a restore from it writes.
 
-    ``restored_run_id`` is the run id of the row a run-cache restore restored the stage from
-    (None: the stage ran). A row read from the remote is restored as filed with
-    ``run_history.REMOTE_RUN_ID``, and a row filed with it keeps it, so no prune of run history
-    drops it; any other entry is filed under this run's id.
+    ``remote_row``: a run-cache restore restored the stage from a row filed as read from the
+    remote (``run_history.is_remote_row``); the row filed from it keeps that mark
+    (``run_history.as_remote_row``), so no prune of run history drops it. Any other entry is
+    filed under this run's id.
     """
     # A lock written now supersedes the stage's whole nocommit: record: what a --no-commit run
     # left for `pivot commit`, and the `*.pvt` members it lists.
@@ -3256,12 +3250,10 @@ def _build_deferred_writes(
         ]
         if output_entries:
             result["run_cache_input_hash"] = input_hash
-            result["run_cache_entry"] = run_history.RunCacheEntry(
-                run_id=run_history.REMOTE_RUN_ID
-                if restored_run_id == run_history.REMOTE_RUN_ID
-                else stage_info["run_id"],
-                output_hashes=output_entries,
+            entry = run_history.RunCacheEntry(
+                run_id=stage_info["run_id"], output_hashes=output_entries
             )
+            result["run_cache_entry"] = run_history.as_remote_row(entry) if remote_row else entry
             if reads:
                 result["run_cache_entry"]["reads"] = reads
     if not reusable:
@@ -3288,13 +3280,6 @@ class RunCacheSkipResult(TypedDict):
     outputs_restored: bool
     file_hash_entries: list[FileHashEntry]
     reads: list[str]  # the objects the restored run read by hash, for the lock it writes
-    run_id: str  # the run id of the row restored from (`_build_deferred_writes`)
-
-
-def _run_cache_restores(stage_outs: list[types.ArtifactRef]) -> bool:
-    """Whether a run-cache row may restore a stage with these outputs: a stage with a metric
-    output is never restored from the run cache, local or remote."""
-    return not any(out.tag is types.ArtifactTag.METRIC for out in stage_outs)
 
 
 def _run_cache_output_hash(
@@ -3325,13 +3310,14 @@ def _run_cache_row(
 ) -> run_history.RunCacheEntry | None:
     """The run-cache row that could restore this stage's outputs, or None (and None for no state
     database): the one at ``input_hash``, else the one an older pivot filed at
-    ``legacy_input_hash`` (``_run_cache_restores`` says which stages a row may restore).
+    ``legacy_input_hash`` (``run_history.run_cache_restores`` says which stages a row may
+    restore).
 
     Read twice per lookup: before the naming unit (so a stage with no row, as in every stage of
-    a cold run, takes no unit for it) and again inside it by ``_try_skip_via_run_cache_with_store``
-    (so a row a prune removed in between restores nothing).
+    a cold run, takes no unit for it) and again inside it by ``take_run_cache_row`` (so a row a
+    prune removed in between restores nothing).
     """
-    if state_db is None or not _run_cache_restores(stage_outs):
+    if state_db is None or not run_history.run_cache_restores(stage_outs):
         return None
     entry = state_db.lookup_run_cache(stage_name, input_hash)
     if entry is None and legacy_input_hash is not None:
@@ -3359,34 +3345,25 @@ def _row_output_hashes(
 
 
 def _try_skip_via_run_cache_with_store(
-    stage_name: str,
-    input_hash: str,
+    entry: run_history.RunCacheEntry,
     stage_outs: list[types.ArtifactRef],
     store: store_mod.WorkspaceStore,
     state_db: state.StateDB | None,
     *,
     state_dir: pathlib.Path,
-    legacy_input_hash: str | None = None,
     claims: ownership.StageClaims | None = None,
-    entry: run_history.RunCacheEntry | None = None,
     restore: bool = True,
 ) -> RunCacheSkipResult | None:
-    """Restore all cached outputs from a matching run-cache entry: ``entry``, a row read from
-    the remote (``_read_remote_row``), or with none the local one at ``input_hash``, else the
-    one an older pivot filed at ``legacy_input_hash`` (its unmarked key,
-    ``run_history.compute_input_hash``), read in memory (``_run_cache_output_hash``). With
-    ``restore`` False, only check that every output can be restored, writing nothing to the
-    workspace (``restore_outputs_to_hashes``).
+    """Restore all cached outputs from the run-cache row ``entry``: the local one
+    (``_run_cache_row``, an older pivot's read in memory by ``_run_cache_output_hash``) or one
+    read from the remote (``_read_remote_row``). With ``restore`` False, only check that every
+    output can be restored, writing nothing to the workspace (``restore_outputs_to_hashes``).
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
     entry whose run read objects by hash that are now unavailable (``reads.unavailable``) is not
     used: the lock written from it would record objects the stage cannot read again.
     """
-    if entry is None:
-        entry = _run_cache_row(state_db, stage_name, input_hash, legacy_input_hash, stage_outs)
-    if entry is None:
-        return None
     entry_reads = entry["reads"] if "reads" in entry else []
     if entry_reads and reads.unavailable(entry_reads, store_cache_dir(store)) is not None:
         return None
@@ -3412,7 +3389,6 @@ def _try_skip_via_run_cache_with_store(
         outputs_restored=restoration.outputs_restored,
         file_hash_entries=restored_entries,
         reads=entry_reads,
-        run_id=entry["run_id"],
     )
 
 
@@ -3443,9 +3419,11 @@ class RowRestore(NamedTuple):
     lock_data: LockData  # the lock a restore writes (``restored_lock_data``)
     outputs_restored: bool  # whether the restore wrote workspace bytes
     file_hash_entries: list[FileHashEntry]  # of each file the restore read or wrote
+    run_key: str  # the stage's 64-hex run key, whose first 16 characters are the local key
+    hit: run_cache.RowHit | None  # the remote's row as read, with every object it names; or None
 
 
-def take_run_cache_row(  # noqa: PLR0913 - the stage, the stores, and how each side reads and restores
+def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how each side reads, restores and commits
     stage: RunCacheStage,
     store: store_mod.WorkspaceStore,
     state_db: state.StateDB | None,
@@ -3455,13 +3433,15 @@ def take_run_cache_row(  # noqa: PLR0913 - the stage, the stores, and how each s
     read_remote: Callable[[str, pathlib.Path], run_cache.RowHit | run_cache.RowMiss] | None,
     restore: bool,
     unit: Callable[[], contextlib.AbstractContextManager[object]],
+    commit: Callable[[RowRestore], T],
     claims: ownership.StageClaims | None = None,
-) -> RowRestore | run_cache.RowMiss | None:
+) -> T | run_cache.RowMiss | None:
     """The run-cache decision for a stage no lock resolves: the one rule the worker's run-cache
     tier (``_execute_stage``) and the walk of `pivot status`, `--explain` and `--dry-run`
     (``status.walk_run_cache``) both follow.
 
-    Whether it may take a row: not with ``force``, a metric output (``_run_cache_restores``), an
+    Whether it may take a row: not with ``force``, a metric output
+    (``run_history.run_cache_restores``), an
     incremental output, an unsafe fingerprint, or a lock with a rerun mark
     (``skip.rerun_mark_reason``). Which row: the local run cache's at the first 16 characters of
     its run key, else the one an older pivot filed at its unmarked key (``_run_cache_row``, in
@@ -3469,13 +3449,17 @@ def take_run_cache_row(  # noqa: PLR0913 - the stage, the stores, and how each s
     lock whose outputs merely cannot be restored reads no remote row), the remote's, read by
     ``read_remote`` (None: no remote) at the 64-hex run key into the cache's object root, filed
     with the run id ``run_history.REMOTE_RUN_ID``. A local row is never passed over for the
-    remote's. What it restores, inside ``unit`` (the worker's naming unit): the row's outputs and
-    reads (``_try_skip_via_run_cache_with_store``, which with ``restore`` False only checks that
-    the outputs can be restored, in ``state_dir``); for the remote's row with ``restore`` False,
+    remote's. What it restores, inside ``unit`` (the worker's naming unit), where the local row
+    is read again (a row a prune removed since restores nothing): the row's outputs and reads
+    (``_try_skip_via_run_cache_with_store``, which with ``restore`` False only checks that the
+    outputs can be restored, in ``state_dir``); for the remote's row with ``restore`` False,
     nothing is checked locally, since the read confirmed that the remote holds every object the
-    row names; and the lock a restore writes (``restored_lock_data``).
+    row names; and the lock a restore writes (``restored_lock_data``). ``commit`` then runs on
+    what the row restores, still inside ``unit``, so the unit lasts until the lock that names the
+    restored objects is on disk (``storage/AGENTS.md``): the worker writes the lock and builds
+    its deferred writes there; the walk takes what the row restores.
 
-    Returns what the row restores; the remote's miss; or None when the stage takes no row.
+    Returns what ``commit`` returns; the remote's miss; or None when the stage takes no row.
     """
     cache_dir = store_cache_dir(store)
     lock_data = stage.lock_data
@@ -3483,7 +3467,7 @@ def take_run_cache_row(  # noqa: PLR0913 - the stage, the stores, and how each s
         stage.force
         or stage.incremental
         or stage.unsafe_fingerprint
-        or not _run_cache_restores(stage.outs)
+        or not run_history.run_cache_restores(stage.outs)
         or (
             lock_data is not None and skip.rerun_mark_reason(lock_data["code_manifest"]) is not None
         )
@@ -3493,7 +3477,7 @@ def take_run_cache_row(  # noqa: PLR0913 - the stage, the stores, and how each s
     run_key = run_history.stage_run_key(
         stage.code_manifest, stage.params, stage.deps.values(), dep_hashes, stage.outs
     )
-    input_hash = run_key[:16]
+    input_hash = run_history.local_run_cache_key(run_key)
     legacy_input_hash = older_pivot_input_hash(
         stage.code_manifest,
         stage.params,
@@ -3505,6 +3489,7 @@ def take_run_cache_row(  # noqa: PLR0913 - the stage, the stores, and how each s
     )
     entry = _run_cache_row(state_db, stage.name, input_hash, legacy_input_hash, stage.outs)
     source: types.RunCacheSource = "local"
+    hit: run_cache.RowHit | None = None
     if entry is None:
         if read_remote is None or cache_dir is None:
             return None
@@ -3521,13 +3506,17 @@ def take_run_cache_row(  # noqa: PLR0913 - the stage, the stores, and how each s
         )
         if lock_matches:
             return None
-        hit = read_remote(run_key, cache_dir)
-        if isinstance(hit, run_cache.RowMiss):
-            return hit
-        entry = hit.entry.copy()
-        entry["run_id"] = run_history.REMOTE_RUN_ID
+        read = read_remote(run_key, cache_dir)
+        if isinstance(read, run_cache.RowMiss):
+            return read
+        hit = read
+        entry = run_history.as_remote_row(hit.entry)
         source = "remote"
     with unit():
+        if source == "local":
+            entry = _run_cache_row(state_db, stage.name, input_hash, legacy_input_hash, stage.outs)
+            if entry is None:
+                return None
         if source == "remote" and not restore:
             output_hashes = _row_output_hashes(entry, stage.outs, cache_dir)
             assert output_hashes is not None, "the remote read checked the row's outputs"
@@ -3536,44 +3525,42 @@ def take_run_cache_row(  # noqa: PLR0913 - the stage, the stores, and how each s
                 outputs_restored=False,
                 file_hash_entries=[],
                 reads=entry["reads"] if "reads" in entry else [],
-                run_id=entry["run_id"],
             )
         else:
             restored = _try_skip_via_run_cache_with_store(
-                stage.name,
-                input_hash,
+                entry,
                 stage.outs,
                 store,
                 state_db,
                 state_dir=state_dir,
-                legacy_input_hash=legacy_input_hash,
                 claims=claims,
-                entry=entry if source == "remote" else None,
                 restore=restore,
             )
             if restored is None:
                 return None
             skipped = restored
-    restored_entry = entry.copy()
-    restored_entry["run_id"] = skipped["run_id"]
-    return RowRestore(
-        source=source,
-        entry=restored_entry,
-        output_hashes=skipped["output_hashes"],
-        reads=skipped["reads"],
-        lock_data=restored_lock_data(
-            stage.code_manifest,
-            stage.params,
-            stage.dep_hashes,
-            skipped["output_hashes"],
-            skipped["reads"],
-            stage.outs,
-            store,
-            project_root,
-        ),
-        outputs_restored=skipped["outputs_restored"],
-        file_hash_entries=skipped["file_hash_entries"],
-    )
+        return commit(
+            RowRestore(
+                source=source,
+                entry=entry,
+                output_hashes=skipped["output_hashes"],
+                reads=skipped["reads"],
+                lock_data=restored_lock_data(
+                    stage.code_manifest,
+                    stage.params,
+                    stage.dep_hashes,
+                    skipped["output_hashes"],
+                    skipped["reads"],
+                    stage.outs,
+                    store,
+                    project_root,
+                ),
+                outputs_restored=skipped["outputs_restored"],
+                file_hash_entries=skipped["file_hash_entries"],
+                run_key=run_key,
+                hit=hit,
+            )
+        )
 
 
 def _read_remote_row(
@@ -3593,7 +3580,7 @@ def _read_remote_row(
     Run outside any naming unit, as a read by hash downloads (``reads._fetch``).
     """
     storage = protocol.open_remote(remote.url)
-    hit, fetched = reads._run_async(  # pyright: ignore[reportPrivateUsage] - the worker's one way to run a remote call, as a read by hash does
+    hit, fetched = reads.run_async(
         lambda: run_cache.fetch_row(storage, stage_name, run_key, stage_outs, objects_root)
     )
     if isinstance(hit, run_cache.RowMiss):

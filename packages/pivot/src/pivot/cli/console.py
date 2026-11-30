@@ -5,7 +5,7 @@ from typing import NamedTuple, TextIO
 
 import click
 
-from pivot import display
+from pivot import display, types
 from pivot.types import ArtifactIdentity, StageExplanation, identity_key
 
 # ANSI color codes
@@ -160,7 +160,7 @@ class Console:
         if will_run:
             status_label = "WILL RUN (forced)" if is_forced else "WILL RUN"
             status_text = self._color(status_label, "green", "bold")
-        elif "source" in explanation and explanation["source"] == "remote":
+        elif types.is_remote_hit(explanation):
             status_text = self._color("SKIP (remote run cache)", "yellow")
         else:
             status_text = self._color("SKIP", "yellow")

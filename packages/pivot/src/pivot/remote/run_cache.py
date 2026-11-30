@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 import yaml
 
 from pivot import display, exceptions, run_history, types, yaml_config
+from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 from pivot.storage import cache, listing, lock, state
 
@@ -139,8 +140,11 @@ def _named_objects(
 
 
 def _request_miss(error: exceptions.RemoteError) -> RowMiss:
-    """The miss a failed request to the remote is: ``unreachable`` when no connection could be
-    made, ``refused`` when the remote refused it (403), ``error`` otherwise."""
+    """The miss a failed request to the remote is: ``unreadable`` for a row over the size a row
+    may hold (``protocol.MAX_ROW_BYTES``), ``unreachable`` when no connection could be made,
+    ``refused`` when the remote refused it (403), ``error`` otherwise."""
+    if isinstance(error, exceptions.RemoteRowTooLargeError):
+        return _unreadable(exceptions.describe_error(error))
     detail = _one_line(exceptions.describe_error(error))
     if isinstance(error, exceptions.RemoteUnreachableError):
         return RowMiss("unreachable", detail)
@@ -149,24 +153,41 @@ def _request_miss(error: exceptions.RemoteError) -> RowMiss:
     return RowMiss("error", detail)
 
 
+def _cached(cache_dir: pathlib.Path, content_hash: str) -> pathlib.Path | None:
+    """The cache's object ``content_hash`` (the configured or the legacy cache), or None."""
+    return cache.resolve_cache_object_path(cache_dir, content_hash, notice=False)
+
+
+def uncached(cache_dir: pathlib.Path, hashes: Iterable[str]) -> list[str]:
+    """Each of ``hashes`` the cache at ``cache_dir`` (the object root) lacks, in their order
+    (``_cached``)."""
+    return [content_hash for content_hash in hashes if _cached(cache_dir, content_hash) is None]
+
+
+async def _absent(
+    remote: protocol.RemoteStorage, hashes: list[str], jobs: int
+) -> list[str] | exceptions.RemoteError:
+    """Which of ``hashes`` the remote itself says it lacks (``bulk_exists``, ``jobs`` requests
+    at once; the ``remote:`` index is never read), or the error of the request."""
+    if not hashes:
+        return []
+    try:
+        held = await remote.bulk_exists(hashes, concurrency=jobs)
+    except exceptions.RemoteError as e:
+        return e
+    # A hash the answer leaves out counts as absent
+    return [content_hash for content_hash in hashes if not held.get(content_hash, False)]
+
+
 async def _held(
     remote: protocol.RemoteStorage, hashes: list[str], cache_dir: pathlib.Path
 ) -> list[str] | RowMiss:
     """Each of ``hashes`` the cache at ``cache_dir`` lacks, once the remote itself says it holds
-    every one (``bulk_exists``; the ``remote:`` index is never read); else the miss."""
-    lacking = [
-        content_hash
-        for content_hash in hashes
-        if cache.resolve_cache_object_path(cache_dir, content_hash, notice=False) is None
-    ]
-    if not lacking:
-        return lacking
-    try:
-        held = await remote.bulk_exists(lacking)
-    except exceptions.RemoteError as e:
-        return _request_miss(e)
-    # A hash the answer leaves out counts as absent
-    absent = [content_hash for content_hash in lacking if not held.get(content_hash, False)]
+    every one (``_absent``); else the miss."""
+    lacking = uncached(cache_dir, hashes)
+    absent = await _absent(remote, lacking, batch.DEFAULT_CONCURRENCY)
+    if isinstance(absent, exceptions.RemoteError):
+        return _request_miss(absent)
     if absent:
         noun = "object" if len(absent) == 1 else "objects"
         return RowMiss(
@@ -175,30 +196,46 @@ async def _held(
     return lacking
 
 
-async def _download(
+async def _download_batch(
     remote: protocol.RemoteStorage,
     hashes: list[str],
     files_dir: pathlib.Path,
     downloaded: list[str],
-) -> RowMiss | None:
-    """Download each of ``hashes`` from ``remote`` into the object root ``files_dir``, appending
-    each one downloaded to ``downloaded``. Each download checks its bytes against the hash before
-    it publishes them (``keys.atomic_download``). None when every one was downloaded; else the
-    miss."""
+    jobs: int,
+) -> list[types.TransferResult] | exceptions.RemoteError:
+    """Download each of ``hashes`` from ``remote`` into the object root ``files_dir``, ``jobs`` at
+    once, appending each one downloaded to ``downloaded``. Each download checks its bytes
+    against the hash before it publishes them (``readonly``, ``keys.atomic_download``). Returns
+    the downloads that failed (none when every one was downloaded), or the request's error."""
     if not hashes:
-        return None
+        return []
     try:
         results = await remote.download_batch(
             [
                 (content_hash, cache.get_cache_path(files_dir, content_hash))
                 for content_hash in hashes
             ],
+            concurrency=jobs,
             readonly=True,
         )
     except exceptions.RemoteError as e:
-        return _request_miss(e)
+        return e
     downloaded.extend(result["hash"] for result in results if result["success"])
-    failed = [result for result in results if not result["success"]]
+    return [result for result in results if not result["success"]]
+
+
+async def _download(
+    remote: protocol.RemoteStorage,
+    hashes: list[str],
+    files_dir: pathlib.Path,
+    downloaded: list[str],
+) -> RowMiss | None:
+    """Download each of ``hashes`` from ``remote`` into the object root ``files_dir``
+    (``_download_batch``), appending each one downloaded to ``downloaded``. None when every one
+    was downloaded; else the miss."""
+    failed = await _download_batch(remote, hashes, files_dir, downloaded, batch.DEFAULT_CONCURRENCY)
+    if isinstance(failed, exceptions.RemoteError):
+        return _request_miss(failed)
     if not failed:
         return None
     # No connection could be made for one of them: the remote is unreachable, whatever the others
@@ -360,6 +397,19 @@ async def lookup_row(
     return RowHit(entry, sorted(named))
 
 
+async def fetch_hit(
+    remote: protocol.RemoteStorage, hit: RowHit, cache_dir: pathlib.Path
+) -> tuple[RowMiss | None, list[str]]:
+    """Download into the cache at ``cache_dir`` (the object root) each object ``hit`` names that
+    the cache lacks (``uncached``), each checked against its hash (``_download``): `pivot pull
+    --remote-run-cache` fetching a row its walk's ``lookup_row`` found, which asked the remote
+    for each such object, so the row is not read again. Returns None when the cache then holds
+    them all, else the miss; and each object downloaded, in order, a miss's too."""
+    downloaded = list[str]()
+    miss = await _download(remote, uncached(cache_dir, hit.objects), cache_dir, downloaded)
+    return miss, downloaded
+
+
 def describe_miss(stage_name: str, remote: RemoteRef, run_key: str, miss: RowMiss) -> str:
     """The one line that names ``miss`` of the row of ``stage_name`` at ``run_key`` on
     ``remote``, its URL's credentials redacted: the row and the cause, and that the stage runs;
@@ -371,7 +421,7 @@ def describe_miss(stage_name: str, remote: RemoteRef, run_key: str, miss: RowMis
             + "more run-cache rows from it in this run; each stage runs."
         )
     return (
-        f"Stage '{stage_name}': remote run cache miss at {url}/ac/{stage_name}/{run_key}.json: "
+        f"Stage '{stage_name}': remote run cache miss at {row_url(remote.url, stage_name, run_key)}: "
         + f"{miss.detail}. The stage runs."
     )
 
@@ -385,6 +435,8 @@ _WRITE_ATTEMPTS = 3
 # Why a stage has no row to push
 _NO_LOCAL_ROW = "the local run cache holds no row at its lock's run key"
 _METRIC_OUTPUT = "the stage has a metric output, and no restore reads the row of such a stage"
+_OTHER_OUTPUTS = "the local row at the lock's run key names other outputs than the lock"
+_OTHER_READS = "the local row at the lock's run key names other reads than the lock"
 # The command that deletes an object, per backend
 _DELETE_COMMANDS = {
     remote_config.RemoteScheme.S3: "aws s3 rm",
@@ -460,7 +512,7 @@ def stage_objects(
     hashes = set[str]()
     for identity, output_hash in lock_data["output_hashes"].items():
         if types.identity_key(identity) not in metrics:
-            hashes |= sync._output_blobs(  # pyright: ignore[reportPrivateUsage] - the blob rule sync's other targets use
+            hashes |= sync.output_blobs(
                 output_hash,
                 stages_dir,
                 identity,
@@ -477,20 +529,21 @@ def stage_objects(
 
 
 def _unreadable_lock(path: pathlib.Path) -> str:
-    """Why this pivot reads the lock at ``path`` as no lock (``StageLock.read``)."""
+    """Why this pivot reads the lock at ``path`` as no lock, as ``StageLock.read`` decides it
+    (``lock.unread_reason``): it does not parse as YAML, cannot be read, was written by a newer
+    pivot, or is not a lock this pivot reads."""
     try:
         with open(path) as f:
             document: object = yaml.load(f, Loader=yaml_config.Loader)  # noqa: S506 - a safe loader
     except (yaml.YAMLError, UnicodeDecodeError) as e:
-        problem = str(e).strip()
-        first = problem.splitlines()[0] if problem else type(e).__name__
-        return _one_line(f"the lock {path} does not parse as YAML: {first}")
+        return _one_line(f"the lock {path} does not parse as YAML: {yaml_config.parse_problem(e)}")
     except OSError as e:
         return _one_line(f"the lock {path} cannot be read: {exceptions.describe_error(e)}")
-    error = lock.lock_data_error(document)
-    if error is None:
-        return _one_line(f"the lock {path} was written by a newer pivot")
-    return _one_line(f"the lock {path} is not a lock this pivot reads: {error}")
+    reason = lock.unread_reason(document)
+    if reason is None:
+        # A lock this pivot reads: it was rewritten after the read found none
+        return _one_line(f"the lock {path} changed while this push read it")
+    return _one_line(f"the lock {path} {reason}")
 
 
 def stage_row(
@@ -507,7 +560,9 @@ def stage_row(
     dependency hashes with the stage's declared ``deps`` and ``outs`` (the key the worker computed
     in the run that wrote the lock); its objects (``stage_objects``, at ``cache_dir``, the object
     root; ``unstored`` as there); and its local row at that key. A stage with a metric output
-    has no row to push: no restore reads one.
+    has no row to push: no restore reads one. Nor has a stage whose local row at that key names
+    outputs or reads other than its lock's: the push confirms the lock's objects alone, so that
+    row would name objects the remote may lack.
 
     None when the stage has no lock: nothing of it is pushed. A ``failed`` push, naming what and
     why, when its lock, a directory listing it records or its local row cannot be read."""
@@ -536,43 +591,61 @@ def stage_row(
     run_key = run_history.stage_run_key(
         lock_data["code_manifest"], lock_data["params"], declared, lock_data["dep_hashes"], outs
     )
-    if any(out.tag is types.ArtifactTag.METRIC for out in outs):
+    if not run_history.run_cache_restores(outs):
         return StageRow(run_key, None, objects, _METRIC_OUTPUT)
+    input_hash = run_history.local_run_cache_key(run_key)
     with state.open_readonly(state_dir, create=False) as db:
         try:
-            entry = None if db is None else db.lookup_run_cache(stage_name, run_key[:16])
+            entry = None if db is None else db.lookup_run_cache(stage_name, input_hash)
         except ValueError as e:  # JSONDecodeError and UnicodeDecodeError among them
-            why = f"the local run-cache row {stage_name}:{run_key[:16]} cannot be read: {e}"
+            why = f"the local run-cache row {stage_name}:{input_hash} cannot be read: {e}"
             return RowPush("failed", 0, _one_line(why))
     if entry is None:
         return StageRow(run_key, None, objects, _NO_LOCAL_ROW)
+    recorded = {
+        types.identity_key(identity): hash_info["hash"]
+        for identity, hash_info in lock_data["output_hashes"].items()
+    }
+    if {output["path"]: output["hash"] for output in entry["output_hashes"]} != recorded:
+        return StageRow(run_key, None, objects, _OTHER_OUTPUTS)
+    entry_reads = entry["reads"] if "reads" in entry else []
+    if set(entry_reads) != set(lock_data["reads"] if "reads" in lock_data else []):
+        return StageRow(run_key, None, objects, _OTHER_READS)
     return StageRow(run_key, entry, objects, "")
 
 
-def _row_url(remote: protocol.RemoteStorage, stage_name: str, run_key: str) -> str:
-    """The row of ``stage_name`` at ``run_key`` on ``remote``, as a message names it."""
-    return f"{display.redact_url_credentials(remote.url)}/ac/{stage_name}/{run_key}.json"
-
-
-def _cached(cache_dir: pathlib.Path, content_hash: str) -> pathlib.Path | None:
-    """The cache's object ``content_hash`` (the configured or the legacy cache), or None."""
-    return cache.resolve_cache_object_path(cache_dir, content_hash, notice=False)
+def row_url(url: str, stage_name: str, run_key: str) -> str:
+    """The row of ``stage_name`` at ``run_key`` on the remote at ``url``, as a message names it:
+    its object key (``keys.run_cache_key``) under the URL, its credentials redacted."""
+    return keys.run_cache_key(f"{display.redact_url_credentials(url)}/", stage_name, run_key)
 
 
 async def _lacking(
     remote: protocol.RemoteStorage, hashes: list[str], jobs: int, whose: str
 ) -> list[str] | str:
-    """Which of ``hashes`` the remote itself says it lacks (``bulk_exists``; the ``remote:``
-    index is never read), or why it could not say; ``whose`` names the objects."""
-    if not hashes:
-        return []
-    try:
-        held = await remote.bulk_exists(hashes, concurrency=jobs)
-    except exceptions.RemoteError as e:
-        why = exceptions.describe_error(e)
+    """Which of ``hashes`` the remote itself says it lacks (``_absent``), or why it could not
+    say; ``whose`` names the objects."""
+    absent = await _absent(remote, hashes, jobs)
+    if isinstance(absent, exceptions.RemoteError):
+        why = exceptions.describe_error(absent)
         return _one_line(f"the remote could not say which of {whose} it holds: {why}")
-    # A hash the answer leaves out counts as absent
-    return [content_hash for content_hash in hashes if not held.get(content_hash, False)]
+    return absent
+
+
+def _in_cache(
+    cache_dir: pathlib.Path, hashes: list[str]
+) -> tuple[list[tuple[pathlib.Path, str]], list[str]]:
+    """Each of ``hashes`` the cache at ``cache_dir`` holds, as the (cache file, hash) an upload
+    sends, and each one it lacks, in their order (``_cached``)."""
+    uploads = list[tuple[pathlib.Path, str]]()
+    lacking = list[str]()
+    for content_hash in hashes:
+        path = _cached(cache_dir, content_hash)
+        if path is None:
+            lacking.append(content_hash)
+        else:
+            uploads.append((path, content_hash))
+    return uploads, lacking
 
 
 async def _upload(
@@ -610,14 +683,7 @@ async def _send_stage_objects(
     lacking = await _lacking(remote, hashes, jobs, "the stage's objects")
     if isinstance(lacking, str):
         return lacking
-    uploads = list[tuple[pathlib.Path, str]]()
-    absent = list[str]()
-    for content_hash in lacking:
-        path = _cached(cache_dir, content_hash)
-        if path is None:
-            absent.append(content_hash)
-        else:
-            uploads.append((path, content_hash))
+    uploads, absent = _in_cache(cache_dir, lacking)
     if absent:
         noun, verb = ("object", "is") if len(absent) == 1 else ("objects", "are")
         return f"{noun} {_named(absent)} {verb} in neither the local cache nor the remote"
@@ -643,59 +709,60 @@ async def _repair(
 ) -> _Repaired | str:
     """Send again each object ``entry`` (another writer's row) names that the remote lacks and
     the cache holds, adding each one sent to ``sent``. A directory's files are read from its
-    listing in the cache, else from the remote's, downloaded into the cache (``readonly``: it is
-    checked against its hash). Returns what then remains lost, or why the repair failed."""
+    listing in the cache, else from the remote's, downloaded into the cache (``_download_batch``:
+    checked against its hash), as a restore reads them (``_members``). Returns what then remains
+    lost, or why the repair failed."""
     named_objects = _named_objects(entry)
     if isinstance(named_objects, RowMiss):
         return named_objects.detail
     named, listings = named_objects
-    uncached = sorted(
-        {record["hash"] for record in listings if _cached(cache_dir, record["hash"]) is None}
-    )
-    lost = await _lacking(remote, uncached, jobs, "the row's objects")
+    listing_hashes = uncached(cache_dir, sorted({record["hash"] for record in listings}))
+    lost = await _lacking(remote, listing_hashes, jobs, "the row's objects")
     if isinstance(lost, str):
         return lost
-    fetch = [content_hash for content_hash in uncached if content_hash not in lost]
-    if fetch:
-        try:
-            results = await remote.download_batch(
-                [
-                    (content_hash, cache.get_cache_path(cache_dir, content_hash))
-                    for content_hash in fetch
-                ],
-                concurrency=jobs,
-                readonly=True,
-            )
-        except exceptions.RemoteError as e:
-            why = exceptions.describe_error(e)
-            return _one_line(f"the row's directory listings could not be downloaded: {why}")
-        failed = [result for result in results if not result["success"]]
-        if failed:
-            first = failed[0]
-            error = first["error"] if "error" in first else "the download failed"
-            return _one_line(f"listing {first['hash']} could not be downloaded: {error}")
+    failed = await _download_batch(
+        remote,
+        [content_hash for content_hash in listing_hashes if content_hash not in lost],
+        cache_dir,
+        [],
+        jobs,
+    )
+    if isinstance(failed, exceptions.RemoteError):
+        why = exceptions.describe_error(failed)
+        return _one_line(f"the row's directory listings could not be downloaded: {why}")
+    if failed:
+        first = failed[0]
+        error = first["error"] if "error" in first else "the download failed"
+        return _one_line(f"listing {first['hash']} could not be downloaded: {error}")
     for record in listings:
         if record["hash"] in lost:
             continue
-        try:
-            members = listing.read(None, record, cache_dir)
-        except (exceptions.CorruptListingError, exceptions.ListingMissingError) as e:
-            return _one_line(exceptions.describe_error(e))
+        members = _members(record, cache_dir)
+        if isinstance(members, RowMiss):
+            return members.detail
         named.update(member["hash"] for member in members["files"])
     lacking = await _lacking(remote, sorted(named.difference(lost)), jobs, "the row's objects")
     if isinstance(lacking, str):
         return lacking
-    uploads = list[tuple[pathlib.Path, str]]()
-    for content_hash in lacking:
-        path = _cached(cache_dir, content_hash)
-        if path is None:
-            lost.append(content_hash)
-        else:
-            uploads.append((path, content_hash))
+    uploads, gone = _in_cache(cache_dir, lacking)
+    lost.extend(gone)
     failure = await _upload(remote, uploads, jobs, sent)
     if failure is not None:
         return failure
     return _Repaired(named, lost)
+
+
+def _left_unreadable(remote: protocol.RemoteStorage, url: str, sent: int, why: str) -> RowPush:
+    """The ``unreadable`` push of a row already at ``url`` that this pivot cannot read (``why``,
+    an ``unreadable`` miss's detail), which the push leaves, naming the command that deletes it;
+    ``sent`` objects were sent."""
+    scheme, _, _ = remote_config.validate_remote_url(remote.url)
+    return RowPush(
+        "unreadable",
+        sent,
+        f"{why} at {url}, so this push leaves it; delete it with "
+        + f"'{_DELETE_COMMANDS[scheme]} {url}' and push again",
+    )
 
 
 async def push_row(
@@ -724,7 +791,7 @@ async def push_row(
     ``_WRITE_ATTEMPTS`` writes, a request the remote fails, or an object in neither the cache nor
     the remote fails the push (``failed``), naming the row or the object and why."""
     sent = set[str]()
-    url = _row_url(remote, stage_name, run_key)
+    url = row_url(remote.url, stage_name, run_key)
     failure = await _send_stage_objects(remote, cache_dir, sorted(set(objects)), jobs, sent)
     if failure is not None:
         return RowPush("failed", len(sent), failure)
@@ -741,6 +808,8 @@ async def push_row(
     while True:
         try:
             row = await remote.get_run_cache_entry(stage_name, run_key)
+        except exceptions.RemoteRowTooLargeError as e:
+            return _left_unreadable(remote, url, len(sent), _request_miss(e).detail)
         except exceptions.RemoteError as e:
             why = exceptions.describe_error(e)
             return RowPush(
@@ -751,13 +820,7 @@ async def push_row(
         if row is not None:
             theirs = parse_row(row.body)
             if isinstance(theirs, RowMiss):
-                scheme, _, _ = remote_config.validate_remote_url(remote.url)
-                return RowPush(
-                    "unreadable",
-                    len(sent),
-                    f"{theirs.detail} at {url}, so this push leaves it; delete it with "
-                    + f"'{_DELETE_COMMANDS[scheme]} {url}' and push again",
-                )
+                return _left_unreadable(remote, url, len(sent), theirs.detail)
             repaired = await _repair(remote, cache_dir, theirs, jobs, sent)
             if isinstance(repaired, str):
                 return RowPush("failed", len(sent), repaired)
@@ -793,13 +856,16 @@ async def push_stage(
     remote: protocol.RemoteStorage,
     cache_dir: pathlib.Path,
     stage_name: str,
-    row: StageRow,
+    row: StageRow | RowPush,
     *,
     jobs: int,
 ) -> RowPush:
     """Push ``stage_name``'s objects and row as ``stage_row`` read them (``push_row``), a stage
-    with no row naming why (``StageRow.cause``). `pivot push --remote-run-cache` and `pivot
-    repro --push` both push a stage through this."""
+    with no row naming why (``StageRow.cause``); a ``failed`` push ``stage_row`` returned (its
+    records cannot be read) is returned as it is, nothing sent. `pivot push --remote-run-cache`
+    and `pivot repro --push` both push a stage through this."""
+    if isinstance(row, RowPush):
+        return row
     pushed = await push_row(
         remote, cache_dir, stage_name, row.run_key, row.entry, row.objects, jobs=jobs
     )

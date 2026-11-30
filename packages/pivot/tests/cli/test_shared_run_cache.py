@@ -993,22 +993,69 @@ def test_push_on_repro_is_ignored_with_a_note_where_push_is_refused(
     assert _bucket_keys(bucket, _PREFIX) == []
 
 
+# A project whose p/plan writes a directory output; p/pick reads one file of it, and p/cut is
+# mapped over it (``Pipeline.map``), one instance per file
+_MAPPED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def pick(entry: dict[str, int]) -> dict[str, int]:
+    return {"picked": entry["value"]}
+
+
+@stage
+def cut(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 2}
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    pick(planned["a.yaml"])
+    cut(pipeline.map(planned))
+"""
+_MAPPED_FILES = {"data/raw/plan.yaml": "a: 1\nb: 2\n"}
+_MAPPED_STAGES = ("p/plan", "p/pick", "p/cut@a", "p/cut@b")
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "files", "stages"),
+    [
+        pytest.param(None, None, _CHAIN, id="chain"),
+        pytest.param(_MAPPED_PIPELINE, _MAPPED_FILES, _MAPPED_STAGES, id="mapped"),
+    ],
+)
 def test_untargeted_push_sends_every_stage_row(
-    tmp_path: pathlib.Path, moto_services: dict[str, str]
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    pipeline: str | None,
+    files: dict[str, str] | None,
+    stages: tuple[str, ...],
 ) -> None:
     """B21: `pivot push --remote-run-cache` with no targets sends every cached object, as
     v0.11.3 does, and the row of each stage with a lock and a local row, holding that row's
-    bytes."""
+    bytes: with a mapped stage (``Pipeline.map``), the row of each of its instances, which the
+    push expands as `pivot pull` and `pivot repro` do."""
     bucket = _s3_bucket(moto_services["s3"])
-    made = _ran_chain(bucket, tmp_path)
+    made = _clones(tmp_path, bucket.remote, pipeline, files)
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
     cached = _cached(made.a)
 
     lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache")
 
-    assert lines == [_objects_line(len(cached)), rows_line("origin", created=3)]
+    assert lines == [_objects_line(len(cached)), rows_line("origin", created=len(stages))]
     assert _bucket_keys(bucket, f"{_PREFIX}files/") == _object_keys(cached)
-    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, _CHAIN)
-    for stage in _CHAIN:
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, stages)
+    for stage in stages:
         row = keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
         assert _bucket_read(bucket, row) == _local_row(made.a, stage), stage
 
@@ -1192,7 +1239,8 @@ def test_a_stage_without_a_lock_pushes_no_row(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """B13: clone A ran p/first alone. `pivot push --remote-run-cache p/second` (no lock) has
-    nothing to push, as v0.11.3; an untargeted push sends p/first's row alone."""
+    nothing to push, as v0.11.3, and its row line counts no row (C6); an untargeted push sends
+    p/first's row alone."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     helpers.ok(
@@ -1202,7 +1250,7 @@ def test_a_stage_without_a_lock_pushes_no_row(
     unlocked = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "p/second")
     untargeted = _push(made.a, made, bucket.remote.env, "--remote-run-cache")
 
-    assert unlocked == ["No files to push"]
+    assert unlocked == ["No files to push", rows_line("origin")]
     assert untargeted[-1] == rows_line("origin", created=1)
     assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, ["p/first"])
 

@@ -584,6 +584,12 @@ class RemoteAccessDeniedError(RemoteConnectionError):
     ``RemoteConnectionError`` catches it too."""
 
 
+class RemoteRowTooLargeError(RemoteError):
+    """Raised when a run-cache row on the remote holds more bytes than a row may
+    (``remote.protocol.MAX_ROW_BYTES``): the backend refuses it by the size the remote reports,
+    before it reads the bytes, and a read of the row counts it as one this pivot cannot read."""
+
+
 class InvalidRemoteURLError(RemoteError):
     """Raised when remote URL is malformed or uses unsupported scheme."""
 

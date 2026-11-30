@@ -94,7 +94,6 @@ if TYPE_CHECKING:
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
     from pivot.registry import RegistryStageInfo
-    from pivot.remote.run_cache import RemoteRef
     from pivot.storage.cache import CheckoutMode
 
 __all__ = ["Engine"]
@@ -218,12 +217,11 @@ class _MapRun:
 
 @dataclass(frozen=True, slots=True)
 class _RunPush:
-    """The pushes of one run (`pivot repro --push`): the remote each stage the run finishes is
-    pushed to, opened once, and the run's push task group, whose pushes ``limiter`` bounds to
-    ``remote.jobs`` at once. ``stop`` tells the group that no push starts any more; ``finished``
-    is set once its last push has ended."""
+    """The pushes of one run (`pivot repro --push`): the remote storage each stage the run
+    finishes is pushed to, opened once, and the run's push task group, whose pushes ``limiter``
+    bounds to ``remote.jobs`` at once. ``stop`` tells the group that no push starts any more;
+    ``finished`` is set once its last push has ended."""
 
-    remote: RemoteRef
     storage: protocol.RemoteStorage
     tasks: TaskGroup
     limiter: anyio.CapacityLimiter
@@ -351,7 +349,7 @@ def _deferred_writes_to_apply(
     if (
         "run_cache_input_hash" in deferred
         and "run_cache_entry" in deferred
-        and deferred["run_cache_entry"]["run_id"] == run_history.REMOTE_RUN_ID
+        and run_history.is_remote_row(deferred["run_cache_entry"])
     ):
         writes["run_cache_input_hash"] = deferred["run_cache_input_hash"]
         writes["run_cache_entry"] = deferred["run_cache_entry"]
@@ -755,7 +753,7 @@ class Engine:
     # The remote whose run-cache rows the running run's stages read, or None: the run's own
     # (``RunRequested.remote_run_cache``) until a stage finds it unreachable, then None for the
     # rest of that run
-    _run_remote_run_cache: RemoteRef | None
+    _run_remote_run_cache: run_cache.RemoteRef | None
     # The running run's pushes (`pivot repro --push`), or None when it pushes nothing
     _run_push: _RunPush | None
     # Each stage the running or latest run pushed or counted, with what its push did
@@ -954,16 +952,6 @@ class Engine:
         did (``run_cache.RowPush``), and each one it ran or restored under ``--no-commit``,
         counted ``not_committed``. Emptied when a run starts (returns a copy)."""
         return dict(self._push_outcomes)
-
-    @property
-    def push_failures(self) -> dict[str, str]:
-        """Each stage whose push failed in the running or latest run, with the cause; a push
-        failure is no stage failure. Emptied when a run starts."""
-        return {
-            stage: pushed.detail
-            for stage, pushed in self._push_outcomes.items()
-            if pushed.outcome == "failed"
-        }
 
     @contextlib.asynccontextmanager
     async def reading_registry(self) -> AsyncIterator[None]:
@@ -1748,8 +1736,8 @@ class Engine:
         cache_dir: pathlib.Path | None,
         allow_uncached_incremental: bool = False,
         checkout_missing: bool = False,
-        remote_run_cache: RemoteRef | None = None,
-        push: RemoteRef | None = None,
+        remote_run_cache: run_cache.RemoteRef | None = None,
+        push: run_cache.RemoteRef | None = None,
     ) -> dict[str, executor_core.ExecutionSummary]:
         """Orchestrate parallel stage execution with the async event loop. Each stage sent to a
         worker reads its run-cache row from ``remote_run_cache`` (None: none) when it has no lock
@@ -3030,19 +3018,19 @@ class Engine:
                 )
                 if not can_skip:
                     return _SkipOutcome.RUN, None
-                run_key = run_history.stage_run_key(
+                input_hash = run_history.stage_input_hash(
                     current_fingerprint,
                     current_params,
                     deps.values(),
                     lock_data["dep_hashes"],
                     stage_info["outs"],
                 )
-                return _use_outputs(state_db), run_key
+                return _use_outputs(state_db), input_hash
             finally:
                 if skip_state_dbs is None:
                     state_db.close()
 
-        generation_outcome, generation_run_key = await anyio.to_thread.run_sync(
+        generation_outcome, generation_input_hash = await anyio.to_thread.run_sync(
             _try_generation_skip
         )
         if generation_outcome is _SkipOutcome.NEEDS_RESTORE:
@@ -3051,7 +3039,7 @@ class Engine:
             await self._record_cached_stage(
                 stage_name,
                 "unchanged (generation)",
-                generation_run_key,
+                generation_input_hash,
                 state_dir,
                 results,
                 run_id=run_id,
@@ -3100,7 +3088,7 @@ class Engine:
         if decision["changed"]:
             return _SkipOutcome.RUN
 
-        run_key = run_history.stage_run_key(
+        input_hash = run_history.stage_input_hash(
             current_fingerprint,
             current_params,
             deps.values(),
@@ -3123,7 +3111,7 @@ class Engine:
         await self._record_cached_stage(
             stage_name,
             "unchanged",
-            run_key,
+            input_hash,
             state_dir,
             results,
             run_id=run_id,
@@ -3147,22 +3135,18 @@ class Engine:
         self,
         stage_name: str,
         reason: str,
-        run_key: str | None,
+        input_hash: str | None,
         state_dir: pathlib.Path,
         results: dict[str, executor_core.ExecutionSummary],
         *,
         run_id: str,
     ) -> None:
-        """Record a stage the coordinator skipped on its matching lock, with its 64-hex run key
-        (``run_key``), whose first 16 characters are its local run-cache key."""
         result = StageResult(
             status=StageStatus.CACHED,
             reason=reason,
-            input_hash=None if run_key is None else run_key[:16],
+            input_hash=input_hash,
             output_lines=[],
         )
-        if run_key is not None:
-            result["run_key"] = run_key
         start_time = time.perf_counter()
         _ = await self._handle_stage_completion(
             stage_name,
@@ -3180,7 +3164,7 @@ class Engine:
         )
 
     async def _start_pushes(
-        self, push: RemoteRef | None, cache_dir: pathlib.Path, *, no_commit: bool
+        self, push: run_cache.RemoteRef | None, cache_dir: pathlib.Path, *, no_commit: bool
     ) -> _RunPush | None:
         """The pushes of a run that pushes to ``push`` (None: it pushes nothing). Their task
         group runs in the engine's run task group, beside the run, so the run's own errors are
@@ -3194,7 +3178,6 @@ class Engine:
         tasks: TaskGroup = await self._run_task_group.start(self._run_pushes, stop, finished)
         jobs = config.get_remote_jobs()
         return _RunPush(
-            remote=push,
             storage=protocol.open_remote(push.url),
             tasks=tasks,
             limiter=anyio.CapacityLimiter(jobs),
@@ -3239,7 +3222,7 @@ class Engine:
         if (
             "deferred_writes" in result
             and "run_cache_entry" in result["deferred_writes"]
-            and result["deferred_writes"]["run_cache_entry"]["run_id"] == run_history.REMOTE_RUN_ID
+            and run_history.is_remote_row(result["deferred_writes"]["run_cache_entry"])
         ):
             return
         if run_push.no_commit and not on_lock:
@@ -3279,16 +3262,8 @@ class Engine:
                 )
                 if row is None:
                     return
-                pushed = (
-                    row
-                    if isinstance(row, run_cache.RowPush)
-                    else await run_cache.push_stage(
-                        run_push.storage,
-                        run_push.objects_root,
-                        stage_name,
-                        row,
-                        jobs=run_push.jobs,
-                    )
+                pushed = await run_cache.push_stage(
+                    run_push.storage, run_push.objects_root, stage_name, row, jobs=run_push.jobs
                 )
             except Exception as e:  # noqa: BLE001 - any failure is this stage's push's alone
                 pushed = run_cache.RowPush("failed", 0, exceptions.describe_error(e))

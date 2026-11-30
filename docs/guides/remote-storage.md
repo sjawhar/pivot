@@ -240,10 +240,12 @@ its first 16 characters.
   only while it is still the version the push read (S3 `If-Match` on its ETag, GCS
   `ifGenerationMatch` on its generation; `replaced`). A row another writer rewrites before each
   of three attempts fails the push, naming the row.
-- A stage pushed with no row to send, for example no local row at its lock's run key or a metric
-  output, counts as `without a row`. A request for the row that fails, or an object in neither
-  the local cache nor the remote, fails the push (exit 1), naming the stage and why. A row this
-  Pivot cannot read is left and counted `unreadable` (see below).
+- A stage pushed with no row to send, for example no local row at its lock's run key, a local
+  row there that names other outputs or reads than the lock (the push confirms only the lock's
+  objects), or a metric output, counts as `without a row`. A request for the row that fails, or
+  an object in neither the local cache nor the remote, fails the push (exit 1), naming the stage
+  and why. A row this Pivot cannot read, a row over 16 MiB among them, is left and counted
+  `unreadable` (see below).
 
 ### Options and keys
 
@@ -284,9 +286,9 @@ default), no command reads or writes a row.
 A stage reads the remote's row only when no lock matches it and the local run cache has no row
 at its key; under `--force`, and for a stage with a metric or an incremental output, no row is
 read. A stage whose key has no row on the remote runs. Any other row that cannot restore its
-stage (one this Pivot cannot read, one that names other outputs than the stage declares, an
-object the remote lacks or whose bytes do not match its hash, a request the remote refuses or
-fails) is named on stderr, and the stage runs:
+stage (one this Pivot cannot read, a row over 16 MiB among them, one that names other outputs
+than the stage declares, an object the remote lacks or whose bytes do not match its hash, a
+request the remote refuses or fails) is named on stderr, and the stage runs:
 
 ```
 Stage 'p/first': remote run cache miss at s3://team-bucket/pivot-cache/ac/p/first/38fe83ea…48bfe.json: the row cannot be read: Expecting value: line 1 column 1 (char 0). The stage runs.

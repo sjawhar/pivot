@@ -50,7 +50,7 @@ from pivot.engine import engine as engine_mod
 from pivot.engine import worker_pool
 from pivot.executor import worker
 from pivot.remote import gcs, keys, protocol, run_cache, storage
-from pivot.storage import cache, listing, lock, state
+from pivot.storage import cache, listing, lock, naming, state
 from tests import conftest, test_reads
 from tests.cli import test_shared_run_cache as shared
 from tests.execution import test_worker_contracts as contracts
@@ -59,7 +59,7 @@ from tests.remote import test_run_cache_rows as rows
 
 if TYPE_CHECKING:
     import multiprocessing as mp
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 
     import click.testing
     from pytest_mock import MockerFixture, MockType
@@ -745,8 +745,7 @@ def test_no_remote_row_runs_the_stage(
     assert "remote_unreachable" not in result
     assert _rows_read(calls) == [(_STAGE, key)]
     assert _downloaded(calls) == []
-    assert "run_key" in result
-    assert (result["input_hash"], result["run_key"]) == (key[:16], key)
+    assert result["input_hash"] == key[:16], "the local key is the run key's first 16 characters"
     assert _runs(clone_b) == [""]
 
 
@@ -773,8 +772,7 @@ def test_a_remote_row_restores_the_stage_without_running_it(
     assert _output(clone_b).read_text() == "HELLO"
     assert _lock(clone_b) == _lock(clone_a)
     assert _lock(clone_b) is not None
-    assert "run_key" in result
-    assert (result["input_hash"], result["run_key"]) == (pushed.key[:16], pushed.key)
+    assert result["input_hash"] == pushed.key[:16]
     assert "remote_miss" not in result
     assert "remote_unreachable" not in result
     assert _rows_read(calls) == [(_STAGE, pushed.key)]
@@ -786,6 +784,62 @@ def test_a_remote_row_restores_the_stage_without_running_it(
     assert deferred["remote_hashes"] == [
         types.RemoteHashes(name=_REMOTE, url=remote.url, hashes=pushed.objects)
     ]
+
+
+@pytest.mark.parametrize("source", ["local", "remote"])
+def test_a_run_cache_restore_writes_its_lock_inside_its_naming_unit(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    """A restore from a run-cache row, the local run cache's or the remote's, holds one naming
+    unit from its existence checks until the lock that names the restored objects is on disk
+    (``storage/AGENTS.md``), as v0.11.3 holds it: a `pivot gc` waiting on the unit then reads that
+    lock and keeps the objects. Spies on the unit and on the lock write give their order."""
+    plain = _info(clone_a)
+    first = _produce(clone_a, plain, output_queue)
+    if source == "local":
+        restoring = clone_a
+        _apply(clone_a, plain, _deferred(first))
+        _lose_lock_and_outputs(clone_a)
+        info = _info(clone_a)
+        expected = (types.StageStatus.CACHED, "unchanged (run cache)")
+    else:
+        restoring = clone_b
+        _push(remote, clone_a, plain, first)
+        info = _info(clone_b, remote=_ref(remote))
+        expected = _REMOTE_HIT
+    events = list[str]()
+    unit = naming.naming_unit
+    write = lock.StageLock.write
+
+    @contextlib.contextmanager
+    def watched_unit(*args: Any, **kwargs: Any) -> Iterator[None]:
+        with unit(*args, **kwargs):
+            events.append("unit opened")
+            try:
+                yield
+            finally:
+                events.append("unit closed")
+
+    def watched_write(self: lock.StageLock, *args: Any, **kwargs: Any) -> None:
+        events.append("lock written")
+        write(self, *args, **kwargs)
+
+    monkeypatch.setattr(naming, "naming_unit", watched_unit)
+    monkeypatch.setattr(lock.StageLock, "write", watched_write)
+
+    result = _execute(restoring, info, output_queue)
+
+    assert (result["status"], result["reason"]) == expected
+    assert events == ["unit opened", "lock written", "unit closed"], (
+        "the restore's lock is written while its naming unit is held"
+    )
+    assert _lock(restoring) == _lock(clone_a)
+    assert _output(restoring).read_text() == "HELLO"
 
 
 def test_a_restore_downloads_only_the_objects_its_row_names(
@@ -1442,6 +1496,63 @@ def test_a_failed_row_read_is_a_miss_of_its_kind(
     assert isinstance(hit, run_cache.RowMiss)
     assert (hit.kind, downloaded) == (kind, [])
     assert f"/ac/{_STAGE}/{run_key}.json" in hit.detail, hit.detail
+
+
+def test_a_row_body_that_breaks_off_is_a_named_miss(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """C8 (R5): S3 answers the row's get, then the body stream breaks off with an error
+    botocore does not wrap (aiohttp's payload error). The backend turns it into its own error,
+    so ``fetch_row`` names a miss of kind ``error`` (a connection was made) and downloads
+    nothing; no exception reaches the worker."""
+    stream = mocker.Mock()
+    stream.read = mocker.AsyncMock(
+        side_effect=aiohttp.ClientPayloadError("Response payload is not completed")
+    )
+    client = mocker.AsyncMock()
+    client.get_object = mocker.AsyncMock(
+        return_value={"Body": stream, "ContentLength": 64, "ETag": '"e"'}
+    )
+    entered = mocker.AsyncMock()
+    entered.__aenter__.return_value = client
+    mocker.patch.object(aioboto3.Session, "client", return_value=entered)
+    url = "s3://row-bucket/test-prefix"
+    run_key = "0" * 64
+
+    hit, downloaded = asyncio.run(
+        run_cache.fetch_row(
+            protocol.open_remote(url), _STAGE, run_key, [contracts._ref(_STAGE)], tmp_path
+        )
+    )
+
+    assert hit == run_cache.RowMiss(
+        "error",
+        f"S3 read error for {url}/ac/{_STAGE}/{run_key}.json: Response payload is not completed",
+    )
+    assert downloaded == []
+
+
+def test_a_row_over_the_size_limit_is_unreadable(
+    remote: _Remote, clone_b: _Clone, output_queue: mp.Queue[types.OutputMessage]
+) -> None:
+    """C7: the remote holds, at the stage's key, an object one byte over the size a row may
+    hold (``protocol.MAX_ROW_BYTES``). The backend refuses it by the size it reports before the
+    bytes are read, and the stage runs after a miss of kind ``unreadable`` naming that size."""
+    info = _info(clone_b, remote=_ref(remote))
+    key = _run_key(clone_b, info)
+    limit = protocol.MAX_ROW_BYTES
+    _put_row(remote, key, b" " * (limit + 1))
+
+    hit = asyncio.run(run_cache.lookup_row(remote, _STAGE, key, info["outs"], clone_b.files))
+    result = _execute(clone_b, info, output_queue)
+
+    detail = (
+        f"the row cannot be read: {_row_url(remote, key)} holds {limit + 1} bytes, more than "
+        + f"the {limit} bytes a run-cache row may hold"
+    )
+    assert hit == run_cache.RowMiss("unreadable", detail)
+    _ran_after_a_miss(result, clone_b)
+    assert _miss_detail(result, remote.url, key) == detail
 
 
 class _Submitted(NamedTuple):
@@ -2333,6 +2444,80 @@ def test_the_pushed_row_holds_the_local_row_bytes(
     assert _stored(remote, ran.key) == local
 
 
+def test_a_push_names_a_lock_a_newer_pivot_wrote(
+    clone_a: _Clone, output_queue: mp.Queue[types.OutputMessage]
+) -> None:
+    """A14: the stage's lock was written by a newer pivot (its ``schema_version`` is above this
+    pivot's), so this pivot reads it as missing (``StageLock.read``). The push of the stage
+    fails, saying the lock was written by a newer pivot, as the read decides it, not naming the
+    field ``schema_version`` as a field this pivot does not read."""
+    info = _info(clone_a)
+    _ran(clone_a, output_queue)
+    path = _stage_lock(clone_a).path
+    document = yaml.safe_load(path.read_text())
+    document["schema_version"] = lock.SCHEMA_VERSION + 1
+    path.write_text(yaml.safe_dump(document))
+
+    row = run_cache.stage_row(
+        _STAGE, info["deps"].values(), info["outs"], clone_a.root / ".pivot", clone_a.files
+    )
+
+    assert row == run_cache.RowPush("failed", 0, f"the lock {path} was written by a newer pivot")
+
+
+# An object no run of the stage in clone A wrote
+_OTHER_OBJECT = "0123456789abcdef"
+
+
+@pytest.mark.parametrize(
+    ("named", "cause"),
+    [
+        pytest.param(
+            "outputs", "the local row at the lock's run key names other outputs than the lock"
+        ),
+        pytest.param(
+            "reads", "the local row at the lock's run key names other reads than the lock"
+        ),
+    ],
+)
+def test_a_local_row_naming_other_objects_than_the_lock_pushes_no_row(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    named: str,
+    cause: str,
+) -> None:
+    """C2 (R1): the local row at the lock's run key names an output or a read the lock does not,
+    as when a stage whose bytes differ between runs filed a row at the key, then the clone took
+    another clone's lock for the same key. The push confirms and sends the lock's objects, and
+    writes no row: that row would name an object the push never confirmed (``no_row``, with the
+    cause)."""
+    info = _info(clone_a)
+    ran = _ran(clone_a, output_queue)
+    other = ran.entry.copy()
+    if named == "outputs":
+        other["output_hashes"] = [{**ran.entry["output_hashes"][0], "hash": _OTHER_OBJECT}]
+    else:
+        other["reads"] = [_OTHER_OBJECT]
+    _apply(
+        clone_a,
+        info,
+        types.DeferredWrites(run_cache_input_hash=ran.key[:16], run_cache_entry=other),
+    )
+    with state.StateDB(clone_a.root / ".pivot", readonly=True) as db:
+        assert db.lookup_run_cache(_STAGE, ran.key[:16]) == other
+    row = run_cache.stage_row(
+        _STAGE, info["deps"].values(), info["outs"], clone_a.root / ".pivot", clone_a.files
+    )
+    assert isinstance(row, run_cache.StageRow)
+
+    pushed = asyncio.run(run_cache.push_stage(remote, clone_a.files, _STAGE, row, jobs=_JOBS))
+
+    assert pushed == run_cache.RowPush("no_row", len(ran.objects), cause)
+    assert _stored(remote, ran.key) is None
+    assert _on_remote(remote, ran.objects) == set(ran.objects)
+
+
 @pytest.mark.parametrize("count", [49, 50, 51])
 def test_a_row_push_confirms_every_object_at_the_list_threshold(
     remote: _Remote,
@@ -2507,7 +2692,7 @@ def test_a_stage_without_a_row_pushes_its_objects_and_no_row(
             _ok(runner.invoke(cli.cli, ["repro"]))
         if cause == "pruned":
             with state.StateDB(root / ".pivot") as db:
-                db.prune_run_cache(set())
+                db.prune_run_cache(frozenset[str]())
         pushes = mocker.spy(run_cache, "push_stage")
         argv = ["push", "--remote-run-cache"] if command == "push" else ["repro", "--push"]
         result = _ok(runner.invoke(cli.cli, argv))
@@ -2584,5 +2769,33 @@ def test_the_push_key_from_a_lock_equals_the_runs_key(
         _ok(runner.invoke(cli.cli, ["push", "--remote-run-cache", stage]))
 
     result = _submitted(submit)[stage].result
-    assert "run_key" in result
-    assert _row_names(remote) == [f"{remote.prefix}ac/{stage}/{result['run_key']}.json"]
+    (name,) = _row_names(remote)
+    head = f"{remote.prefix}ac/{stage}/"
+    assert name.startswith(head), name
+    run_key = name.removeprefix(head).removesuffix(".json")
+    assert re.fullmatch(r"[0-9a-f]{64}", run_key), name
+    assert run_key[:16] == result["input_hash"], "the pushed key is the run's key"
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["push", "dry-run"])
+def test_a_push_with_nothing_to_push_prints_its_row_line(
+    remote: _Remote, runner: click.testing.CliRunner, tmp_path: pathlib.Path, dry_run: bool
+) -> None:
+    """C6: `pivot push --remote-run-cache` in a project that ran nothing has no file and no row
+    to push. It says so for the files, then prints its row line: on --dry-run that it would push
+    no row, otherwise the count line, every count 0."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_KEYED_PIPELINE)
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "in.txt").write_text("hello\n")
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump({"remotes": {_REMOTE: remote.url}})
+        )
+        argv = ["push", "--remote-run-cache", *(["--dry-run"] if dry_run else [])]
+        result = _ok(runner.invoke(cli.cli, argv))
+
+    row_line = (
+        f"Would push no run-cache rows to '{_REMOTE}'" if dry_run else shared.rows_line(_REMOTE)
+    )
+    assert result.stdout.splitlines() == ["No files to push", row_line]
+    assert _row_names(remote) == []

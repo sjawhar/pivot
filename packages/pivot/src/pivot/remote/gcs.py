@@ -93,13 +93,14 @@ def _cannot_connect(exc: BaseException) -> bool:
 
 
 def _remote_error(
-    exc: aiohttp.ClientError | TimeoutError, action: str, location: str
+    exc: aiohttp.ClientError | TimeoutError | OSError | ValueError, action: str, location: str
 ) -> exceptions.RemoteConnectionError:
     """An actionable error for a failed GCS request to ``action`` (read/list/write) ``location``.
 
-    ``RemoteUnreachableError`` when no connection could be made (``_cannot_connect``);
-    ``RemoteAccessDeniedError`` for a refusal (403), naming the permission Google names; any other
-    failure, an HTTP status or a reply that broke off included, is this request's error.
+    ``RemoteUnreachableError`` when no connection could be made (``_cannot_connect``) or an OS
+    error lost it (``ConnectionError``); ``RemoteAccessDeniedError`` for a refusal (403), naming
+    the permission Google names; any other failure, an HTTP status, a reply that broke off or
+    one the client library cannot parse included, is this request's error.
     Raise it ``from None``, so a traceback does not print the client exception either.
     """
     if isinstance(exc, aiohttp.ClientResponseError):
@@ -112,7 +113,7 @@ def _remote_error(
         return exceptions.RemoteConnectionError(
             f"GCS {action} error for {location}: {_describe(exc)}"
         )
-    if _cannot_connect(exc):
+    if _cannot_connect(exc) or isinstance(exc, ConnectionError):
         return exceptions.RemoteUnreachableError(
             f"Cannot reach Google Cloud Storage to {action} {location}: {_describe(exc)}. "
             + "Check network connectivity."
@@ -585,19 +586,34 @@ class GCSRemote:
         row rewritten between the two reads pairs the newer bytes with the older generation, so
         a replace at it answers 412 and keeps the newer row. Read the other way round, older
         bytes could pair with a newer generation, and a replace at it would overwrite a row
-        this read never saw.
+        this read never saw. A row whose metadata reports a ``size`` over
+        ``protocol.MAX_ROW_BYTES`` is refused (``protocol.row_too_large``) and its bytes are not
+        read. Any failure is ``_remote_error``'s, an answer the client library cannot parse
+        (``ValueError``) and an OS error of the connection among them.
         """
         key = keys.run_cache_key(self._prefix, stage_name, run_key)
         location = self._location(key)
         async with self._client() as client:
             try:
-                metadata = await self._with_retries(
-                    lambda: client.download_metadata(
-                        self._bucket,
-                        key,
-                        timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
-                    )
+                # The parsed answer can be any JSON, whatever the client library's type says
+                metadata = cast(
+                    "object",
+                    await self._with_retries(
+                        lambda: client.download_metadata(
+                            self._bucket,
+                            key,
+                            timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
+                        )
+                    ),
                 )
+                if not isinstance(metadata, dict):
+                    raise exceptions.RemoteConnectionError(
+                        f"GCS read error for {location}: its metadata is not an object resource"
+                    )
+                resource = cast("dict[str, object]", metadata)
+                size = str(resource.get("size"))
+                if size.isdigit() and int(size) > protocol.MAX_ROW_BYTES:
+                    raise protocol.row_too_large(location, int(size))
                 body = await self._with_retries(
                     lambda: client.download(
                         self._bucket,
@@ -609,9 +625,9 @@ class GCSRemote:
                 if e.status == 404:
                     return None
                 raise _remote_error(e, "read", location) from None
-            except (aiohttp.ClientError, TimeoutError) as e:
+            except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
                 raise _remote_error(e, "read", location) from None
-        generation = str(metadata.get("generation"))
+        generation = str(resource.get("generation"))
         if not _GENERATION.fullmatch(generation):
             raise exceptions.RemoteConnectionError(
                 f"GCS read error for {location}: its metadata holds no generation"

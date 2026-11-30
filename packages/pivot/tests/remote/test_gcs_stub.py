@@ -1232,3 +1232,52 @@ async def test_a_retried_row_put_that_finds_its_own_row_is_not_a_failure(
     assert created is False
     assert sent == ["0", "0"]
     assert row == protocol.RowVersion(body, str(stored.generation))
+
+
+async def test_a_gcs_row_over_the_size_limit_is_refused_before_its_bytes_are_read(
+    google: _Google,
+) -> None:
+    """C7: the row's metadata reports one byte over the size a row may hold
+    (``protocol.MAX_ROW_BYTES``). The get refuses the row by that size, naming the row and both
+    sizes, and never asks for its bytes."""
+    limit = protocol.MAX_ROW_BYTES
+
+    async def metadata(request: web.Request) -> web.StreamResponse:
+        return web.json_response(
+            {"name": _ROW_KEY, "size": str(limit + 1), "generation": _CAPTURED_GENERATION}
+        )
+
+    google.routes["metadata"] = metadata
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    with pytest.raises(exceptions.RemoteError) as exc_info:
+        await remote.get_run_cache_entry("train", _RUN_KEY)
+
+    assert type(exc_info.value) is exceptions.RemoteRowTooLargeError
+    assert str(exc_info.value) == (
+        f"{_ROW_LOCATION} holds {limit + 1} bytes, more than the {limit} bytes a run-cache row "
+        + "may hold"
+    )
+    assert google.counts["media"] == 0
+
+
+async def test_a_gcs_row_read_whose_answer_is_not_json_is_a_remote_error(
+    google: _Google,
+) -> None:
+    """C8 (R5): the row's metadata answer is 200 with bytes that are not JSON, which the client
+    library's parse raises as a ``ValueError``. The get turns it into a ``RemoteError`` naming
+    the row (the remote answered: not ``RemoteUnreachableError``), so a row read names a miss
+    instead of failing the stage with the parse's exception."""
+
+    async def metadata(request: web.Request) -> web.StreamResponse:
+        return web.Response(body=b"not json", content_type="application/json")
+
+    google.routes["metadata"] = metadata
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    with pytest.raises(exceptions.RemoteError) as exc_info:
+        await remote.get_run_cache_entry("train", _RUN_KEY)
+
+    assert not isinstance(exc_info.value, exceptions.RemoteUnreachableError)
+    assert str(exc_info.value).startswith(f"GCS read error for {_ROW_LOCATION}: "), exc_info.value
+    assert google.counts["media"] == 0

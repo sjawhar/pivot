@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import aioboto3
+    import aiohttp
     from aiobotocore.config import AioConfig
     from botocore.exceptions import BotoCoreError, ClientError
     from types_aiobotocore_s3 import S3Client
@@ -127,6 +128,21 @@ def _row_error(
                 f"Access denied to {action} {location}. Check AWS credentials."
             )
     return exceptions.RemoteConnectionError(f"S3 {action} error for {location}: {e}")
+
+
+def _row_stream_error(
+    e: aiohttp.ClientError | OSError | TimeoutError, location: str
+) -> exceptions.RemoteConnectionError:
+    """The error of a run-cache row read whose failure botocore does not wrap: an aiohttp error
+    of the body stream (a payload that broke off), an OS error or a timeout.
+    ``RemoteUnreachableError`` for a lost or refused connection; this read's error otherwise."""
+    import aiohttp
+
+    if isinstance(e, (aiohttp.ClientConnectionError, ConnectionError)):
+        return exceptions.RemoteUnreachableError(
+            f"Cannot reach S3 to read {location}: {e}. Check network connectivity."
+        )
+    return exceptions.RemoteConnectionError(f"S3 read error for {location}: {e}")
 
 
 async def _stream_download_to_fd(
@@ -514,15 +530,23 @@ class S3Remote:
         self, stage_name: str, run_key: str
     ) -> protocol.RowVersion | None:
         """The row's bytes and the ETag S3 returned with them, from one ``get_object``; None on
-        404 (no row). Any other failure raises ``_row_error``'s error."""
+        404 (no row). A row whose ``ContentLength`` is over ``protocol.MAX_ROW_BYTES`` is refused
+        (``protocol.row_too_large``) before its body is read. Any other failure raises
+        ``_row_error``'s error; one of the body stream that botocore does not wrap (aiohttp's,
+        an OS error, a timeout) raises ``_row_stream_error``'s."""
+        import aiohttp
         from botocore import exceptions as botocore_exc
 
         key = keys.run_cache_key(self._prefix, stage_name, run_key)
+        location = f"s3://{self._bucket}/{key}"
         try:
             async with self._client() as s3:
                 response = await s3.get_object(Bucket=self._bucket, Key=key)
                 stream = response["Body"]
                 try:
+                    size = response["ContentLength"]
+                    if size > protocol.MAX_ROW_BYTES:
+                        raise protocol.row_too_large(location, size)
                     body = await stream.read()
                 finally:
                     with contextlib.suppress(Exception):
@@ -530,9 +554,11 @@ class S3Remote:
         except botocore_exc.ClientError as e:
             if _http_status(e) == 404:
                 return None
-            raise _row_error(e, "read", f"s3://{self._bucket}/{key}") from e
+            raise _row_error(e, "read", location) from e
         except botocore_exc.BotoCoreError as e:
-            raise _row_error(e, "read", f"s3://{self._bucket}/{key}") from e
+            raise _row_error(e, "read", location) from e
+        except (aiohttp.ClientError, OSError, TimeoutError) as e:
+            raise _row_stream_error(e, location) from e
         return protocol.RowVersion(body, response["ETag"])
 
     async def replace_run_cache_entry(

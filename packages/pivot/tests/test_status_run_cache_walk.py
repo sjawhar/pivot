@@ -595,6 +595,61 @@ def test_walk_an_unreachable_remote_is_named_once(
         assert text not in result.output, text
 
 
+# A mapped stage's producer, and a stage beside it that reads another input
+_TREE_BESIDE_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def cut(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 2}
+
+
+@stage
+def shout(text: str) -> str:
+    return text.upper()
+
+
+with Pipeline("p") as pipeline:
+    cut(pipeline.map(plan(pipeline.input("plan.yaml", t=dict[str, int]))))
+    shout(pipeline.input("in.txt", t=str))
+"""
+
+
+def test_walk_after_an_unreachable_producer_reads_the_remote_no_more(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C7 with a mapped stage: `pivot status` walks the mapped stage's producer first, to expand
+    it, then every stage from what that walk decided. The producer's row read finds the remote
+    unreachable; one warning names the remote, and the second walk reads no row: p/shout,
+    beside the producer, is stale with its own reason alone."""
+    url = "s3://unreachable-bucket/cache"
+    for name, value in {"AWS_ENDPOINT_URL": restores._REFUSED, **restores._AWS_KEYS}.items():
+        monkeypatch.setenv(name, value)
+    files = {**_TREE_FILES, **_IN_FILES}
+    with _clone(runner, tmp_path, url, _TREE_BESIDE_PIPELINE, files):
+        calls = _record(mocker, url)
+        result = _invoke(runner, "status", "--remote-run-cache", "--json")
+
+    assert [stage for stage, _ in restores._rows_read(calls)] == ["p/plan"]
+    warnings = [line for line in result.stderr.splitlines() if "cannot be reached" in line]
+    assert len(warnings) == 1, result.stderr
+    walked = {row["name"]: row for row in json.loads(result.stdout)["stages"]}
+    assert walked["p/shout"] == _stale("p/shout", "No previous run")
+
+
 def test_walk_a_refused_remote_is_named(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,

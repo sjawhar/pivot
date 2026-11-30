@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
+from pivot import exceptions
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
@@ -11,6 +12,21 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from pivot.types import TransferResult
+
+
+# The most bytes a run-cache row may hold. A backend refuses a larger row by the size the remote
+# reports, before it reads the bytes (``exceptions.RemoteRowTooLargeError``): a row names a
+# stage's outputs and reads, so a larger object at a row's key is no row this pivot wrote.
+MAX_ROW_BYTES = 16 * 1024 * 1024
+
+
+def row_too_large(location: str, size: int) -> exceptions.RemoteRowTooLargeError:
+    """The refusal of the row at ``location`` (its URL) that holds ``size`` bytes, more than
+    ``MAX_ROW_BYTES``."""
+    return exceptions.RemoteRowTooLargeError(
+        f"{location} holds {size} bytes, more than the {MAX_ROW_BYTES} bytes a run-cache row may "
+        + "hold"
+    )
 
 
 class RowVersion(NamedTuple):
@@ -68,7 +84,9 @@ class RemoteStorage(Protocol):
         ...
 
     async def get_run_cache_entry(self, stage_name: str, run_key: str) -> RowVersion | None:
-        """The row's bytes with the version they were read at, or None when there is no row."""
+        """The row's bytes with the version they were read at, or None when there is no row. A
+        row over ``MAX_ROW_BYTES`` raises ``row_too_large``'s error, its bytes unread; any other
+        failure of the read, whatever raised it, the backend's ``RemoteError``."""
         ...
 
     async def replace_run_cache_entry(

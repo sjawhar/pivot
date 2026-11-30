@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import click
 import tqdm
 
-from pivot import config, display, exceptions, expansion, project
+from pivot import config, display, exceptions, expansion, project, types
 from pivot import status as status_mod
 from pivot.cli import completion, console
 from pivot.cli import decorators as cli_decorators
@@ -581,7 +581,7 @@ def _print_pipeline_section(pipeline_status: list[PipelineStatusInfo], verbose: 
     total = len(pipeline_status) - not_expanded - orphaned
     stale = sum(1 for s in pipeline_status if s["status"] == PipelineStatus.STALE)
     click.echo(f"  {total} stages: {total - stale} cached, {stale} stale")
-    remote_hits = [s["name"] for s in pipeline_status if "source" in s and s["source"] == "remote"]
+    remote_hits = [s["name"] for s in pipeline_status if types.is_remote_hit(s)]
     if remote_hits:
         names = ", ".join(display.escape_control(name) for name in remote_hits)
         click.echo(f"  \u21e3 {len(remote_hits)} stages in the remote run cache: {names}")

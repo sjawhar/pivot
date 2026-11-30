@@ -225,6 +225,19 @@ def _run_cache_row_kept(kept_run_ids: frozenset[str], oldest_time: str | None, r
 REMOTE_RUN_ID = "__remote__"
 
 
+def as_remote_row(entry: RunCacheEntry) -> RunCacheEntry:
+    """``entry``, a row read from the remote, as the local run cache files it: with the run id
+    ``REMOTE_RUN_ID`` (``is_remote_row``)."""
+    filed = entry.copy()
+    filed["run_id"] = REMOTE_RUN_ID
+    return filed
+
+
+def is_remote_row(entry: RunCacheEntry) -> bool:
+    """Whether ``entry`` is filed as a row read from the remote (``as_remote_row``)."""
+    return entry["run_id"] == REMOTE_RUN_ID
+
+
 def compute_run_key(
     code_manifest: dict[str, str],
     params: dict[str, object],
@@ -254,6 +267,18 @@ def compute_run_key(
     return hashlib.sha256(content.encode()).hexdigest()
 
 
+def run_cache_restores(outs: Iterable[ArtifactRef]) -> bool:
+    """Whether a run-cache row may restore a stage with the outputs ``outs``: never one with a
+    metric output, from the local run cache or the remote's (a push sends no row for it)."""
+    return not any(out.tag is ArtifactTag.METRIC for out in outs)
+
+
+def local_run_cache_key(run_key: str) -> str:
+    """The local run cache's key for a run key (``compute_run_key``): its first 16 characters.
+    The remote names a row by the whole run key."""
+    return run_key[:16]
+
+
 def compute_input_hash(
     code_manifest: dict[str, str],
     params: dict[str, object],
@@ -262,8 +287,10 @@ def compute_input_hash(
     *,
     marked: bool = True,
 ) -> str:
-    """Compute the local run-cache key: the first 16 characters of ``compute_run_key``."""
-    return compute_run_key(code_manifest, params, deps, out_specs, marked=marked)[:16]
+    """Compute the local run-cache key (``local_run_cache_key`` of ``compute_run_key``)."""
+    return local_run_cache_key(
+        compute_run_key(code_manifest, params, deps, out_specs, marked=marked)
+    )
 
 
 def stage_run_key(
@@ -297,8 +324,10 @@ def stage_input_hash(
     *,
     marked: bool = True,
 ) -> str:
-    """Compute a stage's local run-cache key: the first 16 characters of ``stage_run_key``."""
-    return stage_run_key(code_manifest, params, deps, dep_hashes, outs, marked=marked)[:16]
+    """Compute a stage's local run-cache key (``local_run_cache_key`` of ``stage_run_key``)."""
+    return local_run_cache_key(
+        stage_run_key(code_manifest, params, deps, dep_hashes, outs, marked=marked)
+    )
 
 
 def serialize_to_bytes(data: RunManifest | RunCacheEntry) -> bytes:

@@ -8,13 +8,14 @@ a completed run asks the coordinator to apply.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import typing
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from pivot import loaders, run_history, types
+from pivot import loaders, run_history, skip, types
 from pivot.executor import worker
 from pivot.storage import cache, listing, lock, ownership, state
 from pivot.storage import store as store_mod
@@ -724,7 +725,7 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
     )
     dep_hashes: dict[str, HashInfo] = {"raw": FileHash(hash="0123456789abcdef")}
 
-    _, _, input_hash, _ = worker._check_skip_or_run(info, None, dict(_FINGERPRINT), {}, dep_hashes)
+    _, _, input_hash = worker._check_skip_or_run(info, None, dict(_FINGERPRINT), {}, dep_hashes)
 
     assert input_hash == run_history.compute_input_hash(
         dict(_FINGERPRINT),
@@ -774,14 +775,10 @@ def test_run_cache_reads_an_older_pivots_entry_under_its_unmarked_key(
         types.DeferredWrites(run_cache_input_hash="legacy-manifest", run_cache_entry=legacy_entry),
     )
 
+    entry = worker._run_cache_row(state_db, _STAGE, "marked-key-miss", "legacy-manifest", [ref])
+    assert entry is not None, "the row is found at the older pivot's key"
     result = worker._try_skip_via_run_cache_with_store(
-        _STAGE,
-        "marked-key-miss",
-        [ref],
-        store,
-        state_db,
-        state_dir=project / ".pivot",
-        legacy_input_hash="legacy-manifest",
+        entry, [ref], store, state_db, state_dir=project / ".pivot"
     )
 
     assert result is not None
@@ -799,6 +796,92 @@ def test_run_cache_keys_differ_from_an_older_pivots_so_it_never_misreads_one() -
     unmarked = run_history.compute_input_hash(dict(_FINGERPRINT), {}, deps, out_specs, marked=False)
 
     assert marked != unmarked
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["code-changed", "rerun-mark"])
+def test_a_marked_lock_never_restores_from_the_run_cache(
+    project: pathlib.Path, state_db: state.StateDB, marked: bool
+) -> None:
+    """The run-cache tier's rule (``take_run_cache_row``): a local row at the stage's key whose
+    output the cache holds restores a stage whose lock no longer matches (its code changed), and
+    never one whose lock carries a rerun mark (its run executed code its fingerprint does not
+    describe, so a row at its key was filed by a run the check never saw)."""
+    store = _workspace(project, {"raw": "raw.txt"})
+    dep = _ref("raw", tag=types.ArtifactTag.INPUT)
+    out = _ref(_STAGE)
+    path = store.prepare_output(out)
+    path.write_text("OUT")
+    output_hash = helpers.commit_output(store, out, path)
+    path.unlink()
+    dep_hash = FileHash(hash="0123456789abcdef")
+    key = run_history.stage_input_hash(
+        dict(_FINGERPRINT), {}, [dep], {dep.identity: dep_hash}, [out]
+    )
+    state_db.apply_deferred_writes(
+        _STAGE,
+        [],
+        types.DeferredWrites(
+            run_cache_input_hash=key,
+            run_cache_entry=run_history.RunCacheEntry(
+                run_id="earlier",
+                output_hashes=[
+                    run_history.output_hash_to_entry(types.identity_key(out.identity), output_hash)
+                ],
+            ),
+        ),
+    )
+    manifest = (
+        {**_FINGERPRINT, f"{skip.EDITED_SOURCE_KEY_PREFIX}helpers": ""}
+        if marked
+        else {"self:consume": "fedcba9876543210"}
+    )
+    lock_data = LockData(
+        code_manifest=manifest,
+        params={},
+        dep_hashes={dep.identity: dep_hash},
+        output_hashes={out.identity: output_hash},
+    )
+    committed = list[worker.RowRestore]()
+
+    def commit(restored: worker.RowRestore) -> worker.RowRestore:
+        committed.append(restored)
+        return restored
+
+    taken = worker.take_run_cache_row(
+        worker.RunCacheStage(
+            name=_STAGE,
+            deps={"data": dep},
+            outs=[out],
+            incremental=False,
+            unsafe_fingerprint=False,
+            force=False,
+            code_manifest=dict(_FINGERPRINT),
+            params={},
+            dep_hashes={"raw": dep_hash},
+            hashed_dirs={},
+            lock_data=lock_data,
+        ),
+        store,
+        state_db,
+        state_dir=project / ".pivot",
+        project_root=project,
+        read_remote=None,
+        restore=True,
+        unit=contextlib.nullcontext,
+        commit=commit,
+    )
+
+    if marked:
+        assert (taken, committed) == (None, [])
+        assert not path.exists(), "nothing is restored for a marked lock"
+    else:
+        assert isinstance(taken, worker.RowRestore)
+        assert committed == [taken]
+        assert (taken.source, taken.output_hashes) == (
+            "local",
+            {types.identity_key(out.identity): output_hash},
+        )
+        assert path.read_text() == "OUT"
 
 
 def test_completed_run_asks_coordinator_to_bump_output_generations(

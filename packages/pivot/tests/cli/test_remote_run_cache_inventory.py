@@ -424,13 +424,17 @@ def _normalized(text: str, root: pathlib.Path) -> str:
 
 def _project_files(root: pathlib.Path) -> dict[str, bytes]:
     """The clone's files and their bytes, by path: each outside ``.pivot`` (``__pycache__``
-    aside), each lock and listing (``.pivot/stages``) and each cache object
-    (``.pivot/cache/files``). The rest of ``.pivot`` names this clone, its processes and its
-    times (the cache's ids and locks, the StateDB's pages), which differ in any two clones."""
+    and coverage's data files aside), each lock and listing (``.pivot/stages``) and each cache
+    object (``.pivot/cache/files``). The rest of ``.pivot`` names this clone, its processes and
+    its times (the cache's ids and locks, the StateDB's pages), which differ in any two clones;
+    so do coverage's data files (``.coverage*``), which a run under ``--cov`` writes into the
+    project from each pivot process."""
     held = dict[str, bytes]()
     for path in sorted(root.rglob("*")):
         parts = path.relative_to(root).parts
         if not path.is_file() or "__pycache__" in parts or path.name == ".pivot_cache.lock":
+            continue
+        if path.name == ".coverage" or path.name.startswith(".coverage."):
             continue
         if parts[0] == ".pivot" and parts[1] != "stages" and parts[1:3] != ("cache", "files"):
             continue

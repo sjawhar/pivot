@@ -17,6 +17,8 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pivot import loaders as loaders_module
     from pivot.run_history import RunCacheEntry
 
@@ -239,8 +241,6 @@ class StageResult(TypedDict):
     display_reason: NotRequired[str]
     reason: str
     input_hash: str | None  # None only for early failures before dep hashing
-    # The 64-hex run key whose first 16 characters are ``input_hash``; set wherever it is
-    run_key: NotRequired[str]
     # The line naming why the stage's remote run-cache row restored nothing
     # (`remote.run_cache.describe_miss`); absent when no row was read or the remote holds none
     remote_miss: NotRequired[str]
@@ -602,7 +602,6 @@ class ChangeDecision(TypedDict, total=False):
     changed: Required[bool]
     reason: Required[str]
     code_changes: list[CodeChange]
-    run_cache_allowed: Required[bool]
     param_changes: list[ParamChange]
     dep_changes: list[DepChange]
     recovery: Recovery
@@ -626,6 +625,13 @@ class StageExplanation(TypedDict, total=False):
     upstream_stale: Required[list[str]]
     recovery: Recovery  # what brings it up to date without running it, when something does
     source: RunCacheSource  # set under `--remote-run-cache` alone, for a stage that will not run
+
+
+def is_remote_hit(info: Mapping[str, object]) -> bool:
+    """Whether a stage's explanation or status row (``StageExplanation``, ``PipelineStatusInfo``,
+    ``ExplainStageJson``) says the remote's run-cache row resolves the stage: ``source`` is
+    ``remote``."""
+    return info.get("source") == "remote"
 
 
 # =============================================================================

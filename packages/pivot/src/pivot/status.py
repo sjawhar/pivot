@@ -364,10 +364,16 @@ class WalkResult(NamedTuple):
     misses: dict[str, run_cache.RowMiss]
     """Each stage whose remote row restores nothing for a cause other than there being no row
     (``run_cache.lookup_row``), with that miss."""
+    run_keys: dict[str, str]
+    """Each stage resolved from a row (local or remote): its 64-hex run key."""
+    hits: dict[str, run_cache.RowHit]
+    """Each stage resolved from the remote's row: that row as read, with every object it names,
+    each of which the remote held (``run_cache.lookup_row``)."""
 
 
-def _no_walk() -> WalkResult:
-    return WalkResult({}, {}, {}, {}, {})
+def no_walk() -> WalkResult:
+    """A walk that decided nothing."""
+    return WalkResult({}, {}, {}, {}, {}, {}, {})
 
 
 @dataclasses.dataclass(slots=True)
@@ -547,9 +553,10 @@ class _Walk:
                 project_root=project.get_project_root(),
                 read_remote=None
                 if self.remote is None
-                else functools.partial(self._lookup, self.remote, stage_name, outs, listings),
+                else functools.partial(self._lookup, stage_name, outs, listings),
                 restore=False,
                 unit=contextlib.nullcontext,
+                commit=lambda restored: restored,
             )
         if taken is None:
             return explanation
@@ -563,6 +570,9 @@ class _Walk:
         self.result.outputs[stage_name] = taken.lock_data["output_hashes"]
         self.result.restored_locks[stage_name] = taken.lock_data
         self.result.listings.update(listings)
+        self.result.run_keys[stage_name] = taken.run_key
+        if taken.hit is not None:
+            self.result.hits[stage_name] = taken.hit
         entries.extend(taken.file_hash_entries)
         return StageExplanation(
             stage_name=stage_name,
@@ -578,7 +588,6 @@ class _Walk:
 
     def _lookup(
         self,
-        remote: run_cache.RemoteRef,
         stage_name: str,
         outs: list[ArtifactRef],
         listings: dict[str, listing.DirListing],
@@ -586,10 +595,12 @@ class _Walk:
         cache_dir: pathlib.Path,
     ) -> run_cache.RowHit | run_cache.RowMiss:
         """The walk's read of the remote's row (``worker.take_run_cache_row``'s
-        ``read_remote``): ``run_cache.lookup_row``, which downloads nothing into the cache and
-        gives ``listings`` each listing it read from the remote. A miss other than no row is
-        named on stderr, as a run names it; after an unreachable remote, no later stage of the
-        walk reads it."""
+        ``read_remote``) on ``self.remote``: ``run_cache.lookup_row``, which downloads nothing
+        into the cache and gives ``listings`` each listing it read from the remote. A miss other
+        than no row is named on stderr, as a run names it; after an unreachable remote, no later
+        stage of the walk reads it."""
+        remote = self.remote
+        assert remote is not None, "the walk reads the remote only while it has one"
         if self.storage is None:
             self.storage = protocol.open_remote(remote.url)
         hit = asyncio.run(
@@ -634,7 +645,7 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
     it cached with ``source: remote`` and the reason ``remote run cache``. A remote row that
     restores nothing for any cause but there being none keeps the stage's explanation, its
     reason ending ``; remote run cache: <cause>``, and logs the miss; after an unreachable
-    remote no later stage reads it.
+    remote no later stage reads it, in this walk or a later one that takes it as ``known``.
     """
     _t = metrics.start()
     try:
@@ -647,7 +658,7 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
             default_state_dir = config.locate_state_dir()
             locks = explain.read_locks(order, all_stages, default_state_dir, store.cache_dir)
             result = (
-                _no_walk()
+                no_walk()
                 if known is None
                 else WalkResult(
                     dict(known.explanations),
@@ -655,6 +666,8 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                     dict(known.restored_locks),
                     dict(known.listings),
                     dict(known.misses),
+                    dict(known.run_keys),
+                    dict(known.hits),
                 )
             )
             walk = _Walk(
@@ -672,7 +685,10 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                 tracked_files=tracked_files,
                 tracked_trie=tracked_trie,
                 assume_restored=assume_restored,
-                remote=remote,
+                # A remote an earlier walk of this command found unreachable is read no more
+                remote=None
+                if any(miss.kind == "unreachable" for miss in result.misses.values())
+                else remote,
                 result=result,
                 stale=set[str](),
                 entries=[],
@@ -848,7 +864,7 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
     pipeline.reset_expansions()
     templates = pipeline.list_templates()
     if not templates:
-        return expansion.empty_expansion(), {}, _no_walk()
+        return expansion.empty_expansion(), {}, no_walk()
     _t = metrics.start()
     try:
         with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
@@ -858,7 +874,7 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
             order = engine_graph.get_execution_order(
                 stage_graph, sorted(producers & set(all_stages)), single_stage=False
             )
-            walked = _no_walk()
+            walked = no_walk()
             if not order:
                 raw = dict[str, StageExplanation]()
             elif remote is None:

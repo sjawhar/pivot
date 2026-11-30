@@ -105,7 +105,7 @@ def _blob_hashes(
     return {hash_info["hash"], *(entry["hash"] for entry in members["files"])}
 
 
-def _output_blobs(
+def output_blobs(
     hash_info: HashInfo,
     stages_dir: pathlib.Path,
     identity: types.ArtifactIdentity,
@@ -183,7 +183,7 @@ def _get_file_hash_from_stages(
             for out_path, out_hash in lock_data["output_hashes"].items():
                 identity_key = types.identity_key(out_path)
                 if identity_key == target_identity_key and identity_key not in non_cached_paths:
-                    return _output_blobs(
+                    return output_blobs(
                         out_hash,
                         stages_dir,
                         out_path,
@@ -226,7 +226,7 @@ def _get_file_hash_from_stages(
         for out_path, out_hash in lock_data["output_hashes"].items():
             identity_key = types.identity_key(out_path)
             if identity_key == target_identity_key and identity_key not in non_cached_paths:
-                return _output_blobs(
+                return output_blobs(
                     out_hash,
                     stages_dir,
                     out_path,
@@ -303,7 +303,7 @@ def _mapped_source_listing(
     record = expansion.recorded_directory(source, lock_data)
     if record is None:
         return set()
-    _output_blobs(
+    output_blobs(
         record,
         stages_dir,
         source,
@@ -700,12 +700,8 @@ async def _push_rows(
         row = _stage_row(stage_name, all_stages, state_dir, cache_dir)
         if row is None:
             continue
-        pushed[stage_name] = (
-            row
-            if isinstance(row, run_cache_mod.RowPush)
-            else await run_cache_mod.push_stage(
-                remote, cache_dir / "files", stage_name, row, jobs=jobs
-            )
+        pushed[stage_name] = await run_cache_mod.push_stage(
+            remote, cache_dir / "files", stage_name, row, jobs=jobs
         )
     return pushed
 
