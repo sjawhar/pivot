@@ -274,7 +274,7 @@ def _mapped_source_listing(
     *,
     require_members: bool,
     unstored: set[str] | None,
-    read: dict[str, set[str]],
+    source_listings: dict[str, set[str]],
 ) -> set[str]:
     """The listing object of the directory output that ``stage_name``, an instance of a mapped
     stage (``Pipeline.map``), is mapped over; empty for any other stage.
@@ -282,26 +282,26 @@ def _mapped_source_listing(
     A clone without the producer's committed listing fetches this object to expand the mapped
     stage before it can pull or check out the instance, so the instance's set holds it. It is
     stored from the committed listing when the cache lacks it, so push can send it, or added to
-    ``unstored`` (a dry run). ``read`` holds the answer for each mapped stage already asked
+    ``unstored`` (a dry run). ``source_listings`` holds the answer for each mapped stage already
     about, by its name: every instance of one mapped stage has the same answer, so the
     producer's lock and listing are read once, not once per instance.
     """
     template = registry.template_of(stage_name, templates)
     if template is None:
         return set()
-    if template in read:
-        return read[template]
-    read[template] = set()
+    if template in source_listings:
+        return source_listings[template]
+    source_listings[template] = set()
     source = templates[template]["source"]
     if source.producer not in all_stages:
-        return read[template]
+        return source_listings[template]
     stages_dir = lock.get_stages_dir(
         registry.get_stage_state_dir(all_stages[source.producer], state_dir)
     )
     lock_data = lock.StageLock(source.producer, stages_dir).read(cache_dir=files_dir)
     record = expansion.recorded_directory(source, lock_data)
     if record is None:
-        return read[template]
+        return source_listings[template]
     _output_blobs(
         record,
         stages_dir,
@@ -311,8 +311,8 @@ def _mapped_source_listing(
         require_members=require_members,
         unstored=unstored,
     )
-    read[template] = {record["hash"]}
-    return read[template]
+    source_listings[template] = {record["hash"]}
+    return source_listings[template]
 
 
 def get_target_hashes(
@@ -387,7 +387,7 @@ def get_target_hashes(
                     files_dir,
                     require_members=require_members,
                     unstored=unstored,
-                    read=source_listings,
+                    source_listings=source_listings,
                 )
             if target_identity.key is None:
                 target_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
@@ -470,7 +470,7 @@ def get_target_hashes(
                     files_dir,
                     require_members=require_members,
                     unstored=unstored,
-                    read=source_listings,
+                    source_listings=source_listings,
                 )
             continue
 
@@ -812,7 +812,7 @@ def _pull_hashes(
     files_dir = cache_dir / "files"
     stages_dir = lock.get_stages_dir(state_dir)
     hashes = set[str]()
-    locked = set[str]()
+    locked = list[str]()
     for stage_name in sorted(_locked_stage_names(stages_dir)):
         # A lock an older pivot wrote holds its directory listings inline; reading it stores
         # them in the cache, in a dry run too, as every other lock read does, so the dry run
@@ -825,7 +825,7 @@ def _pull_hashes(
         )
         if lock_data is None:
             continue
-        locked.add(stage_name)
+        locked.append(stage_name)
         for identity, out_hash in lock_data["output_hashes"].items():
             hashes |= _output_blobs(
                 out_hash,
@@ -844,7 +844,7 @@ def _pull_hashes(
         hashes |= _tracked_blobs(
             pathlib.Path(data_path), pvt_data, files_dir, unlisted=unlisted, unstored=unstored
         )
-    return hashes | _head_output_blobs(sorted(locked), files_dir, unlisted, unstored)
+    return hashes | _head_output_blobs(locked, files_dir, unlisted, unstored)
 
 
 def _head_output_blobs(
@@ -924,7 +924,7 @@ async def _pull_async(
     # targeted pull fails naming it.
     on_remote = None if targets else await remote.list_hashes()
     if on_remote is not None:
-        needed_hashes &= local_hashes | on_remote
+        needed_hashes -= needed_hashes - local_hashes - on_remote
     missing_locally = needed_hashes - local_hashes
 
     if not missing_locally:
@@ -950,7 +950,7 @@ async def _pull_async(
         local_now = get_local_cache_hashes(cache_dir)
         named_now = _pull_hashes(cache_dir, state_dir, targets, all_stages, templates)
         if on_remote is not None:
-            named_now &= local_now | on_remote
+            named_now -= named_now - local_now - on_remote
         second = sorted(named_now - needed_hashes - local_now)
         if second:
             needed_hashes |= named_now

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import stat
@@ -122,42 +123,36 @@ def _read_blobs(
             return None
 
     root = _object(commit.tree)
-    trees: dict[str, dulwich.objects.Tree | None] = {
-        "": root if isinstance(root, dulwich.objects.Tree) else None
-    }
+    root_tree = root if isinstance(root, dulwich.objects.Tree) else None
 
+    @functools.cache
     def _tree(directory: str) -> dulwich.objects.Tree | None:
         """The tree of ``directory`` (relative to the commit root, ``/`` separated, no empty
         component); None when the commit or the repository holds no such directory."""
-        if directory in trees:
-            return trees[directory]
+        if not directory:
+            return root_tree
         parent, _, name = directory.rpartition("/")
         parent_tree = _tree(parent)
-        found: dulwich.objects.Tree | None = None
-        if parent_tree is not None:
-            try:
-                mode, sha = parent_tree[name.encode()]
-            except KeyError:
-                mode, sha = 0, None
-            if sha is not None and stat.S_ISDIR(mode):
-                entry = _object(sha)
-                found = entry if isinstance(entry, dulwich.objects.Tree) else None
-        trees[directory] = found
-        return found
+        if parent_tree is None:
+            return None
+        try:
+            mode, sha = parent_tree[name.encode()]
+        except KeyError:
+            return None
+        if not stat.S_ISDIR(mode):
+            return None
+        entry = _object(sha)
+        return entry if isinstance(entry, dulwich.objects.Tree) else None
 
     result = dict[str, bytes]()
     for rel_path in rel_paths:
         full_path = _resolve_path(proj_prefix, rel_path)
-        parts = [part for part in full_path.replace(os.sep, "/").split("/") if part]
+        parts = [part for part in full_path.split("/") if part]
         tree = _tree("/".join(parts[:-1])) if parts else None
-        if tree is None:
+        if tree is None or parts[-1].encode() not in tree:
             logger.debug(f"File not found: {full_path}")
             continue
-        try:
-            mode, sha = tree[parts[-1].encode()]
-        except KeyError:
-            logger.debug(f"File not found: {full_path}")
-            continue
+        mode, sha = tree[parts[-1].encode()]
         if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
             logger.debug(f"Not a file: {full_path}")
             continue

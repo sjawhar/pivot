@@ -255,15 +255,12 @@ def untargeted_pull_count(
     ``cache_dir``, as its dry run counts them, given ``listed``, the objects the remote lists
     that the cache lacks: the count ``pivot status --remote`` reports. It reads the committed
     locks and ``.pvt`` files, so it needs no pipeline (``transfer.pull``)."""
-    jobs = config.get_remote_jobs()
     pipeline = cli_decorators.get_pipeline_from_context()
     result = transfer.pull_dry_run(
         cache_dir,
         config.locate_state_dir(),
         remote_storage,
         remote_name,
-        None,
-        jobs,
         all_stages=cli_helpers.get_all_stages() if pipeline is not None else None,
         listed=listed,
     )
