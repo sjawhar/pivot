@@ -28,7 +28,7 @@ import pytest
 from tests.conftest import send_rpc
 
 from pivot import loaded_source
-from pivot.storage import state
+from pivot.storage import cache, state
 
 _PIVOT = pathlib.Path(sys.executable).parent / "pivot"
 # The command that runs pivot: the installed CLI unless a test names another interpreter.
@@ -1442,6 +1442,10 @@ def test_a_lock_a_later_run_writes_retires_the_no_commit_record(tmp_path: pathli
     assert _output(project, "use_plain") == "plain-v2"
 
 
+# Stands for the hash of the stage's output on disk, which a test puts in the record it stores
+_OUTPUT_ON_DISK = "<the output on disk>"
+
+
 @pytest.mark.parametrize(
     "record",
     [
@@ -1450,16 +1454,41 @@ def test_a_lock_a_later_run_writes_retires_the_no_commit_record(tmp_path: pathli
             {"code_manifest": {"func:helpers.plain": "0" * 16}, "output_hashes": 7},
             id="manifest-with-malformed-outputs",
         ),
+        pytest.param(
+            {
+                "code_manifest": {"func:helpers.plain": "0" * 16},
+                "output_hashes": {"p/use_plain": _OUTPUT_ON_DISK},
+            },
+            id="manifest-and-outputs-without-inputs",
+        ),
+        pytest.param(
+            {
+                "code_manifest": {"func:helpers.plain": "0" * 16},
+                "dep_hashes": {"seed.txt": "0" * 16},
+                "output_hashes": {"p/use_plain": _OUTPUT_ON_DISK},
+            },
+            id="manifest-outputs-and-dependencies-without-params",
+        ),
+        pytest.param(
+            {
+                "code_manifest": {"func:helpers.plain": "0" * 16},
+                "params": {},
+                "output_hashes": {"p/use_plain": _OUTPUT_ON_DISK},
+            },
+            id="manifest-outputs-and-params-without-dependencies",
+        ),
     ],
 )
 def test_commit_reads_a_no_commit_record_without_code_as_no_record(
     tmp_path: pathlib.Path, record: dict[str, object]
 ) -> None:
     """A Pivot that keeps `.pvt` files in directory outputs leaves a `nocommit:` record with only
-    its own field (`pvt_members`), and the reader drops a malformed key on its own, which can
-    leave the run's manifest without its output hashes. Neither holds a run's code with the
-    outputs it wrote, so `pivot commit` acts as with no record: it leaves a current lock alone,
-    and after an edit records the outputs against the code on disk, which retires the record."""
+    its own field (`pvt_members`), the reader drops a malformed key on its own, which can leave
+    the run's manifest without its output hashes, and an older Pivot's run recorded no inputs
+    (here beside the hash of the output on disk, so the run's outputs match). None holds a run's
+    code with the inputs it read and the outputs it wrote, so `pivot commit` acts as with no
+    record: it leaves a current lock alone, and after an edit records the outputs against the code
+    on disk, which retires the record."""
     pipeline = (
         "import helpers\nfrom pivot import Pipeline, stage\n\n\n@stage\n"
         + "def use_plain(seed: str) -> str:\n    return helpers.plain()\n\n\n"
@@ -1468,8 +1497,10 @@ def test_commit_reads_a_no_commit_record_without_code_as_no_record(
     project, _ = _project(tmp_path, pipeline)
     _repro(project)
     lock_before = _lock(project, "use_plain")
+    output_hash = cache.hash_file(project / "data" / "p" / "use_plain.txt")[0]
+    stored = json.dumps(record).replace(json.dumps(_OUTPUT_ON_DISK), json.dumps(output_hash))
     with state.StateDB(project / ".pivot") as db:
-        db.put_raw(b"nocommit:p/use_plain", json.dumps(record).encode())
+        db.put_raw(b"nocommit:p/use_plain", stored.encode())
 
     unchanged = _run(project, "commit")
 

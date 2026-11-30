@@ -159,19 +159,26 @@ def _commit_stages(
             out_paths = [types.identity_key(out.identity) for out in stage_outs]
             production_lock = lock.StageLock(stage_name, stages_dir)
             previous_lock = production_lock.read(cache_dir=worker.store_cache_dir(store))
-            # A --no-commit run left a record of the code it ran; it decides once the outputs are
-            # hashed, so a stage with one is never skipped here. The run writes its two keys
-            # together and the reader drops a malformed key on its own, so a record without both
-            # (one holding only another feature's key) decides nothing.
+            # A --no-commit run left a record of the code it ran on which inputs; it decides once
+            # the outputs are hashed, so a stage with one is never skipped here. The run writes
+            # its keys together and the reader drops a malformed key on its own, so a record
+            # without all four (one holding only another feature's key, or an older Pivot's run,
+            # which recorded no inputs) decides nothing.
             run_record = stage_db.get_no_commit_record(stage_name)
             run_manifest: dict[str, str] | None = None
             run_outputs: dict[str, str] | None = None
+            run_deps = dict[str, str]()
+            run_params = dict[str, object]()
             if (
                 run_record is not None
                 and "code_manifest" in run_record
+                and "dep_hashes" in run_record
+                and "params" in run_record
                 and "output_hashes" in run_record
             ):
                 run_manifest = run_record["code_manifest"]
+                run_deps = run_record["dep_hashes"]
+                run_params = run_record["params"]
                 run_outputs = run_record["output_hashes"]
             # The stage's own *.pvt files are the ones its lock or its nocommit: record lists.
             # Every other *.pvt in an output is a user's: the commit refuses before it would
@@ -246,6 +253,58 @@ def _commit_stages(
             if outputs_missing:
                 failed.append(stage_name)
                 continue
+
+            # The outputs on disk are the ones a --no-commit run wrote: they came from the inputs
+            # it read, so a lock may record them only with those inputs. An input or param that
+            # changed since refuses the stage, before the unit, so nothing names these outputs.
+            # Unless the previous lock records these same outputs with the inputs of now: a run
+            # that skips the stage from its lock leaves an earlier run's record, so that record
+            # is stale (a param that changes no output, set and reverted). The lock then names
+            # where the outputs came from, so the stage commits with its code manifest and reads,
+            # which retires the record; running it again would only skip it again.
+            output_content_hashes = {
+                types.identity_key(identity): (
+                    hashed["record"]["hash"] if "listing" in hashed else hashed["hash"]
+                )
+                for identity, (_, hashed) in prepared.items()
+            }
+            lock_records_these = (
+                previous_lock is not None
+                and skip.params_equal(previous_lock["params"], current_params)
+                and previous_lock["dep_hashes"] == dep_hashes_by_identity
+                and {
+                    types.identity_key(identity): hash_info["hash"]
+                    for identity, hash_info in previous_lock["output_hashes"].items()
+                }
+                == output_content_hashes
+            )
+            writer_manifest = run_manifest if run_outputs == output_content_hashes else None
+            writer_reads = (
+                run_record["reads"] if run_record is not None and "reads" in run_record else []
+            )
+            if writer_manifest is not None:
+                current_deps = {key: info["hash"] for key, info in dep_hashes.items()}
+                changed = [
+                    key
+                    for key in sorted(run_deps.keys() | current_deps.keys())
+                    if run_deps.get(key) != current_deps.get(key)
+                ]
+                changed += [
+                    f"params.{change['key']}"
+                    for change in skip.diff_params(run_params, current_params)
+                ]
+                if changed and previous_lock is not None and lock_records_these:
+                    writer_manifest = previous_lock["code_manifest"]
+                    writer_reads = previous_lock["reads"] if "reads" in previous_lock else []
+                elif changed:
+                    logger.error(
+                        "Stage '%s': inputs changed since the --no-commit run that wrote its "
+                        + "outputs: %s; run it again — skipping",
+                        stage_name,
+                        ", ".join(changed),
+                    )
+                    failed.append(stage_name)
+                    continue
 
             # A read by hash names nothing until a lock does: an object the run read (its
             # nocommit: record's, or the previous lock's that a trust-me commit keeps) may have
@@ -343,26 +402,23 @@ def _commit_stages(
                     failed.append(stage_name)
                     continue
 
-                # The outputs a --no-commit run wrote came from the code that run fingerprinted,
-                # which may differ from the code on disk now: record that run's manifest, its
-                # marks included, and the objects it read by hash. Otherwise (no record, or
-                # outputs edited since) record the outputs on disk against the current code, the
-                # "trust me" commit. A run that executed code the fingerprint does not describe
-                # marked its lock; committing the same outputs keeps that mark, so the stage is
-                # still not reusable. The previous lock's `reads` stay only when it records this
-                # whole provenance: the same code, params, dependencies and outputs. A changed
-                # input (a new pin) can leave the outputs' bytes alone while naming other
-                # objects, and the old list would have status check what the old pin named and
-                # never what the new one does; then no reads are recorded, and only a fresh run
-                # or a matching --no-commit record records them.
+                # The outputs a --no-commit run wrote, on the inputs it read (checked above), came
+                # from the code that run fingerprinted, which may differ from the code on disk now:
+                # record that run's manifest, its marks included, and the objects it read by hash
+                # (or, for a stale record, the previous lock's). Otherwise (no record, or outputs
+                # edited since) record the outputs on disk against the current code, the "trust
+                # me" commit. A run that executed code the fingerprint does not describe marked
+                # its lock; committing the same outputs keeps that mark, so the stage is still not
+                # reusable. The previous lock's `reads` stay only when it records this whole
+                # provenance: the same code, params, dependencies and outputs. A changed input (a
+                # new pin) can leave the outputs' bytes alone while naming other objects, and the
+                # old list would have status check what the old pin named and never what the new
+                # one does; then no reads are recorded, and only a fresh run or a matching
+                # --no-commit record records them.
                 read_hashes = list[str]()
-                output_content_hashes = {
-                    key: hash_info["hash"] for key, hash_info in output_hashes_by_key.items()
-                }
-                if run_manifest is not None and run_outputs == output_content_hashes:
-                    code_manifest = run_manifest
-                    if run_record is not None and "reads" in run_record:
-                        read_hashes = run_record["reads"]
+                if writer_manifest is not None:
+                    code_manifest = writer_manifest
+                    read_hashes = writer_reads
                 else:
                     code_manifest = skip.carry_rerun_marks(
                         previous_lock["code_manifest"] if previous_lock is not None else None,
@@ -372,13 +428,7 @@ def _commit_stages(
                         previous_lock is not None
                         and "reads" in previous_lock
                         and previous_lock["code_manifest"] == code_manifest
-                        and skip.params_equal(previous_lock["params"], current_params)
-                        and previous_lock["dep_hashes"] == dep_hashes_by_identity
-                        and {
-                            types.identity_key(identity): hash_info["hash"]
-                            for identity, hash_info in previous_lock["output_hashes"].items()
-                        }
-                        == output_content_hashes
+                        and lock_records_these
                     ):
                         read_hashes = previous_lock["reads"]
                 reusable = skip.rerun_mark_reason(code_manifest) is None
