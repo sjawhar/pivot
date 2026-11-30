@@ -4,9 +4,12 @@ on:
   push:
     branches:
       - main
-  # A pull request that changes what the build reads builds the docs with --strict too, so a broken
-  # link or anchor fails before it reaches main; it deploys nothing. The API reference is built from
-  # the docstrings in packages/pivot/src, and the build installs the docs extra from uv.lock.
+  # A pull request that changes what the build reads builds the docs with --strict too, so a
+  # broken link or anchor shows as a failed check on it; it deploys nothing. The check is not
+  # required to merge: a path filter means it reports nothing on a pull request that changes none
+  # of these paths, and a required check that never reports blocks that pull request for good.
+  # The API reference is built from the docstrings in packages/pivot/src, and the build syncs the
+  # whole workspace from uv.lock, pivot-tui included.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -15,6 +18,7 @@ on:
       - .github/workflows/docs.yml
       - packages/pivot/src/**
       - packages/pivot/pyproject.toml
+      - packages/pivot-tui/pyproject.toml
       - pyproject.toml
       - uv.lock
   workflow_dispatch:
@@ -23,9 +27,12 @@ on:
 permissions:
   contents: read
 
-# Deploys share one group and never cancel each other; the runs of one pull request do.
+# Deploys share one group and never cancel each other. The pull-request runs that build cancel
+# each other. A pull-request run that builds nothing (a draft) takes a group of its own, the run
+# id, so it cannot cancel the run that builds the head: pr-and-main.yaml records the measured
+# case, a push to a draft and `gh pr ready` 2.3 seconds later.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('docs-{0}', github.ref) || 'pages' }}
+  group: ${{ github.event_name != 'pull_request' && 'pages' || (github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true') && format('docs-{0}', github.ref) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
