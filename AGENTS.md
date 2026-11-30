@@ -90,8 +90,9 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
   fails it.
 - A pull request that changes `packages/*/src`, `benchmarks/`, `.github/workflows/benchmark.yaml` or `uv.lock` gets
   the `benchmark` label before its final review (`gh pr edit <n> --add-label benchmark`), so the gate runs on the
-  final head. Without the label Benchmark skips every job. The run costs about 140 job-minutes of a cap all of the
-  account's repositories share, so add it when the change is ready for that review, not earlier.
+  final head. Without the label Benchmark skips every job. The run costs about 130 job-minutes (131 in run
+  46369313793) of a cap all of the account's repositories share, so add it when the change is ready for that
+  review, not earlier.
 - The gate's rule and the threshold commands are in the `benchmarks/compare.py` docstring. A change under
   `benchmarks/` changes the gate itself, because the job runs `compare.py` and `threshold.json` from the merge
   commit: review it as such.

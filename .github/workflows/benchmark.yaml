@@ -1,7 +1,7 @@
 name: Benchmark
 
 # A pull request runs the benchmark only when it carries the `benchmark` label (AGENTS.md says
-# when one gets it): eight jobs, about 140 job-minutes, on the hosted-job cap that every repository
+# when one gets it): eight jobs, about 130 job-minutes, on the hosted-job cap that every repository
 # of the sjawhar account shares. It runs every project except the 1,000-stage ones, so each job
 # stays well under an hour. The weekly schedule and manual runs add the 1,000-stage projects; a
 # manual run measures only the projects its `projects` input names, when it names any. A red
