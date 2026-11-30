@@ -20,26 +20,24 @@ def _echo(message: str, *, to_stderr: bool) -> None:
     click.echo(message, err=to_stderr)
 
 
-def _plan_prune(state_dir: pathlib.Path, retention: int) -> tuple[int, set[str]]:
-    """What a run-history prune would do, without mutating anything.
-
-    Returns the number of runs beyond the retention and the run IDs a prune keeps, so the plan
-    can drop the run-cache rows of the runs a confirmed run removes (``StateDB.prune_runs``). A
-    sentinel row (``__``-prefixed) is never pruned and so needs no run ID here.
+def _plan_prune(state_dir: pathlib.Path, retention: int) -> state.PrunePlan | None:
+    """What a run-history prune would do, without mutating anything (``StateDB.plan_prune``), so
+    the plan drops the run-cache rows a confirmed run's prune drops (``StateDB.prune_run_cache``).
+    None when no run is beyond the retention, and the prune drops no row.
     """
     if not (state_dir / "state.lmdb").exists():
-        return 0, set[str]()
+        return None
     with state.StateDB(state_dir, readonly=True) as db:
-        runs = db.list_runs(limit=retention + 1000)
-    return max(0, len(runs) - retention), {run["run_id"] for run in runs[:retention]}
+        return db.plan_prune(retention)
 
 
 def _apply_prune(state_dir: pathlib.Path, retention: int) -> int:
     """Prune this project's run history to the retention and return the number of runs removed.
 
-    Pruning also drops the run-cache rows of the runs it removes (``StateDB.prune_runs``), the
-    policy every pipeline run already applies. This mutates, so it runs only in a confirmed,
-    non-dry collection, after the plan and the prompt.
+    Pruning also drops the run-cache rows the kept runs do not keep
+    (``run_history.run_cache_keeps``), the policy every pipeline run already applies
+    (``StateDB.prune_runs``). This mutates, so it runs only in a confirmed, non-dry collection,
+    after the plan and the prompt.
     """
     if not (state_dir / "state.lmdb").exists():
         return 0
@@ -218,7 +216,7 @@ def gc_cmd(
         return
 
     retention = config.get_run_history_retention()
-    would_prune, valid_run_ids = _plan_prune(state_dir, retention)
+    prune_plan = _plan_prune(state_dir, retention)
 
     with gc.collection_lock(snapshot):
         # The plan and the prompt stay OUTSIDE the naming lock, so a dry run and a prompted
@@ -228,7 +226,10 @@ def gc_cmd(
         # by construction and needs no re-read in execute_plan.
         try:
             roots = gc.collect_roots(
-                scopes, snapshot, prune_state_dir=state_dir, valid_run_ids=valid_run_ids
+                scopes,
+                snapshot,
+                prune_state_dir=state_dir,
+                valid_run_ids=None if prune_plan is None else prune_plan.to_keep,
             )
             keep_all = bool(roots["outward_dirs"])
             if roots["outward_dirs"]:
@@ -249,10 +250,10 @@ def gc_cmd(
 
             removed = gc.ObjectCount(objects=len(plan["doomed"]), bytes=plan["doomed_bytes"])
             if dry_run:
-                if would_prune and not keep_all:
+                if prune_plan is not None and not keep_all:
                     _echo(
-                        f"Would prune {would_prune:,} runs beyond the retention of {retention} "
-                        + "(core.run_history_retention).",
+                        f"Would prune {len(prune_plan.to_delete):,} runs beyond the retention of "
+                        + f"{retention} (core.run_history_retention).",
                         to_stderr=notes_to_stderr,
                     )
             else:

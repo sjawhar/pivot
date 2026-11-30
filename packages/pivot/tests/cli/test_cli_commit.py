@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+import time
 from typing import TYPE_CHECKING, NamedTuple
 
 import anyio
@@ -783,6 +784,72 @@ def test_commit_refuses_when_only_a_param_that_changes_no_output_differs_from_th
         assert result.exit_code == 1, result.output
         assert _helper_refusal("demo/copy", "params.note") in " ".join(result.output.split())
         assert _helper_lock_bytes(root) == lock_before
+
+
+# =============================================================================
+# The run-cache row a commit files, and the prune of run history
+# =============================================================================
+
+_RETENTION = 3
+_COMMIT = (("repro", "--no-commit"), ("commit",))
+_RUN = (("repro",),)
+
+
+def _helper_next_second() -> None:
+    """Wait for the clock to reach the next whole second, so that every run started after this
+    carries a later time in its run ID than any run ID made before (``run_history.run_id_time``)."""
+    started = int(time.time())
+    while int(time.time()) == started:
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize(
+    ("target", "later_runs", "summary"),
+    [
+        pytest.param(_COMMIT, 1, "0 ran, 1 cached", id="commit-kept"),
+        pytest.param(_RUN, 1, "0 ran, 1 cached", id="run-kept"),
+        pytest.param(_COMMIT, _RETENTION + 1, "1 ran, 0 cached", id="commit-pruned"),
+        pytest.param(_RUN, _RETENTION + 1, "1 ran, 0 cached", id="run-pruned"),
+    ],
+)
+def test_a_committed_row_lives_as_long_as_a_runs_row_of_its_age(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    target: tuple[tuple[str, ...], ...],
+    later_runs: int,
+    summary: str,
+) -> None:
+    """`pivot commit` files its run-cache row under a run ID that no recorded run has. With the
+    run history full, each later run prunes it to `core.run_history_retention`. The prune keeps
+    the commit's row while it keeps the row a plain `pivot repro` of the same state files (the
+    `run` controls), so a return to the committed state after one later run restores the stage
+    from the run cache; after retention + 1 later runs it drops both rows, and the stage runs."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / ".pivot" / "config.yaml").write_text(
+            f"core:\n  run_history_retention: {_RETENTION}\n"
+        )
+        (root / "pipeline.py").write_text(_ONE_INPUT_PIPELINE)
+        raw = root / "data" / "raw" / "input.txt"
+        raw.parent.mkdir(parents=True)
+        for index in range(_RETENTION):
+            raw.write_text(f"before {index}")
+            filled = runner.invoke(cli.cli, ["repro"])
+            assert "1 ran, 0 cached" in filled.output, filled.output
+        raw.write_text("target")
+        for args in target:
+            reached = runner.invoke(cli.cli, list(args))
+            assert reached.exit_code == 0, reached.output
+        _helper_next_second()
+        for index in range(later_runs):
+            raw.write_text(f"later {index}")
+            pruning = runner.invoke(cli.cli, ["repro"])
+            assert "1 ran, 0 cached" in pruning.output, pruning.output
+        raw.write_text("target")
+
+        back = runner.invoke(cli.cli, ["repro"])
+
+        assert summary in back.output, back.output
+        assert (root / "data" / "demo" / "copy.txt").read_text() == "TARGET"
 
 
 # =============================================================================

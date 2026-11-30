@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 from typing import TYPE_CHECKING, NotRequired, get_origin, get_type_hints
@@ -67,6 +68,20 @@ def test_generate_run_id_unique() -> None:
     """Each run ID should be unique."""
     ids = [run_history.generate_run_id() for _ in range(10)]
     assert len(set(ids)) == 10
+
+
+def test_generate_run_id_carries_the_time_a_prune_reads() -> None:
+    """A prune of run history keeps a run-cache row by the time its run ID carries
+    (``run_history.run_id_time``), so every ID ``generate_run_id`` makes carries the UTC time
+    it was made at."""
+    before = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
+    run_id = run_history.generate_run_id()
+    after = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
+
+    time = run_history.run_id_time(run_id)
+
+    assert time is not None, run_id
+    assert before <= time <= after, run_id
 
 
 def test_compute_input_hash_deterministic() -> None:
@@ -543,7 +558,7 @@ def test_state_db_prune_run_cache(tmp_path: pathlib.Path) -> None:
         _seed_run_cache(db, "stage2", "hash2", entry2)
 
         # Prune with only valid_run as valid
-        deleted = db.prune_run_cache({"valid_run"})
+        deleted = db.prune_run_cache(frozenset({"valid_run"}))
         assert deleted == 1
 
         # valid_run entry should still exist
@@ -581,3 +596,49 @@ def test_state_db_prune_runs_also_prunes_cache(tmp_path: pathlib.Path) -> None:
         assert db.lookup_run_cache("stage2", "hash2") is not None  # kept
         assert db.lookup_run_cache("stage0", "hash0") is None  # pruned
         assert db.lookup_run_cache("stage1", "hash1") is None  # pruned
+
+
+# Three runs two seconds apart, as `generate_run_id` names them; a prune to 2 drops the first
+_AGED_RUNS = ("20260101_000001_00000001", "20260101_000003_00000003", "20260101_000005_00000005")
+
+
+@pytest.mark.parametrize(
+    ("run_id", "kept"),
+    [
+        pytest.param(_AGED_RUNS[1], True, id="of-a-kept-run"),
+        pytest.param(_AGED_RUNS[0], False, id="of-a-pruned-run"),
+        pytest.param("20260101_000004_0000000c", True, id="no-run-newer-than-the-oldest-kept"),
+        pytest.param("20260101_000003_0000000c", True, id="no-run-as-old-as-the-oldest-kept"),
+        pytest.param("20260101_000002_0000000c", False, id="no-run-older-than-the-oldest-kept"),
+        pytest.param("__remote__", True, id="filed-by-no-run"),
+        pytest.param("__committed__", True, id="an-old-databases-commit"),
+        pytest.param("orphan_run", False, id="no-run-and-no-time"),
+    ],
+)
+def test_state_db_prune_runs_keeps_run_cache_rows_by_age(
+    tmp_path: pathlib.Path, run_id: str, kept: bool
+) -> None:
+    """A prune of run history keeps a row of a run it keeps, a row filed by no run (its run ID
+    starts with ``__``), and a row whose run ID carries a time not older than the oldest kept
+    run's: `pivot commit` files its row under such an ID, which no recorded run has. It drops
+    the rest: a row of a run it drops, a row older than the oldest kept run, and a row of no
+    recorded run whose ID carries no time."""
+    with state.StateDB(tmp_path) as db:
+        for run in _AGED_RUNS:
+            db.write_run(
+                run_history.RunManifest(
+                    run_id=run,
+                    started_at="",
+                    ended_at="",
+                    targeted_stages=[],
+                    execution_order=[],
+                    stages={},
+                )
+            )
+        _seed_run_cache(
+            db, "stage", "hash", run_history.RunCacheEntry(run_id=run_id, output_hashes=[])
+        )
+
+        assert db.prune_runs(retention=2) == 1
+
+        assert (db.lookup_run_cache("stage", "hash") is not None) is kept

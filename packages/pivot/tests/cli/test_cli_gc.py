@@ -136,8 +136,11 @@ def _helper_write_lock(
     )
 
 
-def _helper_write_run_cache_row(space: Workspace, hash_info: types.HashInfo) -> None:
-    """Write the run-cache row a committed stage writes."""
+def _helper_write_run_cache_row(
+    space: Workspace, hash_info: types.HashInfo, run_id: str | None = None
+) -> None:
+    """Write a run-cache row as `pivot commit` files one: under a run ID that no recorded run
+    has, ``run_id`` or else a new one (``run_history.generate_run_id``)."""
     with state.StateDB(space["state_dir"]) as db:
         db.apply_deferred_writes(
             _STAGE,
@@ -145,7 +148,7 @@ def _helper_write_run_cache_row(space: Workspace, hash_info: types.HashInfo) -> 
             types.DeferredWrites(
                 run_cache_input_hash="0123456789abcdef",
                 run_cache_entry=run_history.RunCacheEntry(
-                    run_id="__committed__",
+                    run_id=run_id or run_history.generate_run_id(),
                     output_hashes=[
                         run_history.output_hash_to_entry("data/demo/train.txt", hash_info)
                     ],
@@ -1174,6 +1177,56 @@ def test_gc_prunes_run_history_to_the_retention(
     assert "Pruned 2 runs beyond the retention of 1" in result.output, result.output
     with state.StateDB(workspace["state_dir"]) as db:
         assert len(db.list_runs()) == 1, result.output
+
+
+# Three runs two seconds apart, as `generate_run_id` names them; a prune to 2 drops the first
+_AGED_RUNS = ("20260101_000001_00000001", "20260101_000003_00000003", "20260101_000005_00000005")
+
+
+@pytest.mark.parametrize(
+    ("runs", "row_run_id", "kept"),
+    [
+        pytest.param(_AGED_RUNS[1:], "20260101_000002_0000000c", True, id="history-not-full"),
+        pytest.param(_AGED_RUNS, "20260101_000004_0000000c", True, id="newer-than-the-oldest-kept"),
+        pytest.param(_AGED_RUNS, "20260101_000003_0000000c", True, id="as-old-as-the-oldest-kept"),
+        pytest.param(
+            _AGED_RUNS, "20260101_000002_0000000c", False, id="older-than-the-oldest-kept"
+        ),
+        pytest.param(_AGED_RUNS, "__remote__", True, id="filed-by-no-run"),
+    ],
+)
+def test_gc_dry_run_drops_the_committed_rows_the_prune_drops(
+    workspace: Workspace,
+    runner: click.testing.CliRunner,
+    runs: tuple[str, ...],
+    row_run_id: str,
+    kept: bool,
+) -> None:
+    """A row `pivot commit` filed, under a run ID no recorded run has, names an object nothing
+    else names. With `core.run_history_retention` at 2, the prune keeps that row while it keeps
+    the rows of runs of its age, and prunes nothing while the history is not full; `--dry-run`
+    counts the object as the confirmed run that follows it keeps or removes it."""
+    (workspace["state_dir"] / "config.yaml").write_text("core:\n  run_history_retention: 2\n")
+    row_only = _helper_publish(workspace, "named only by a committed row")
+    with state.StateDB(workspace["state_dir"]) as db:
+        for run_id in runs:
+            db.write_run(
+                run_history.RunManifest(
+                    run_id=run_id,
+                    started_at="2026-01-01T00:00:00Z",
+                    ended_at="2026-01-01T00:00:01Z",
+                    targeted_stages=[],
+                    execution_order=[],
+                    stages={},
+                )
+            )
+    _helper_write_run_cache_row(workspace, types.FileHash(hash=row_only), row_run_id)
+
+    planned = _helper_json(runner, "--dry-run", "--grace-hours", "0")
+    done = _helper_json(runner, "--yes", "--grace-hours", "0")
+
+    assert (planned["kept"], planned["removed"]) == (done["kept"], done["removed"])
+    assert (row_only in _helper_keys(workspace)) is kept
 
 
 # =============================================================================

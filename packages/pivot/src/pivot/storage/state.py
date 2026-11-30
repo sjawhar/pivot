@@ -525,6 +525,13 @@ def _match_cached_hash(value: bytes | None, fs_stat: os.stat_result) -> str | No
     return None
 
 
+class PrunePlan(typing.NamedTuple):
+    """What ``StateDB.prune_runs`` does at a retention (``StateDB.plan_prune``)."""
+
+    to_delete: list[str]  # the IDs of the runs it deletes, newest first
+    to_keep: frozenset[str]  # the IDs of the runs it keeps (``run_history.run_cache_keeps``)
+
+
 class StateDB:
     """LMDB cache of file hashes and generation counters.
 
@@ -1164,31 +1171,32 @@ class StateDB:
         self._check_closed()
         return int(self._env.info()["last_txnid"])
 
-    def prune_runs(self, retention: int) -> int:
-        """Remove oldest runs beyond retention limit and orphaned run cache entries.
+    def plan_prune(self, retention: int) -> PrunePlan | None:
+        """What ``prune_runs`` does at ``retention``, read without mutating anything; None when
+        no run is beyond the retention, and the prune removes nothing."""
+        self._check_closed()
+        # Get more than retention to find deletable ones
+        runs = [run["run_id"] for run in self.list_runs(limit=retention + 1000)]
+        if len(runs) <= retention:
+            return None
+        return PrunePlan(to_delete=runs[retention:], to_keep=frozenset(runs[:retention]))
 
-        Returns number of runs deleted. Run cache entries referencing deleted runs
-        are also removed automatically.
-        """
+    def prune_runs(self, retention: int) -> int:
+        """Remove the oldest runs beyond the retention (``plan_prune``), and the run-cache rows
+        the runs it keeps do not keep (``prune_run_cache``). Returns number of runs deleted."""
         self._check_closed()
         self._check_write_allowed()
-        runs = self.list_runs(
-            limit=retention + 1000
-        )  # Get more than retention to find deletable ones
-        if len(runs) <= retention:
+        plan = self.plan_prune(retention)
+        if plan is None:
             return 0
-        to_keep = runs[:retention]
-        to_delete = runs[retention:]
 
         with self._write_transaction(timeout=self._write_timeout) as txn:
-            for run in to_delete:
-                key = _RUN_PREFIX + run["run_id"].encode()
-                txn.delete(key)
+            for run_id in plan.to_delete:
+                txn.delete(_RUN_PREFIX + run_id.encode())
 
-        valid_run_ids = {run["run_id"] for run in to_keep}
-        self.prune_run_cache(valid_run_ids)
+        self.prune_run_cache(plan.to_keep)
 
-        return len(to_delete)
+        return len(plan.to_delete)
 
     # -------------------------------------------------------------------------
     # Run cache for skip detection (like DVC's run cache)
@@ -1325,16 +1333,13 @@ class StateDB:
         except lmdb.MapFullError as error:
             raise self._database_full_error() from error
 
-    def prune_run_cache(self, valid_run_ids: set[str]) -> int:
-        """Remove run cache entries that reference runs not in valid_run_ids.
-
-        Entries with run_id starting with '__' are sentinel values (e.g., '__committed__')
-        and are never pruned.
-
-        Returns number of entries deleted.
-        """
+    def prune_run_cache(self, valid_run_ids: frozenset[str]) -> int:
+        """Remove the run-cache rows that a prune of run history keeping the runs
+        ``valid_run_ids`` drops (``run_history.run_cache_keeps``). Returns number of entries
+        deleted."""
         self._check_closed()
         self._check_write_allowed()
+        keeps = run_history.run_cache_keeps(valid_run_ids)
         to_delete = list[bytes]()
         with self._read_transaction() as txn:
             cursor = txn.cursor()
@@ -1343,9 +1348,7 @@ class StateDB:
                 while key.startswith(_RUNCACHE_PREFIX):
                     value = cursor.value()
                     entry = run_history.deserialize_run_cache_entry(value)
-                    run_id = entry["run_id"]
-                    # Never prune sentinel run_ids (e.g., __committed__ from pivot commit)
-                    if not run_id.startswith("__") and run_id not in valid_run_ids:
+                    if not keeps(entry["run_id"]):
                         to_delete.append(key)
                     if not cursor.next():
                         break

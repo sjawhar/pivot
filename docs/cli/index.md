@@ -1141,7 +1141,7 @@ pivot config unset default_remote
 | `cache.dir` | Cache directory path | `<state dir>/cache` |
 | `cache.checkout_mode` | Checkout mode order; a hard link refused because the cache object is at the filesystem's link limit makes a copy instead | `hardlink,symlink,copy` |
 | `core.max_workers` | Most parallel workers (-1 = all CPUs); a run starts fewer when fewer of its stages can run at once | `-2` |
-| `core.run_history_retention` | Keep last N runs | `100` |
+| `core.run_history_retention` | Runs kept in run history. When the history holds more, each run's prune drops the oldest runs and the run-cache rows older than the oldest run it keeps, the row `pivot commit` files included ([Tier 3](../concepts/caching.md#tier-3-run-cache-o1-lookup)) | `100` |
 | `core.state_dir` | Where Pivot keeps lock files, the state database, the default cache, the RPC socket, secret keys and plot galleries. Set it in the project's `.pivot/config.yaml`; a global value is ignored with a warning, and `config set --global core.state_dir` is refused. Two projects must never point at the same directory | `.pivot` |
 | `resources` | Scheduler resource capacities | `{}` |
 | `remote.jobs` | Parallel transfer jobs | `20` |
