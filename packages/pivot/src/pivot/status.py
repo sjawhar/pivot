@@ -889,14 +889,18 @@ def get_suggestions(
     missing_reads_count: int = 0,
     remote_configured: bool = False,
     orphaned_instances: int = 0,
+    pull_command: str = "pivot pull",
 ) -> list[str]:
+    """What to run next, each pull suggestion naming ``pull_command``: the pull that covers
+    what status counted (``pivot pull --all`` when status loaded every pipeline, or found
+    none)."""
     suggestions = list[str]()
 
     # A clone whose locks are current but whose outputs are absent: pulling restores them
     # without recomputing, so it comes before the repro suggestion.
     if missing_outputs_count > 0 and remote_configured:
         suggestions.append(
-            f"Run `pivot pull` to restore outputs of {missing_outputs_count} "
+            f"Run `{pull_command}` to restore outputs of {missing_outputs_count} "
             + f"{_pluralize(missing_outputs_count, 'stage')} from the remote"
         )
 
@@ -904,7 +908,7 @@ def get_suggestions(
     # stages are then current without running.
     if missing_reads_count > 0 and remote_configured:
         suggestions.append(
-            f"Run `pivot pull` to fetch the objects {missing_reads_count} "
+            f"Run `{pull_command}` to fetch the objects {missing_reads_count} "
             + f"{_pluralize(missing_reads_count, 'stage')} read by hash from the remote"
         )
 
@@ -925,7 +929,7 @@ def get_suggestions(
 
     if pull_count > 0:
         suggestions.append(
-            f"Run `pivot pull` to download {pull_count} {_pluralize(pull_count, 'file')}"
+            f"Run `{pull_command}` to download {pull_count} {_pluralize(pull_count, 'file')}"
         )
 
     if orphan_count > 0:

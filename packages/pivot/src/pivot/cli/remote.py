@@ -16,7 +16,7 @@ from pivot.remote import sync as transfer
 from pivot.storage import state, track
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
 
     from pivot.expansion import Expansion
     from pivot.registry import MapTemplate, PipelineLike
@@ -142,14 +142,18 @@ def _refuse_mapped_targets(mapped: dict[str, tuple[str, str | None]], result: Ex
 
 
 def _expand_fetching_listings(
-    templates: Iterable[str], fetch_listings: _ListingFetch | None
+    templates: Iterable[str],
+    fetch_listings: _ListingFetch | None,
+    *,
+    restorable: Mapping[str, track.PvtData] | None = None,
 ) -> tuple[Expansion, frozenset[str], list[str]]:
     """Expand the mapped stages (``Pipeline.map``) of the Pipeline in context whose producer is
-    current (``cli_helpers.expand_mapped_stages``), after ``fetch_listings`` got the listings
-    this clone lacks of the directories that ``templates`` are mapped over, no other. A fetch
-    or pull downloads them into the cache, a dry run reads them into a temporary directory.
-    Returns the expansion, the hashes downloaded, and why each listing missing was not had."""
-    result, _ = cli_helpers.expand_mapped_stages()
+    current (``cli_helpers.expand_mapped_stages``, the missing tracked files of ``restorable``
+    counted as present), after ``fetch_listings`` got the listings this clone lacks of the
+    directories that ``templates`` are mapped over, no other. A fetch or pull downloads them
+    into the cache, a dry run reads them into a temporary directory. Returns the expansion, the
+    hashes downloaded, and why each listing missing was not had."""
+    result, _ = cli_helpers.expand_mapped_stages(restorable=restorable)
     records = {
         result["listings"][name]["hash"]: result["listings"][name]
         for name in templates
@@ -158,7 +162,7 @@ def _expand_fetching_listings(
     if not records or fetch_listings is None:
         return result, frozenset(), []
     fetched, downloaded, errors = fetch_listings(records)
-    result, _ = cli_helpers.expand_mapped_stages(fetched=fetched)
+    result, _ = cli_helpers.expand_mapped_stages(fetched=fetched, restorable=restorable)
     return result, downloaded, errors
 
 
@@ -209,18 +213,28 @@ def _expand_every_mapped_stage(
     pipeline: PipelineLike | None, fetch_listings: _ListingFetch
 ) -> frozenset[str]:
     """For a fetch or pull with no targets, expand every mapped stage (``Pipeline.map``) whose
-    producer is current, as ``pivot checkout`` with no targets expands it, after
-    ``fetch_listings`` got each listing this clone lacks that one is mapped over
-    (``_expand_fetching_listings``): the stages then listed hold the instances whose objects the
-    transfer fetches. A mapped stage whose listing could not be got stays unexpanded, as
-    checkout leaves it, and checkout reports the producer's output missing. When deciding
-    whether a producer is current fails (a stage whose fingerprint cannot be taken), every
-    mapped stage stays unexpanded, with a warning naming why, and the transfer goes on without
-    their instances; checkout and a run report the error. Returns the hashes downloaded."""
+    producer is current, as ``pivot checkout`` with no targets expands it once the tracked files
+    are restored, after ``fetch_listings`` got each listing this clone lacks that one is mapped
+    over (``_expand_fetching_listings``): the stages then listed hold the instances whose
+    objects the transfer fetches. A tracked file the workspace lacks counts as present at the
+    hash its ``.pvt`` records, since the transfer fetches it and checkout restores it before
+    anything reads it; so a producer that reads one is current when only that file is missing.
+    A mapped stage whose listing could not be got stays unexpanded, as checkout leaves it, and
+    checkout reports the producer's output missing. When deciding whether a producer is current
+    fails (a stage whose fingerprint cannot be taken), every mapped stage stays unexpanded,
+    with a warning naming why, and the transfer goes on without their instances; checkout and a
+    run report the error. Returns the hashes downloaded."""
     if pipeline is None:
         return frozenset()
+    tracked = track.discover_pvt_files(
+        project.get_project_root(),
+        skip=cli_helpers.own_member_skip(config.locate_cache_dir() / "files"),
+    )
+    restorable = {path: data for path, data in tracked.items() if not pathlib.Path(path).exists()}
     try:
-        _, downloaded, _ = _expand_fetching_listings(pipeline.list_templates(), fetch_listings)
+        _, downloaded, _ = _expand_fetching_listings(
+            pipeline.list_templates(), fetch_listings, restorable=restorable
+        )
     except exceptions.PivotError as e:
         pipeline.reset_expansions()
         click.echo(

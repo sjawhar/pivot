@@ -289,6 +289,11 @@ def status(
         missing_reads_count=missing_reads_count,
         remote_configured=missing_outputs_count + missing_reads_count > 0,
         orphaned_instances=len(orphaned),
+        # A bare pull with no pipeline found refuses without --all, and with --all here the
+        # counts cover every pipeline: the suggested pull covers what status counted.
+        pull_command="pivot pull --all"
+        if pipeline is None or cli_decorators.get_all_pipelines_from_context()
+        else "pivot pull",
     )
 
     # Quiet mode: no output, exit 1 if there are issues needing attention

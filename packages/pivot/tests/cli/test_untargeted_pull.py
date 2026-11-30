@@ -259,3 +259,71 @@ def test_untargeted_pull_leaves_a_referenced_object_the_remote_lacks_to_checkout
     assert "Missing 1 file(s) from:" in out and "notes.txt" in out, out
     assert _helper_hash(clone / _OUTPUT) in source["referenced"], out
     assert not (clone / _NOTES).exists(), out
+
+
+@pytest.mark.parametrize("status_args", [(), ("--all",)], ids=["plain", "all"])
+def test_status_without_a_pipeline_suggests_a_pull_that_downloads_what_it_counts(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], status_args: tuple[str, ...]
+) -> None:
+    """A project that only tracks files has no `pipeline.py`. Its remote holds two versions of
+    `store/notes.txt`, the second committed. In a fresh clone `pivot status --remote` counts the
+    files a pull downloads and suggests the command that downloads them; that command, run as
+    suggested, succeeds rather than refusing for want of a pipeline, and transfers the number
+    of files status counted."""
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "source"
+    (root / "store").mkdir(parents=True)
+    env = {
+        "AWS_ENDPOINT_URL": moto_services["s3"],
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
+    bucket = f"untargeted-{uuid.uuid4().hex[:8]}"
+    s3 = cast(
+        "_MotoS3Client",
+        boto3.client(
+            "s3",
+            endpoint_url=moto_services["s3"],
+            region_name="us-east-1",
+            aws_access_key_id="x",
+            aws_secret_access_key="x",
+        ),
+    )
+    s3.create_bucket(Bucket=bucket)
+    for args in (
+        ("git", "init", "-q"),
+        ("git", "config", "user.email", "t@example.com"),
+        ("git", "config", "user.name", "t"),
+    ):
+        _ok(helpers.run_cli(root, home, *args))
+    _ok(helpers.run_pivot(root, home, "init"))
+    (root / ".gitignore").write_text("/store/notes.txt\n")
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "default_remote", "origin"))
+    for version, force in (("v1", ()), ("v2", ("--force",))):
+        (root / _NOTES).write_text(f"notes {version}\n")
+        _ok(helpers.run_pivot(root, home, "track", *force, _NOTES))
+        _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    _ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    _ok(helpers.run_cli(root, home, "git", "commit", "-qm", "v2"))
+    clone = tmp_path / "clone"
+    _ok(helpers.run_cli(tmp_path, home, "git", "clone", "-q", str(root), str(clone)))
+
+    proc = helpers.run_pivot(
+        clone, home, "status", "--remote-only", "--json", *status_args, extra_env=env
+    )
+    _ok(proc)
+    status = json.loads(proc.stdout)
+    suggested = [s for s in status["suggestions"] if "`pivot pull" in s]
+    assert status["remote"]["pull_count"] == 1, status
+    assert len(suggested) == 1, status
+    command = suggested[0].split("`")[1].split()
+    assert command[:2] == ["pivot", "pull"], suggested
+    pulled = helpers.run_pivot(clone, home, *command[1:], extra_env=env)
+    out = pulled.stdout + pulled.stderr
+
+    assert pulled.returncode == 0, f"{suggested[0]!r} refused: {out}"
+    assert "1 transferred, 0 skipped, 0 failed" in out, out
+    assert (clone / _NOTES).read_text() == "notes v2\n", out
