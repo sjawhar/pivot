@@ -5,10 +5,13 @@ from __future__ import annotations
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple
 
+import anyio
 import pytest
 
 from conftest import isolated_pivot_dir
 from pivot import cli, compose, executor, types
+from pivot.engine import agent_rpc
+from pivot.engine import engine as engine_mod
 from pivot.storage import cache, lock, state
 
 if TYPE_CHECKING:
@@ -425,25 +428,107 @@ def test_commit_refuses_a_no_commit_run_whose_inputs_changed_since(
         assert (root / "data" / "demo" / "copy.txt").read_text() == rerun_output
 
 
+@pytest.mark.parametrize(
+    ("prior", "summary"),
+    [
+        pytest.param((), "1 ran, 0 cached", id="ran"),
+        pytest.param(("alpha", "beta"), "0 ran, 1 cached", id="restored"),
+    ],
+)
 def test_commit_refuses_a_no_commit_run_of_a_directory_output_whose_input_changed(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    prior: tuple[str, ...],
+    summary: str,
 ) -> None:
-    """A directory output is compared with the run's record by its listing's hash, so the refusal
-    holds for it too."""
+    """A directory output is compared with the run's record by its listing's hash, whether the
+    `--no-commit` run wrote it or restored it from the run cache (``restored``: alpha and then
+    beta were committed first), so the refusal holds for it too."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         (root / "pipeline.py").write_text(_TREE_PIPELINE)
         raw = root / "data" / "raw" / "input.txt"
         raw.parent.mkdir(parents=True)
+        for text in prior:
+            raw.write_text(text)
+            committed = runner.invoke(cli.cli, ["repro"])
+            assert committed.exit_code == 0, committed.output
         raw.write_text("alpha")
         pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
-        assert pending.exit_code == 0, pending.output
+        assert summary in pending.output, pending.output
+        assert (root / "data" / "demo" / "tree" / "value.txt").read_text() == "ALPHA"
+        lock_before = _helper_lock_bytes(root, "tree")
         raw.write_text("gamma")
 
         result = runner.invoke(cli.cli, ["commit", "demo/tree"])
 
         assert result.exit_code == 1, result.output
         assert _helper_refusal("demo/tree", "input.txt") in " ".join(result.output.split())
-        assert _helper_lock_bytes(root, "tree") is None
+        assert _helper_lock_bytes(root, "tree") == lock_before
+
+
+_CHAIN_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def up(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def down(text: str) -> str:
+    return text[::-1]
+
+
+with Pipeline("demo") as pipeline:
+    down(up(pipeline.input("input.txt")))
+"""
+
+
+def test_commit_refuses_a_no_commit_run_whose_upstream_output_changed_since(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A dependency on another stage's output is an input like any other: after the upstream
+    stage ran again on a new input, `pivot commit` of the downstream stage refuses, naming the
+    upstream output, and the next run runs it on that output."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_CHAIN_PIPELINE)
+        raw = root / "data" / "raw" / "input.txt"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("alpha")
+        pending = runner.invoke(cli.cli, ["repro", "--no-commit"])
+        assert "2 ran, 0 cached" in pending.output, pending.output
+        raw.write_text("beta")
+        upstream = runner.invoke(cli.cli, ["repro", "demo/up"])
+        assert "1 ran" in upstream.output, upstream.output
+
+        result = runner.invoke(cli.cli, ["commit", "demo/down"])
+
+        assert result.exit_code == 1, result.output
+        assert _helper_refusal("demo/down", "demo/up") in " ".join(result.output.split())
+        assert _helper_lock_bytes(root, "down") is None
+        rerun = runner.invoke(cli.cli, ["repro"])
+        assert "1 ran, 1 cached" in rerun.output, rerun.output
+        assert (root / "data" / "demo" / "down.txt").read_text() == "ATEB"
+
+
+def test_rpc_commit_refuses_a_no_commit_run_whose_inputs_changed_since(
+    mock_discovery: compose.Pipeline,
+) -> None:
+    """The RPC `commit` (a `--watch --serve` session) runs the same commit, so it refuses the
+    stage too: it reports it failed and writes no lock."""
+    _register_process(mock_discovery)
+    executor.run(pipeline=mock_discovery, no_commit=True)
+    (mock_discovery.root / "data" / "raw" / "input.txt").write_text("changed")
+
+    async def commit_over_rpc() -> object:
+        async with engine_mod.Engine(pipeline=mock_discovery) as eng:
+            return await agent_rpc.AgentRpcHandler(engine=eng).handle_query("commit")
+
+    result = anyio.run(commit_over_rpc)
+
+    assert result == {"committed": [], "failed": ["test/process"]}
+    assert not _process_lock(mock_discovery).path.exists()
 
 
 @pytest.mark.parametrize("how", _HOW)
