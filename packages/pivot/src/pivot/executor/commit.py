@@ -307,7 +307,7 @@ def _commit_stages(
                     and skip.strip_rerun_marks(writer_manifest) == fingerprint
                 )
                 if not fresh and previous_lock is not None and lock_records_these:
-                    # The lock's code made these outputs; a mark only adds reruns, so keep the run's.
+                    # A mark only adds reruns: keep the run's when its static code is the lock's.
                     writer_manifest = skip.carry_rerun_marks(
                         writer_manifest, previous_lock["code_manifest"]
                     )
