@@ -1,0 +1,257 @@
+"""A stage's run-cache key holds no absolute path, so a copy of the project at another path
+hits its run cache, and a code file outside the project root is refused when it is declared."""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+from typing import TYPE_CHECKING
+
+import pytest
+import yaml
+from tests import helpers
+
+from pivot import discovery
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+_OUTSIDE_LIBRARY = """\
+def g(x):
+    return x + 1
+"""
+
+_PIPELINE = '''\
+import functools
+import pathlib
+
+import outside
+from pivot import Pipeline, no_fingerprint, stage
+
+ROOT = pathlib.Path(__file__).parent
+
+
+def helper(x, fn):
+    return fn(x)
+
+
+def inside_g(x):
+    return x + 1
+
+
+PART_OUTSIDE = functools.partial(helper, fn=outside.g)
+PART_INSIDE = functools.partial(helper, fn=inside_g)
+
+
+@stage
+def plain(text: str) -> str:
+    """The control: no path of its own."""
+    return text.upper()
+
+
+@stage
+def held_outside(text: str) -> str:
+    """Holds a function of a module beside the project, through a partial."""
+    return str(PART_OUTSIDE(len(text)))
+
+
+@stage
+def held_inside(text: str) -> str:
+    """The control for held_outside: the same partial over a function of this file."""
+    return str(PART_INSIDE(len(text)))
+
+
+@stage
+def abs_input(text: str) -> str:
+    """Reads an input declared with an absolute path inside the project."""
+    return text
+
+
+@no_fingerprint(code_deps=["linked/helper.py"])
+@stage
+def linked_dep(text: str) -> str:
+    """Declares a code file through a link inside the project to a file outside it."""
+    return text
+
+
+@no_fingerprint(code_deps=[str(ROOT / "inside.py")])
+@stage
+def abs_dep(text: str) -> str:
+    """The control for linked_dep: an absolute code file inside the project."""
+    return text
+
+
+with Pipeline("q") as pipeline:
+    text = pipeline.input("in.txt")
+    plain(text)
+    held_outside(text)
+    held_inside(text)
+    linked_dep(text)
+    abs_dep(text)
+    abs_input(pipeline.input("abs.txt", path=str(ROOT / "data/raw/abs.txt")))
+'''
+
+_OUTSIDE_DEP_PIPELINE = """\
+from pivot import Pipeline, no_fingerprint, stage
+
+
+@no_fingerprint(code_deps=["../shared/helper.py"])
+@stage
+def outside_dep(text: str) -> str:
+    return text
+
+
+with Pipeline("q") as pipeline:
+    outside_dep(pipeline.input("in.txt"))
+"""
+
+_OUTSIDE_STAGE_MODULE = """\
+from pivot import no_fingerprint, stage
+
+
+@no_fingerprint()
+@stage
+def outside_file(text: str) -> str:
+    return text
+"""
+
+_OUTSIDE_STAGE_PIPELINE = """\
+from pivot import Pipeline
+from stages import outside_file
+
+with Pipeline("q") as pipeline:
+    outside_file(pipeline.input("in.txt"))
+"""
+
+
+@pytest.fixture
+def outside_library(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """A directory beside the project on ``sys.path``, holding ``stages.py``; the module it
+    defines leaves ``sys.modules`` when the test ends."""
+    library = tmp_path / "lib"
+    library.mkdir()
+    (library / "stages.py").write_text(_OUTSIDE_STAGE_MODULE)
+    monkeypatch.syspath_prepend(str(library))
+    sys.modules.pop("stages", None)
+    yield
+    sys.modules.pop("stages", None)
+
+
+def _place(root: pathlib.Path, home: pathlib.Path) -> pathlib.Path:
+    """One copy of the project at ``root/proj``, with the library module and the shared file it
+    reaches through a link beside it, initialized and ready to run."""
+    (root / "lib").mkdir(parents=True)
+    (root / "lib" / "outside.py").write_text(_OUTSIDE_LIBRARY)
+    (root / "shared").mkdir(parents=True)
+    (root / "shared" / "helper.py").write_text("# shared helper\n")
+    project = root / "proj"
+    (project / "data" / "raw").mkdir(parents=True)
+    (project / "inside.py").write_text("# inside helper\n")
+    (project / "linked").symlink_to(pathlib.Path("..") / "shared")
+    (project / "pipeline.py").write_text(_PIPELINE)
+    (project / "data" / "raw" / "in.txt").write_text("alpha\n")
+    (project / "data" / "raw" / "abs.txt").write_text("alpha\n")
+    helpers.ok(helpers.run_cli(project, home, "git", "init", "-q"))
+    helpers.ok(helpers.run_pivot(project, home, "init"))
+    return project
+
+
+def _manifests(project: pathlib.Path) -> dict[str, dict[str, str]]:
+    """Each stage's ``code_manifest``, by the stage its lock names."""
+    locks = sorted((project / ".pivot" / "stages").rglob("*.lock"))
+    assert locks, f"no stage lock under {project}"
+    return {lock.stem: yaml.safe_load(lock.read_text())["code_manifest"] for lock in locks}
+
+
+def _absolute_entries(manifests: dict[str, dict[str, str]], scratch: pathlib.Path) -> list[str]:
+    """Every manifest entry whose key or value holds an absolute path: one that starts with
+    ``/`` after the key's kind, and one naming ``scratch``, where this project was built."""
+    return [
+        f"{stage}: {key} = {value}"
+        for stage, manifest in manifests.items()
+        for key, value in manifest.items()
+        if key.split(":", 1)[-1].startswith("/")
+        or value.startswith("/")
+        or str(scratch) in key
+        or str(scratch) in value
+    ]
+
+
+def test_the_project_at_two_paths_keeps_one_code_manifest(tmp_path: pathlib.Path) -> None:
+    """One project built at two absolute paths, the second reached through a symlinked parent,
+    records the same run-cache key for every stage, with no absolute path in it. Without that a
+    shared run cache cannot restore a stage run on another machine."""
+    home = tmp_path / "home"
+    first = _place(tmp_path / "first", home)
+    second = _place(tmp_path / "second", home)
+    (tmp_path / "link-to-second").symlink_to(tmp_path / "second")
+
+    ran_first = helpers.run_pivot(
+        first, home, "repro", extra_env={"PYTHONPATH": str(tmp_path / "first" / "lib")}
+    )
+    ran_second = helpers.run_pivot(
+        tmp_path / "link-to-second" / "proj",
+        home,
+        "repro",
+        extra_env={"PYTHONPATH": str(tmp_path / "second" / "lib")},
+    )
+
+    helpers.ok(ran_first)
+    helpers.ok(ran_second)
+    manifests = _manifests(first)
+    absolute = _absolute_entries(manifests, tmp_path)
+    assert manifests == _manifests(second), "the key must not change with the project's path"
+    assert not absolute, f"a run-cache key holds an absolute path: {absolute}"
+
+
+def test_a_code_deps_entry_outside_the_project_root_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pivot hashes a ``code_deps`` file by content, but its key must not name a place outside
+    the project, so the declaration is refused where it is made."""
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "helper.py").write_text("# shared helper\n")
+
+    with pytest.raises(discovery.DiscoveryError) as refused:
+        helpers.discover_project(tmp_path, monkeypatch, {}, _OUTSIDE_DEP_PIPELINE)
+
+    message = str(refused.value)
+    assert "../shared/helper.py" in message, message
+    assert str(tmp_path / "project") in message, message
+    assert "no_fingerprint" in message, message
+
+
+@pytest.mark.usefixtures("outside_library")
+def test_a_no_fingerprint_stage_defined_outside_the_project_root_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``@no_fingerprint`` hashes the file that defines the stage, so that file must be in the
+    project too."""
+    with pytest.raises(discovery.DiscoveryError) as refused:
+        helpers.discover_project(tmp_path, monkeypatch, {}, _OUTSIDE_STAGE_PIPELINE)
+
+    message = str(refused.value)
+    assert str(tmp_path / "lib" / "stages.py") in message, message
+    assert str(tmp_path / "project") in message, message
+
+
+def test_pivot_list_refuses_a_code_deps_entry_outside_the_project_root(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Every command that composes the pipeline refuses it, not only a run."""
+    home = tmp_path / "home"
+    project = tmp_path / "proj"
+    (project / "data" / "raw").mkdir(parents=True)
+    (project / "pipeline.py").write_text(_OUTSIDE_DEP_PIPELINE)
+    (project / "data" / "raw" / "in.txt").write_text("alpha\n")
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "helper.py").write_text("# shared helper\n")
+    helpers.ok(helpers.run_cli(project, home, "git", "init", "-q"))
+    helpers.ok(helpers.run_pivot(project, home, "init"))
+
+    listed = helpers.run_pivot(project, home, "list")
+
+    output = " ".join((listed.stdout + listed.stderr).split())
+    assert listed.returncode != 0, output
+    assert "../shared/helper.py" in output, output
+    assert str(project) in output, output

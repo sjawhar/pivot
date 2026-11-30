@@ -459,8 +459,14 @@ def _emit_stage_info(
     node: _StageNode,
     qualified_name: str,
     state_dir: pathlib.Path,
+    root: pathlib.Path,
 ) -> registry.RegistryStageInfo:
     func = node.original_func
+    if node.no_fingerprint:
+        # Refuse a code file outside the project root here, where the stage is declared, so
+        # every command that loads the pipeline refuses it, not only a run that fingerprints
+        # the stage. The fingerprint records the keys this returns (`registry.code_files`).
+        registry.code_files(func, node.code_deps, root, qualified_name)
     deps = dict[str, types.ArtifactRef]()
     input_paths = dict[str, str]()
 
@@ -913,7 +919,10 @@ class Pipeline:
         for foreign_pipeline, foreign_node in closure:
             qualified_name = f"{foreign_pipeline._name}/{foreign_node.name}"
             stage_info = _emit_stage_info(
-                foreign_node, qualified_name, stage_state_dirs[foreign_pipeline._root]
+                foreign_node,
+                qualified_name,
+                stage_state_dirs[foreign_pipeline._root],
+                foreign_pipeline._root,
             )
             _register_node(new_registry, foreign_node, stage_info)
 
@@ -921,7 +930,9 @@ class Pipeline:
 
         for node in self._stages:
             qualified_name = f"{self._name}/{node.name}"
-            stage_info = _emit_stage_info(node, qualified_name, stage_state_dirs[self._root])
+            stage_info = _emit_stage_info(
+                node, qualified_name, stage_state_dirs[self._root], self._root
+            )
             _register_node(new_registry, node, stage_info)
 
         materialized_stages = set(new_registry.list_stages())
@@ -1005,9 +1016,14 @@ class Pipeline:
             path = f"{prefix}/{name}"
         # The store reads input bindings relative to the project root, so the path must stay
         # inside it: no control characters, no '..', no absolute path elsewhere.
-        path_policy.require_valid_path(
+        normalized = path_policy.require_valid_path(
             path, path_policy.PathType.INPUT, self._root, context=f"Input '{name}'"
         )
+        if os.path.isabs(path):
+            # A binding spelled absolutely is kept relative to the root, so the stage's key
+            # (`wire:<parameter>:path`) is the same for the project at any path. A spelling
+            # through a symlinked parent of the root is already refused above.
+            path = str(normalized.relative_to(self._root))
         if format is None:
             if t is not None:
                 format = _infer_input_format_from_type(t)
