@@ -103,7 +103,9 @@ nav:
     - Watch Engine: architecture/watch.md
     - TUI: architecture/tui.md
     - Agent Server: architecture/agent-server.md
-  - Design Decisions: design/index.md
+  - Design:
+    - design/index.md
+    - Decisions: design/decisions.md
   - Contributing:
     - Getting Started: contributing/setup.md
     - Code Style: contributing/style.md

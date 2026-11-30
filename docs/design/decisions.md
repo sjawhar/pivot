@@ -1,0 +1,124 @@
+# Design Decisions
+
+This page states the rules Pivot's design follows. Every pull request is reviewed against it and
+the repository's `AGENTS.md` before it merges. The code does not follow every rule yet, and the
+notes below name the largest gaps: a change may close a gap, never widen it. A rule here changes
+only by the maintainer's decision, and the pull request that changes a rule says so.
+
+## Artifacts, locks and the skip decision
+
+- Pivot is artifact-first: the DAG of stages comes from the artifacts each stage reads and
+  writes, not from links declared between stages. Ask "this file changed; what has to happen
+  because of it?"
+- The registry, built from `pipeline.py`, is the one source of stage definitions: inputs,
+  outputs, tags and params. Lock files record execution state (the code manifest, params, the
+  hashes of the inputs and outputs, the output paths and the objects read by hash, from the last
+  run), never stage definitions, so no code infers a stage's inputs, outputs, tags or params from
+  a lock file.
+- Invalidation is content-addressed: Pivot reuses a stage's stored outputs while its code,
+  params and inputs are unchanged, and reruns the stage when any of them changes. No option
+  skips a stage whose code, params or inputs changed; a pipeline that wants such a skip changes
+  its stages instead, for example so the stage no longer reads that input. The one exception is
+  `pivot commit`, which records the outputs on disk as current without running the stage
+  (outputs a `--no-commit` run wrote, unchanged since, keep that run's code).
+- One skip decision: the code that runs stages and the commands that report whether a stage
+  would run (`pivot status`, `--explain`, `--dry-run`) use one skip-decision implementation. It
+  checks generations, then the lock file, then the run cache
+  ([Three-Tier Skip Algorithm](../concepts/caching.md#three-tier-skip-algorithm)). Pivot does
+  not follow this in full yet: the reporting commands share the lock-file comparison but not the
+  run-cache lookup, so after params change and change back, `pivot status` reports a stage as
+  stale that `pivot repro` restores from the run cache without running it.
+- An output edited by hand is restored: the next `pivot repro` replaces it with the version its
+  lock file records, from the cache. A metric output, which Pivot does not cache, or an output
+  the cache has lost, is rebuilt by running the stage.
+- Lock files are YAML because people read them in diffs and reviews, and they stay readable. If
+  Pivot reads lock files too slowly, first remove repeated parsing; change the format only if
+  that is not enough.
+- A directory is recorded like a file: one hash in the lock file, and a listing of its files
+  and their hashes committed beside the lock file, so a git diff shows which files changed
+  ([Listing files](../concepts/outputs.md#listing-files)).
+
+## Configuration and fingerprinting
+
+- Configuration goes in the stage's `StageParams`. A module-level constant or a default value
+  that a stage reads is a scalar: `bool`, `int`, `float`, `str`, `bytes` or `None`. Every other
+  value, a container or an instance, is refused, whether the stage reads it at module level or
+  through a default argument, a `functools.partial`, an enum member, or a dataclass or model
+  field default.
+- The checks fingerprinting makes on a captured value are cheap: O(1) shallow or static checks,
+  no deep recursive traversal of the value.
+- Pivot does not follow these two rules in full yet. Besides scalars, it accepts module-level
+  tuples and frozensets of scalars, compiled regular expressions, and containers written as
+  literal default arguments. It also walks, and hashes, the value of an enum member that a stage
+  reads through its class; a `StageParams` instance, an `IntEnum` or `StrEnum` member, or a
+  `functools.partial` given as a default argument; and the objects that a `functools.partial`,
+  a loader's configuration, or a dataclass or `StageParams` field default holds
+  ([Fingerprinting](../concepts/fingerprinting.md) describes what it accepts today). That object
+  walk is deleted once the pipelines that use these forms pass those values as plain
+  `StageParams` fields, which the lock file records by value. No change widens what
+  fingerprinting accepts.
+- A soundness risk (a change could go undetected) is an error; a noise risk (only spurious
+  reruns) is a warning. Collect every fingerprinting error before reporting; each message names
+  the captured variable or type and suggests `StageParams`.
+- Unsafe fingerprinting is opt-in through one config flag, `core.unsafe_fingerprinting` (or
+  `PIVOT_UNSAFE_FINGERPRINTING=1`); the default is strict. The only other ways out of AST
+  fingerprinting are two decorators: `@no_fingerprint` on a stage, and `@fingerprint_by_name`
+  only on a helper that cannot change a stage's output. No change adds another.
+- Lock files and run-cache keys hold no digest of the environment (interpreter or library
+  versions). A library installed from a package index is recorded by name, so upgrading it
+  reruns nothing; a library installed from git or a local path is hashed by its installed files
+  ([What Triggers a Re-Run](../concepts/fingerprinting.md#what-triggers-a-re-run)).
+- The manifest cache (`sm:`) is best-effort: correctness never depends on it.
+
+## Execution
+
+- Pivot's core stays in Python. A part moves to another language only when a measurement shows
+  the need.
+- Workers stay warm: Pivot reuses its worker processes within one `pivot repro`, and across the
+  runs of one long-lived engine such as a `pivot repro --watch` session, so imports made for one
+  stage serve the next ([Warm Workers](../architecture/execution.md#warm-workers)).
+- One writer: the coordinator, the process that schedules stages, is the only writer of lock
+  files, the state database and the run cache, and one code path writes into the workspace
+  (stage outputs, restores and checkouts). Pivot does not work this way yet: workers write their
+  own stage's outputs, cache objects, lock and listing files and some state records, and several
+  code paths write into the workspace. No change adds another writer.
+- Pivot starts no background session on its own. A background session, one long-lived process
+  per project that runs the project's `pivot` commands, runs only when a person starts it or the
+  project's configuration turns it on. Pivot has no such session yet.
+
+## Outputs and formats
+
+- A DataFrame output that names no format is written as JSONL. Arrow, when it is added, is an
+  option beside JSONL, not the default.
+- Content hashes are xxhash64 today. A planned one-time format change adds a single file's
+  executable bit to its identity (a directory's listing records it already) and moves cache keys
+  to full-width BLAKE3.
+
+## Sharing results between machines
+
+- The end state is distributed execution: Pivot runs the stages of one pipeline on many
+  machines that share one cache.
+- The first step is a shared run cache: machines reuse each other's results through one remote
+  object store ([Remote Storage](../guides/remote-storage.md)), with no new service and no
+  remote execution. Today the remote holds cache objects only; sharing run-cache entries
+  through it is not built yet.
+- Any machine with write access to the remote may publish results to it. Pivot reuses a shared
+  result without checking which machine built it.
+
+## Planned features
+
+Chosen to be built, and not built yet:
+
+- Fan-in: one stage reads the outputs of every instance of a mapped stage (`pipeline.map`).
+- Semantic early cutoff: when a rerun gives an equivalent result, Pivot keeps the stored bytes,
+  so the stages that read that output do not rerun. It is for stages whose output bytes differ
+  from run to run although the result is the same.
+
+## Consumers and deletion
+
+- Pivot has more than one consumer. Code that no consumer uses is deleted, but only after a
+  check of every consumer: finding no use in one consumer's code does not show that nobody uses
+  it.
+- Watch mode (`pivot repro --watch`), the TUI (`--tui`) and the JSON-RPC server (`--serve`) get
+  bug fixes, not new features. One that no consumer uses is deleted, not moved into a new
+  package; one that a consumer or distributed execution needs stays, still without new features.
