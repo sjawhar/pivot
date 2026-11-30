@@ -851,9 +851,9 @@ def test_untargeted_checkout_restores_the_rest_beside_a_tracked_directory_whose_
 
 
 def test_get_rev_restores_from_the_cache_in_a_blobless_clone(tmp_path: pathlib.Path) -> None:
-    """A blobless clone (`--filter=blob:none`) holds only the git objects it checked out, so
-    p/plan's committed listing at the first commit is an object it lacks. With the cache
-    holding that revision's files, as a cache shared with another checkout does, `pivot get
+    """A blobless clone (`--filter=blob:none`) holds every commit and tree but only the blobs it
+    checked out, so p/plan's committed listing at the first commit is a blob it lacks. With the
+    cache holding that revision's files, as a cache shared with another checkout does, `pivot get
     --rev` of the first commit reads the listing it lacks as not in git, and restores p/plan's
     files from the cache."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})

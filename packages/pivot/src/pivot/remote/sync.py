@@ -347,8 +347,10 @@ def get_target_hashes(
     listing object the cache lacks raises rather than naming an object that is not there
     (``_blob_hashes``); without it, such a directory names its listing object alone and is added
     to ``unlisted``. A directory listing the cache lacks is stored in it from the committed
-    listing; with ``unstored`` (a dry run) its hash is added there instead, and nothing is
-    written to the cache. A ``*.pvt`` file a stage wrote as its own member resolves nothing
+    listing; with ``unstored`` (a dry run) its hash is added there instead, and the committed
+    listing is not written to the cache. Reading a lock an older pivot wrote stores the
+    listings it holds inline in the cache in a dry run too (``lock.StageLock.read``). A
+    ``*.pvt`` file a stage wrote as its own member resolves nothing
     (``member_skip.own_member_skip``: the stages of ``all_stages`` by the registry, any other by
     its lock in ``state_dir``).
 
@@ -722,13 +724,16 @@ def push_dry_run(
     *,
     templates: Mapping[str, MapTemplate] | None = None,
 ) -> TransferSummary:
-    """What ``push`` would do, uploading and recording nothing: ``transferred`` counts the
-    objects it would upload, ``failed`` and ``errors`` the objects it could not send.
+    """What ``push`` would do, uploading nothing and leaving the remote index as it is:
+    ``transferred`` counts the objects it would upload, ``failed`` and ``errors`` the objects
+    it could not send.
 
     ``state_db`` is read only, None when the project has none. Its index answers for the
     remote as it does for ``push``: unless it records another URL for this remote, which
     ``push`` would clear first. A directory listing ``push`` would store in the cache from its
-    committed file before sending it is not stored, and counts as the cache's.
+    committed file before sending it is not stored, and counts as the cache's. Reading a lock
+    an older pivot wrote stores the listings it holds inline in the cache, creating the cache
+    directory when there is none, as every command that reads such a lock does.
     """
     unstored = set[str]()
     hashes = _push_hashes(cache_dir, state_dir, targets, all_stages, templates, unstored)
@@ -987,11 +992,11 @@ def pull(
     prefetched: frozenset[str] | None = None,
 ) -> TransferSummary:
     """Pull from remote storage the objects of ``targets`` the cache lacks, or with no targets
-    those of every committed lock file, every tracked path and git HEAD's locks
-    (``_pull_hashes``). ``templates`` are the pipeline's mapped stages, read for ``targets``
-    only (``get_target_hashes``). ``prefetched`` are the objects this command downloaded before
-    the pull (``fetch_objects``: listings mapped stages expand over); the summary counts them
-    transferred, never skipped."""
+    those of every committed lock file, every tracked path, and the locks at git HEAD of the
+    stages that have a lock on disk (``_pull_hashes``). ``templates`` are the pipeline's mapped
+    stages, read for ``targets`` only (``get_target_hashes``). ``prefetched`` are the objects
+    this command downloaded before the pull (``fetch_objects``: listings mapped stages expand
+    over); the summary counts them transferred, never skipped."""
     return asyncio.run(
         _pull_async(
             cache_dir,
@@ -1110,15 +1115,17 @@ def pull_dry_run(
     templates: Mapping[str, MapTemplate] | None = None,
     listed: set[str] | None = None,
 ) -> TransferSummary:
-    """What ``pull`` would download, downloading nothing into the cache and recording nothing:
-    ``transferred`` counts the objects the cache lacks and the remote holds, the files of a
-    listing only the remote holds included (read into a temporary directory and dropped), and
-    ``failed`` and ``errors`` the objects of ``targets`` the remote lacks too. Without targets,
-    a referenced object the remote does not list is neither counted nor failed, as ``pull``
-    leaves it for checkout; ``listed`` is the remote's objects the cache lacks when the caller
-    has listed them already (``compare_status``'s ``remote_only``), else the remote is listed
-    here. A directory listing ``pull`` would store in the cache from its committed file is not
-    stored, and counts as the cache's."""
+    """What ``pull`` would download, downloading nothing into the cache and leaving the remote
+    index as it is: ``transferred`` counts the objects the cache lacks and the remote holds,
+    the files of a listing only the remote holds included (read into a temporary directory and
+    dropped), and ``failed`` and ``errors`` the objects of ``targets`` the remote lacks too.
+    Without targets, a referenced object the remote does not list is neither counted nor
+    failed, as ``pull`` leaves it for checkout; ``listed`` is the remote's objects the cache
+    lacks when the caller has listed them already (``compare_status``'s ``remote_only``), else
+    the remote is listed here. A directory listing ``pull`` would store in the cache from its
+    committed file is not stored, and counts as the cache's. Reading a lock an older pivot
+    wrote stores the listings it holds inline in the cache, creating the cache directory when
+    there is none, as every command that reads such a lock does."""
     return asyncio.run(
         _pull_dry_run_async(
             cache_dir,

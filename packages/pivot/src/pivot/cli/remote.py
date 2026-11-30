@@ -332,10 +332,12 @@ def push(
     quiet = cli_ctx["quiet"]
     jobs = jobs if jobs is not None else config.get_remote_jobs()
 
-    # A dry run uploads and caches nothing and leaves the remote index as it is; it locates the
-    # cache and state directories without creating them. Expanding the mapped stages
-    # (Pipeline.map) its targets name opens the state database, which creates state.lmdb in the
-    # state directory when it has none.
+    # A dry run uploads nothing and leaves the remote index as it is; it locates the cache and
+    # state directories without creating them. Reading a lock an older pivot wrote stores the
+    # listings it holds inline in the cache, creating the cache directory when there is none, as
+    # every command that reads such a lock does. Expanding the mapped stages (Pipeline.map) its
+    # targets name opens the state database, which creates state.lmdb in the state directory
+    # when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
     remote_storage, resolved_name = transfer.create_remote_from_name(remote_name)
@@ -436,9 +438,11 @@ def fetch(
     quiet = cli_ctx["quiet"]
     jobs = jobs if jobs is not None else config.get_remote_jobs()
 
-    # A dry run downloads and caches nothing and leaves the remote index as it is; it locates the
-    # cache and state directories without creating them, and reads a listing it needs from the
-    # remote into a temporary directory (_read_listings). Expanding the mapped stages
+    # A dry run downloads nothing into the cache and leaves the remote index as it is; it locates
+    # the cache and state directories without creating them, and reads a listing it needs from
+    # the remote into a temporary directory (_read_listings). Reading a lock an older pivot wrote
+    # stores the listings it holds inline in the cache, creating the cache directory when there
+    # is none, as every command that reads such a lock does. Expanding the mapped stages
     # (Pipeline.map) its targets name opens the state database, which creates state.lmdb in the
     # state directory when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
@@ -555,11 +559,13 @@ def pull(
     quiet = cli_ctx["quiet"]
     jobs = jobs if jobs is not None else config.get_remote_jobs()
 
-    # A dry run downloads, caches and restores nothing and leaves the remote index as it is; it
-    # locates the cache and state directories without creating them, and reads a listing it
-    # needs from the remote into a temporary directory (_read_listings). Expanding the mapped
-    # stages (Pipeline.map) its targets name opens the state database, which creates state.lmdb
-    # in the state directory when it has none.
+    # A dry run downloads nothing into the cache, restores nothing and leaves the remote index as
+    # it is; it locates the cache and state directories without creating them, and reads a
+    # listing it needs from the remote into a temporary directory (_read_listings). Reading a
+    # lock an older pivot wrote stores the listings it holds inline in the cache, creating the
+    # cache directory when there is none, as every command that reads such a lock does.
+    # Expanding the mapped stages (Pipeline.map) its targets name opens the state database,
+    # which creates state.lmdb in the state directory when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
     remote_storage, resolved_name = transfer.create_remote_from_name(remote_name)
