@@ -45,8 +45,9 @@ env:
 # id, so nothing cancels them and they cancel nothing. A pull-request run skips every job when the
 # pull request is a draft, when it does not carry `benchmark`, or when the event adds another
 # label, so adding an unrelated label never cancels a running benchmark. This condition and the
-# `if` of both jobs are the same; change all three together. A test in benchmarks/test_workflow.py
-# evaluates all three for each kind of event and fails when they disagree.
+# `if` of the unit and bench jobs are the same; change all three together. A test in
+# benchmarks/test_workflow.py evaluates all three for each kind of event and fails when they
+# disagree. The report job runs only after a weekly or manual run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true') && contains(github.event.pull_request.labels.*.name, 'benchmark') && (github.event.action != 'labeled' || github.event.label.name == 'benchmark') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -142,6 +143,13 @@ jobs:
           path: base
           persist-credentials: false
 
+      # The report job names each project from this file: the only artifact a run uploads is
+      # downloaded without the directory that carries its name.
+      - name: Record the project
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: mkdir -p results && echo "$PROJECT" > results/project
+
       - name: Install uv
         uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
         with:
@@ -216,15 +224,21 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UNIT_RESULT: ${{ needs.unit.result }}
+          BENCH_RESULT: ${{ needs.bench.result }}
         run: |-
           shopt -s nullglob
           {
             echo "The $EVENT_NAME run of Benchmark is red: $RUN_URL"
             echo
+            echo "Harness tests: $UNIT_RESULT. Benchmark jobs: $BENCH_RESULT."
+            echo
             echo "Each project's comparison follows. A project without one stopped before it compared; its job log says why."
-            for dir in artifacts/benchmark-*; do
+            # One artifact downloads into artifacts/ itself, several into a directory each.
+            for project in artifacts/project artifacts/*/project; do
+              dir=$(dirname "$project")
               echo
-              echo "## ${dir#artifacts/benchmark-}"
+              echo "## $(cat "$project")"
               echo
               if [ -f "$dir/comparison.txt" ]; then
                 echo '```'

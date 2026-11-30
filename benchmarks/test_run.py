@@ -283,17 +283,20 @@ def test_multi_project_builds_one_task_and_one_pipeline_with_their_upstream(
     assert len(rows) == 8, "one row per command"
 
 
+_ALL_COMMANDS = ["repro", "repro", "repro", "repro", "status", "verify", "repro --dry-run"]
+
+
 @pytest.mark.parametrize(
-    ("project", "kinds"),
+    ("project", "kinds", "commands"),
     [
-        ("chain-100", _REPRO_KINDS + _READ_ONLY_KINDS),
-        ("chain-1000", _REPRO_KINDS + _READ_ONLY_KINDS),
-        ("chain-10", _REPRO_KINDS),
-        ("fan-100", _REPRO_KINDS),
+        pytest.param("chain-100", _REPRO_KINDS + _READ_ONLY_KINDS, _ALL_COMMANDS, id="chain-100"),
+        pytest.param("chain-1000", _REPRO_KINDS + _READ_ONLY_KINDS, _ALL_COMMANDS, id="chain-1000"),
+        pytest.param("chain-10", _REPRO_KINDS, ["repro"] * 4, id="chain-10"),
+        pytest.param("fan-100", _REPRO_KINDS, ["repro"] * 4, id="fan-100"),
     ],
 )
 def test_chains_of_100_and_1000_stages_also_time_status_verify_and_dry_run(
-    tmp_path: pathlib.Path, project: str, kinds: list[str]
+    tmp_path: pathlib.Path, project: str, kinds: list[str], commands: list[str]
 ) -> None:
     log = tmp_path / "commands"
     pivot = tmp_path / "stand-in-pivot"
@@ -306,22 +309,20 @@ def test_chains_of_100_and_1000_stages_also_time_status_verify_and_dry_run(
 
     rows = [json.loads(line) for line in (tmp_path / "out" / "a.jsonl").read_text().splitlines()]
     assert [row["scenario"] for row in rows] == [f"{project}/pipeline/{kind}" for kind in kinds]
-    commands = {"status": "status", "verify": "verify", "dry-run": "repro --dry-run"}
-    assert log.read_text().splitlines() == [commands.get(kind, "repro") for kind in kinds]
+    assert log.read_text().splitlines() == commands
 
 
 def test_status_verify_and_dry_run_pass_on_the_project_the_builds_leave(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path,
 ) -> None:
     # `verify` exits 1 unless every stage is cached and its outputs exist, so this fails if the
     # read-only commands run on a project the repro scenarios have not left built.
-    monkeypatch.setattr(run, "_READ_ONLY_PROJECTS", frozenset({"chain-10"}))
-    argv = ["--project", "chain-10", "--variant", f"a={_PIVOT}", "--reps", "1"]
+    argv = ["--project", "chain-100", "--variant", f"a={_PIVOT}", "--reps", "1"]
     argv += ["--work", str(tmp_path / "work"), "--out-dir", str(tmp_path / "out")]
 
     assert run.main(argv) == 0
 
     rows = [json.loads(line) for line in (tmp_path / "out" / "a.jsonl").read_text().splitlines()]
     assert {row["scenario"]: row["exit_code"] for row in rows} == {
-        f"chain-10/pipeline/{kind}": 0 for kind in _REPRO_KINDS + _READ_ONLY_KINDS
+        f"chain-100/pipeline/{kind}": 0 for kind in _REPRO_KINDS + _READ_ONLY_KINDS
     }

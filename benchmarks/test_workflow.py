@@ -20,8 +20,6 @@ from typing import Any, cast
 import pytest
 import yaml
 
-import run
-
 _WORKFLOW = pathlib.Path(__file__).parents[1] / ".github" / "workflows" / "benchmark.yaml"
 _GIT_ENV = {
     "PATH": os.environ["PATH"],
@@ -576,13 +574,6 @@ def test_bench_matrix_runs_the_projects_each_event_measures(
     assert matrix == projects
 
 
-def test_pull_requests_time_the_read_only_commands_at_100_stages_and_weekly_runs_at_1000() -> None:
-    read_only = run._READ_ONLY_PROJECTS  # pyright: ignore[reportPrivateUsage] - the harness's own table
-    assert read_only & set(_PR_PROJECTS) == {"chain-100"}
-    assert read_only - set(_PR_PROJECTS) == {"chain-1000"}
-    assert read_only < set(_ALL_PROJECTS)
-
-
 @pytest.mark.parametrize(
     ("context", "failed", "opens"),
     [
@@ -606,14 +597,39 @@ def test_a_red_weekly_run_opens_an_issue_and_a_pull_request_run_does_not(
     assert _helper_job_runs(report, {**context, "failure": failed}) is opens
 
 
-def test_the_report_opens_one_issue_with_each_projects_comparison(tmp_path: pathlib.Path) -> None:
+_RED = "REGRESSION chain-100/pipeline/status cpu_s: base 0.874 head 1.383 (+58.2%, limit +4%)"
+
+
+@pytest.mark.parametrize(
+    ("files", "sections"),
+    [
+        pytest.param(
+            {
+                "benchmark-chain-100/project": "chain-100\n",
+                "benchmark-chain-100/comparison.txt": f"base a head b\n{_RED}\n",
+                # A job that stopped before it compared uploads no comparison.
+                "benchmark-fan-10/project": "fan-10\n",
+                "benchmark-fan-10/base.jsonl": "",
+            },
+            {"chain-100": _RED, "fan-10": "No comparison."},
+            id="several-artifacts",
+        ),
+        # download-artifact puts the files of the only artifact a pattern matches in `path`
+        # itself, with no directory that carries the artifact's name.
+        pytest.param(
+            {"project": "chain-100\n", "comparison.txt": f"base a head b\n{_RED}\n"},
+            {"chain-100": _RED},
+            id="one-artifact",
+        ),
+    ],
+)
+def test_the_report_opens_one_issue_with_each_projects_comparison(
+    tmp_path: pathlib.Path, files: dict[str, str], sections: dict[str, str]
+) -> None:
     artifacts = tmp_path / "work" / "artifacts"
-    (artifacts / "benchmark-chain-100").mkdir(parents=True)
-    red = "REGRESSION chain-100/pipeline/status cpu_s: base 0.874 head 1.383 (+58.2%, limit +4%)"
-    (artifacts / "benchmark-chain-100" / "comparison.txt").write_text(f"base a head b\n{red}\n")
-    # A job that failed before it compared uploads its results but no comparison.
-    (artifacts / "benchmark-fan-10").mkdir()
-    (artifacts / "benchmark-fan-10" / "base.jsonl").write_text("")
+    for name, text in files.items():
+        (artifacts / name).parent.mkdir(parents=True, exist_ok=True)
+        (artifacts / name).write_text(text)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "gh").write_text(_FAKE_GH.format(python=sys.executable))
@@ -627,6 +643,7 @@ def test_the_report_opens_one_issue_with_each_projects_comparison(tmp_path: path
             "run_id": "42",
             "token": "token",
         },
+        "needs": {"unit": {"result": "success"}, "bench": {"result": "failure"}},
     }
     step = _helper_step("report", "Open an issue")
     step.setdefault("env", {})["FAKE_GH_LOG"] = str(log)
@@ -640,8 +657,11 @@ def test_the_report_opens_one_issue_with_each_projects_comparison(tmp_path: path
     assert calls[0]["repo"] == "sjawhar/pivot"
     body: str = calls[0]["body"]
     assert "https://github.com/sjawhar/pivot/actions/runs/42" in body
-    assert red in body, "the issue must hold the comparison"
-    assert "fan-10" in body.split(red)[1], "a project that did not compare is still named"
+    assert "Harness tests: success. Benchmark jobs: failure." in body
+    for project, text in sections.items():
+        assert f"\n## {project}\n" in body, f"{project} is not named"
+        section = body.split(f"\n## {project}\n", 1)[1].split("\n## ", 1)[0]
+        assert text in section, f"{project}'s section lacks {text!r}"
 
 
 @pytest.mark.parametrize("exit_code", [0, 1, 2])
