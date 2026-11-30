@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime
+import functools
 import json
 import re
 from typing import TYPE_CHECKING, NotRequired, get_origin, get_type_hints
@@ -13,7 +15,11 @@ from pivot.storage import state
 from pivot.types import DeferredWrites, DepEntry, DirHash, FileHash, StageStatus
 
 if TYPE_CHECKING:
+    import contextlib
     import pathlib
+    from collections.abc import Callable
+
+    import lmdb
 
     from pivot.types import HashInfo
 
@@ -67,6 +73,20 @@ def test_generate_run_id_unique() -> None:
     """Each run ID should be unique."""
     ids = [run_history.generate_run_id() for _ in range(10)]
     assert len(set(ids)) == 10
+
+
+def test_generate_run_id_carries_the_time_a_prune_reads() -> None:
+    """A prune of run history keeps a run-cache row by the time its run ID carries
+    (``run_history.run_id_time``), so every ID ``generate_run_id`` makes carries the UTC time
+    it was made at."""
+    before = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
+    run_id = run_history.generate_run_id()
+    after = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
+
+    time = run_history.run_id_time(run_id)
+
+    assert time is not None, run_id
+    assert before <= time <= after, run_id
 
 
 def test_compute_input_hash_deterministic() -> None:
@@ -543,7 +563,7 @@ def test_state_db_prune_run_cache(tmp_path: pathlib.Path) -> None:
         _seed_run_cache(db, "stage2", "hash2", entry2)
 
         # Prune with only valid_run as valid
-        deleted = db.prune_run_cache({"valid_run"})
+        deleted = db.prune_run_cache(frozenset({"valid_run"}))
         assert deleted == 1
 
         # valid_run entry should still exist
@@ -581,3 +601,133 @@ def test_state_db_prune_runs_also_prunes_cache(tmp_path: pathlib.Path) -> None:
         assert db.lookup_run_cache("stage2", "hash2") is not None  # kept
         assert db.lookup_run_cache("stage0", "hash0") is None  # pruned
         assert db.lookup_run_cache("stage1", "hash1") is None  # pruned
+
+
+# Three runs two seconds apart, as `generate_run_id` names them; a prune to 2 drops the first
+_AGED_RUNS = ("20260101_000001_00000001", "20260101_000003_00000003", "20260101_000005_00000005")
+
+
+@pytest.mark.parametrize(
+    ("run_id", "kept"),
+    [
+        pytest.param(_AGED_RUNS[1], True, id="of-a-kept-run"),
+        pytest.param(_AGED_RUNS[0], False, id="of-a-pruned-run"),
+        pytest.param("20260101_000004_0000000c", True, id="no-run-newer-than-the-oldest-kept"),
+        pytest.param("20260101_000003_0000000c", True, id="no-run-as-old-as-the-oldest-kept"),
+        pytest.param("20260101_000002_0000000c", False, id="no-run-older-than-the-oldest-kept"),
+        pytest.param("__remote__", True, id="filed-by-no-run"),
+        pytest.param("__committed__", True, id="an-old-databases-commit"),
+        pytest.param("orphan_run", False, id="no-run-and-no-time"),
+        pytest.param("20260101_000004_notahexid", False, id="no-run-and-not-a-run-id-form"),
+    ],
+)
+def test_state_db_prune_runs_keeps_run_cache_rows_by_age(
+    tmp_path: pathlib.Path, run_id: str, kept: bool
+) -> None:
+    """A prune of run history keeps a row of a run it keeps, a row filed by no run (its run ID
+    starts with ``__``), and a row whose run ID carries a time not older than the oldest kept
+    run's: `pivot commit` files its row under such an ID, which no recorded run has. It drops
+    the rest: a row of a run it drops, a row older than the oldest kept run, and a row of no
+    recorded run whose ID carries no time."""
+    with state.StateDB(tmp_path) as db:
+        for run in _AGED_RUNS:
+            db.write_run(
+                run_history.RunManifest(
+                    run_id=run,
+                    started_at="",
+                    ended_at="",
+                    targeted_stages=[],
+                    execution_order=[],
+                    stages={},
+                )
+            )
+        _seed_run_cache(
+            db, "stage", "hash", run_history.RunCacheEntry(run_id=run_id, output_hashes=[])
+        )
+
+        assert db.prune_runs(retention=2) == 1
+
+        assert (db.lookup_run_cache("stage", "hash") is not None) is kept
+
+
+def _helper_file_first(
+    write_transaction: Callable[..., contextlib.AbstractContextManager[lmdb.Transaction]],
+    key: bytes,
+    value: bytes,
+    *args: object,
+    **kwargs: object,
+) -> contextlib.AbstractContextManager[lmdb.Transaction]:
+    """The state database's write transaction, opened after another writer files ``value`` at
+    ``key`` in a transaction of its own, as another process can between a prune's read of the
+    rows it drops and its delete."""
+    with write_transaction() as txn:
+        txn.put(key, value)
+    return write_transaction(*args, **kwargs)
+
+
+def test_state_db_prune_run_cache_keeps_a_row_filed_again_before_its_delete(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prune reads the run-cache rows it drops in one transaction and deletes them in another.
+    A row another process files at the same key in between, under a run ID the prune keeps by
+    age, is that process's row, and the prune leaves it."""
+    filed_again = run_history.RunCacheEntry(run_id="20260101_000006_0000000c", output_hashes=[])
+    with state.StateDB(tmp_path) as db:
+        _seed_run_cache(
+            db, "stage", "hash", run_history.RunCacheEntry(run_id=_AGED_RUNS[0], output_hashes=[])
+        )
+        monkeypatch.setattr(
+            db,
+            "_write_transaction",
+            functools.partial(
+                _helper_file_first,
+                db._write_transaction,
+                state._RUNCACHE_PREFIX + b"stage:hash",
+                run_history.serialize_to_bytes(filed_again),
+            ),
+        )
+
+        deleted = db.prune_run_cache(frozenset(_AGED_RUNS[1:]))
+
+        assert deleted == 0
+        assert db.lookup_run_cache("stage", "hash") == filed_again
+
+
+def _helper_delete_first(
+    write_transaction: Callable[..., contextlib.AbstractContextManager[lmdb.Transaction]],
+    key: bytes,
+    *args: object,
+    **kwargs: object,
+) -> contextlib.AbstractContextManager[lmdb.Transaction]:
+    """The state database's write transaction, opened after another writer deletes ``key`` in a
+    transaction of its own (as `pivot commit` or a run does through
+    ``DeferredWrites.run_cache_delete_input_hashes``), between a prune's read of the rows it drops
+    and its delete."""
+    with write_transaction() as txn:
+        txn.delete(key)
+    return write_transaction(*args, **kwargs)
+
+
+def test_state_db_prune_run_cache_counts_no_row_another_writer_deleted_first(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row the prune drops that another writer deletes between the prune's read and its delete
+    is gone, and the prune, which deleted nothing, counts nothing."""
+    with state.StateDB(tmp_path) as db:
+        _seed_run_cache(
+            db, "stage", "hash", run_history.RunCacheEntry(run_id=_AGED_RUNS[0], output_hashes=[])
+        )
+        monkeypatch.setattr(
+            db,
+            "_write_transaction",
+            functools.partial(
+                _helper_delete_first,
+                db._write_transaction,
+                state._RUNCACHE_PREFIX + b"stage:hash",
+            ),
+        )
+
+        deleted = db.prune_run_cache(frozenset(_AGED_RUNS[1:]))
+
+        assert deleted == 0
+        assert db.lookup_run_cache("stage", "hash") is None

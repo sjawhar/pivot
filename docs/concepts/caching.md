@@ -421,6 +421,13 @@ This handles cases like: "I changed a parameter, ran the pipeline, then
 changed it back." The original outputs are still in cache and can be
 restored.
 
+Every run prunes the run history to `core.run_history_retention` runs
+(100 by default). When the history holds more runs than that, the prune
+drops the oldest and the run-cache rows older than the oldest run it keeps.
+`pivot commit` files a row too, under a run ID of no recorded run, and the
+prune keeps it as long as it keeps the rows of runs of the same age. A
+collection (`pivot gc`) applies the same prune.
+
 ### Decision Flow
 
 ```

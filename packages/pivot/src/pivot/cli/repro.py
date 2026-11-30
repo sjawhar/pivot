@@ -16,7 +16,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Callable  # noqa: TC003 - used in function signatures
+from collections.abc import Callable, Collection, Mapping  # noqa: TC003 - used in signatures
 from typing import TYPE_CHECKING
 
 import anyio
@@ -339,6 +339,30 @@ def _dry_run(
         raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 
 
+def _refused_dependencies(targets: list[str], refused: Collection[str]) -> list[str]:
+    """Each of ``refused`` that a run of ``targets`` would still run, as a dependency, reached
+    as the run reaches it (``expansion.mapped_targets``): an instance of a mapped stage runs
+    when its mapped stage is reached for every key (no entry in the keys the expansion wants)
+    or for the instance's own key."""
+    pipeline = cli_helpers.get_pipeline()
+    templates = {name: pipeline.get_template(name) for name in pipeline.list_templates()}
+    graph_targets, wanted = expansion.mapped_targets(targets, templates)
+    reached = set(
+        engine_graph.get_execution_order(cli_helpers.build_dag(), graph_targets, single_stage=False)
+    )
+    names = list[str]()
+    for name in refused:
+        template = registry.template_of(name, templates)
+        if template is None:
+            if name in reached:
+                names.append(name)
+        elif template in reached and (
+            template not in wanted or name.removeprefix(f"{template}@") in wanted[template]
+        ):
+            names.append(name)
+    return sorted(names)
+
+
 def _run_pipeline(
     stages_list: list[str] | None,
     *,
@@ -352,10 +376,13 @@ def _run_pipeline(
     tui_log: pathlib.Path | None,
     no_commit: bool,
     on_error: OnError,
+    pipeline_files: list[pathlib.Path],
     serve: bool,
     resource_capacity: dict[str, int],
     allow_uncached_incremental: bool,
     checkout_missing: bool,
+    refused: Mapping[str, str],
+    hook_planned: bool,
 ) -> dict[str, ExecutionSummary] | None:
     """Run pipeline with unified watch/non-watch execution.
 
@@ -369,6 +396,7 @@ def _run_pipeline(
         cli_helpers.emit_jsonl(
             SchemaVersionEvent(type=RunEventType.SCHEMA_VERSION, version=_JSONL_SCHEMA_VERSION)
         )
+        _run_common.emit_refused(refused)
 
     # Build DAG and get execution order for TUI display. The DAG holds a mapped stage
     # (Pipeline.map), not its instances: an instance is reached through its mapped stage.
@@ -379,9 +407,14 @@ def _run_pipeline(
         if stages_list is None
         else list(dict.fromkeys(registry.template_of(s, templates) or s for s in stages_list))
     )
-    execution_order = engine_graph.get_execution_order(graph, graph_targets, single_stage=False)
+    nothing_planned = hook_planned and stages_list == []
+    execution_order = (
+        []
+        if nothing_planned
+        else engine_graph.get_execution_order(graph, graph_targets, single_stage=False)
+    )
 
-    if not execution_order and not watch:
+    if nothing_planned or (not execution_order and not watch):
         # Emit execution result for JSONL mode
         if as_json:
             cli_helpers.emit_jsonl(
@@ -389,13 +422,17 @@ def _run_pipeline(
                     type=RunEventType.EXECUTION_RESULT,
                     ran=0,
                     skipped=0,
-                    failed=0,
-                    failed_stages=[],
+                    failed=len(refused),
+                    failed_stages=sorted(refused),
                     total_duration_ms=0.0,
                     timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
                 )
             )
-        return {}
+        elif refused and not quiet and not tui:
+            console = tui_console_mod.Console()
+            console.summary(0, 0, 0, 0, len(refused), 0.0)
+            console.failed_stages(sorted(refused))
+        return _run_common.refused_results(refused)
 
     # Set up run_id if using TUI
     run_id: str | None = None
@@ -434,6 +471,7 @@ def _run_pipeline(
             jsonl_callback=jsonl_callback,
             no_commit=no_commit,
             resource_capacity=resource_capacity,
+            pipeline_files=pipeline_files,
         )
 
     return _run_oneshot_mode(
@@ -455,6 +493,7 @@ def _run_pipeline(
         console=console,
         jsonl_callback=jsonl_callback,
         cancel_event=cancel_event,
+        refused=refused,
     )
 
 
@@ -477,6 +516,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
     jsonl_callback: Callable[[dict[str, object]], None] | None,
     no_commit: bool,
     resource_capacity: dict[str, int],
+    pipeline_files: list[pathlib.Path],
 ) -> None:
     """Run watch mode with unified event-driven execution."""
 
@@ -492,6 +532,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
             debounce=debounce,
             on_error=on_error,
             no_commit=no_commit,
+            pipeline_files=pipeline_files,
             resource_capacity=resource_capacity,
         )
 
@@ -540,6 +581,8 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
             async with engine.Engine(
                 pipeline=pipeline,
                 all_pipelines=use_all_pipelines,
+                pipeline_files=pipeline_files,
+                targets=stages_list,
                 resource_capacity=resource_capacity,
                 no_commit=no_commit,
                 on_error=on_error,
@@ -588,6 +631,8 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
             async with engine.Engine(
                 pipeline=pipeline,
                 all_pipelines=use_all_pipelines,
+                pipeline_files=pipeline_files,
+                targets=stages_list,
                 resource_capacity=resource_capacity,
                 no_commit=no_commit,
                 on_error=on_error,
@@ -628,6 +673,7 @@ def _run_serve_mode(
     on_error: OnError,
     no_commit: bool,
     resource_capacity: dict[str, int],
+    pipeline_files: list[pathlib.Path],
 ) -> None:
     """Run serve mode with Engine and agent RPC.
 
@@ -657,6 +703,8 @@ def _run_serve_mode(
         async with engine.Engine(
             pipeline=pipeline,
             all_pipelines=use_all_pipelines,
+            pipeline_files=pipeline_files,
+            targets=stages_list,
             resource_capacity=resource_capacity,
             no_commit=no_commit,
             on_error=on_error,
@@ -783,6 +831,7 @@ def _run_oneshot_mode(
     console: tui_console.Console | None,
     jsonl_callback: Callable[[dict[str, object]], None] | None,
     cancel_event: threading.Event | None,
+    refused: Mapping[str, str],
 ) -> dict[str, ExecutionSummary]:
     """Run non-watch (one-shot) mode with unified event-driven execution.
 
@@ -877,7 +926,9 @@ def _run_oneshot_mode(
         )
 
         # Return results (re-raises if engine raised an exception)
-        results = result_future.result() if result_future.done() else {}
+        results = (result_future.result() if result_future.done() else {}) | (
+            _run_common.refused_results(refused)
+        )
         if left_out:
             raise exceptions.TargetsLeftOutError(left_out)
         return results
@@ -911,7 +962,7 @@ def _run_oneshot_mode(
             stage_results = await result_sink.get_results()
             return _run_common.convert_results(stage_results)
 
-    results = anyio.run(oneshot_main)
+    results = anyio.run(oneshot_main) | _run_common.refused_results(refused)
 
     # Emit JSONL final result
     if as_json:
@@ -1092,9 +1143,10 @@ def repro(
     debounce_ms = debounce if debounce is not None else config.get_watch_debounce()
 
     stages_list = cli_helpers.stages_to_list(stages)
+    pipeline_files = list[pathlib.Path]()
     if stages_list is not None:
         # Try pipeline-file resolution first (e.g., "pivot repro path/to/pipeline.py")
-        pipeline_resolved, stages_list, loaded_pipelines = (
+        pipeline_resolved, stages_list, loaded_pipelines, pipeline_files = (
             cli_targets.resolve_pipeline_file_targets(stages_list)
         )
 
@@ -1102,7 +1154,8 @@ def repro(
             context_pipeline = cli_decorators.get_pipeline_from_context()
             if context_pipeline is not None:
                 for pipeline in loaded_pipelines:
-                    context_pipeline.include(pipeline)
+                    if pipeline is not context_pipeline:
+                        context_pipeline.include(pipeline)
             else:
                 from pivot.compose import Pipeline
 
@@ -1245,6 +1298,10 @@ def repro(
         )
         return
 
+    plan = _run_common.planned_run(
+        stages_list, force=force, single_stage=False, refused_dependencies=_refused_dependencies
+    )
+    stages_list, refused = plan.targets, plan.refused
     try:
         results = _run_pipeline(
             stages_list,
@@ -1259,9 +1316,12 @@ def repro(
             no_commit=no_commit,
             on_error=on_error,
             serve=serve,
+            pipeline_files=pipeline_files,
             resource_capacity=resource_capacity,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            refused=refused,
+            hook_planned=plan.hook_planned,
         )
     except KeyboardInterrupt:
         if show_human_output:

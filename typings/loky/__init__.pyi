@@ -56,3 +56,8 @@ def get_reusable_executor(
 def cpu_count() -> int | None:
     """Return the number of CPUs available, respecting cgroup limits."""
     ...
+
+def set_loky_pickler(loky_pickler: str | None = None) -> None:
+    """Pickle with the ``Pickler`` class of module ``loky_pickler``; None reads ``LOKY_PICKLER``,
+    which defaults to cloudpickle."""
+    ...
