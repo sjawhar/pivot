@@ -3232,7 +3232,7 @@ def test_cache_roots_that_use_one_object_store_share_its_register(
     register and one lock beside the store, and A's collection reads B too. It keeps B's
     directory output, whose symlink checkout links a tree, and removes only what no record
     names. A stage's commit puts the tree beside the store (`gc.StoreSnapshot.trees`); a command given
-    C2's unresolved `files/` (a `kind: cache` store, a restore) puts it under C2 itself, which
+    C2's unresolved `files/` (a restore) puts it under C2 itself, which
     the test makes by hand: a link there still names the tree's key (`gc._tree_of_store`)."""
     if layout.startswith("two links"):
         store = tmp_path / "shared" / "objects"
