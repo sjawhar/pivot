@@ -307,16 +307,10 @@ def _commit_stages(
                     and skip.strip_rerun_marks(writer_manifest) == fingerprint
                 )
                 if not fresh and previous_lock is not None and lock_records_these:
-                    # The lock's code made these outputs. When it is the record's code too, the
-                    # run's rerun marks still describe it: a mark only adds reruns, so keep it
-                    # (an unmarked lock of the same code came from a "trust me" commit).
-                    lock_manifest = previous_lock["code_manifest"]
-                    writer_manifest = {
-                        **skip.carry_rerun_marks(
-                            writer_manifest, skip.strip_rerun_marks(lock_manifest)
-                        ),
-                        **lock_manifest,
-                    }
+                    # The lock's code made these outputs; a mark only adds reruns, so keep the run's.
+                    writer_manifest = skip.carry_rerun_marks(
+                        writer_manifest, previous_lock["code_manifest"]
+                    )
                     writer_reads = lock_reads
                 elif run_inputs is None:
                     logger.error(
