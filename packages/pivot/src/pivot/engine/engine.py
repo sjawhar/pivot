@@ -3657,8 +3657,9 @@ class Engine:
             reran = await self._reload_and_rerun(event)
         finally:
             self._reload_done.set()
-        # A good reload that starts no run leaves the waiting requests to replay now; the reload
-        # has taken the stages it removed out of them (``_reload_and_rerun``)
+        # A good reload that starts no run leaves the waiting requests to replay now. The reload
+        # took the stages it removed out of the queued ones (``_reload_and_rerun``); the held
+        # cancelled run's request loses them as it is queued here (``_queue_cancelled_request``)
         await self._replay_restarts()
         if not event["data_paths"]:
             return

@@ -1572,6 +1572,38 @@ async def test_engine_good_reload_keeps_a_stopped_request_with_other_options(
         assert engine._restart_pending == ([stopped] if queued else [])
 
 
+class _StopReloadError(Exception):
+    """Stops a reload at its first await after the pipeline swap."""
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("set_project_root")
+async def test_reload_prunes_the_queue_before_its_first_await() -> None:
+    """A reload takes the stages it removed out of the queued requests before its first await
+    after the pipeline swap, so a run that ends during the reload's later awaits replays none
+    of them."""
+    new = _helper_pipeline_of("stage_a")
+    new.snapshot.return_value = {}
+    async with Engine(pipeline=_helper_pipeline_of("stage_a", "stage_gone")) as engine:
+        engine._load_pipeline = lambda _root: (new, [])  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        engine._restart_pending = [_helper_run_request(["stage_gone"], no_commit=True)]
+        seen = list[list[RunRequested]]()
+
+        async def emit_reload(_old: object) -> None:
+            seen.append(list(engine._restart_pending))
+            raise _StopReloadError
+
+        engine._emit_reload_event = emit_reload  # pyright: ignore[reportAttributeAccessIssue] - test mock
+        with pytest.raises(_StopReloadError):
+            await engine._reload_and_rerun(
+                CodeOrConfigChanged(
+                    type="code_or_config_changed", paths=["pipeline.py"], data_paths=[]
+                )
+            )
+
+    assert seen == [[]], "the queue should be pruned before the reload's first await"
+
+
 # =============================================================================
 # Cleanup Tests
 # =============================================================================
