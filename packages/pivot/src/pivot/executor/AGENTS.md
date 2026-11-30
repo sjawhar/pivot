@@ -19,9 +19,42 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   pickle a bound method as cloudpickle does when cloudpickle sends its class by value
   (`core._sent_by_value`: `__main__`, a registered module, or a class no module holds by its
   qualified name), unless the first class of its MRO that defines the name is sent by reference
-  and gives this method by that name. A base sent by value is not whole in the worker while a
-  subclass its dictionary reaches is rebuilt. Every other bound method keeps loky's form, since
-  a Cython classmethod such as `pd.Timestamp.now` pickles no other way.
+  and gives this method by that name: while the worker rebuilds a subclass that the dictionary
+  of a base sent by value reaches, the base still lacks the attributes that reach it (next item).
+  Every other bound method keeps loky's form, since a Cython classmethod such as
+  `pd.Timestamp.now` pickles no other way.
+- loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
+  `loky.set_loky_pickler`; loky's pickler is process-wide. It is cloudpickle's, except for a
+  class sent by value, in two ways:
+  - A class whose dictionary reaches a subclass also sent by value (an `__init_subclass__`
+    registry) gets its state in two steps (`core._class_state_in_two_steps`): every attribute
+    that reaches no such subclass, then those that do, with its `__init_subclass__` and
+    `__pydantic_init_subclass__`. In one step the worker built those subclasses while the class
+    was empty, and pydantic's metaclass, reading the empty base, failed a middle class's
+    validator for a field the base declares, or a subclass of a subclass that inherits the base's
+    validator. A probe pickler with the same dispatch table finds those attributes: on every
+    submit it pickles once more the dictionary of each class that has subclasses, running the
+    reducers of what it holds a second time.
+  - The worker builds such a class only where it does not hold it yet (`core._make_class_once`).
+    cloudpickle builds a new empty class each time, through the metaclass, and only then returns
+    the class it tracks, and the bases' hooks run on the empty class. A warm worker unpickles each
+    class again with each call, and pickle builds a class a second time when its base's state
+    reaches it, so a registry kept empty classes, and a hook that reads what a subclass's body or
+    class statement sets failed.
+
+  So a registry (a dict or a list, keyed by name, class variable or class keyword, filled by
+  either hook) works with subclasses at any depth, in cold and warm workers. Still failing, as
+  with cloudpickle alone: the first build of a class runs its bases' hooks on the empty class, so
+  a hook that reads the subclass's body or a class keyword fails where the base's dictionary does
+  not reach that subclass (no registry), and a middle class's own `__init_subclass__` that writes
+  the base's registry directly fails.
+
+  Both read cloudpickle internals: the reduce value its private `_dynamic_class_reduce` gives a
+  class, which any other form leaves alone, and its private class tracker
+  `_DYNAMIC_CLASS_TRACKER_BY_ID`, which `core.py` reads at import. `packages/pivot/pyproject.toml`
+  caps cloudpickle below 3.2 for them; check both before widening it. `test_worker_pickling.py`
+  fails on a cloudpickle release that changes either, and its control fails on one that builds
+  such a class by itself.
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker

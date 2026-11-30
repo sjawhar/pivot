@@ -8,20 +8,25 @@ in that dictionary: each classmethod validator, in ``__pydantic_core_schema__``,
 has such a validator runs, from ``pipeline.py`` or a flat ``helpers.py``, as it runs from a
 ``src`` layout, which the worker imports by name, and the worker validates a ``params.yaml``
 override with the class it rebuilt. A library classmethod the stage calls still reaches the
-worker by name.
+worker by name. A base whose registry holds its subclasses, a subclass of a subclass among them,
+reaches the worker whole, with the validators its subclasses inherit (``executor.core.Pickler``).
 """
 
 from __future__ import annotations
 
+import io
+import pickle
+import subprocess
 import sys
 import types
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, override
 
 import cloudpickle
 import pandas as pd
 import pydantic
 import pytest
 
+from pivot import stage_def
 from pivot.executor import core as executor_core
 from tests import helpers
 
@@ -330,9 +335,8 @@ def test_stage_params_a_src_package_builds_in_a_function_run_in_the_worker(
     )
 
 
-# A base whose dictionary holds its own subclass (an `__init_subclass__` registry): the worker
-# rebuilds the subclass on the base's empty skeleton, so the base cannot give the inherited
-# validator yet.
+# A base whose dictionary holds its own subclass (an `__init_subclass__` registry), and whose
+# classmethod validator the subclass inherits: a base sent by value, which the worker rebuilds.
 _SUBCLASS_REGISTRY = """\
 from typing import ClassVar
 
@@ -431,6 +435,285 @@ def test_a_validator_a_base_also_names_runs_in_the_worker(
     )
 
 
+# A base that registers each subclass as it is created, in a class variable. The registry holds a
+# subclass of a subclass, and the class the stage uses inherits a validator for a field the base
+# declares: from a middle class, or from the base itself.
+_REGISTRY_BASE = """\
+from typing import ClassVar
+
+import pydantic
+
+from pivot import StageParams
+
+
+class Base(StageParams):
+    kinds: ClassVar[dict[str, type]] = {}
+    value: int = 1
+"""
+
+_INIT_SUBCLASS = """
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        Base.kinds[cls.__name__] = cls
+"""
+
+_PYDANTIC_INIT_SUBCLASS = """
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: object) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        Base.kinds[cls.__name__] = cls
+"""
+
+# A hook that reads a class variable each subclass's body sets, which an empty class lacks.
+_INIT_SUBCLASS_BY_KIND = """
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        Base.kinds[cls.kind] = cls
+"""
+
+# A hook that takes a keyword of each subclass's class statement, which cloudpickle does not pass.
+_INIT_SUBCLASS_BY_KEYWORD = """
+    def __init_subclass__(cls, kind: str, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        Base.kinds[kind] = cls
+"""
+
+# A registry kept in a list, which only a probe that pickles the list finds holding a subclass.
+_LIST_REGISTRY_BASE = """\
+from typing import ClassVar
+
+import pydantic
+
+from pivot import StageParams
+
+
+class Base(StageParams):
+    kinds: ClassVar[list[type]] = []
+    value: int = 1
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        Base.kinds.append(cls)
+"""
+
+_DOUBLE = """
+    @pydantic.field_validator("value")
+    @classmethod
+    def _double(cls, v: int) -> int:
+        return v * 2
+"""
+
+_MIDDLE_VALIDATOR = f"""
+
+class Middle(Base):
+{_DOUBLE}
+
+class Leaf(Middle):
+    pass
+"""
+
+_MIDDLE_VALIDATOR_BY_KIND = f"""
+
+class Middle(Base):
+    kind: ClassVar[str] = "middle"
+{_DOUBLE}
+
+class Leaf(Middle):
+    kind: ClassVar[str] = "leaf"
+"""
+
+_GRANDCHILD = f"""{_DOUBLE}
+
+class Child(Base):
+    pass
+
+
+class Leaf(Child):
+    pass
+"""
+
+_GRANDCHILD_BY_KEYWORD = f"""{_DOUBLE}
+
+class Child(Base, kind="child"):
+    pass
+
+
+class Leaf(Child, kind="leaf"):
+    pass
+"""
+
+# A class variable that only the executor's reducer for bound methods pickles: pickle finds the
+# Cython function behind it only through its class.
+_CYTHON_CLASSMETHOD = """
+    ordinal: ClassVar[object] = pd.Timestamp.fromordinal
+
+
+class Leaf(Base):
+    pass
+"""
+
+# What a stage writes: its params' value, what each class of the registry makes of 5, and whether
+# the registry holds the class of the stage's params.
+_DESCRIBE = """
+from pivot import Pipeline, stage
+
+
+def _describe(params) -> str:
+    kinds = type(params).kinds
+    named = kinds.items() if isinstance(kinds, dict) else [(kind.__name__, kind) for kind in kinds]
+    validated = ",".join(
+        f"{name}={kind.model_validate({'value': 5}).value}"
+        for name, kind in sorted(named, key=lambda pair: pair[0])
+    )
+    return f"{params.value} [{validated}] {any(kind is type(params) for _, kind in named)}"
+"""
+
+_LEAF_STAGE = (
+    _DESCRIBE
+    + """
+
+@stage
+def compute(params: Leaf) -> str:
+    return _describe(params)
+
+
+with Pipeline("demo") as pipeline:
+    compute(params=Leaf())
+"""
+)
+
+
+@pytest.mark.parametrize(
+    ("files", "written"),
+    [
+        pytest.param(
+            {
+                "kinds.py": _REGISTRY_BASE + _INIT_SUBCLASS + _MIDDLE_VALIDATOR,
+                "pipeline.py": "from kinds import Leaf\n" + _LEAF_STAGE,
+            },
+            "10 [Leaf=10,Middle=10] True",
+            id="middle-validator-in-flat-module",
+        ),
+        pytest.param(
+            {"pipeline.py": _REGISTRY_BASE + _INIT_SUBCLASS + _GRANDCHILD + _LEAF_STAGE},
+            "10 [Child=10,Leaf=10] True",
+            id="grandchild-in-pipeline",
+        ),
+        pytest.param(
+            {
+                "pipeline.py": _REGISTRY_BASE
+                + _PYDANTIC_INIT_SUBCLASS
+                + _MIDDLE_VALIDATOR
+                + _LEAF_STAGE
+            },
+            "10 [Leaf=10,Middle=10] True",
+            id="pydantic-hook-middle-validator",
+        ),
+        pytest.param(
+            {
+                "pipeline.py": _REGISTRY_BASE
+                + _INIT_SUBCLASS_BY_KIND
+                + _MIDDLE_VALIDATOR_BY_KIND
+                + _LEAF_STAGE
+            },
+            "10 [leaf=10,middle=10] True",
+            id="registry-keyed-by-a-subclass-attribute",
+        ),
+        pytest.param(
+            {
+                "pipeline.py": _REGISTRY_BASE
+                + _INIT_SUBCLASS_BY_KEYWORD
+                + _GRANDCHILD_BY_KEYWORD
+                + _LEAF_STAGE
+            },
+            "10 [child=10,leaf=10] True",
+            id="registry-keyed-by-a-class-keyword",
+        ),
+        pytest.param(
+            {"pipeline.py": _LIST_REGISTRY_BASE + _GRANDCHILD + _LEAF_STAGE},
+            "10 [Child=10,Leaf=10] True",
+            id="registry-in-a-list",
+        ),
+        pytest.param(
+            {
+                "pipeline.py": "import pandas as pd\n"
+                + _REGISTRY_BASE
+                + _INIT_SUBCLASS
+                + _CYTHON_CLASSMETHOD
+                + _LEAF_STAGE
+            },
+            "5 [Leaf=5] True",
+            id="registry-base-holding-a-cython-classmethod",
+        ),
+        pytest.param(
+            {"pipeline.py": _REGISTRY_BASE + _MIDDLE_VALIDATOR + _LEAF_STAGE},
+            "10 [] False",
+            id="control-middle-validator-without-a-registry",
+        ),
+    ],
+)
+def test_a_registry_base_sent_by_value_runs_in_the_worker(
+    tmp_path: pathlib.Path, files: dict[str, str], written: str
+) -> None:
+    """A base sent by value whose registry holds its subclasses, a subclass of a subclass among
+    them, reaches the worker whole: the worker validates a ``params.yaml`` override with the
+    validator the stage's class inherits, and its registry holds the classes the coordinator's
+    does, with their validators."""
+    root, home = helpers.git_project(tmp_path)
+    for rel_path, text in files.items():
+        (root / rel_path).write_text(text)
+    (root / "params.yaml").write_text("demo/compute:\n  value: 5\n")
+
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+
+    assert (root / "data" / "demo" / "compute.txt").read_text() == written, (
+        "the worker should validate the override and keep the registry"
+    )
+
+
+_TWO_STAGES = (
+    _DESCRIBE
+    + """
+
+@stage
+def compute(params: Leaf) -> str:
+    return _describe(params)
+
+
+@stage
+def again(params: Middle) -> str:
+    return _describe(params)
+
+
+with Pipeline("demo") as pipeline:
+    compute(params=Leaf())
+    again(params=Middle())
+"""
+)
+
+
+def test_a_warm_worker_unpickles_a_registry_base_again(tmp_path: pathlib.Path) -> None:
+    """One worker runs both stages, so it unpickles the classes a second time: its registry still
+    holds the classes the stages use, and the hook, which reads a class variable each subclass's
+    body sets, runs on no class the worker builds and throws away."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(
+        _REGISTRY_BASE + _INIT_SUBCLASS_BY_KIND + _MIDDLE_VALIDATOR_BY_KIND + _TWO_STAGES
+    )
+    (root / "params.yaml").write_text("demo/compute:\n  value: 5\ndemo/again:\n  value: 5\n")
+    helpers.ok(helpers.run_pivot(root, home, "config", "set", "core.max_workers", "1"))
+
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+
+    written = {
+        name: (root / "data" / "demo" / f"{name}.txt").read_text() for name in ("compute", "again")
+    }
+    assert written == {
+        "compute": "10 [leaf=10,middle=10] True",
+        "again": "10 [leaf=10,middle=10] True",
+    }, "each stage should get the registry the coordinator built"
+
+
 # Classes `executor.core._sent_by_value` judges, each made as a stage's code could make it.
 class _ModuleLevel:
     pass
@@ -501,3 +784,108 @@ def test_sent_by_value_agrees_with_cloudpickle_for_a_registered_module(
         assert executor_core._sent_by_value(cls), "the reducer should agree"
     finally:
         cloudpickle.unregister_pickle_by_value(module)
+
+
+def test_the_pickler_leaves_a_subclass_the_pickle_never_reaches_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A subclass that nothing pickled reaches is not looked up in its module, whose
+    ``__getattr__`` raises for it, as cloudpickle alone does not look it up."""
+    module = types.ModuleType("wp_lazy")
+    source = """\
+def __getattr__(name):
+    raise ImportError(f"lazy attribute {name} is not available")
+
+
+class Base:
+    pass
+"""
+    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
+    monkeypatch.setitem(sys.modules, "wp_lazy", module)
+    cloudpickle.register_pickle_by_value(module)
+    buffer = io.BytesIO()
+    try:
+        unreached = type("Unreached", (module.Base,), {"__module__": "wp_lazy"})
+        assert type.__subclasses__(module.Base) == [unreached], "the probe should have one to skip"
+        executor_core.Pickler(buffer).dump(module.Base)
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+    assert buffer.getvalue(), "the base should pickle"
+
+
+def _helper_registry_with_a_grandchild() -> type:
+    """A base built at run time, so cloudpickle sends it by value, whose registry holds a subclass
+    of a subclass that inherits the base's validator; the subclass of the subclass. The validator
+    reads the base by name, so the worker builds the subclasses with it only where the probe stops
+    at the base, which the stream holds before the base's state."""
+
+    class Base(stage_def.StageParams):
+        kinds: ClassVar[dict[str, type]] = {}
+        value: int = 1
+
+        @override
+        def __init_subclass__(cls) -> None:
+            super().__init_subclass__()
+            Base.kinds[cls.__name__] = cls
+
+        @pydantic.field_validator("value")
+        @classmethod
+        def _double(cls, v: int) -> int:
+            return v * len(Base.kinds)
+
+    class Child(Base):
+        pass
+
+    class Leaf(Child):
+        pass
+
+    return Leaf
+
+
+def _load_in_a_fresh_interpreter(pickler: type[pickle.Pickler]) -> tuple[int, str, str]:
+    """Pickle the subclass of the subclass twice with ``pickler``, as two calls, and load both in a
+    fresh interpreter, which cannot import the classes, as a warm worker loads its calls. For each
+    load, print what its validator makes of 5, its base's registry, and whether the registry holds
+    the class loaded: the exit code, the output and the error output."""
+    buffer = io.BytesIO()
+    leaf = _helper_registry_with_a_grandchild()
+    for _ in range(2):
+        pickler(buffer, protocol=pickle.HIGHEST_PROTOCOL).dump(leaf)
+    load = (
+        "import pickle, sys\n"
+        "for _ in range(2):\n"
+        "    Leaf = pickle.load(sys.stdin.buffer)\n"
+        "    validated = Leaf.model_validate({'value': 5}).value\n"
+        "    print(validated, sorted(Leaf.kinds), Leaf.kinds['Leaf'] is Leaf)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", load],
+        input=buffer.getvalue(),
+        capture_output=True,
+        check=False,
+        cwd="/",
+        timeout=60,
+    )
+    return done.returncode, done.stdout.decode(), done.stderr.decode()
+
+
+def test_the_pickler_sends_a_registry_of_subclasses_of_subclasses_whole() -> None:
+    """The Pivot pickler reads the reduce value cloudpickle's pickler gives a class it sends by
+    value, and the class tracker cloudpickle keeps in each process, so a cloudpickle release that
+    changes either fails here."""
+    returncode, out, err = _load_in_a_fresh_interpreter(executor_core.Pickler)
+
+    assert returncode == 0, err
+    assert out == "10 ['Child', 'Leaf'] True\n" * 2, (
+        "each load should get the validator and a registry of the classes loaded"
+    )
+
+
+def test_cloudpickle_alone_cannot_send_a_registry_of_subclasses_of_subclasses() -> None:
+    """The control: from cloudpickle's own pickle the fresh interpreter cannot build the class, and
+    pydantic says why. A cloudpickle release that builds it fails here, and the Pivot pickler's
+    split may then go; so does a pydantic release that words the error otherwise."""
+    returncode, out, err = _load_in_a_fresh_interpreter(cloudpickle.Pickler)
+
+    assert returncode != 0, out
+    assert "_double not found" in err, err
