@@ -691,3 +691,43 @@ def test_state_db_prune_run_cache_keeps_a_row_filed_again_before_its_delete(
 
         assert deleted == 0
         assert db.lookup_run_cache("stage", "hash") == filed_again
+
+
+def _helper_delete_first(
+    write_transaction: Callable[..., contextlib.AbstractContextManager[lmdb.Transaction]],
+    key: bytes,
+    *args: object,
+    **kwargs: object,
+) -> contextlib.AbstractContextManager[lmdb.Transaction]:
+    """The state database's write transaction, opened after another writer deletes ``key`` in a
+    transaction of its own (as `pivot commit` or a run does through
+    ``DeferredWrites.run_cache_delete_input_hashes``), between a prune's read of the rows it drops
+    and its delete."""
+    with write_transaction() as txn:
+        txn.delete(key)
+    return write_transaction(*args, **kwargs)
+
+
+def test_state_db_prune_run_cache_counts_no_row_another_writer_deleted_first(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row the prune drops that another writer deletes between the prune's read and its delete
+    is gone, and the prune, which deleted nothing, counts nothing."""
+    with state.StateDB(tmp_path) as db:
+        _seed_run_cache(
+            db, "stage", "hash", run_history.RunCacheEntry(run_id=_AGED_RUNS[0], output_hashes=[])
+        )
+        monkeypatch.setattr(
+            db,
+            "_write_transaction",
+            functools.partial(
+                _helper_delete_first,
+                db._write_transaction,
+                state._RUNCACHE_PREFIX + b"stage:hash",
+            ),
+        )
+
+        deleted = db.prune_run_cache(frozenset(_AGED_RUNS[1:]))
+
+        assert deleted == 0
+        assert db.lookup_run_cache("stage", "hash") is None

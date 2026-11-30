@@ -911,11 +911,11 @@ def _pvt_keys(
 
     A ``.pvt`` this pivot cannot fully interpret refuses the collection
     (``_UninterpretableRecordError``, naming it): YAML that does not parse (a git merge's
-    conflict markers), a key or field it does not read, or a hash that is not a cache key. Since
-    #523 a directory's ``.pvt`` names its files only through its listing, so no reading of the
-    text alone can say which objects such a ``.pvt`` keeps.
+    conflict markers), a key or field it does not read, or a hash that is not a cache key. A
+    directory's ``.pvt`` names its files only through its listing, so no reading of the text
+    alone can say which objects such a ``.pvt`` keeps.
 
-    A ``.pvt`` a stage wrote into its own directory output (#540, ``stage_member``) is that
+    A ``.pvt`` a stage wrote into its own directory output (``stage_member``) is that
     stage's data, not a record: nothing restores from it. One that parses keeps its keys, but a
     listing it lacks does not refuse; one that does not parse names nothing. Every other ``.pvt``
     is a tracked file's record.
@@ -1097,7 +1097,7 @@ def _run_cache_keys(
 def _scope_state_dirs(scope: ProjectScope) -> tuple[pathlib.Path, ...]:
     """Every state layout this project can use to name cache objects.
 
-    #503 keeps a 0.5.2 project's old `.pivot` records readable after it configures another
+    A 0.5.2 project's old `.pivot` records stay readable after it configures another
     state directory. A collection must read both: the newer configuration does not prove that
     the legacy directory names nothing.
     """
@@ -1333,7 +1333,7 @@ def _walk_project(
                     try:
                         key = cache.get_symlink_cache_key(path, object_root)
                     except exceptions.UnreadableLinkError:
-                        # #519 cannot classify the link as a cache object. It may name a live
+                        # The link cannot be classified as a cache object. It may name a live
                         # object, so preserve every object and name this link in the warning.
                         outward.append(path)
                         continue
@@ -1381,7 +1381,7 @@ def _link_target(
     the cache (listed object by object, never walked), with the key of the whole-directory tree
     it links to when it is one.
 
-    ``project.real_location_outside`` is the containment rule (#533); a link it cannot
+    ``project.real_location_outside`` is the containment rule; a link it cannot
     resolve counts as outside, because where it leads is unknown. Only a link into
     ``<cache>/files`` or ``<cache>/trees`` is the cache's own: the cache root can be a broad
     scratch directory that also holds a user's data (``PIVOT_CACHE_DIR=/scratch``), and records
@@ -1427,7 +1427,7 @@ def collect_roots(
 
     ``prune_state_dir`` and ``valid_run_ids`` (the run IDs a run-history prune keeps, None when
     it drops no row) restrict that project's run-cache rows to the ones the prune keeps, so the
-    plan reflects the confirmed run's prune (B3/B4).
+    plan reflects the confirmed run's prune.
 
     Raises:
         ProjectUnreadableError: a project in scope cannot be read, so what it names is

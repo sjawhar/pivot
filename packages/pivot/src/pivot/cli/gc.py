@@ -263,7 +263,7 @@ def gc_cmd(
                     _confirm(plan, object_root, assume_yes=assume_yes)
                 # Confirmed. Everything a deletion depends on is read here, under the exclusive
                 # naming lock, so nothing a run named while the plan was built or the prompt
-                # waited can be missed (P7): the register, every record, and, after the prune,
+                # waited can be missed: the register, every record, and, after the prune,
                 # the run-cache rows that remain. The plan read before the lock only limits
                 # which objects are candidates; it never licenses a deletion on its own.
                 with gc.naming_exclusive(snapshot):
