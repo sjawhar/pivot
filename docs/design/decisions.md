@@ -58,8 +58,9 @@ only by the maintainer's decision, and the pull request that changes a rule says
   walk is deleted once the pipelines that use these forms pass those values as scalars,
   containers or nested models in `StageParams` fields. No change widens what fingerprinting
   accepts.
-- Pivot also walks a loader's configuration (the fields of a loader named in an input or output
-  annotation, and a loader that one holds), against the cheap-checks rule
+- Pivot also walks a loader's configuration (the fields of every loader a stage reads or writes
+  through, whether an annotation names it or `pipeline.input(..., format=...)` passes it, and of
+  a loader that one holds), against the cheap-checks rule
   ([Writing custom loaders](../concepts/loaders.md#writing-custom-loaders)). The configuration
   rule does not cover it.
 - A soundness risk (a change could go undetected) is an error; a noise risk (only spurious
