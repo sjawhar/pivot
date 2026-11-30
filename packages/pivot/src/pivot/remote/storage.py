@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import logging
 import os
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, TypedDict, cast
 
 from pivot import config, exceptions
 from pivot.remote import batch, keys, protocol
@@ -526,10 +526,14 @@ class S3Remote:
             _CREATE_REFUSALS,
         )
 
-    async def _read_row(self, stage_name: str, run_key: str) -> protocol.RowVersion | None:
+    async def get_run_cache_entry(
+        self, stage_name: str, run_key: str
+    ) -> protocol.RowVersion | None:
         """The row's bytes and the ETag S3 returned with them, from one ``get_object``; None on
         404 (no row). A row whose ``ContentLength`` is over ``protocol.MAX_ROW_BYTES`` is refused
-        (``protocol.row_too_large``) before its body is read. Any other failure raises
+        (``protocol.row_too_large``) before its body is read; an answer that names no length (an
+        S3-compatible store sending it chunked) is read up to one byte past that size, and
+        refused when that byte comes, by the bytes that came. Any other failure raises
         ``_row_error``'s error; one of the body stream that botocore does not wrap (aiohttp's,
         an OS error, a timeout) raises ``_row_stream_error``'s."""
         import aiohttp
@@ -542,10 +546,18 @@ class S3Remote:
                 response = await s3.get_object(Bucket=self._bucket, Key=key)
                 stream = response["Body"]
                 try:
-                    size = response["ContentLength"]
-                    if size > protocol.MAX_ROW_BYTES:
+                    # The stubs call it required; a store sending the row chunked names none
+                    size = cast("int | None", response.get("ContentLength"))
+                    if size is not None and size > protocol.MAX_ROW_BYTES:
                         raise protocol.row_too_large(location, size)
-                    body = await stream.read()
+                    chunks = list[bytes]()
+                    received = 0
+                    # Each read returns at most the bytes asked, and maybe fewer
+                    while chunk := await stream.read(protocol.MAX_ROW_BYTES + 1 - received):
+                        received += len(chunk)
+                        if received > protocol.MAX_ROW_BYTES:
+                            raise protocol.row_too_large(location, received)
+                        chunks.append(chunk)
                 finally:
                     with contextlib.suppress(Exception):
                         stream.close()  # pyright: ignore[reportUnknownMemberType]
@@ -557,19 +569,12 @@ class S3Remote:
             raise _row_error(e, "read", location) from e
         except (aiohttp.ClientError, OSError, TimeoutError) as e:
             raise _row_stream_error(e, location) from e
-        return protocol.RowVersion(body, response["ETag"])
-
-    async def get_run_cache_entry(
-        self, stage_name: str, run_key: str
-    ) -> protocol.RowVersion | None:
-        """The row's bytes and the ETag S3 returned with them, from one ``get_object``
-        (``_read_row``, which says what it refuses and raises)."""
-        return await self._read_row(stage_name, run_key)
+        return protocol.RowVersion(b"".join(chunks), response["ETag"])
 
     async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
-        """The row's bytes, from the same one ``get_object`` (``_read_row``): S3 returns the
-        ETag with the bytes, so a read without the version costs no request less."""
-        row = await self._read_row(stage_name, run_key)
+        """The row's bytes, from the same one ``get_object`` (``get_run_cache_entry``): S3
+        returns the ETag with the bytes, so a read without the version costs no request less."""
+        row = await self.get_run_cache_entry(stage_name, run_key)
         return None if row is None else row.body
 
     async def replace_run_cache_entry(

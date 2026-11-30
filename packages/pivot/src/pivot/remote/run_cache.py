@@ -45,10 +45,11 @@ class RemoteRef(NamedTuple):
 
 
 class RowHit(NamedTuple):
-    """A row that can restore its stage: the row as the remote holds it, and every object it
-    names (each output, each directory's listing and its members, each object its run read),
-    sorted, each of which the remote holds."""
+    """A row that can restore its stage: the stage's 64-hex run key it was read at, the row as
+    the remote holds it, and every object it names (each output, each directory's listing and
+    its members, each object its run read), sorted, each of which the remote holds."""
 
+    run_key: str
     entry: run_history.RunCacheEntry
     objects: list[str]
 
@@ -198,20 +199,16 @@ async def _held(
 
 
 async def _download_batch(
-    remote: protocol.RemoteStorage,
-    hashes: list[str],
-    files_dir: pathlib.Path,
-    downloaded: list[str],
-    jobs: int,
+    remote: protocol.RemoteStorage, hashes: list[str], files_dir: pathlib.Path, jobs: int
 ) -> list[types.TransferResult] | exceptions.RemoteError:
     """Download each of ``hashes`` from ``remote`` into the object root ``files_dir``, ``jobs`` at
-    once, appending each one downloaded to ``downloaded``. Each download checks its bytes
-    against the hash before it publishes them (``readonly``, ``keys.atomic_download``). Returns
-    the downloads that failed (none when every one was downloaded), or the request's error."""
+    once. Each download checks its bytes against the hash before it publishes them
+    (``readonly``, ``keys.atomic_download``). Returns each download's result (none for no
+    hashes), or the request's error."""
     if not hashes:
         return []
     try:
-        results = await remote.download_batch(
+        return await remote.download_batch(
             [
                 (content_hash, cache.get_cache_path(files_dir, content_hash))
                 for content_hash in hashes
@@ -221,8 +218,6 @@ async def _download_batch(
         )
     except exceptions.RemoteError as e:
         return e
-    downloaded.extend(result["hash"] for result in results if result["success"])
-    return [result for result in results if not result["success"]]
 
 
 async def _download(
@@ -234,9 +229,11 @@ async def _download(
     """Download each of ``hashes`` from ``remote`` into the object root ``files_dir``
     (``_download_batch``), appending each one downloaded to ``downloaded``. None when every one
     was downloaded; else the miss."""
-    failed = await _download_batch(remote, hashes, files_dir, downloaded, batch.DEFAULT_CONCURRENCY)
-    if isinstance(failed, exceptions.RemoteError):
-        return _request_miss(failed)
+    results = await _download_batch(remote, hashes, files_dir, batch.DEFAULT_CONCURRENCY)
+    if isinstance(results, exceptions.RemoteError):
+        return _request_miss(results)
+    downloaded.extend(result["hash"] for result in results if result["success"])
+    failed = [result for result in results if not result["success"]]
     if not failed:
         return None
     # No connection could be made for one of them: the remote is unreachable, whatever the others
@@ -352,7 +349,7 @@ async def fetch_row(
     )
     if miss is not None:
         return miss, downloaded
-    return RowHit(entry, sorted(named)), downloaded
+    return RowHit(run_key, entry, sorted(named)), downloaded
 
 
 async def lookup_row(
@@ -395,7 +392,7 @@ async def lookup_row(
     held = await _held(remote, sorted(named.difference(listing_hashes)), cache_dir)
     if isinstance(held, RowMiss):
         return held
-    return RowHit(entry, sorted(named))
+    return RowHit(run_key, entry, sorted(named))
 
 
 async def fetch_hit(
@@ -475,8 +472,9 @@ class RowPush(NamedTuple):
 
 class StageRow(NamedTuple):
     """What a push of one stage sends, read from its lock (``stage_row``): its 64-hex run key,
-    rebuilt from the lock; its local row at that key, or None when it has none to push, and then
-    why (``cause``, empty otherwise); and its objects (``stage_objects``)."""
+    rebuilt from the lock (empty when the lock records no hash of a dependency the stage
+    declares); its local row at that key, or None when it has none to push, and then why
+    (``cause``, empty otherwise); and its objects (``stage_objects``)."""
 
     run_key: str
     entry: run_history.RunCacheEntry | None
@@ -728,16 +726,16 @@ async def _repair(  # noqa: PLR0913 - the row, the stores, and what the push alr
     )
     if isinstance(lost, str):
         return lost
-    failed = await _download_batch(
+    results = await _download_batch(
         remote,
         [content_hash for content_hash in listing_hashes if content_hash not in lost],
         cache_dir,
-        [],
         jobs,
     )
-    if isinstance(failed, exceptions.RemoteError):
-        why = exceptions.describe_error(failed)
+    if isinstance(results, exceptions.RemoteError):
+        why = exceptions.describe_error(results)
         return _one_line(f"the row's directory listings could not be downloaded: {why}")
+    failed = [result for result in results if not result["success"]]
     if failed:
         first = failed[0]
         error = first["error"] if "error" in first else "the download failed"
@@ -789,7 +787,8 @@ async def push_row(
     of ``objects`` (``stage_objects``), confirmed by the remote itself (``bulk_exists``, never
     the ``remote:`` index) and uploaded from the cache at ``cache_dir`` (the object root) when it
     lacks one; then, once the remote holds them all, ``entry`` as a create-only row (None: the
-    stage has no row, ``no_row``). ``jobs`` bounds the requests at once.
+    stage has no row, ``no_row``, and ``run_key`` is not read). ``jobs`` bounds the requests at
+    once.
 
     A row already at the key is read with its version. The same bytes are ``already`` there
     (``repaired`` when this push sent objects they name). Other bytes have each object they name
@@ -802,13 +801,14 @@ async def push_row(
     fails, or an object in neither the cache nor the remote fails the push (``failed``), naming
     the row or the object and why."""
     sent = set[str]()
-    url = row_url(remote.url, stage_name, run_key)
     confirmed = set(objects)
     failure = await _send_stage_objects(remote, cache_dir, sorted(confirmed), jobs, sent)
     if failure is not None:
         return RowPush("failed", len(sent), failure)
     if entry is None:
+        # A stage with no row may have no run key either (``stage_row``): no URL is built for it
         return RowPush("no_row", len(sent), "")
+    url = row_url(remote.url, stage_name, run_key)
     body = run_history.serialize_to_bytes(entry)
     try:
         if await remote.put_run_cache_entry(stage_name, run_key, body):

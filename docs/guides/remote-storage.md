@@ -208,10 +208,11 @@ Pipeline Status
 `would skip (remote run cache)` for it. `pivot pull --remote-run-cache` fetches the row of each
 stage pulled that has no lock, with the objects it names, and files it in the local run cache;
 it writes no lock and checks out nothing for that stage, and the next `pivot repro` restores it
-with no run:
+with no run. With no targets, the file transfer before the rows fetches only what the clone
+references, nothing of a stage with no lock, so here the objects come with the rows:
 
 ```
-Fetched from 'origin': 2 transferred, 0 skipped, 0 failed
+Fetched from 'origin': 0 transferred, 0 skipped, 0 failed
 Run-cache rows from 'origin': 2 fetched, 0 without a row
   p/first: row fetched; pivot repro restores it with no run
   p/second: row fetched; pivot repro restores it with no run
@@ -243,10 +244,11 @@ its first 16 characters.
   of three attempts fails the push, naming the row.
 - A stage pushed with no row to send, for example no local row at its lock's run key, a local
   row there that names other outputs or reads than the lock (the push confirms only the lock's
-  objects), or a metric output, counts as `without a row`. A request for the row that fails, or
-  an object in neither the local cache nor the remote, fails the push (exit 1), naming the stage
-  and why. A row this Pivot cannot read, a row over 16 MiB among them, is left and counted
-  `unreadable` (see below).
+  objects), a lock that records no hash of a dependency added since the stage last ran, or a
+  metric output, counts as `without a row`. A request for the row that fails, or an object in
+  neither the local cache nor the remote, fails the push (exit 1), naming the stage and why. A
+  row this Pivot cannot read, a row over 16 MiB among them, is left and counted `unreadable`
+  (see below).
 - `pivot push --remote-run-cache` and `pivot repro --push` push several stages at once and share
   `remote.jobs` between them: about its square root of stages at once, each with as many
   requests at once, so the requests in flight stay within `remote.jobs`.

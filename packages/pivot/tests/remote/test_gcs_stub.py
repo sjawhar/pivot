@@ -845,6 +845,46 @@ async def test_download_whose_body_keeps_breaking_off_fails_only_that_object(
     assert error.startswith(f"GCS read error for gs://{_BUCKET}/p/files/ab/cdef1234567890: "), error
 
 
+async def test_a_connection_reset_fails_one_download_and_makes_a_row_read_unreachable(
+    google: _Google, tmp_path: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """The connection drops as each read's request is sent (aiohttp's
+    ``ClientConnectionResetError``, an OS ``ConnectionError`` too), after remote.retries
+    retries. An object download is that object's failed transfer, as before the shared run
+    cache: the result does not say the remote could not be reached, so get keeps using it. A row
+    read, the bytes alone or with their generation, raises ``RemoteUnreachableError``, which a
+    restore, a walk and a pull read as an unreachable remote, as on S3, whose client reports a
+    reset as a ``ConnectionError``."""
+    reset = aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+    for read_call in ("download_metadata", "download_stream"):
+        mocker.patch.object(
+            gcloud_storage_impl.Storage, read_call, new=mocker.AsyncMock(side_effect=reset)
+        )
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    results = await remote.download_batch([(_HASH, tmp_path / "dest")], readonly=True)
+    with pytest.raises(exceptions.RemoteError) as body_read:
+        await remote.get_run_cache_body("train", _RUN_KEY)
+    with pytest.raises(exceptions.RemoteError) as versioned_read:
+        await remote.get_run_cache_entry("train", _RUN_KEY)
+
+    object_location = f"gs://{_BUCKET}/p/files/ab/cdef1234567890"
+    assert results == [
+        {
+            "hash": _HASH,
+            "success": False,
+            "error": f"GCS read error for {object_location}: ClientConnectionResetError",
+        }
+    ]
+    unreachable = (
+        f"Cannot reach Google Cloud Storage to read {_ROW_LOCATION}: ClientConnectionResetError. "
+        + "Check network connectivity."
+    )
+    for read in (body_read.value, versioned_read.value):
+        assert type(read) is exceptions.RemoteUnreachableError
+        assert str(read) == unreachable
+
+
 async def test_download_from_a_host_that_refuses_connections_is_unreachable(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
 ) -> None:

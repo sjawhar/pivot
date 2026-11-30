@@ -2805,6 +2805,55 @@ def test_a_stage_without_a_row_pushes_its_objects_and_no_row(
     assert _row_names(remote) == []
 
 
+# _ONE_PIPELINE's stage, given a second input after the run that wrote its lock
+_ADDED_DEPENDENCY_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def first(text: str, extra: str) -> str:
+    return text.upper()
+
+
+with Pipeline("p") as pipeline:
+    first(pipeline.input("in.txt", t=str), pipeline.input("extra.txt", t=str))
+"""
+
+
+def test_a_lock_without_a_declared_dependency_pushes_its_objects_and_no_row(
+    remote: _Remote,
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+) -> None:
+    """A dependency was added to the stage after the run that wrote its lock, and the push comes
+    before a rerun: the lock records no hash of that dependency, so no run key can be rebuilt
+    from it. `pivot push --remote-run-cache` sends the stage's objects and no row, naming the
+    cause, and exits 0; its dry run, before it, would push no row either."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        raw = root / "data" / "raw"
+        raw.mkdir(parents=True)
+        (raw / "in.txt").write_text("hello\n")
+        (root / "pipeline.py").write_text(_ONE_PIPELINE)
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump({"remotes": {_REMOTE: remote.url}})
+        )
+        _ok(runner.invoke(cli.cli, ["repro"]))
+        (root / "pipeline.py").write_text(_ADDED_DEPENDENCY_PIPELINE)
+        (raw / "extra.txt").write_text("more\n")
+        dry_run = _ok(runner.invoke(cli.cli, ["push", "--remote-run-cache", "--dry-run"]))
+        pushes = mocker.spy(run_cache, "push_stage")
+        result = _ok(runner.invoke(cli.cli, ["push", "--remote-run-cache"]))
+        objects = _cached_outputs(root, "p/first")
+
+    assert dry_run.stdout.splitlines()[-1] == f"Would push no run-cache rows to '{_REMOTE}'"
+    why = "its lock records no hash of the dependency extra.txt"
+    assert pushes.spy_return_list == [run_cache.RowPush("no_row", 0, why)]
+    assert result.stdout.splitlines()[-1] == shared.rows_line(_REMOTE, no_row=1)
+    assert _on_remote(remote, objects) == objects
+    assert _row_names(remote) == []
+
+
 _KEYED_PIPELINE = """\
 from typing import Annotated
 

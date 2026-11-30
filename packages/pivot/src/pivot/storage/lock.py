@@ -875,8 +875,8 @@ def _convert_old(data: object) -> _ConvertedLock | None:
     return _ConvertedLock(_shaped(document), output_listings, listing_bytes, inline, legacy_hashes)
 
 
-class LockCheck(NamedTuple):
-    """What ``check_lock`` found of a parsed lock document."""
+class _LockCheck(NamedTuple):
+    """What ``_check_lock`` found of a parsed lock document."""
 
     document: object  # the document, converted to this format when an older pivot wrote it
     converted: _ConvertedLock | None  # that conversion; None for none
@@ -884,7 +884,7 @@ class LockCheck(NamedTuple):
     error: str | UnsafeLockPath | None  # why this pivot reads it as missing; None: it reads it
 
 
-def check_lock(data: object) -> LockCheck:
+def _check_lock(data: object) -> _LockCheck:
     """Whether this pivot reads the parsed lock ``data``, the rule of ``StageLock.read``: a lock
     an older pivot wrote is converted first (``_convert_old``), then the document must pass
     ``lock_data_error``; one whose ``schema_version`` is above this pivot's is a newer pivot's,
@@ -893,14 +893,14 @@ def check_lock(data: object) -> LockCheck:
     converted = _convert_old(data) if version is not None and version < SCHEMA_VERSION else None
     document = data if converted is None else converted.document
     newer = version is not None and version > SCHEMA_VERSION
-    return LockCheck(document, converted, newer, lock_data_error(document))
+    return _LockCheck(document, converted, newer, lock_data_error(document))
 
 
 def unread_reason(data: object) -> str | None:
-    """Why this pivot reads the parsed lock ``data`` as missing (``check_lock``), as a message
+    """Why this pivot reads the parsed lock ``data`` as missing (``_check_lock``), as a message
     says it after the lock's path: it ``was written by a newer pivot``, or it ``is not a lock
     this pivot reads: <the field lock_data_error names>``. None when this pivot reads it."""
-    checked = check_lock(data)
+    checked = _check_lock(data)
     if checked.error is None:
         return None
     if checked.newer:
@@ -1253,7 +1253,7 @@ class StageLock:
         data = self._load()
         if data is None:
             return None
-        checked = check_lock(data)
+        checked = _check_lock(data)
         error = checked.error
         if error is not None:
             if checked.newer:

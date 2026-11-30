@@ -329,17 +329,15 @@ def _not_fetched(stage: str, explanation: StageExplanation) -> str:
     return f"  {stage}: {display.escape_control(reason, keep_newlines=True)}"
 
 
-def _each_row(unlocked: _Unlocked, take: Callable[[str, str, run_cache.RowHit], str]) -> list[str]:
+def _each_row(unlocked: _Unlocked, take: Callable[[str, run_cache.RowHit], str]) -> list[str]:
     """One line per stage of ``unlocked``, in its order: for each the walk resolves from the
-    remote's row, ``take``'s line for its name, its 64-hex run key and the row as the walk read
-    it (``WalkResult.run_keys``, ``WalkResult.hits``); for any other, why no row is fetched
-    (``_not_fetched``)."""
+    remote's row, ``take``'s line for its name and the row as the walk read it, at its run key
+    (``WalkResult.hits``); for any other, why no row is fetched (``_not_fetched``)."""
     lines = list[str]()
     for stage in unlocked.stages:
         explanation = unlocked.explained[stage]
         if types.is_remote_hit(explanation):
-            walked = unlocked.walked
-            lines.append(take(stage, walked.run_keys[stage], walked.hits[stage]))
+            lines.append(take(stage, unlocked.walked.hits[stage]))
         else:
             lines.append(_not_fetched(stage, explanation))
     return lines
@@ -378,7 +376,7 @@ def _pull_rows(  # noqa: PLR0913 - the targets, the remote as both sides name it
 
     with state.StateDB(state_dir) as project_db:
 
-        def take(stage: str, run_key: str, hit: run_cache.RowHit) -> str:
+        def take(stage: str, hit: run_cache.RowHit) -> str:
             miss, downloaded = asyncio.run(run_cache.fetch_hit(remote_storage, hit, files_dir))
             project_db.remote_hashes_add(remote.name, downloaded)
             if miss is not None:
@@ -390,7 +388,7 @@ def _pull_rows(  # noqa: PLR0913 - the targets, the remote as both sides name it
                     stage,
                     [types.identity_key(out.identity) for out in info["outs"]],
                     types.DeferredWrites(
-                        run_cache_input_hash=run_history.local_run_cache_key(run_key),
+                        run_cache_input_hash=run_history.local_run_cache_key(hit.run_key),
                         run_cache_entry=run_history.as_remote_row(hit.entry),
                     ),
                 )
@@ -418,7 +416,7 @@ def _pull_rows_dry_run(
     files_dir = cache_dir / "files"
     shown = display.escape_control(remote.name)
 
-    def take(stage: str, _run_key: str, hit: run_cache.RowHit) -> str:
+    def take(stage: str, hit: run_cache.RowHit) -> str:
         lacking = run_cache.uncached(files_dir, hit.objects)
         return f"Would fetch the run-cache row of {stage} from '{shown}' ({len(lacking)} objects)"
 

@@ -3421,8 +3421,7 @@ class RowRestore(NamedTuple):
     lock_data: LockData  # the lock a restore writes (``restored_lock_data``)
     outputs_restored: bool  # whether the restore wrote workspace bytes
     file_hash_entries: list[FileHashEntry]  # of each file the restore read or wrote
-    run_key: str  # the stage's 64-hex run key, whose first 16 characters are the local key
-    hit: run_cache.RowHit | None  # the remote's row as read, with every object it names; or None
+    hit: run_cache.RowHit | None  # the remote's row as read, with its run key and objects; or None
 
 
 def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how each side reads, restores and commits
@@ -3559,7 +3558,6 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
                 ),
                 outputs_restored=skipped["outputs_restored"],
                 file_hash_entries=skipped["file_hash_entries"],
-                run_key=run_key,
                 hit=hit,
             )
         )

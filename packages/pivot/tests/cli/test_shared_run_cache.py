@@ -1887,9 +1887,11 @@ def test_without_the_option_pull_reads_no_row(
 def test_untargeted_pull_files_the_rows_of_every_stage_without_a_lock(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
-    """D8: `pivot pull --remote-run-cache` with no targets fetches every object of the remote, as
-    today, then walks every stage: each, with no lock, has its row filed; the row line counts
-    them. `pivot repro` then restores the chain from those rows with no run."""
+    """D8: `pivot pull --remote-run-cache` with no targets fetches what `pivot pull` with no
+    targets fetches (since #574, only the objects the clone references: none here, as clone B has
+    no lock and no ``.pvt`` file), then walks every stage: each, with no lock, has its row filed
+    and the objects it names downloaded; the row line counts them. `pivot repro` then restores
+    the chain from those rows with no run."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     _pushed(made, bucket)
@@ -1898,11 +1900,14 @@ def test_untargeted_pull_files_the_rows_of_every_stage_without_a_lock(
 
     helpers.ok(pulled)
     assert pulled.stdout.splitlines() == [
-        "Fetched from 'origin': 3 transferred, 0 skipped, 0 failed",
+        "Fetched from 'origin': 0 transferred, 0 skipped, 0 failed",
         _row_counts(3, 0),
         *(_fetched_note(stage) for stage in _CHAIN),
     ]
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, _CHAIN)
+    assert _cache_objects(made.b) == set[str]().union(
+        *(_output_hashes(made.a, stage) for stage in _CHAIN)
+    )
 
     restored = _repro(made.b, made, bucket.remote)
 

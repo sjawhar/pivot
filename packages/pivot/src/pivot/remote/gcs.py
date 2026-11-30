@@ -92,15 +92,26 @@ def _cannot_connect(exc: BaseException) -> bool:
     return isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError))
 
 
+def _unreachable(
+    exc: BaseException, action: str, location: str
+) -> exceptions.RemoteUnreachableError:
+    """The error of a GCS request to ``action`` (read/list/write) ``location`` that no connection
+    could serve, worded by ``exc``: every request to the server would fail the same way."""
+    return exceptions.RemoteUnreachableError(
+        f"Cannot reach Google Cloud Storage to {action} {location}: {_describe(exc)}. "
+        + "Check network connectivity."
+    )
+
+
 def _remote_error(
     exc: aiohttp.ClientError | TimeoutError | OSError | ValueError, action: str, location: str
 ) -> exceptions.RemoteConnectionError:
     """An actionable error for a failed GCS request to ``action`` (read/list/write) ``location``.
 
-    ``RemoteUnreachableError`` when no connection could be made (``_cannot_connect``) or an OS
-    error lost it (``ConnectionError``); ``RemoteAccessDeniedError`` for a refusal (403), naming
-    the permission Google names; any other failure, an HTTP status, a reply that broke off or
-    one the client library cannot parse included, is this request's error.
+    ``RemoteUnreachableError`` when no connection could be made (``_cannot_connect``);
+    ``RemoteAccessDeniedError`` for a refusal (403), naming the permission Google names; any
+    other failure, an HTTP status, a connection or a reply that broke off, or one the client
+    library cannot parse included, is this request's error.
     Raise it ``from None``, so a traceback does not print the client exception either.
     """
     if isinstance(exc, aiohttp.ClientResponseError):
@@ -113,11 +124,8 @@ def _remote_error(
         return exceptions.RemoteConnectionError(
             f"GCS {action} error for {location}: {_describe(exc)}"
         )
-    if _cannot_connect(exc) or isinstance(exc, ConnectionError):
-        return exceptions.RemoteUnreachableError(
-            f"Cannot reach Google Cloud Storage to {action} {location}: {_describe(exc)}. "
-            + "Check network connectivity."
-        )
+    if _cannot_connect(exc):
+        return _unreachable(exc, action, location)
     return exceptions.RemoteConnectionError(f"GCS {action} error for {location}: {_describe(exc)}")
 
 
@@ -584,7 +592,7 @@ class GCSRemote:
         before its bytes are read; one that sends more than that without naming its length (an
         object Cloud Storage decompresses as it sends it) is refused once more than that has come,
         by the bytes that came. Any other failure is the client library's error, for the caller to
-        report (``_remote_error``)."""
+        report (``_read_row``)."""
 
         async def attempt() -> bytes:
             stream = await client.download_stream(
@@ -608,6 +616,30 @@ class GCSRemote:
 
         return await self._with_retries(attempt)
 
+    async def _read_row[T](
+        self, stage_name: str, run_key: str, read: Callable[[Storage, str, str], Awaitable[T]]
+    ) -> T | None:
+        """What ``read`` returns for the row of ``stage_name`` at ``run_key``, given a client, the
+        row's key and its URL; None on 404 (no row). Any other failure of the read is
+        ``_remote_error``'s, an answer the client library cannot parse (``ValueError``) among
+        them, except a connection an OS error lost (``ConnectionError``, aiohttp's
+        ``ClientConnectionResetError`` among them): that is ``RemoteUnreachableError`` here, as
+        on S3, so the run reads no more rows from the remote. A download that fails so fails only
+        its own object (``_remote_error``)."""
+        key = keys.run_cache_key(self._prefix, stage_name, run_key)
+        location = self._location(key)
+        async with self._client() as client:
+            try:
+                return await read(client, key, location)
+            except aiohttp.ClientResponseError as e:
+                if e.status == 404:
+                    return None
+                raise _remote_error(e, "read", location) from None
+            except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
+                if isinstance(e, ConnectionError):
+                    raise _unreachable(e, "read", location) from None
+                raise _remote_error(e, "read", location) from None
+
     async def get_run_cache_entry(
         self, stage_name: str, run_key: str
     ) -> protocol.RowVersion | None:
@@ -619,61 +651,44 @@ class GCSRemote:
         bytes could pair with a newer generation, and a replace at it would overwrite a row
         this read never saw. A row whose metadata reports a ``size`` over
         ``protocol.MAX_ROW_BYTES`` is refused (``protocol.row_too_large``) and its bytes are not
-        read. Any failure is ``_remote_error``'s, an answer the client library cannot parse
-        (``ValueError``) and an OS error of the connection among them.
+        read. Any failure raises as ``_read_row`` says.
         """
-        key = keys.run_cache_key(self._prefix, stage_name, run_key)
-        location = self._location(key)
-        async with self._client() as client:
-            try:
-                # The parsed answer can be any JSON, whatever the client library's type says
-                metadata = cast(
-                    "object",
-                    await self._with_retries(
-                        lambda: client.download_metadata(
-                            self._bucket,
-                            key,
-                            timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
-                        )
-                    ),
-                )
-                if not isinstance(metadata, dict):
-                    raise exceptions.RemoteConnectionError(
-                        f"GCS read error for {location}: its metadata is not an object resource"
+
+        async def read(client: Storage, key: str, location: str) -> protocol.RowVersion:
+            # The parsed answer can be any JSON, whatever the client library's type says
+            metadata = cast(
+                "object",
+                await self._with_retries(
+                    lambda: client.download_metadata(
+                        self._bucket,
+                        key,
+                        timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
                     )
-                resource = cast("dict[str, object]", metadata)
-                size = str(resource.get("size"))
-                if size.isdigit() and int(size) > protocol.MAX_ROW_BYTES:
-                    raise protocol.row_too_large(location, int(size))
-                body = await self._row_body(client, key, location)
-            except aiohttp.ClientResponseError as e:
-                if e.status == 404:
-                    return None
-                raise _remote_error(e, "read", location) from None
-            except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
-                raise _remote_error(e, "read", location) from None
-        generation = str(resource.get("generation"))
-        if not _GENERATION.fullmatch(generation):
-            raise exceptions.RemoteConnectionError(
-                f"GCS read error for {location}: its metadata holds no generation"
+                ),
             )
-        return protocol.RowVersion(body, generation)
+            if not isinstance(metadata, dict):
+                raise exceptions.RemoteConnectionError(
+                    f"GCS read error for {location}: its metadata is not an object resource"
+                )
+            resource = cast("dict[str, object]", metadata)
+            size = str(resource.get("size"))
+            if size.isdigit() and int(size) > protocol.MAX_ROW_BYTES:
+                raise protocol.row_too_large(location, int(size))
+            body = await self._row_body(client, key, location)
+            generation = str(resource.get("generation"))
+            if not _GENERATION.fullmatch(generation):
+                raise exceptions.RemoteConnectionError(
+                    f"GCS read error for {location}: its metadata holds no generation"
+                )
+            return protocol.RowVersion(body, generation)
+
+        return await self._read_row(stage_name, run_key, read)
 
     async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
         """The row's bytes alone, from one media download (``_row_body``) and no metadata
         request; None on 404 (no row). A row over ``protocol.MAX_ROW_BYTES`` is refused, and any
         failure raised, as ``get_run_cache_entry`` does."""
-        key = keys.run_cache_key(self._prefix, stage_name, run_key)
-        location = self._location(key)
-        async with self._client() as client:
-            try:
-                return await self._row_body(client, key, location)
-            except aiohttp.ClientResponseError as e:
-                if e.status == 404:
-                    return None
-                raise _remote_error(e, "read", location) from None
-            except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
-                raise _remote_error(e, "read", location) from None
+        return await self._read_row(stage_name, run_key, self._row_body)
 
     async def replace_run_cache_entry(
         self, stage_name: str, run_key: str, body: bytes, version: str

@@ -5,8 +5,8 @@
 Rows E1-E5, E8, E11-E13 and E16 of Table E in BET-1792's plan run on S3 (moto) and on GCS
 (fake-gcs-server, which needs Docker: skipped without it, run in CI). B9's backend half runs on
 fake-gcs-server alone: moto checks ``If-None-Match`` before it stores, outside any lock, so two
-concurrent creates can both succeed there. B11 runs on a mocked S3 client, as
-``test_s3_remote.py`` mocks S3's errors.
+concurrent creates can both succeed there. B11, and an S3 answer that names no length, run on a
+mocked S3 client, as ``test_s3_remote.py`` mocks S3's errors.
 
 A row lives at ``<prefix>ac/<stage name>/<64-hex run key>.json`` and holds the bytes of the local
 row (``run_history.serialize_to_bytes``). Each test reads what the backend stored with the
@@ -239,21 +239,26 @@ async def test_a_row_of_a_stage_named_with_slash_and_at_round_trips(backend: _Ba
 
 
 async def test_rows_are_never_counted_as_cache_objects(
-    backend: _Backend, tmp_path: pathlib.Path
+    backend: _Backend, set_project_root: pathlib.Path
 ) -> None:
     """E8: with one cache object and rows on the remote, among them rows of stages named
     ``files`` and ``p/files``, ``iter_hashes``, ``list_hashes``, ``bulk_exists`` (by HEAD and
-    by listing) and a pull with no target see the one object and no row."""
+    by listing) and a pull with no target see the one object and no row. The pull fetches only
+    what the project references that the remote lists, so the project tracks the object and a
+    hash of the rows' key form (their run key's first 16 characters): only the object comes."""
+    root = set_project_root
     content = b"one cache object"
     object_hash = xxhash.xxh64(content).hexdigest()
-    local = tmp_path / "object"
+    local = root / "object"
     local.write_bytes(content)
     await backend.remote.upload_file(local, object_hash)
     for stage in (_STAGE, "files", "p/files"):
         assert await backend.remote.put_run_cache_entry(stage, _RUN_KEY, _row(stage)) is True
     probes = [object_hash, _RUN_KEY[:16], *(f"{i:016x}" for i in range(60))]
-    state_dir = tmp_path / "state"
-    cache_dir = tmp_path / "cache"
+    for name, content_hash in (("object", object_hash), ("row-key", _RUN_KEY[:16])):
+        (root / f"{name}.pvt").write_text(f"path: {name}\nhash: '{content_hash}'\nsize: 16\n")
+    state_dir = root / ".pivot"
+    cache_dir = root / "cache"
     (cache_dir / "files").mkdir(parents=True)
 
     listed = [hash_ async for hash_ in backend.remote.iter_hashes()]
@@ -489,3 +494,65 @@ async def test_an_s3_conditional_conflict_is_retried(mocker: MockerFixture) -> N
         [replace, replace],
         [create, create],
     ]
+
+
+# -----------------------------------------------------------------------------
+# A row over the size a row may hold, from an answer that names no length
+# -----------------------------------------------------------------------------
+
+# The most bytes one read of an answer's body returns, as a network read returns fewer than asked
+_CHUNK = 1024 * 1024
+
+
+class _UnsizedBody:
+    """The body of an S3 answer that names no length, as an S3-compatible store sending it
+    chunked answers: each ``read(amt)`` returns at most ``amt`` bytes, and at most ``_CHUNK``."""
+
+    _data: bytes
+    sent: int  # the bytes read so far
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.sent = 0
+
+    async def read(self, amt: int) -> bytes:
+        chunk = self._data[self.sent : self.sent + min(amt, _CHUNK)]
+        self.sent += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        pass
+
+
+async def test_an_s3_row_answer_that_names_no_length_is_refused_past_the_size_limit(
+    mocker: MockerFixture,
+) -> None:
+    """C7 on S3, for an answer with no ``ContentLength`` (an S3-compatible store sending the row
+    chunked): a row of exactly the size a row may hold (``protocol.MAX_ROW_BYTES``) reads whole,
+    with its ETag; a larger one is refused once one byte past that size has come, naming the row
+    and the bytes that came, and no more of it is read."""
+    limit = protocol.MAX_ROW_BYTES
+    etag = '"0123456789abcdef0123456789abcdef"'
+    fits = _UnsizedBody(b" " * limit)
+    too_large = _UnsizedBody(b" " * (limit + 3 * _CHUNK))
+    answers = iter([fits, too_large])
+
+    async def get_object(**kwargs: object) -> dict[str, object]:
+        return {"Body": next(answers), "ETag": etag}
+
+    client = mocker.AsyncMock()
+    client.get_object = get_object
+    remote = storage.S3Remote("s3://bucket/prefix")
+    test_s3_remote._helper_patch_s3_client(mocker, remote, client)
+
+    row = await remote.get_run_cache_entry(_STAGE, _RUN_KEY)
+    with pytest.raises(exceptions.RemoteError) as refused:
+        await remote.get_run_cache_body(_STAGE, _RUN_KEY)
+
+    assert row == protocol.RowVersion(b" " * limit, etag)
+    assert type(refused.value) is exceptions.RemoteRowTooLargeError
+    assert str(refused.value) == (
+        f"s3://bucket/prefix/ac/{_STAGE}/{_RUN_KEY}.json holds {limit + 1} bytes, more than the "
+        + f"{limit} bytes a run-cache row may hold"
+    )
+    assert too_large.sent == limit + 1

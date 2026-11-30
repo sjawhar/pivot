@@ -371,16 +371,39 @@ class WalkResult(NamedTuple):
     misses: dict[str, run_cache.RowMiss]
     """Each stage whose remote row restores nothing for a cause other than there being no row
     (``run_cache.lookup_row``), with that miss."""
-    run_keys: dict[str, str]
-    """Each stage resolved from a row (local or remote): its 64-hex run key."""
     hits: dict[str, run_cache.RowHit]
-    """Each stage resolved from the remote's row: that row as read, with every object it names,
-    each of which the remote held (``run_cache.lookup_row``)."""
+    """Each stage resolved from the remote's row: that row as read, at its run key, with every
+    object it names, each of which the remote held (``run_cache.lookup_row``)."""
 
 
 def no_walk() -> WalkResult:
     """A walk that decided nothing."""
-    return WalkResult({}, {}, {}, {}, {}, {}, {})
+    return WalkResult({}, {}, {}, {}, {}, {})
+
+
+@dataclasses.dataclass(slots=True)
+class _Producers:
+    """Producers' locks by stage (None: a stage that has not run), and their output hashes,
+    merged (``explain.merged_output_hashes``): what a stage's dependency lookups read
+    (``_Walk._producer_hashes``)."""
+
+    locks: dict[str, LockData | None]
+    outputs: dict[ArtifactIdentity, HashInfo]
+
+    @classmethod
+    def of(cls, locks: dict[str, LockData | None]) -> _Producers:
+        """``locks``, with their output hashes merged."""
+        return cls(locks, explain.merged_output_hashes(locks.values()))
+
+    def replace(self, stage_name: str, lock_data: LockData) -> None:
+        """Make ``lock_data`` the lock of ``stage_name``, its output hashes in place of those of
+        the lock it replaces."""
+        replaced = self.locks.get(stage_name)
+        if replaced is not None:
+            for identity in replaced["output_hashes"]:
+                self.outputs.pop(identity, None)
+        self.locks[stage_name] = lock_data
+        self.outputs.update(lock_data["output_hashes"])
 
 
 @dataclasses.dataclass(slots=True)
@@ -393,12 +416,11 @@ class _Walk:
     overrides: parameters.ParamsOverrides | None
     default_state_dir: pathlib.Path
     locks: dict[str, LockData | None]
-    # The output hashes of ``locks``, merged (``explain.merged_output_hashes``)
-    lock_outputs: dict[ArtifactIdentity, HashInfo]
+    # ``locks``, with their output hashes
+    lock_producers: _Producers
     # ``locks``, each stage a row resolved holding the lock a restore of it writes
-    # (``WalkResult.restored_locks``), and their output hashes, merged; kept as stages resolve
-    producer_locks: dict[str, LockData | None]
-    producer_outputs: dict[ArtifactIdentity, HashInfo]
+    # (``WalkResult.restored_locks``), with their output hashes; kept as stages resolve
+    producers: _Producers
     stages_dirs: dict[str, pathlib.Path]
     force: bool
     allow_missing: bool
@@ -486,9 +508,7 @@ class _Walk:
                 info,
                 state_dir,
                 entries,
-                self._producer_hashes(
-                    deps.values(), self.lock_outputs, self.locks, unreadable, fetched=None
-                ),
+                self._producer_hashes(deps.values(), self.lock_producers, unreadable, fetched=None),
                 unreadable,
             )
         fingerprint = cast("dict[str, str]", info["fingerprint"])
@@ -496,11 +516,7 @@ class _Walk:
         # Each stage the walk called cached gives its output hashes: its lock's, or the lock a
         # restore from its row writes, whose directories' listings the remote's may hold alone
         producer_hashes = self._producer_hashes(
-            deps.values(),
-            self.producer_outputs,
-            self.producer_locks,
-            unreadable,
-            fetched=self.result.listings,
+            deps.values(), self.producers, unreadable, fetched=self.result.listings
         )
         hashed_dirs = dict[str, listing.HashedDirectory]()
         with state_mod.open_readonly(state_dir, create=False) as state_db:
@@ -574,14 +590,8 @@ class _Walk:
             return missed
         self.result.outputs[stage_name] = taken.lock_data["output_hashes"]
         self.result.restored_locks[stage_name] = taken.lock_data
-        replaced = self.producer_locks.get(stage_name)
-        if replaced is not None:
-            for identity in replaced["output_hashes"]:
-                self.producer_outputs.pop(identity, None)
-        self.producer_locks[stage_name] = taken.lock_data
-        self.producer_outputs.update(taken.lock_data["output_hashes"])
+        self.producers.replace(stage_name, taken.lock_data)
         self.result.listings.update(listings)
-        self.result.run_keys[stage_name] = taken.run_key
         if taken.hit is not None:
             self.result.hits[stage_name] = taken.hit
         entries.extend(taken.file_hash_entries)
@@ -600,24 +610,23 @@ class _Walk:
     def _producer_hashes(
         self,
         deps: Iterable[ArtifactRef],
-        outputs: Mapping[ArtifactIdentity, HashInfo],
-        locks: Mapping[str, LockData | None],
+        producers: _Producers,
         unreadable: dict[ArtifactIdentity, str],
         *,
         fetched: Mapping[str, listing.DirListing] | None,
     ) -> dict[ArtifactIdentity, HashInfo]:
         """What ``explain.producer_output_hashes`` gives a stage whose dependencies are
-        ``deps``, for the producers' ``locks`` whose output hashes ``outputs`` holds merged: the
-        hash of each dependency ``outputs`` holds, then of each file of a directory output, from
-        its listing (``explain.listed_file_hashes``, with ``fetched``), each listing read once in
-        the walk. Only the stage's own dependencies are looked up, so no stage copies every
-        output."""
+        ``deps``, for ``producers``: the hash of each dependency their output hashes hold, then
+        of each file of a directory output, from its listing (``explain.listed_file_hashes``,
+        with ``fetched``), each listing read once in the walk. Only the stage's own dependencies
+        are looked up, so no stage copies every output."""
         refs = list(deps)
+        outputs = producers.outputs
         hashes = {ref.identity: outputs[ref.identity] for ref in refs if ref.identity in outputs}
         hashes.update(
             explain.listed_file_hashes(
                 outputs,
-                locks,
+                producers.locks,
                 refs,
                 self.stages_dirs,
                 self.store.cache_dir,
@@ -710,11 +719,9 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                     dict(known.restored_locks),
                     dict(known.listings),
                     dict(known.misses),
-                    dict(known.run_keys),
                     dict(known.hits),
                 )
             )
-            producer_locks = {**locks, **result.restored_locks}
             walk = _Walk(
                 all_stages=all_stages,
                 stage_dag=stage_dag,
@@ -722,9 +729,8 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                 overrides=parameters.load_params_yaml(pipeline),
                 default_state_dir=default_state_dir,
                 locks=locks,
-                lock_outputs=explain.merged_output_hashes(locks.values()),
-                producer_locks=producer_locks,
-                producer_outputs=explain.merged_output_hashes(producer_locks.values()),
+                lock_producers=_Producers.of(locks),
+                producers=_Producers.of({**locks, **result.restored_locks}),
                 stages_dirs={
                     name: explain.stages_dir(all_stages[name], default_state_dir) for name in locks
                 },
