@@ -9,15 +9,21 @@ import shutil
 import stat
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 import boto3
 import pytest
 import xxhash
 import yaml
 
+from conftest import isolated_pivot_dir
+from pivot import cli
 from pivot import state_dir as state_dir_mod
 from pivot.storage import listing
 from tests import helpers
+
+if TYPE_CHECKING:
+    import click.testing
 
 # In the default layout, only `init` writes `.pivot/.gitignore`, as on 0.5.2.
 #
@@ -1028,23 +1034,38 @@ def test_the_state_directory_template_covers_the_default_cache(
     assert _helper_untracked(root, home, cache), "control: without the template, git lists them"
 
 
-def test_a_writer_runs_when_it_cannot_write_the_cache_ignore_file(tmp_path: pathlib.Path) -> None:
-    if os.geteuid() == 0:
-        pytest.skip("root ignores directory permission bits")
-    home, root = _helper_cache_project(tmp_path, "cache:\n  dir: objects\n")
-    helpers.ok(helpers.run_pivot(root, home, "repro"))
-    cache = root / "objects"
-    (cache / ".gitignore").unlink(missing_ok=True)
-    cache.chmod(0o555)
-    try:
-        repro = helpers.run_pivot(root, home, "repro")
-    finally:
-        cache.chmod(0o755)
+def test_a_writer_runs_when_it_cannot_write_the_cache_ignore_file(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`track`, in this process, creates the missing cache root `objects/`; writing its ignore
+    file fails (`PermissionError`, as on a cache directory another user's process or a mount
+    leaves read-only). The ignore file is best effort: the command tracks the file all the same,
+    and nothing else changes."""
+    real_create = state_dir_mod.create_gitignore_if_absent
+    refused = list[pathlib.Path]()
 
-    output = repro.stdout + repro.stderr
-    assert "Traceback" not in output, output
-    assert repro.returncode == 0, output
-    assert not os.path.lexists(cache / ".gitignore")
+    def create_or_refuse(
+        path: pathlib.Path, content: str = state_dir_mod.STATE_GITIGNORE_CONTENT
+    ) -> bool:
+        if path.parent.name == "objects":
+            refused.append(path)
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_create(path, content)
+
+    monkeypatch.setattr(state_dir_mod, "create_gitignore_if_absent", create_or_refuse)
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / ".pivot" / "config.yaml").write_text("cache:\n  dir: objects\n")
+        (root / "inputs").mkdir()
+        (root / "inputs" / "a.csv").write_text("a\n")
+
+        result = runner.invoke(cli.cli, ["track", "inputs/a.csv"])
+
+        assert result.exit_code == 0, result.output
+        assert refused == [root / "objects" / ".gitignore"], "precondition: the write was tried"
+        assert (root / "inputs" / "a.csv.pvt").is_file()
+        digest = xxhash.xxh64(b"a\n").hexdigest()
+        assert (root / "objects" / "files" / digest[:2] / digest[2:]).is_file()
+        assert not os.path.lexists(root / "objects" / ".gitignore")
 
 
 # `track` keeps what it writes under a new configured state directory out of git.
