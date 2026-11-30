@@ -2024,7 +2024,7 @@ def lock_output_paths(
 
 def _no_commit_run(
     stage_outs: list[types.ArtifactRef],
-    store: store_mod.Store,
+    store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
     *,
     code_manifest: dict[str, str],
