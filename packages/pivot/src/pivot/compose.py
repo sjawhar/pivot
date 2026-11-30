@@ -1274,13 +1274,7 @@ class Pipeline:
         collection_params: Mapping[str, CollectionKind],
     ) -> _MapSource | None:
         """The directory a stage call is mapped over: the one its mapped handles share, or None
-        when it has none. Handles mapped over two directories are a validation error.
-
-        Only a mapped handle passed on its own maps a call; a mapped handle in its list or tuple
-        then reads the same key. Elsewhere the list would map the stage, running it once per key
-        where its author meant one run over every instance's output, which Pivot cannot collect
-        yet: a validation error naming the parameter.
-        """
+        when it has none. Handles mapped over two directories are a validation error."""
         own = [m for h in input_handles.values() if (m := h._map) is not None]  # pyright: ignore[reportPrivateUsage] - compose owns ArtifactHandle
         listed = {
             param_name: [m for h in handles if (m := h._map) is not None]  # pyright: ignore[reportPrivateUsage] - compose owns ArtifactHandle
@@ -1813,7 +1807,6 @@ class _StageNode:
     code_deps: list[str] = dataclasses.field(default_factory=list)
     incremental_inputs: dict[str, str] = dataclasses.field(default_factory=dict)
     resources: dict[str, int | str] = dataclasses.field(default_factory=dict)
-    # Set on a template: a stage called with a mapped handle on its own (``Pipeline.map``)
     map_source: _MapSource | None = None
 
 

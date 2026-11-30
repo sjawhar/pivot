@@ -42,7 +42,6 @@ _MAP_PIPELINE = (
     + '    cut(pipeline.map(plan(pipeline.input("t.csv", t=str))))\n'
 )
 
-# A producer of one file "a.yaml" and a stage to call with it, for the cases to wire
 _PLAN_CUT_HEAD = (
     "from typing import Annotated\n\nfrom pivot import Pipeline, directory, loaders, stage\n\n\n"
     + "@stage\ndef plan(raw: str) -> Annotated[dict[str, dict], directory, loaders.YAML[dict]()]:\n"
