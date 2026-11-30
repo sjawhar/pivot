@@ -923,7 +923,11 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
         assert response.get("result") == "accepted", response
 
         def rewritten() -> bool:
-            current = output_path.stat()
+            # The run replaces the output, so it can be missing for a moment
+            try:
+                current = output_path.stat()
+            except FileNotFoundError:
+                return False
             return (current.st_ino, current.st_mtime_ns) != (
                 startup_output.st_ino,
                 startup_output.st_mtime_ns,
@@ -935,6 +939,143 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
         )
         locks = sorted(stages_dir.rglob("*.lock")) if stages_dir.exists() else []
         assert locks == [], f"the RPC run in a --no-commit session wrote locks: {locks}"
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _helper_one_stage_project(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A project whose stage test/process copies data/raw/input.txt; logs go beside it, outside
+    the watched tree."""
+    project = tmp_path / "project"
+    (project / ".git").mkdir(parents=True)
+    (project / ".pivot").mkdir()
+    raw_dir = project / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "input.txt").write_text("data")
+    (project / "pipeline.py").write_text("""\
+from __future__ import annotations
+
+import pathlib
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def process(input_file: str) -> str:
+    return input_file
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    process(pipeline.input("input.txt"))
+""")
+    return project
+
+
+def _helper_locks(project: pathlib.Path) -> list[pathlib.Path]:
+    stages_dir = project / ".pivot" / "stages"
+    return sorted(stages_dir.rglob("*.lock")) if stages_dir.exists() else []
+
+
+def test_repro_watch_no_commit_session_writes_no_lock(tmp_path: pathlib.Path) -> None:
+    """`repro --watch --no-commit` (no server) gives the session's --no-commit to its engine:
+    neither the startup run nor the run an input edit starts writes a lock file."""
+    project = _helper_one_stage_project(tmp_path)
+    log = tmp_path / "watch.log"
+    env = os.environ.copy()
+    env["PIVOT_CACHE_DIR"] = str(tmp_path / "cache")
+
+    def runs_done() -> int:
+        return log.read_text(errors="replace").count("test/process done")
+
+    with log.open("wb") as log_file:
+        proc = subprocess.Popen(
+            [helpers.PIVOT, "repro", "--watch", "--no-commit", "--debounce", "100"],
+            cwd=project,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+
+    try:
+        _helper_wait_for(lambda: runs_done() == 1, "The startup run did not finish", [log])
+        assert _helper_locks(project) == [], "the no-commit startup run should write no lock"
+
+        (project / "data" / "raw" / "input.txt").write_text("edited")
+        _helper_wait_for(lambda: runs_done() == 2, "The input edit started no run", [log])
+        locks = _helper_locks(project)
+        assert locks == [], f"the watch-triggered run in a --no-commit session wrote locks: {locks}"
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def test_repro_watch_tui_no_commit_session_writes_no_lock(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`repro --watch --tui --no-commit` gives the session's --no-commit to its engine: neither
+    the startup run nor a forced RPC run of every stage, which the TUI's Force All key sends,
+    writes a lock file."""
+    project = _helper_one_stage_project(tmp_path)
+    # A client connects by the socket's path relative to the project root: tmp_path can make the
+    # absolute path longer than a socket address holds
+    monkeypatch.chdir(project)
+    socket_path = pathlib.Path(".pivot", "agent.sock")
+    output_path = project / "data" / "test" / "process.txt"
+    logs = [tmp_path / "tui.stdout", tmp_path / "tui.stderr"]
+    env = os.environ.copy()
+    env["PIVOT_CACHE_DIR"] = str(tmp_path / "cache")
+    env["TERM"] = "xterm-256color"
+
+    with logs[0].open("wb") as stdout_file, logs[1].open("wb") as stderr_file:
+        proc = subprocess.Popen(
+            [helpers.PIVOT, "repro", "--watch", "--tui", "--no-commit"],
+            cwd=project,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_file,
+            stderr=stderr_file,
+        )
+
+    try:
+        _helper_wait_for(output_path.exists, "The startup run wrote no output", logs)
+        _helper_wait_for(
+            lambda: _helper_serve_state(socket_path) == "idle",
+            "The TUI session did not go idle",
+            logs,
+        )
+        assert _helper_locks(project) == [], "the no-commit startup run should write no lock"
+        startup_output = output_path.stat()
+
+        response = send_rpc(socket_path, "run", {"force": True})
+        assert response.get("result") == "accepted", response
+
+        def rewritten() -> bool:
+            # The run replaces the output, so it can be missing for a moment
+            try:
+                current = output_path.stat()
+            except FileNotFoundError:
+                return False
+            return (current.st_ino, current.st_mtime_ns) != (
+                startup_output.st_ino,
+                startup_output.st_mtime_ns,
+            )
+
+        _helper_wait_for(rewritten, "The RPC run did not rewrite the output", logs)
+        _helper_wait_for(
+            lambda: _helper_serve_state(socket_path) == "idle", "The RPC run did not end", logs
+        )
+        locks = _helper_locks(project)
+        assert locks == [], f"the RPC run in a --tui --no-commit session wrote locks: {locks}"
     finally:
         proc.send_signal(signal.SIGTERM)
         try:
