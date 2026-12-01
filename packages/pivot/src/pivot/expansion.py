@@ -17,9 +17,10 @@ listings and outputs belong to no stage. The run that expands its template remov
 it. A template that does not expand removes nothing, since no plan is known for it. An instance
 a stage keeps from when it was mapped is orphaned too, once the pipeline registers that stage
 under the same name with no ``pipeline.map`` (``old_instances``): a run of that stage removes it.
-Either way, a leftover lock or ``nocommit:`` record is an instance only when it names the mapped
-stage in ``instance_of``, which every writer of an instance's lock and record writes from the
-registration (``recorded_instance_of``); one that names none is a removed stage's.
+Either way, a leftover is an instance only when its lock and every ``nocommit:`` record of it
+name the mapped stage in ``instance_of``, which every writer of an instance's lock and record
+writes from the registration (``recorded_instance_of``); one that names none, or where they
+disagree, is a removed stage's.
 """
 
 from __future__ import annotations
@@ -601,22 +602,14 @@ def instance_files(
     return found
 
 
-def readable_state_dirs(state_dir: pathlib.Path) -> list[pathlib.Path]:
-    """``state_dir`` and the project's other one, of the 0.5.2 layout, when it has one
-    (``state_dir.other_state_dir_for``): every state directory a stage of ``state_dir`` can hold
-    a ``nocommit:`` record in, both readable during a ``core.state_dir`` move."""
-    other = state_dir_mod.other_state_dir_for(state_dir)
-    return [state_dir] if other is None else [state_dir, other]
-
-
 def no_commit_record_dirs(
     stages: Iterable[registry.RegistryStageInfo], *, default_state_dir: pathlib.Path
 ) -> dict[str, list[pathlib.Path]]:
     """Each instance of a stage of ``stages`` (a template's info, or a stage that was mapped)
     that has a ``nocommit:`` record, mapped to every state directory that holds one
-    (``readable_state_dirs``): a ``--no-commit`` run wrote its outputs, which no lock may
-    record. A database that cannot be read contributes none, as ``ownership.read_stage_claims``
-    reads it. Each database is read once."""
+    (``state_dir.readable_state_dirs``): a ``--no-commit`` run wrote its outputs, which no lock
+    may record. A database that cannot be read contributes none, as
+    ``ownership.read_stage_claims`` reads it. Each database is read once."""
     names = dict[pathlib.Path, set[str]]()
     for info in stages:
         state_dir = registry.get_stage_state_dir(info, default_state_dir)
@@ -624,7 +617,7 @@ def no_commit_record_dirs(
     records = dict[str, list[pathlib.Path]]()
     for state_dir, stage_names in names.items():
         prefix = os.path.commonprefix([f"{name}@" for name in stage_names])
-        for candidate in readable_state_dirs(state_dir):
+        for candidate in state_dir_mod.readable_state_dirs(state_dir):
             try:
                 with state_mod.open_readonly(candidate, create=False) as state_db:
                     found = [] if state_db is None else state_db.no_commit_stages(prefix)
@@ -724,12 +717,23 @@ def orphan_outputs(
     return outputs
 
 
+class InstanceRecords(NamedTuple):
+    """What an instance's lock and `nocommit:` records record (``instance_records``)."""
+
+    lock_data: types.LockData | None
+    records: dict[pathlib.Path, types.NoCommitRecord]
+    """Its record in each state directory that holds one, by that directory."""
+    lock_elsewhere: bool
+    """The lock came from the project's other stages directory (``lock.StageLock.read_elsewhere``)."""
+
+
 def instance_records(
     stage_lock: lock.StageLock, record_dirs: Iterable[pathlib.Path], *, cache_dir: pathlib.Path
-) -> tuple[types.LockData | None, dict[pathlib.Path, types.NoCommitRecord]]:
+) -> InstanceRecords:
     """The lock of an instance, ``stage_lock``, and its `nocommit:` record in each of
     ``record_dirs`` that holds one (``no_commit_record_dirs``), by state directory: what
-    ``orphan_outputs`` reads its outputs' paths from."""
+    ``orphan_outputs`` reads its outputs' paths from, and what ``recorded_instance_of`` decides
+    its membership from."""
     lock_data = stage_lock.read(cache_dir=cache_dir, warn_old_format=False, warn_newer_format=False)
     records = dict[pathlib.Path, types.NoCommitRecord]()
     for directory in record_dirs:
@@ -738,22 +742,35 @@ def instance_records(
                 record = state_db.get_no_commit_record(stage_lock.stage_name)
                 if record is not None:
                     records[directory] = record
-    return lock_data, records
+    return InstanceRecords(lock_data, records, stage_lock.read_elsewhere)
 
 
 def recorded_instance_of(
-    lock_data: types.LockData | None, records: Iterable[types.NoCommitRecord]
+    lock_data: types.LockData | None,
+    records: Iterable[types.NoCommitRecord],
+    *,
+    lock_elsewhere: bool = False,
 ) -> str | None:
-    """The mapped stage every newer ``nocommit:`` record names in ``instance_of``, or the
-    lock's membership when no record remains. A record supersedes the last committed run;
-    committing its replacement clears it. Unknown or conflicting membership proves nothing:
-    the files stay as a removed stage's, and ``pivot status`` reports its lock and listings."""
+    """The mapped stage that every recorded membership of a leftover stage names in
+    ``instance_of``: its lock's, when it has one, and each ``nocommit:`` record's. None when they
+    disagree or one names none, as for a deleted variant or second call of the same name
+    (``p/pack@b``, ``p/pack@1``), a lock written before locks recorded the field, or a record
+    another stage of the name left: nothing proves the files an instance's, so they stay as a
+    removed stage's, and ``pivot status`` reports its lock and listings. A committed run removes
+    the stage's records, and a committed run that skips the stage writes the membership it gives
+    the lock into each record (``worker.record_membership``); a record can still be older than
+    the lock, so neither decides alone.
+
+    ``lock_elsewhere``, a lock read from the project's other stages directory during a
+    ``core.state_dir`` move (``lock.StageLock.read_elsewhere``), is unknown membership whatever
+    it records: no skip of this pivot rewrites a lock there, so it still names what the runs
+    before the move left."""
+    if lock_elsewhere:
+        return None
     named = {record["instance_of"] if "instance_of" in record else None for record in records}
-    if named:
-        return named.pop() if len(named) == 1 else None
-    return (
-        lock_data["instance_of"] if lock_data is not None and "instance_of" in lock_data else None
-    )
+    if lock_data is not None:
+        named.add(lock_data["instance_of"] if "instance_of" in lock_data else None)
+    return named.pop() if len(named) == 1 else None
 
 
 def _recorded_instances(
@@ -769,21 +786,24 @@ def _recorded_instances(
     that cannot be read proves nothing, so its stage's files stay. The removal reads each
     instance's lock, records and files again under the lock it takes on its outputs
     (``engine._remove_orphan``), so nothing this scan read is passed to it."""
-    found = dict[str, str]()
+    instances = dict[str, str]()
     for instance in sorted(candidates):
         stage = instance.rpartition("@")[0]
         state_dir = registry.get_stage_state_dir(stages[stage], default_state_dir)
         try:
-            lock_data, records = instance_records(
+            found = instance_records(
                 lock.StageLock(instance, lock.get_stages_dir(state_dir)),
                 record_dirs.get(instance, []),
                 cache_dir=cache_dir,
             )
         except (exceptions.PivotError, state_mod.StateDBError, lmdb.Error, OSError):
             continue
-        if recorded_instance_of(lock_data, records.values()) == stage:
-            found[instance] = stage
-    return found
+        membership = recorded_instance_of(
+            found.lock_data, found.records.values(), lock_elsewhere=found.lock_elsewhere
+        )
+        if membership == stage:
+            instances[instance] = stage
+    return instances
 
 
 def old_instances(

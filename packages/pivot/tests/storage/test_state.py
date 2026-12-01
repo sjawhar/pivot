@@ -2039,6 +2039,74 @@ def test_a_written_lock_removes_the_whole_no_commit_record(tmp_path: pathlib.Pat
 
 
 @pytest.mark.parametrize(
+    ("stored", "instance_of", "expected", "changed"),
+    [
+        pytest.param(
+            {**_RAN, **_PVT}, "p/use", {**_RAN, **_PVT, "instance_of": "p/use"}, True, id="set"
+        ),
+        pytest.param(
+            {**_RAN, "instance_of": "p/use", **_PVT}, None, {**_RAN, **_PVT}, True, id="cleared"
+        ),
+        pytest.param(
+            {**_RAN, "instance_of": "p/old", "other": 1},
+            "p/use",
+            {**_RAN, "instance_of": "p/use", "other": 1},
+            True,
+            id="replaced",
+        ),
+        pytest.param(
+            {**_RAN, "instance_of": "p/use"},
+            "p/use",
+            {**_RAN, "instance_of": "p/use"},
+            False,
+            id="same-already",
+        ),
+        pytest.param({**_RAN}, None, {**_RAN}, False, id="none-already"),
+    ],
+)
+def test_setting_a_no_commit_records_instance_of_changes_only_that_key(
+    tmp_path: pathlib.Path,
+    stored: dict[str, object],
+    instance_of: str | None,
+    expected: dict[str, object],
+    changed: bool,  # noqa: FBT001 - a parameter of the case
+) -> None:
+    """A committed skip gives the stage's record the membership it gives the lock: only
+    `instance_of` is set, replaced or removed, every other key as stored."""
+    with state.StateDB(tmp_path) as db:
+        db.put_raw(b"nocommit:p/use@a", json.dumps(stored).encode())
+
+        assert db.set_no_commit_instance_of("p/use@a", instance_of) is changed
+
+        raw = db.get_raw(b"nocommit:p/use@a")
+        assert raw is not None and json.loads(raw) == expected
+
+
+def test_setting_instance_of_writes_no_record_for_a_stage_without_one(
+    tmp_path: pathlib.Path,
+) -> None:
+    with state.StateDB(tmp_path) as db:
+        assert db.set_no_commit_instance_of("p/use@a", "p/use") is False
+        assert db.get_raw(b"nocommit:p/use@a") is None
+
+
+def test_recording_instance_of_writes_only_a_record_that_names_another(
+    tmp_path: pathlib.Path,
+) -> None:
+    """``state.record_instance_of`` reads the record first and opens a write only where its
+    membership differs; a stage without a record gets none."""
+    with state.StateDB(tmp_path) as db:
+        db.put_raw(b"nocommit:p/use@a", json.dumps({**_RAN, "instance_of": "p/use"}).encode())
+
+    state.record_instance_of(tmp_path, "p/use@a", None)
+    state.record_instance_of(tmp_path, "p/use@b", "p/use")
+
+    with state.StateDB(tmp_path, readonly=True) as db:
+        assert db.get_no_commit_record("p/use@a") == _RAN
+        assert db.get_no_commit_record("p/use@b") is None
+
+
+@pytest.mark.parametrize(
     "value", [None, b"[]", b"not json"], ids=["absent", "not-an-object", "not-json"]
 )
 def test_a_no_commit_record_is_none_when_absent_or_not_a_json_object(

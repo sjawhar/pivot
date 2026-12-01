@@ -1331,6 +1331,30 @@ class StateDB:
         except lmdb.MapFullError as error:
             raise self._database_full_error() from error
 
+    def set_no_commit_instance_of(self, stage_name: str, instance_of: str | None) -> bool:
+        """Make the stage's `nocommit:` record name mapped stage ``instance_of`` in
+        `instance_of`, or name none for None, keeping every other field as stored; return
+        whether the record changed. A stage without a readable record has none to change."""
+        self._check_closed()
+        self._check_write_allowed()
+        key = _NOCOMMIT_PREFIX + stage_name.encode()
+        try:
+            with self._write_transaction(timeout=self._write_timeout) as txn:
+                record = _json_object(txn.get(key))
+                if record is None:
+                    return False
+                recorded = record.get(_NO_COMMIT_INSTANCE_OF)
+                if (recorded if isinstance(recorded, str) else None) == instance_of:
+                    return False
+                if instance_of is None:
+                    del record[_NO_COMMIT_INSTANCE_OF]
+                else:
+                    record[_NO_COMMIT_INSTANCE_OF] = instance_of
+                txn.put(key, json.dumps(record).encode())
+                return True
+        except lmdb.MapFullError as error:
+            raise self._database_full_error() from error
+
     def prune_run_cache(self, valid_run_ids: frozenset[str]) -> int:
         """Remove the run-cache rows that a prune of run history keeping the runs
         ``valid_run_ids`` drops (``run_history.run_cache_keeps``). Returns number of entries
@@ -1585,6 +1609,52 @@ def open_readonly(
         return
     with state_db:
         yield state_db
+
+
+def record_instance_of(
+    state_dir: pathlib.Path,
+    stage_name: str,
+    instance_of: str | None,
+    *,
+    reader: StateDB | None = None,
+) -> None:
+    """Make each surviving `nocommit:` record of ``stage_name``, in ``state_dir`` and the
+    project's other state directory (``state_dir.readable_state_dirs``), name mapped stage
+    ``instance_of``, or none for None, where it names another. A committed skip of the stage
+    calls this beside the same write to its lock (``lock.StageLock.record_instance_of``), under
+    the artifact locks it decided under: the files are an instance's only when the lock and every
+    record agree (``expansion.recorded_instance_of``), so a record an earlier run left must not
+    keep naming another stage than the one the skip found current.
+
+    ``reader``, a read-only database of ``state_dir`` the caller holds open (the database the
+    skip reads its generations through), reads that directory's record, so a stage with no
+    record costs one read transaction and no open. Only `instance_of` changes, and only a
+    directory whose record differs is opened to write. A state database that is missing, or
+    that this user cannot open to read, contributes no record and is logged at debug level by
+    ``open_readonly``; a read or write that fails after that is logged as a warning. Either way
+    the stage stays skipped."""
+    for directory in state_dir_mod.readable_state_dirs(state_dir):
+        try:
+            if reader is not None and directory == state_dir:
+                record = reader.get_no_commit_record(stage_name)
+            else:
+                with open_readonly(directory, create=False) as state_db:
+                    record = None if state_db is None else state_db.get_no_commit_record(stage_name)
+            if record is None:
+                continue
+            if (record["instance_of"] if "instance_of" in record else None) == instance_of:
+                continue
+            with StateDB(directory) as state_db:
+                state_db.set_no_commit_instance_of(stage_name, instance_of)
+        except (exceptions.PivotDBWriteTimeoutError, StateDBError, lmdb.Error, OSError) as e:
+            logger.warning(
+                "Could not record in the --no-commit record of '%s' in %s that it is an instance "
+                + "of %s: %s",
+                stage_name,
+                directory,
+                "no mapped stage" if instance_of is None else f"'{instance_of}'",
+                e,
+            )
 
 
 FileHashSaveEntry = tuple[str, int, int, int, int, str] | tuple[pathlib.Path, os.stat_result, str]

@@ -601,29 +601,59 @@ def test_a_producer_counts_as_current_through_pull_only_by_its_recovery() -> Non
     assert status.pullable_stages(rows) == {"p/plan", "p/below_plan", "p/reads"}
 
 
+_INSTANCE_LOCK = LockData(
+    code_manifest={}, params={}, dep_hashes={}, output_hashes={}, instance_of="p/pack"
+)
+_FIELDLESS_LOCK = LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={})
+
+
 @pytest.mark.parametrize(
-    ("records", "expected"),
+    ("lock_data", "records", "expected"),
     [
-        pytest.param([], "p/pack", id="committed"),
-        pytest.param([NoCommitRecord()], None, id="replaced-by-non-instance"),
-        pytest.param([NoCommitRecord(instance_of="p/pack")], "p/pack", id="same-instance"),
+        pytest.param(_INSTANCE_LOCK, [], "p/pack", id="lock-alone"),
+        pytest.param(None, [NoCommitRecord(instance_of="p/pack")], "p/pack", id="record-alone"),
         pytest.param(
+            _INSTANCE_LOCK, [NoCommitRecord(instance_of="p/pack")], "p/pack", id="all-agree"
+        ),
+        pytest.param(_INSTANCE_LOCK, [NoCommitRecord()], None, id="record-names-none"),
+        pytest.param(
+            _FIELDLESS_LOCK, [NoCommitRecord(instance_of="p/pack")], None, id="lock-names-none"
+        ),
+        pytest.param(
+            _INSTANCE_LOCK,
             [NoCommitRecord(instance_of="p/pack"), NoCommitRecord()],
             None,
-            id="mixed-instance-and-unknown",
+            id="one-of-two-records-names-none",
         ),
         pytest.param(
+            _INSTANCE_LOCK,
             [NoCommitRecord(instance_of="p/pack"), NoCommitRecord(instance_of="p/other")],
             None,
-            id="different-recorded-templates",
+            id="records-name-different-stages",
         ),
+        pytest.param(None, [], None, id="nothing-recorded"),
     ],
 )
-def test_instance_membership_uses_newer_records_before_the_committed_lock(
-    records: list[NoCommitRecord], expected: str | None
+def test_an_instance_needs_every_recorded_membership_to_agree(
+    lock_data: LockData | None, records: list[NoCommitRecord], expected: str | None
 ) -> None:
-    committed = LockData(
-        code_manifest={}, params={}, dep_hashes={}, output_hashes={}, instance_of="p/pack"
-    )
+    """Neither the lock nor a `nocommit:` record decides alone: a record can be older than the
+    lock (a committed skip rewrites the lock) or newer (a later `--no-commit` run)."""
+    assert expansion.recorded_instance_of(lock_data, iter(records)) == expected
 
-    assert expansion.recorded_instance_of(committed, iter(records)) == expected
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        pytest.param([], id="no-record"),
+        pytest.param([NoCommitRecord(instance_of="p/pack")], id="record-names-the-stage"),
+    ],
+)
+def test_a_lock_in_the_other_stages_directory_proves_no_membership(
+    records: list[NoCommitRecord],
+) -> None:
+    """While a `core.state_dir` move leaves the lock in the project's other stages directory,
+    no skip rewrites it, so it still names what the runs before the move left."""
+    assert (
+        expansion.recorded_instance_of(_INSTANCE_LOCK, iter(records), lock_elsewhere=True) is None
+    )

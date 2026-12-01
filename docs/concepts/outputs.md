@@ -466,24 +466,34 @@ key's chain only, and a new file runs the producer and the new chain only.
 - **Which files are an instance's.** Each lock and `--no-commit` record of an
   instance names its mapped stage, `instance_of: p/cut` in `p/cut@a`'s lock:
   the run, a run-cache restore and `pivot commit` write it from the pipeline as
-  it is registered. A `nocommit:` record describes a run after the last commit,
-  so its membership takes precedence over the lock's. Without a record, the
-  lock decides. If records disagree or name no mapped stage, the files stay:
-  only recorded membership proves an instance. A deleted variant `p/cut@b`,
+  it is registered. A leftover stage's files are an instance of `p/cut` only
+  when every recorded membership names `p/cut`: its lock's, and that of each
+  `nocommit:` record it still has, in either state directory. A committed run
+  of the stage removes its records, and a committed run that skips it writes
+  into them the membership it writes into the lock, but a record can still be
+  older than the lock, so neither decides alone. If they disagree, or one names
+  no mapped stage, the files stay: only recorded membership proves an instance.
+  A deleted variant `p/cut@b`,
   a second call `p/cut@1`, or a variant of a loop named after a directory's
   files keeps its files, and `pivot status` counts its lock and listings among
   the files of renamed or removed stages. So does a lock that Pivot wrote before
   locks recorded the field, if its key had already left the plan: nothing proves it an
   instance. While a mapped stage cannot be expanded, `pivot status` reports none
   of the locks named after its instances: no plan is known for them, so the next
-  run that expands it decides. A committed run writes into the lock it skips on
-  the membership the pipeline gives that stage now, when the lock records
-  another: the first run after the upgrade adds the field to each
-  current-format instance lock it expands, even when the instance skips, and a
-  stage that is no longer an instance, such as a variant `p/cut@b` that skips on
-  the lock instance `p/cut@b` left, clears it. The run changes nothing else: no
-  other recorded field, no generation, no run-cache entry. A
-  `--no-commit` run changes no lock. A Pivot that does not know the field refuses
+  run that expands it decides. A committed run writes into the lock it skips on,
+  and into each `nocommit:` record of that stage, the membership the pipeline
+  gives the stage now, where they record another: the first run after the upgrade
+  adds the field to each current-format instance lock it expands, even when the
+  instance skips, and a stage that is no longer an instance, such as a variant
+  `p/cut@b` that skips on the lock instance `p/cut@b` left, clears it. The run
+  changes nothing else: no other field of the lock or the record, no generation,
+  no run-cache entry. A `--no-commit` run changes no lock, and no record of a
+  stage it skips. While a `core.state_dir` move leaves a stage's lock in the
+  project's other state directory, no run writes that lock, so what it records
+  proves nothing: those files are kept until the move is finished and the stage
+  runs or skips again. `pivot status` does not count them among the files of
+  removed stages; its notice that the old stages directory still holds locks,
+  which names that directory, is what reports them. A Pivot that does not know the field refuses
   such a lock in `pivot gc`, so the machines of a project upgrade together.
 - **Keys that leave the plan.** A run that expands a mapped stage removes each
   of its instances whose key the producer's listing no longer holds (`p/cut@b`

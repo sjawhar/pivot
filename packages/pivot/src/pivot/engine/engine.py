@@ -442,25 +442,25 @@ def _remove_orphan(
     state_dir = registry.get_stage_state_dir(info, default_state_dir)
     files_dir = cache_dir / "files"
     stage_lock = lock.StageLock(instance, lock.get_stages_dir(state_dir))
-    record_dirs = expansion.readable_state_dirs(state_dir)
+    record_dirs = state_dir_mod.readable_state_dirs(state_dir)
 
     try:
-        before_lock, before_records = expansion.instance_records(
-            stage_lock, record_dirs, cache_dir=files_dir
-        )
-        before = expansion.orphan_outputs(instance, before_lock, before_records.values())
+        before = expansion.instance_records(stage_lock, record_dirs, cache_dir=files_dir)
+        outputs = expansion.orphan_outputs(instance, before.lock_data, before.records.values())
         requests = [
             artifact_lock.LockRequest(
                 key=types.identity_key(identity), mode=artifact_lock.LockMode.WRITE
             )
-            for identity in before
+            for identity in outputs
         ]
         service = artifact_lock.LocalFlockLockService(state_dir / "locks")
         with service.acquire_many(requests):
-            lock_data, records = expansion.instance_records(
-                stage_lock, record_dirs, cache_dir=files_dir
+            found = expansion.instance_records(stage_lock, record_dirs, cache_dir=files_dir)
+            lock_data, records = found.lock_data, found.records
+            membership = expansion.recorded_instance_of(
+                lock_data, records.values(), lock_elsewhere=found.lock_elsewhere
             )
-            if expansion.recorded_instance_of(lock_data, records.values()) != of:
+            if membership != of:
                 _logger.info(
                     "Keeping '%s', %s: what it records now names no instance of '%s'",
                     instance,
@@ -2790,12 +2790,12 @@ class Engine:
         no_commit: bool,
     ) -> bool:
         """Skip the stage here, without a worker, when its lock shows it current (generations,
-        then the lock comparison, ``_try_skip_with_locks``); return whether it skipped. A lock
-        that records another membership than the pipeline gives the stage now gets this one as
-        it skips (``lock.StageLock.record_instance_of``): the mapped stage of an instance whose
-        lock was written before locks recorded it, and none for a stage that is not an instance,
-        such as a variant that skips on the lock an instance of its name left. A run that
-        commits nothing (``no_commit``) writes neither."""
+        then the lock comparison, ``_try_skip_with_locks``); return whether it skipped. As it
+        skips, its lock and its `nocommit:` records get the membership the pipeline gives the
+        stage now where they record another (``worker.record_membership``): the mapped stage of
+        an instance whose lock was written before locks recorded it, and none for a stage that
+        is not an instance, such as a variant that skips on the lock an instance of its name
+        left. A run that commits nothing (``no_commit``) writes neither."""
         if force:
             return False
 
@@ -2843,7 +2843,7 @@ class Engine:
                 if locked_data is None:
                     return _SkipOutcome.RUN
                 await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
-                outcome = await self._try_skip_with_locks(
+                return await self._try_skip_with_locks(
                     stage_name,
                     stage_info,
                     locked_data,
@@ -2857,16 +2857,8 @@ class Engine:
                     run_id,
                     skip_state_dbs,
                     restore=outs_mode is artifact_lock.LockMode.WRITE,
+                    membership=None if no_commit else stage_lock,
                 )
-                # Under the locks the decision was made under, from the lock read under them,
-                # and only where the lock records another membership than this registration
-                registered = stage_info["instance_of"] if "instance_of" in stage_info else None
-                recorded = locked_data["instance_of"] if "instance_of" in locked_data else None
-                if outcome is _SkipOutcome.SKIPPED and not no_commit and recorded != registered:
-                    await anyio.to_thread.run_sync(
-                        stage_lock.record_instance_of, locked_data, registered
-                    )
-                return outcome
             finally:
                 lock_handle.release()
 
@@ -2898,12 +2890,19 @@ class Engine:
         skip_state_dbs: dict[pathlib.Path, state_mod.StateDB] | None,
         *,
         restore: bool,
+        membership: lock.StageLock | None = None,
     ) -> _SkipOutcome:
         """Perform skip detection while artifact locks are held.
 
         With ``restore``, outputs that differ from the lock are written from the cache, which
         needs WRITE on them. Without it, nothing is written: a cached stage whose outputs
         need restoring returns ``NEEDS_RESTORE``, for the caller to decide again under WRITE.
+
+        ``membership``, the stage's lock as it was read to give ``lock_data``, records the
+        membership the pipeline gives the stage in that lock and the stage's records as it skips
+        (``worker.record_membership``): in the thread call that decided the skip, under the
+        artifact locks it was decided under, so a skip takes no thread hop more than it did
+        before. None, for a run that commits nothing, writes neither.
         """
         from pivot import reads, run_history
         from pivot import skip as skip_mod
@@ -2916,6 +2915,18 @@ class Engine:
             state_mod.save_file_hashes(stage_state_dir, entries, create=False)
 
         def _use_outputs(state_db: state_mod.StateDB) -> _SkipOutcome:
+            outcome = _check_or_restore_outputs(state_db)
+            if outcome is _SkipOutcome.SKIPPED and membership is not None:
+                worker.record_membership(
+                    membership,
+                    lock_data,
+                    stage_state_dir,
+                    stage_info["instance_of"] if "instance_of" in stage_info else None,
+                    reader=state_db,
+                )
+            return outcome
+
+        def _check_or_restore_outputs(state_db: state_mod.StateDB) -> _SkipOutcome:
             file_hash_entries = list[types.FileHashEntry]()
             if not restore:
                 checked = worker.restore_outputs_to_hashes(

@@ -1282,6 +1282,15 @@ class StageLock:
         """Where the active lock's restart proof belongs."""
         return restart_proof_path(self._read_stages_dir, self.stage_name)
 
+    @property
+    def read_elsewhere(self) -> bool:
+        """The last ``read`` took this stage's lock from the project's other stages directory,
+        where a ``core.state_dir`` move left it (``state_dir.other_stages_dir_for``). No writer
+        of this pivot writes a lock there, so such a lock records what the runs before the move
+        left: ``record_instance_of`` leaves it alone, and a reader of its membership counts it as
+        unknown (``expansion.recorded_instance_of``)."""
+        return self._read_path != self.path
+
     def write(
         self,
         data: LockData,
@@ -1427,13 +1436,14 @@ class StageLock:
         behind. A later run that finds the instance's key gone from the plan, or its mapped
         stage unmapped, then removes the files of an instance alone
         (``expansion.recorded_instance_of``). The caller holds the artifact locks it read
-        ``data`` under.
+        ``data`` under, and writes the same membership into the stage's `nocommit:` records
+        (``worker.record_membership``).
 
         Only the lock file is written, every other field as read. A lock an older pivot wrote,
         or one read from the project's other stages directory, is left for the stage's next run.
         A write that fails is logged, and the stage stays skipped."""
         recorded = data["instance_of"] if "instance_of" in data else None
-        if recorded == instance_of or "older_format" in data or self._read_path != self.path:
+        if recorded == instance_of or "older_format" in data or self.read_elsewhere:
             return
         updated = data.copy()
         if instance_of is None:

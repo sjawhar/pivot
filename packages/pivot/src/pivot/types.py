@@ -164,10 +164,12 @@ class NoCommitRecord(TypedDict, total=False):
     and `output_paths` identify the outputs it wrote, `reads` lists the objects it read by hash
     (`pivot.read_by_hash`), when it read any, and `instance_of` names the mapped stage
     (`Pipeline.map`) whose instance ran, when one did, as its lock would. The run writes these
-    (`NoCommitRun`, `StateDB.apply_deferred_writes`), a run the run cache served included. While
-    the outputs on disk still have these hashes, `pivot commit` writes that manifest and those
-    reads when the inputs are these, and refuses the stage when they differ (unless the stage's
-    lock already records those outputs with the inputs of now). `pvt_members` maps each `*.pvt`
+    (`NoCommitRun`, `StateDB.apply_deferred_writes`), a run the run cache served included; a
+    committed run that skips the stage rewrites `instance_of` alone, as it does in the lock
+    (`StateDB.set_no_commit_instance_of`). While the outputs on disk still have these hashes,
+    `pivot commit` writes that manifest and those reads when the inputs are these, and refuses
+    the stage when they differ (unless the stage's lock already records those outputs with the
+    inputs of now). `pvt_members` maps each `*.pvt`
     file Pivot wrote in a directory output (path relative to the project root) to its content
     hash; the feature that keeps those files owns it.
 
