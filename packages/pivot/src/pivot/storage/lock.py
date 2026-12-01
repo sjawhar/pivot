@@ -1284,10 +1284,8 @@ class StageLock:
     @property
     def read_elsewhere(self) -> bool:
         """The last ``read`` took this stage's lock from the project's other stages directory,
-        where a ``core.state_dir`` move left it (``state_dir.other_stages_dir_for``). No writer
-        of this pivot writes a lock there, so such a lock records what the runs before the move
-        left: ``record_instance_of`` leaves it alone, and a reader of its membership counts it as
-        unknown (``expansion.recorded_instance_of``)."""
+        where a ``core.state_dir`` move left it (``state_dir.other_stages_dir_for``).
+        It is not evidence for removing an instance (``expansion.recorded_instance_of``)."""
         return self._read_path != self.path
 
     def write(
@@ -1438,11 +1436,15 @@ class StageLock:
         ``data`` under, and writes the same membership into the stage's `nocommit:` records
         (``worker.record_membership``).
 
-        Only the lock file is written, every other field as read. A lock an older pivot wrote,
-        or one read from the project's other stages directory, is left for the stage's next run.
+        Only the lock file is written, every other field as read. A lock in an older
+        format is left for the stage's next run. In the other stages directory, a skip
+        only clears the field: otherwise finishing or reversing the move could make
+        the stale membership eligible for removal again.
         A write that fails is logged, and the stage stays skipped."""
         recorded = data["instance_of"] if "instance_of" in data else None
-        if recorded == instance_of or "older_format" in data or self.read_elsewhere:
+        if recorded == instance_of or "older_format" in data:
+            return
+        if self.read_elsewhere and instance_of is not None:
             return
         updated = data.copy()
         if instance_of is None:
@@ -1455,11 +1457,11 @@ class StageLock:
                 Dumper=yaml_config.Dumper,
                 sort_keys=False,
             )
-            _write_serialized(self.path, serialized)
+            _write_serialized(self._read_path, serialized)
         except (OSError, yaml.YAMLError) as e:
             logger.warning(
                 "Could not record in %s that '%s' is an instance of %s: %s",
-                self.path,
+                self._read_path,
                 self.stage_name,
                 "no mapped stage" if instance_of is None else f"'{instance_of}'",
                 e,

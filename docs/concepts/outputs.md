@@ -488,13 +488,13 @@ key's chain only, and a new file runs the producer and the new chain only.
   `p/cut@b` that skips on the lock instance `p/cut@b` left, clears it. The run
   changes nothing else: no other field of the lock or the record, no generation,
   no run-cache entry. A `--no-commit` run changes no lock, and no record of a
-  stage it skips. While a `core.state_dir` move leaves a stage's lock in the
-  project's other state directory, no run writes that lock, so what it records
-  proves nothing: those files are kept until the move is finished and the stage
-  runs or skips again. `pivot status` does not count them among the files of
-  removed stages; its notice that the old stages directory still holds locks,
-  which names that directory, is what reports them. A Pivot that does not know the field refuses
-  such a lock in `pivot gc`, so the machines of a project upgrade together.
+  stage it skips. While a `core.state_dir` move leaves a lock in the project's
+  other state directory, Pivot keeps the files that lock names. `pivot status`
+  reports the old directory rather than counting those files as removed stages.
+  A committed skip for a replacement variant clears stale `instance_of` in the
+  old lock so that finishing or reversing the move does not remove the variant's
+  files. A Pivot that does not know the field refuses such a lock in `pivot gc`,
+  so upgrade the machines of a project together.
 - **Keys that leave the plan.** A run that expands a mapped stage removes each
   of its instances whose key the producer's listing no longer holds (`p/cut@b`
   once `p/plan` writes no `b.yaml`): its outputs in the workspace, at the paths

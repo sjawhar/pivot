@@ -225,7 +225,9 @@ When `core.state_dir` names another directory but `.pivot` holds stage locks or 
 Pivot reads a stage lock missing from the configured directory, and its cached objects, from
 `.pivot`. Earlier Pivot releases kept them there, and so does a run while `core.state_dir` is
 unset or cannot be used (an empty value, or a path that is not a writable directory). Pivot
-warns once per command and directs new writes to the configured state directory. The warning
+warns once per command and directs new writes to the configured state directory.
+A committed skip may clear stale instance membership from an existing lock in
+the other directory, so that moving the lock cannot reactivate it. The warning
 says how to move the locks: `mv <project>/.pivot/stages "<state dir>/stages"`, which works
 whether or not git tracks them, or, when `<state dir>/stages` already exists or `<state dir>`
 does not, to move the lock files into `<state dir>/stages`. Delete them instead if a run that

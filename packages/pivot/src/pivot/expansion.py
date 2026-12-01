@@ -761,9 +761,8 @@ def recorded_instance_of(
     the lock, so neither decides alone.
 
     ``lock_elsewhere``, a lock read from the project's other stages directory during a
-    ``core.state_dir`` move (``lock.StageLock.read_elsewhere``), is unknown membership whatever
-    it records: no skip of this pivot rewrites a lock there, so it still names what the runs
-    before the move left."""
+    ``core.state_dir`` move (``lock.StageLock.read_elsewhere``), is not evidence for
+    removal. A committed skip can clear membership there but cannot add it."""
     if lock_elsewhere:
         return None
     named = {record["instance_of"] if "instance_of" in record else None for record in records}
