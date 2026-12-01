@@ -37,6 +37,8 @@ import inspect
 import json
 import pathlib
 import re
+import socket
+import threading
 import uuid
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -1725,6 +1727,76 @@ def test_an_unreachable_remote_is_named_once_and_every_stage_runs(
     )
 
 
+@contextlib.contextmanager
+def _silent_server() -> Iterator[str]:
+    """A local server that accepts each connection and never answers, as a hung server or a
+    proxy whose upstream is gone does. Yields its URL."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(64)
+    server.settimeout(0.2)
+    stop = threading.Event()
+    held = list[socket.socket]()
+
+    def accept() -> None:
+        while not stop.is_set():
+            try:
+                connection, _ = server.accept()
+            except TimeoutError:
+                continue
+            held.append(connection)
+
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.getsockname()[1]}"
+    finally:
+        stop.set()
+        thread.join()
+        for connection in held:
+            connection.close()
+        server.close()
+
+
+@pytest.mark.parametrize("kind", ["s3", "gcs"])
+def test_a_remote_that_never_answers_a_row_read_is_unreachable(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, kind: str
+) -> None:
+    """A remote that accepts each connection and never answers: once its row read times out
+    after ``remote.retries``, the read is an ``unreachable`` miss, as a refused connection is
+    (A15), in the worker (``fetch_row``) and in the walk (``lookup_row``) alike, so a run names
+    the remote once and reads no more rows from it (design item 7: an outage costs one ask). Read
+    as an ``error`` miss, each stage of a run asks it again and waits out every read (found by
+    the tester on GCS: `pivot repro --remote-run-cache` took 61 s a stage at ``remote.retries``
+    0, and one row read took 717 s at the default 10). The read timeout is cut to 1 s here."""
+    monkeypatch.setattr(gcs, "STREAM_READ_TIMEOUT", 1)
+    monkeypatch.setattr(storage, "STREAM_READ_TIMEOUT", 1)
+    monkeypatch.setattr(storage, "_cached_s3_config", None)
+    mocker.patch.object(config, "get_remote_retries", return_value=0)
+    clone = _clone(tmp_path / "project")
+    outs = _info(clone)["outs"]
+    with _silent_server() as url:
+        remote: _Remote
+        if kind == "s3":
+            for name, value in {"AWS_ENDPOINT_URL": url, **_AWS_KEYS}.items():
+                monkeypatch.setenv(name, value)
+            remote = storage.S3Remote("s3://silent-bucket/cache/")
+        else:
+            monkeypatch.setenv("STORAGE_EMULATOR_HOST", url)
+            remote = gcs.GCSRemote("gs://silent-bucket/cache/")
+        fetched, downloaded = asyncio.run(
+            run_cache.fetch_row(remote, _STAGE, "0" * 64, outs, clone.files)
+        )
+        looked_up = asyncio.run(run_cache.lookup_row(remote, _STAGE, "0" * 64, outs, clone.files))
+
+    assert downloaded == []
+    for miss in (fetched, looked_up):
+        assert isinstance(miss, run_cache.RowMiss)
+        assert miss.kind == "unreachable", miss
+        for text in _CLIENT_TEXTS:
+            assert text not in miss.detail, text
+
+
 # =============================================================================
 # A stage the run cache never restores, and the option off (A17, A22)
 # =============================================================================
@@ -2504,6 +2576,42 @@ def test_a_push_leaves_an_unreadable_row_and_names_it(
         f"the row cannot be read: {why} at {url}, so this push leaves it; delete it with "
         + f"'{_DELETE_COMMAND[type(remote)]} {url}' and push again",
     )
+    assert "replace_run_cache_entry" not in _methods(calls)
+    assert _stored(remote, ran.key) == body
+
+
+def test_a_push_leaves_a_row_for_other_outputs_and_names_it(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """The row at the stage's key names other outputs than the stage declares, and the remote
+    holds every object it names. No restore reads it (A11: a miss, ``other_outputs``, and the
+    stage runs), so the push, which reads another writer's row as a restore reads it, leaves it
+    and names it with the command that deletes it (unreadable, as B33), never counting it as
+    already on the remote: a push that keeps it silently leaves every later restore of the stage
+    a miss, with nothing that names the delete that clears it (found by the tester on real GCS:
+    each clone ran the stage, and each push printed ``already on the remote`` and exit 0)."""
+    ran = _ran(clone_a, output_queue)
+    _upload(remote, clone_a, ran.objects)
+    (output,) = ran.entry["output_hashes"]
+    body = _json({**ran.entry, "output_hashes": [{**output, "path": "skip/other"}]})
+    _put_row(remote, ran.key, body)
+    info = _info(clone_a, remote=_ref(remote))
+    restore = asyncio.run(
+        run_cache.lookup_row(remote, _STAGE, ran.key, info["outs"], clone_a.files)
+    )
+    assert isinstance(restore, run_cache.RowMiss)
+    assert restore.kind == "other_outputs", "no restore reads the row"
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_a, ran)
+
+    url = _row_url(remote, ran.key)
+    assert pushed.outcome == "unreadable", pushed
+    assert url in pushed.detail
+    assert f"'{_DELETE_COMMAND[type(remote)]} {url}'" in pushed.detail
     assert "replace_run_cache_entry" not in _methods(calls)
     assert _stored(remote, ran.key) == body
 
