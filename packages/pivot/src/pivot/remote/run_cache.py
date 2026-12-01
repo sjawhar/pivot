@@ -144,7 +144,8 @@ def _named_objects(
 
 def _request_miss(error: exceptions.RemoteError) -> RowMiss:
     """The miss a failed request to the remote is: ``unreadable`` for a row over the size a row
-    may hold (``protocol.MAX_ROW_BYTES``), ``unreachable`` when no connection could be made,
+    may hold (``protocol.MAX_ROW_BYTES``), ``unreachable`` for ``RemoteUnreachableError`` (no
+    connection could be made, or a row read lost its connection or timed out after the retries),
     ``refused`` when the remote refused it (403), ``error`` otherwise."""
     if isinstance(error, exceptions.RemoteRowTooLargeError):
         return _unreadable(exceptions.describe_error(error))
@@ -262,6 +263,33 @@ async def _fetch_objects(
     return await _download(remote, lacking, cache_dir, downloaded)
 
 
+def _row_entry(
+    body: bytes, declared: list[str]
+) -> tuple[run_history.RunCacheEntry, set[str], list[types.DirHash]] | RowMiss:
+    """The row ``body`` holds, as a restore reads it: when it parses (``parse_row``) and names
+    exactly the outputs ``declared`` (their identity keys), with what it names before its
+    directories' listings are read (``_named_objects``); else the miss (``other_outputs`` for a
+    row that names other outputs). A push reads another writer's row through it too
+    (``push_row``), so it keeps no row that a restore would not read."""
+    entry = parse_row(body)
+    if isinstance(entry, RowMiss):
+        return entry
+    expected = sorted(declared)
+    held = sorted(output["path"] for output in entry["output_hashes"])
+    if held != expected:
+        return RowMiss(
+            "other_outputs",
+            _one_line(
+                f"the row names the outputs {', '.join(held) or 'none'}, and the stage "
+                + f"declares {', '.join(expected) or 'none'}"
+            ),
+        )
+    named_objects = _named_objects(entry)
+    if isinstance(named_objects, RowMiss):
+        return named_objects
+    return entry, *named_objects
+
+
 async def _read_entry(
     remote: protocol.RemoteStorage,
     stage_name: str,
@@ -269,32 +297,15 @@ async def _read_entry(
     stage_outs: list[types.ArtifactRef],
 ) -> tuple[run_history.RunCacheEntry, set[str], list[types.DirHash]] | RowMiss:
     """The row of ``stage_name`` at ``run_key`` on ``remote`` (its bytes alone,
-    ``get_run_cache_body``), when it parses (``parse_row``) and names exactly the stage's outputs
-    (``stage_outs``), with what it names before its directories' listings are read
-    (``_named_objects``); else the miss (``no_row`` when the remote holds no row at the key)."""
+    ``get_run_cache_body``), read as ``_row_entry`` reads it against the stage's outputs
+    (``stage_outs``); else the miss (``no_row`` when the remote holds no row at the key)."""
     try:
         body = await remote.get_run_cache_body(stage_name, run_key)
     except exceptions.RemoteError as e:
         return _request_miss(e)
     if body is None:
         return RowMiss("no_row", "the remote holds no row at the stage's run key")
-    entry = parse_row(body)
-    if isinstance(entry, RowMiss):
-        return entry
-    declared = sorted(types.identity_key(ref.identity) for ref in stage_outs)
-    held = sorted(output["path"] for output in entry["output_hashes"])
-    if held != declared:
-        return RowMiss(
-            "other_outputs",
-            _one_line(
-                f"the row names the outputs {', '.join(held) or 'none'}, and the stage "
-                + f"declares {', '.join(declared) or 'none'}"
-            ),
-        )
-    named_objects = _named_objects(entry)
-    if isinstance(named_objects, RowMiss):
-        return named_objects
-    return entry, *named_objects
+    return _row_entry(body, [types.identity_key(ref.identity) for ref in stage_outs])
 
 
 def _members(record: types.DirHash, files_dir: pathlib.Path) -> listing.DirListing | RowMiss:
@@ -451,11 +462,12 @@ class RowPush(NamedTuple):
     object it names. ``already``: a row was there whose objects the remote all holds, and none
     of them was sent. ``repaired``: a row was there, objects it names that the remote had lost
     were sent again, and that row was kept. ``replaced``: a row was there that names an object no
-    one can send again, and this push's row replaced it. ``unreadable``: a row was there that
-    this pivot cannot read, so its objects cannot be known; it was left. ``no_row``: the stage's
-    objects were pushed, and it has no row to push. ``not_committed``: a ``--no-commit`` run ran
-    or restored the stage, so nothing of it was committed and nothing was pushed. ``failed``:
-    the push could not read the stage's records, send an object or write the row."""
+    one can send again, and this push's row replaced it. ``unreadable``: a row was there that no
+    restore reads (this pivot cannot read it, so its objects cannot be known, or it names other
+    outputs than the stage declares); it was left. ``no_row``: the stage's objects were pushed,
+    and it has no row to push. ``not_committed``: a ``--no-commit`` run ran or restored the
+    stage, so nothing of it was committed and nothing was pushed. ``failed``: the push could not
+    read the stage's records, send an object or write the row."""
 
     outcome: Literal[
         "created",
@@ -760,9 +772,9 @@ async def _repair(  # noqa: PLR0913 - the row's objects, the stores, and what th
 
 
 def _left_unreadable(remote: protocol.RemoteStorage, url: str, sent: int, why: str) -> RowPush:
-    """The ``unreadable`` push of a row already at ``url`` that this pivot cannot read (``why``,
-    an ``unreadable`` miss's detail), which the push leaves, naming the command that deletes it;
-    ``sent`` objects were sent."""
+    """The ``unreadable`` push of a row already at ``url`` that no restore reads (``why``, the
+    detail of an ``unreadable`` or an ``other_outputs`` miss), which the push leaves, naming the
+    command that deletes it; ``sent`` objects were sent."""
     scheme, _, _ = remote_config.validate_remote_url(remote.url)
     return RowPush(
         "unreadable",
@@ -790,16 +802,18 @@ async def push_row(
     once.
 
     A row already at the key is read with its version. The same bytes are ``already`` there
-    (``repaired`` when this push sent objects they name). Other bytes have each object they name
+    (``repaired`` when this push sent objects they name). Other bytes are read as a restore reads
+    them (``_row_entry``), against the outputs ``entry`` names, which are the stage's
+    (``stage_row`` builds it from the lock). A row no restore reads (it does not parse, it names
+    other outputs than the stage declares, or its objects cannot be named) is left
+    (``unreadable``), naming the command that deletes it. Any other has each object it names
     confirmed, but for those of ``objects``, just confirmed, and each one the remote lacks and the
     cache holds sent again (``repaired``, or ``already`` when none of theirs was sent); a row that
     still names an object no one can send again is replaced by this one at the version read
     (``replaced``), and a replace that finds it rewritten reads it again; one deleted since is
-    created again. A row this pivot cannot read, as a restore cannot (it does not parse, or its
-    objects cannot be named), is left (``unreadable``), naming the command that deletes it. A row
-    rewritten before each of ``_WRITE_ATTEMPTS`` writes, a request the remote fails, or an object
-    in neither the cache nor the remote fails the push (``failed``), naming the row or the object
-    and why."""
+    created again. A row rewritten before each of ``_WRITE_ATTEMPTS`` writes, a request the
+    remote fails, or an object in neither the cache nor the remote fails the push (``failed``),
+    naming the row or the object and why."""
     sent = set[str]()
     confirmed = set(objects)
     failure = await _send_stage_objects(remote, cache_dir, sorted(confirmed), jobs, sent)
@@ -810,6 +824,7 @@ async def push_row(
         return RowPush("no_row", len(sent), "")
     url = row_url(remote.url, stage_name, run_key)
     body = run_history.serialize_to_bytes(entry)
+    declared = [output["path"] for output in entry["output_hashes"]]
     try:
         if await remote.put_run_cache_entry(stage_name, run_key, body):
             return RowPush("created", len(sent), "")
@@ -830,13 +845,11 @@ async def push_row(
         if row is not None and row.body == body:
             return RowPush("repaired" if sent else "already", len(sent), "")
         if row is not None:
-            theirs = parse_row(row.body)
-            # What the row names, as a restore reads it (``_read_entry``): a row whose objects
-            # cannot be named is one this pivot cannot read
-            read = theirs if isinstance(theirs, RowMiss) else _named_objects(theirs)
+            read = _row_entry(row.body, declared)
             if isinstance(read, RowMiss):
                 return _left_unreadable(remote, url, len(sent), read.detail)
-            repaired = await _repair(remote, cache_dir, *read, jobs, sent, confirmed)
+            _, named, listings = read
+            repaired = await _repair(remote, cache_dir, named, listings, jobs, sent, confirmed)
             if isinstance(repaired, str):
                 return RowPush("failed", len(sent), repaired)
             if not repaired.lost:

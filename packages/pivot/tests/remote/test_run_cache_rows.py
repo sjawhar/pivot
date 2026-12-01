@@ -5,8 +5,9 @@
 Rows E1-E5, E8, E11-E13 and E16 of Table E in BET-1792's plan run on S3 (moto) and on GCS
 (fake-gcs-server, which needs Docker: skipped without it, run in CI). B9's backend half runs on
 fake-gcs-server alone: moto checks ``If-None-Match`` before it stores, outside any lock, so two
-concurrent creates can both succeed there. B11, and an S3 answer that names no length, run on a
-mocked S3 client, as ``test_s3_remote.py`` mocks S3's errors.
+concurrent creates can both succeed there. B11, an S3 answer that names no length, and an S3 row
+read or write that times out, run on a mocked S3 client, as ``test_s3_remote.py`` mocks S3's
+errors.
 
 A row lives at ``<prefix>ac/<stage name>/<64-hex run key>.json`` and holds the bytes of the local
 row (``run_history.serialize_to_bytes``). Each test reads what the backend stored with the
@@ -401,6 +402,91 @@ async def test_an_unreachable_row_call_raises_unreachable(
         await remote.get_run_cache_body(_STAGE, _RUN_KEY)
     with pytest.raises(exceptions.RemoteUnreachableError):
         await remote.replace_run_cache_entry(_STAGE, _RUN_KEY, _row("second"), "1")
+
+
+# The answer botocore gives up on, and its text: a get it sent remote.retries times more, or a
+# body read aiobotocore timed out (``AioReadTimeoutError``, a ``ReadTimeoutError`` too)
+_TIMED_OUT_URL = "http://127.0.0.1:9/bucket/prefix/ac/x"
+_TIMED_OUT = f'Read timeout on endpoint URL: "{_TIMED_OUT_URL}"'
+
+
+class _StalledBody:
+    """The body of an S3 answer whose bytes never come, after its headers did: each read raises
+    ``timeout`` when given, else waits until it is cancelled."""
+
+    _timeout: Exception | None
+
+    def __init__(self, timeout: Exception | None = None) -> None:
+        self._timeout = timeout
+
+    async def read(self, amt: int) -> bytes:
+        if self._timeout is not None:
+            raise self._timeout
+        await asyncio.Event().wait()
+        return b""
+
+    def close(self) -> None:
+        pass
+
+
+async def _get_times_out(**kwargs: object) -> dict[str, object]:
+    raise botocore_exc.ReadTimeoutError(endpoint_url=_TIMED_OUT_URL)
+
+
+async def _body_waits(**kwargs: object) -> dict[str, object]:
+    return {"Body": _StalledBody(), "ContentLength": 64, "ETag": '"e"'}
+
+
+async def _body_read_times_out(**kwargs: object) -> dict[str, object]:
+    timeout = botocore_exc.ReadTimeoutError(endpoint_url=_TIMED_OUT_URL)
+    return {"Body": _StalledBody(timeout), "ContentLength": 64, "ETag": '"e"'}
+
+
+@pytest.mark.parametrize(
+    ("get_object", "cause"),
+    [
+        pytest.param(_get_times_out, _TIMED_OUT, id="get"),
+        pytest.param(_body_waits, "S3 sent no bytes of it for 0.1 s", id="body-wait"),
+        pytest.param(_body_read_times_out, _TIMED_OUT, id="body-read"),
+    ],
+)
+async def test_an_s3_row_read_that_times_out_is_unreachable_and_a_write_is_not(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    get_object: Callable[..., Awaitable[dict[str, object]]],
+    cause: str,
+) -> None:
+    """S3 takes the connection and does not answer within ``STREAM_READ_TIMEOUT`` (0.1 s here):
+    the get itself, once botocore's ``remote.retries`` retries are spent, or the body after the
+    headers (the per-chunk ``asyncio.wait_for``, or aiobotocore's own read timeout, whichever
+    ends first). A row read, the bytes alone or with their ETag, raises
+    ``RemoteUnreachableError`` naming the row and the wait, as a refused connection does (E5), so
+    a run reads no more rows from a remote that hangs (design item 7). A row write whose answer
+    times out stays the write's error: S3 may have stored it, and the push fails either way."""
+    monkeypatch.setattr(storage, "STREAM_READ_TIMEOUT", 0.1)
+    client = mocker.AsyncMock()
+    client.get_object = get_object
+    client.put_object = mocker.AsyncMock(
+        side_effect=botocore_exc.ReadTimeoutError(endpoint_url=_TIMED_OUT_URL)
+    )
+    remote = storage.S3Remote("s3://bucket/prefix")
+    test_s3_remote._helper_patch_s3_client(mocker, remote, client)
+
+    with pytest.raises(exceptions.RemoteError) as body_read:
+        await remote.get_run_cache_body(_STAGE, _RUN_KEY)
+    with pytest.raises(exceptions.RemoteError) as versioned_read:
+        await remote.get_run_cache_entry(_STAGE, _RUN_KEY)
+    with pytest.raises(exceptions.RemoteError) as write:
+        await remote.put_run_cache_entry(_STAGE, _RUN_KEY, _row("first"))
+
+    location = f"s3://bucket/prefix/ac/{_STAGE}/{_RUN_KEY}.json"
+    for read in (body_read.value, versioned_read.value):
+        assert type(read) is exceptions.RemoteUnreachableError
+        assert str(read) == (
+            f"Cannot reach S3 to read {location}: {cause}. Check network connectivity."
+        )
+    assert type(write.value) is exceptions.RemoteConnectionError
+    assert str(write.value) == f"S3 write error for {location}: {_TIMED_OUT}"
 
 
 # -----------------------------------------------------------------------------

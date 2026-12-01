@@ -46,10 +46,13 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   takes the bytes alone (`get_run_cache_body`: GCS one media download, no metadata request).
 - Raise `RemoteUnreachableError` only when no connection could be made after the retries (DNS,
   refused, connect timeout, TLS, proxy connect; on S3 also a connection reset, which botocore
-  reports as `ConnectionError`, and on GCS a run-cache row read's, `gcs.GCSRemote._read_row`):
-  `get` then stops using the remote for the rest of the command. Any other failure, a GCS object
-  request's connection reset included, is that object's or that call's error (a `RemoteError`
-  subclass); each backend's docstrings say which.
+  reports as `ConnectionError`), and for a run-cache row read also when its connection was lost
+  or it timed out after the retries (S3 `storage._row_error` and `_row_stream_error`, GCS
+  `gcs.GCSRemote._read_row`): `get` then stops using the remote for the rest of the command, and
+  a run reads no more rows from it, so a remote that hangs costs one read's retries. Any other
+  failure, a GCS object request's connection reset and an object request's read timeout
+  included, is that object's or that call's error (a `RemoteError` subclass); each backend's
+  docstrings say which.
 - No GCS error or log line carries an HTTP client exception's str or repr, or chains one as its
   cause: aiohttp's repr holds the request headers, and so the bearer token. Report the status and
   Google's message and raise `from None` (`gcs._describe`, `gcs._remote_error`).

@@ -248,10 +248,11 @@ its first 16 characters.
   objects), a lock that records no hash of a dependency added since the stage last ran, or a
   metric output, counts as `without a row`. A request for the row that fails, or an object in
   neither the local cache nor the remote, fails the push (exit 1), naming the stage and why;
-  `pivot push` names every such stage. A row this Pivot cannot read, as a restore cannot (it does
-  not parse, it is over 16 MiB, or the objects it names cannot be known: an older Pivot's inline
-  directory listing that is malformed, a directory record without its size), is left and counted
-  `unreadable` (see below).
+  `pivot push` names every such stage. A row at the key that no restore reads is left and
+  counted `unreadable`, never `already on the remote` (see below): one this Pivot cannot read (it
+  does not parse, it is over 16 MiB, or the objects it names cannot be known: an older Pivot's
+  inline directory listing that is malformed, a directory record without its size), or one that
+  names other outputs than the stage declares.
 - `pivot push --remote-run-cache` and `pivot repro --push` push several stages at once and share
   `remote.jobs` between them: about its square root of stages at once, each with as many
   requests at once, so the requests in flight stay within `remote.jobs`.
@@ -304,12 +305,16 @@ Stage 'p/first': remote run cache miss at s3://team-bucket/pivot-cache/ac/p/firs
 ```
 
 A remote that cannot be reached is named once (`Remote 'origin' (…) cannot be reached: …`), and
-the run reads no more rows from it.
+the run reads no more rows from it. Such a remote is one no connection can be made to, one that
+drops a row read's connection, or one that does not answer a row read within 60 seconds, on
+each of the `remote.retries` retries too: the first row read waits out every try, and no later
+stage waits again. An object download whose answer times out still fails only that object.
 
 To clear a broken row:
 
-- A row this Pivot cannot read (see [How a push writes a row](#how-a-push-writes-a-row)): a push
-  leaves it and names it with the command that deletes it,
+- A row this Pivot cannot read, or one that names other outputs than the stage declares (see
+  [How a push writes a row](#how-a-push-writes-a-row)): a push leaves it and names it with the
+  command that deletes it,
   `… so this push leaves it; delete it with 'aws s3 rm s3://…/ac/p/first/….json' and push
   again` (`gcloud storage rm` on GCS). Delete it, then run `pivot push --remote-run-cache` where
   the stage's lock and local row are.

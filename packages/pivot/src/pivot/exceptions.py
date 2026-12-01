@@ -574,8 +574,10 @@ class RemoteConnectionError(RemoteError):
 class RemoteUnreachableError(RemoteConnectionError):
     """Raised when a connection to the remote cannot be made after the retries: a DNS failure, a
     refused connection, a connect timeout, a TLS failure or a proxy that cannot be connected to.
-    Every object of the remote fails the same way, unlike a failure of one object on a remote
-    that answered."""
+    A run-cache row read also raises it for a connection that was lost, or a read the remote did
+    not answer in time after the retries (each backend's row read says which), so a run reads no
+    more rows from that remote. Every object of the remote fails the same way, unlike a failure
+    of one object on a remote that answered."""
 
 
 class RemoteAccessDeniedError(RemoteConnectionError):

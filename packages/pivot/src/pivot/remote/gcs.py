@@ -622,10 +622,12 @@ class GCSRemote:
         """What ``read`` returns for the row of ``stage_name`` at ``run_key``, given a client, the
         row's key and its URL; None on 404 (no row). Any other failure of the read is
         ``_remote_error``'s, an answer the client library cannot parse (``ValueError``) among
-        them, except a connection an OS error lost (``ConnectionError``, aiohttp's
-        ``ClientConnectionResetError`` among them): that is ``RemoteUnreachableError`` here, as
-        on S3, so the run reads no more rows from the remote. A download that fails so fails only
-        its own object (``_remote_error``)."""
+        them, except two that are ``RemoteUnreachableError`` here, as on S3, so the run reads no
+        more rows from the remote: a connection an OS error lost (``ConnectionError``, aiohttp's
+        ``ClientConnectionResetError`` among them), and a read the server did not answer within
+        ``STREAM_READ_TIMEOUT`` once ``_with_retries`` gave up (``TimeoutError``, aiohttp's
+        ``ServerTimeoutError`` and ``SocketTimeoutError`` among them). A download that fails so
+        fails only its own object (``_remote_error``)."""
         key = keys.run_cache_key(self._prefix, stage_name, run_key)
         location = self._location(key)
         async with self._client() as client:
@@ -636,7 +638,14 @@ class GCSRemote:
                     return None
                 raise _remote_error(e, "read", location) from None
             except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
-                if isinstance(e, ConnectionError):
+                # Which class a row read's timeout reaches here as, run with STREAM_READ_TIMEOUT 1
+                # against a local server: one that never answers gives aiohttp's
+                # SocketTimeoutError (at remote.retries 0 and 1 the read took 1 s and 2 s:
+                # ``_with_retries`` sends it again), as the test
+                # test_a_remote_that_never_answers_a_row_read_is_unreachable[gcs] runs it; one
+                # that sends the headers and no body gives SocketTimeoutError for the metadata
+                # read, and the media download's per-chunk asyncio.wait_for a bare TimeoutError
+                if isinstance(e, (ConnectionError, TimeoutError)):
                     raise _unreachable(e, "read", location) from None
                 raise _remote_error(e, "read", location) from None
 
