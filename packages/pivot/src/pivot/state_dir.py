@@ -36,6 +36,8 @@ class StateDirWarnings(typing.TypedDict):
     legacy: set[pathlib.Path]
     # Effective cache directories reported as overlapping the stage-lock directory.
     cache_stage_overlap: set[tuple[pathlib.Path, pathlib.Path]]
+    # Cache directories in the project reported as having no ignore file.
+    unignored_caches: set[pathlib.Path]
     # Configured state directories whose stale ``.pivot`` locks were reported.
     stale: set[pathlib.Path]
 
@@ -129,6 +131,11 @@ class StateDirInvocation(typing.TypedDict):
     # The listed caches a naming step of this record could not reach and already warned about
     # (``first_unreachable_cache_report``).
     unreachable_caches: set[str]
+    # Per project root, the cache root ``config.make_dirs`` found for it (None when its config
+    # names none it can use) and whether that root was seen to exist: a shard below an existing
+    # cache then costs no second resolution. Forgotten with the resolutions
+    # (``clear_state_dir_cache``).
+    cache_roots: dict[pathlib.Path, tuple[pathlib.Path | None, bool]]
 
 
 # Set by the CLI callback for one CLI invocation, by a worker for one stage, and by a library
@@ -146,6 +153,12 @@ _invocation = contextvars.ContextVar[StateDirInvocation | None](
 def _reported() -> StateDirWarnings | None:
     invocation = _invocation.get()
     return None if invocation is None else invocation["reported"]
+
+
+def recorded_cache_roots() -> dict[pathlib.Path, tuple[pathlib.Path | None, bool]] | None:
+    """This record's cache roots, kept by ``config.make_dirs``, or None outside a record."""
+    invocation = _invocation.get()
+    return None if invocation is None else invocation["cache_roots"]
 
 
 def first_unreachable_cache_report(cache_id: str) -> bool:
@@ -641,6 +654,22 @@ def report_cache_stage_overlap(
     )
 
 
+def report_cache_without_ignore_file(cache_dir: pathlib.Path) -> None:
+    """Warn once per invocation that the cache ``cache_dir``, inside the project, has no ignore
+    file, and give the line that adds one."""
+    reported = _reported()
+    if reported is None or cache_dir in reported["unignored_caches"]:
+        return
+    reported["unignored_caches"].add(cache_dir)
+    logger.warning(
+        "cache directory %s has no .gitignore, so git lists the cache objects in it unless "
+        + "another ignore file covers them. Pivot adds that file only to a cache directory it "
+        + "creates; if this one holds nothing but the cache, add it with: echo '*' > %s",
+        cache_dir,
+        shlex.quote(os.fspath(cache_dir / ".gitignore")),
+    )
+
+
 def begin_invocation(
     *,
     report: bool,
@@ -663,6 +692,7 @@ def begin_invocation(
             unusable=set[pathlib.Path](),
             legacy=set[pathlib.Path](),
             cache_stage_overlap=set[tuple[pathlib.Path, pathlib.Path]](),
+            unignored_caches=set[pathlib.Path](),
             stale=set[pathlib.Path](),
         )
         if report
@@ -684,6 +714,7 @@ def begin_invocation(
                 str, tuple[tuple[int, int, int, int], tuple["DirectoryRecord", ...]]
             ](),
             unreachable_caches=set[str](),
+            cache_roots=dict[pathlib.Path, tuple[pathlib.Path | None, bool]](),
         )
     )
 
@@ -742,6 +773,7 @@ def clear_state_dir_cache() -> None:
     if invocation is not None:
         invocation["resolved"].clear()
         invocation["fallback"].clear()
+        invocation["cache_roots"].clear()
 
 
 def ignored_global_state_dir_message(
@@ -797,8 +829,9 @@ def report_ignored_global_state_dir() -> bool:
     return True
 
 
-def create_gitignore_if_absent(path: pathlib.Path) -> bool:
-    """Write the default ignore template to ``path`` only if nothing exists there.
+def create_gitignore_if_absent(path: pathlib.Path, content: str = STATE_GITIGNORE_CONTENT) -> bool:
+    """Write ``content``, the default ignore template unless given, to ``path`` only if nothing
+    exists there.
 
     ``O_EXCL`` fails on any existing entry, including a dangling symlink, and never follows one.
     Returns whether the file was created.
@@ -808,7 +841,7 @@ def create_gitignore_if_absent(path: pathlib.Path) -> bool:
     except FileExistsError:
         return False
     with os.fdopen(descriptor, "w") as gitignore:
-        gitignore.write(STATE_GITIGNORE_CONTENT)
+        gitignore.write(content)
     return True
 
 
@@ -828,47 +861,6 @@ def make_state_dir(state_dir: pathlib.Path) -> pathlib.Path:
         return state_dir
     create_gitignore_if_absent(state_dir / ".gitignore")
     return state_dir
-
-
-def make_dirs(path: pathlib.Path) -> None:
-    """``path.mkdir(parents=True, exist_ok=True)`` for every directory Pivot creates for state.
-
-    When ``path`` lies inside the current project's configured state directory, that directory
-    is first created through ``ensure_state_dir``, so it gets its ``.gitignore`` before anything
-    is written inside it. The decision is made on the path the kernel will open
-    (``os.path.realpath``), which is how the configured value itself is resolved
-    (``resolve_state_dir_value``), so one destination gets one answer however it is spelled: a
-    ``..`` segment, a relative path from a subdirectory of the project, or a path through a
-    symbolic link to the project. Outside a project, or outside its state directory, this only
-    creates ``path``.
-    """
-    if not path.is_dir():
-        try:
-            root = project.get_project_root()
-            state_dir = state_dir_or_default(root)
-            resolved = pathlib.Path(os.path.realpath(path))
-        except (exceptions.ProjectNotInitializedError, OSError):
-            pass
-        else:
-            if state_dir != root / ".pivot" and resolved.is_relative_to(state_dir):
-                ensure_state_dir(root)
-    path.mkdir(parents=True, exist_ok=True)
-
-
-def make_nested_cache_dir(cache_dir: pathlib.Path) -> None:
-    """Create a custom cache directory inside the state directory, ignoring all of it.
-
-    The state directory's template ignores only ``/cache/``, so a cache at another path inside
-    it gets its own ``*`` ignore file when this call creates the directory. An existing
-    directory is left as it is.
-    """
-    try:
-        cache_dir.mkdir(parents=True)
-    except FileExistsError:
-        return
-    descriptor = os.open(cache_dir / ".gitignore", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-    with os.fdopen(descriptor, "w") as gitignore:
-        gitignore.write("# Pivot cache; never commit it\n*\n")
 
 
 def locate_state_dir(root: pathlib.Path) -> pathlib.Path:

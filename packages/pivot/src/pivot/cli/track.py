@@ -286,6 +286,10 @@ def track(ctx: click.Context, paths: tuple[str, ...], force: bool) -> None:
     quiet = cli_ctx["quiet"]
 
     project_root = project.get_project_root()
+    config.refuse_workspace_paths_in_cache(
+        (("the pivot track target", pathlib.Path(path_str).absolute()) for path_str in paths),
+        project_root,
+    )
     cache_dir = config.get_cache_dir() / "files"
 
     # Every pipeline's outputs and stages, not only the pipeline this directory selects: a file
