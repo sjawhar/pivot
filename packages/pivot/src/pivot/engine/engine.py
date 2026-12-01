@@ -412,26 +412,25 @@ def _read_map_keys(source: types.ArtifactIdentity, map_run: _MapRun) -> list[tup
 def _remove_orphan(
     info: RegistryStageInfo,
     instance: str,
-    of: str,
     why: str,
     *,
     store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
-    cache_dir: pathlib.Path,
+    files_dir: pathlib.Path,
     default_state_dir: pathlib.Path,
 ) -> bool:
-    """Remove ``instance``, an instance of ``of``, ``info``'s stage, that no plan holds: one
-    whose key left the plan of a mapped stage (``info`` the template's), or one a stage that is
-    no longer mapped keeps from when it was (``why`` says which, for the warning). Its outputs
-    go at the paths its lock and `nocommit:` record prove it wrote
-    (``expansion.orphan_outputs``), then every `nocommit:` record, then its listings, restart
-    proof and lock, the lock last (``lock.remove_stage_files``), so a removal cut short leaves
-    what names the instance to the next run. The cache keeps every object.
+    """Remove ``instance``, an instance of ``info``'s stage, that no plan holds: one whose key
+    left the plan of a mapped stage (``info`` the template's), or one a stage that is no longer
+    mapped keeps from when it was (``why`` says which, for the warning). Its outputs go at the
+    paths its lock and `nocommit:` record prove it wrote (``expansion.orphan_outputs``), then
+    every `nocommit:` record, then its listings, restart proof and lock, the lock last
+    (``lock.remove_stage_files``), so a removal cut short leaves what names the instance to the
+    next run. The cache keeps every object.
 
     It holds WRITE on the instance's outputs, the lock a run writing them holds, so a run of an
     older plan still writing the instance finishes first and the outputs it wrote go too. Under
     that lock it reads the lock and the records of every state directory again, and keeps the
-    instance when they no longer name ``of`` (``expansion.recorded_instance_of``): a
+    instance when they no longer name ``info``'s stage (``expansion.recorded_instance_of``): a
     ``--no-commit`` run of a variant of the same name, between the scan and the lock, makes
     these files that variant's. It lists the instance's files under the lock too, so a lock or
     listing written since the scan goes with them. An output holding a user's file
@@ -439,8 +438,8 @@ def _remove_orphan(
     no paths, or a file that cannot be removed keeps the instance, with a warning; returns
     whether it went.
     """
+    of = info["name"]
     state_dir = registry.get_stage_state_dir(info, default_state_dir)
-    files_dir = cache_dir / "files"
     stage_lock = lock.StageLock(instance, lock.get_stages_dir(state_dir))
     record_dirs = state_dir_mod.readable_state_dirs(state_dir)
 
@@ -457,10 +456,7 @@ def _remove_orphan(
         with service.acquire_many(requests):
             found = expansion.instance_records(stage_lock, record_dirs, cache_dir=files_dir)
             lock_data, records = found.lock_data, found.records
-            membership = expansion.recorded_instance_of(
-                lock_data, records.values(), lock_elsewhere=found.lock_elsewhere
-            )
-            if membership != of:
+            if found.membership != of:
                 _logger.info(
                     "Keeping '%s', %s: what it records now names no instance of '%s'",
                     instance,
@@ -565,11 +561,10 @@ def _remove_orphans(
             if _remove_orphan(
                 template["info"],
                 instance,
-                name,
                 "whose key left the plan",
                 store=map_run.store,
                 project_root=map_run.project_root,
-                cache_dir=map_run.cache_dir,
+                files_dir=files_dir,
                 default_state_dir=default_state_dir,
             )
         ]
@@ -581,7 +576,7 @@ def _remove_old_instances(
     *,
     store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
-    cache_dir: pathlib.Path,
+    files_dir: pathlib.Path,
     default_state_dir: pathlib.Path,
 ) -> dict[str, list[str]]:
     """Remove each instance a stage of ``stages``, a run's own, keeps from when it was mapped
@@ -589,17 +584,16 @@ def _remove_old_instances(
     ``_remove_orphan``); return those removed by stage, each sorted."""
     removed = dict[str, list[str]]()
     old = expansion.old_instances(
-        stages, registered, default_state_dir=default_state_dir, cache_dir=cache_dir / "files"
+        stages, registered, default_state_dir=default_state_dir, cache_dir=files_dir
     )
     for instance, stage in old.items():
         if _remove_orphan(
             stages[stage],
             instance,
-            stage,
             f"an instance of '{stage}', which is no longer mapped",
             store=store,
             project_root=project_root,
-            cache_dir=cache_dir,
+            files_dir=files_dir,
             default_state_dir=default_state_dir,
         ):
             removed.setdefault(stage, []).append(instance)
@@ -2023,7 +2017,7 @@ class Engine:
                         {*pipeline.list_stages(), *templates},
                         store=store,
                         project_root=project_root,
-                        cache_dir=cache_dir,
+                        files_dir=cache_dir / "files",
                         default_state_dir=default_state_dir,
                     )
                 )
@@ -2857,7 +2851,7 @@ class Engine:
                     run_id,
                     skip_state_dbs,
                     restore=outs_mode is artifact_lock.LockMode.WRITE,
-                    membership=None if no_commit else stage_lock,
+                    membership_lock=None if no_commit else stage_lock,
                 )
             finally:
                 lock_handle.release()
@@ -2890,7 +2884,7 @@ class Engine:
         skip_state_dbs: dict[pathlib.Path, state_mod.StateDB] | None,
         *,
         restore: bool,
-        membership: lock.StageLock | None = None,
+        membership_lock: lock.StageLock | None,
     ) -> _SkipOutcome:
         """Perform skip detection while artifact locks are held.
 
@@ -2898,7 +2892,7 @@ class Engine:
         needs WRITE on them. Without it, nothing is written: a cached stage whose outputs
         need restoring returns ``NEEDS_RESTORE``, for the caller to decide again under WRITE.
 
-        ``membership``, the stage's lock as it was read to give ``lock_data``, records the
+        ``membership_lock``, the stage's lock as it was read to give ``lock_data``, records the
         membership the pipeline gives the stage in that lock and the stage's records as it skips
         (``worker.record_membership``): in the thread call that decided the skip, under the
         artifact locks it was decided under, so a skip takes no thread hop more than it did
@@ -2916,9 +2910,9 @@ class Engine:
 
         def _use_outputs(state_db: state_mod.StateDB) -> _SkipOutcome:
             outcome = _check_or_restore_outputs(state_db)
-            if outcome is _SkipOutcome.SKIPPED and membership is not None:
+            if outcome is _SkipOutcome.SKIPPED and membership_lock is not None:
                 worker.record_membership(
-                    membership,
+                    membership_lock,
                     lock_data,
                     stage_state_dir,
                     stage_info["instance_of"] if "instance_of" in stage_info else None,

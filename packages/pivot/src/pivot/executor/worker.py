@@ -2053,7 +2053,7 @@ def record_membership(
     state_dir: pathlib.Path,
     instance_of: str | None,
     *,
-    reader: state.StateDB | None = None,
+    reader: state.StateDB,
 ) -> None:
     """Record the membership the pipeline gives a stage now, as a committed run skips it on
     ``lock_data``, its lock as read under the artifact locks the skip holds: ``instance_of``, the
@@ -2067,9 +2067,7 @@ def record_membership(
 
     A stage whose name holds no ``@`` is neither an instance nor a stage of an instance's name,
     so no lock or record of it can hold the field: it is left alone, and a run of such stages
-    reads nothing and opens no database for them. ``reader``, the read-only database of
-    ``state_dir`` the skip already holds open, reads the record of a stage that has one name,
-    so no skip opens a database of its own.
+    reads nothing and opens no database for them.
 
     The coordinator's skip, in the thread call that decided it, and both skip tiers of
     ``execute_stage`` call it, under the artifact locks they decided under, and never for a

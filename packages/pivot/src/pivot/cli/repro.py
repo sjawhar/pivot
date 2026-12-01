@@ -53,8 +53,6 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-_JSONL_SCHEMA_VERSION = 4
-
 
 def _configure_watch_sources(
     eng: engine.Engine,
@@ -393,7 +391,9 @@ def _run_pipeline(
     # Emit schema version early for JSONL mode (even if no stages to run)
     if as_json:
         cli_helpers.emit_jsonl(
-            SchemaVersionEvent(type=RunEventType.SCHEMA_VERSION, version=_JSONL_SCHEMA_VERSION)
+            SchemaVersionEvent(
+                type=RunEventType.SCHEMA_VERSION, version=_run_common.JSONL_SCHEMA_VERSION
+            )
         )
         _run_common.emit_refused(refused)
 

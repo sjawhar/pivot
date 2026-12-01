@@ -1105,8 +1105,7 @@ def _convert_from_storage_format(data: StorageLockData, *, stage_name: str) -> L
         lock_data["output_paths"] = output_paths
     if "reads" in data and data["reads"]:
         lock_data["reads"] = data["reads"]
-    # A lock file may hold any value there; only a string names a mapped stage
-    if "instance_of" in data and isinstance(name := cast("object", data["instance_of"]), str):
+    if "instance_of" in data and isinstance(name := data["instance_of"], str):
         lock_data["instance_of"] = name
     return lock_data
 

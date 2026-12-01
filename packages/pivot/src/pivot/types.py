@@ -474,8 +474,8 @@ class StorageLockData(TypedDict):
     # read none, so the lock of a stage that reads nothing by hash is what it was before.
     reads: NotRequired[list[str]]
     # The mapped stage whose instance this is (``LockData.instance_of``); absent for any other
-    # stage. A lock file may hold any value here: only a string reads as the field.
-    instance_of: NotRequired[str]
+    # stage.
+    instance_of: NotRequired[object]
 
 
 class LockData(TypedDict):

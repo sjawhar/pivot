@@ -61,6 +61,7 @@ _POLLER_CONNECT_ATTEMPTS = 30
 _POLLER_CONNECT_RETRY_S = 1.0
 _POLLER_STOP_CHECK_S = 0.05
 POLLER_THREAD_NAME = "pivot-tui-event-poller"
+JSONL_SCHEMA_VERSION = 4
 
 
 def _record_key(record: logging.LogRecord) -> tuple[object, ...]:
