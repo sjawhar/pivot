@@ -415,10 +415,9 @@ class _Walk:
     store: store_mod.WorkspaceStore
     overrides: parameters.ParamsOverrides | None
     default_state_dir: pathlib.Path
-    locks: dict[str, LockData | None]
-    # ``locks``, with their output hashes
+    # Each stage's committed lock (None: no lock), with their output hashes
     lock_producers: _Producers
-    # ``locks``, each stage a row resolved holding the lock a restore of it writes
+    # Those locks, each stage a row resolved holding the lock a restore of it writes
     # (``WalkResult.restored_locks``), with their output hashes; kept as stages resolve
     producers: _Producers
     stages_dirs: dict[str, pathlib.Path]
@@ -474,7 +473,7 @@ class _Walk:
             self.overrides,
             state_dir,
             self.store,
-            lock_data=self.locks[stage_name],
+            lock_data=self.lock_producers.locks[stage_name],
             force=self.force,
             allow_missing=self.allow_missing,
             tracked_files=self.tracked_files,
@@ -499,7 +498,7 @@ class _Walk:
         remote's (``worker.take_run_cache_row``). A stage below a stale one takes no row and is
         explained as without the walk: from the locks alone, its upstream then counted by
         ``_compute_explanations_with_upstream``, so no key is computed for it."""
-        lock_data = self.locks[stage_name]
+        lock_data = self.lock_producers.locks[stage_name]
         deps = info["deps"]
         unreadable = dict[ArtifactIdentity, str]()
         if upstream:
@@ -728,7 +727,6 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                 store=store,
                 overrides=parameters.load_params_yaml(pipeline),
                 default_state_dir=default_state_dir,
-                locks=locks,
                 lock_producers=_Producers.of(locks),
                 producers=_Producers.of({**locks, **result.restored_locks}),
                 stages_dirs={

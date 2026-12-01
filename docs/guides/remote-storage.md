@@ -189,8 +189,8 @@ pivot repro --push
 Run-cache rows pushed to 'origin': 2 created, 0 already on the remote, 0 repaired, 0 replaced, 0 unreadable, 0 without a row, 0 not committed, 0 failed
 ```
 
-In another clone, see which stages the remote's rows restore (nothing is restored and nothing
-enters the cache: a directory listing the cache lacks is read from the remote into a temporary
+In another clone, see which stages the remote's rows restore (nothing is restored and nothing from the
+remote enters the cache: a directory listing the cache lacks is read from the remote into a temporary
 directory), then restore them:
 
 ```bash
@@ -262,7 +262,7 @@ its first 16 characters.
 |---------|--------|------------------------|
 | `pivot repro` | `--remote-run-cache` | Restores a stage that no lock matches and the local run cache has no row for from the remote's row |
 | `pivot repro` | `--push` | Pushes each stage's objects and row as the stage finishes; refused with `--dry-run` and `--explain` (exit 2) |
-| `pivot status`, `pivot repro --dry-run`, `pivot repro --explain` | `--remote-run-cache` | Shows each stage that the local run cache's row or the remote's would restore as cached, restoring nothing and putting nothing into the cache |
+| `pivot status`, `pivot repro --dry-run`, `pivot repro --explain` | `--remote-run-cache` | Shows each stage that the local run cache's row or the remote's would restore as cached, restoring nothing and putting nothing from the remote into the cache |
 | `pivot push` | `--remote-run-cache` | Sends each pushed stage's row after its objects |
 | `pivot pull` | `--remote-run-cache` | Fetches the row of each pulled stage that has no lock, with its objects, and files it locally |
 

@@ -552,8 +552,12 @@ class S3Remote:
                         raise protocol.row_too_large(location, size)
                     chunks = list[bytes]()
                     received = 0
-                    # Each read returns at most the bytes asked, and maybe fewer
-                    while chunk := await stream.read(protocol.MAX_ROW_BYTES + 1 - received):
+                    # Each read returns at most the bytes asked, and maybe fewer; each waits at
+                    # most STREAM_READ_TIMEOUT, as an object download's chunk does
+                    while chunk := await asyncio.wait_for(
+                        stream.read(min(STREAM_CHUNK_SIZE, protocol.MAX_ROW_BYTES + 1 - received)),
+                        timeout=STREAM_READ_TIMEOUT,
+                    ):
                         received += len(chunk)
                         if received > protocol.MAX_ROW_BYTES:
                             raise protocol.row_too_large(location, received)

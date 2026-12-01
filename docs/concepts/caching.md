@@ -568,8 +568,8 @@ local run cache's row, or the remote's, would restore is counted cached by
 `⇣ N stages in the remote run cache: …`; `--explain` shows it as `SKIP` with the
 reason `local run cache`, or as `SKIP (remote run cache)`; and `pivot repro
 --dry-run` prints `would skip (local run cache)` or
-`would skip (remote run cache)`. Nothing is restored and nothing enters the
-cache: a directory listing the cache lacks is read from the remote into a
+`would skip (remote run cache)`. Nothing is restored and nothing from the remote enters
+the cache: a directory listing the cache lacks is read from the remote into a
 temporary directory.
 
 ### `pivot checkout`
