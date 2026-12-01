@@ -113,8 +113,9 @@ class Explained(NamedTuple):
     default=None,
     help="Decide each stage as `pivot repro --remote-run-cache` would: a stage that no lock "
     + "matches and that a local run-cache row, or the default remote's, would restore is "
-    + "cached, and JSON names its source (local or remote); nothing is downloaded. Default: the "
-    + "remote.run_cache config key.",
+    + "cached, and JSON names its source (local or remote); nothing is restored and nothing "
+    + "enters the cache (a directory listing the cache lacks is read from the remote into a "
+    + "temporary directory). Default: the remote.run_cache config key.",
 )
 @click.pass_context
 def status(  # noqa: PLR0913 - one value per option

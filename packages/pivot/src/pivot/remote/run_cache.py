@@ -3,12 +3,13 @@
 
 ``RemoteRef`` names the remote a command reads run-cache rows from or sends them to.
 ``fetch_row`` reads a stage's row and brings into the local cache every object it names, for the
-worker to restore the stage from (``executor.worker``) and for ``pivot pull`` to file it;
-``lookup_row`` reads and checks the row the same way and downloads nothing into the cache, for
-the walk of ``pivot status`` and the dry runs (``status.walk_run_cache``); ``describe_miss``
-says why a row could not restore it. ``stage_row`` reads what a push of a stage sends, from its
-lock and its local row, and ``push_stage`` (``push_row``) sends it: the objects first, then the
-row, create-only.
+worker to restore the stage from (``executor.worker``); ``lookup_row`` reads and checks the row
+the same way and downloads nothing into the cache, for the walk of ``pivot status``, the dry runs
+and ``pivot pull`` (``status.walk_run_cache``), and ``fetch_hit`` brings into the cache the
+objects of a row the walk found, for ``pivot pull`` to file it; ``describe_miss`` says why a row
+could not restore it. ``stage_row`` reads what a push of a stage sends, from its lock and its
+local row, and ``push_stage`` (``push_row``) sends it: the objects first, then the row,
+create-only.
 """
 
 from __future__ import annotations
@@ -699,24 +700,22 @@ class _Repaired(NamedTuple):
     lost: list[str]
 
 
-async def _repair(  # noqa: PLR0913 - the row, the stores, and what the push already did
+async def _repair(  # noqa: PLR0913 - the row's objects, the stores, and what the push did
     remote: protocol.RemoteStorage,
     cache_dir: pathlib.Path,
-    entry: run_history.RunCacheEntry,
+    named: set[str],
+    listings: list[types.DirHash],
     jobs: int,
     sent: set[str],
     confirmed: set[str],
 ) -> _Repaired | str:
-    """Send again each object ``entry`` (another writer's row) names that the remote lacks and
-    the cache holds, adding each one sent to ``sent``; the remote is not asked again for an
-    object of ``confirmed``, which this push found it holds or sent it. A directory's files are
-    read from its listing in the cache, else from the remote's, downloaded into the cache
-    (``_download_batch``: checked against its hash), as a restore reads them (``_members``).
-    Returns what then remains lost, or why the repair failed."""
-    named_objects = _named_objects(entry)
-    if isinstance(named_objects, RowMiss):
-        return named_objects.detail
-    named, listings = named_objects
+    """Send again each object another writer's row names that the remote lacks and the cache
+    holds, adding each one sent to ``sent``: ``named`` and the files of each directory of
+    ``listings``, as ``_named_objects`` reads them from the row. The remote is not asked again
+    for an object of ``confirmed``, which this push found it holds or sent it. A directory's
+    files are read from its listing in the cache, else from the remote's, downloaded into the
+    cache (``_download_batch``: checked against its hash), as a restore reads them
+    (``_members``). Returns what then remains lost, or why the repair failed."""
     listing_hashes = uncached(cache_dir, sorted({record["hash"] for record in listings}))
     lost = await _lacking(
         remote,
@@ -796,10 +795,11 @@ async def push_row(
     cache holds sent again (``repaired``, or ``already`` when none of theirs was sent); a row that
     still names an object no one can send again is replaced by this one at the version read
     (``replaced``), and a replace that finds it rewritten reads it again; one deleted since is
-    created again. A row this pivot cannot read is left (``unreadable``), naming the command that
-    deletes it. A row rewritten before each of ``_WRITE_ATTEMPTS`` writes, a request the remote
-    fails, or an object in neither the cache nor the remote fails the push (``failed``), naming
-    the row or the object and why."""
+    created again. A row this pivot cannot read, as a restore cannot (it does not parse, or its
+    objects cannot be named), is left (``unreadable``), naming the command that deletes it. A row
+    rewritten before each of ``_WRITE_ATTEMPTS`` writes, a request the remote fails, or an object
+    in neither the cache nor the remote fails the push (``failed``), naming the row or the object
+    and why."""
     sent = set[str]()
     confirmed = set(objects)
     failure = await _send_stage_objects(remote, cache_dir, sorted(confirmed), jobs, sent)
@@ -831,9 +831,12 @@ async def push_row(
             return RowPush("repaired" if sent else "already", len(sent), "")
         if row is not None:
             theirs = parse_row(row.body)
-            if isinstance(theirs, RowMiss):
-                return _left_unreadable(remote, url, len(sent), theirs.detail)
-            repaired = await _repair(remote, cache_dir, theirs, jobs, sent, confirmed)
+            # What the row names, as a restore reads it (``_read_entry``): a row whose objects
+            # cannot be named is one this pivot cannot read
+            read = theirs if isinstance(theirs, RowMiss) else _named_objects(theirs)
+            if isinstance(read, RowMiss):
+                return _left_unreadable(remote, url, len(sent), read.detail)
+            repaired = await _repair(remote, cache_dir, *read, jobs, sent, confirmed)
             if isinstance(repaired, str):
                 return RowPush("failed", len(sent), repaired)
             if not repaired.lost:

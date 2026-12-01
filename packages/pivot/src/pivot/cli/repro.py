@@ -1175,8 +1175,10 @@ def _run_oneshot_mode(
     help="Restore a stage that no lock matches and the local run cache has no row for from the "
     + "default remote's run-cache row, with no run; a row that cannot restore it is named and the "
     + "stage runs. --dry-run and --explain show a stage such a row would restore as skipped "
-    + "(remote run cache), downloading nothing; refused with --watch, --serve and --tui. "
-    + "Default: the remote.run_cache config key.",
+    + "(remote run cache), restoring nothing and putting nothing into the cache (a directory "
+    + "listing the cache lacks is read from the remote into a temporary directory); refused "
+    + "with --watch, --serve and --tui, with --dry-run or --explain too. Default: the "
+    + "remote.run_cache config key.",
 )
 @click.option(
     "--push/--no-push",
@@ -1356,7 +1358,8 @@ def repro(
         raise click.ClickException("No pipeline found (pipeline.py)")
 
     # The remotes the run reads rows from and pushes to, resolved once, before any stage: a
-    # one-shot run takes both, --dry-run and --explain the one they walk (`repro_remote_refs`)
+    # one-shot run takes both, --dry-run and --explain the one they walk, and a --watch, --serve
+    # or --tui session neither, with --dry-run or --explain too (`repro_remote_refs`)
     run_cache_remote, push_remote = cli_helpers.repro_remote_refs(
         remote_run_cache,
         push,

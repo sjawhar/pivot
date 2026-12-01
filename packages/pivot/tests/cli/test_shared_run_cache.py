@@ -1303,6 +1303,74 @@ def test_a_push_whose_lock_or_row_cannot_be_read_fails_that_stage(
     assert keys.hash_to_key(_PREFIX, lost) not in _bucket_keys(bucket, f"{_PREFIX}files/")
 
 
+# A chain of six stages, p/one -> ... -> p/six, over the input in.txt
+_SIX_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def one(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def two(one: str) -> str:
+    return one + "2"
+
+
+@stage
+def three(two: str) -> str:
+    return two + "3"
+
+
+@stage
+def four(three: str) -> str:
+    return three + "4"
+
+
+@stage
+def five(four: str) -> str:
+    return four + "5"
+
+
+@stage
+def six(five: str) -> str:
+    return five + "6"
+
+
+with Pipeline("p") as pipeline:
+    six(five(four(three(two(one(pipeline.input("in.txt", t=str)))))))
+"""
+_SIX_STAGES = ("p/one", "p/two", "p/three", "p/four", "p/five", "p/six")
+
+
+def test_a_push_names_each_stage_whose_row_push_fails(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B48, past five: clone A ran a chain of six stages, and the local row of each is not JSON.
+    `pivot push --remote-run-cache` of the six fails each one's row push and names every one on
+    stderr, a line per stage in target order, none left out, and exits 1."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path, _SIX_PIPELINE)
+    run_keys = {stage: _run_key(made.a, stage)[:16] for stage in _SIX_STAGES}
+    with state.StateDB(made.a / ".pivot") as db:
+        for stage, key in run_keys.items():
+            db.put_raw(f"runcache:{stage}:{key}".encode(), b"not json")
+
+    pushed = helpers.run_pivot(
+        made.a, made.home, "push", "--remote-run-cache", *_SIX_STAGES, extra_env=bucket.remote.env
+    )
+
+    assert pushed.returncode == 1, pushed.stdout + pushed.stderr
+    assert pushed.stdout.splitlines()[-1] == rows_line("origin", failed=6)
+    assert _lines_starting(pushed.stderr, "  ") == [
+        f"  Error: {stage}: the local run-cache row {stage}:{key} cannot be read: "
+        + _json_error(b"not json")
+        for stage, key in run_keys.items()
+    ], pushed.stderr
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == []
+
+
 def test_a_lost_object_is_resent_and_the_next_clone_restores(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:

@@ -189,8 +189,9 @@ pivot repro --push
 Run-cache rows pushed to 'origin': 2 created, 0 already on the remote, 0 repaired, 0 replaced, 0 unreadable, 0 without a row, 0 not committed, 0 failed
 ```
 
-In another clone, see which stages the remote's rows restore (nothing is downloaded), then
-restore them:
+In another clone, see which stages the remote's rows restore (nothing is restored and nothing
+enters the cache: a directory listing the cache lacks is read from the remote into a temporary
+directory), then restore them:
 
 ```bash
 pivot status --remote-run-cache
@@ -246,9 +247,11 @@ its first 16 characters.
   row there that names other outputs or reads than the lock (the push confirms only the lock's
   objects), a lock that records no hash of a dependency added since the stage last ran, or a
   metric output, counts as `without a row`. A request for the row that fails, or an object in
-  neither the local cache nor the remote, fails the push (exit 1), naming the stage and why. A
-  row this Pivot cannot read, a row over 16 MiB among them, is left and counted `unreadable`
-  (see below).
+  neither the local cache nor the remote, fails the push (exit 1), naming the stage and why;
+  `pivot push` names every such stage. A row this Pivot cannot read, as a restore cannot (it does
+  not parse, it is over 16 MiB, or the objects it names cannot be known: an older Pivot's inline
+  directory listing that is malformed, a directory record without its size), is left and counted
+  `unreadable` (see below).
 - `pivot push --remote-run-cache` and `pivot repro --push` push several stages at once and share
   `remote.jobs` between them: about its square root of stages at once, each with as many
   requests at once, so the requests in flight stay within `remote.jobs`.
@@ -259,7 +262,7 @@ its first 16 characters.
 |---------|--------|------------------------|
 | `pivot repro` | `--remote-run-cache` | Restores a stage that no lock matches and the local run cache has no row for from the remote's row |
 | `pivot repro` | `--push` | Pushes each stage's objects and row as the stage finishes; refused with `--dry-run` and `--explain` (exit 2) |
-| `pivot status`, `pivot repro --dry-run`, `pivot repro --explain` | `--remote-run-cache` | Shows each stage that the local run cache's row or the remote's would restore as cached, downloading nothing |
+| `pivot status`, `pivot repro --dry-run`, `pivot repro --explain` | `--remote-run-cache` | Shows each stage that the local run cache's row or the remote's would restore as cached, restoring nothing and putting nothing into the cache |
 | `pivot push` | `--remote-run-cache` | Sends each pushed stage's row after its objects |
 | `pivot pull` | `--remote-run-cache` | Fetches the row of each pulled stage that has no lock, with its objects, and files it locally |
 
@@ -280,12 +283,12 @@ the cloud's extra not installed) is refused, exit 1, naming the setting to fix:
 Error: --remote-run-cache needs a usable remote: No remotes configured. Use 'pivot config set remotes.<name> <url>' to add one.
 ```
 
-`pivot repro --watch`, `--serve` and `--tui` take neither option: given `--push` or
-`--remote-run-cache`, `pivot repro` exits 2 before anything runs, and with either key true such
-a session reads and pushes no row and says so once on stderr. Those modes get bug fixes, not new
-features ([Design Decisions](../design/decisions.md#consumers-and-deletion)). `pivot fetch` and
-`pivot run` take neither option and ignore both keys. With no option and both keys false (the
-default), no command reads or writes a row.
+`pivot repro --watch`, `--serve` and `--tui` take neither option, with `--dry-run` or `--explain`
+too: given `--push` or `--remote-run-cache`, `pivot repro` exits 2 before anything runs, and with
+either key true such a run reads and pushes no row and says so once on stderr. Those modes get bug
+fixes, not new features ([Design Decisions](../design/decisions.md#consumers-and-deletion)).
+`pivot fetch` and `pivot run` take neither option and ignore both keys. With no option and both
+keys false (the default), no command reads or writes a row.
 
 ### When a row restores nothing
 
@@ -305,7 +308,8 @@ the run reads no more rows from it.
 
 To clear a broken row:
 
-- A row this Pivot cannot read: a push leaves it and names it with the command that deletes it,
+- A row this Pivot cannot read (see [How a push writes a row](#how-a-push-writes-a-row)): a push
+  leaves it and names it with the command that deletes it,
   `… so this push leaves it; delete it with 'aws s3 rm s3://…/ac/p/first/….json' and push
   again` (`gcloud storage rm` on GCS). Delete it, then run `pivot push --remote-run-cache` where
   the stage's lock and local row are.

@@ -428,6 +428,38 @@ def test_walk_a_matching_lock_whose_outputs_are_gone_reads_no_remote_row(
     assert calls == []
 
 
+def test_walk_a_matching_lock_with_no_local_row_whose_outputs_are_gone_reads_no_remote_row(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    bucket: shared._Bucket,
+) -> None:
+    """C22 (without a local row, as in a fresh clone that checked out committed locks before
+    `pivot pull`): locks match, outputs, cache and local state are absent, and the remote holds
+    each stage's row at that lock's key. The walk must not read the remote row (A26): p/first is
+    stale with ``Outputs missing from cache`` and recovery ``pull_outputs``."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url) as root:
+        _invoke(runner, "repro", "--push")
+        for stage in _CHAIN:
+            (root / "data" / f"{stage}.txt").unlink()
+        shutil.rmtree(root / ".pivot" / "cache" / "files")
+        shutil.rmtree(root / ".pivot" / "state.lmdb")
+        plain = _status_rows(runner)
+        calls = _record(mocker, url)
+        walked = _walk_rows(runner)
+
+    assert walked == plain
+    assert walked[0] == {
+        "name": "p/first",
+        "status": "stale",
+        "reason": "Outputs missing from cache",
+        "upstream_stale": [],
+        "recovery": types.Recovery.PULL_OUTPUTS.value,
+    }
+    assert calls == []
+
+
 # =============================================================================
 # The remote's row (C4-C11)
 # =============================================================================

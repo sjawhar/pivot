@@ -19,8 +19,9 @@ user without it (A23's way: a package first on ``PYTHONPATH`` that raises the
 in-process moto server (``moto_services``).
 
 The last two tests hold the architect's ruling that replaced rows B39-B44: `pivot repro --watch`,
-`--serve` and `--tui` take neither option (refused, exit 2), and neither config key turns one on
-there (``cli_helpers.repro_remote_refs`` gives no remote and says so once).
+`--serve` and `--tui` take neither option (refused, exit 2), with --dry-run or --explain too, and
+neither config key turns one on there (``cli_helpers.repro_remote_refs`` gives no remote and says
+so once).
 """
 
 from __future__ import annotations
@@ -612,6 +613,14 @@ _KEYS_IN_A_SESSION = (
 
 @pytest.mark.parametrize("option", ["--push", "--remote-run-cache"])
 @pytest.mark.parametrize(
+    "shown",
+    [
+        pytest.param((), id="run"),
+        pytest.param(("--dry-run",), id="dry-run"),
+        pytest.param(("--explain",), id="explain"),
+    ],
+)
+@pytest.mark.parametrize(
     "mode",
     [
         pytest.param(("--watch",), id="watch"),
@@ -625,17 +634,18 @@ def test_repro_refuses_remote_options_in_watch_serve_and_tui(
     mocker: MockerFixture,
     bucket: shared._Bucket,
     mode: tuple[str, ...],
+    shown: tuple[str, ...],
     option: str,
 ) -> None:
-    """`pivot repro --watch`, `--watch --serve` or `--tui` given --push or --remote-run-cache is
-    refused before anything runs, exit 2, as a usage error with the refusal text: no stage runs
-    and no remote is opened, so nothing reaches it."""
+    """`pivot repro --watch`, `--watch --serve` or `--tui` given --push or --remote-run-cache,
+    alone or with --dry-run or --explain, is refused before anything runs, exit 2, as a usage
+    error with the refusal text: no stage runs and no remote is opened, so nothing reaches it."""
     log = tmp_path / "stage-runs.log"
     env = _env(tmp_path, bucket)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _chain_project(runner, root, log, bucket, ())
         opened = mocker.spy(sync, "create_remote_from_name")
-        result = runner.invoke(cli.cli, ["repro", *mode, option], env=env)
+        result = runner.invoke(cli.cli, ["repro", *mode, *shown, option], env=env)
 
     assert result.exit_code == 2, result.output
     assert result.stderr.splitlines()[-1] == f"Error: {_IN_A_SESSION}"
@@ -646,6 +656,14 @@ def test_repro_refuses_remote_options_in_watch_serve_and_tui(
 
 @pytest.mark.parametrize("key", ["remote.run_cache", "remote.push_on_repro"])
 @pytest.mark.parametrize(
+    ("dry_run", "explain"),
+    [
+        pytest.param(False, False, id="run"),
+        pytest.param(True, False, id="dry-run"),
+        pytest.param(False, True, id="explain"),
+    ],
+)
+@pytest.mark.parametrize(
     ("watch", "serve", "tui"),
     [
         pytest.param(True, False, False, id="watch"),
@@ -653,7 +671,7 @@ def test_repro_refuses_remote_options_in_watch_serve_and_tui(
         pytest.param(False, False, True, id="tui"),
     ],
 )
-def test_config_keys_do_not_apply_in_watch_serve_and_tui(
+def test_config_keys_do_not_apply_in_watch_serve_and_tui(  # noqa: PLR0913 - one per mode flag
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -663,10 +681,13 @@ def test_config_keys_do_not_apply_in_watch_serve_and_tui(
     watch: bool,
     serve: bool,
     tui: bool,
+    dry_run: bool,
+    explain: bool,
 ) -> None:
     """With `remote.run_cache` or `remote.push_on_repro` true and neither option given, the
-    resolution of `pivot repro --watch`, `--watch --serve` or `--tui` gives the session no
-    remote to read rows from or push to, opens none, and says so once on stderr."""
+    resolution of `pivot repro --watch`, `--watch --serve` or `--tui`, alone or with --dry-run or
+    --explain, gives the session no remote to read rows from or push to, opens none, and says so
+    once on stderr."""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -678,7 +699,7 @@ def test_config_keys_do_not_apply_in_watch_serve_and_tui(
         opened = mocker.spy(sync, "create_remote_from_name")
         capsys.readouterr()
         resolved = cli_helpers.repro_remote_refs(
-            None, None, watch=watch, serve=serve, tui=tui, dry_run=False, explain=False
+            None, None, watch=watch, serve=serve, tui=tui, dry_run=dry_run, explain=explain
         )
         printed = capsys.readouterr()
 

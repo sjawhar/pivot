@@ -562,10 +562,15 @@ $ pivot repro
 
 With `--remote-run-cache` (or `remote.run_cache: true`), `pivot status`, its
 `--explain`, and `pivot repro --explain` and `--dry-run` take tier 3 through the
-one function the run's tier 3 calls: a stage that no lock matches and that the
-local run cache's row would restore shows as `SKIP` with the reason
-`local run cache`, and one the remote's row would restore as
-`SKIP (remote run cache)`. Nothing is downloaded or restored.
+one function the run's tier 3 calls. A stage that no lock matches and that the
+local run cache's row, or the remote's, would restore is counted cached by
+`pivot status`, which names the remote's on a line
+`⇣ N stages in the remote run cache: …`; `--explain` shows it as `SKIP` with the
+reason `local run cache`, or as `SKIP (remote run cache)`; and `pivot repro
+--dry-run` prints `would skip (local run cache)` or
+`would skip (remote run cache)`. Nothing is restored and nothing enters the
+cache: a directory listing the cache lacks is read from the remote into a
+temporary directory.
 
 ### `pivot checkout`
 

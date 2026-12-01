@@ -2264,6 +2264,43 @@ def test_a_push_resends_the_lost_object_of_an_existing_row(
     assert (restored["status"], restored["reason"]) == _REMOTE_HIT
 
 
+def test_a_push_resends_an_existing_rows_lost_object_that_this_run_did_not_produce(
+    remote: _Remote,
+    clone_a: _Clone,
+    tmp_path: pathlib.Path,
+    output_queue: mp.Queue[types.OutputMessage],
+) -> None:
+    """B28 (repair): clone A pushed a row whose object the remote later lost, then forced a
+    rerun at the same key that produced other bytes; clone A's cache still holds the existing
+    row's object alongside the new run's. Because the two runs produced different objects, the
+    initial object send uploads only the new run's object, and ``push_row``'s repair must
+    re-send the existing row's lost object from the local cache: outcome ``repaired``, two
+    objects sent, the existing row stays byte for byte, and a fresh clone restores its bytes."""
+    first = _ran(clone_a, output_queue, _STAMPED)
+    first_bytes = _output(clone_a).read_bytes()
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 1, "")
+    _lose_on_remote(remote, first.objects)
+    second_info = _info(clone_a, _STAMPED, force=True)
+    second_result = _produce(clone_a, second_info, output_queue)
+    _apply(clone_a, second_info, _deferred(second_result))
+    second_entry = _row(second_result)
+    second_objects = _objects(second_entry, clone_a)
+    assert second_objects != first.objects
+    second = _Ran(
+        first.key, second_entry, run_history.serialize_to_bytes(second_entry), second_objects
+    )
+
+    pushed = _push_row(remote, clone_a, second)
+    fresh = _clone(tmp_path / "c" / "project")
+    restored = _execute(fresh, _info(fresh, _STAMPED, remote=_ref(remote)), output_queue)
+
+    assert pushed == run_cache.RowPush("repaired", 2, "")
+    assert _stored(remote, first.key) == first.body
+    assert _on_remote(remote, first.objects) == set(first.objects)
+    assert (restored["status"], restored["reason"]) == _REMOTE_HIT
+    assert _output(fresh).read_bytes() == first_bytes
+
+
 def test_a_push_replaces_a_row_whose_object_is_lost_for_good(
     remote: _Remote,
     clone_a: _Clone,
@@ -2417,7 +2454,9 @@ def test_a_push_that_wins_on_its_third_replace_replaces(
 _DELETE_COMMAND = {storage.S3Remote: "aws s3 rm", gcs.GCSRemote: "gcloud storage rm"}
 
 
-@pytest.mark.parametrize("unreadable", ["not-json", "not-row", "newer"])
+@pytest.mark.parametrize(
+    "unreadable", ["not-json", "not-row", "newer", "malformed-inline", "directory-without-size"]
+)
 def test_a_push_leaves_an_unreadable_row_and_names_it(
     remote: _Remote,
     clone_a: _Clone,
@@ -2426,10 +2465,13 @@ def test_a_push_leaves_an_unreadable_row_and_names_it(
     unreadable: str,
 ) -> None:
     """B33: the row at the key is not JSON, not a row, or a newer pivot's row with a field this
-    pivot does not know. Its objects cannot be known, so the push leaves it as it is
+    pivot does not know; or it parses and its objects cannot be named, as a restore cannot read
+    it either: an older pivot's inline directory listing that is malformed, or a directory
+    record without its size. Its objects cannot be known, so the push leaves it as it is
     (unreadable), naming the row's URL, why it cannot be read, and the command that deletes it;
     this is not a failure."""
     ran = _ran(clone_a, output_queue)
+    (output,) = ran.entry["output_hashes"]
     body, why = {
         "not-json": (b"not json", shared._json_error(b"not json")),
         "not-row": (
@@ -2440,6 +2482,14 @@ def test_a_push_leaves_an_unreadable_row_and_names_it(
             _json({**ran.entry, "newer": 1}),
             "its keys are newer, output_hashes, run_id, not output_hashes and run_id (and "
             + "optionally reads)",
+        ),
+        "malformed-inline": (
+            _json({**ran.entry, "output_hashes": [{**output, "manifest": "not a list"}]}),
+            f"the inline listing of the directory {output['path']} is malformed",
+        ),
+        "directory-without-size": (
+            _json({**ran.entry, "output_hashes": [{**output, "nfiles": 2}]}),
+            f"the directory {output['path']} has no size",
         ),
     }[unreadable]
     _put_row(remote, ran.key, body)

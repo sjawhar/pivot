@@ -521,8 +521,9 @@ def push(
     TARGETS can be stage names or file paths. If specified, pushes those outputs: what
     'pivot pull' of the same targets fetches. Otherwise, pushes all cached files. An object the
     remote lacks and the local cache does not hold fails the push, naming it. With
-    --remote-run-cache, the run-cache row of each stage pushed follows its objects; a row that
-    cannot be pushed fails the push, naming its stage.
+    --remote-run-cache, the run-cache row of each stage pushed follows its objects: each stage
+    whose row cannot be pushed is named on stderr and fails the push, and each whose row on the
+    remote this pivot cannot read is named there and left as it is.
     """
     cli_ctx = cli_helpers.get_cli_context(ctx)
     quiet = cli_ctx["quiet"]
@@ -617,7 +618,8 @@ def push(
 
     # Always print errors to stderr and exit non-zero on failures
     cli_helpers.print_transfer_errors(result["errors"])
-    cli_helpers.print_transfer_errors(row_errors)
+    # Each stage whose row failed or was left unreadable is named, however many
+    cli_helpers.print_transfer_errors(row_errors, max_shown=len(row_errors))
     if failed > 0 or rows_failed:
         raise SystemExit(1)
 

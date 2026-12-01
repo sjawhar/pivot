@@ -672,14 +672,23 @@ def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
     pushes each stage it finishes to (``push_ref``), from ``--remote-run-cache`` and ``--push``
     (None: neither form given) and their config keys, each resolved once, before any stage.
 
-    --dry-run and --explain finish no stage: ``--push`` with either is refused (exit 2), and
-    ``remote.push_on_repro`` there is named once on stderr and pushes nothing; they read the
-    remote's rows through the run-cache walk (``status.walk_run_cache``) and push nothing. A
-    --watch, --serve or --tui session takes neither option: either one given is refused
-    (exit 2), and a config key that would turn one on there is named once on stderr and gives
-    no remote. Only a one-shot run, --dry-run and --explain get the remote it reads rows from."""
+    A --watch, --serve or --tui session takes neither option, with --dry-run or --explain too:
+    either one given is refused (exit 2), and a config key that would turn one on there is named
+    once on stderr and gives no remote. Else --dry-run and --explain finish no stage: ``--push``
+    with either is refused (exit 2), and ``remote.push_on_repro`` there is named once on stderr
+    and pushes nothing; they read the remote's rows through the run-cache walk
+    (``status.walk_run_cache``) and push nothing. Only a one-shot run, and --dry-run and
+    --explain outside those sessions, get the remote they read rows from."""
     from pivot import config
 
+    if watch or serve or tui:
+        if remote_run_cache or push:
+            raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)
+        if (remote_run_cache is None and config.get_remote_run_cache()) or (
+            push is None and config.get_remote_push_on_repro()
+        ):
+            click.echo(_REMOTE_KEYS_IN_A_SESSION, err=True)
+        return None, None
     if dry_run or explain:
         option = "--explain" if explain else "--dry-run"
         if push:
@@ -690,14 +699,6 @@ def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
                 f"remote.push_on_repro does not apply to {option}: it pushes nothing", err=True
             )
         return remote_run_cache_ref(remote_run_cache), None
-    if watch or serve or tui:
-        if remote_run_cache or push:
-            raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)
-        if (remote_run_cache is None and config.get_remote_run_cache()) or (
-            push is None and config.get_remote_push_on_repro()
-        ):
-            click.echo(_REMOTE_KEYS_IN_A_SESSION, err=True)
-        return None, None
     return remote_run_cache_ref(remote_run_cache), push_ref(push)
 
 
