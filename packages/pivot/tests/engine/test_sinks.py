@@ -25,6 +25,7 @@ from pivot.engine.types import (
     EngineDiagnostic,
     EngineState,
     EngineStateChanged,
+    InstancesRemoved,
     LogLine,
     OutputEvent,
     SinkState,
@@ -218,6 +219,19 @@ def test_format_expansion_line_names_the_instances_it_removed(
         )
     )
     assert " ".join(_helper_render_markup(line).split()) == expected
+
+
+def test_format_removal_line_names_the_old_instances_and_escapes_markup() -> None:
+    line = sinks._format_removal_line(
+        InstancesRemoved(
+            type="instances_removed",
+            stage="demo/[bold]count",
+            removed=["demo/[bold]count@a", "demo/[bold]count@b"],
+        )
+    )
+    assert " ".join(_helper_render_markup(line).split()) == (
+        "demo/[bold]count: no longer mapped; removed demo/[bold]count@a, demo/[bold]count@b"
+    )
 
 
 # =============================================================================

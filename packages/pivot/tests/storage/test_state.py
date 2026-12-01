@@ -1955,6 +1955,12 @@ def _helper_ran_without(key: str) -> dict[str, object]:
         ),
         pytest.param({**_RAN, "reads": ["../etc/passwd"]}, _RAN, id="malformed-reads"),
         pytest.param({**_RAN, "reads": "0123456789abcdef"}, _RAN, id="reads-not-a-list"),
+        pytest.param(
+            {**_RAN, "instance_of": "p/use"},
+            {**_RAN, "instance_of": "p/use"},
+            id="instance-of",
+        ),
+        pytest.param({**_RAN, "instance_of": 7}, _RAN, id="instance-of-not-a-string"),
     ],
 )
 def test_a_no_commit_record_reads_each_valid_field_it_knows(
@@ -1994,6 +2000,11 @@ _OLDER_RUN = {
             {**_RAN, **_PVT},
             id="an-older-run-that-read-by-hash",
         ),
+        pytest.param(
+            json.dumps({**_OLDER_RUN, "instance_of": "p/use", **_PVT}).encode(),
+            {**_RAN, **_PVT},
+            id="an-older-instances-run",
+        ),
         pytest.param(b"not json", _RAN, id="unreadable-record"),
     ],
 )
@@ -2003,7 +2014,8 @@ def test_applying_a_no_commit_record_replaces_its_keys_and_keeps_every_other(
     """Another feature writes its keys into the stage's `nocommit:` record during the run, before
     the coordinator applies the run's record (the worker adds each `*.pvt` member before it writes
     the file). Applying the run's record replaces the code manifest, the dependency hashes and
-    params and the output hashes, an older run's included, and keeps every other key."""
+    params, the output hashes and an instance's `instance_of`, an older run's included, and keeps
+    every other key."""
     deferred: DeferredWrites = {"no_commit_record": _RAN}
     with state.StateDB(tmp_path) as db:
         if stored is not None:
@@ -2024,6 +2036,74 @@ def test_a_written_lock_removes_the_whole_no_commit_record(tmp_path: pathlib.Pat
         db.apply_deferred_writes("p/use_plain", [], {"clear_no_commit_record": True})
 
         assert db.get_no_commit_record("p/use_plain") is None
+
+
+@pytest.mark.parametrize(
+    ("stored", "instance_of", "expected", "changed"),
+    [
+        pytest.param(
+            {**_RAN, **_PVT}, "p/use", {**_RAN, **_PVT, "instance_of": "p/use"}, True, id="set"
+        ),
+        pytest.param(
+            {**_RAN, "instance_of": "p/use", **_PVT}, None, {**_RAN, **_PVT}, True, id="cleared"
+        ),
+        pytest.param(
+            {**_RAN, "instance_of": "p/old", "other": 1},
+            "p/use",
+            {**_RAN, "instance_of": "p/use", "other": 1},
+            True,
+            id="replaced",
+        ),
+        pytest.param(
+            {**_RAN, "instance_of": "p/use"},
+            "p/use",
+            {**_RAN, "instance_of": "p/use"},
+            False,
+            id="same-already",
+        ),
+        pytest.param({**_RAN}, None, {**_RAN}, False, id="none-already"),
+    ],
+)
+def test_setting_a_no_commit_records_instance_of_changes_only_that_key(
+    tmp_path: pathlib.Path,
+    stored: dict[str, object],
+    instance_of: str | None,
+    expected: dict[str, object],
+    changed: bool,  # noqa: FBT001 - a parameter of the case
+) -> None:
+    """A committed skip gives the stage's record the membership it gives the lock: only
+    `instance_of` is set, replaced or removed, every other key as stored."""
+    with state.StateDB(tmp_path) as db:
+        db.put_raw(b"nocommit:p/use@a", json.dumps(stored).encode())
+
+        assert db.set_no_commit_instance_of("p/use@a", instance_of) is changed
+
+        raw = db.get_raw(b"nocommit:p/use@a")
+        assert raw is not None and json.loads(raw) == expected
+
+
+def test_setting_instance_of_writes_no_record_for_a_stage_without_one(
+    tmp_path: pathlib.Path,
+) -> None:
+    with state.StateDB(tmp_path) as db:
+        assert db.set_no_commit_instance_of("p/use@a", "p/use") is False
+        assert db.get_raw(b"nocommit:p/use@a") is None
+
+
+def test_recording_instance_of_writes_only_a_record_that_names_another(
+    tmp_path: pathlib.Path,
+) -> None:
+    """``state.record_instance_of`` reads the record first and opens a write only where its
+    membership differs; a stage without a record gets none."""
+    with state.StateDB(tmp_path) as db:
+        db.put_raw(b"nocommit:p/use@a", json.dumps({**_RAN, "instance_of": "p/use"}).encode())
+
+    state.record_instance_of(tmp_path, "p/use@a", None)
+    state.record_instance_of(tmp_path, "p/use@b", "p/use")
+
+    with state.StateDB(tmp_path, readonly=True) as db:
+        assert db.get_no_commit_record("p/use@a") == _RAN
+        assert db.get_no_commit_record("p/use@b") is None
 
 
 @pytest.mark.parametrize(
@@ -2056,3 +2136,29 @@ def test_a_best_effort_save_skips_a_state_directory_holding_a_nul_byte(
     state.save_file_hashes(state_dir, [(data, data.stat(), "0123456789abcdef")], create=True)
 
     assert saved is False
+
+
+def test_a_record_that_already_names_the_stage_opens_no_write(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``state.record_instance_of`` reads first and opens a write transaction only for a record
+    that names another stage: a committed skip of an instance whose record agrees writes
+    nothing. The control, a record naming another stage, shows the counter sees a write."""
+    with state.StateDB(tmp_path) as db:
+        db.put_raw(b"nocommit:p/use@a", json.dumps({**_RAN, "instance_of": "p/use"}).encode())
+        db.put_raw(b"nocommit:p/use@b", json.dumps({**_RAN, "instance_of": "p/old"}).encode())
+    opened = list[str]()
+    real = state.StateDB._write_transaction
+
+    def counting(self: state.StateDB, *args: object, **kwargs: object) -> object:
+        opened.append("write")
+        return real(self, *args, **kwargs)  # pyright: ignore[reportArgumentType] - forwarded as given
+
+    monkeypatch.setattr(state.StateDB, "_write_transaction", counting)
+
+    state.record_instance_of(tmp_path, "p/use@a", "p/use")
+    agreeing = len(opened)
+    state.record_instance_of(tmp_path, "p/use@b", "p/use")
+
+    assert agreeing == 0, opened
+    assert len(opened) == 1, opened

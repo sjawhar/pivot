@@ -32,8 +32,10 @@ import subprocess
 import sys
 import threading
 import time
+from unittest import mock
 
 from pivot import cli
+from pivot.engine import agent_rpc
 
 _SOCKET = pathlib.Path(".pivot/agent.sock")
 
@@ -113,13 +115,22 @@ def _serve_with_own_signal_state(entry: str, handler: str, library: str | None) 
     wakeup_writer.setblocking(False)
     signal.set_wakeup_fd(wakeup_writer.fileno())
     report: dict[str, object] = {"before": _state()}
+    handle_query = agent_rpc.AgentRpcHandler.handle_query
+
+    async def _sample_query(
+        rpc: agent_rpc.AgentRpcHandler, method: str, params: dict[str, object] | None = None
+    ) -> agent_rpc.QueryResult:
+        if method == "status" and "serving" not in report:
+            # Sample on the serve thread, between runtime calls. A different thread can
+            # catch the transient mask Linux uses while starting a process or thread.
+            assert threading.current_thread() is threading.main_thread()
+            report["serving"] = {"handlers": _handler_names(), "kernel": _kernel()}
+        return await handle_query(rpc, method, params)
 
     def _stop_once_serving() -> None:
         deadline = time.monotonic() + 30
         while '"result"' not in (_status() or "") and time.monotonic() < deadline:
             time.sleep(0.1)
-        time.sleep(0.5)
-        report["serving"] = {"handlers": _handler_names(), "kernel": _kernel()}
         if handler != "default":
             os.kill(os.getpid(), signal.SIGTERM)
             time.sleep(1)
@@ -127,7 +138,8 @@ def _serve_with_own_signal_state(entry: str, handler: str, library: str | None) 
         os.kill(os.getpid(), signal.SIGINT)
 
     threading.Thread(target=_stop_once_serving, daemon=True).start()
-    report["outcome"] = _serve(entry)
+    with mock.patch.object(agent_rpc.AgentRpcHandler, "handle_query", _sample_query):
+        report["outcome"] = _serve(entry)
     report["after"] = _state()
     report["socket_left"] = _SOCKET.exists()
     report["python_handler_ran"] = caught

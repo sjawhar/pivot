@@ -8,6 +8,7 @@ from pivot.cli._run_common import JsonlSink
 from pivot.engine.types import (
     EngineState,
     EngineStateChanged,
+    InstancesRemoved,
     LogLine,
     PipelineReloaded,
     StageCompleted,
@@ -193,6 +194,33 @@ async def test_jsonl_sink_forwards_the_instances_an_expansion_removed(
             "removed": ["demo/cut@b"],
         }
     ]
+
+
+@pytest.mark.anyio
+async def test_jsonl_sink_forwards_the_instances_a_run_removed_of_a_stage_no_longer_mapped(
+    callback: Callable[[dict[str, object]], None],
+    collected_events: list[dict[str, object]],
+) -> None:
+    sink = JsonlSink(callback)
+
+    await sink.handle(
+        InstancesRemoved(
+            type="instances_removed",
+            seq=9,
+            run_id="run-1",
+            stage="demo/count",
+            removed=["demo/count@a", "demo/count@b"],
+        )
+    )
+
+    assert collected_events == [
+        {
+            "type": RunEventType.INSTANCES_REMOVED,
+            "stage": "demo/count",
+            "removed": ["demo/count@a", "demo/count@b"],
+        }
+    ]
+    assert RunEventType.INSTANCES_REMOVED == "instances_removed"
 
 
 @pytest.mark.anyio

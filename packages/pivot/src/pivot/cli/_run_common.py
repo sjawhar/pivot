@@ -35,6 +35,7 @@ from pivot.cli import helpers as cli_helpers
 from pivot.engine import engine, sinks
 from pivot.executor import core as executor_core
 from pivot.types import (
+    InstancesRemovedEvent,
     OnError,
     RunEventType,
     StageCompleteEvent,
@@ -60,6 +61,7 @@ _POLLER_CONNECT_ATTEMPTS = 30
 _POLLER_CONNECT_RETRY_S = 1.0
 _POLLER_STOP_CHECK_S = 0.05
 POLLER_THREAD_NAME = "pivot-tui-event-poller"
+JSONL_SCHEMA_VERSION = 4
 
 
 def _record_key(record: logging.LogRecord) -> tuple[object, ...]:
@@ -517,6 +519,16 @@ class JsonlSink:
                 if "removed" in event:
                     expanded["removed"] = event["removed"]
                 self._callback(dict(expanded))
+            case "instances_removed":
+                self._callback(
+                    dict(
+                        InstancesRemovedEvent(
+                            type=RunEventType.INSTANCES_REMOVED,
+                            stage=event["stage"],
+                            removed=event["removed"],
+                        )
+                    )
+                )
             case "engine_state_changed":
                 # Convert state enum to string for JSON serialization
                 self._callback(

@@ -12,7 +12,7 @@ import rich.live
 import rich.text
 
 from pivot import display
-from pivot.engine.types import LogLine, StageCompleted, StagesExpanded
+from pivot.engine.types import InstancesRemoved, LogLine, StageCompleted, StagesExpanded
 from pivot.types import LOSSY_OUTPUT_PHRASE, DisplayCategory, categorize_stage_result
 
 if TYPE_CHECKING:
@@ -113,6 +113,12 @@ def _format_expansion_line(event: StagesExpanded) -> str:
     removed = event["removed"]
     whose = "whose key left" if len(removed) == 1 else "whose keys left"
     return f"{line}; removed {display.escape_markup(', '.join(removed))}, {whose} the plan"
+
+
+def _format_removal_line(event: InstancesRemoved) -> str:
+    """The one line that names the instances a run removed of a stage that is no longer mapped."""
+    removed = display.escape_markup(", ".join(event["removed"]))
+    return f"{display.escape_markup(event['stage'])}: no longer mapped; removed {removed}"
 
 
 def _categorize(event: StageCompleted) -> DisplayCategory:
@@ -322,6 +328,8 @@ class StaticConsoleSink:
                     self._console.print(f"  [dim]{detail}[/dim]")
             case "stages_expanded":
                 self._console.print(_format_expansion_line(event))
+            case "instances_removed":
+                self._console.print(_format_removal_line(event))
             case "engine_state_changed":
                 # ACTIVE starts a run and IDLE ends one; each run gets its own report.
                 self._finish_run()
@@ -514,6 +522,8 @@ class LiveConsoleSink:
                     self._console.print(f"  [dim]{detail}[/dim]")
             case "stages_expanded":
                 self._console.print(_format_expansion_line(event))
+            case "instances_removed":
+                self._console.print(_format_removal_line(event))
             case "engine_state_changed":
                 # ACTIVE starts a run and IDLE ends one; each run gets its own display.
                 self._finish_run()

@@ -252,7 +252,8 @@ def _removal_disagreements(
     removed = sorted(
         name
         for event in events
-        if event["type"] == "stages_expanded" and event["template"] not in not_expanded
+        if event["type"] == "instances_removed"
+        or (event["type"] == "stages_expanded" and event["template"] not in not_expanded)
         for name in (event["removed"] if "removed" in event else list[str]())
     )
     if predicted == removed:

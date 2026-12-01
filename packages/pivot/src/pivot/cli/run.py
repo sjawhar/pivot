@@ -40,10 +40,6 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-# JSONL schema version for forward compatibility. 3: `stages_expanded` names the instances the
-# expansion removed (`removed`)
-_JSONL_SCHEMA_VERSION = 3
-
 
 def _configure_oneshot_source(
     eng: engine.Engine,
@@ -187,7 +183,9 @@ def _run_json_mode(
 
     # Emit schema version first
     cli_helpers.emit_jsonl(
-        SchemaVersionEvent(type=RunEventType.SCHEMA_VERSION, version=_JSONL_SCHEMA_VERSION)
+        SchemaVersionEvent(
+            type=RunEventType.SCHEMA_VERSION, version=_run_common.JSONL_SCHEMA_VERSION
+        )
     )
     _run_common.emit_refused(refused)
 

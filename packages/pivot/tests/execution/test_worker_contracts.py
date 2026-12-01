@@ -51,6 +51,7 @@ from pivot.executor import worker
 from pivot.storage import artifact_lock, cache, lock, naming, ownership, state, track
 from pivot.storage import store as store_mod
 from pivot.types import (
+    DeferredWrites,
     FileHash,
     LockData,
     LogMessage,
@@ -560,24 +561,27 @@ def test_stage_sees_its_own_project_root_inside_another_project(
 
 
 def _run_and_apply(
-    info: worker.WorkerStageInfo, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
+    info: worker.WorkerStageInfo,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    stage: str = _STAGE,
 ) -> StageResult:
     """Run the stage and apply its deferred writes, as the coordinator does."""
-    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    result = worker.execute_stage(stage, info, worker_env, output_queue)
     if "deferred_writes" in result:
         with state.StateDB(info["state_dir"]) as db:
             db.apply_deferred_writes(
-                _STAGE,
+                stage,
                 [types.identity_key(out.identity) for out in info["outs"]],
                 result["deferred_writes"],
             )
     return result
 
 
-def _record_dep_generation(project: pathlib.Path) -> None:
+def _record_dep_generation(project: pathlib.Path, stage: str = _STAGE) -> None:
     """Record a generation for the dependency, as the coordinator does for a produced artifact."""
     with state.StateDB(project / ".pivot") as db:
-        db.record_dep_generations(_STAGE, {"raw": db.increment_generation("raw")})
+        db.record_dep_generations(stage, {"raw": db.increment_generation("raw")})
 
 
 def _evict_output(project: pathlib.Path, worker_env: pathlib.Path) -> None:
@@ -616,6 +620,107 @@ def test_forced_run_of_unchanged_stage_reports_forced(
     )
 
     assert (forced["status"], forced["reason"]) == (StageStatus.RAN, "forced")
+
+
+_INSTANCE = f"{_STAGE}@a"
+"""An instance of the mapped stage `skip/template`: only a name holding `@` can be one, so only
+such a name carries membership in its lock or its `nocommit:` record."""
+
+
+def _strip_lock_instance_of(
+    project: pathlib.Path, stage: str = _STAGE
+) -> tuple[pathlib.Path, bytes]:
+    """Remove `instance_of` from the stage's lock, as a run before locks recorded it left it."""
+    path = lock.StageLock(stage, lock.get_stages_dir(project / ".pivot")).path
+    written = path.read_text()
+    assert written.count("instance_of: skip/template\n") == 1, written
+    path.write_text(written.replace("instance_of: skip/template\n", ""))
+    return path, path.read_bytes()
+
+
+@pytest.mark.parametrize("no_commit", [False, True], ids=["commit", "no-commit"])
+@pytest.mark.parametrize(
+    ("generation", "reason"),
+    [(True, "unchanged (generation)"), (False, "unchanged")],
+    ids=["generation-tier", "lock-tier"],
+)
+def test_a_skipped_instance_whose_lock_lacks_instance_of_gets_it(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    generation: bool,
+    reason: str,
+    no_commit: bool,
+) -> None:
+    """The worker's run writes an instance's `instance_of`. Either skip tier adds it to a lock
+    that lacks it, in the lock file alone (the result defers nothing but file hashes); a
+    `--no-commit` run writes no lock, so it adds none."""
+    info = _stage_info(_upper, project, worker_env, no_commit=False, outs=[_ref(_INSTANCE)])
+    info["instance_of"] = "skip/template"
+    _run_and_apply(info, worker_env, output_queue, _INSTANCE)
+    if generation:
+        _record_dep_generation(project, _INSTANCE)
+    path, stripped = _strip_lock_instance_of(project, _INSTANCE)
+    info["no_commit"] = no_commit
+
+    result = worker.execute_stage(_INSTANCE, info, worker_env, output_queue)
+
+    assert (result["status"], result["reason"]) == (StageStatus.CACHED, reason)
+    deferred = result["deferred_writes"] if "deferred_writes" in result else DeferredWrites()
+    assert set(deferred) <= {"file_hash_entries"}, result
+    if no_commit:
+        assert path.read_bytes() == stripped
+    else:
+        assert path.read_text().replace("instance_of: skip/template\n", "", 1).encode() == stripped
+        assert "instance_of: skip/template\n" in path.read_text()
+
+
+@pytest.mark.parametrize("no_commit", [False, True], ids=["commit", "no-commit"])
+@pytest.mark.parametrize(
+    ("generation", "reason"),
+    [(True, "unchanged (generation)"), (False, "unchanged")],
+    ids=["generation-tier", "lock-tier"],
+)
+def test_a_skipped_stage_that_is_no_instance_clears_instance_of_from_lock_and_record(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    generation: bool,
+    reason: str,
+    no_commit: bool,
+) -> None:
+    """The stage ran as an instance, so its lock names `skip/template`, and a `nocommit:`
+    record an earlier run left names it too. Now it is no instance (a variant of the same
+    name): either skip tier clears `instance_of` from the lock and from the record, and changes
+    no other key of the record; a `--no-commit` run changes neither."""
+    info = _stage_info(_upper, project, worker_env, no_commit=False, outs=[_ref(_INSTANCE)])
+    info["instance_of"] = "skip/template"
+    _run_and_apply(info, worker_env, output_queue, _INSTANCE)
+    if generation:
+        _record_dep_generation(project, _INSTANCE)
+    path = lock.StageLock(_INSTANCE, lock.get_stages_dir(project / ".pivot")).path
+    locked = path.read_bytes()
+    stored = {"code_manifest": {"self:upper": "0123456789abcdef"}, "other": [1]}
+    with state.StateDB(project / ".pivot") as db:
+        db.put_raw(
+            f"nocommit:{_INSTANCE}".encode(),
+            json.dumps({**stored, "instance_of": "skip/template"}).encode(),
+        )
+    del info["instance_of"]
+    info["no_commit"] = no_commit
+
+    result = worker.execute_stage(_INSTANCE, info, worker_env, output_queue)
+
+    assert (result["status"], result["reason"]) == (StageStatus.CACHED, reason)
+    with state.StateDB(project / ".pivot", readonly=True) as db:
+        raw = db.get_raw(f"nocommit:{_INSTANCE}".encode())
+    assert raw is not None
+    if no_commit:
+        assert path.read_bytes() == locked
+        assert json.loads(raw) == {**stored, "instance_of": "skip/template"}
+    else:
+        assert path.read_bytes() == locked.replace(b"instance_of: skip/template\n", b"", 1)
+        assert json.loads(raw) == stored
 
 
 def test_run_cache_restores_an_earlier_input_version(

@@ -24,6 +24,7 @@ __all__ = [
     "EngineStateChanged",
     "PipelineReloaded",
     "StagesExpanded",
+    "InstancesRemoved",
     "OutputChangeSummary",
     "StageStarted",
     "StageCompleted",
@@ -170,6 +171,19 @@ class StagesExpanded(TypedDict):
     removed: NotRequired[list[str]]
 
 
+class InstancesRemoved(TypedDict):
+    """A run removed the instances a stage of it keeps from when it was mapped
+    (``Pipeline.map``), now that the pipeline registers the stage with no map: each
+    ``<stage>@<key>``, its lock, listings and outputs, sorted. It comes before any stage of the
+    run starts."""
+
+    type: Literal["instances_removed"]
+    seq: NotRequired[int]
+    run_id: NotRequired[str]
+    stage: str
+    removed: list[str]
+
+
 class StageStarted(TypedDict):
     """A stage began executing."""
 
@@ -271,6 +285,7 @@ OutputEvent = (
     EngineStateChanged
     | PipelineReloaded
     | StagesExpanded
+    | InstancesRemoved
     | StageStarted
     | StageCompleted
     | StageStateChanged

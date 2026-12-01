@@ -33,13 +33,16 @@ the artifact identity, so they stay the same wherever an output's path points.
 
 A `nocommit:` record holds a `--no-commit` run's code manifest, the inputs it read (dependency
 hashes and params), its output hashes and paths and its `reads`, for `pivot commit`, and the
-`*.pvt` members Pivot wrote (`pvt_members`). Each writer replaces only its own keys, in one write
-transaction; a run replaces all of its keys, so an earlier run's `reads` never stays beside a
-later run's outputs. A `--no-commit` run of an older Pivot replaces only the keys it knows, so it
-leaves the inputs of this Pivot's earlier run beside its own outputs: after switching versions,
+`*.pvt` members Pivot wrote (`pvt_members`). An instance's record also names its mapped stage
+(`instance_of`); [instance cleanup](../concepts/outputs.md#one-stage-per-file-pipelinemap) uses
+that membership, never the name alone. Each writer replaces only its own keys, in one write
+transaction; a run replaces all of its keys, so an earlier run's `reads` or `instance_of` never
+stays beside a later run's outputs. A committed run that skips a stage gives each of its records
+the `instance_of` it gives the lock (`worker.record_membership`), changing no other key. A
+`--no-commit` run of an older Pivot replaces only the keys it knows, so after switching versions,
 run the stage again with this Pivot before `pivot commit`. The reader validates each key on its
-own and drops only a malformed one. Only a written lock removes the record
-(`DeferredWrites.clear_no_commit_record`).
+own and drops only a malformed one. A written lock (`DeferredWrites.clear_no_commit_record`) or
+removal of the instance removes the record.
 
 A write waits for `StateDB._write_transaction` up to the StateDB's `write_timeout` (30 s by
 default); a best-effort hash-cache save waits `_WRITE_BACK_TIMEOUT` (2 s). The worker/coordinator

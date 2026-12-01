@@ -110,7 +110,8 @@ NOT_EXPANDED_REASON_PREFIX = "Not yet expanded"
 """Reason prefix for a mapped stage (``Pipeline.map``) whose producer is not current."""
 
 ORPHANED_REASON_PREFIX = "Orphaned"
-"""Reason prefix for an instance of a mapped stage whose key left its producer's listing."""
+"""Reason prefix for an instance of a mapped stage whose key left its producer's listing, or
+one a stage keeps from when it was mapped."""
 
 
 def _discover_tracked_files(
@@ -561,50 +562,62 @@ def _restore_reads(
 
 
 def orphaned_instances(
-    pipeline: registry.PipelineLike,
-    result: expansion.Expansion,
-    templates: Iterable[str] | None = None,
+    pipeline: registry.PipelineLike, result: expansion.Expansion, removing: Iterable[str]
 ) -> dict[str, str]:
-    """Each instance of a template ``result`` expanded, of ``templates`` (None: every one),
-    whose key left its producer's listing (``Expansion``'s ``listed``) but which still keeps a
-    lock, listing or restart proof (``expansion.orphaned_instances``), mapped to its template:
-    the next run that expands the template removes it with its outputs. A template not expanded
-    has none, since no plan is known for it. In the order the pipeline holds the templates, each
-    one's sorted."""
-    wanted = None if templates is None else set(templates)
+    """Each orphaned instance a run removes, of each stage and template of ``removing``
+    (``cli.helpers.removing_stages``), mapped to that stage or template: for a template
+    ``result`` expanded, each instance whose key left its producer's listing (``Expansion``'s
+    ``listed``) but which still keeps a lock, listing or restart proof, or a ``nocommit:``
+    record, that names the template (``expansion.orphaned_instances``), the next run that
+    expands the template removing it with its outputs; for a stage, each instance it keeps from
+    when it was mapped (``expansion.old_instances``), which the next run of the stage removes. A
+    template not expanded has none, since no plan is known for it. The templates' first, in the
+    order the pipeline holds them, each one's sorted, then the stages', sorted."""
+    wanted = set(removing)
     default_state_dir = config.locate_state_dir()
+    cache_dir = config.locate_cache_dir() / "files"
+    templates = pipeline.list_templates()
     found = dict[str, str]()
-    for name in pipeline.list_templates():
-        if name not in result["expanded"] or (wanted is not None and name not in wanted):
+    for name in templates:
+        if name not in result["expanded"] or name not in wanted:
             continue
         found.update(
-            (instance, name)
-            for instance in expansion.orphaned_instances(
+            expansion.orphaned_instances(
                 pipeline.get_template(name),
                 result["listed"][name],
                 default_state_dir=default_state_dir,
+                cache_dir=cache_dir,
             )
         )
+    found.update(
+        expansion.old_instances(
+            {name: pipeline.get_stage(name) for name in wanted.difference(templates)},
+            {*pipeline.list_stages(), *templates},
+            default_state_dir=default_state_dir,
+            cache_dir=cache_dir,
+        )
+    )
     return found
 
 
 def orphaned_status(
     pipeline: registry.PipelineLike, orphans: Mapping[str, str]
 ) -> list[PipelineStatusInfo]:
-    """An ``ORPHANED`` row for each of ``orphans`` (``orphaned_instances``: instance ->
+    """An ``ORPHANED`` row for each of ``orphans`` (``orphaned_instances``: instance -> stage or
     template), saying why and which run removes it."""
+    templates = pipeline.list_templates()
     return [
         PipelineStatusInfo(
             name=instance,
             status=PipelineStatus.ORPHANED,
             reason=(
-                f"{ORPHANED_REASON_PREFIX}: "
-                + f"{expansion.orphan_reason(pipeline.get_template(template))}; the next run "
-                + f"that expands '{template}' removes its lock and outputs"
+                f"{ORPHANED_REASON_PREFIX}: {expansion.orphan_reason(pipeline, stage)}; the next "
+                + (f"run that expands '{stage}'" if stage in templates else f"run of '{stage}'")
+                + " removes its lock and outputs"
             ),
             upstream_stale=[],
         )
-        for instance, template in orphans.items()
+        for instance, stage in orphans.items()
     ]
 
 
@@ -836,18 +849,24 @@ def _pluralize(count: int, singular: str) -> str:
 
 
 def find_orphaned_lock_files(
-    all_stages: dict[str, RegistryStageInfo], pipeline: registry.PipelineLike
+    all_stages: dict[str, RegistryStageInfo],
+    pipeline: registry.PipelineLike,
+    orphans: Mapping[str, str],
+    expanded: Collection[str],
 ) -> list[str]:
     """Find lock and listing files in the registered stages' state dirs that belong to no
     registered stage, output or input.
 
-    A file of an instance of a template (``Pipeline.map``) is none: an instance is registered
-    only while a run has expanded its template, and a run decides which of them stay; one whose
-    key left its producer's listing is an ``orphaned_status`` row, which the next run removes.
-    Its lock is named by the instance, its listing ``<instance>=<key>.listing`` and its restart
-    proof ``<instance>.incremental``, so each names the template (``registry.template_of``).
+    A lock and listings of a stage the pipeline no longer registers are its files, whatever its
+    name, with two exceptions. Files of ``orphans`` (``orphaned_instances``, for the same
+    targets) have an ``orphaned_status`` row instead. Files of a template not in ``expanded``
+    are not known to be orphaned unless their lock names another stage in ``instance_of``: its
+    listing was not current, so a future expansion decides which instances stay, and a lock
+    without the field (every lock written before locks recorded it) proves nothing either way.
+    Once a template is expanded, its registered instances and ``orphans`` account for every
+    file to hide; a dropped key that the run's targets do not reach is reported here.
     """
-    templates = pipeline.list_templates()
+    templates = {name: pipeline.get_template(name)["info"] for name in pipeline.list_templates()}
     default_state_dir = config.locate_state_dir()
     state_dirs = {default_state_dir} | {
         registry.get_stage_state_dir(stage_info, default_state_dir)
@@ -867,6 +886,30 @@ def find_orphaned_lock_files(
                 registered_listings.add(
                     listing.input_listing_path(stages_dir, store.input_relpath(ref))
                 )
+    hidden = dict(orphans)
+    for instance in expansion.instance_files(
+        (info for name, info in templates.items() if name not in expanded),
+        default_state_dir=default_state_dir,
+    ):
+        template = instance.rpartition("@")[0]
+        if instance in all_stages or instance in hidden:
+            continue
+        stages_dir = explain.stages_dir(templates[template], default_state_dir)
+        try:
+            lock_data = lock.StageLock(instance, stages_dir).read(warn_old_format=False)
+        except OSError:
+            lock_data = None
+        if (
+            lock_data is None
+            or "instance_of" not in lock_data
+            or lock_data["instance_of"] == template
+        ):
+            hidden[instance] = template
+    for instance, stage in hidden.items():
+        # Its lock and restart proof are a registered stage's; its listings are left out below
+        info = templates[stage] if stage in templates else all_stages[stage]
+        stages_dir = explain.stages_dir(info, default_state_dir)
+        registered_stages.setdefault(stages_dir, set[str]()).add(instance)
     orphaned = set[str]()
     for state_dir in state_dirs:
         stages_dir = lock.get_stages_dir(state_dir)
@@ -875,11 +918,7 @@ def find_orphaned_lock_files(
                 stages_dir, registered_stages.get(stages_dir, set[str]()), registered_listings
             )
         )
-    return sorted(
-        entry
-        for entry in orphaned
-        if registry.template_of(entry.split("=", 1)[0], templates) is None
-    )
+    return sorted(entry for entry in orphaned if entry.split("=", 1)[0] not in hidden)
 
 
 def get_suggestions(

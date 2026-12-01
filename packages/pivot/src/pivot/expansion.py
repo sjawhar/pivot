@@ -14,23 +14,30 @@ matches, and its output is in the cache or, missing from it, restorable from the
 An instance whose key that listing no longer holds is orphaned (``orphaned_instances``): its lock,
 listings and outputs belong to no stage. The run that expands its template removes them
 (``engine``); before it, ``pivot status`` lists the instance and ``pivot repro --dry-run`` names
-it. A template that does not expand removes nothing, since no plan is known for it.
+it. A template that does not expand removes nothing, since no plan is known for it. An instance
+a stage keeps from when it was mapped is orphaned too, once the pipeline registers that stage
+under the same name with no ``pipeline.map`` (``old_instances``): a run of that stage removes it.
+Either way, a leftover is an instance only when its lock and every ``nocommit:`` record of it
+name the mapped stage in ``instance_of``, which every writer of an instance's lock and record
+writes from the registration (``recorded_instance_of``); one that names none, or where they
+disagree, is a removed stage's.
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 import lmdb
 
-from pivot import exceptions, incremental_checks, project, registry, types
+from pivot import exceptions, incremental_checks, path_policy, project, registry, types
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, ownership
 from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection, Iterable, Mapping
 
     from pivot.storage import store as store_mod
 
@@ -575,63 +582,252 @@ def _source_keys(
 
 
 def instance_files(
-    template: registry.MapTemplate, *, default_state_dir: pathlib.Path
+    stages: Iterable[registry.RegistryStageInfo], *, default_state_dir: pathlib.Path
 ) -> dict[str, list[pathlib.Path]]:
-    """Each instance of ``template`` that keeps a file beside its lock, by name: its locks,
-    listings and restart proofs, every lock last (``lock.instance_files``), in its state
-    directory's stages directory and in the project's other one, of the 0.5.2 layout, when it
-    has one (``state_dir.other_stages_dir_for``)."""
-    info = template["info"]
-    stages_dir = lock.get_stages_dir(registry.get_stage_state_dir(info, default_state_dir))
-    other = state_dir_mod.other_stages_dir_for(stages_dir)
-    return lock.instance_files([stages_dir] if other is None else [stages_dir, other], info["name"])
+    """Each instance of a stage of ``stages`` (a template's info, or a stage that was mapped)
+    that keeps a file beside its lock, by name: its locks, listings and restart proofs, every
+    lock last (``lock.instance_files``), in its stage's state directory's stages directory and in
+    the project's other one, of the 0.5.2 layout, when it has one
+    (``state_dir.other_stages_dir_for``). Each directory is listed once."""
+    names = dict[pathlib.Path, set[str]]()
+    for info in stages:
+        stages_dir = lock.get_stages_dir(registry.get_stage_state_dir(info, default_state_dir))
+        names.setdefault(stages_dir, set[str]()).add(info["name"])
+    found = dict[str, list[pathlib.Path]]()
+    for stages_dir, stage_names in names.items():
+        other = state_dir_mod.other_stages_dir_for(stages_dir)
+        found.update(
+            lock.instance_files([stages_dir] if other is None else [stages_dir, other], stage_names)
+        )
+    return found
 
 
 def no_commit_record_dirs(
-    template: registry.MapTemplate, *, default_state_dir: pathlib.Path
+    stages: Iterable[registry.RegistryStageInfo], *, default_state_dir: pathlib.Path
 ) -> dict[str, list[pathlib.Path]]:
-    """Each instance of ``template`` that has a ``nocommit:`` record, mapped to every state
-    directory that holds one: a ``--no-commit`` run wrote its outputs, which no lock may record.
-    Both current and legacy state directories are readable during a ``core.state_dir`` move.
-    A database that cannot be read contributes none, as ``ownership.read_stage_claims`` reads it.
-    """
-    info = template["info"]
-    state_dir = registry.get_stage_state_dir(info, default_state_dir)
-    other = state_dir_mod.other_state_dir_for(state_dir)
-    name = info["name"]
+    """Each instance of a stage of ``stages`` (a template's info, or a stage that was mapped)
+    that has a ``nocommit:`` record, mapped to every state directory that holds one
+    (``state_dir.readable_state_dirs``): a ``--no-commit`` run wrote its outputs, which no lock
+    may record. A database that cannot be read contributes none, as
+    ``ownership.read_stage_claims`` reads it. Each database is read once."""
+    names = dict[pathlib.Path, set[str]]()
+    for info in stages:
+        state_dir = registry.get_stage_state_dir(info, default_state_dir)
+        names.setdefault(state_dir, set[str]()).add(info["name"])
     records = dict[str, list[pathlib.Path]]()
-    for candidate in [state_dir] if other is None else [state_dir, other]:
-        try:
-            with state_mod.open_readonly(candidate, create=False) as state_db:
-                stages = [] if state_db is None else state_db.no_commit_stages(f"{name}@")
-        except (OSError, lmdb.Error, state_mod.StateDBError):
-            continue
-        for stage in stages:
-            if registry.template_of(stage, [name]) == name:
-                records.setdefault(stage, []).append(candidate)
+    for state_dir, stage_names in names.items():
+        prefix = os.path.commonprefix([f"{name}@" for name in stage_names])
+        for candidate in state_dir_mod.readable_state_dirs(state_dir):
+            try:
+                with state_mod.open_readonly(candidate, create=False) as state_db:
+                    found = [] if state_db is None else state_db.no_commit_stages(prefix)
+            except (OSError, lmdb.Error, state_mod.StateDBError):
+                continue
+            for stage in found:
+                # An instance's key holds no "@", so it names its stage alone (registry.template_of)
+                base, _, key = stage.rpartition("@")
+                if base in stage_names and lock.variant_name_error(key) is None:
+                    records.setdefault(stage, []).append(candidate)
     return records
 
 
-def no_commit_instances(
-    template: registry.MapTemplate, *, default_state_dir: pathlib.Path
-) -> list[str]:
-    """Each instance of ``template`` that has a ``nocommit:`` record."""
-    return sorted(no_commit_record_dirs(template, default_state_dir=default_state_dir))
-
-
 def orphaned_instances(
-    template: registry.MapTemplate, keep: Collection[str], *, default_state_dir: pathlib.Path
-) -> list[str]:
+    template: registry.MapTemplate,
+    keep: Collection[str],
+    *,
+    default_state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+) -> dict[str, str]:
     """The instances of ``template`` not in ``keep``, the instances its producer's listing
-    holds, that keep a file beside a lock (``instance_files``) or have a ``nocommit:`` record
-    (``no_commit_instances``), sorted: their key left that listing, so the run that expands
-    ``template`` removes them."""
-    found = set(instance_files(template, default_state_dir=default_state_dir))
-    found.update(no_commit_instances(template, default_state_dir=default_state_dir))
-    return sorted(found.difference(keep))
+    holds, sorted, each mapped to ``template``: each that keeps a file beside a lock
+    (``instance_files``) or has a ``nocommit:`` record (``no_commit_record_dirs``), and whose
+    recorded membership names ``template`` (``recorded_instance_of``). Its key left that
+    listing, so the run that expands ``template`` removes it."""
+    info = template["info"]
+    return _recorded_instances(
+        {info["name"]: info}, keep, default_state_dir=default_state_dir, cache_dir=cache_dir
+    )
 
 
-def orphan_reason(template: registry.MapTemplate) -> str:
-    """Why an instance of ``template`` is orphaned (``orphaned_instances``), in the one wording
-    ``pivot status``, ``pivot repro --dry-run`` and a run use."""
-    return f"its key left the listing of '{types.identity_key(template['source'])}'"
+_OUTPUT_ROOTS = ("data", "metrics", "plots")
+"""The directories ``store.relative_output_path`` places every output under."""
+
+
+def orphan_outputs(
+    instance: str,
+    lock_data: types.LockData | None,
+    records: Iterable[types.NoCommitRecord],
+) -> dict[types.ArtifactIdentity, set[str]]:
+    """Every recorded path of each output of ``instance``, an instance of a mapped stage whose
+    key left the plan or of a stage that is no longer mapped, relative to the project root. A
+    lock and a later `nocommit:` record may record different paths for the same output; both
+    belong to the instance.
+
+    An older `nocommit:` record has no output paths. It proves a run wrote outputs but cannot
+    prove which paths current code owns, so this refuses its removal rather than infer a current
+    output path and delete a user's file.
+
+    Raises:
+        ValidationError: A record lacks a path, or records a path not under ``data``, ``metrics``
+            or ``plots`` named by ``instance``.
+    """
+    identities = set[types.ArtifactIdentity]()
+    paths = dict[types.ArtifactIdentity, set[str]]()
+    if lock_data is not None:
+        identities.update(lock_data["output_hashes"])
+        if "output_paths" not in lock_data:
+            raise exceptions.ValidationError("its lock records outputs without their paths")
+        for identity, path in lock_data["output_paths"].items():
+            paths.setdefault(identity, set[str]()).add(path)
+    for record in records:
+        if "output_hashes" not in record:
+            continue
+        if "output_paths" not in record:
+            raise exceptions.ValidationError("its --no-commit record records outputs without paths")
+        identities.update(types.identity_from_key(key) for key in record["output_hashes"])
+        for identity, path in record["output_paths"].items():
+            paths.setdefault(types.identity_from_key(identity), set[str]()).add(path)
+    outputs = dict[types.ArtifactIdentity, set[str]]()
+    for identity in identities:
+        recorded = paths.get(identity)
+        if identity.producer != instance:
+            continue
+        if not recorded:
+            raise exceptions.ValidationError(
+                f"its record has no path for '{types.identity_key(identity)}'"
+            )
+        for path in recorded:
+            root, _, rest = path.partition("/")
+            if (
+                path_policy.recorded_path_error(path) is not None
+                or root not in _OUTPUT_ROOTS
+                or not (rest == instance or rest.startswith((f"{instance}.", f"{instance}/")))
+            ):
+                raise exceptions.ValidationError(
+                    f"its record has the output path '{path}', which no output of it can have"
+                )
+        outputs[identity] = recorded
+    return outputs
+
+
+class InstanceRecords(NamedTuple):
+    """What an instance's lock and `nocommit:` records record (``instance_records``)."""
+
+    lock_data: types.LockData | None
+    records: dict[pathlib.Path, types.NoCommitRecord]
+    """Its record in each state directory that holds one, by that directory."""
+    lock_elsewhere: bool
+    """The lock came from the project's other stages directory (``lock.StageLock.read_elsewhere``)."""
+
+    @property
+    def membership(self) -> str | None:
+        """The mapped stage these records agree on (``recorded_instance_of``)."""
+        return recorded_instance_of(
+            self.lock_data, self.records.values(), lock_elsewhere=self.lock_elsewhere
+        )
+
+
+def instance_records(
+    stage_lock: lock.StageLock, record_dirs: Iterable[pathlib.Path], *, cache_dir: pathlib.Path
+) -> InstanceRecords:
+    """The lock of an instance, ``stage_lock``, and its `nocommit:` record in each of
+    ``record_dirs`` that holds one, by state directory: what ``orphan_outputs`` reads its
+    outputs' paths from, and what ``recorded_instance_of`` decides its membership from."""
+    lock_data = stage_lock.read(cache_dir=cache_dir, warn_old_format=False, warn_newer_format=False)
+    records = dict[pathlib.Path, types.NoCommitRecord]()
+    for directory in record_dirs:
+        with state_mod.open_readonly(directory, create=False) as state_db:
+            if state_db is not None:
+                record = state_db.get_no_commit_record(stage_lock.stage_name)
+                if record is not None:
+                    records[directory] = record
+    return InstanceRecords(lock_data, records, stage_lock.read_elsewhere)
+
+
+def recorded_instance_of(
+    lock_data: types.LockData | None,
+    records: Iterable[types.NoCommitRecord],
+    *,
+    lock_elsewhere: bool = False,
+) -> str | None:
+    """The mapped stage that every recorded membership of a leftover stage names in
+    ``instance_of``: its lock's, when it has one, and each ``nocommit:`` record's. None when they
+    disagree or one names none, as for a deleted variant or second call of the same name
+    (``p/pack@b``, ``p/pack@1``), a lock written before locks recorded the field, or a record
+    another stage of the name left: nothing proves the files an instance's, so they stay as a
+    removed stage's, and ``pivot status`` reports its lock and listings. A committed run removes
+    the stage's records, and a committed run that skips the stage writes the membership it gives
+    the lock into each record (``worker.record_membership``); a record can still be older than
+    the lock, so neither decides alone.
+
+    ``lock_elsewhere``, a lock read from the project's other stages directory during a
+    ``core.state_dir`` move (``lock.StageLock.read_elsewhere``), is not evidence for
+    removal. A committed skip can clear membership there but cannot add it."""
+    if lock_elsewhere:
+        return None
+    named = {record["instance_of"] if "instance_of" in record else None for record in records}
+    if lock_data is not None:
+        named.add(lock_data["instance_of"] if "instance_of" in lock_data else None)
+    return named.pop() if len(named) == 1 else None
+
+
+def _recorded_instances(
+    stages: Mapping[str, registry.RegistryStageInfo],
+    excluded: Collection[str],
+    *,
+    default_state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+) -> dict[str, str]:
+    """Each ``<stage>@<key>`` of a stage of ``stages``, not in ``excluded``, that keeps a file
+    beside a lock (``instance_files``) or has a ``nocommit:`` record (``no_commit_record_dirs``)
+    and is an instance of that stage (``recorded_instance_of``), sorted, mapped to that stage. A
+    lock or record that cannot be read proves nothing, so its stage's files stay. The removal
+    reads each instance's lock, records and files again under the lock it takes on its outputs
+    (``engine._remove_orphan``), so nothing this scan read is passed to it."""
+    infos = list(stages.values())
+    files = instance_files(infos, default_state_dir=default_state_dir)
+    record_dirs = no_commit_record_dirs(infos, default_state_dir=default_state_dir)
+    instances = dict[str, str]()
+    for instance in sorted(set(files).union(record_dirs).difference(excluded)):
+        stage = instance.rpartition("@")[0]
+        state_dir = registry.get_stage_state_dir(stages[stage], default_state_dir)
+        try:
+            found = instance_records(
+                lock.StageLock(instance, lock.get_stages_dir(state_dir)),
+                record_dirs.get(instance, []),
+                cache_dir=cache_dir,
+            )
+        except (exceptions.PivotError, state_mod.StateDBError, lmdb.Error, OSError):
+            continue
+        if found.membership == stage:
+            instances[instance] = stage
+    return instances
+
+
+def old_instances(
+    stages: Mapping[str, registry.RegistryStageInfo],
+    registered: Collection[str],
+    *,
+    default_state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+) -> dict[str, str]:
+    """Each instance that a stage of ``stages``, none of them mapped, keeps from when it was,
+    sorted, each mapped to that stage: each ``<stage>@<key>`` that keeps a file beside a lock
+    (``instance_files``) or has a ``nocommit:`` record (``no_commit_record_dirs``), names no
+    stage or template of ``registered`` (the pipeline's), and whose recorded membership names
+    the stage (``recorded_instance_of``). The run removes each (``engine``), refusing one whose
+    records name a path no instance of the stage writes (``orphan_outputs``), and ``pivot
+    status`` and ``pivot repro --dry-run`` name each first, by this one rule."""
+    return _recorded_instances(
+        stages, registered, default_state_dir=default_state_dir, cache_dir=cache_dir
+    )
+
+
+def orphan_reason(pipeline: registry.PipelineLike, stage: str) -> str:
+    """Why an instance of ``stage`` is orphaned, in the one wording ``pivot status`` and
+    ``pivot repro --dry-run`` use: its key left the listing of mapped stage ``stage``'s source
+    (``orphaned_instances``), or ``stage`` is no longer mapped (``old_instances``)."""
+    if stage in pipeline.list_templates():
+        source = pipeline.get_template(stage)["source"]
+        return f"its key left the listing of '{types.identity_key(source)}'"
+    return f"'{stage}' is no longer mapped"
