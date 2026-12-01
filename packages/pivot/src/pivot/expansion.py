@@ -601,24 +601,30 @@ def instance_files(
     return found
 
 
+def readable_state_dirs(state_dir: pathlib.Path) -> list[pathlib.Path]:
+    """``state_dir`` and the project's other one, of the 0.5.2 layout, when it has one
+    (``state_dir.other_state_dir_for``): every state directory a stage of ``state_dir`` can hold
+    a ``nocommit:`` record in, both readable during a ``core.state_dir`` move."""
+    other = state_dir_mod.other_state_dir_for(state_dir)
+    return [state_dir] if other is None else [state_dir, other]
+
+
 def no_commit_record_dirs(
     stages: Iterable[registry.RegistryStageInfo], *, default_state_dir: pathlib.Path
 ) -> dict[str, list[pathlib.Path]]:
     """Each instance of a stage of ``stages`` (a template's info, or a stage that was mapped)
-    that has a ``nocommit:`` record, mapped to every state directory that holds one: a
-    ``--no-commit`` run wrote its outputs, which no lock may record. Both current and legacy
-    state directories are readable during a ``core.state_dir`` move. A database that cannot be
-    read contributes none, as ``ownership.read_stage_claims`` reads it. Each database is read
-    once."""
+    that has a ``nocommit:`` record, mapped to every state directory that holds one
+    (``readable_state_dirs``): a ``--no-commit`` run wrote its outputs, which no lock may
+    record. A database that cannot be read contributes none, as ``ownership.read_stage_claims``
+    reads it. Each database is read once."""
     names = dict[pathlib.Path, set[str]]()
     for info in stages:
         state_dir = registry.get_stage_state_dir(info, default_state_dir)
         names.setdefault(state_dir, set[str]()).add(info["name"])
     records = dict[str, list[pathlib.Path]]()
     for state_dir, stage_names in names.items():
-        other = state_dir_mod.other_state_dir_for(state_dir)
         prefix = os.path.commonprefix([f"{name}@" for name in stage_names])
-        for candidate in [state_dir] if other is None else [state_dir, other]:
+        for candidate in readable_state_dirs(state_dir):
             try:
                 with state_mod.open_readonly(candidate, create=False) as state_db:
                     found = [] if state_db is None else state_db.no_commit_stages(prefix)
@@ -638,19 +644,19 @@ def orphaned_instances(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
-) -> dict[str, Orphan]:
+) -> dict[str, str]:
     """The instances of ``template`` not in ``keep``, the instances its producer's listing
-    holds, sorted: each that keeps a file beside a lock (``instance_files``) or has a
-    ``nocommit:`` record (``no_commit_record_dirs``), and whose lock, or with no lock whose
-    record, names ``template`` (``recorded_instance_of``). Its key left that listing, so the run
-    that expands ``template`` removes it. ``cache_dir`` is the cache's ``files`` directory."""
+    holds, sorted, each mapped to ``template``: each that keeps a file beside a lock
+    (``instance_files``) or has a ``nocommit:`` record (``no_commit_record_dirs``), and whose
+    recorded membership names ``template`` (``recorded_instance_of``). Its key left that
+    listing, so the run that expands ``template`` removes it. ``cache_dir`` is the cache's
+    ``files`` directory."""
     info = template["info"]
     files = instance_files([info], default_state_dir=default_state_dir)
     record_dirs = no_commit_record_dirs([info], default_state_dir=default_state_dir)
     return _recorded_instances(
         set(files).union(record_dirs).difference(keep),
         {info["name"]: info},
-        files,
         record_dirs,
         default_state_dir=default_state_dir,
         cache_dir=cache_dir,
@@ -735,57 +741,48 @@ def instance_records(
     return lock_data, records
 
 
-class Orphan(NamedTuple):
-    """An instance a run removes (``orphaned_instances``, ``old_instances``), with what the scan
-    found of it, which its removal reads again and removes (``engine._remove_orphan``)."""
-
-    of: str
-    """The mapped stage, or the stage that is no longer mapped, whose instance it is."""
-    files: list[pathlib.Path]
-    """Its locks, listings and restart proofs, every lock last (``instance_files``)."""
-    record_dirs: list[pathlib.Path]
-    """Each state directory that holds its ``nocommit:`` record (``no_commit_record_dirs``)."""
-
-
 def recorded_instance_of(
     lock_data: types.LockData | None, records: Iterable[types.NoCommitRecord]
 ) -> str | None:
-    """The mapped stage whose instance a leftover stage's files are: the one its lock names in
-    ``instance_of``, or, with no lock, the one every ``nocommit:`` record of it names. None when
-    they name none, as for a deleted variant or second call of the same name (``p/pack@b``,
-    ``p/pack@1``) or a lock written before locks recorded the field: the files are a removed
-    stage's, kept, and ``pivot status`` reports its lock and listings."""
-    if lock_data is not None:
-        return lock_data["instance_of"] if "instance_of" in lock_data else None
+    """The mapped stage every newer ``nocommit:`` record names in ``instance_of``, or the
+    lock's membership when no record remains. A record supersedes the last committed run;
+    committing its replacement clears it. Unknown or conflicting membership proves nothing:
+    the files stay as a removed stage's, and ``pivot status`` reports its lock and listings."""
     named = {record["instance_of"] if "instance_of" in record else None for record in records}
-    return named.pop() if len(named) == 1 else None
+    if named:
+        return named.pop() if len(named) == 1 else None
+    return (
+        lock_data["instance_of"] if lock_data is not None and "instance_of" in lock_data else None
+    )
 
 
 def _recorded_instances(
     candidates: Collection[str],
     stages: Mapping[str, registry.RegistryStageInfo],
-    files: Mapping[str, list[pathlib.Path]],
     record_dirs: Mapping[str, list[pathlib.Path]],
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
-) -> dict[str, Orphan]:
+) -> dict[str, str]:
     """Each of ``candidates``, ``<stage>@<key>`` for a stage of ``stages``, that is an instance
-    of that stage (``recorded_instance_of``), sorted, with its ``files`` and ``record_dirs``. A
-    lock or record that cannot be read proves nothing, so its stage's files stay."""
-    found = dict[str, Orphan]()
+    of that stage (``recorded_instance_of``), sorted, mapped to that stage. A lock or record
+    that cannot be read proves nothing, so its stage's files stay. The removal reads each
+    instance's lock, records and files again under the lock it takes on its outputs
+    (``engine._remove_orphan``), so nothing this scan read is passed to it."""
+    found = dict[str, str]()
     for instance in sorted(candidates):
         stage = instance.rpartition("@")[0]
         state_dir = registry.get_stage_state_dir(stages[stage], default_state_dir)
-        dirs = record_dirs.get(instance, [])
         try:
             lock_data, records = instance_records(
-                lock.StageLock(instance, lock.get_stages_dir(state_dir)), dirs, cache_dir=cache_dir
+                lock.StageLock(instance, lock.get_stages_dir(state_dir)),
+                record_dirs.get(instance, []),
+                cache_dir=cache_dir,
             )
         except (exceptions.PivotError, state_mod.StateDBError, lmdb.Error, OSError):
             continue
         if recorded_instance_of(lock_data, records.values()) == stage:
-            found[instance] = Orphan(stage, files.get(instance, []), dirs)
+            found[instance] = stage
     return found
 
 
@@ -795,12 +792,12 @@ def old_instances(
     *,
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
-) -> dict[str, Orphan]:
+) -> dict[str, str]:
     """Each instance that a stage of ``stages``, none of them mapped, keeps from when it was,
-    sorted: each ``<stage>@<key>`` that keeps a file beside a lock (``instance_files``) or has a
-    ``nocommit:`` record (``no_commit_record_dirs``), names no stage or template of
-    ``registered`` (the pipeline's), and whose lock, or with no lock whose record, names the
-    stage (``recorded_instance_of``). The run removes each (``engine``), refusing one whose
+    sorted, each mapped to that stage: each ``<stage>@<key>`` that keeps a file beside a lock
+    (``instance_files``) or has a ``nocommit:`` record (``no_commit_record_dirs``), names no
+    stage or template of ``registered`` (the pipeline's), and whose recorded membership names
+    the stage (``recorded_instance_of``). The run removes each (``engine``), refusing one whose
     records name a path no instance of the stage writes (``orphan_outputs``), and ``pivot
     status`` and ``pivot repro --dry-run`` name each first, by this one rule. ``cache_dir`` is
     the cache's ``files`` directory, where a lock an older pivot wrote puts its listings."""
@@ -810,7 +807,6 @@ def old_instances(
     return _recorded_instances(
         set(files).union(record_dirs).difference(registered),
         stages,
-        files,
         record_dirs,
         default_state_dir=default_state_dir,
         cache_dir=cache_dir,

@@ -1585,7 +1585,7 @@ def _execute_stage(
                         if instance_of is not None:
                             new_lock_data["instance_of"] = instance_of
 
-                        # Single StateDB open for post-execution work. _open_state_db is #530's
+                        # Single StateDB open for post-execution work. _open_state_db is the
                         # one-line unexpected-error boundary; keep it inside the naming unit.
                         with _open_state_db(state_dir) as state_db:
                             _raise_if_stopped()

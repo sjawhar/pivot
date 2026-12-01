@@ -17,7 +17,7 @@ from pivot import compose, config, executor, expansion, loaders, project, stage_
 from pivot.config import io as config_io
 from pivot.remote import config as remote_config
 from pivot.storage import cache
-from pivot.types import Recovery, StageStatus
+from pivot.types import LockData, NoCommitRecord, Recovery, StageStatus
 
 if TYPE_CHECKING:
     import pathlib
@@ -599,3 +599,31 @@ def test_a_producer_counts_as_current_through_pull_only_by_its_recovery() -> Non
     ]
 
     assert status.pullable_stages(rows) == {"p/plan", "p/below_plan", "p/reads"}
+
+
+@pytest.mark.parametrize(
+    ("records", "expected"),
+    [
+        pytest.param([], "p/pack", id="committed"),
+        pytest.param([NoCommitRecord()], None, id="replaced-by-non-instance"),
+        pytest.param([NoCommitRecord(instance_of="p/pack")], "p/pack", id="same-instance"),
+        pytest.param(
+            [NoCommitRecord(instance_of="p/pack"), NoCommitRecord()],
+            None,
+            id="mixed-instance-and-unknown",
+        ),
+        pytest.param(
+            [NoCommitRecord(instance_of="p/pack"), NoCommitRecord(instance_of="p/other")],
+            None,
+            id="different-recorded-templates",
+        ),
+    ],
+)
+def test_instance_membership_uses_newer_records_before_the_committed_lock(
+    records: list[NoCommitRecord], expected: str | None
+) -> None:
+    committed = LockData(
+        code_manifest={}, params={}, dep_hashes={}, output_hashes={}, instance_of="p/pack"
+    )
+
+    assert expansion.recorded_instance_of(committed, iter(records)) == expected

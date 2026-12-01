@@ -1,11 +1,12 @@
 """What ``pivot status`` reports for a stage mapped over a directory output (``Pipeline.map``).
 
 In a fresh process no template is expanded, so the lock, listing and restart-proof files of its
-instances belong to no registered stage. They are not orphaned lock files when the lock names the
-mapped stage (``instance_of``): a run expands the template again, and removes an instance whose
-key left the plan at expansion; ``pivot status`` lists such an instance as orphaned
-(``tests/cli/test_map_removal.py``). A lock that names no mapped stage is a removed stage's,
-whatever its name.
+instances belong to no registered stage. They are not orphaned lock files: a run expands the
+template again, and removes an instance whose key left the plan at expansion; ``pivot status``
+lists such an instance as orphaned (``tests/cli/test_map_removal.py``). A lock that names no
+mapped stage (one a pivot before ``instance_of`` wrote) or that cannot be read proves nothing
+about its files while no plan is known for them, so status reports neither; only a lock that
+names another stage is a removed stage's, whatever its name.
 """
 
 import pathlib
@@ -48,8 +49,19 @@ def test_an_unexpanded_instances_files_are_not_orphans(set_project_root: pathlib
     for name in ("_helper_cut@a=.listing", "_helper_cut@a.incremental", "_helper_cut@b.lock"):
         (stages_dir / "p" / name).write_text("")
     (stages_dir / "p" / "gone.lock").write_text("")
+    other = ArtifactIdentity("p/_helper_cut@c", None)
+    lock.StageLock("p/_helper_cut@c", stages_dir).write(
+        LockData(
+            code_manifest={"self:_helper_cut": "0123456789abcdef"},
+            params={},
+            dep_hashes={},
+            output_hashes={other: {"hash": "fedcba9876543210"}},
+            output_paths={other: "data/p/_helper_cut@c.yaml"},
+            instance_of="p/_helper_other",
+        )
+    )
     all_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
 
     orphaned = status.find_orphaned_lock_files(all_stages, pipeline, {}, [])
 
-    assert orphaned == ["p/_helper_cut@b", "p/gone"], orphaned
+    assert orphaned == ["p/_helper_cut@c", "p/gone"], orphaned

@@ -53,9 +53,6 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-# JSONL schema version for forward compatibility. 3: `stages_expanded` names the instances the
-# expansion removed (`removed`). 4: `instances_removed` names the instances a run removed of a
-# stage that is no longer mapped
 _JSONL_SCHEMA_VERSION = 4
 
 

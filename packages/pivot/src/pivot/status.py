@@ -582,21 +582,21 @@ def orphaned_instances(
         if name not in result["expanded"] or name not in wanted:
             continue
         found.update(
-            (instance, name)
-            for instance in expansion.orphaned_instances(
+            expansion.orphaned_instances(
                 pipeline.get_template(name),
                 result["listed"][name],
                 default_state_dir=default_state_dir,
                 cache_dir=cache_dir,
             )
         )
-    old = expansion.old_instances(
-        {name: pipeline.get_stage(name) for name in wanted.difference(templates)},
-        {*pipeline.list_stages(), *templates},
-        default_state_dir=default_state_dir,
-        cache_dir=cache_dir,
+    found.update(
+        expansion.old_instances(
+            {name: pipeline.get_stage(name) for name in wanted.difference(templates)},
+            {*pipeline.list_stages(), *templates},
+            default_state_dir=default_state_dir,
+            cache_dir=cache_dir,
+        )
     )
-    found.update((instance, orphan.of) for instance, orphan in old.items())
     return found
 
 
@@ -860,10 +860,11 @@ def find_orphaned_lock_files(
     A lock and listings of a stage the pipeline no longer registers are its files, whatever its
     name, with two exceptions. Files of ``orphans`` (``orphaned_instances``, for the same
     targets) have an ``orphaned_status`` row instead. Files of a template not in ``expanded``
-    whose lock names that template (``instance_of``) are not known to be orphaned: its listing
-    was not current, so a future expansion decides which instances stay. Once a template is
-    expanded, its registered instances and ``orphans`` account for every file to hide; a
-    dropped key that the run's targets do not reach is reported here.
+    are not known to be orphaned unless their lock names another stage in ``instance_of``: its
+    listing was not current, so a future expansion decides which instances stay, and a lock
+    without the field (every lock written before locks recorded it) proves nothing either way.
+    Once a template is expanded, its registered instances and ``orphans`` account for every
+    file to hide; a dropped key that the run's targets do not reach is reported here.
     """
     templates = {name: pipeline.get_template(name)["info"] for name in pipeline.list_templates()}
     default_state_dir = config.locate_state_dir()
@@ -899,9 +900,9 @@ def find_orphaned_lock_files(
         except OSError:
             continue
         if (
-            lock_data is not None
-            and "instance_of" in lock_data
-            and lock_data["instance_of"] == template
+            lock_data is None
+            or "instance_of" not in lock_data
+            or lock_data["instance_of"] == template
         ):
             hidden[instance] = template
     for instance, stage in hidden.items():

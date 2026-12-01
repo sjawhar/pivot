@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from pivot import types
 from pivot.types import (
     ArtifactIdentity,
     ChangeDecision,
@@ -292,7 +293,7 @@ def diff_dep_hashes(
     old: dict[ArtifactIdentity, HashInfo], new: dict[ArtifactIdentity, HashInfo]
 ) -> list[DepChange]:
     changes = list[DepChange]()
-    all_keys = sorted(set(old.keys()) | set(new.keys()))
+    all_keys = sorted(set(old.keys()) | set(new.keys()), key=types.identity_key)
     for key in all_keys:
         in_old = key in old
         in_new = key in new

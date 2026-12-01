@@ -870,7 +870,6 @@ def prepare_worker_info(
     # The workers started with other digests: the coordinator loaded user code since then.
     if (digests := loaded_source.digests_for_stage()) is not None:
         info["loaded_sources"] = digests
-    # An instance's lock and `--no-commit` record name its mapped stage, from this registration
     if "instance_of" in stage_info:
         info["instance_of"] = stage_info["instance_of"]
     # The submodules the stage reads through their packages (`read_submodules`), sent with the

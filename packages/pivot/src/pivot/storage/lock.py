@@ -1419,38 +1419,40 @@ class StageLock:
         return written
 
     def record_instance_of(self, data: LockData, instance_of: str | None) -> None:
-        """Add ``instance_of`` to ``data``, this lock as ``read`` last returned it, when the
-        stage is an instance of mapped stage ``instance_of`` that skips and its lock, written
-        before locks recorded the field, lacks it: a later run that finds the instance's key
-        gone from the plan, or its mapped stage unmapped, then removes it as an instance
+        """Record in this lock, ``data`` as ``read`` last returned it, the membership the
+        pipeline gives the stage now, when the lock records another: mapped stage
+        ``instance_of`` for an instance of ``Pipeline.map``, written to a lock that lacks it
+        because it was written before locks recorded the field; and none for a stage that is
+        not an instance, which clears the field from the lock an instance of that name left
+        behind. A later run that finds the instance's key gone from the plan, or its mapped
+        stage unmapped, then removes the files of an instance alone
         (``expansion.recorded_instance_of``). The caller holds the artifact locks it read
         ``data`` under.
 
         Only the lock file is written, every other field as read. A lock an older pivot wrote,
         or one read from the project's other stages directory, is left for the stage's next run.
         A write that fails is logged, and the stage stays skipped."""
-        if (
-            instance_of is None
-            or "instance_of" in data
-            or "older_format" in data
-            or self._read_path != self.path
-        ):
+        recorded = data["instance_of"] if "instance_of" in data else None
+        if recorded == instance_of or "older_format" in data or self._read_path != self.path:
             return
-        recorded = data.copy()
-        recorded["instance_of"] = instance_of
+        updated = data.copy()
+        if instance_of is None:
+            del updated["instance_of"]
+        else:
+            updated["instance_of"] = instance_of
         try:
             serialized = yaml.dump(
-                _to_document(_convert_to_storage_format(recorded)),
+                _to_document(_convert_to_storage_format(updated)),
                 Dumper=yaml_config.Dumper,
                 sort_keys=False,
             )
             _write_serialized(self.path, serialized)
         except (OSError, yaml.YAMLError) as e:
             logger.warning(
-                "Could not record in %s that '%s' is an instance of '%s': %s",
+                "Could not record in %s that '%s' is an instance of %s: %s",
                 self.path,
                 self.stage_name,
-                instance_of,
+                "no mapped stage" if instance_of is None else f"'{instance_of}'",
                 e,
             )
 

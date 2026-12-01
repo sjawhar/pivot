@@ -25,16 +25,17 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
+import time
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
 
-from pivot.storage import cache, state
+from pivot.storage import artifact_lock, cache, state
 from tests import helpers
 
 if TYPE_CHECKING:
-    import subprocess
     from collections.abc import Mapping
 
 _PIPELINE = """\
@@ -1352,3 +1353,290 @@ def test_a_variant_whose_no_commit_record_replaced_an_instances_keeps_its_output
     assert sorted(before) == [f"data/p/pack@b/{key}.yaml" for key in "abc"], before
     assert _removals(ran) == ["p/pack: no longer mapped; removed p/pack@a, p/pack@c"], ran
     assert _kept_bytes(root, ("p/pack@b",)) == before
+
+
+def test_a_newer_variant_record_overrides_a_committed_instances_membership(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A variant's newer uncommitted run, not its predecessor's lock, owns these files."""
+    root, home = _project(tmp_path, _MAPPED)
+    lock_path = root / ".pivot" / "stages" / "p" / "pack@b.lock"
+    old_lock = lock_path.read_bytes()
+    (root / "pipeline.py").write_text(
+        _unmap_pack().replace(
+            "    pack(planned)\n",
+            '    pack(planned)\n    with pipeline.variant("b"):\n        pack(planned)\n',
+        )
+    )
+    _ok(helpers.run_pivot(root, home, "repro", "--no-commit", "p/pack@b"))
+    with state.StateDB(root / ".pivot", readonly=True) as state_db:
+        record = state_db.get_no_commit_record("p/pack@b")
+    assert record is not None and "instance_of" not in record, record
+    assert lock_path.read_bytes() == old_lock
+    before = _kept_bytes(root, ("p/pack@b",))
+    (root / "pipeline.py").write_text(_unmap_pack())
+
+    ran = _ok(helpers.run_pivot(root, home, "repro"))
+
+    assert _removals(ran) == ["p/pack: no longer mapped; removed p/pack@a, p/pack@c"], ran
+    assert _kept_bytes(root, ("p/pack@b",)) == before
+    with state.StateDB(root / ".pivot", readonly=True) as state_db:
+        assert state_db.get_no_commit_record("p/pack@b") == record
+    assert any(
+        "renamed/removed stages" in item for item in _status_document(root, home)["suggestions"]
+    )
+
+
+@pytest.mark.parametrize("command", ["repro", "commit"])
+def test_committing_a_replacement_variant_clears_its_predecessors_membership(
+    tmp_path: pathlib.Path, command: str
+) -> None:
+    """Both commit paths replace the instance's lock and clear the newer run's record."""
+    root, home = _project(tmp_path, _MAPPED)
+    (root / "pipeline.py").write_text(
+        _unmap_pack().replace(
+            "    pack(planned)\n",
+            '    pack(planned)\n    with pipeline.variant("b"):\n        pack(planned)\n',
+        )
+    )
+    _ok(helpers.run_pivot(root, home, "repro", "--no-commit", "p/pack@b"))
+    _ok(helpers.run_pivot(root, home, command, "p/pack@b"))
+    with state.StateDB(root / ".pivot", readonly=True) as state_db:
+        assert state_db.get_no_commit_record("p/pack@b") is None
+    lock_path = root / ".pivot" / "stages" / "p" / "pack@b.lock"
+    assert "instance_of" not in lock_path.read_text()
+    before = _kept_bytes(root, ("p/pack@b",))
+    (root / "pipeline.py").write_text(_unmap_pack())
+
+    ran = _ok(helpers.run_pivot(root, home, "repro"))
+
+    assert _removals(ran) == ["p/pack: no longer mapped; removed p/pack@a, p/pack@c"], ran
+    assert _kept_bytes(root, ("p/pack@b",)) == before
+
+
+_ONE_FILE_OR_ALL = _LEFTOVER_PIPELINE.replace(
+    'return {"packed": sum(entry.values())}', 'return {"n": len(entry)}'
+)
+"""`pack` takes one key's file (an instance, or a variant reading that file) or the whole
+directory (unmapped), and writes how many entries it got."""
+
+_VARIANT_LOOP = (
+    'for key in ("a", "b", "c"):\n'
+    + "        with pipeline.variant(key):\n"
+    + '            pack(planned[f"{key}.yaml"])'
+)
+
+
+@pytest.mark.parametrize(
+    ("plan", "skip"),
+    [
+        pytest.param({"a": 1, "b": 2, "c": 3}, "unchanged (generation)", id="generation"),
+        pytest.param({"a": 5, "b": 2, "c": 3}, "unchanged", id="lock-comparison"),
+    ],
+)
+def test_a_deleted_variant_that_skipped_on_an_instances_lock_keeps_its_files(
+    tmp_path: pathlib.Path, plan: Mapping[str, int], skip: str
+) -> None:
+    """`pack` was mapped over keys a, b and c. A loop of variants reading the same files then
+    replaced the map (the shape the docs teach before `pipeline.map`), and each variant skipped
+    on the lock its instance left. Once variant `p/pack@b` is deleted and `pack` is mapped again
+    over a plan without b, `p/pack@b` is a deleted variant: its lock and output stay and `pivot
+    status` reports them. The lock it skipped on must not keep naming `p/pack`."""
+    mapped = _ONE_FILE_OR_ALL.replace("CALLS", "pack(pipeline.map(planned))")
+    root, home = _project(tmp_path, mapped)
+    (root / "pipeline.py").write_text(_ONE_FILE_OR_ALL.replace("CALLS", _VARIANT_LOOP))
+    _write_plan(root, plan)
+    variants = _completed(_events(helpers.run_pivot(root, home, "repro", "--json")))
+    assert variants["p/pack@b"] == ("cached", skip), variants
+    kept = [root / ".pivot" / "stages" / "p" / "pack@b.lock", root / "data" / "p" / "pack@b.yaml"]
+    before = {path: path.read_bytes() for path in kept}
+    (root / "pipeline.py").write_text(mapped)
+    _write_plan(root, {key: value for key, value in plan.items() if key != "b"})
+
+    ran = _ok(helpers.run_pivot(root, home, "repro"))
+    after = _status_document(root, home)
+
+    assert "removed p/pack@b" not in ran, ran
+    assert {path: path.read_bytes() for path in kept if path.is_file()} == before
+    assert _removed_stage_report(1) in after.get("suggestions", []), after
+
+
+def test_a_deleted_variant_beside_the_unmapped_stage_that_skipped_on_an_instances_lock(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`pack` was mapped over keys a, b and c; then `pack` reads the whole directory under the
+    same name, beside a variant `p/pack@b` reading key b's file, which skips on the lock instance
+    `p/pack@b` left. Once the variant is deleted, its files are a deleted variant's: the next run
+    keeps them and `pivot status` reports them."""
+    root, home = _project(
+        tmp_path, _ONE_FILE_OR_ALL.replace("CALLS", "pack(pipeline.map(planned))")
+    )
+    beside = 'pack(planned)\n    with pipeline.variant("b"):\n        pack(planned["b.yaml"])'
+    (root / "pipeline.py").write_text(_ONE_FILE_OR_ALL.replace("CALLS", beside))
+    variant = _completed(_events(helpers.run_pivot(root, home, "repro", "--json")))
+    assert variant["p/pack@b"] == ("cached", "unchanged (generation)"), variant
+    kept = [root / ".pivot" / "stages" / "p" / "pack@b.lock", root / "data" / "p" / "pack@b.yaml"]
+    before = {path: path.read_bytes() for path in kept}
+    (root / "pipeline.py").write_text(_ONE_FILE_OR_ALL.replace("CALLS", "pack(planned)"))
+
+    ran = _ok(helpers.run_pivot(root, home, "repro"))
+    after = _status_document(root, home)
+
+    assert _removals(ran) == [], ran
+    assert {path: path.read_bytes() for path in kept if path.is_file()} == before
+    assert _removed_stage_report(1) in after.get("suggestions", []), after
+
+
+def test_status_of_an_upgraded_project_with_a_stale_producer_reports_no_removed_stage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A project a pivot before `instance_of` built (``_strip_instance_of``), whose producer is
+    stale after an input edit: the mapped stages do not expand in `pivot status`, so no plan is
+    known for their instances, exactly as for locks that name the mapped stage. Status must not
+    report the live instances' locks and listings as files of renamed or removed stages (main
+    reports none); the run that expands the mapped stage decides which stay."""
+    root, home = _project(tmp_path, _MAPPED)
+    _strip_instance_of(root)
+    _write_plan(root, {"a": 5, "b": 2, "c": 3})
+
+    document = _status_document(root, home)
+
+    assert {row["name"]: row["status"] for row in document["stages"]}["p/plan"] == "stale"
+    assert not any("renamed/removed" in line for line in document.get("suggestions", [])), document
+
+
+_OFFSET_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, StageParams, directory, loaders, stage
+
+
+class PackParams(StageParams):
+    offset: int = 0
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def pack(entry: dict[str, int], params: PackParams) -> dict[str, int]:
+    return {"packed": 10 * len(entry) + params.offset}
+
+
+with Pipeline("p") as pipeline:
+    entries = pipeline.input("plan.yaml", t=dict[str, int])
+    planned = plan(entries)
+    CALLS
+"""
+"""`pack` over one key's file or over the whole directory, with an ``offset`` only the variant
+below gives it, so that variant's output is in no cache object."""
+
+_MAPPED_PACK = "pack(pipeline.map(planned), params=PackParams())"
+_UNMAPPED_PACK = "pack(planned, params=PackParams())"
+_VARIANT_BESIDE = (
+    _UNMAPPED_PACK
+    + '\n    with pipeline.variant("b"):\n'
+    + '        pack(planned["b.yaml"], params=PackParams(offset=100))'
+)
+"""`p/pack` reading the whole directory, beside a variant `p/pack@b` reading key b's file: the
+name an instance of the mapped `p/pack` left behind, which only an unmapped `p/pack` allows."""
+
+
+def _cached_bytes(root: pathlib.Path) -> set[bytes]:
+    """The content of every object in the project's cache: what a removal could be undone
+    from."""
+    return {
+        path.read_bytes()
+        for path in (root / ".pivot" / "cache" / "files").rglob("*")
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize(
+    ("after", "plan", "removals"),
+    [
+        pytest.param(
+            _UNMAPPED_PACK,
+            None,
+            ["p/pack: no longer mapped; removed p/pack@a, p/pack@c"],
+            id="unmapped",
+        ),
+        pytest.param(_MAPPED_PACK, {"a": 1, "c": 3}, [], id="dropped-key"),
+    ],
+)
+def test_a_deleted_variants_no_commit_outputs_are_kept_beside_an_instances_lock(
+    tmp_path: pathlib.Path, after: str, plan: Mapping[str, int] | None, removals: list[str]
+) -> None:
+    """A variant `p/pack@b` ran under `--no-commit` where an instance of the mapped `p/pack`
+    had run and committed a lock. The lock still names `p/pack`, the variant's record names no
+    mapped stage, and a `--no-commit` run caches nothing, so its outputs are the only copy.
+    Once the variant is deleted, neither the stage that is no longer mapped nor the mapped
+    stage whose plan has lost key b may take them for an instance's."""
+    root, home = _project(tmp_path, _OFFSET_PIPELINE.replace("CALLS", _MAPPED_PACK))
+    lock_path = root / ".pivot" / "stages" / "p" / "pack@b.lock"
+    (root / "pipeline.py").write_text(_OFFSET_PIPELINE.replace("CALLS", _VARIANT_BESIDE))
+    _ok(helpers.run_pivot(root, home, "repro", "--no-commit", "p/pack@b"))
+    with state.StateDB(root / ".pivot", readonly=True) as state_db:
+        record = state_db.get_no_commit_record("p/pack@b")
+    assert record is not None and "instance_of" not in record, record
+    assert "instance_of: p/pack\n" in lock_path.read_text()
+    before = _kept_bytes(root, ("p/pack@b",))
+    outputs = {path: data for path, data in before.items() if path.startswith("data/")}
+    assert yaml.safe_load(outputs["data/p/pack@b.yaml"]) == {"packed": 110}, outputs
+    assert set(outputs.values()).isdisjoint(_cached_bytes(root)), "the cache could restore them"
+    (root / "pipeline.py").write_text(_OFFSET_PIPELINE.replace("CALLS", after))
+    if plan is not None:
+        _write_plan(root, plan)
+
+    ran = _ok(helpers.run_pivot(root, home, "repro"))
+
+    assert _removals(ran) == removals, ran
+    assert _kept_bytes(root, ("p/pack@b",)) == before
+
+
+def _wait_until_removed(path: pathlib.Path, run: subprocess.Popen[str]) -> None:
+    """Wait for the run to remove ``path``, which it does after it has read which instances it
+    removes: what it reads again under each instance's lock is what decides from here."""
+    deadline = time.monotonic() + 120
+    while path.exists():
+        assert run.poll() is None, f"pivot exited before it removed {path}: {run.communicate()[0]}"
+        assert time.monotonic() < deadline, f"pivot did not remove {path}"
+        time.sleep(0.05)
+
+
+def test_a_record_written_between_the_scan_and_the_lock_keeps_the_instance(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Between reading which instances `p/count` keeps from when it was mapped and taking the
+    lock on `p/count@b`'s output, a `--no-commit` run of another stage of that name records
+    that these files are not an instance's. The removal reads the lock and the records again
+    under the lock it holds, so it keeps them; `p/count@a` and `p/count@c` still go."""
+    root, home = _project(tmp_path, _MAPPED)
+    (root / "pipeline.py").write_text(_unmap_count())
+    held = artifact_lock.LocalFlockLockService(root / ".pivot" / "locks").acquire_many(
+        [artifact_lock.LockRequest(key="p/count@b", mode=artifact_lock.LockMode.WRITE)]
+    )
+    try:
+        run = subprocess.Popen(  # noqa: S603 - the installed pivot, as every test here runs it
+            [helpers.PIVOT, "repro"],
+            cwd=root,
+            env=helpers.cli_env(home),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        _wait_until_removed(_count_output(root, "p/count@a"), run)
+        _rewrite_no_commit_record(
+            root / ".pivot", "p/count@b", {"code_manifest": {}, "dep_hashes": {}, "params": {}}
+        )
+    finally:
+        held.release()
+    out = run.communicate(timeout=300)[0]
+
+    assert run.returncode == 0, out
+    assert _removals(out) == ["p/count: no longer mapped; removed p/count@a, p/count@c"], out
+    _assert_old_count_kept(root, "p/count@b")
