@@ -1,6 +1,6 @@
 """`pivot repro --push`: the run's coordinator (``Engine``) pushes each stage it finishes, the rows
-of Table B that an engine run shows (B16-B18, B45, B49) of BET-1792's plan, and the bound on the
-requests its pushes make at once.
+of Table B that an engine run shows (B16-B18, B45, B49), and the bound on the requests its
+pushes make at once.
 
 Each test runs `pivot repro` in this process (``CliRunner``) on the chain project of
 ``test_shared_run_cache`` (p/first -> p/second -> p/third, each stage function adding its name to

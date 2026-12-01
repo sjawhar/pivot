@@ -1,7 +1,7 @@
 # Real GCS JSON API answers for run-cache row writes
 
-Captured on 2026-11-30T06:33:22Z with `curl` against the real Cloud Storage JSON API, on a scratch
-object of a real bucket, then deleted. Each answer is a body file and a `.status` file holding its
+Captured with `curl` against the real Cloud Storage JSON API, on a scratch object of a real
+bucket, then deleted. Each answer is a body file and a `.status` file holding its
 HTTP status code. The bucket name is replaced by `pivot-test-bucket` and the object's prefix by
 `fixture`; nothing else is changed.
 

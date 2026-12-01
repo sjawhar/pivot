@@ -73,7 +73,7 @@ class OutputHashEntry(TypedDict):
     nfiles: NotRequired[int]
 
 
-# Part of every run-cache key this pivot files under (compute_input_hash). An older pivot reads a
+# Part of every run-cache key this pivot files under (compute_run_key). An older pivot reads a
 # run-cache output that lists no files inline as one file, so it would restore a directory's
 # listing in the directory's place; keyed apart, it never finds an entry this pivot wrote. This
 # pivot still looks an entry up under the unmarked key an older pivot filed it under, with each
@@ -253,7 +253,7 @@ def compute_run_key(
     an output's cache property changes (e.g., Out -> Metric). Unless ``marked`` is False, the
     key also holds ``_DIRECTORY_RECORD``; unmarked, it is the key an older pivot files under.
     The remote names a run-cache row by the whole key; the local run cache by its first 16
-    characters (``compute_input_hash``).
+    characters (``local_run_cache_key``).
     """
     data: dict[str, object] = {
         "code_manifest": code_manifest,
@@ -277,20 +277,6 @@ def local_run_cache_key(run_key: str) -> str:
     """The local run cache's key for a run key (``compute_run_key``): its first 16 characters.
     The remote names a row by the whole run key."""
     return run_key[:16]
-
-
-def compute_input_hash(
-    code_manifest: dict[str, str],
-    params: dict[str, object],
-    deps: list[DepEntry],
-    out_specs: list[tuple[str, bool]],
-    *,
-    marked: bool = True,
-) -> str:
-    """Compute the local run-cache key (``local_run_cache_key`` of ``compute_run_key``)."""
-    return local_run_cache_key(
-        compute_run_key(code_manifest, params, deps, out_specs, marked=marked)
-    )
 
 
 def stage_run_key(

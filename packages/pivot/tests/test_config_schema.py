@@ -380,7 +380,7 @@ def test_is_valid_key_returns_false_for_unknown_keys() -> None:
     assert config.is_valid_key("foo.bar.baz") is False
 
 
-# --- remote.run_cache and remote.push_on_repro (BET-1792, Table F) ---
+# --- remote.run_cache and remote.push_on_repro (Table F) ---
 
 # The key every value of `_BOOL_VALUES` is compared with: each new key takes a value as it does
 _BOOL_REFERENCE_KEY = "core.unsafe_fingerprinting"

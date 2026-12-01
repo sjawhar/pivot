@@ -1280,7 +1280,8 @@ def _explanations_to_status(explanations: list[StageExplanation]) -> list[Pipeli
         if "recovery" in exp:
             row["recovery"] = exp["recovery"]
         if "source" in exp:
-            # Last, under --remote-run-cache alone: a status without it prints v0.11.3's bytes
+            # Last, under --remote-run-cache alone, so a status without it prints what it printed
+            # before
             row["source"] = exp["source"]
         rows.append(row)
     return rows

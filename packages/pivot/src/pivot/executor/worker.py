@@ -3112,11 +3112,11 @@ def older_pivot_input_hash(
     hashed_dirs: Mapping[str, listing.HashedDirectory],
     cache_dir: pathlib.Path | None,
 ) -> str | None:
-    """The run-cache key an older pivot files the same run under: unmarked
-    (``run_history.compute_input_hash``), with each directory dependency hashed as that pivot
-    hashes it (``listing.legacy_digest`` of its members: this run's listing in ``hashed_dirs``,
-    else the cache's object). None when a directory's members cannot be read here; that run's
-    entry is then not found, and the stage reruns once."""
+    """The run-cache key an older pivot files the same run under: unmarked (the
+    ``run_history.local_run_cache_key`` of ``compute_run_key`` with ``marked`` False), with each
+    directory dependency hashed as that pivot hashes it (``listing.legacy_digest`` of its members:
+    this run's listing in ``hashed_dirs``, else the cache's object). None when a directory's
+    members cannot be read here; that run's entry is then not found, and the stage reruns once."""
     legacy = dict[types.ArtifactIdentity, HashInfo]()
     for identity, hash_info in dep_hashes.items():
         if not is_dir_hash(hash_info):
@@ -3305,18 +3305,17 @@ def _run_cache_row(
     stage_name: str,
     input_hash: str,
     legacy_input_hash: str | None,
-    stage_outs: list[types.ArtifactRef],
 ) -> run_history.RunCacheEntry | None:
     """The run-cache row that could restore this stage's outputs, or None (and None for no state
     database): the one at ``input_hash``, else the one an older pivot filed at
-    ``legacy_input_hash`` (``run_history.run_cache_restores`` says which stages a row may
-    restore).
+    ``legacy_input_hash``. Whether the stage may take a row at all, ``take_run_cache_row``
+    decides before it calls this.
 
     Read twice per lookup: before the naming unit (so a stage with no row, as in every stage of
     a cold run, takes no unit for it) and again inside it by ``take_run_cache_row`` (so a row a
     prune removed in between restores nothing).
     """
-    if state_db is None or not run_history.run_cache_restores(stage_outs):
+    if state_db is None:
         return None
     entry = state_db.lookup_run_cache(stage_name, input_hash)
     if entry is None and legacy_input_hash is not None:
@@ -3485,7 +3484,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
         stage.hashed_dirs,
         cache_dir,
     )
-    entry = _run_cache_row(state_db, stage.name, input_hash, legacy_input_hash, stage.outs)
+    entry = _run_cache_row(state_db, stage.name, input_hash, legacy_input_hash)
     source: types.RunCacheSource = "local"
     hit: run_cache.RowHit | None = None
     if entry is None:
@@ -3512,7 +3511,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
         source = "remote"
     with unit():
         if source == "local":
-            entry = _run_cache_row(state_db, stage.name, input_hash, legacy_input_hash, stage.outs)
+            entry = _run_cache_row(state_db, stage.name, input_hash, legacy_input_hash)
             if entry is None:
                 return None
         if source == "remote" and not restore:

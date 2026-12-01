@@ -727,11 +727,13 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
 
     _, _, input_hash = worker._check_skip_or_run(info, None, dict(_FINGERPRINT), {}, dep_hashes)
 
-    assert input_hash == run_history.compute_input_hash(
-        dict(_FINGERPRINT),
-        {},
-        [DepEntry(producer="raw", key=None, hash="0123456789abcdef")],
-        [(f"{_STAGE}:table", True), (f"{_STAGE}:score", False)],
+    assert input_hash == run_history.local_run_cache_key(
+        run_history.compute_run_key(
+            dict(_FINGERPRINT),
+            {},
+            [DepEntry(producer="raw", key=None, hash="0123456789abcdef")],
+            [(f"{_STAGE}:table", True), (f"{_STAGE}:score", False)],
+        )
     )
 
 
@@ -775,7 +777,7 @@ def test_run_cache_reads_an_older_pivots_entry_under_its_unmarked_key(
         types.DeferredWrites(run_cache_input_hash="legacy-manifest", run_cache_entry=legacy_entry),
     )
 
-    entry = worker._run_cache_row(state_db, _STAGE, "marked-key-miss", "legacy-manifest", [ref])
+    entry = worker._run_cache_row(state_db, _STAGE, "marked-key-miss", "legacy-manifest")
     assert entry is not None, "the row is found at the older pivot's key"
     result = worker._try_skip_via_run_cache_with_store(
         entry, [ref], store, state_db, state_dir=project / ".pivot"
@@ -792,8 +794,12 @@ def test_run_cache_keys_differ_from_an_older_pivots_so_it_never_misreads_one() -
     deps = [DepEntry(producer="raw", key=None, hash="0123456789abcdef")]
     out_specs = [(f"{_STAGE}:table", True)]
 
-    marked = run_history.compute_input_hash(dict(_FINGERPRINT), {}, deps, out_specs)
-    unmarked = run_history.compute_input_hash(dict(_FINGERPRINT), {}, deps, out_specs, marked=False)
+    marked = run_history.local_run_cache_key(
+        run_history.compute_run_key(dict(_FINGERPRINT), {}, deps, out_specs)
+    )
+    unmarked = run_history.local_run_cache_key(
+        run_history.compute_run_key(dict(_FINGERPRINT), {}, deps, out_specs, marked=False)
+    )
 
     assert marked != unmarked
 

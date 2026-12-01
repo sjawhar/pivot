@@ -1,12 +1,12 @@
-"""What pivot v0.11.3 wrote reads the same at the head (R4 of BET-1792: "Locks, local run keys and
-local run-cache rows keep their format, so a project's committed locks read the same after the
+"""What pivot v0.11.3 wrote reads the same at the head (R4: "Locks, local run keys and local
+run-cache rows keep their format, so a project's committed locks read the same after the
 upgrade").
 
 The fixture ``tests/fixtures/v0_11_3_project`` is what v0.11.3 (commit fdafb05c) wrote for a
 two-stage project: stage fmt/plan writes the directory data/fmt/plan, so its listing is committed
 beside its lock, and stage fmt/count reads it and writes the file data/fmt/count.txt. It was
 made with this tree's own ``pivot`` at fdafb05c (``git diff --stat fdafb05c --
-packages/pivot/src`` printed nothing) on 2026-11-30, in a ``mktemp -d`` directory ``$S`` under
+packages/pivot/src`` printed nothing), in a ``mktemp -d`` directory ``$S`` under
 ``$TMPDIR``, with ``P`` and ``PY`` this checkout's ``.venv/bin/pivot`` and ``.venv/bin/python``
 and ``F`` the fixture directory. First ``$S/project/pipeline.py`` was written with the bytes of
 ``$F/pipeline.py``; then::
@@ -291,7 +291,7 @@ _ROW_CALLS = (
 # in its clone, and its own arguments. A push runs where the project ran, so it has each stage's
 # objects and local row to send; every other form runs in a clone that holds the project alone,
 # where the option would read the remote's rows. Table H's `pivot repro --watch` is left out:
-# the architect's ruling refuses both options with --watch, --serve and --tui and keeps both
+# `pivot repro` refuses both options with --watch, --serve and --tui and keeps both
 # config keys off there (the last two tests of test_remote_run_cache_options), and that form
 # starts a session that only a stop ends.
 _OPTION_OFF_FORMS = [
@@ -346,8 +346,8 @@ def test_every_command_is_classed_for_the_remote_run_cache() -> None:
     its path, and each list names only commands it has. Each command of the first list takes
     ``--remote-run-cache`` (no command does at v0.11.3), and no command of the second does.
 
-    `pivot repro` refuses the option with --watch, --serve and --tui (the architect's ruling;
-    ``test_remote_run_cache_options.test_repro_refuses_remote_options_in_watch_serve_and_tui``).
+    `pivot repro` refuses the option with --watch, --serve and --tui
+    (``test_remote_run_cache_options.test_repro_refuses_remote_options_in_watch_serve_and_tui``).
     """
     commands = _command_paths(cli.cli, click.Context(cli.cli, info_name="pivot"))
     classed = {*_TAKE_THE_OPTION, *_NEVER_TOUCH_A_ROW}

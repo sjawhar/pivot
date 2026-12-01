@@ -1,8 +1,8 @@
 """Two clones of one project share run-cache rows through the remote: the subprocess rows of
 Tables A (A21, A23, A25), B (pushing a stage's row: B3, B9's command half, B13-B15, B19-B23,
 B27-B29's end-to-end halves, B36, B46-B48), C (``pivot status --remote-run-cache`` agrees with the
-run it predicts), D (``pivot pull --remote-run-cache``) and G (a restored row's run id and prune)
-of BET-1792's plan.
+run it predicts), D (``pivot pull --remote-run-cache``) and G (a restored row's run id and
+prune).
 
 Each test drives the installed ``pivot`` (``helpers.run_pivot``) as a user does. The project is
 committed with its remote (``.pivot/config.yaml``) and no lock, cache or state; clone A, at one
@@ -363,10 +363,9 @@ def _lines_starting(stderr: str, head: str) -> list[str]:
 def test_clone_at_another_path_reuses_results_another_clone_pushed(
     tmp_path: pathlib.Path, remote: _Remote
 ) -> None:
-    """A21 (BET-36 Task 4.2's test, on this design): clone B, at another path, with no lock,
-    cache or state, restores p/first from the remote; p/second computes its key from that
-    restored output and restores, and so does p/third. No stage function runs, and each output
-    equals clone A's by hash."""
+    """A21: clone B, at another path, with no lock, cache or state, restores p/first from the
+    remote; p/second computes its key from that restored output and restores, and so does
+    p/third. No stage function runs, and each output equals clone A's by hash."""
     made = _clones(tmp_path, remote)
     _run_and_push(made, remote)
     assert _ran(made.log) == list(_CHAIN)
@@ -1986,8 +1985,8 @@ def test_untargeted_pull_files_the_rows_of_every_stage_without_a_lock(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """D8: `pivot pull --remote-run-cache` with no targets fetches what `pivot pull` with no
-    targets fetches (since #574, only the objects the clone references: none here, as clone B has
-    no lock and no ``.pvt`` file), then walks every stage: each, with no lock, has its row filed
+    targets fetches (only the objects the clone references: none here, as clone B has no lock
+    and no ``.pvt`` file), then walks every stage: each, with no lock, has its row filed
     and the objects it names downloaded; the row line counts them. `pivot repro` then restores
     the chain from those rows with no run."""
     bucket = _s3_bucket(moto_services["s3"])

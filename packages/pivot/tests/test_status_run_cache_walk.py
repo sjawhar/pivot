@@ -1,6 +1,6 @@
 """The walk of the run-cache tiers that `pivot status`, `status --explain`, `repro --explain` and
 `repro --dry-run` take under `--remote-run-cache` (``status.walk_run_cache``): the in-process rows
-of Table C of BET-1792's plan (C1-C23), and the renderings inventory.
+of Table C (C1-C23), and the renderings inventory.
 
 Each test runs in this process. A project here is the chain of ``test_shared_run_cache``
 (p/first -> p/second -> p/third over in.txt), or a project of its own, with one remote, ``origin``,

@@ -1,6 +1,6 @@
 """A stage restored from a run-cache row on the remote, and a stage's row pushed there: the
 in-process rows of Table A (A1-A20, A22, A24, A26) and Table B (``run_cache.push_row``: B1, B2,
-B4-B8, B12, B24-B26, B28-B35, B37, B38) of BET-1792's plan.
+B4-B8, B12, B24-B26, B28-B35, B37, B38).
 
 Most tests call the worker (``worker.execute_stage``) in this process, as an engine's worker
 process does, for a stage whose ``WorkerStageInfo.remote_run_cache`` names the remote. A clone

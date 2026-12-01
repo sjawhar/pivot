@@ -2,7 +2,7 @@
 ``get_run_cache_entry`` (the bytes with the version they were read at), ``get_run_cache_body``
 (the bytes alone) and ``replace_run_cache_entry`` (a replace only at that version).
 
-Rows E1-E5, E8, E11-E13 and E16 of Table E in BET-1792's plan run on S3 (moto) and on GCS
+Rows E1-E5, E8, E11-E13 and E16 of Table E run on S3 (moto) and on GCS
 (fake-gcs-server, which needs Docker: skipped without it, run in CI). B9's backend half runs on
 fake-gcs-server alone: moto checks ``If-None-Match`` before it stores, outside any lock, so two
 concurrent creates can both succeed there. B11, an S3 answer that names no length, and an S3 row

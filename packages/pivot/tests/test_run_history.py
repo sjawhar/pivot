@@ -105,37 +105,37 @@ def test_generate_run_id_carries_the_time_a_prune_reads() -> None:
     assert before <= time <= after, run_id
 
 
-def test_compute_input_hash_deterministic() -> None:
-    """Input hash should be deterministic for same inputs."""
+def test_compute_run_key_deterministic() -> None:
+    """Run key should be deterministic for same inputs."""
     code_manifest = {"self:func": "abc123"}
     params: dict[str, object] = {"lr": 0.01}
     deps = [DepEntry(producer="data.csv", key=None, hash="def456")]
     out_specs = [("train:model", True)]
 
-    hash1 = run_history.compute_input_hash(code_manifest, params, deps, out_specs)
-    hash2 = run_history.compute_input_hash(code_manifest, params, deps, out_specs)
+    hash1 = run_history.compute_run_key(code_manifest, params, deps, out_specs)
+    hash2 = run_history.compute_run_key(code_manifest, params, deps, out_specs)
     assert hash1 == hash2
 
 
-def test_compute_input_hash_different_for_different_inputs() -> None:
-    """Input hash should differ when inputs change."""
+def test_compute_run_key_different_for_different_inputs() -> None:
+    """Run key should differ when inputs change."""
     code_manifest = {"self:func": "abc123"}
     params: dict[str, object] = {"lr": 0.01}
     deps = [DepEntry(producer="data.csv", key=None, hash="def456")]
     out_specs = [("train:model", True)]
 
-    hash1 = run_history.compute_input_hash(code_manifest, params, deps, out_specs)
+    hash1 = run_history.compute_run_key(code_manifest, params, deps, out_specs)
 
     # Change code manifest
-    hash2 = run_history.compute_input_hash({"self:func": "changed"}, params, deps, out_specs)
+    hash2 = run_history.compute_run_key({"self:func": "changed"}, params, deps, out_specs)
     assert hash1 != hash2
 
     # Change params
-    hash3 = run_history.compute_input_hash(code_manifest, {"lr": 0.02}, deps, out_specs)
+    hash3 = run_history.compute_run_key(code_manifest, {"lr": 0.02}, deps, out_specs)
     assert hash1 != hash3
 
     # Change deps
-    hash4 = run_history.compute_input_hash(
+    hash4 = run_history.compute_run_key(
         code_manifest,
         params,
         [DepEntry(producer="data.csv", key=None, hash="changed")],
@@ -144,12 +144,12 @@ def test_compute_input_hash_different_for_different_inputs() -> None:
     assert hash1 != hash4
 
     # Change output cache flag (Out -> Metric conversion)
-    hash5 = run_history.compute_input_hash(code_manifest, params, deps, [("train:model", False)])
+    hash5 = run_history.compute_run_key(code_manifest, params, deps, [("train:model", False)])
     assert hash1 != hash5, "Cache flag change should produce different hash"
 
 
-def test_compute_input_hash_order_independent_for_deps() -> None:
-    """Input hash should be order-independent for deps and output specs."""
+def test_compute_run_key_order_independent_for_deps() -> None:
+    """Run key should be order-independent for deps and output specs."""
     deps_a = [
         DepEntry(producer="a.csv", key=None, hash="aaa"),
         DepEntry(producer="b.csv", key=None, hash="bbb"),
@@ -159,19 +159,19 @@ def test_compute_input_hash_order_independent_for_deps() -> None:
         DepEntry(producer="a.csv", key=None, hash="aaa"),
     ]
 
-    hash_a = run_history.compute_input_hash({}, {}, deps_a, [])
-    hash_b = run_history.compute_input_hash({}, {}, deps_b, [])
+    hash_a = run_history.compute_run_key({}, {}, deps_a, [])
+    hash_b = run_history.compute_run_key({}, {}, deps_b, [])
     assert hash_a == hash_b
 
     # Output specs order should also be independent
     out_specs_a = [("a.txt", True), ("b.txt", False)]
     out_specs_b = [("b.txt", False), ("a.txt", True)]
-    hash_c = run_history.compute_input_hash({}, {}, [], out_specs_a)
-    hash_d = run_history.compute_input_hash({}, {}, [], out_specs_b)
+    hash_c = run_history.compute_run_key({}, {}, [], out_specs_a)
+    hash_d = run_history.compute_run_key({}, {}, [], out_specs_b)
     assert hash_c == hash_d
 
 
-# The inputs of the local run-key pin (BET-1792's plan, Table H, "Format pins")
+# The inputs of the local run-key pin
 _PINNED_MANIFEST = {"self:s": "0123456789abcdef"}
 _PINNED_PARAMS: dict[str, object] = {"n": 1}
 _PINNED_DEPS = [DepEntry(producer="p", key="p/out", hash="fedcba9876543210")]
@@ -181,12 +181,15 @@ _PINNED_OUT_SPECS = [("s/out", True)]
 def test_the_local_run_key_keeps_its_value() -> None:
     """The local run-cache key of fixed inputs keeps the value v0.11.3 gave it, so each row a
     project's StateDB holds is still found after the upgrade (R4). The literal was printed at
-    fdafb05c (v0.11.3) with::
+    fdafb05c (v0.11.3), whose local key is the first 16 hex characters of the SHA-256 of this
+    text, with::
 
-        uv run python -c "from pivot import run_history as r; print(r.compute_input_hash({'self:s':'0123456789abcdef'}, {'n': 1}, [{'producer':'p','key':'p/out','hash':'fedcba9876543210'}], [('s/out', True)]))"
+        uv run python -c "import hashlib, json; from pivot import run_history as r; d = {'code_manifest': {'self:s': '0123456789abcdef'}, 'params': {'n': 1}, 'deps': sorted([('p', 'p/out', 'fedcba9876543210')]), 'out_specs': sorted([('s/out', True)]), 'directories': r._DIRECTORY_RECORD}; print(hashlib.sha256(json.dumps(d, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16])"
     """
-    key = run_history.compute_input_hash(
-        _PINNED_MANIFEST, _PINNED_PARAMS, _PINNED_DEPS, _PINNED_OUT_SPECS
+    key = run_history.local_run_cache_key(
+        run_history.compute_run_key(
+            _PINNED_MANIFEST, _PINNED_PARAMS, _PINNED_DEPS, _PINNED_OUT_SPECS
+        )
     )
 
     assert key == "c06378d9f9b985fb"
@@ -195,7 +198,7 @@ def test_the_local_run_key_keeps_its_value() -> None:
 def test_the_run_key_is_the_whole_sha256_the_local_key_starts() -> None:
     """The remote names a row by the whole 64-hex SHA-256 of the text whose first 16 hex
     characters are the local key. The literal is that SHA-256 for the pinned inputs, printed at
-    fdafb05c from the text ``compute_input_hash`` hashes there (its first 16 characters are the
+    fdafb05c from the text that pivot hashes for its local key (its first 16 characters are the
     pinned local key)::
 
         uv run python -c "import hashlib, json; from pivot import run_history as r; d = {'code_manifest': {'self:s': '0123456789abcdef'}, 'params': {'n': 1}, 'deps': sorted([('p', 'p/out', 'fedcba9876543210')]), 'out_specs': sorted([('s/out', True)]), 'directories': r._DIRECTORY_RECORD}; print(hashlib.sha256(json.dumps(d, sort_keys=True, separators=(',', ':')).encode()).hexdigest())"
@@ -219,22 +222,18 @@ _out_specs = st.lists(st.tuples(st.text(min_size=1), st.booleans()), max_size=3)
     _out_specs,
     st.booleans(),
 )
-def test_the_local_run_key_is_the_first_16_characters_of_the_run_key(
+def test_the_run_key_is_64_lower_case_hex_characters(
     manifest: dict[str, str],
     params: dict[str, object],
     deps: list[DepEntry],
     out_specs: list[tuple[str, bool]],
     marked: bool,
 ) -> None:
-    """``compute_run_key`` is 64 lower-case hex characters, and ``compute_input_hash`` of the
-    same inputs is its first 16, marked or not: the remote's key and the local key are one key."""
+    """``compute_run_key`` is 64 lower-case hex characters, marked or not: the remote names a
+    row by the whole key, which ``keys.run_cache_key`` accepts."""
     run_key = run_history.compute_run_key(manifest, params, deps, out_specs, marked=marked)
 
     assert _RUN_KEY.fullmatch(run_key), run_key
-    assert (
-        run_history.compute_input_hash(manifest, params, deps, out_specs, marked=marked)
-        == run_key[:16]
-    )
 
 
 @st.composite
@@ -279,8 +278,8 @@ def test_the_stage_input_hash_is_the_first_16_characters_of_the_stage_run_key(
     artifacts: tuple[list[ArtifactRef], dict[ArtifactIdentity, HashInfo], list[ArtifactRef]],
     marked: bool,
 ) -> None:
-    """``stage_run_key`` is to ``stage_input_hash`` what ``compute_run_key`` is to
-    ``compute_input_hash``: 64 lower-case hex characters whose first 16 are the stage's local
+    """``stage_run_key`` is to ``stage_input_hash`` what ``compute_run_key`` is to its
+    ``local_run_cache_key``: 64 lower-case hex characters whose first 16 are the stage's local
     run-cache key."""
     deps, dep_hashes, outs = artifacts
 
@@ -742,8 +741,7 @@ def test_state_db_prune_runs_also_prunes_cache(tmp_path: pathlib.Path) -> None:
 
 
 # =============================================================================
-# Every reader of the run cache takes a row restored from the remote (BET-1792's plan,
-# "Readers and writers of each changed shape", item 2; Table G)
+# Every reader of the run cache takes a row restored from the remote (Table G)
 # =============================================================================
 
 _REMOTE_STAGE = "p/train"
@@ -764,7 +762,6 @@ class _RemoteRowProject(NamedTuple):
     outputs: list[run_history.OutputHashEntry]  # the row's: a file and a directory
     reads: list[str]  # the row's: one object its run read by hash
     objects: set[str]  # every object the row names: each output, the directory's members, reads
-    outs: list[ArtifactRef]  # the stage's outputs, as the registry declares them
 
 
 def _publish(object_root: pathlib.Path, source: pathlib.Path, content: str) -> str:
@@ -845,20 +842,6 @@ def remote_row_project(set_project_root: pathlib.Path) -> _RemoteRowProject:
         ],
         reads=[snapshot],
         objects={model, tree_hash["hash"], *members, snapshot},
-        outs=[
-            ArtifactRef(
-                identity=ArtifactIdentity(_REMOTE_STAGE, "model"),
-                format=loaders.Text(),
-                python_type=str,
-                tag=ArtifactTag.DATA,
-            ),
-            ArtifactRef(
-                identity=ArtifactIdentity(_REMOTE_STAGE, "tree"),
-                format=loaders.Text(),
-                python_type=dict,
-                tag=ArtifactTag.DIRECTORY,
-            ),
-        ],
     )
 
 
@@ -876,7 +859,7 @@ def _only_the_remote_row(entry: run_history.RunCacheEntry) -> dict[str, run_hist
 def _worker_lookup(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
     """`worker._run_cache_row`, the read of the run-cache tier, finds the row."""
     with state.StateDB(project.state_dir, readonly=True) as db:
-        found = worker._run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY, None, project.outs)
+        found = worker._run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY, None)
     assert found == entry
 
 

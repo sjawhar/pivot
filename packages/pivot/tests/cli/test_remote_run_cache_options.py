@@ -1,5 +1,4 @@
-"""The options and config keys of the remote run cache, per command: the rows of Table F of
-BET-1792's plan.
+"""The options and config keys of the remote run cache, per command: the rows of Table F.
 
 One resolver holds each decision: ``cli_helpers.remote_run_cache_ref(flag)`` for
 ``--remote-run-cache/--no-remote-run-cache`` (`pivot repro`, `status`, `push` and `pull`), and
@@ -9,16 +8,18 @@ when the command was given neither form), else its config key (``remote.run_cach
 once. A remote it cannot open is refused, exit 1, naming what asked for it and the setting to fix.
 
 A command's row runs the command in this process (``CliRunner``) on the chain project of
-``test_shared_run_cache`` with a spy on its resolver: the command must give the resolver the value
-of its own option, once, and get that row's decision. The command needs the remote the resolver
-returns to read or send a row at all, so the rows of Tables A to D, which give the flag, show the
-decision is the one it acts on. The resolver's own rows call it in this process; its refusals,
-and F9's, run in a process of their own, where the backend's library is missing as it is for a
-user without it (A23's way: a package first on ``PYTHONPATH`` that raises the
-``ModuleNotFoundError`` of a package that is not installed). The remote is a fresh bucket on the
-in-process moto server (``moto_services``).
+``test_shared_run_cache`` and checks what it did with the remote's run-cache rows: each stage
+`pivot repro` restored from the remote's row, each `pivot status` gave ``source: remote``, each
+whose row `pivot pull` filed, and each whose row `pivot push` (or `pivot repro` pushing) left on
+the remote. Where the command reads rows, another clone first ran the chain, and the remote was
+given each stage's objects and row through the backend, so no decision under test sets the
+remote up. The resolver's own rows call it in this process; its refusals, and F9's, run in a
+process of their own, where the backend's library is missing as it is for a user without it
+(A23's way: a package first on ``PYTHONPATH`` that raises the ``ModuleNotFoundError`` of a
+package that is not installed). The remote is a fresh bucket on the in-process moto server
+(``moto_services``).
 
-The last two tests hold the architect's ruling that replaced rows B39-B44: `pivot repro --watch`,
+The last two tests: `pivot repro --watch`,
 `--serve` and `--tui` take neither option (refused, exit 2), with --dry-run or --explain too, and
 neither config key turns one on there (``cli_helpers.repro_remote_refs`` gives no remote and says
 so once).
@@ -29,22 +30,21 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import TYPE_CHECKING, Any, NamedTuple
-from unittest import mock
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 
 from pivot import cli
 from pivot.cli import helpers as cli_helpers
-from pivot.remote import run_cache, sync
+from pivot.remote import run_cache, storage, sync
 from tests import conftest, helpers
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     import click.testing
     from pytest_mock import MockerFixture
@@ -55,8 +55,6 @@ _REMOTE = restores._REMOTE
 # its backend normalizes it (``RemoteStorage.url``), the URL a ``RemoteRef`` holds
 _UNREAD_URL = "s3://resolver-bucket/cache/"
 _UNREAD_NORMALIZED = "s3://resolver-bucket/cache"
-# The commands that take --remote-run-cache
-_COMMANDS = [pytest.param(name, id=name) for name in ("repro", "status", "push", "pull")]
 # Each remote a command cannot open: the remotes configured, the backend libraries missing, and
 # the message `remote_config.get_remote_url` or the backend gives
 _UNUSABLE = [
@@ -131,9 +129,13 @@ probe()
 
 
 @pytest.fixture
-def bucket(moto_services: dict[str, str]) -> shared._Bucket:
-    """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``."""
-    return shared._s3_bucket(moto_services["s3"])
+def bucket(moto_services: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> shared._Bucket:
+    """A fresh bucket on the in-process moto server, as the remote ``s3://<bucket>/cache``; this
+    process's environment reaches it, as a backend opened here (``_push_the_chain``) needs."""
+    made = shared._s3_bucket(moto_services["s3"])
+    for name, value in made.remote.env.items():
+        monkeypatch.setenv(name, value)
+    return made
 
 
 def _env(tmp_path: pathlib.Path, bucket: shared._Bucket) -> dict[str, str]:
@@ -149,16 +151,15 @@ def _expected(url: str, on: bool) -> run_cache.RemoteRef | None:
     return run_cache.RemoteRef(_REMOTE, url) if on else None
 
 
-def _asked(command: str, flag: bool | None) -> Any:
-    """How `pivot <command>` asks ``remote_run_cache_ref``: with its flag, and, for `push` and
-    `pull`, whose `-r NAME` names the remote their rows go to or come from, that name (None:
-    the default remote)."""
-    return mock.call(flag, remote_name=None) if command in ("push", "pull") else mock.call(flag)
-
-
 def _ok(result: click.testing.Result) -> click.testing.Result:
     assert result.exit_code == 0, result.output
     return result
+
+
+def _configure(runner: click.testing.CliRunner, settings: Sequence[tuple[str, str]]) -> None:
+    """`pivot config set` each key of ``settings`` in the project of the working directory."""
+    for key, value in settings:
+        _ok(runner.invoke(cli.cli, ["config", "set", key, value]))
 
 
 def _chain_project(
@@ -171,35 +172,156 @@ def _chain_project(
     """Make ``root`` the chain project whose one remote is ``bucket``
     (``restores._chain_project``), then `pivot config set` each key of ``settings``."""
     restores._chain_project(root, log, bucket.remote.url)
-    for key, value in settings:
-        _ok(runner.invoke(cli.cli, ["config", "set", key, value]))
+    _configure(runner, settings)
 
 
-class _Decided(NamedTuple):
-    """A command run with a spy on its resolver."""
-
-    result: click.testing.Result
-    calls: list[Any]  # each call the command made of the resolver
-    returned: list[Any]  # what each call returned
+# The command that sets a clone up by running the chain: both options off by their flags, so it
+# reads and sends no row whatever the config keys say and however a resolver reads them
+_SETUP_RUN = ("repro", "--no-remote-run-cache", "--no-push")
 
 
-def _decide(
+def _push_the_chain(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, bucket: shared._Bucket
+) -> None:
+    """Another clone of the chain project runs it (``_SETUP_RUN``), and the remote is given what a
+    push of that run sends, through the backend (``restores._push_chain_stage``): each stage's
+    objects, then its row. Every clone here logs to one stage log, so each clone's pipeline, and
+    each stage's run key, is the same."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _chain_project(runner, root, tmp_path / "stage-runs.log", bucket, ())
+        _ok(runner.invoke(cli.cli, list(_SETUP_RUN), env=_env(tmp_path, bucket)))
+    remote = storage.S3Remote(bucket.remote.url)
+    clone = restores._Clone(root, root / ".pivot" / "cache")
+    for stage in shared._CHAIN:
+        restores._push_chain_stage(remote, clone, stage)
+
+
+def _rows_on_remote(bucket: shared._Bucket) -> list[str]:
+    """The stage of each run-cache row the remote holds (under ``<prefix>ac/``), sorted."""
+    head = f"{shared._PREFIX}ac/"
+    return sorted(
+        name.removeprefix(head).rsplit("/", 1)[0] for name in shared._bucket_keys(bucket, head)
+    )
+
+
+# What a command did with the remote's run-cache rows: given the command's options and the config
+# keys its project sets, each stage whose row it read or sent, sorted
+type _RowsUsed = Callable[
+    [
+        click.testing.CliRunner,
+        pathlib.Path,
+        shared._Bucket,
+        Sequence[str],
+        Sequence[tuple[str, str]],
+    ],
+    list[str],
+]
+
+
+def _restored_by_repro(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    mocker: MockerFixture,
     bucket: shared._Bucket,
-    resolver: str,
-    argv: Sequence[str],
-    settings: Sequence[tuple[str, str]] = (),
-) -> _Decided:
-    """`pivot <argv>` in the chain project (``_chain_project`` with ``settings``), with a spy on
-    ``cli_helpers.<resolver>``."""
-    env = _env(tmp_path, bucket)
+    options: Sequence[str],
+    settings: Sequence[tuple[str, str]],
+) -> list[str]:
+    """`pivot repro --jsonl <options>` in a clone with no lock, cache or state, once another clone
+    pushed the chain (``_push_the_chain``): each stage it restored from the remote's row rather
+    than ran."""
+    _push_the_chain(runner, tmp_path, bucket)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _chain_project(runner, root, tmp_path / "stage-runs.log", bucket, settings)
-        spy = mocker.spy(cli_helpers, resolver)
-        result = runner.invoke(cli.cli, list(argv), env=env)
-    return _Decided(result, spy.call_args_list, spy.spy_return_list)
+        result = _ok(
+            runner.invoke(cli.cli, ["repro", "--jsonl", *options], env=_env(tmp_path, bucket))
+        )
+    return sorted(
+        stage
+        for stage, outcome in shared._outcomes(result.stdout).items()
+        if outcome == shared._REMOTE_HIT
+    )
+
+
+def _sourced_by_status(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+    options: Sequence[str],
+    settings: Sequence[tuple[str, str]],
+) -> list[str]:
+    """`pivot status --json <options>` in a clone with no lock, cache or state, once another clone
+    pushed the chain (``_push_the_chain``): each stage it gives ``source: remote``, the stage
+    the remote's row resolves."""
+    _push_the_chain(runner, tmp_path, bucket)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _chain_project(runner, root, tmp_path / "stage-runs.log", bucket, settings)
+        result = _ok(
+            runner.invoke(cli.cli, ["status", "--json", *options], env=_env(tmp_path, bucket))
+        )
+    return sorted(
+        row["name"] for row in json.loads(result.stdout)["stages"] if row.get("source") == "remote"
+    )
+
+
+def _sent_by_push(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+    options: Sequence[str],
+    settings: Sequence[tuple[str, str]],
+) -> list[str]:
+    """`pivot push <options>` in a clone that ran the chain (``_SETUP_RUN``), its project then
+    given ``settings``: each stage whose row is on the remote after it."""
+    env = _env(tmp_path, bucket)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _chain_project(runner, root, tmp_path / "stage-runs.log", bucket, ())
+        _ok(runner.invoke(cli.cli, list(_SETUP_RUN), env=env))
+        _configure(runner, settings)
+        _ok(runner.invoke(cli.cli, ["push", *options], env=env))
+    return _rows_on_remote(bucket)
+
+
+def _filed_by_pull(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+    options: Sequence[str],
+    settings: Sequence[tuple[str, str]],
+) -> list[str]:
+    """`pivot pull <options>` in a clone with no lock, cache or state, once another clone pushed
+    the chain (``_push_the_chain``): each stage whose row it filed in the clone's local run
+    cache (at ``<stage>:<16-hex key>``)."""
+    _push_the_chain(runner, tmp_path, bucket)
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _chain_project(runner, root, tmp_path / "stage-runs.log", bucket, settings)
+        _ok(runner.invoke(cli.cli, ["pull", *options], env=_env(tmp_path, bucket)))
+        filed = shared._filed_rows(root)
+    return sorted(key.rsplit(":", 1)[0] for key in filed)
+
+
+def _sent_by_repro(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+    options: Sequence[str],
+    settings: Sequence[tuple[str, str]],
+) -> list[str]:
+    """`pivot repro <options>` in a clone with no lock, cache or state: each stage whose row is
+    on the remote after it."""
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        _chain_project(runner, root, tmp_path / "stage-runs.log", bucket, settings)
+        _ok(runner.invoke(cli.cli, ["repro", *options], env=_env(tmp_path, bucket)))
+    return _rows_on_remote(bucket)
+
+
+# Each command that takes --remote-run-cache, by what it does with the remote's rows
+_COMMANDS = [
+    pytest.param(_restored_by_repro, id="repro"),
+    pytest.param(_sourced_by_status, id="status"),
+    pytest.param(_sent_by_push, id="push"),
+    pytest.param(_filed_by_pull, id="pull"),
+]
+# What a command that reads or sends every stage's row used: each stage of the chain, sorted
+_EVERY_STAGE = sorted(shared._CHAIN)
 
 
 def _search_path(tmp_path: pathlib.Path, shadowed: tuple[str, ...]) -> str:
@@ -222,98 +344,66 @@ def _search_path(tmp_path: pathlib.Path, shadowed: tuple[str, ...]) -> str:
 # =============================================================================
 
 
-@pytest.mark.parametrize("command", _COMMANDS)
+@pytest.mark.parametrize("rows_used", _COMMANDS)
 def test_options_off_by_default(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    mocker: MockerFixture,
     bucket: shared._Bucket,
-    command: str,
+    rows_used: _RowsUsed,
 ) -> None:
     """F1: `pivot <command>` given neither --remote-run-cache nor --no-remote-run-cache, with no
-    `remote.run_cache` set, asks the resolver once with no flag, and the option is off."""
-    decided = _decide(runner, tmp_path, mocker, bucket, "remote_run_cache_ref", [command])
+    `remote.run_cache` set, reads no row from the remote and sends none: `pivot repro` runs each
+    stage, `status` gives no stage ``source: remote``, `push` leaves no row on the remote and
+    `pull` files none."""
+    assert rows_used(runner, tmp_path, bucket, (), ()) == []
 
-    _ok(decided.result)
-    assert (decided.calls, decided.returned) == ([_asked(command, None)], [None])
 
-
-@pytest.mark.parametrize("command", _COMMANDS)
+@pytest.mark.parametrize("rows_used", _COMMANDS)
 def test_config_key_turns_the_option_on(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    mocker: MockerFixture,
     bucket: shared._Bucket,
-    command: str,
+    rows_used: _RowsUsed,
 ) -> None:
-    """F2: `pivot <command>` with no flag and `remote.run_cache: true` asks the resolver once
-    with no flag, and the option is on: the default remote."""
-    decided = _decide(
-        runner,
-        tmp_path,
-        mocker,
-        bucket,
-        "remote_run_cache_ref",
-        [command],
-        [("remote.run_cache", "true")],
-    )
+    """F2: `pivot <command>` with no flag and `remote.run_cache: true` reads or sends each
+    stage's row on the default remote: `pivot repro` restores each stage from the remote's row,
+    `status` gives each ``source: remote``, `push` leaves each row on the remote and `pull` files
+    each."""
+    used = rows_used(runner, tmp_path, bucket, (), [("remote.run_cache", "true")])
 
-    _ok(decided.result)
-    assert (decided.calls, decided.returned) == (
-        [_asked(command, None)],
-        [_expected(bucket.remote.url, True)],
-    )
+    assert used == _EVERY_STAGE
 
 
-@pytest.mark.parametrize("command", _COMMANDS)
+@pytest.mark.parametrize("rows_used", _COMMANDS)
 def test_no_flag_wins_over_the_key(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    mocker: MockerFixture,
     bucket: shared._Bucket,
-    command: str,
+    rows_used: _RowsUsed,
 ) -> None:
-    """F3: `pivot <command> --no-remote-run-cache` with `remote.run_cache: true` asks the
-    resolver once with the flag off, and the option is off."""
-    decided = _decide(
-        runner,
-        tmp_path,
-        mocker,
-        bucket,
-        "remote_run_cache_ref",
-        [command, "--no-remote-run-cache"],
-        [("remote.run_cache", "true")],
+    """F3: `pivot <command> --no-remote-run-cache` with `remote.run_cache: true` reads no row
+    from the remote and sends none, as F1."""
+    used = rows_used(
+        runner, tmp_path, bucket, ["--no-remote-run-cache"], [("remote.run_cache", "true")]
     )
 
-    _ok(decided.result)
-    assert (decided.calls, decided.returned) == ([_asked(command, False)], [None])
+    assert used == []
 
 
-@pytest.mark.parametrize("command", _COMMANDS)
+@pytest.mark.parametrize("rows_used", _COMMANDS)
 def test_flag_wins_over_the_key(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    mocker: MockerFixture,
     bucket: shared._Bucket,
-    command: str,
+    rows_used: _RowsUsed,
 ) -> None:
-    """F4: `pivot <command> --remote-run-cache` with `remote.run_cache: false` asks the resolver
-    once with the flag on, and the option is on: the default remote."""
-    decided = _decide(
-        runner,
-        tmp_path,
-        mocker,
-        bucket,
-        "remote_run_cache_ref",
-        [command, "--remote-run-cache"],
-        [("remote.run_cache", "false")],
+    """F4: `pivot <command> --remote-run-cache` with `remote.run_cache: false` reads or sends
+    each stage's row on the default remote, as F2."""
+    used = rows_used(
+        runner, tmp_path, bucket, ["--remote-run-cache"], [("remote.run_cache", "false")]
     )
 
-    _ok(decided.result)
-    assert (decided.calls, decided.returned) == (
-        [_asked(command, True)],
-        [_expected(bucket.remote.url, True)],
-    )
+    assert used == _EVERY_STAGE
 
 
 # =============================================================================
@@ -322,35 +412,28 @@ def test_flag_wins_over_the_key(
 
 
 @pytest.mark.parametrize(
-    ("argv", "settings", "flag", "on"),
+    ("options", "settings", "pushed"),
     [
-        pytest.param((), (), None, False, id="off-by-default"),
-        pytest.param((), (("remote.push_on_repro", "true"),), None, True, id="key-turns-it-on"),
+        pytest.param((), (), [], id="off-by-default"),
+        pytest.param((), (("remote.push_on_repro", "true"),), _EVERY_STAGE, id="key-turns-it-on"),
+        pytest.param(("--no-push",), (("remote.push_on_repro", "true"),), [], id="no-flag-wins"),
         pytest.param(
-            ("--no-push",), (("remote.push_on_repro", "true"),), False, False, id="no-flag-wins"
+            ("--push",), (("remote.push_on_repro", "false"),), _EVERY_STAGE, id="flag-wins"
         ),
-        pytest.param(("--push",), (("remote.push_on_repro", "false"),), True, True, id="flag-wins"),
     ],
 )
 def test_push_on_repro_key(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    mocker: MockerFixture,
     bucket: shared._Bucket,
-    argv: tuple[str, ...],
+    options: tuple[str, ...],
     settings: tuple[tuple[str, str], ...],
-    flag: bool | None,
-    on: bool,
+    pushed: list[str],
 ) -> None:
-    """F6: rows F1-F4 for `pivot repro --push/--no-push` and `remote.push_on_repro`: the command
-    asks ``push_ref`` once with its flag, and gets the row's decision."""
-    decided = _decide(runner, tmp_path, mocker, bucket, "push_ref", ["repro", *argv], settings)
-
-    _ok(decided.result)
-    assert (decided.calls, decided.returned) == (
-        [mocker.call(flag)],
-        [_expected(bucket.remote.url, on)],
-    )
+    """F6: rows F1-F4 for `pivot repro --push/--no-push` and `remote.push_on_repro`: a run of the
+    chain in a clone with no lock, cache or state leaves each stage's row on the remote when the
+    row's flag or key turns the push on, and no row when it is off."""
+    assert _sent_by_repro(runner, tmp_path, bucket, options, settings) == pushed
 
 
 # =============================================================================
@@ -361,7 +444,6 @@ def test_push_on_repro_key(
 def test_status_remote_counts_and_remote_run_cache_combine(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    mocker: MockerFixture,
     bucket: shared._Bucket,
 ) -> None:
     """F7: after a run of the chain, `pivot status -r --json` gives the remote's sync counts (its
@@ -372,7 +454,6 @@ def test_status_remote_counts_and_remote_run_cache_combine(
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _chain_project(runner, root, tmp_path / "stage-runs.log", bucket, ())
         _ok(runner.invoke(cli.cli, ["repro"], env=env))
-        spy = mocker.spy(cli_helpers, "remote_run_cache_ref")
         counted = _ok(runner.invoke(cli.cli, ["status", "-r", "--json"], env=env))
         combined = _ok(
             runner.invoke(cli.cli, ["status", "-r", "--remote-run-cache", "--json"], env=env)
@@ -391,10 +472,6 @@ def test_status_remote_counts_and_remote_run_cache_combine(
     ]
     assert both["remote"] == plain["remote"]
     assert both["stages"] == [{**row, "source": "local"} for row in plain["stages"]]
-    assert (spy.call_args_list, spy.spy_return_list) == (
-        [mocker.call(None), mocker.call(True)],
-        [None, _expected(bucket.remote.url, True)],
-    )
 
 
 # =============================================================================

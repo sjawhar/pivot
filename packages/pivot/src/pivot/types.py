@@ -220,7 +220,8 @@ class DeferredWrites(TypedDict, total=False):
     run_cache_input_hash: str
     run_cache_entry: RunCacheEntry
     # A run the stage-import check flagged: delete any run-cache entry at these input hashes (its
-    # key, and the unmarked key an older pivot files under, run_history.compute_input_hash).
+    # key, and the unmarked key an older pivot files under, each run_history.local_run_cache_key
+    # of a run key).
     run_cache_delete_input_hashes: list[str]
     increment_outputs: bool  # True → increment output generations; False/absent → skip
     file_hash_entries: list[FileHashEntry]

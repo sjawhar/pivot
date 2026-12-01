@@ -1068,8 +1068,8 @@ _RUN_KEY = "0123456789abcdef" * 4  # 64 lower-case hex characters
 _ROW_KEY = f"p/ac/train/{_RUN_KEY}.json"
 _ROW_LOCATION = f"gs://{_BUCKET}/{_ROW_KEY}"
 
-# Real Cloud Storage answers, captured on 2026-11-30T06:33:22Z: fixtures/gcs/README.md says the
-# request behind each. The bodies the capture sent: each 200 answer's size and md5Hash are theirs.
+# Real Cloud Storage answers: fixtures/gcs/README.md says the request behind each. The bodies
+# the capture sent: each 200 answer's size and md5Hash are theirs.
 _CAPTURED = pathlib.Path(__file__).parent / "fixtures" / "gcs"
 _CAPTURED_CREATE_BODY = b'{"run_id":"x","output_hashes":[]}'
 _CAPTURED_REPLACE_BODIES = (
@@ -1130,8 +1130,8 @@ class _StoredRow:
 
 async def test_gcs_put_reads_the_real_precondition_failure(google: _Google) -> None:
     """E9: the stand-in replays the real answers to two create-only uploads of one object,
-    captured from Cloud Storage on 2026-11-30T06:33:22Z (``fixtures/gcs/README.md``:
-    ``create-1``, 200, and ``create-2``, 412 ``conditionNotMet``). The first put returns True,
+    captured from Cloud Storage (``fixtures/gcs/README.md``: ``create-1``, 200, and
+    ``create-2``, 412 ``conditionNotMet``). The first put returns True,
     the second False; both sent ``ifGenerationMatch=0`` and the captured body, whose size and
     MD5 the 200 answer reports."""
     answers = iter(["create-1", "create-2"])
@@ -1152,8 +1152,8 @@ async def test_gcs_put_reads_the_real_precondition_failure(google: _Google) -> N
 
 
 async def test_gcs_replace_reads_the_real_answers(google: _Google) -> None:
-    """E15: the stand-in replays the real answers captured from Cloud Storage on
-    2026-11-30T06:33:22Z (``fixtures/gcs/README.md``): the row's metadata (``metadata``, its
+    """E15: the stand-in replays the real answers captured from Cloud Storage
+    (``fixtures/gcs/README.md``): the row's metadata (``metadata``, its
     generation), a replace at that generation (``replace-1``, 200), the same replace again, now
     at a stale generation (``replace-2``, 412), and a replace of the row deleted since
     (``replace-deleted``, 412). The get returns the row at the captured generation; the
