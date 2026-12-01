@@ -94,6 +94,12 @@ pivot list --all
 pivot status --all
 ```
 
+If a pipeline file cannot load, `pivot list --all`, `pivot status --all`,
+`pivot repro --all`, and `pivot run --all` report the file and reason on stderr.
+They still process the pipelines that loaded, but exit with status 1 after a
+command that otherwise succeeds. A file that declares no Pivot pipeline does
+not count as a failed load.
+
 ## One Root Pipeline with `include()`
 
 To make `pivot repro` at the root run everything without `--all`, give the root its own `pipeline.py` that includes the others:

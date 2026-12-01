@@ -1006,7 +1006,7 @@ def _run_oneshot_mode(
     return results
 
 
-@cli_decorators.pivot_command(allow_all=True)
+@cli_decorators.pivot_command(allow_all=True, fail_on_partial_discovery=True)
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option("--dry-run", "-n", is_flag=True, help="Show what would run without executing")
 @click.option(

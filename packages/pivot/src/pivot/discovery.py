@@ -780,6 +780,7 @@ def discover_pipeline(
     *,
     all_pipelines: bool = False,
     strict_all: bool = False,
+    on_load_failure: Callable[[], None] | None = None,
 ) -> PipelineLike | None:
     """Discover and return Pipeline from pipeline.py.
 
@@ -800,6 +801,7 @@ def discover_pipeline(
         all_pipelines: If True, discover and combine all pipelines in project.
         strict_all: If True, fail instead of skipping an un-loadable pipeline when discovering
             all pipelines.
+        on_load_failure: Called for each failed load skipped during non-strict all discovery.
 
     Returns:
         Pipeline instance, or None if nothing found
@@ -812,11 +814,20 @@ def discover_pipeline(
     produces and the check of its stages all read one resolution of ``core.state_dir``.
     """
     with state_dir_mod.entry_invocation(), hooks.around_load():
-        return _discover_pipeline(project_root, all_pipelines=all_pipelines, strict_all=strict_all)
+        return _discover_pipeline(
+            project_root,
+            all_pipelines=all_pipelines,
+            strict_all=strict_all,
+            on_load_failure=on_load_failure,
+        )
 
 
 def _discover_pipeline(
-    project_root: pathlib.Path | None, *, all_pipelines: bool, strict_all: bool
+    project_root: pathlib.Path | None,
+    *,
+    all_pipelines: bool,
+    strict_all: bool,
+    on_load_failure: Callable[[], None] | None,
 ) -> PipelineLike | None:
     _t = metrics.start()
     session: _ImportSession | None = None
@@ -833,7 +844,9 @@ def _discover_pipeline(
         session = _start_import_session(root, selected_from=selected_from)
 
         if all_pipelines:
-            result = _discover_all_pipelines(root, session, strict=strict_all)
+            result = _discover_all_pipelines(
+                root, session, strict=strict_all, on_load_failure=on_load_failure
+            )
             if result is not None:
                 _require_project_state(result, root)
             loaded = result is not None
@@ -961,7 +974,11 @@ def _load_pipeline_from_module(
 
 
 def _discover_all_pipelines(
-    root: pathlib.Path, session: _ImportSession, *, strict: bool = False
+    root: pathlib.Path,
+    session: _ImportSession,
+    *,
+    strict: bool = False,
+    on_load_failure: Callable[[], None] | None = None,
 ) -> PipelineLike | None:
     from pivot.compose import Pipeline
 
@@ -978,6 +995,8 @@ def _discover_all_pipelines(
             if strict:
                 raise DiscoveryError(f"Pipeline {path} called sys.exit({e.code})") from e
             logger.warning(f"--all: pipeline {path} called sys.exit({e.code}), skipping")
+            if on_load_failure is not None:
+                on_load_failure()
             continue
         except NotPivotPipelineError as e:
             # A module named pipeline.py whose `pipeline` is not a Pivot pipeline declares no
@@ -990,6 +1009,8 @@ def _discover_all_pipelines(
             if strict:
                 raise DiscoveryError(f"Failed to load pipeline from {path}: {e}") from e
             logger.warning(f"--all: failed to load pipeline from {path}, skipping ({e})")
+            if on_load_failure is not None:
+                on_load_failure()
             continue
         if pipeline is None:
             _log_skipped_module(strict, f"--all: failed to load pipeline from {path}, skipping")
