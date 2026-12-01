@@ -87,7 +87,7 @@ class Explained(NamedTuple):
     """Each target the run leaves out (leave-out mode), as given, with its cause."""
 
 
-@cli_decorators.pivot_command(allow_all=True)
+@cli_decorators.pivot_command(allow_all=True, fail_on_partial_discovery=True)
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option("--verbose", "-v", is_flag=True, help="Show all stages, not just stale")
 @click.option(

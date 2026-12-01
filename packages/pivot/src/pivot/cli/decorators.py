@@ -63,6 +63,7 @@ def pivot_command(
     *,
     auto_discover: bool = True,
     allow_all: bool = False,
+    fail_on_partial_discovery: bool = False,
     **attrs: Any,
 ) -> Callable[[Callable[..., Any]], click.Command]:
     """Create a Click command with Pivot error handling and optional auto-discovery.
@@ -76,6 +77,7 @@ def pivot_command(
             stages before running the command. Set to False for commands that
             don't need the registry (e.g., init, schema).
         allow_all: If True, add --all flag for multi-pipeline discovery.
+        fail_on_partial_discovery: Exit 1 after the command if --all skipped a failed load.
         **attrs: Additional arguments passed to click.command()
 
     Returns:
@@ -88,6 +90,12 @@ def pivot_command(
             # Pop all_pipelines before passing to the actual function —
             # it's consumed by the decorator, not the command function
             use_all = kwargs.pop("all_pipelines", False) if allow_all else False
+            had_load_failure = False
+
+            def note_load_failure() -> None:
+                nonlocal had_load_failure
+                had_load_failure = True
+
             _t_total = metrics.start()
             try:
                 # Check if Pipeline is already in context (e.g., when invoking subcommand)
@@ -95,9 +103,12 @@ def pivot_command(
                     try:
                         _t_discover = metrics.start()
                         try:
-                            pipeline = discovery.discover_pipeline(
-                                all_pipelines=use_all,
-                            )
+                            if use_all and fail_on_partial_discovery:
+                                pipeline = discovery.discover_pipeline(
+                                    all_pipelines=True, on_load_failure=note_load_failure
+                                )
+                            else:
+                                pipeline = discovery.discover_pipeline(all_pipelines=use_all)
                             if pipeline is not None:
                                 # Store Pipeline in context for commands that need it
                                 store_pipeline_in_context(pipeline)
@@ -110,7 +121,10 @@ def pivot_command(
                 # Store all_pipelines flag so Engine can use it for watch mode reload
                 if use_all:
                     _store_all_pipelines_in_context(use_all)
-                return func(*args, **kwargs)
+                result = func(*args, **kwargs)
+                if had_load_failure:
+                    raise click.exceptions.Exit(1)
+                return result
             finally:
                 metrics.end("cli.total", _t_total)
                 if os.environ.get("PIVOT_METRICS"):
