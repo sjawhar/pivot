@@ -755,7 +755,7 @@ class Engine:
     _map_run: _MapRun | None
     # The remote whose run-cache rows the running run's stages read, or None: the run's own
     # (``RunRequested.remote_run_cache``) until a stage finds it unreachable, then None for the
-    # rest of that run
+    # rest of that run (``_name_unreachable_remote``)
     _run_remote_run_cache: run_cache.RemoteRef | None
     # The running run's pushes (`pivot repro --push`), or None when it pushes nothing
     _run_push: _RunPush | None
@@ -2395,12 +2395,22 @@ class Engine:
         output_queue: mp.Queue[OutputMessage],
         shutdown_event: threading.Event,
     ) -> None:
-        """Drain output messages from worker processes and emit LogLine events.
+        """Drain output messages from worker processes: emit a LogLine event for each log line,
+        move a stage's execution state, and name the run's remote as soon as a worker says a
+        stage's row read found it unreachable (``_name_unreachable_remote``).
 
         Runs a blocking thread that calls queue.get() without polling.
         The thread exits when it receives a sentinel (None).
         Messages are forwarded into the async event loop via anyio.from_thread.run.
         """
+
+        def _remote_unreachable(line: str) -> None:
+            # Runs on the event loop. Once this run's shutdown event is set the run sends no more
+            # stages, so the message changes nothing for it; a drain thread the run abandoned on
+            # its way out can still deliver one while the next run goes on, whose remote it must
+            # not clear.
+            if not shutdown_event.is_set():
+                self._name_unreachable_remote(line)
 
         def _blocking_drain() -> None:
             saw_shutdown = False
@@ -2442,6 +2452,13 @@ class Engine:
                         if current >= new_state:
                             continue
                         anyio.from_thread.run(self._set_stage_state, msg["stage"], new_state)
+                    except Exception:
+                        break
+                    continue
+
+                if msg["kind"] == OutputMessageKind.REMOTE_UNREACHABLE:
+                    try:
+                        anyio.from_thread.run_sync(_remote_unreachable, msg["line"])
                     except Exception:
                         break
                     continue
@@ -3130,15 +3147,28 @@ class Engine:
     def _report_remote_read(self, result: StageResult) -> None:
         """Log at WARNING what the read of a finished stage's remote run-cache row found
         (``StageResult.remote_miss``), so it reaches stderr in every output mode. A remote the
-        stage could not reach is named once in the run: the stages the run starts from then on
-        are sent no remote (``_run_remote_run_cache``), and another stage that was already
-        reading it when it was found unreachable is not named again."""
+        stage could not reach is named by ``_name_unreachable_remote``: the result is the
+        fallback of the message the worker sent as the read returned (``_drain_output_queue``)."""
+        if "remote_miss" not in result:
+            return
         if "remote_unreachable" in result and result["remote_unreachable"]:
-            if self._run_remote_run_cache is None:
-                return
-            self._run_remote_run_cache = None
-        if "remote_miss" in result:
+            self._name_unreachable_remote(result["remote_miss"])
+        else:
             _logger.warning("%s", result["remote_miss"])
+
+    def _name_unreachable_remote(self, line: str) -> None:
+        """Name the run's remote, which a stage's row read could not reach, once in the run: log
+        ``line`` (the miss's, ``run_cache.describe_miss``) at WARNING, and send no stage the run
+        starts from then on the remote (``_run_remote_run_cache``). A worker reports the finding
+        twice, on its output queue as the read returns, before the stage runs
+        (``_drain_output_queue``), and in the stage's result (``_report_remote_read``); another
+        stage whose read was in flight reports it too. Whichever comes first names the remote;
+        the others name nothing. A stage whose read was in flight when the first came still pays
+        that read's retries; no stage the run starts after it reads the remote."""
+        if self._run_remote_run_cache is None:
+            return
+        self._run_remote_run_cache = None
+        _logger.warning("%s", line)
 
     async def _record_cached_stage(
         self,

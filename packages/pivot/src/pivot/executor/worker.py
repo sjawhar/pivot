@@ -79,6 +79,7 @@ from pivot.types import (
     NoCommitRun,
     OutputMessage,
     OutputMessageKind,
+    RemoteUnreachable,
     StageResult,
     StageStatus,
     StateChange,
@@ -1397,7 +1398,12 @@ def _execute_stage(
                         read_remote=None
                         if remote_ref is None
                         else functools.partial(
-                            _read_remote_row, stage_name, remote_ref, stage_outs, remote_read
+                            _read_remote_row,
+                            stage_name,
+                            remote_ref,
+                            stage_outs,
+                            remote_read,
+                            output_queue,
                         ),
                         restore=True,
                         unit=functools.partial(
@@ -1710,7 +1716,10 @@ def execute_stage(
 ) -> StageResult:
     """Execute a stage and report every user-code module resident in this worker, and what the
     read of its remote run-cache row found: a miss other than no row (``remote_miss``), and a
-    remote that could not be reached (``remote_unreachable``), whatever the stage then did.
+    remote that could not be reached (``remote_unreachable``), whatever the stage then did. A
+    remote that could not be reached was put on ``output_queue`` already, as the read returned
+    and before the stage ran (``_read_remote_row``); the result reports it again, for a
+    coordinator that has not read that message.
 
     A stage interrupted by a stop signal (``unwind_when_stopped``) fails without committing
     anything. After SIGTERM or the death of its Pivot process, the worker exits once the stage
@@ -3564,6 +3573,7 @@ def _read_remote_row(
     remote: run_cache.RemoteRef,
     stage_outs: list[types.ArtifactRef],
     found: _RemoteRowRead,
+    output_queue: Queue[OutputMessage],
     run_key: str,
     objects_root: pathlib.Path,
 ) -> run_cache.RowHit | run_cache.RowMiss:
@@ -3572,6 +3582,11 @@ def _read_remote_row(
     object a row that can restore the stage names into the cache at ``objects_root``. ``found``
     records the objects downloaded for a hit; for a miss, the miss, unless the remote holds no
     row at the key, and whether the remote could not be reached.
+
+    A remote it could not reach is also put on ``output_queue`` as the read returns
+    (``RemoteUnreachable``), before the stage runs, so the coordinator sends no stage it starts
+    from then on the remote. A stage whose read was already in flight when the coordinator got
+    the first such message waits out its own read's retries.
 
     Run outside any naming unit, as a read by hash downloads (``reads._fetch``).
     """
@@ -3582,7 +3597,16 @@ def _read_remote_row(
     if isinstance(hit, run_cache.RowMiss):
         if hit.kind != "no_row":
             found.miss = run_cache.describe_miss(stage_name, remote, run_key, hit)
-        found.unreachable = hit.kind == "unreachable"
+            found.unreachable = hit.kind == "unreachable"
+            if found.unreachable:
+                with contextlib.suppress(queue.Full):
+                    output_queue.put_nowait(
+                        RemoteUnreachable(
+                            kind=OutputMessageKind.REMOTE_UNREACHABLE,
+                            stage=stage_name,
+                            line=found.miss,
+                        )
+                    )
     else:
         found.fetched = fetched
     return hit

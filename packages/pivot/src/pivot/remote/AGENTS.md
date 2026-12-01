@@ -52,10 +52,12 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   network error breaks its connection before the answer begins, or when it times out after the
   retries; each backend's row-read function names the classes (S3 `S3Remote.get_run_cache_entry`,
   `storage._row_error` and `_row_stream_error`; GCS `gcs.GCSRemote._read_row`). `get` then stops
-  using the remote for the rest of the command, and a run reads no more rows from it, so a
-  remote that hangs costs one read's retries. Any other failure is that object's or that call's
-  error (a `RemoteError` subclass): a row read whose connection the server closed with no
-  answer, or whose answer broke off; a GCS object request's connection reset; an object
+  using the remote for the rest of the command, and a run reads no more rows from it: the worker
+  sends the finding to the coordinator as the row read returns, before its stage runs, so no
+  stage started after the coordinator has it reads the remote, and only a stage whose row read
+  was already in flight waits out its own retries too. Any other failure is that object's or
+  that call's error (a `RemoteError` subclass): a row read whose connection the server closed
+  with no answer, or whose answer broke off; a GCS object request's connection reset; an object
   request's read timeout. Each backend's docstrings say which.
 - No GCS error or log line carries an HTTP client exception's str or repr, or chains one as its
   cause: aiohttp's repr holds the request headers, and so the bearer token. Report the status and

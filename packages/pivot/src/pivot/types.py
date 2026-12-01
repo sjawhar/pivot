@@ -496,6 +496,7 @@ class OutputMessageKind(enum.StrEnum):
 
     LOG = "log"
     STATE = "state"
+    REMOTE_UNREACHABLE = "remote_unreachable"
 
 
 class LogMessage(TypedDict):
@@ -515,7 +516,18 @@ class StateChange(TypedDict):
     state: Literal["waiting_on_lock", "running"]
 
 
-OutputMessage = LogMessage | StateChange | None
+class RemoteUnreachable(TypedDict):
+    """The read of the stage's remote run-cache row found the remote unreachable. The worker
+    sends it as the read returns, before the stage runs, so the coordinator sends no stage it
+    starts from then on the remote; the stage's result reports it again
+    (``StageResult.remote_unreachable``)."""
+
+    kind: Literal[OutputMessageKind.REMOTE_UNREACHABLE]
+    stage: str
+    line: str  # the miss's line (``run_cache.describe_miss``), which names the remote
+
+
+OutputMessage = LogMessage | StateChange | RemoteUnreachable | None
 
 
 # =============================================================================

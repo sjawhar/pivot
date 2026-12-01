@@ -1,6 +1,6 @@
 """A stage restored from a run-cache row on the remote, and a stage's row pushed there: the
-in-process rows of Table A (A1-A20, A22, A24, A26) and Table B (``run_cache.push_row``: B1, B2,
-B4-B8, B12, B24-B26, B28-B35, B37, B38).
+in-process rows of Table A (A1-A20, A22, A24, A26, A27) and Table B (``run_cache.push_row``: B1,
+B2, B4-B8, B12, B24-B26, B28-B35, B37, B38).
 
 Most tests call the worker (``worker.execute_stage``) in this process, as an engine's worker
 process does, for a stage whose ``WorkerStageInfo.remote_run_cache`` names the remote. A clone
@@ -14,10 +14,13 @@ the worker's included, so a test sees which rows were read and which objects wer
 
 A15 and A22 run `pivot repro` (``CliRunner``) on the chain project of
 ``test_shared_run_cache``; a spy on ``WorkerPool.submit`` gives the remote each stage was sent to
-a worker with and the result its worker returned.
+a worker with and the result its worker returned. A27 runs `pivot repro` (``CliRunner``) on a
+project of its own, and its remote's server records each request it receives, the worker
+processes' included.
 
 The remote is a fresh bucket on moto (S3) or on fake-gcs-server (GCS, which needs Docker: skipped
-without it, run in CI). A14-A16 need no bucket: their remote refuses, fails or cannot be reached.
+without it, run in CI). A14-A16 and A27 need no bucket: their remote refuses, fails or cannot be
+reached.
 
 A push test runs the stage in clone A (and, for a row another clone pushed first, in clone B), then
 pushes its row as `pivot push --remote-run-cache` and `pivot repro --push` do, with
@@ -38,6 +41,7 @@ import json
 import pathlib
 import re
 import socket
+import struct
 import threading
 import uuid
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -1752,6 +1756,153 @@ def test_an_unreachable_remote_is_named_once_and_every_stage_runs(
         "Remote 'origin' (s3://***@bucket/cache) cannot be reached: no route to host. "
         + "Pivot reads no more run-cache rows from it in this run; each stage runs."
     )
+
+
+@contextlib.contextmanager
+def _resetting_server() -> Iterator[tuple[str, list[str]]]:
+    """A local server that reads the head of each request, records its request line, then resets
+    the connection (``SO_LINGER`` 1, 0, then close), as a remote whose connections break does.
+    aiobotocore reports the reset (an aiohttp ``ClientConnectionError``) as botocore's
+    ``EndpointConnectionError`` (``AIOHTTPSession.send``, read with ``inspect.getsource``), so an
+    S3 row read of it is an ``unreachable`` miss, in a worker process too, which no patch of this
+    process reaches. aiohttp sends an idempotent request once more after a reset, so each read is
+    recorded twice (``ClientSession._request`` of aiohttp 3.13, read with ``inspect.getsource``).
+    Yields its URL and the request lines, in the order they came."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(64)
+    server.settimeout(0.2)
+    stop = threading.Event()
+    requests = list[str]()
+
+    def serve() -> None:
+        while not stop.is_set():
+            try:
+                connection, _ = server.accept()
+            except TimeoutError:
+                continue
+            with connection:
+                connection.settimeout(5)
+                head = b""
+                with contextlib.suppress(OSError):
+                    while b"\r\n\r\n" not in head and (chunk := connection.recv(65536)):
+                        head += chunk
+                requests.append(head.partition(b"\r\n")[0].decode())
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.getsockname()[1]}", requests
+    finally:
+        stop.set()
+        thread.join()
+        server.close()
+
+
+# Three stages over in.txt: p/slow, and p/scored -> p/after. p/slow marks that it runs, then waits
+# until p/after has run; p/scored, whose metric output no row restores, waits until p/slow runs,
+# sleeps 2 s and marks that it ran; p/after marks that it ran. A mark is a file in ``marks``.
+_OVERLAP_PIPELINE = """\
+from __future__ import annotations
+
+import os
+import time
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, metric, stage
+
+_MARKS = {marks!r}
+
+
+def _mark(name: str) -> None:
+    with open(os.path.join(_MARKS, name), "w"):
+        pass
+
+
+def _wait_for(name: str) -> None:
+    deadline = time.monotonic() + 120
+    while not os.path.exists(os.path.join(_MARKS, name)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
+class Scored(TypedDict):
+    output: str
+    score: Annotated[dict[str, float], metric]
+
+
+@stage
+def slow(text: str) -> str:
+    _mark("slow")
+    _wait_for("after")
+    return text.upper()
+
+
+@stage
+def scored(text: str) -> Scored:
+    _wait_for("slow")
+    time.sleep(2)
+    _mark("scored")
+    return Scored(output=text.lower(), score={{"length": float(len(text))}})
+
+
+@stage
+def after(output: str) -> str:
+    _mark("after")
+    return output + "!"
+
+
+with Pipeline("p") as pipeline:
+    text = pipeline.input("in.txt", t=str)
+    slow(text)
+    after(scored(text)["output"])
+"""
+
+
+def test_no_stage_started_after_the_remote_is_found_unreachable_reads_it(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A27: `pivot repro --remote-run-cache` with two workers, on an S3 remote whose every
+    connection is reset (``_resetting_server``) and ``remote.retries`` 0. p/slow reads its row,
+    finds the remote unreachable, and runs until p/after has run, so its result comes last.
+    p/scored reads no row (a metric output); it ends 2 s after p/slow's function started, and
+    p/slow's worker put its finding on the output queue before that function started, so the
+    coordinator has had the finding for 2 s when p/scored's end starts p/after. p/after is sent
+    no remote: the remote is asked for p/slow's row alone, every stage runs, and the remote is
+    named once on stderr, with p/slow's read."""
+    url = "s3://unreachable-bucket/cache"
+    marks = tmp_path / "marks"
+    marks.mkdir()
+
+    with (
+        _resetting_server() as (endpoint, requests),
+        conftest.isolated_pivot_dir(runner, tmp_path) as root,
+    ):
+        for name, value in {"AWS_ENDPOINT_URL": endpoint, **_AWS_KEYS}.items():
+            monkeypatch.setenv(name, value)
+        (root / "pipeline.py").write_text(_OVERLAP_PIPELINE.format(marks=str(marks)))
+        (root / "data" / "raw").mkdir(parents=True)
+        (root / "data" / "raw" / "in.txt").write_text("hello\n")
+        (root / ".pivot" / "config.yaml").write_text(
+            yaml.safe_dump(
+                {"remotes": {_REMOTE: url}, "remote": {"retries": 0}, "core": {"max_workers": 2}}
+            )
+        )
+        result = runner.invoke(cli.cli, ["repro", "--remote-run-cache"])
+        slow_row = keys.run_cache_key("cache/", "p/slow", shared._run_key(root, "p/slow"))
+
+    assert result.exit_code == 0, result.output
+    assert sorted(mark.name for mark in marks.iterdir()) == ["after", "scored", "slow"]
+    assert set(requests) == {f"GET /unreachable-bucket/{slow_row} HTTP/1.1"}, requests
+    stderr = result.stderr.splitlines()
+    named = [line for line in stderr if "cannot be reached" in line]
+    assert len(named) == 1, named
+    assert named[0].startswith(
+        f"Remote '{_REMOTE}' ({url}) cannot be reached: "
+        + f"Cannot reach S3 to read s3://unreachable-bucket/{slow_row}: "
+    ), named
+    assert named[0].endswith(_UNREACHABLE_TAIL), named
+    assert [line for line in stderr if "remote run cache miss" in line] == []
 
 
 @contextlib.contextmanager

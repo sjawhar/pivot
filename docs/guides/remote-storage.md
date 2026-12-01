@@ -308,10 +308,12 @@ A remote that cannot be reached is named once (`Remote 'origin' (…) cannot be 
 the run reads no more rows from it. Such a remote is one no connection can be made to, one
 whose connection fails with a network error (a reset, for one) before it starts its answer to a
 row read, or one that does not answer a row read within 60 seconds, on each of the
-`remote.retries` retries too: the first row read waits out every try, and no later stage waits
-again. A connection the remote closes without an answer, and an answer that breaks off
-part-way, are failed requests like any other: the stage is named and runs, and the next stage
-asks the remote again. An object download whose answer times out still fails only that object.
+`remote.retries` retries too: the row read that finds it waits out every try. Its stage's worker
+tells Pivot as that read ends, before the stage runs, so no stage that starts after then reads
+the remote; a stage whose row read had already begun waits out its own tries. A connection the
+remote closes without an answer, and an answer that breaks off part-way, are failed requests
+like any other: the stage is named and runs, and the next stage asks the remote again. An
+object download whose answer times out still fails only that object.
 
 To clear a broken row:
 
