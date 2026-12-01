@@ -1680,6 +1680,36 @@ def test_status_and_repro_agree_on_every_walk_row(
     assert observed == expected, ran.stdout
 
 
+def test_status_and_repro_agree_when_an_older_listing_of_a_remote_producer_is_on_disk(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """Table C's preamble for C23, on the mapped project, as the chain of the test above writes
+    no directory: clone A ran it with `pivot repro --push`; clone B ran it on other values, which
+    leaves the listing file of p/plan's older lock on disk, and then took clone A's values.
+    `pivot status --remote-run-cache --json`, then `pivot repro --remote-run-cache --jsonl` in
+    clone B: the status calls p/plan, p/pick and each instance of p/cut remote hits, and the run
+    restores each from its remote row, p/pick included; none runs."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _MAPPED_PIPELINE, _MAPPED_FILES)
+    _pushed(made, bucket)
+    values = made.b / "data" / "raw" / "plan.yaml"
+    values.write_text("a: 7\nb: 8\n")
+    helpers.ok(helpers.run_pivot(made.b, made.home, "repro", extra_env=bucket.remote.env))
+    values.write_text(_MAPPED_FILES["data/raw/plan.yaml"])
+
+    predicted = helpers.run_pivot(
+        made.b, made.home, "status", "--remote-run-cache", "--json", extra_env=bucket.remote.env
+    )
+    helpers.ok(predicted)
+    ran = _repro(made.b, made, bucket.remote, "--remote-run-cache")
+
+    expected = dict.fromkeys(_MAPPED_STAGES, _REMOTE_ROW)
+    stages: list[dict[str, object]] = json.loads(predicted.stdout)["stages"]
+    assert {str(row["name"]): _predicted(row) for row in stages} == expected, predicted.stdout
+    observed = {stage: _observed(outcome) for stage, outcome in _outcomes(ran.stdout).items()}
+    assert observed == expected, ran.stdout
+
+
 # =============================================================================
 # Table D: `pivot pull --remote-run-cache <stage>`
 # =============================================================================

@@ -399,22 +399,24 @@ def expand_current(
     nothing (``registry.StageRegistry.expand``); a refusal leaves it unexpanded with the reason,
     and names it in ``refused`` unless its producer is in ``pulled`` and no listing could be
     read. ``fetched`` holds listings read from the remote, by directory hash, already checked
-    against their records: a listing neither committed nor cached is taken from it (a dry run's
-    read, which writes nothing to the cache). A listing neither holds is named in ``listings``
-    for every template mapped over that source, the ones that reuse its read included.
+    against their records (a dry run's read, which writes nothing to the cache): a listing it
+    holds is taken from it before the committed file or the cache is read, as a committed file
+    of an older lock of the producer hashes to another record. A listing that neither
+    ``fetched``, the committed file nor the cache holds is named in ``listings`` for every
+    template mapped over that source, the ones that reuse its read included.
     ``checks``, when given, are a run's: each template adds the instances ``plan_instances``
     plans over them, or fails with its reason, recorded as any other refusal (the dry run of
     ``pivot repro --all --keep-going`` passes the run's own). ``pulled`` names the producers of
     ``locks`` current only because a pull would bring them up to date: a run, which never
     pulls, runs each again and expands its templates from what it writes, taken to list the
     files the listing read here lists. ``workspace``, when given (that dry run of a
-    ``--no-commit`` run), reads a listing that neither the committed file nor the cache holds,
-    or that cannot be used, as that run reads its keys: from the directory in the workspace
-    (``workspace_keys``), for a producer the run skips. The run hashes the directory that skip
-    leaves at the lock's record, so a listing either holds lists the same files. It never reads
-    the directory of a producer in ``pulled``, which the run replaces when it runs that producer
-    again: a listing of such a producer that cannot be read leaves its templates unexpanded and
-    not refused.
+    ``--no-commit`` run), reads a listing that neither ``fetched``, the committed file nor the
+    cache holds, or that cannot be used, as that run reads its keys: from the directory in the
+    workspace (``workspace_keys``), for a producer the run skips. The run hashes the directory
+    that skip leaves at the lock's record, so a listing any of them holds lists the same files. It
+    never reads the directory of a producer in ``pulled``, which the run replaces when it runs
+    that producer again: a listing of such a producer that cannot be read leaves its templates
+    unexpanded and not refused.
     """
     pipeline.reset_expansions()
     result = empty_expansion()
@@ -534,9 +536,18 @@ def _source_keys(
     workspace: store_mod.WorkspaceStore | None,
 ) -> _SourceKeys:
     """The (key, file key) of each file of directory output ``source`` of ``producer``, whose
-    lock is ``lock_data``, as ``expand_current`` reads them (``read_keys``, then ``workspace``
-    or ``fetched``), or why its templates cannot expand, with the record of a listing that
-    neither the committed file, the cache nor ``fetched`` holds."""
+    lock is ``lock_data``, as ``expand_current`` reads them: from ``fetched`` when it holds the
+    listing of the directory the lock records, which comes before a committed file of an older
+    lock of the producer, whose bytes hash to another record; else ``read_keys``, then
+    ``workspace``. Or why its templates cannot expand, with the record of a listing that neither
+    ``fetched``, the committed file nor the cache holds."""
+    record = recorded_directory(source, lock_data)
+    members = None if record is None or fetched is None else fetched.get(record["hash"])
+    if members is not None:
+        try:
+            return _SourceKeys(keys_of(members), None)
+        except exceptions.PipelineConfigError as error:
+            return _SourceKeys(error, None)
     try:
         return _SourceKeys(
             read_keys(
@@ -562,14 +573,7 @@ def _source_keys(
             return _SourceKeys(keys, None)
         if isinstance(e, exceptions.CorruptListingError):
             return _SourceKeys(e, None)
-        record = recorded_directory(source, lock_data)
-        members = None if record is None or fetched is None else fetched.get(record["hash"])
-        if members is None:
-            return _SourceKeys(e, record)
-        try:
-            return _SourceKeys(keys_of(members), None)
-        except exceptions.PipelineConfigError as error:
-            return _SourceKeys(error, None)
+        return _SourceKeys(e, record)
     except exceptions.PipelineConfigError as e:
         return _SourceKeys(e, None)
 

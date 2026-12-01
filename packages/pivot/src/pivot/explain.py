@@ -144,15 +144,18 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     directory's record in ``outputs`` (its producer's lock in ``locks``, merged by
     ``merged_output_hashes``).
 
-    The file's hash is in the directory's listing: its producer's committed listing file (in
-    ``stages_dirs``), else the cache's object, else ``fetched``, which holds listings read from
-    the remote, by directory hash, already checked against their records
-    (``status.walk_run_cache``'s). A listing is read only for such a dependency, once per
-    directory, so a fresh clone needs no pull; ``read``, when given, keeps each listing read, so
-    a caller that asks for many stages reads each one once. A directory whose listing none holds,
-    or whose committed listing cannot be used (``listing.read``), leaves its files to be hashed
-    on disk; for the latter, ``unreadable`` receives why, naming the file, by each file dependency
-    on it: it is the consumer's problem, not every stage's.
+    The file's hash is in the directory's listing: ``fetched``'s when it holds the directory's
+    hash, else its producer's committed listing file (in ``stages_dirs``), else the cache's
+    object. ``fetched`` holds listings read from the remote, by directory hash, already checked
+    against their records (``status.walk_run_cache``'s): such a record is the one a restore of the
+    producer from its row writes, so its listing comes before a committed file of the producer's
+    older lock, whose bytes hash to another record. A listing is read only for a dependency on
+    one of its directory's files, once per directory, so a fresh clone needs no pull; ``read``,
+    when given, keeps each listing read, so a caller that asks for many stages reads each one
+    once. A directory whose listing none holds, or whose committed listing cannot be used
+    (``listing.read``), leaves its files to be hashed on disk; for the latter, ``unreadable``
+    receives why, naming the file, by each file dependency on it: it is the consumer's problem,
+    not every stage's.
     """
     hashes = dict[ArtifactIdentity, HashInfo]()
     wanted = dict[ArtifactIdentity, set[ArtifactIdentity]]()
@@ -163,24 +166,25 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         record = outputs.get(directory)
         if record is None or not types.is_dir_hash(record) or directory.producer not in stages_dirs:
             continue
-        committed = listing.output_listing_path(stages_dirs[directory.producer], directory)
-        producer_lock = locks.get(directory.producer)
-        members = _read_listing(
-            committed
-            if producer_lock is None
-            else lock.committed_listing(producer_lock, committed),
-            record,
-            cache_dir,
-            read,
-        )
-        if isinstance(members, exceptions.ListingMissingError):
-            if fetched is None or record["hash"] not in fetched:
+        members = None if fetched is None else fetched.get(record["hash"])
+        if members is None:
+            committed = listing.output_listing_path(stages_dirs[directory.producer], directory)
+            producer_lock = locks.get(directory.producer)
+            found = _read_listing(
+                committed
+                if producer_lock is None
+                else lock.committed_listing(producer_lock, committed),
+                record,
+                cache_dir,
+                read,
+            )
+            if isinstance(found, exceptions.ListingMissingError):
                 continue
-            members = fetched[record["hash"]]
-        elif isinstance(members, exceptions.CorruptListingError):
-            if unreadable is not None:
-                unreadable.update(dict.fromkeys(files, str(members)))
-            continue
+            if isinstance(found, exceptions.CorruptListingError):
+                if unreadable is not None:
+                    unreadable.update(dict.fromkeys(files, str(found)))
+                continue
+            members = found
         for entry in members["files"]:
             file_identity = types.directory_file_identity(directory, entry["relpath"])
             if file_identity in files:

@@ -1,6 +1,6 @@
 """The walk of the run-cache tiers that `pivot status`, `status --explain`, `repro --explain` and
 `repro --dry-run` take under `--remote-run-cache` (``status.walk_run_cache``): the in-process rows
-of Table C of BET-1792's plan (C1-C22), and the renderings inventory.
+of Table C of BET-1792's plan (C1-C23), and the renderings inventory.
 
 Each test runs in this process. A project here is the chain of ``test_shared_run_cache``
 (p/first -> p/second -> p/third over in.txt), or a project of its own, with one remote, ``origin``,
@@ -104,6 +104,8 @@ with Pipeline("p") as pipeline:
     cut(pipeline.map(planned))
 """
 _TREE_FILES = {"data/raw/plan.yaml": "a: 1\nb: 2\n"}
+# Other values for each file of p/plan's directory: a run on them leaves every lock below stale
+_OTHER_TREE_FILES = {"data/raw/plan.yaml": "a: 7\nb: 8\n"}
 
 # A stage with a metric output
 _METRIC_PIPELINE = """\
@@ -983,7 +985,7 @@ def test_walk_forced_reads_no_row(
 
 
 # =============================================================================
-# Mapped stages (C15, C16)
+# Mapped stages (C15, C16, C23)
 # =============================================================================
 
 
@@ -1014,6 +1016,34 @@ def test_walk_expands_a_template_whose_producer_is_a_remote_hit(
     assert sorted(restores._rows_read(calls)) == sorted(pushed.items())
     assert restores._downloaded(calls) == [record["hash"]]
     assert _cache_objects(root) == set()
+
+
+def test_walk_takes_the_remote_listing_over_an_older_committed_one(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+) -> None:
+    """C23: clone B ran the tree on other values, so the listing file of p/plan's older lock is on
+    disk, and then took clone A's values. The remote's row resolves p/plan; the walk takes the
+    listing it read from the remote over that file, whose bytes do not hash to the record of the
+    lock the restore writes. p/pick keys on its file of p/plan's directory as the restore writes
+    it, not as it stands on disk, and p/cut expands over the remote's listing: every stage, each
+    instance included, is a remote hit."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as clone_a:
+        _invoke(runner, "repro", "--push")
+        names = [row["name"] for row in _status_rows(runner)]
+    ((identity, record),) = shared._lock_data(clone_a, "p/plan")["output_hashes"].items()
+    assert [name for name in names if name.startswith("p/cut@")] != []
+    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _OTHER_TREE_FILES) as root:
+        _invoke(runner, "repro")
+        older = listing.output_listing_path(lock.get_stages_dir(root / ".pivot"), identity)
+        assert listing.digest(older.read_bytes()) != record["hash"]
+        for relpath, text in _TREE_FILES.items():
+            (root / relpath).write_text(text)
+        walked = _walk_rows(runner)
+
+    assert walked == [_hit(name) for name in names]
 
 
 def test_walk_a_remote_producer_whose_listing_cannot_be_read_leaves_the_template_unexpanded(
