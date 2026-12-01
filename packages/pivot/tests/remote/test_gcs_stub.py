@@ -22,7 +22,6 @@ import os
 import pathlib
 import socket
 import struct
-import threading
 import traceback
 import tracemalloc
 import types
@@ -40,7 +39,7 @@ from pivot.remote import gcs, protocol, sync
 from pivot.storage import cache, restore, state
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from pytest_mock import MockerFixture
 
@@ -898,41 +897,20 @@ async def test_a_connection_reset_fails_one_download_and_makes_a_row_read_unreac
     )
 
 
-@contextlib.contextmanager
-def _resetting_server() -> Iterator[str]:
-    """A local server that takes each request and resets its connection with no answer (closed
-    with SO_LINGER 0, a TCP RST), as a proxy whose upstream went away does. Yields its URL."""
-    server = socket.socket()
-    server.bind(("127.0.0.1", 0))
-    server.listen(64)
-    server.settimeout(0.2)
-    stop = threading.Event()
-
-    def reset_each() -> None:
-        while not stop.is_set():
-            try:
-                connection, _ = server.accept()
-            except TimeoutError:
-                continue
-            with connection, contextlib.suppress(OSError):
-                connection.settimeout(5)
-                request = b""
-                while b"\r\n\r\n" not in request and (part := connection.recv(65536)):
-                    request += part
-                connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-
-    thread = threading.Thread(target=reset_each, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.getsockname()[1]}"
-    finally:
-        stop.set()
-        thread.join()
-        server.close()
+async def _reset(request: web.Request) -> web.StreamResponse:
+    """Take the request and reset its connection with no answer (closed with SO_LINGER 0, a TCP
+    RST), as a proxy whose upstream went away does."""
+    assert request.transport is not None
+    request.transport.get_extra_info("socket").setsockopt(
+        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+    )
+    request.transport.close()
+    # aiohttp writes this answer to the closed transport and drops the ConnectionError it raises
+    return web.StreamResponse()
 
 
 async def test_a_reset_before_any_answer_fails_one_download_and_makes_a_row_read_unreachable(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+    google: _Google, tmp_path: pathlib.Path
 ) -> None:
     """The server takes each read's request and resets the connection with no answer, which
     aiohttp raises as ``ClientOSError``, no OS ``ConnectionError``. An object download is that
@@ -940,13 +918,12 @@ async def test_a_reset_before_any_answer_fails_one_download_and_makes_a_row_read
     could not be reached. A row read, the bytes alone or with their generation, raises
     ``RemoteUnreachableError``, as on S3, whose client reports such a reset as a
     ``ConnectionError``, so a run reads no more rows from a remote that resets them."""
-    mocker.patch.object(config, "get_remote_retries", return_value=0)
-    with _resetting_server() as url:
-        monkeypatch.setenv("STORAGE_EMULATOR_HOST", url)
+    google.routes["metadata"] = _reset
+    google.routes["media"] = _reset
 
-        await _one_download_fails_and_each_row_read_is_unreachable(
-            gcs.GCSRemote(f"gs://{_BUCKET}/p"), tmp_path, "ClientOSError"
-        )
+    await _one_download_fails_and_each_row_read_is_unreachable(
+        gcs.GCSRemote(f"gs://{_BUCKET}/p"), tmp_path, "ClientOSError"
+    )
 
 
 async def _hung(request: web.Request) -> web.StreamResponse:

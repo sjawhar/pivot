@@ -106,7 +106,7 @@ def _unreachable(
     why: str, action: Literal["read", "write"], location: str
 ) -> exceptions.RemoteUnreachableError:
     """The error of a run-cache row request to ``action`` ``location`` that S3 cannot be reached
-    for, worded by ``why``: a run reads no more rows from the remote."""
+    for, worded by ``why``; on a read, a run reads no more rows from the remote."""
     return exceptions.RemoteUnreachableError(
         f"Cannot reach S3 to {action} {location}: {why}. Check network connectivity."
     )
@@ -124,7 +124,7 @@ def _row_error(
     failure with S3's answer. Among those, none a ``ConnectionError``: a connection S3 closed
     with no answer (``ConnectionClosedError``), one that broke under the body
     (``ResponseStreamingError``), and a write that timed out (``ReadTimeoutError``: S3 may have
-    stored it; a row read's is unreachable, by ``S3Remote.get_run_cache_entry``'s own arm).
+    stored it).
     """
     from botocore import exceptions as botocore_exc
 
@@ -147,16 +147,13 @@ def _row_stream_error(
 ) -> exceptions.RemoteConnectionError:
     """The error of a run-cache row read whose failure botocore does not wrap: an aiohttp error
     of the body stream (a payload that broke off), an OS error or a timeout.
-    ``RemoteUnreachableError`` for an aiohttp ``ClientConnectionError`` or an OS
-    ``ConnectionError``, and for a read of the body that waited past ``STREAM_READ_TIMEOUT`` (a
-    ``TimeoutError``, which is not sent again); this read's error otherwise."""
-    import aiohttp
-
-    if isinstance(e, (aiohttp.ClientConnectionError, ConnectionError, TimeoutError)):
-        # A stalled body's per-chunk asyncio.wait_for ends in a bare TimeoutError, with no text
-        stalled = type(e) is TimeoutError
-        why = f"S3 sent no bytes of it for {STREAM_READ_TIMEOUT} s" if stalled else str(e)
-        return _unreachable(why, "read", location)
+    ``RemoteUnreachableError`` for a body read that waited past ``STREAM_READ_TIMEOUT`` (the
+    per-chunk ``wait_for``'s bare ``TimeoutError``); this read's error otherwise."""
+    # aiobotocore raises a body read's aiohttp ClientConnectionError as ResponseStreamingError
+    # and its timeout as AioReadTimeoutError, so neither comes here (the source of aiobotocore
+    # 2.25.1's StreamingBody.read, printed with inspect.getsource)
+    if isinstance(e, TimeoutError):
+        return _unreachable(f"S3 sent no bytes of it for {STREAM_READ_TIMEOUT} s", "read", location)
     return exceptions.RemoteConnectionError(f"S3 read error for {location}: {e}")
 
 
