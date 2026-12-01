@@ -2136,3 +2136,29 @@ def test_a_best_effort_save_skips_a_state_directory_holding_a_nul_byte(
     state.save_file_hashes(state_dir, [(data, data.stat(), "0123456789abcdef")], create=True)
 
     assert saved is False
+
+
+def test_a_record_that_already_names_the_stage_opens_no_write(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``state.record_instance_of`` reads first and opens a write transaction only for a record
+    that names another stage: a committed skip of an instance whose record agrees writes
+    nothing. The control, a record naming another stage, shows the counter sees a write."""
+    with state.StateDB(tmp_path) as db:
+        db.put_raw(b"nocommit:p/use@a", json.dumps({**_RAN, "instance_of": "p/use"}).encode())
+        db.put_raw(b"nocommit:p/use@b", json.dumps({**_RAN, "instance_of": "p/old"}).encode())
+    opened = list[str]()
+    real = state.StateDB._write_transaction
+
+    def counting(self: state.StateDB, *args: object, **kwargs: object) -> object:
+        opened.append("write")
+        return real(self, *args, **kwargs)  # pyright: ignore[reportArgumentType] - forwarded as given
+
+    monkeypatch.setattr(state.StateDB, "_write_transaction", counting)
+
+    state.record_instance_of(tmp_path, "p/use@a", "p/use")
+    agreeing = len(opened)
+    state.record_instance_of(tmp_path, "p/use@b", "p/use")
+
+    assert agreeing == 0, opened
+    assert len(opened) == 1, opened

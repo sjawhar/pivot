@@ -898,7 +898,7 @@ def find_orphaned_lock_files(
         try:
             lock_data = lock.StageLock(instance, stages_dir).read(warn_old_format=False)
         except OSError:
-            continue
+            lock_data = None
         if (
             lock_data is None
             or "instance_of" not in lock_data

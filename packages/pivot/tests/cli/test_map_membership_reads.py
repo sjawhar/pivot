@@ -225,10 +225,11 @@ def _plain(count: int) -> str:
 def test_a_skip_takes_no_thread_hop_for_membership(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A warm run of plain stages, and one of a mapped stage's instances, hand no call of
-    `worker.record_membership` to a thread of its own: the write runs inside the thread call
-    that decided the skip, so membership adds no hop to any skipped stage. The counter's
-    control: the warm runs do hop, so a count of 0 is not a blind counter."""
+    """A warm run of plain stages, and one of a mapped stage's instances, makes exactly the
+    thread hops the skips themselves need (`anyio.to_thread.run_sync` calls, counted whatever
+    they carry): the membership write runs inside the thread call that decided the skip, so it
+    adds no hop to any skipped stage, directly or through a wrapper. None of the hops carries
+    `worker.record_membership`."""
     hops = dict[str, tuple[int, int]]()
     for name, source, raw, stages in (
         ("plain-2", _plain(2), {"seed.txt": "seed"}, 2),
@@ -243,5 +244,10 @@ def test_a_skip_takes_no_thread_hop_for_membership(
             assert built.exit_code == 0, built.output
             hops[name] = _skipped_run_hops(runner, monkeypatch, stages=stages)
 
-    assert all(total > 0 for total, _ in hops.values()), hops
+    assert {name: total for name, (total, _) in hops.items()} == _WARM_RUN_HOPS, hops
     assert {name: membership for name, (_, membership) in hops.items()} == dict.fromkeys(hops, 0)
+
+
+_WARM_RUN_HOPS = {"plain-2": 17, "plain-8": 65, "mapped-2": 24, "mapped-8": 60}
+"""Thread hops of these warm runs: one more per skipped stage is what a membership write handed
+to a thread of its own costs (19, 73, 27 and 69)."""

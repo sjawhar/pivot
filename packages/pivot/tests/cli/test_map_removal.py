@@ -1910,3 +1910,40 @@ def test_an_instance_goes_once_the_record_in_the_other_state_directory_agrees(
     assert "removed p/pack@b, whose key left the plan" in ran, ran
     assert not (root / "data" / "p" / "pack@b.yaml").exists()
     assert _record_instance_of(root, "p/pack@b") == "no record"
+
+
+def test_commands_that_commit_nothing_leave_a_disagreeing_membership_alone(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Variant `p/pack@b` is registered beside the unmapped `p/pack`, so it is no instance, but
+    its lock and its `nocommit:` record still name `p/pack`. `pivot status`, `pivot verify`,
+    `pivot repro --explain`, `pivot repro --dry-run` and `pivot repro --no-commit` commit
+    nothing, so each leaves the lock's bytes and the record's as they were. The control: the
+    committed run that follows skips the variant and clears `instance_of` from both."""
+    mapped = _ONE_FILE_OR_ALL.replace("CALLS", "pack(pipeline.map(planned))")
+    root, home = _project(tmp_path, mapped)
+    beside = 'pack(planned)\n    with pipeline.variant("b"):\n        pack(planned["b.yaml"])'
+    (root / "pipeline.py").write_text(_ONE_FILE_OR_ALL.replace("CALLS", beside))
+    _rewrite_no_commit_record(root / ".pivot", "p/pack@b", {"instance_of": "p/pack"})
+    lock_path = root / ".pivot" / "stages" / "p" / "pack@b.lock"
+    assert "instance_of: p/pack\n" in lock_path.read_text()
+
+    def recorded() -> tuple[bytes, bytes | None]:
+        with state.StateDB(root / ".pivot", readonly=True) as state_db:
+            return lock_path.read_bytes(), state_db.get_raw(b"nocommit:p/pack@b")
+
+    before = recorded()
+    for command in (
+        ("status",),
+        ("verify",),
+        ("repro", "--explain"),
+        ("repro", "--dry-run"),
+        ("repro", "--no-commit", "p/pack@b"),
+    ):
+        helpers.run_pivot(root, home, *command)
+        assert recorded() == before, command
+
+    _ok(helpers.run_pivot(root, home, "repro", "p/pack@b"))
+
+    assert "instance_of" not in lock_path.read_text()
+    assert _record_instance_of(root, "p/pack@b") in (None, "no record")
