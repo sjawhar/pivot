@@ -403,6 +403,10 @@ def _restore_named(
     state directory is the stage's own directory for a stage target, otherwise the configured
     directory from ``config.locate_state_dir()``.
     """
+    # The unit writes the naming lock and the project register into the cache, so `get` is a
+    # writer here: the getter warns, once per command, about a cache in the project that has no
+    # ignore file (Pivot writes that file only into a cache root it creates).
+    config.get_cache_dir()
     with naming.naming_unit(cache_dir, project=(project.get_project_root(), state_dir)):
         return _replace_checked(
             dest_path,
@@ -517,7 +521,7 @@ def _restore_from_sources(
 
     # Ensure parent directory exists before any restore strategy
     try:
-        state_dir_mod.make_dirs(dest_path.parent)
+        config.make_dirs(dest_path.parent)
     except OSError as e:
         return RestoreResult(
             status=RestoreStatus.ERROR,
@@ -617,11 +621,10 @@ def _restore_from_sources(
             for _attempt in range(2):
                 if missing_hashes:
                     source = "remote"
-                    # The one write `get` makes into the cache: the creating getter prepares the
-                    # cache directory, and a custom `cache.dir` inside the state directory, each
-                    # with its ignore file, before any object is downloaded into it.
-                    config.get_cache_dir()
                     remote = remote or remote_factory()
+                    # A download writes into the cache before the naming unit's own warning
+                    # (`_restore_named`), and may fail partway: warn first, as a writer does.
+                    config.get_cache_dir()
                     _download(remote, files_dir, missing_hashes)
                 success = _restore_named(
                     dest_path,
@@ -816,6 +819,15 @@ def restore_targets_from_revision(
 
     restores = _restore_targets(
         proj_root, target_infos, output_path, stage_targets, cache_dir / "files"
+    )
+    # Every destination, `-o` or a target's own path: one inside a cache in the project would be
+    # hidden with it, and creating it would create the cache root around it.
+    config.refuse_workspace_paths_in_cache(
+        (
+            ("the pivot get destination", target["replacement"]["path"])
+            for target in restores.values()
+        ),
+        proj_root,
     )
     # Only --force replaces an existing path; check every one before any is replaced. Each is
     # checked again just before it is replaced (`restore_file`).

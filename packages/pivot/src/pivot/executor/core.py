@@ -732,8 +732,9 @@ def _run_inner(
     else:
         # Refuse what discovery refuses: a pipeline (or an included one) with a `root=` other
         # than the project root keeps its stages' locks outside the project's state directory,
-        # where no `pivot gc` reads them. One loaded before `core.state_dir` moved, the engine
-        # refuses at the start of its run (`Engine._orchestrate_execution`).
+        # where no `pivot gc` reads them. The engine refuses the rest at the start of its run
+        # (`Engine._orchestrate_execution`): one loaded before `core.state_dir` moved, and one
+        # whose workspace paths a cache in the project would hide (`discovery.refuse_cache_overlaps`).
         discovery.require_project_roots(pipeline, project_root)
 
     # Run async execution

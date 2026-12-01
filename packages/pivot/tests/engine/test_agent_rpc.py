@@ -17,7 +17,7 @@ import anyio
 import anyio.to_thread
 import pytest
 
-from pivot import compose, executor, loaders
+from pivot import compose, config, executor, loaders
 from pivot.compose import Pipeline
 from pivot.engine import sources
 from pivot.engine.agent_rpc import (
@@ -2647,6 +2647,80 @@ async def test_handler_diff_output_passes_the_change_type_its_hashes_name(
     )
 
     assert captured_kwargs.get("change_type") == change_type, captured_kwargs
+
+
+@pytest.mark.anyio
+async def test_handler_diff_output_reads_the_format_from_the_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request names a path and no loader, so the format comes from the path's extension: the
+    same JSONL lines are compared under a .jsonl path and refused under a plain JSONL .dat path."""
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setattr(config, "locate_cache_dir", lambda: cache_dir)
+    source = tmp_path / "lines.jsonl"
+    loaders.JSONL().save([{"rows": 3, "ok": True}], source)
+    file_hash, _ = cache.hash_file(source)
+    cached = cache.get_cache_path(cache_dir / "files", file_hash)
+    cached.parent.mkdir(parents=True)
+    shutil.copyfile(source, cached)
+    handler = AgentRpcHandler(engine=MagicMock())
+
+    result = cast(
+        "DataDiffResult",
+        await handler.handle_query(
+            "diff_output", {"path": "data/p/lines.jsonl", "old_hash": None, "new_hash": file_hash}
+        ),
+    )
+    with pytest.raises(ValueError, match=r"Unsupported data format: \.dat"):
+        await handler.handle_query(
+            "diff_output", {"path": "data/p/lines.dat", "old_hash": None, "new_hash": file_hash}
+        )
+
+    assert (result["change_type"], result["new_rows"], result["new_cols"]) == (
+        ChangeType.ADDED,
+        1,
+        ["rows", "ok"],
+    ), result
+
+
+@pytest.mark.anyio
+async def test_rpc_diff_output_replies_with_an_error_for_a_file_it_cannot_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A diff of a file whose format the path does not name gets an error reply that names
+    the format, and the connection stays open, instead of the connection being dropped."""
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setattr(config, "locate_cache_dir", lambda: cache_dir)
+    source = tmp_path / "lines.dat"
+    loaders.JSONL().save([{"rows": 3}], source)
+    file_hash, _ = cache.hash_file(source)
+    cached = cache.get_cache_path(cache_dir / "files", file_hash)
+    cached.parent.mkdir(parents=True)
+    shutil.copyfile(source, cached)
+    socket_path = tmp_path / "agent.sock"
+    request = {
+        "jsonrpc": "2.0",
+        "method": "diff_output",
+        "params": {"path": "data/p/lines.dat", "old_hash": None, "new_hash": file_hash},
+        "id": 1,
+    }
+
+    reply = b""
+    async with Engine(pipeline=Pipeline("test", root=tmp_path)) as engine:
+        rpc = AgentRpcSource(socket_path=socket_path, handler=AgentRpcHandler(engine=engine))
+        send, _ = anyio.create_memory_object_stream[InputEvent](10)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(rpc.run, send)
+            await helpers.wait_for_socket(socket_path)
+            async with await anyio.connect_unix(str(socket_path)) as conn:
+                await conn.send(json.dumps(request).encode() + b"\n")
+                while not reply.endswith(b"\n"):
+                    reply += await conn.receive(65536)
+            tg.cancel_scope.cancel()
+
+    error = json.loads(reply)["error"]
+    assert error["code"] == -32602, error
+    assert "Unsupported data format: .dat" in error["message"], error
 
 
 def test_encode_wire_writes_numpy_scalars_as_python_values() -> None:

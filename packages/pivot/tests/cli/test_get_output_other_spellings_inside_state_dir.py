@@ -2,7 +2,7 @@
 however `<dest>` names a path inside it.
 
 One destination gets one answer: the creator decides on the path the kernel will open
-(`state_dir.make_dirs`), not on the spelling the user typed, because the configured value it
+(`config.make_dirs`), not on the spelling the user typed, because the configured value it
 compares with is resolved the same way (`state_dir.resolve_state_dir_value`). So a `..`
 segment, a relative path from a subdirectory of the project, and an absolute path through a
 symbolic link to the project all name the state directory that `-o altstate/copied.txt` names,

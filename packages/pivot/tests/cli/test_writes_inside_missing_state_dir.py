@@ -4,7 +4,7 @@ make that directory with its `.gitignore`.
 Each of these commands creates the parent of a path the user named, before any state-aware
 creator runs. A plain `mkdir` there would leave the state directory without its ignore file
 for good: every later creator finds the directory already there and writes none, so git sees
-the state database, the locks and the cache. So each goes through `state_dir.make_dirs`, as
+the state database, the locks and the cache. So each goes through `config.make_dirs`, as
 the parent of a `get -o` destination does (`test_get_output_inside_state_dir.py`).
 """
 

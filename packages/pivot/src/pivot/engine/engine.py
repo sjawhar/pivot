@@ -1760,17 +1760,23 @@ class Engine:
         # it names, changed would write locks naming objects no collection keeps. A watch or
         # serve session reloads when `.pivot/config.yaml` changes (`_reload_and_rerun`); a move
         # no edit announced (a re-pointed link) makes it refuse every run until a reload (L3w).
-        # Any other run raises.
+        # Any other run raises. Every run also refuses a pipeline whose workspace paths a cache in
+        # the project would hide (`discovery.refuse_cache_overlaps`): a pipeline a library caller
+        # built reaches the engine without discovery, which checks the pipelines it loads.
         if self._watches_filesystem():
             try:
                 discovery.require_current_state_dirs(
                     self._require_pipeline(), remedy=_RELOAD_THE_SESSION
+                )
+                discovery.refuse_cache_overlaps(
+                    self._require_pipeline(), project.get_project_root()
                 )
             except pivot_exceptions.PipelineConfigError as exc:
                 await self._invalidate_pipeline([str(exc)])
                 return {}
         else:
             discovery.require_current_state_dirs(self._require_pipeline())
+            discovery.refuse_cache_overlaps(self._require_pipeline(), project.get_project_root())
 
         # Record start time for run history
         started_at = datetime.datetime.now(datetime.UTC).isoformat()

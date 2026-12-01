@@ -8,7 +8,6 @@ import pathlib
 from typing import TYPE_CHECKING, TypedDict
 
 from pivot import config, project, registry, types
-from pivot import state_dir as state_dir_mod
 from pivot.show import common
 from pivot.storage import cache, state
 from pivot.types import ChangeType, OutputFormat
@@ -195,7 +194,7 @@ def render_plots_html(
     output_path: pathlib.Path,
 ) -> pathlib.Path:
     """Generate simple HTML image gallery."""
-    state_dir_mod.make_dirs(output_path.parent)
+    config.make_dirs(output_path.parent)
     proj_root = project.get_project_root()
 
     plot_divs = list[str]()
