@@ -723,10 +723,8 @@ def _placed_code_files(
                 f"{subject} is outside the project root '{root}'. A stage's fingerprint records "
                 + "each of its code files by the path it has in the project, so one outside the "
                 + "project would tie the stage's run cache to this machine. Move the file into "
-                + "the project. For an installed library, remove @no_fingerprint: Pivot then "
-                + "records an editable install as your own code, and any other installed library "
-                + "by name, one installed from git, a local directory or a local archive also "
-                + "by its installed files."
+                + "the project. For an installed library, remove @no_fingerprint; what Pivot then "
+                + 'records for it is in "What Triggers a Re-Run" in docs/concepts/fingerprinting.md.'
             )
         else:
             files.append(CodeFile(key=str(relative), spelled=spelled, declared=declared))

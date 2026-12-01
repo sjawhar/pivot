@@ -220,10 +220,9 @@ def test_a_code_deps_entry_outside_the_project_root_is_refused(
     assert "../shared/helper.py" in message, message
     assert f"is outside the project root '{tmp_path / 'project'}'" in message, message
     assert (
-        "Move the file into the project. For an installed library, remove @no_fingerprint: Pivot"
-        " then records an editable install as your own code, and any other installed library by"
-        " name, one installed from git, a local directory or a local archive also by its"
-        " installed files."
+        "Move the file into the project. For an installed library, remove @no_fingerprint;"
+        ' what Pivot then records for it is in "What Triggers a Re-Run" in'
+        " docs/concepts/fingerprinting.md."
     ) in " ".join(message.split()), message
 
 
