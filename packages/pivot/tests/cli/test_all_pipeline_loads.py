@@ -59,13 +59,20 @@ def test_all_processes_the_valid_pipeline_but_fails_when_others_cannot_load(
     assert result.exit_code == 1, result.output
 
 
+@pytest.mark.parametrize(
+    "non_pivot_code",
+    [
+        pytest.param("another_tools_config = 3\n", id="no-pipeline"),
+        pytest.param("pipeline = 3\n", id="not-a-pivot-pipeline"),
+    ],
+)
 def test_all_keeps_success_with_a_file_that_declares_no_pivot_pipeline(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, non_pivot_code: str
 ) -> None:
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / "pipeline.py").write_text(_GOOD_PIPELINE)
         (cwd / "other").mkdir()
-        (cwd / "other" / "pipeline.py").write_text("another_tools_config = 3\n")
+        (cwd / "other" / "pipeline.py").write_text(non_pivot_code)
         result = runner.invoke(cli.cli, ["list", "--all", "--json"])
 
     assert result.exit_code == 0, result.output
