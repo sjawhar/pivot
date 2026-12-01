@@ -619,10 +619,13 @@ records each of them by the path it has in the project, never an absolute
 one, so a copy of the project at another path keeps the same key and a shared
 run cache serves both. An entry outside the project root, `../shared/lib.py`
 or an absolute path elsewhere, is refused when the pipeline is composed, so
-`pivot list` refuses it too; move the file into the project, or, for an
-installed library, drop `@no_fingerprint` so Pivot records the library by its
-distribution. An entry inside the project may be spelled absolutely, and one
-spelled through a link inside the project (`linked/helper.py`) is recorded as
+`pivot list` refuses it too. Move the file into the project. For an installed
+library, remove `@no_fingerprint`: Pivot then records the library by name, as
+it records every installed library, and one installed from git, a local
+directory or a local archive also by its installed files (see
+[What Triggers a Re-Run](#what-triggers-a-re-run)). An entry inside the
+project may be spelled absolutely, and one spelled through a link inside the
+project (`linked/helper.py`) is recorded as
 it is spelled and read where the link leads. A `..` in an entry is resolved as
 the system resolves it, through any link before it: `sub/../inside.py` is
 recorded as `inside.py`, and `linked/../helper.py`, where `linked` leads
