@@ -1422,6 +1422,8 @@ class StageLock:
 
         _write_serialized(self.path, serialized)
         written.append(self.path)
+        if "@" in self.stage_name and "instance_of" not in data:
+            self._clear_other_instance_of()
         return written
 
     def record_instance_of(self, data: LockData, instance_of: str | None) -> None:
@@ -1436,16 +1438,35 @@ class StageLock:
         ``data`` under, and writes the same membership into the stage's `nocommit:` records
         (``worker.record_membership``).
 
-        Only the lock file is written, every other field as read. A lock in an older
-        format is left for the stage's next run. In the other stages directory, a skip
-        only clears the field: otherwise finishing or reversing the move could make
-        the stale membership eligible for removal again.
+        Only membership changes. A lock in an older format waits for a full write.
+        A non-instance clears membership in both layouts: restoring the previous
+        layout must not make the variant's files eligible for instance cleanup.
+        A skip never adds membership in the other layout.
         A write that fails is logged, and the stage stays skipped."""
+        if instance_of is None and not self.read_elsewhere:
+            self._clear_other_instance_of()
         recorded = data["instance_of"] if "instance_of" in data else None
         if recorded == instance_of or "older_format" in data:
             return
         if self.read_elsewhere and instance_of is not None:
             return
+        self._write_instance_of(self._read_path, _convert_to_storage_format(data), instance_of)
+
+    def _clear_other_instance_of(self) -> None:
+        other = state_dir_mod.other_stages_dir_for(self.stages_dir)
+        if other is None:
+            return
+        path = other / f"{self.stage_name}{_LOCK_SUFFIX}"
+        identity = _lock_identity(path)
+        if identity is None:
+            return
+        committed = _LockFile(path, identity).committed()
+        if committed is not None and "instance_of" in committed.data:
+            self._write_instance_of(path, committed.data, None)
+
+    def _write_instance_of(
+        self, path: pathlib.Path, data: StorageLockData, instance_of: str | None
+    ) -> None:
         updated = data.copy()
         if instance_of is None:
             del updated["instance_of"]
@@ -1453,15 +1474,15 @@ class StageLock:
             updated["instance_of"] = instance_of
         try:
             serialized = yaml.dump(
-                _to_document(_convert_to_storage_format(updated)),
+                _to_document(updated),
                 Dumper=yaml_config.Dumper,
                 sort_keys=False,
             )
-            _write_serialized(self._read_path, serialized)
+            _write_serialized(path, serialized)
         except (OSError, yaml.YAMLError) as e:
             logger.warning(
                 "Could not record in %s that '%s' is an instance of %s: %s",
-                self._read_path,
+                path,
                 self.stage_name,
                 "no mapped stage" if instance_of is None else f"'{instance_of}'",
                 e,

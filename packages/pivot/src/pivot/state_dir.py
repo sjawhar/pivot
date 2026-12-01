@@ -507,10 +507,10 @@ def other_state_dir_for(state_dir: pathlib.Path) -> pathlib.Path | None:
     """The project's other state directory, where state it recorded earlier can still be.
 
     One resolver answers "where does this project's recorded state live for reading", in both
-    directions. A reader that misses an entry under ``state_dir`` looks there. A writer writes
-    there only to keep a record it read consistent: a committed skip aligns the `instance_of`
-    of a `nocommit:` record it finds there (``storage.state.record_instance_of``), and a
-    removal clears such a record with the instance; no lock is ever written there.
+    directions. A reader that misses an entry under ``state_dir`` looks there.
+    Writers may update or remove an existing ``nocommit:`` record there. A
+    committed variant can clear stale instance membership from its lock there
+    (``storage.lock.StageLock``), but no run creates a new lock there.
     ``.pivot`` for the configured directory: Pivot 0.5.2 kept its state there, and so
     does a run made before ``core.state_dir`` was set or while it cannot be used. The
     configured path for ``.pivot``, when the record fell back to ``.pivot`` because that path

@@ -217,6 +217,7 @@ def test_an_instance_goes_once_the_record_in_the_other_state_directory_agrees(
     assert map_removal_project.record_instance_of(root, "p/pack@b") == "no record"
 
 
+@pytest.mark.parametrize("variant_status", ["cached", "ran"])
 @pytest.mark.parametrize("ending", ["finish", "revert"])
 @pytest.mark.parametrize(
     ("replacement", "after", "plan"),
@@ -241,6 +242,7 @@ def test_a_deleted_variant_keeps_its_files_once_the_state_directory_move_ends(
     after: str,
     plan: Mapping[str, int] | None,
     ending: str,
+    variant_status: str,
 ) -> None:
     """An instance's old lock must not turn a deleted variant into an instance
     again when the user finishes or reverses the state directory move."""
@@ -251,14 +253,20 @@ def test_a_deleted_variant_keeps_its_files_once_the_state_directory_move_ends(
     map_removal_project.ok(
         helpers.run_pivot(root, home, "config", "set", "core.state_dir", ".state")
     )
+    if variant_status == "ran":
+        replacement = replacement.replace('planned["b.yaml"]', "entries").replace(
+            'planned[f"{key}.yaml"]', "entries"
+        )
     (root / "pipeline.py").write_text(
         map_removal_project.ONE_FILE_OR_ALL.replace("CALLS", replacement)
     )
     variants = map_removal_project.completed(
         map_removal_project.events(helpers.run_pivot(root, home, "repro", "--json"))
     )
-    assert variants["p/pack@b"][0] == "cached", variants
-    lock_bytes = (old_stages / "p" / "pack@b.lock").read_bytes()
+    assert variants["p/pack@b"][0] == variant_status, variants
+    old_lock = old_stages / "p" / "pack@b.lock"
+    new_lock = new_stages / "p" / "pack@b.lock"
+    lock_bytes = (new_lock if ending == "finish" and new_lock.exists() else old_lock).read_bytes()
     output_bytes = (root / "data" / "p" / "pack@b.yaml").read_bytes()
     (root / "pipeline.py").write_text(map_removal_project.ONE_FILE_OR_ALL.replace("CALLS", after))
     if plan is not None:

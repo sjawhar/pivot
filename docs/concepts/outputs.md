@@ -491,8 +491,8 @@ key's chain only, and a new file runs the producer and the new chain only.
   stage it skips. While a `core.state_dir` move leaves a lock in the project's
   other state directory, Pivot keeps the files that lock names. `pivot status`
   reports the old directory rather than counting those files as removed stages.
-  A committed skip for a replacement variant clears stale `instance_of` in the
-  old lock so that finishing or reversing the move does not remove the variant's
+  A committed replacement variant clears stale `instance_of` in the old lock
+  whether it ran or skipped. Finishing or reversing the move then keeps the variant's
   files. A Pivot that does not know the field refuses such a lock in `pivot gc`,
   so upgrade the machines of a project together.
 - **Keys that leave the plan.** A run that expands a mapped stage removes each
