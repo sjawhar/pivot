@@ -345,6 +345,33 @@ def digest(file: str) -> str | None:
     return None if loaded is None else loaded.digest
 
 
+def snapshot_files(module_names: Iterable[str]) -> frozenset[tuple[str, str]]:
+    """Keep the trusted source identities of one pipeline's import session."""
+    return frozenset(
+        (record.filename, record.digest)
+        for name in module_names
+        if (record := _by_module.get(name)) is not None and record.digest is not None
+    )
+
+
+def changed_files(snapshot: frozenset[tuple[str, str]]) -> list[str]:
+    """Find files whose current fingerprint source differs from a loaded pipeline's."""
+    changed = set[str]()
+    for filename, original_digest in snapshot:
+        current_digest = digest(filename)
+        if current_digest is None:
+            current_digest = digest(os.path.realpath(filename))
+            if current_digest is None:
+                try:
+                    with open(filename, "rb") as source:
+                        current_digest = _hash(source.read())
+                except OSError:
+                    pass
+        if current_digest != original_digest:
+            changed.add(filename)
+    return sorted(changed)
+
+
 def digests() -> dict[str, str]:
     """Every recorded user module by name: its resolved path and digest, the digest empty for an
     unreadable module, followed by the reason Pivot recorded for an unreadable one."""

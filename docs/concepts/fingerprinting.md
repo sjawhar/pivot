@@ -519,6 +519,12 @@ now in a new pivot process records the same fingerprint without it. Over a lock
 of the code now on other inputs, with no mark anywhere, the commit records no
 mark: no run saw the code now on the inputs now.
 
+A library caller might keep an old pipeline object while loading the project
+again. If that later load changes a source record used by the original
+pipeline, Pivot refuses to run the old object before it writes outputs or
+locks. Use the object returned by the latest load. Loading the same source
+again does not invalidate the earlier pipeline.
+
 ### Same Module in the Worker
 
 A worker imports a module your stage refers to by name (a helper module outside

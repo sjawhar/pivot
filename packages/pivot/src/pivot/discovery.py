@@ -763,6 +763,21 @@ def require_current_state_dirs(pipeline: PipelineLike, remedy: str = _RELOAD_THE
             )
 
 
+def require_current_source_files(
+    pipeline: PipelineLike, remedy: str = _RELOAD_THE_PIPELINE
+) -> None:
+    """Do not certify old loaded code with source records from a later import session."""
+    from pivot.compose import Pipeline
+
+    if isinstance(pipeline, Pipeline) and (
+        changed := loaded_source.changed_files(pipeline.source_files)
+    ):
+        raise exceptions.PipelineConfigError(
+            f"Pipeline '{pipeline.name}' holds code from an older load of {', '.join(changed)}. "
+            + f"Running it would record a fingerprint of different code. {remedy}"
+        )
+
+
 def find_config_in_dir(directory: pathlib.Path) -> pathlib.Path | None:
     """Find the pipeline config file in a directory.
 
@@ -934,6 +949,12 @@ def _load_pipeline_from_module(
                 raise NotPivotPipelineError(
                     f"{path} defines 'pipeline' but it doesn't satisfy the Pipeline interface "
                     + f"(got {type(pipeline_obj).__name__})"
+                )
+            from pivot.compose import Pipeline
+
+            if isinstance(pipeline_obj, Pipeline):
+                pipeline_obj.remember_source_files(
+                    loaded_source.snapshot_files(session.owned_modules)
                 )
             return pipeline_obj
 

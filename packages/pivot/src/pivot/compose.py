@@ -599,6 +599,7 @@ class Pipeline:
     _resolved_state_dirs: dict[pathlib.Path, state_dir_mod.StateDirResolution]
     # The resolutions the included pipelines brought, with the name of the first to bring each.
     _included_state_dirs: dict[pathlib.Path, tuple[str, state_dir_mod.StateDirResolution]]
+    _source_files: frozenset[tuple[str, str]]
 
     def __init__(self, name: str, *, root: pathlib.Path | None = None) -> None:
         reason = lock.stage_name_error(name)
@@ -619,6 +620,7 @@ class Pipeline:
         self._constructing = False
         self._loaded_pipelines = {name}
         self._resolved_state_dirs = dict[pathlib.Path, state_dir_mod.StateDirResolution]()
+        self._source_files = frozenset()
         self._included_state_dirs = dict[
             pathlib.Path, tuple[str, state_dir_mod.StateDirResolution]
         ]()
@@ -627,6 +629,14 @@ class Pipeline:
             self._root = root.resolve()
         else:
             self._root = project.get_project_root()
+
+    def remember_source_files(self, sources: frozenset[tuple[str, str]]) -> None:
+        """Retain source identities for code this pipeline owns or includes."""
+        self._source_files |= sources
+
+    @property
+    def source_files(self) -> frozenset[tuple[str, str]]:
+        return self._source_files
 
     @property
     def name(self) -> str:
@@ -784,6 +794,8 @@ class Pipeline:
                 self._registry,
             ) = kept
             raise
+        if isinstance(other, Pipeline):
+            self.remember_source_files(other.source_files)
 
     def _include(self, other: registry.PipelineLike) -> None:
         """``include``'s checks and changes, on the copies it made."""

@@ -1693,6 +1693,9 @@ class Engine:
                 discovery.require_current_state_dirs(
                     self._require_pipeline(), remedy=_RELOAD_THE_SESSION
                 )
+                discovery.require_current_source_files(
+                    self._require_pipeline(), remedy=_RELOAD_THE_SESSION
+                )
                 discovery.refuse_cache_overlaps(
                     self._require_pipeline(), project.get_project_root()
                 )
@@ -1701,6 +1704,7 @@ class Engine:
                 return {}
         else:
             discovery.require_current_state_dirs(self._require_pipeline())
+            discovery.require_current_source_files(self._require_pipeline())
             discovery.refuse_cache_overlaps(self._require_pipeline(), project.get_project_root())
 
         # Record start time for run history
