@@ -21,6 +21,8 @@ import logging
 import os
 import pathlib
 import socket
+import struct
+import threading
 import traceback
 import tracemalloc
 import types
@@ -38,7 +40,7 @@ from pivot.remote import gcs, protocol, sync
 from pivot.storage import cache, restore, state
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 
     from pytest_mock import MockerFixture
 
@@ -845,6 +847,36 @@ async def test_download_whose_body_keeps_breaking_off_fails_only_that_object(
     assert error.startswith(f"GCS read error for gs://{_BUCKET}/p/files/ab/cdef1234567890: "), error
 
 
+async def _one_download_fails_and_each_row_read_is_unreachable(
+    remote: gcs.GCSRemote, tmp_path: pathlib.Path, cause: str
+) -> None:
+    """Download one object from ``remote``, then read one row's bytes, alone and with their
+    generation, where every read fails with the client exception whose class is named ``cause``:
+    the download is that object's failed transfer, not an unreachable remote, and each row read
+    raises ``RemoteUnreachableError``, each naming ``cause`` alone."""
+    results = await remote.download_batch([(_HASH, tmp_path / "dest")], readonly=True)
+    with pytest.raises(exceptions.RemoteError) as body_read:
+        await remote.get_run_cache_body("train", _RUN_KEY)
+    with pytest.raises(exceptions.RemoteError) as versioned_read:
+        await remote.get_run_cache_entry("train", _RUN_KEY)
+
+    object_location = f"gs://{_BUCKET}/p/files/ab/cdef1234567890"
+    assert results == [
+        {
+            "hash": _HASH,
+            "success": False,
+            "error": f"GCS read error for {object_location}: {cause}",
+        }
+    ]
+    unreachable = (
+        f"Cannot reach Google Cloud Storage to read {_ROW_LOCATION}: {cause}. "
+        + "Check network connectivity."
+    )
+    for read in (body_read.value, versioned_read.value):
+        assert type(read) is exceptions.RemoteUnreachableError
+        assert str(read) == unreachable
+
+
 async def test_a_connection_reset_fails_one_download_and_makes_a_row_read_unreachable(
     google: _Google, tmp_path: pathlib.Path, mocker: MockerFixture
 ) -> None:
@@ -860,29 +892,61 @@ async def test_a_connection_reset_fails_one_download_and_makes_a_row_read_unreac
         mocker.patch.object(
             gcloud_storage_impl.Storage, read_call, new=mocker.AsyncMock(side_effect=reset)
         )
-    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
 
-    results = await remote.download_batch([(_HASH, tmp_path / "dest")], readonly=True)
-    with pytest.raises(exceptions.RemoteError) as body_read:
-        await remote.get_run_cache_body("train", _RUN_KEY)
-    with pytest.raises(exceptions.RemoteError) as versioned_read:
-        await remote.get_run_cache_entry("train", _RUN_KEY)
-
-    object_location = f"gs://{_BUCKET}/p/files/ab/cdef1234567890"
-    assert results == [
-        {
-            "hash": _HASH,
-            "success": False,
-            "error": f"GCS read error for {object_location}: ClientConnectionResetError",
-        }
-    ]
-    unreachable = (
-        f"Cannot reach Google Cloud Storage to read {_ROW_LOCATION}: ClientConnectionResetError. "
-        + "Check network connectivity."
+    await _one_download_fails_and_each_row_read_is_unreachable(
+        gcs.GCSRemote(f"gs://{_BUCKET}/p"), tmp_path, "ClientConnectionResetError"
     )
-    for read in (body_read.value, versioned_read.value):
-        assert type(read) is exceptions.RemoteUnreachableError
-        assert str(read) == unreachable
+
+
+@contextlib.contextmanager
+def _resetting_server() -> Iterator[str]:
+    """A local server that takes each request and resets its connection with no answer (closed
+    with SO_LINGER 0, a TCP RST), as a proxy whose upstream went away does. Yields its URL."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(64)
+    server.settimeout(0.2)
+    stop = threading.Event()
+
+    def reset_each() -> None:
+        while not stop.is_set():
+            try:
+                connection, _ = server.accept()
+            except TimeoutError:
+                continue
+            with connection, contextlib.suppress(OSError):
+                connection.settimeout(5)
+                request = b""
+                while b"\r\n\r\n" not in request and (part := connection.recv(65536)):
+                    request += part
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+    thread = threading.Thread(target=reset_each, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.getsockname()[1]}"
+    finally:
+        stop.set()
+        thread.join()
+        server.close()
+
+
+async def test_a_reset_before_any_answer_fails_one_download_and_makes_a_row_read_unreachable(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """The server takes each read's request and resets the connection with no answer, which
+    aiohttp raises as ``ClientOSError``, no OS ``ConnectionError``. An object download is that
+    object's failed transfer, as before the shared run cache: the result does not say the remote
+    could not be reached. A row read, the bytes alone or with their generation, raises
+    ``RemoteUnreachableError``, as on S3, whose client reports such a reset as a
+    ``ConnectionError``, so a run reads no more rows from a remote that resets them."""
+    mocker.patch.object(config, "get_remote_retries", return_value=0)
+    with _resetting_server() as url:
+        monkeypatch.setenv("STORAGE_EMULATOR_HOST", url)
+
+        await _one_download_fails_and_each_row_read_is_unreachable(
+            gcs.GCSRemote(f"gs://{_BUCKET}/p"), tmp_path, "ClientOSError"
+        )
 
 
 async def _hung(request: web.Request) -> web.StreamResponse:
@@ -898,35 +962,18 @@ async def test_a_read_timeout_fails_one_download_and_makes_a_row_read_unreachabl
     the one retry of remote.retries too (aiohttp's ``SocketTimeoutError``). An object download is
     that object's failed transfer, as before the shared run cache: the result does not say the
     remote could not be reached, so get keeps using it. A row read, the bytes alone or with their
-    generation, raises ``RemoteUnreachableError``, as a lost connection does, so a run reads no
-    more rows from a remote that hangs and waits out its timeouts once (design item 7)."""
+    generation, raises ``RemoteUnreachableError``, as a connection reset before its answer does,
+    so a run reads no more rows from a remote that hangs and waits out its timeouts once (design
+    item 7)."""
     monkeypatch.setattr(gcs, "STREAM_READ_TIMEOUT", 0.2)
     mocker.patch.object(config, "get_remote_retries", return_value=1)
     google.routes["metadata"] = _hung
     google.routes["media"] = _hung
-    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
 
-    results = await remote.download_batch([(_HASH, tmp_path / "dest")], readonly=True)
-    with pytest.raises(exceptions.RemoteError) as body_read:
-        await remote.get_run_cache_body("train", _RUN_KEY)
-    with pytest.raises(exceptions.RemoteError) as versioned_read:
-        await remote.get_run_cache_entry("train", _RUN_KEY)
-
-    object_location = f"gs://{_BUCKET}/p/files/ab/cdef1234567890"
-    assert results == [
-        {
-            "hash": _HASH,
-            "success": False,
-            "error": f"GCS read error for {object_location}: SocketTimeoutError",
-        }
-    ]
-    unreachable = (
-        f"Cannot reach Google Cloud Storage to read {_ROW_LOCATION}: SocketTimeoutError. "
-        + "Check network connectivity."
+    await _one_download_fails_and_each_row_read_is_unreachable(
+        gcs.GCSRemote(f"gs://{_BUCKET}/p"), tmp_path, "SocketTimeoutError"
     )
-    for read in (body_read.value, versioned_read.value):
-        assert type(read) is exceptions.RemoteUnreachableError
-        assert str(read) == unreachable
+
     # Each read was sent once more before it failed: the object's and the row's media
     # downloads, and the versioned read's metadata request, after which it asks for no media
     assert (google.counts["metadata"], google.counts["media"]) == (2, 4)

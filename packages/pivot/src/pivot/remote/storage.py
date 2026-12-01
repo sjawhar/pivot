@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import logging
 import os
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from pivot import config, exceptions
 from pivot.remote import batch, keys, protocol
@@ -102,34 +102,34 @@ _REPLACE_REFUSALS = frozenset({"PreconditionFailed", "NoSuchKey"})
 _CONDITIONAL_CONFLICT = "ConditionalRequestConflict"
 
 
+def _unreachable(
+    why: str, action: Literal["read", "write"], location: str
+) -> exceptions.RemoteUnreachableError:
+    """The error of a run-cache row request to ``action`` ``location`` that S3 cannot be reached
+    for, worded by ``why``: a run reads no more rows from the remote."""
+    return exceptions.RemoteUnreachableError(
+        f"Cannot reach S3 to {action} {location}: {why}. Check network connectivity."
+    )
+
+
 def _row_error(
-    e: BotoCoreError | ClientError, action: str, location: str
+    e: BotoCoreError | ClientError, action: Literal["read", "write"], location: str
 ) -> exceptions.RemoteConnectionError:
-    """An actionable error for a run-cache row request to ``action`` (read/write) ``location``.
+    """An actionable error for a run-cache row request to ``action`` ``location``.
 
     ``RemoteUnreachableError`` when no connection could be made after ``remote.retries`` retries
-    (botocore's ``ConnectionError``: DNS, refused, connect timeout, proxy, TLS, a reset), and for
-    a read that S3 did not answer within ``STREAM_READ_TIMEOUT`` (botocore's ``ReadTimeoutError``,
-    which is no ``ConnectionError``: a request botocore sent ``remote.retries`` times more, or a
-    body that stalled, which nothing sends again), so a run reads no more rows from a remote that
-    hangs; the credentials message for missing or rejected credentials;
+    (botocore's ``ConnectionError``: DNS, refused, connect timeout, proxy, TLS, a reset before
+    S3's answer began); the credentials message for missing or rejected credentials;
     ``RemoteAccessDeniedError`` with the location and the fix for a refusal (403); any other
-    failure, a write that timed out included (S3 may have stored it), with S3's answer.
+    failure with S3's answer. Among those, none a ``ConnectionError``: a connection S3 closed
+    with no answer (``ConnectionClosedError``), one that broke under the body
+    (``ResponseStreamingError``), and a write that timed out (``ReadTimeoutError``: S3 may have
+    stored it; a row read's is unreachable, by ``S3Remote.get_run_cache_entry``'s own arm).
     """
     from botocore import exceptions as botocore_exc
 
-    # Which class a row read's timeout reaches here as, run with STREAM_READ_TIMEOUT 1 against a
-    # local server: one that never answers gives botocore's ReadTimeoutError (at remote.retries
-    # 0 and 1 the read took 1 s and 2.5 s: botocore sends it again), as
-    # test_remote_run_cache.py::test_a_remote_that_never_answers_a_row_read_is_unreachable[s3]
-    # runs it; one that sends the headers and no body gives, in one of two runs, aiobotocore's
-    # AioReadTimeoutError, a ReadTimeoutError (in the other, ``_row_stream_error``'s TimeoutError)
-    if isinstance(e, botocore_exc.ConnectionError) or (
-        action == "read" and isinstance(e, botocore_exc.ReadTimeoutError)
-    ):
-        return exceptions.RemoteUnreachableError(
-            f"Cannot reach S3 to {action} {location}: {e}. Check network connectivity."
-        )
+    if isinstance(e, botocore_exc.ConnectionError):
+        return _unreachable(str(e), action, location)
     if isinstance(e, botocore_exc.NoCredentialsError):
         return exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE)
     if isinstance(e, botocore_exc.ClientError):
@@ -147,19 +147,16 @@ def _row_stream_error(
 ) -> exceptions.RemoteConnectionError:
     """The error of a run-cache row read whose failure botocore does not wrap: an aiohttp error
     of the body stream (a payload that broke off), an OS error or a timeout.
-    ``RemoteUnreachableError`` for a lost or refused connection, and for a read of the body that
-    waited past ``STREAM_READ_TIMEOUT`` (a ``TimeoutError``, which is not sent again); this
-    read's error otherwise."""
+    ``RemoteUnreachableError`` for an aiohttp ``ClientConnectionError`` or an OS
+    ``ConnectionError``, and for a read of the body that waited past ``STREAM_READ_TIMEOUT`` (a
+    ``TimeoutError``, which is not sent again); this read's error otherwise."""
     import aiohttp
 
-    # The per-chunk asyncio.wait_for raises a TimeoutError with no text: run with
-    # STREAM_READ_TIMEOUT 1 against a local server that sends the headers and no body, a row read
-    # reached here with it in one of two runs (``_row_error``'s AioReadTimeoutError in the other)
     if isinstance(e, (aiohttp.ClientConnectionError, ConnectionError, TimeoutError)):
-        why = str(e) or f"S3 sent no bytes of it for {STREAM_READ_TIMEOUT} s"
-        return exceptions.RemoteUnreachableError(
-            f"Cannot reach S3 to read {location}: {why}. Check network connectivity."
-        )
+        # A stalled body's per-chunk asyncio.wait_for ends in a bare TimeoutError, with no text
+        stalled = type(e) is TimeoutError
+        why = f"S3 sent no bytes of it for {STREAM_READ_TIMEOUT} s" if stalled else str(e)
+        return _unreachable(why, "read", location)
     return exceptions.RemoteConnectionError(f"S3 read error for {location}: {e}")
 
 
@@ -551,9 +548,13 @@ class S3Remote:
         404 (no row). A row whose ``ContentLength`` is over ``protocol.MAX_ROW_BYTES`` is refused
         (``protocol.row_too_large``) before its body is read; an answer that names no length (an
         S3-compatible store sending it chunked) is read up to one byte past that size, and
-        refused when that byte comes, by the bytes that came. Any other failure raises
-        ``_row_error``'s error; one of the body stream that botocore does not wrap (aiohttp's,
-        an OS error, a timeout) raises ``_row_stream_error``'s."""
+        refused when that byte comes, by the bytes that came. A read S3 did not answer within
+        ``STREAM_READ_TIMEOUT`` (botocore's ``ReadTimeoutError``, which is no
+        ``ConnectionError``: a get botocore sent ``remote.retries`` times more, or a body that
+        stalled, which nothing sends again) raises ``RemoteUnreachableError``, so a run reads no
+        more rows from a remote that hangs. Any other failure raises ``_row_error``'s error; one
+        of the body stream that botocore does not wrap (aiohttp's, an OS error, a timeout)
+        raises ``_row_stream_error``'s."""
         import aiohttp
         from botocore import exceptions as botocore_exc
 
@@ -587,6 +588,9 @@ class S3Remote:
             if _http_status(e) == 404:
                 return None
             raise _row_error(e, "read", location) from e
+        except botocore_exc.ReadTimeoutError as e:
+            # A hung S3 ends the get in this class, a stalled body in aiobotocore's subclass of it
+            raise _unreachable(str(e), "read", location) from e
         except botocore_exc.BotoCoreError as e:
             raise _row_error(e, "read", location) from e
         except (aiohttp.ClientError, OSError, TimeoutError) as e:

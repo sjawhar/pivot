@@ -231,23 +231,6 @@ with Pipeline("q") as pipeline:
 '''
 
 
-def _place_with_remote(
-    root: pathlib.Path, home: pathlib.Path, pipeline: str, remote_url: str
-) -> pathlib.Path:
-    """One copy of the project of ``pipeline`` at ``root/proj``, initialized, with ``remote_url``
-    as its one remote, ``origin``, the default, and no lock, cache or state."""
-    project = root / "proj"
-    (project / "data" / "raw").mkdir(parents=True)
-    (project / "inside.py").write_text("# inside helper\n")
-    (project / "pipeline.py").write_text(pipeline)
-    (project / "data" / "raw" / "abs.txt").write_text("alpha\n")
-    helpers.ok(helpers.run_cli(project, home, "git", "init", "-q"))
-    helpers.ok(helpers.run_pivot(project, home, "init"))
-    helpers.ok(helpers.run_pivot(project, home, "config", "set", "remotes.origin", remote_url))
-    helpers.ok(helpers.run_pivot(project, home, "config", "set", "default_remote", "origin"))
-    return project
-
-
 def test_a_row_pushed_from_one_path_restores_the_stage_at_another(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
@@ -258,27 +241,23 @@ def test_a_row_pushed_from_one_path_restores_the_stage_at_another(
     output. Were either path, or the project root, in the run key, copy 2 would look the row up
     at another key and run the stage."""
     bucket = shared._s3_bucket(moto_services["s3"])
-    home = tmp_path / "home"
-    log = tmp_path / "stage-runs.log"
-    pipeline = _REMOTE_PIPELINE.format(log=str(log))
-    first = _place_with_remote(tmp_path / "first", home, pipeline, bucket.remote.url)
-    second = _place_with_remote(
-        tmp_path / "second" / "elsewhere", home, pipeline, bucket.remote.url
+    made = shared._clones(
+        tmp_path,
+        bucket.remote,
+        _REMOTE_PIPELINE.format(log=str(tmp_path / "stage-runs.log")),
+        {"inside.py": "# inside helper\n", "data/raw/abs.txt": "alpha\n"},
     )
-    helpers.ok(helpers.run_pivot(first, home, "repro", "--push", extra_env=bucket.remote.env))
-    assert shared._ran(log) == ["q/portable"], "copy 1 ran the stage"
+    shared._pushed(made, bucket)
+    assert shared._ran(made.log) == ["q/portable"], "copy 1 ran the stage"
     (row,) = shared._bucket_keys(bucket, f"{shared._PREFIX}ac/")
     assert row.startswith(f"{shared._PREFIX}ac/q/portable/"), "copy 1 pushed the stage's row"
 
-    restored = helpers.run_pivot(
-        second, home, "repro", "--jsonl", "--remote-run-cache", extra_env=bucket.remote.env
-    )
+    restored = shared._repro(made.b, made, bucket.remote, "--remote-run-cache")
 
-    helpers.ok(restored)
     assert shared._outcomes(restored.stdout) == {"q/portable": shared._REMOTE_HIT}, restored.stderr
-    assert shared._ran(log) == ["q/portable"], "copy 2 ran no stage"
+    assert shared._ran(made.log) == ["q/portable"], "copy 2 ran no stage"
     output = pathlib.Path("data", "q", "portable.txt")
-    assert (second / output).read_bytes() == (first / output).read_bytes()
+    assert (made.b / output).read_bytes() == (made.a / output).read_bytes()
 
 
 def test_a_code_deps_entry_outside_the_project_root_is_refused(

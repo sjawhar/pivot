@@ -145,8 +145,9 @@ def _named_objects(
 def _request_miss(error: exceptions.RemoteError) -> RowMiss:
     """The miss a failed request to the remote is: ``unreadable`` for a row over the size a row
     may hold (``protocol.MAX_ROW_BYTES``), ``unreachable`` for ``RemoteUnreachableError`` (no
-    connection could be made, or a row read lost its connection or timed out after the retries),
-    ``refused`` when the remote refused it (403), ``error`` otherwise."""
+    connection could be made or, after the retries, a row read timed out or an OS error broke
+    its connection before the answer began), ``refused`` when the remote refused it (403),
+    ``error`` otherwise."""
     if isinstance(error, exceptions.RemoteRowTooLargeError):
         return _unreadable(exceptions.describe_error(error))
     detail = _one_line(exceptions.describe_error(error))

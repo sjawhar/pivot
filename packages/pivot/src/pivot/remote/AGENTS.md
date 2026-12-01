@@ -45,14 +45,19 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   the bytes it comes with. A read that writes nothing back (`run_cache.lookup_row`, `fetch_row`)
   takes the bytes alone (`get_run_cache_body`: GCS one media download, no metadata request).
 - Raise `RemoteUnreachableError` only when no connection could be made after the retries (DNS,
-  refused, connect timeout, TLS, proxy connect; on S3 also a connection reset, which botocore
-  reports as `ConnectionError`), and for a run-cache row read also when its connection was lost
-  or it timed out after the retries (S3 `storage._row_error` and `_row_stream_error`, GCS
+  refused, connect timeout, TLS, proxy connect; on S3 also a connection an OS error broke before
+  the answer began, a reset among them, which botocore reports as `ConnectionError`), and for a
+  run-cache row read also when it timed out after the retries or, on GCS as on S3, an OS error
+  broke its connection before the answer began (aiohttp's `ClientOSError` for a reset, which is
+  no OS `ConnectionError`, and an OS `ConnectionError` such as its `ClientConnectionResetError`)
+  (S3 `S3Remote.get_run_cache_entry`, `storage._row_error` and `_row_stream_error`; GCS
   `gcs.GCSRemote._read_row`): `get` then stops using the remote for the rest of the command, and
   a run reads no more rows from it, so a remote that hangs costs one read's retries. Any other
-  failure, a GCS object request's connection reset and an object request's read timeout
-  included, is that object's or that call's error (a `RemoteError` subclass); each backend's
-  docstrings say which.
+  failure is that object's or that call's error (a `RemoteError` subclass), a row read's among
+  them: a connection the server closed with no answer (aiohttp's `ServerDisconnectedError`,
+  botocore's `ConnectionClosedError`) and an answer that broke off (aiohttp's
+  `ClientPayloadError`, botocore's `ResponseStreamingError`). So are a GCS object request's
+  connection reset and an object request's read timeout; each backend's docstrings say which.
 - No GCS error or log line carries an HTTP client exception's str or repr, or chains one as its
   cause: aiohttp's repr holds the request headers, and so the bearer token. Report the status and
   Google's message and raise `from None` (`gcs._describe`, `gcs._remote_error`).
