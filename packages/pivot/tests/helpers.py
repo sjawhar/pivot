@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import functools
+import importlib.util
 import inspect
 import json
 import os
@@ -36,6 +37,7 @@ from pivot.storage import cache, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 
 if TYPE_CHECKING:
+    import types as stdlib_types
     from collections.abc import Callable, Mapping, Sequence
     from multiprocessing.synchronize import Event
 
@@ -923,6 +925,23 @@ def discover_project(
     loaded = discovery.discover_pipeline(project_root=root)
     assert loaded is not None, "the project must define a pipeline"
     return loaded
+
+
+def project_module(root: pathlib.Path, text: str, name: str = "stages") -> stdlib_types.ModuleType:
+    """Write ``text`` as ``root/<name>.py``, import it, and return the module.
+
+    A ``@no_fingerprint`` stage hashes the file that defines it, which must be a file of the
+    project (``registry.code_files``), so a test whose project root is a temporary directory
+    defines its stages here instead of in the test module. Two stages that must share one
+    function object come from one call.
+    """
+    path = root / f"{name}.py"
+    path.write_text(text)
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None, f"no spec for {path}"
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def mount_table(

@@ -578,10 +578,7 @@ def _untrusted_modules(
         for key in fingerprint_manifest:
             if not key.startswith("file:"):
                 continue
-            candidate = pathlib.Path(key.removeprefix("file:"))
-            path = candidate if candidate.is_absolute() else project_root / candidate
-            if path.is_relative_to(project_root):
-                files.add(os.path.realpath(path))
+            files.add(os.path.realpath(project_root / key.removeprefix("file:")))
         used.update(loaded_source.modules_from_files(files))
         manifest = {}
     else:

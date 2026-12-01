@@ -36,13 +36,13 @@ from pivot.compose import (
     stage,
 )
 from pivot.config import io as config_io
-from pivot.decorators import no_fingerprint
 from pivot.executor import core as executor_core
 from pivot.executor import worker
 from pivot.executor.worker import _reconstruct_list_kwargs
 from pivot.registry import RegistryStageInfo, _compute_fingerprint
 from pivot.storage import cache, listing, lock
 from pivot.storage import store as store_mod
+from tests import helpers
 
 if TYPE_CHECKING:
     import multiprocessing as mp
@@ -1453,6 +1453,8 @@ def _make_stage_info(
     name: str = "s",
     deps: dict[str, types.ArtifactRef] | None = None,
     outs: list[types.ArtifactRef] | None = None,
+    *,
+    no_fingerprint: bool = False,
 ) -> RegistryStageInfo:
     return RegistryStageInfo(
         func=func,
@@ -1468,7 +1470,7 @@ def _make_stage_info(
         params_arg_name=None,
         state_dir=None,
         collection_params={},
-        no_fingerprint=False,
+        no_fingerprint=no_fingerprint,
         code_deps=[],
         input_paths={},
         unsafe_fingerprint=False,
@@ -1567,34 +1569,45 @@ def test_output_tag_change_changes_the_fingerprint(after_tag: types.ArtifactTag)
     assert fp_before != fp_after
 
 
+_NO_FINGERPRINT_OUTPUT_STAGE = """\
+from pivot.decorators import no_fingerprint
+
+
+@no_fingerprint()
+def nofp_stage() -> dict:
+    return {}
+"""
+
+
 def test_no_fingerprint_output_loader_collision(set_project_root: pathlib.Path) -> None:
     """@no_fingerprint() file-hash path must also prevent loader config collisions."""
-    from pivot.decorators import no_fingerprint
-
-    @no_fingerprint()
-    def _nofp_stage() -> dict:
-        return {}
+    nofp_stage = helpers.project_module(
+        set_project_root, _NO_FINGERPRINT_OUTPUT_STAGE, "nofp_stages"
+    ).nofp_stage
 
     fp_before = _compute_fingerprint(
         "s",
         _make_stage_info(
-            _nofp_stage,
+            nofp_stage,
             outs=[
                 _make_out("a", loaders.CSV(index_col=[0, 1])),
                 _make_out("b", loaders.CSV(index_col=0)),
             ],
+            no_fingerprint=True,
         ),
     ).manifest
     fp_after = _compute_fingerprint(
         "s",
         _make_stage_info(
-            _nofp_stage,
+            nofp_stage,
             outs=[
                 _make_out("a", loaders.CSV(index_col=0)),
                 _make_out("b", loaders.CSV(index_col=0)),
             ],
+            no_fingerprint=True,
         ),
     ).manifest
+    assert "file:nofp_stages.py" in fp_before, f"Expected the file-hash branch, got: {fp_before}"
     assert fp_before != fp_after
 
 
@@ -1762,76 +1775,95 @@ def test_cross_pipeline_input_identity_not_qualified(tmp_path: pathlib.Path) -> 
 
 # --- @no_fingerprint decorator stacking ---
 
+# A `@no_fingerprint` stage hashes the file that defines it, which must be a file of the
+# project (`registry.code_files`), so these stages are written into the temporary project.
+_NO_FINGERPRINT_STAGES = """\
+from typing import Annotated
+
+from pivot import loaders
+from pivot.compose import stage
+from pivot.decorators import no_fingerprint
+
 
 @no_fingerprint(code_deps=["helper.py"])
 @stage
-def _helper_code_deps_above_stage() -> str:
+def code_deps_above_stage() -> str:
     return "output"
 
 
 @stage
 @no_fingerprint(code_deps=["helper.py"])
-def _helper_code_deps_below_stage() -> str:
+def code_deps_below_stage() -> str:
     return "output"
+
+
+def shared_impl() -> str:
+    return "output"
+
+
+def shared_impl_late() -> str:
+    return "output"
+
+
+plain_alias = stage(shared_impl)
+special_alias = no_fingerprint(code_deps=["helper.py"])(stage(shared_impl))
+# Plain alias created AFTER the marked one: functools.wraps copies whatever the function holds.
+special_alias_late = no_fingerprint(code_deps=["helper.py"])(stage(shared_impl_late))
+plain_alias_late = stage(shared_impl_late)
+
+
+@no_fingerprint()
+@stage
+def marked_outside_stage() -> Annotated[str, loaders.Text()]:
+    return "hello"
+"""
 
 
 @pytest.mark.parametrize(
-    "stage_func",
+    "stage_name",
     [
-        pytest.param(_helper_code_deps_above_stage, id="no_fingerprint-above-stage"),
-        pytest.param(_helper_code_deps_below_stage, id="no_fingerprint-below-stage"),
+        pytest.param("code_deps_above_stage", id="no_fingerprint-above-stage"),
+        pytest.param("code_deps_below_stage", id="no_fingerprint-below-stage"),
     ],
 )
 def test_no_fingerprint_code_deps_survive_decorator_order(
-    stage_func: Callable[[], str], set_project_root: pathlib.Path
+    stage_name: str, set_project_root: pathlib.Path
 ) -> None:
     """code_deps must be fingerprinted whichever side of @stage @no_fingerprint sits on."""
     helper = set_project_root / "helper.py"
     helper.write_text("value = 1\n")
+    stages = helpers.project_module(set_project_root, _NO_FINGERPRINT_STAGES)
+    stage_func = getattr(stages, stage_name)
     with Pipeline("test", root=set_project_root) as before:
         stage_func()
-    fp_before = before.ensure_fingerprint(f"test/{stage_func.__name__}")
+    fp_before = before.ensure_fingerprint(f"test/{stage_name}")
 
     helper.write_text("value = 2\n")
     with Pipeline("test", root=set_project_root) as after:
         stage_func()
-    fp_after = after.ensure_fingerprint(f"test/{stage_func.__name__}")
+    fp_after = after.ensure_fingerprint(f"test/{stage_name}")
 
     assert "file:helper.py" in fp_before, f"code_deps file must be fingerprinted, got: {fp_before}"
     assert fp_before != fp_after, "Editing a code_deps file must change the stage fingerprint"
 
 
-def _helper_shared_impl() -> str:
-    return "output"
-
-
-def _helper_shared_impl_late() -> str:
-    return "output"
-
-
-_helper_plain_alias = stage(_helper_shared_impl)
-_helper_special_alias = no_fingerprint(code_deps=["helper.py"])(stage(_helper_shared_impl))
-# Plain alias created AFTER the marked one: functools.wraps copies whatever the function holds.
-_helper_special_alias_late = no_fingerprint(code_deps=["helper.py"])(
-    stage(_helper_shared_impl_late)
-)
-_helper_plain_alias_late = stage(_helper_shared_impl_late)
-
-
 @pytest.mark.parametrize(
-    ("plain_alias", "special_alias"),
+    ("plain_name", "special_name"),
     [
-        pytest.param(_helper_plain_alias, _helper_special_alias, id="plain-created-first"),
-        pytest.param(_helper_plain_alias_late, _helper_special_alias_late, id="plain-created-last"),
+        pytest.param("plain_alias", "special_alias", id="plain-created-first"),
+        pytest.param("plain_alias_late", "special_alias_late", id="plain-created-last"),
     ],
 )
 def test_no_fingerprint_does_not_leak_to_other_stage_of_same_function(
     set_project_root: pathlib.Path,
-    plain_alias: Callable[[], str],
-    special_alias: Callable[[], str],
+    plain_name: str,
+    special_name: str,
 ) -> None:
     """Marking one @stage wrapper no_fingerprint leaves other wrappers of the function alone."""
     (set_project_root / "helper.py").write_text("value = 1\n")
+    stages = helpers.project_module(set_project_root, _NO_FINGERPRINT_STAGES)
+    plain_alias = getattr(stages, plain_name)
+    special_alias = getattr(stages, special_name)
     with Pipeline("test", root=set_project_root) as plain:
         plain_alias()
     with Pipeline("test", root=set_project_root) as special:
@@ -1850,18 +1882,14 @@ def test_no_fingerprint_does_not_leak_to_other_stage_of_same_function(
 
 def test_no_fingerprint_outside_stage_decorator(set_project_root: pathlib.Path) -> None:
     """@no_fingerprint() applied outside @stage must be detected through compose → registry."""
-
-    @no_fingerprint()
-    @stage
-    def my_stage() -> Annotated[str, loaders.Text()]:
-        return "hello"
+    stages = helpers.project_module(set_project_root, _NO_FINGERPRINT_STAGES)
 
     p = Pipeline("test", root=set_project_root)
     with p:
-        my_stage()
+        stages.marked_outside_stage()
     built = p
 
-    fp = built.ensure_fingerprint("test/my_stage")
+    fp = built.ensure_fingerprint("test/marked_outside_stage")
     assert any(k.startswith("file:") for k in fp), (
         f"Expected file-hash fingerprint when @no_fingerprint is applied, got keys: {list(fp.keys())}"
     )

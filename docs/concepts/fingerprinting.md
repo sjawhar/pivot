@@ -639,6 +639,23 @@ hashes the entire source file containing the function. The optional
 `code_deps` argument lists additional files (relative to the project root)
 that are part of the stage's code; editing one marks the stage "Code changed".
 
+Every file a `@no_fingerprint` stage hashes — the file that defines the stage
+and each `code_deps` entry — must be inside the project. The fingerprint
+records each of them by the path it has in the project, never an absolute
+one, so a copy of the project at another path keeps the same key and a shared
+run cache serves both. An entry outside the project root, `../shared/lib.py`
+or an absolute path elsewhere, is refused when the pipeline is composed, so
+`pivot list` refuses it too. Move the file into the project. For an installed
+library, remove @no_fingerprint; what Pivot then records for it is in
+"[What Triggers a Re-Run](#what-triggers-a-re-run)" in
+docs/concepts/fingerprinting.md. An entry inside the
+project may be spelled absolutely, and one spelled through a link inside the
+project (`linked/helper.py`) is recorded as
+it is spelled and read where the link leads. A `..` in an entry is resolved as
+the system resolves it, through any link before it: `sub/../inside.py` is
+recorded as `inside.py`, and `linked/../helper.py`, where `linked` leads
+outside the project, is refused.
+
 **Use sparingly.** File-level hashing is less precise: any change anywhere
 in the file triggers a re-run.
 

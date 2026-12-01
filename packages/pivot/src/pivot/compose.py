@@ -1006,9 +1006,11 @@ class Pipeline:
             path = f"{prefix}/{name}"
         # The store reads input bindings relative to the project root, so the path must stay
         # inside it: no control characters, no '..', no absolute path elsewhere.
-        path_policy.require_valid_path(
+        normalized = path_policy.require_valid_path(
             path, path_policy.PathType.INPUT, self._root, context=f"Input '{name}'"
         )
+        if os.path.isabs(path):
+            path = str(normalized.relative_to(self._root))
         if format is None:
             if t is not None:
                 format = _infer_input_format_from_type(t)
@@ -1257,6 +1259,10 @@ class Pipeline:
             incremental_inputs=incremental_inputs,
             map_source=map_source,
         )
+        if node.no_fingerprint:
+            self._validation_errors.extend(
+                registry.code_file_errors(original_func, node.code_deps, self._root, qualified_name)
+            )
         self._stages.append(node)
 
         return ArtifactHandle(
