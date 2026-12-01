@@ -976,6 +976,33 @@ def test_a_remote_row_restores_a_directory_output(
     assert _runs(clone_b) == []
 
 
+def test_a_lookup_reads_a_directory_listing_the_cache_holds_from_the_cache(
+    remote: _Remote,
+    clone_a: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """The walk's read of a row (``lookup_row``) whose directory listing the cache holds reads
+    the directory's files from that listing: the row is a hit that names the listing and its
+    files, nothing is downloaded, and no listing is given as one read from the remote."""
+    first = _ran(clone_a, output_queue, _TREE)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
+    info = _info(clone_a, _TREE)
+    listings = dict[str, listing.DirListing]()
+    calls = _record(mocker, remote)
+
+    hit = asyncio.run(
+        run_cache.lookup_row(
+            remote, _STAGE, first.key, info["outs"], clone_a.files, listings=listings
+        )
+    )
+
+    assert isinstance(hit, run_cache.RowHit), hit
+    assert hit.objects == first.objects
+    assert listings == {}
+    assert _downloaded(calls) == []
+
+
 def test_a_remote_row_brings_the_objects_its_run_read(
     remote: _Remote,
     clone_a: _Clone,
@@ -2658,6 +2685,68 @@ def test_a_push_replaces_a_row_whose_listing_is_lost(
 
     assert pushed == run_cache.RowPush("replaced", 2, "")
     assert _stored(remote, first.key) == second.body
+
+
+def test_a_push_reads_another_writers_directory_from_its_listing_on_the_remote(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """Clone A pushed the row of a directory output. Clone B's run, at the same key, made other
+    bytes, so its cache lacks clone A's listing, which the remote holds: clone B's push downloads
+    that listing into its cache to know the files of clone A's directory, finds each on the
+    remote, and keeps clone A's row (already: clone B sent only its own objects)."""
+    first = _ran(clone_a, output_queue, _STAMPED_TREE)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
+    (output,) = first.entry["output_hashes"]
+    second = _ran(clone_b, output_queue, _STAMPED_TREE)
+    assert output["hash"] not in shared._cached(clone_b.root)
+    calls = _record(mocker, remote)
+
+    pushed = _push_row(remote, clone_b, second)
+
+    assert pushed == run_cache.RowPush("already", 2, "")
+    assert _downloaded(calls) == [output["hash"]]
+    assert output["hash"] in shared._cached(clone_b.root)
+    assert _stored(remote, first.key) == first.body
+
+
+@pytest.mark.parametrize("failure", ["corrupt", "request"])
+def test_a_push_that_cannot_download_another_writers_listing_fails(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+    tmp_path: pathlib.Path,
+    failure: str,
+) -> None:
+    """As above, and clone A's listing cannot be downloaded: the bytes at its key hash to another
+    key (``corrupt``), or the download's request fails before any object is downloaded
+    (``request``). Clone B's push fails, naming the listing, or the row's listings, and why, and
+    leaves clone A's row."""
+    first = _ran(clone_a, output_queue, _STAMPED_TREE)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
+    (output,) = first.entry["output_hashes"]
+    second = _ran(clone_b, output_queue, _STAMPED_TREE)
+    if failure == "corrupt":
+        tampered = tmp_path / "tampered"
+        tampered.write_bytes(b"tampered")
+        _lose_on_remote(remote, [output["hash"]])
+        asyncio.run(remote.upload_file(tampered, output["hash"]))
+        head = f"listing {output['hash']} could not be downloaded: "
+    else:
+        error = exceptions.RemoteConnectionError("the client could not start")
+        mocker.patch.object(type(remote), "download_batch", new=mocker.AsyncMock(side_effect=error))
+        head = "the row's directory listings could not be downloaded: the client could not start"
+
+    pushed = _push_row(remote, clone_b, second)
+
+    assert (pushed.outcome, pushed.objects_sent) == ("failed", 2)
+    assert pushed.detail.startswith(head), pushed.detail
+    assert _stored(remote, first.key) == first.body
 
 
 def test_the_remote_names_a_row_by_the_full_run_key(
