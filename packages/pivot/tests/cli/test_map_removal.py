@@ -1867,6 +1867,14 @@ def test_a_deleted_variant_keeps_its_files_while_the_state_directory_moves(
     (root / "pipeline.py").write_text(_ONE_FILE_OR_ALL.replace("CALLS", after))
     if plan is not None:
         _write_plan(root, plan)
+    if moved:
+        # The scan that `pivot status` and the dry run share applies the same rule as the run:
+        # a lock in the old stages directory proves no membership, so neither promises a
+        # removal that the run will not make
+        rows = _status_rows(root, home)
+        dry_run = helpers.run_pivot(root, home, "repro", "--dry-run")
+        assert "orphaned" not in rows.values(), rows
+        assert "Would remove" not in dry_run.stdout + dry_run.stderr, dry_run.stdout
 
     ran = _settled(root, home)
 

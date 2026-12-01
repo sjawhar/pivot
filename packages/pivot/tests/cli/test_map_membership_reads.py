@@ -6,8 +6,8 @@ instance of a mapped stage and no stage of an instance's name, so neither its lo
 record of it can hold the field: nothing is read for it. A stage whose name holds one reads its
 record through the state database the skip already holds open, inside the thread call that
 decided the skip. So a warm run reads no record for a plain stage, opens the same number of
-state databases whatever the number of instances, and makes the same number of thread hops
-per skipped stage for an instance as for a plain stage.
+state databases whatever the number of instances, and hands no membership work to a thread of
+its own: membership adds no thread hop to any skipped stage, plain or instance.
 
 Each test counts what a warm `pivot repro` does, in process; each control shows the counter
 sees what it counts.
