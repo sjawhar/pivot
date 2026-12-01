@@ -724,9 +724,9 @@ def _placed_code_files(
                 + "each of its code files by the path it has in the project, so one outside the "
                 + "project would tie the stage's run cache to this machine. Move the file into "
                 + "the project. For an installed library, remove @no_fingerprint: Pivot then "
-                + "records the library by name, as it records every installed library, and one "
-                + "installed from git, a local directory or a local archive also by its "
-                + "installed files."
+                + "records an editable install as your own code, and any other installed library "
+                + "by name, one installed from git, a local directory or a local archive also "
+                + "by its installed files."
             )
         else:
             files.append(CodeFile(key=str(relative), spelled=spelled, declared=declared))

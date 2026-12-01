@@ -221,8 +221,9 @@ def test_a_code_deps_entry_outside_the_project_root_is_refused(
     assert f"is outside the project root '{tmp_path / 'project'}'" in message, message
     assert (
         "Move the file into the project. For an installed library, remove @no_fingerprint: Pivot"
-        " then records the library by name, as it records every installed library, and one"
-        " installed from git, a local directory or a local archive also by its installed files."
+        " then records an editable install as your own code, and any other installed library by"
+        " name, one installed from git, a local directory or a local archive also by its"
+        " installed files."
     ) in " ".join(message.split()), message
 
 
