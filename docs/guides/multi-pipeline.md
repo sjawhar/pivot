@@ -94,11 +94,11 @@ pivot list --all
 pivot status --all
 ```
 
-If a pipeline file cannot load, `pivot list --all`, `pivot status --all`,
-`pivot repro --all`, and `pivot run --all` report the file and reason on stderr.
-They still process the pipelines that loaded, but exit with status 1 after a
-command that otherwise succeeds. A file that declares no Pivot pipeline does
-not count as a failed load.
+If a pipeline file fails to load during initial discovery, `pivot list --all`,
+`pivot status --all`, `pivot repro --all`, and `pivot run --all` report the
+file and reason on stderr. They still process the pipelines that loaded, but
+exit 1 after a command that otherwise succeeds. Pivot reports a file that
+declares no Pivot pipeline as a skip, not a failed load.
 
 ## One Root Pipeline with `include()`
 

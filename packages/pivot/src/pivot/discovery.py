@@ -1001,9 +1001,7 @@ def _discover_all_pipelines(
         except NotPivotPipelineError as e:
             # A module named pipeline.py whose `pipeline` is not a Pivot pipeline declares no
             # stage and no output, so even strict discovery (track, import) skips it
-            _log_skipped_module(
-                strict, f"--all: failed to load pipeline from {path}, skipping ({e})"
-            )
+            _log_skipped_module(strict, f"--all: {path} declares no Pivot pipeline, skipping ({e})")
             continue
         except Exception as e:
             if strict:
@@ -1013,7 +1011,7 @@ def _discover_all_pipelines(
                 on_load_failure()
             continue
         if pipeline is None:
-            _log_skipped_module(strict, f"--all: failed to load pipeline from {path}, skipping")
+            _log_skipped_module(strict, f"--all: {path} declares no Pivot pipeline, skipping")
             continue
         # A pipeline name names its configured state directory's stages/<name>/ and
         # data/<name>/, so two files declaring one name would silently share stages, locks and
