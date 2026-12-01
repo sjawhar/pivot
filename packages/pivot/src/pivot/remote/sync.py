@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from pivot import config, exceptions, expansion, metrics, names, project, registry, types
 from pivot import state_dir as state_dir_mod
+from pivot.remote import blobs, protocol
 from pivot.remote import config as remote_config
-from pivot.remote import protocol
 from pivot.remote import run_cache as run_cache_mod
 from pivot.storage import cache, listing, lock, member_skip, track
 from pivot.storage import store as store_mod
-from pivot.types import HashInfo, LockData, RemoteStatus, TransferSummary, is_dir_hash
+from pivot.types import RemoteStatus, TransferSummary
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -54,89 +54,6 @@ def get_local_cache_hashes(cache_dir: pathlib.Path) -> set[str]:
     return hashes
 
 
-def _blob_hashes(
-    hash_info: HashInfo,
-    read_members: Callable[[types.DirHash], listing.DirListing],
-    files_dir: pathlib.Path,
-    *,
-    require_members: bool = False,
-    unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
-) -> set[str]:
-    """The cache objects that store an output: a file's object, or a directory's listing object
-    and its files' objects.
-
-    ``read_members`` reads a directory's listing (its committed listing file, else the cache's
-    object). A listing neither the configured cache nor the legacy one holds is stored from the
-    committed file, so push sends it; with ``unstored`` (a dry run) its hash is added there
-    instead and nothing is written, for the caller to count it as the cache's. A directory whose
-    listing neither holds, or whose committed listing cannot be used and the cache lacks, gives
-    its listing object alone, and is added to ``unlisted`` by its hash: a pull fetches the
-    listing first, then names the files.
-
-    With ``require_members`` the caller (push) needs the member objects it would transfer, so a
-    directory whose listing can be read from neither the committed file nor the cache raises
-    (``CorruptListingError``/``ListingMissingError``, naming the file) rather than naming a
-    listing object that is not there — there is nothing to send for it, and reporting it
-    skipped would read as success.
-    """
-    if not is_dir_hash(hash_info):
-        return {hash_info["hash"]}
-    try:
-        members = read_members(hash_info)
-    except exceptions.ListingMissingError:
-        if require_members:
-            raise
-        if unlisted is not None:
-            unlisted[hash_info["hash"]] = hash_info
-        return {hash_info["hash"]}
-    except exceptions.CorruptListingError as e:
-        if require_members:
-            raise
-        logger.warning("%s; only the cache's copy of that listing is transferred", e)
-        if unlisted is not None:
-            unlisted[hash_info["hash"]] = hash_info
-        return {hash_info["hash"]}
-    if cache.resolve_cache_object_path(files_dir, hash_info["hash"]) is None:
-        if unstored is None:
-            listing.store_object(files_dir, hash_info["hash"], listing.encode(members))
-        else:
-            unstored.add(hash_info["hash"])
-    return {hash_info["hash"], *(entry["hash"] for entry in members["files"])}
-
-
-def output_blobs(
-    hash_info: HashInfo,
-    stages_dir: pathlib.Path,
-    identity: types.ArtifactIdentity,
-    files_dir: pathlib.Path,
-    lock_data: LockData | None,
-    *,
-    require_members: bool = False,
-    unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
-) -> set[str]:
-    """The cache objects of a stage output, a directory's listing read beside its lock."""
-    committed = listing.output_listing_path(stages_dir, identity)
-    if lock_data is not None:
-        committed = lock.committed_listing(lock_data, committed)
-    if committed is not None and not committed.is_file():
-        other_stages_dir = state_dir_mod.other_stages_dir_for(stages_dir)
-        if other_stages_dir is not None:
-            legacy = listing.output_listing_path(other_stages_dir, identity)
-            if legacy.is_file():
-                state_dir_mod.report_legacy_state_dir(stages_dir.parent)
-                committed = legacy
-    return _blob_hashes(
-        hash_info,
-        lambda record: listing.read(committed, record, files_dir),
-        files_dir,
-        require_members=require_members,
-        unlisted=unlisted,
-        unstored=unstored,
-    )
-
-
 def _tracked_blobs(
     data_path: pathlib.Path,
     pvt_data: track.PvtData,
@@ -147,7 +64,7 @@ def _tracked_blobs(
     unstored: set[str] | None = None,
 ) -> set[str]:
     """The cache objects of a tracked file or directory."""
-    return _blob_hashes(
+    return blobs.blob_hashes(
         track.pvt_to_hash_info(pvt_data),
         lambda _record: track.tracked_members(data_path, pvt_data, files_dir),
         files_dir,
@@ -183,7 +100,7 @@ def _get_file_hash_from_stages(
             for out_path, out_hash in lock_data["output_hashes"].items():
                 identity_key = types.identity_key(out_path)
                 if identity_key == target_identity_key and identity_key not in non_cached_paths:
-                    return output_blobs(
+                    return blobs.output_blobs(
                         out_hash,
                         stages_dir,
                         out_path,
@@ -220,7 +137,7 @@ def _get_file_hash_from_stages(
         for out_path, out_hash in lock_data["output_hashes"].items():
             identity_key = types.identity_key(out_path)
             if identity_key == target_identity_key and identity_key not in non_cached_paths:
-                return output_blobs(
+                return blobs.output_blobs(
                     out_hash,
                     stages_dir,
                     out_path,
@@ -303,7 +220,7 @@ def _mapped_source_listing(
     record = expansion.recorded_directory(source, lock_data)
     if record is None:
         return source_listings[template]
-    output_blobs(
+    blobs.output_blobs(
         record,
         stages_dir,
         source,
@@ -365,8 +282,8 @@ def get_target_hashes(
     ``cache_dir`` is the cache root (``config.locate_cache_dir()`` when None). With
     ``require_members`` (push), a directory whose committed listing cannot be read and whose
     listing object the cache lacks raises rather than naming an object that is not there
-    (``_blob_hashes``); without it, such a directory names its listing object alone and is added
-    to ``unlisted``. A directory listing the cache lacks is stored in it from the committed
+    (``blobs.blob_hashes``); without it, such a directory names its listing object alone and is
+    added to ``unlisted``. A directory listing the cache lacks is stored in it from the committed
     listing; with ``unstored`` (a dry run) its hash is added there instead, and the committed
     listing is not written to the cache. Reading a lock an older pivot wrote stores the
     listings it holds inline in the cache in a dry run too (``lock.StageLock.read``). A
@@ -1012,7 +929,7 @@ def _pull_hashes(
             continue
         locked.append(stage_name)
         for identity, out_hash in lock_data["output_hashes"].items():
-            hashes |= output_blobs(
+            hashes |= blobs.output_blobs(
                 out_hash,
                 stages_dir,
                 identity,
@@ -1059,13 +976,13 @@ def _head_output_blobs(
     except exceptions.ConfigError as e:
         logger.warning("Not fetching what git HEAD's locks record: %s", e)
         return set()
-    blobs = set[str]()
+    hashes = set[str]()
     for committed in committed_locks.values():
         if committed is None:
             continue
         for entry in committed.data["outs"]:
             inline = committed.listings.get(entry["key"])
-            blobs |= _blob_hashes(
+            hashes |= blobs.blob_hashes(
                 lock.entry_hash_info(entry),
                 lambda record, inline=inline: (
                     inline if inline is not None else listing.read(None, record, files_dir)
@@ -1074,7 +991,7 @@ def _head_output_blobs(
                 unlisted=unlisted,
                 unstored=unstored,
             )
-    return blobs
+    return hashes
 
 
 def _listed_files(unlisted: Mapping[str, types.DirHash], files_dir: pathlib.Path) -> set[str]:

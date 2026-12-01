@@ -28,7 +28,7 @@ from botocore import exceptions as botocore_exc
 from gcloud.aio import storage as gcloud_storage
 
 from pivot import config, exceptions, run_history
-from pivot.remote import gcs, protocol, storage, sync
+from pivot.remote import gcs, keys, storage, sync
 from pivot.storage import state
 from tests.remote import test_gcs_remote, test_gcs_stub, test_s3_remote
 
@@ -142,7 +142,7 @@ async def test_a_row_put_creates_and_a_get_reads_it(backend: _Backend) -> None:
 
     assert created is True
     assert await backend.read(_key(backend)) == body
-    assert row == protocol.RowVersion(body, await backend.version(_key(backend)))
+    assert row == keys.RowVersion(body, await backend.version(_key(backend)))
     assert alone == body
 
 
@@ -176,7 +176,7 @@ async def test_a_replace_at_the_read_version_writes(backend: _Backend) -> None:
 
     assert replaced is True
     assert await backend.read(_key(backend)) == second
-    assert after == protocol.RowVersion(second, await backend.version(_key(backend)))
+    assert after == keys.RowVersion(second, await backend.version(_key(backend)))
     assert after is not None
     assert after.version != read.version
 
@@ -228,8 +228,8 @@ async def test_a_row_of_a_stage_named_with_slash_and_at_round_trips(backend: _Ba
     after = await backend.remote.get_run_cache_entry(stage, _RUN_KEY)
 
     assert (created, replaced) == (True, True)
-    assert read == protocol.RowVersion(first, first_version)
-    assert after == protocol.RowVersion(second, await backend.version(key))
+    assert read == keys.RowVersion(first, first_version)
+    assert after == keys.RowVersion(second, await backend.version(key))
     assert await backend.names(f"{backend.remote.prefix}ac/") == [key]
     assert await backend.read(key) == second
 
@@ -614,10 +614,10 @@ async def test_an_s3_row_answer_that_names_no_length_is_refused_past_the_size_li
     mocker: MockerFixture,
 ) -> None:
     """C7 on S3, for an answer with no ``ContentLength`` (an S3-compatible store sending the row
-    chunked): a row of exactly the size a row may hold (``protocol.MAX_ROW_BYTES``) reads whole,
+    chunked): a row of exactly the size a row may hold (``keys.MAX_ROW_BYTES``) reads whole,
     with its ETag; a larger one is refused once one byte past that size has come, naming the row
     and the bytes that came, and no more of it is read."""
-    limit = protocol.MAX_ROW_BYTES
+    limit = keys.MAX_ROW_BYTES
     etag = '"0123456789abcdef0123456789abcdef"'
     fits = _UnsizedBody(b" " * limit)
     too_large = _UnsizedBody(b" " * (limit + 3 * _CHUNK))
@@ -635,7 +635,7 @@ async def test_an_s3_row_answer_that_names_no_length_is_refused_past_the_size_li
     with pytest.raises(exceptions.RemoteError) as refused:
         await remote.get_run_cache_body(_STAGE, _RUN_KEY)
 
-    assert row == protocol.RowVersion(b" " * limit, etag)
+    assert row == keys.RowVersion(b" " * limit, etag)
     assert type(refused.value) is exceptions.RemoteRowTooLargeError
     assert str(refused.value) == (
         f"s3://bucket/prefix/ac/{_STAGE}/{_RUN_KEY}.json holds {limit + 1} bytes, more than the "

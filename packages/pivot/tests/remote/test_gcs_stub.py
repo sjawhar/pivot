@@ -35,7 +35,7 @@ from gcloud.aio.auth import token as gcloud_token
 from gcloud.aio.storage import storage as gcloud_storage_impl
 
 from pivot import config, exceptions, project
-from pivot.remote import gcs, protocol, sync
+from pivot.remote import gcs, keys, sync
 from pivot.storage import cache, restore, state
 
 if TYPE_CHECKING:
@@ -1183,7 +1183,7 @@ async def test_gcs_replace_reads_the_real_answers(google: _Google) -> None:
         "train", _RUN_KEY, _CAPTURED_DELETED_BODY, _CAPTURED_REPLACED_GENERATION
     )
 
-    assert row == protocol.RowVersion(_CAPTURED_CREATE_BODY, _CAPTURED_GENERATION)
+    assert row == keys.RowVersion(_CAPTURED_CREATE_BODY, _CAPTURED_GENERATION)
     assert (replaced, stale, deleted) == (True, False, False)
     assert sent == [
         (_CAPTURED_GENERATION, first),
@@ -1268,7 +1268,7 @@ async def test_a_gcs_row_read_never_pairs_old_bytes_with_a_newer_generation(
     )
 
     assert order == ["metadata", "media", "upload"]
-    assert row == protocol.RowVersion(newer, read_at)
+    assert row == keys.RowVersion(newer, read_at)
     assert replaced is False
     assert stored.body == newer
 
@@ -1343,16 +1343,16 @@ async def test_a_retried_row_put_that_finds_its_own_row_is_not_a_failure(
 
     assert created is False
     assert sent == ["0", "0"]
-    assert row == protocol.RowVersion(body, str(stored.generation))
+    assert row == keys.RowVersion(body, str(stored.generation))
 
 
 async def test_a_gcs_row_over_the_size_limit_is_refused_before_its_bytes_are_read(
     google: _Google,
 ) -> None:
     """C7: the row's metadata reports one byte over the size a row may hold
-    (``protocol.MAX_ROW_BYTES``). The get refuses the row by that size, naming the row and both
+    (``keys.MAX_ROW_BYTES``). The get refuses the row by that size, naming the row and both
     sizes, and never asks for its bytes."""
-    limit = protocol.MAX_ROW_BYTES
+    limit = keys.MAX_ROW_BYTES
 
     async def metadata(request: web.Request) -> web.StreamResponse:
         return web.json_response(
@@ -1418,7 +1418,7 @@ async def test_a_gcs_row_body_read_asks_for_the_bytes_alone(google: _Google) -> 
     missing = await remote.get_run_cache_body("train", _RUN_KEY)
 
     assert (body, alone) == (_CAPTURED_CREATE_BODY, (0, 1))
-    assert row == protocol.RowVersion(_CAPTURED_CREATE_BODY, str(stored.generation))
+    assert row == keys.RowVersion(_CAPTURED_CREATE_BODY, str(stored.generation))
     assert missing is None
     assert (google.counts["metadata"], google.counts["media"]) == (1, 3)
 
@@ -1430,7 +1430,7 @@ async def test_a_gcs_row_body_over_the_size_limit_is_refused_before_its_bytes_ar
     the size a row may hold, and the answer then breaks off. The read refuses the row by that
     length, naming the row and both sizes, before it reads a byte: reading would have failed on
     the broken answer instead."""
-    limit = protocol.MAX_ROW_BYTES
+    limit = keys.MAX_ROW_BYTES
 
     async def too_large(request: web.Request) -> web.StreamResponse:
         response = web.StreamResponse(headers={"Content-Length": str(limit + 1)})
@@ -1459,9 +1459,9 @@ async def test_a_gcs_row_body_that_names_no_length_is_refused_past_the_size_limi
 ) -> None:
     """C7, for a read of the bytes alone: the media answer names no length (chunked, as Cloud
     Storage sends an object it decompresses) and sends more than the size a row may hold. The
-    read stops once more than that has come and refuses the row, naming it and the bytes that
-    came."""
-    limit = protocol.MAX_ROW_BYTES
+    read stops one byte past that size, as S3's does, and refuses the row, naming it and the
+    bytes that came."""
+    limit = keys.MAX_ROW_BYTES
     chunk = b" " * (1024 * 1024)
 
     async def endless(request: web.Request) -> web.StreamResponse:
@@ -1481,7 +1481,7 @@ async def test_a_gcs_row_body_that_names_no_length_is_refused_past_the_size_limi
 
     assert type(exc_info.value) is exceptions.RemoteRowTooLargeError
     message = str(exc_info.value)
-    assert message.startswith(f"{_ROW_LOCATION} holds "), message
-    assert message.endswith(f" bytes, more than the {limit} bytes a run-cache row may hold")
-    came = int(message.removeprefix(f"{_ROW_LOCATION} holds ").split(" ", 1)[0])
-    assert limit < came <= limit + gcs.STREAM_CHUNK_SIZE, message
+    assert message == (
+        f"{_ROW_LOCATION} holds {limit + 1} bytes, more than the {limit} bytes a run-cache row "
+        + "may hold"
+    )

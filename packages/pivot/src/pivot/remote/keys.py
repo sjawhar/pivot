@@ -3,7 +3,8 @@
 A cache object with hash ``abcdef1234567890`` lives at ``<prefix>files/ab/cdef1234567890`` on
 every remote, and every backend verifies downloaded bytes with the same streaming digest before
 they reach the cache. A run-cache row lives at ``<prefix>ac/<stage name>/<run key>.json``, outside
-``files/``. Changing the hash algorithm or the key layout changes this module only.
+``files/``, holds at most ``MAX_ROW_BYTES``, and every backend reads its bytes through
+``read_row_body``. Changing the hash algorithm or the key layout changes this module only.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import contextlib
 import os
 import re
 import tempfile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import xxhash
 
@@ -27,6 +28,11 @@ if TYPE_CHECKING:
 
 _HEX_PATTERN = re.compile(r"^[a-f0-9]{16}$")
 _RUN_KEY_PATTERN = re.compile(r"[a-f0-9]{64}")
+
+# The most bytes a run-cache row may hold. A backend refuses a larger row by the size the remote
+# reports, before it reads the bytes (``exceptions.RemoteRowTooLargeError``): a row names a
+# stage's outputs and reads, so a larger object at a row's key is no row this pivot wrote.
+MAX_ROW_BYTES = 16 * 1024 * 1024
 
 
 def validate_hash(cache_hash: str) -> None:
@@ -82,6 +88,26 @@ def run_cache_key(prefix: str, stage_name: str, run_key: str) -> str:
     return f"{prefix}ac/{stage_name}/{run_key}.json"
 
 
+def row_too_large(location: str, size: int) -> exceptions.RemoteRowTooLargeError:
+    """The refusal of the row at ``location`` (its URL) that holds ``size`` bytes, more than
+    ``MAX_ROW_BYTES``."""
+    return exceptions.RemoteRowTooLargeError(
+        f"{location} holds {size} bytes, more than the {MAX_ROW_BYTES} bytes a run-cache row may "
+        + "hold"
+    )
+
+
+class RowVersion(NamedTuple):
+    """A run-cache row's bytes as a backend read them, with the version they were read at.
+
+    The version is never newer than the bytes, so a replace at it never overwrites a row the
+    read did not see.
+    """
+
+    body: bytes
+    version: str  # S3: the ETag as S3 returns it; GCS: str(generation)
+
+
 async def _write_all_async(fd: int, data: bytes) -> None:
     """Write all bytes to fd asynchronously, handling partial writes."""
     written = 0
@@ -102,6 +128,29 @@ async def stream_to_fd(read_chunk: Callable[[], Awaitable[bytes]], fd: int) -> s
         hasher.update(chunk)
         await _write_all_async(fd, chunk)
     return hasher.hexdigest()
+
+
+async def read_row_body(
+    read: Callable[[int], Awaitable[bytes]], location: str, *, chunk_size: int, timeout: float
+) -> bytes:
+    """The bytes of the row at ``location`` that ``read(n)`` returns, at most ``n`` at a time,
+    until it returns b"": each read waits at most ``timeout`` (``asyncio.wait_for``, whose bare
+    ``TimeoutError`` each backend reports), and a row over ``MAX_ROW_BYTES`` is refused
+    (``row_too_large``) once one byte past it has come."""
+    chunks = list[bytes]()
+    received = 0
+    # Asking no more than one byte past the limit holds at most that byte more than a row may
+    # hold: each backend's read is aiohttp's StreamReader.read(n), which returns at most n bytes
+    # (aiobotocore's StreamingBody.read and gcloud-aio's StreamResponse.read, printed with
+    # inspect.getsource)
+    while chunk := await asyncio.wait_for(
+        read(min(chunk_size, MAX_ROW_BYTES + 1 - received)), timeout=timeout
+    ):
+        received += len(chunk)
+        if received > MAX_ROW_BYTES:
+            raise row_too_large(location, received)
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def check_digest(expected_hash: str, actual_hash: str, location: str) -> None:

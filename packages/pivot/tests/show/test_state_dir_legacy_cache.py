@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import state_dir as state_dir_mod
-from pivot.remote import sync
+from pivot.remote import blobs, sync
 from pivot.show import data, metrics
 from pivot.storage import cache, listing
 from pivot.types import DirManifestEntry
@@ -107,7 +107,7 @@ def test_push_names_a_legacy_cached_listing_without_copying_it_into_the_configur
     legacy.write_bytes(data_bytes)
     configured_files = set_project_root / "altstate" / "cache" / "files"
 
-    hashes = sync._blob_hashes(record, lambda _record: members, configured_files)
+    hashes = blobs.blob_hashes(record, lambda _record: members, configured_files)
 
     assert hashes == {record["hash"], "0123456789abcdef"}
     assert not (set_project_root / "altstate").exists()

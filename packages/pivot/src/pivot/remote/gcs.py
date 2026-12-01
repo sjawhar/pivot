@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, cast
 import aiohttp
 
 from pivot import config, exceptions
-from pivot.remote import batch, keys, protocol
+from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
@@ -588,7 +588,7 @@ class GCSRemote:
     async def _row_body(self, client: Storage, key: str, location: str) -> bytes:
         """The bytes of the row at ``key`` (``location``, its URL), from one media download, the
         request and its body one attempt of ``_with_retries``. A row whose answer names a
-        ``Content-Length`` over ``protocol.MAX_ROW_BYTES`` is refused (``protocol.row_too_large``)
+        ``Content-Length`` over ``keys.MAX_ROW_BYTES`` is refused (``keys.row_too_large``)
         before its bytes are read; one that sends more than that without naming its length (an
         object Cloud Storage decompresses as it sends it) is refused once more than that has come,
         by the bytes that came. Any other failure is the client library's error, for the caller to
@@ -601,18 +601,14 @@ class GCSRemote:
                 timeout=self._timeout,  # pyright: ignore[reportArgumentType] - gcloud-aio passes an aiohttp.ClientTimeout through
             )
             async with stream:
-                if stream.content_length > protocol.MAX_ROW_BYTES:
-                    raise protocol.row_too_large(location, stream.content_length)
-                chunks = list[bytes]()
-                size = 0
-                while chunk := await asyncio.wait_for(
-                    stream.read(STREAM_CHUNK_SIZE), timeout=STREAM_READ_TIMEOUT
-                ):
-                    size += len(chunk)
-                    if size > protocol.MAX_ROW_BYTES:
-                        raise protocol.row_too_large(location, size)
-                    chunks.append(chunk)
-                return b"".join(chunks)
+                if stream.content_length > keys.MAX_ROW_BYTES:
+                    raise keys.row_too_large(location, stream.content_length)
+                return await keys.read_row_body(
+                    stream.read,
+                    location,
+                    chunk_size=STREAM_CHUNK_SIZE,
+                    timeout=STREAM_READ_TIMEOUT,
+                )
 
         return await self._with_retries(attempt)
 
@@ -648,9 +644,7 @@ class GCSRemote:
                     raise _unreachable(e, "read", location) from None
                 raise _remote_error(e, "read", location) from None
 
-    async def get_run_cache_entry(
-        self, stage_name: str, run_key: str
-    ) -> protocol.RowVersion | None:
+    async def get_run_cache_entry(self, stage_name: str, run_key: str) -> keys.RowVersion | None:
         """The row's bytes with the generation they were read at; None on 404 (no row).
 
         The generation is read first (``download_metadata``), then the bytes (``_row_body``): a
@@ -658,11 +652,11 @@ class GCSRemote:
         a replace at it answers 412 and keeps the newer row. Read the other way round, older
         bytes could pair with a newer generation, and a replace at it would overwrite a row
         this read never saw. A row whose metadata reports a ``size`` over
-        ``protocol.MAX_ROW_BYTES`` is refused (``protocol.row_too_large``) and its bytes are not
+        ``keys.MAX_ROW_BYTES`` is refused (``keys.row_too_large``) and its bytes are not
         read. Any failure raises as ``_read_row`` says.
         """
 
-        async def read(client: Storage, key: str, location: str) -> protocol.RowVersion:
+        async def read(client: Storage, key: str, location: str) -> keys.RowVersion:
             # The parsed answer can be any JSON, whatever the client library's type says
             metadata = cast(
                 "object",
@@ -680,21 +674,21 @@ class GCSRemote:
                 )
             resource = cast("dict[str, object]", metadata)
             size = str(resource.get("size"))
-            if size.isdigit() and int(size) > protocol.MAX_ROW_BYTES:
-                raise protocol.row_too_large(location, int(size))
+            if size.isdigit() and int(size) > keys.MAX_ROW_BYTES:
+                raise keys.row_too_large(location, int(size))
             body = await self._row_body(client, key, location)
             generation = str(resource.get("generation"))
             if not _GENERATION.fullmatch(generation):
                 raise exceptions.RemoteConnectionError(
                     f"GCS read error for {location}: its metadata holds no generation"
                 )
-            return protocol.RowVersion(body, generation)
+            return keys.RowVersion(body, generation)
 
         return await self._read_row(stage_name, run_key, read)
 
     async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
         """The row's bytes alone, from one media download (``_row_body``) and no metadata
-        request; None on 404 (no row). A row over ``protocol.MAX_ROW_BYTES`` is refused, and any
+        request; None on 404 (no row). A row over ``keys.MAX_ROW_BYTES`` is refused, and any
         failure raised, as ``get_run_cache_entry`` does."""
         return await self._read_row(stage_name, run_key, self._row_body)
 

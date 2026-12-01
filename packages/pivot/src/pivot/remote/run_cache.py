@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 import yaml
 
 from pivot import display, exceptions, run_history, types, yaml_config
-from pivot.remote import batch, keys
+from pivot.remote import batch, blobs, keys
 from pivot.remote import config as remote_config
 from pivot.storage import cache, listing, lock, state
 
@@ -144,7 +144,7 @@ def _named_objects(
 
 def _request_miss(error: exceptions.RemoteError) -> RowMiss:
     """The miss a failed request to the remote is: ``unreadable`` for a row over the size a row
-    may hold (``protocol.MAX_ROW_BYTES``), ``unreachable`` for ``RemoteUnreachableError`` (no
+    may hold (``keys.MAX_ROW_BYTES``), ``unreachable`` for ``RemoteUnreachableError`` (no
     connection could be made or, after the retries, a row read timed out or an OS error broke
     its connection before the answer began), ``refused`` when the remote refused it (403),
     ``error`` otherwise."""
@@ -515,17 +515,15 @@ def stage_objects(
     with ``unstored`` (a dry run) its hash is added there instead. A directory whose listing
     neither holds raises (``CorruptListingError``, ``ListingMissingError``) with
     ``require_members``; without it, it names its listing alone and is added to ``unlisted``
-    (``sync._blob_hashes``). ``sync.get_target_hashes`` takes a stage target's objects from
+    (``blobs.blob_hashes``). ``sync.get_target_hashes`` takes a stage target's objects from
     this."""
-    from pivot.remote import sync  # sync imports this module
-
     metrics = {
         types.identity_key(out.identity) for out in outs if out.tag is types.ArtifactTag.METRIC
     }
     hashes = set[str]()
     for identity, output_hash in lock_data["output_hashes"].items():
         if types.identity_key(identity) not in metrics:
-            hashes |= sync.output_blobs(
+            hashes |= blobs.output_blobs(
                 output_hash,
                 stages_dir,
                 identity,

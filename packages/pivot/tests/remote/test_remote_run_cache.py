@@ -1603,11 +1603,11 @@ def test_a_row_over_the_size_limit_is_unreadable(
     remote: _Remote, clone_b: _Clone, output_queue: mp.Queue[types.OutputMessage]
 ) -> None:
     """C7: the remote holds, at the stage's key, an object one byte over the size a row may
-    hold (``protocol.MAX_ROW_BYTES``). The backend refuses it by the size it reports before the
+    hold (``keys.MAX_ROW_BYTES``). The backend refuses it by the size it reports before the
     bytes are read, and the stage runs after a miss of kind ``unreadable`` naming that size."""
     info = _info(clone_b, remote=_ref(remote))
     key = _run_key(clone_b, info)
-    limit = protocol.MAX_ROW_BYTES
+    limit = keys.MAX_ROW_BYTES
     _put_row(remote, key, b" " * (limit + 1))
 
     hit = asyncio.run(run_cache.lookup_row(remote, _STAGE, key, info["outs"], clone_b.files))
@@ -2099,7 +2099,7 @@ def _around_row_reads(
     pending_before = list(before or [])
     pending_after = list(after or [])
 
-    async def reading(self: _Remote, stage_name: str, run_key: str) -> protocol.RowVersion | None:
+    async def reading(self: _Remote, stage_name: str, run_key: str) -> keys.RowVersion | None:
         if pending_before:
             await pending_before.pop(0)()
         row = await read(self, stage_name, run_key)  # pyright: ignore[reportArgumentType] - self is the backend's instance

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import errno
 import os
+import time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,6 +17,7 @@ from tests.remote import test_gcs_stub, test_s3_remote
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Awaitable, Callable
 
     from pytest_mock import MockerFixture
 
@@ -181,6 +184,71 @@ def test_run_cache_key_layout(stage_name: str, expected: str | None) -> None:
             keys.run_cache_key("cache/", stage_name, _RUN_KEY)
     else:
         assert keys.run_cache_key("cache/", stage_name, _RUN_KEY) == expected
+
+
+# -----------------------------------------------------------------------------
+# Run-cache row bodies: read at most one byte past MAX_ROW_BYTES (every backend's row read)
+# -----------------------------------------------------------------------------
+
+
+def _row_reader(body: bytes, asks: list[tuple[int, int]]) -> Callable[[int], Awaitable[bytes]]:
+    """A ``read(n)`` that serves ``body`` at most ``n`` bytes at a time, recording in ``asks``
+    the bytes it had served and the ``n`` asked, for each read."""
+    served = 0
+
+    async def read(n: int) -> bytes:
+        nonlocal served
+        asks.append((served, n))
+        chunk = body[served : served + n]
+        served += len(chunk)
+        return chunk
+
+    return read
+
+
+async def _never_answers(_n: int) -> bytes:
+    """A ``read(n)`` that never returns, as a stalled body's does."""
+    await asyncio.Event().wait()
+    return b""
+
+
+async def test_read_row_body_reads_at_most_one_byte_past_the_size_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row body of exactly ``MAX_ROW_BYTES`` reads whole; one byte more is refused, naming the
+    ``MAX_ROW_BYTES + 1`` bytes that came; no read asks for more than one byte past the limit,
+    though ``chunk_size`` is larger; and a read that never returns raises the bare
+    ``TimeoutError`` each backend reports, after ``timeout``."""
+    limit = 10
+    monkeypatch.setattr(keys, "MAX_ROW_BYTES", limit)
+    location = "s3://bucket/ac/train/run.json"
+    fits_asks = list[tuple[int, int]]()
+    over_asks = list[tuple[int, int]]()
+
+    fits = await keys.read_row_body(
+        _row_reader(b" " * limit, fits_asks), location, chunk_size=4, timeout=5
+    )
+    with pytest.raises(exceptions.RemoteError) as refused:
+        await keys.read_row_body(
+            _row_reader(b" " * (limit + 1), over_asks), location, chunk_size=4, timeout=5
+        )
+    started = time.monotonic()
+    with pytest.raises(TimeoutError) as stalled:
+        # The outer wait ends the test should the helper's own timeout never fire
+        await asyncio.wait_for(
+            keys.read_row_body(_never_answers, location, chunk_size=4, timeout=0.05), timeout=5
+        )
+    waited = time.monotonic() - started
+
+    assert fits == b" " * limit
+    assert type(refused.value) is exceptions.RemoteRowTooLargeError
+    assert str(refused.value) == (
+        f"{location} holds {limit + 1} bytes, more than the {limit} bytes a run-cache row may hold"
+    )
+    for received, asked in [*fits_asks, *over_asks]:
+        assert 0 < asked <= limit + 1 - received, (received, asked)
+    assert type(stalled.value) is TimeoutError
+    assert waited < 1, waited
 
 
 # -----------------------------------------------------------------------------

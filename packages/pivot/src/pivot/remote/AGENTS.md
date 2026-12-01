@@ -28,9 +28,11 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   `protocol.open_remote(url)`, never from a backend class. `config.validate_remote_url` is the
   one URL grammar.
 - What both backends must agree on lives once: the object key layout, hash validation, the
-  digest and the atomic download in `keys.py`; the existence strategy, which object names are
-  cache objects, and a failed transfer as `TransferResult(success=False)` in `batch.py`. A check
-  on one object belongs in the backend's per-object coroutine.
+  digest, the atomic download, and a row's size limit, version and body read
+  (`keys.MAX_ROW_BYTES`, `keys.RowVersion`, `keys.read_row_body`) in `keys.py`; the existence
+  strategy, which object names are cache objects, and a failed transfer as
+  `TransferResult(success=False)` in `batch.py`. A check on one object belongs in the backend's
+  per-object coroutine.
 - A run-cache row lives at `<prefix>ac/<stage name>/<64-hex run key>.json` (`keys.run_cache_key`,
   which refuses a stage name no lock file could have and a run key that is not 64 lower-case hex
   before any request), beside the cache objects under `<prefix>files/`. Every listing reads

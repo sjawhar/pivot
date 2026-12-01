@@ -7,7 +7,7 @@ import os
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from pivot import config, exceptions
-from pivot.remote import batch, keys, protocol
+from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
@@ -538,12 +538,10 @@ class S3Remote:
             _CREATE_REFUSALS,
         )
 
-    async def get_run_cache_entry(
-        self, stage_name: str, run_key: str
-    ) -> protocol.RowVersion | None:
+    async def get_run_cache_entry(self, stage_name: str, run_key: str) -> keys.RowVersion | None:
         """The row's bytes and the ETag S3 returned with them, from one ``get_object``; None on
-        404 (no row). A row whose ``ContentLength`` is over ``protocol.MAX_ROW_BYTES`` is refused
-        (``protocol.row_too_large``) before its body is read; an answer that names no length (an
+        404 (no row). A row whose ``ContentLength`` is over ``keys.MAX_ROW_BYTES`` is refused
+        (``keys.row_too_large``) before its body is read; an answer that names no length (an
         S3-compatible store sending it chunked) is read up to one byte past that size, and
         refused when that byte comes, by the bytes that came. A read S3 did not answer within
         ``STREAM_READ_TIMEOUT`` (botocore's ``ReadTimeoutError``, which is no
@@ -564,20 +562,14 @@ class S3Remote:
                 try:
                     # The stubs call it required; a store sending the row chunked names none
                     size = cast("int | None", response.get("ContentLength"))
-                    if size is not None and size > protocol.MAX_ROW_BYTES:
-                        raise protocol.row_too_large(location, size)
-                    chunks = list[bytes]()
-                    received = 0
-                    # Each read returns at most the bytes asked, and maybe fewer; each waits at
-                    # most STREAM_READ_TIMEOUT, as an object download's chunk does
-                    while chunk := await asyncio.wait_for(
-                        stream.read(min(STREAM_CHUNK_SIZE, protocol.MAX_ROW_BYTES + 1 - received)),
+                    if size is not None and size > keys.MAX_ROW_BYTES:
+                        raise keys.row_too_large(location, size)
+                    body = await keys.read_row_body(
+                        stream.read,
+                        location,
+                        chunk_size=STREAM_CHUNK_SIZE,
                         timeout=STREAM_READ_TIMEOUT,
-                    ):
-                        received += len(chunk)
-                        if received > protocol.MAX_ROW_BYTES:
-                            raise protocol.row_too_large(location, received)
-                        chunks.append(chunk)
+                    )
                 finally:
                     with contextlib.suppress(Exception):
                         stream.close()  # pyright: ignore[reportUnknownMemberType]
@@ -592,7 +584,7 @@ class S3Remote:
             raise _row_error(e, "read", location) from e
         except (aiohttp.ClientError, OSError, TimeoutError) as e:
             raise _row_stream_error(e, location) from e
-        return protocol.RowVersion(b"".join(chunks), response["ETag"])
+        return keys.RowVersion(body, response["ETag"])
 
     async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
         """The row's bytes, from the same one ``get_object`` (``get_run_cache_entry``): S3
