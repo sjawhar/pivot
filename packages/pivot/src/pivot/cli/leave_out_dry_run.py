@@ -254,10 +254,11 @@ def explanations(  # noqa: PLR0913 - the run's options, each shown as the run ta
 ) -> Explained:
     """What ``pivot repro --all --keep-going`` of ``stages_list`` would do, for ``--dry-run``
     and ``--explain``: the stage explanations, a row for each mapped stage that does not expand
-    (``_explain_rows``), each orphaned instance the run would remove, mapped to its mapped stage
-    (``status.orphaned_instances``: of each mapped stage the run expands without refusing,
-    ``cli_helpers.eligible_templates``, unless it commits nothing), and each target it leaves
-    out. The command refuses ``--allow-missing`` in this mode, so no missing input is allowed.
+    (``_explain_rows``), each orphaned instance the run would remove, mapped to its stage or
+    mapped stage (``status.orphaned_instances``: of each stage the run holds and each mapped
+    stage it expands without refusing, ``cli_helpers.removing_stages``, unless it commits
+    nothing), and each target it leaves out. The command refuses ``--allow-missing`` in this
+    mode, so no missing input is allowed.
 
     The run's decisions before it expands (``plan_run``) leave out stages and targets; when
     targets were left out and none is left, nothing is explained, as the run runs nothing. The
@@ -272,8 +273,8 @@ def explanations(  # noqa: PLR0913 - the run's options, each shown as the run ta
     stage upstream of a mapped stage included, the instances of each mapped stage of it that
     expands, and a row for each mapped stage of it that does not. A left-out stage, every
     instance of a left-out mapped stage, its row and its orphaned instances are not shown, and a
-    left-out stage changes no orphan the run would remove (``cli_helpers.eligible_templates``
-    over the stages the run keeps). With ``checkout_missing``, a notice on stderr names each
+    left-out stage changes no orphan the run would remove (``cli_helpers.removing_stages`` over
+    the stages the run keeps). With ``checkout_missing``, a notice on stderr names each
     mapped stage shown as not yet expanded that the run may expand (``_log_restore_limits``).
     With ``remote`` (``--remote-run-cache``), the run-cache walk on it decides each stage, the
     mapped stages' producers included (``status.walk_run_cache``), as for any other mode.
@@ -322,7 +323,7 @@ def explanations(  # noqa: PLR0913 - the run's options, each shown as the run ta
     removing = (
         []
         if no_commit
-        else cli_helpers.eligible_templates(
+        else cli_helpers.removing_stages(
             kept,
             order,
             force=force,

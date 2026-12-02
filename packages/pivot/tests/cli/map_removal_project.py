@@ -1,0 +1,318 @@
+"""Shared real-project fixtures and CLI helpers for map removal tests."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+import yaml
+
+from pivot.storage import cache, state
+from tests import helpers
+
+if TYPE_CHECKING:
+    import pathlib
+    import subprocess
+    from collections.abc import Mapping
+
+
+PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    if any(value < 0 for value in entries.values()):
+        raise ValueError("a negative entry")
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def cut(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 2}
+
+
+@stage
+def pack(
+    cut: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"cut.yaml": cut, "doubled.yaml": {"value": cut["cut"] * 2}}
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    pack(cut(pipeline.map(planned)))
+"""
+
+
+DROPPED = ("p/cut@b", "p/pack@b")
+
+
+KEPT = ("p/cut@a", "p/cut@c", "p/pack@a", "p/pack@c")
+
+
+def ok(proc: subprocess.CompletedProcess[str]) -> str:
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    return out
+
+
+def stdout(proc: subprocess.CompletedProcess[str]) -> str:
+    ok(proc)
+    return proc.stdout
+
+
+def write_plan(root: pathlib.Path, plan: Mapping[str, int]) -> None:
+    (root / "data" / "raw").mkdir(parents=True, exist_ok=True)
+    (root / "data" / "raw" / "plan.yaml").write_text(yaml.safe_dump(dict(plan)))
+
+
+def project(
+    tmp_path: pathlib.Path,
+    pipeline: str = PIPELINE,
+    *,
+    no_commit: bool = False,
+    plan: Mapping[str, int] | None = None,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A git project holding ``pipeline``, by default a mapped one, run once over keys a, b and c
+    (``plan``: over its keys; ``no_commit``: with ``--no-commit``)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "project"
+    root.mkdir()
+    for args in (
+        ("git", "init", "-q"),
+        ("git", "config", "user.email", "t@example.com"),
+        ("git", "config", "user.name", "t"),
+    ):
+        ok(helpers.run_cli(root, home, *args))
+    ok(helpers.run_pivot(root, home, "init"))
+    (root / "pipeline.py").write_text(pipeline)
+    write_plan(root, {"a": 1, "b": 2, "c": 3} if plan is None else plan)
+    ok(helpers.run_pivot(root, home, "repro", *(["--no-commit"] if no_commit else [])))
+    return root, home
+
+
+def snapshot(root: pathlib.Path) -> dict[str, bytes]:
+    """Every file of the outputs, the locks and listings, and the cache, with its bytes."""
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for top in ("data", ".pivot/stages", ".pivot/cache/files")
+        for path in (root / top).rglob("*")
+        if path.is_file()
+    }
+
+
+def dropped_by_the_producer_alone(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """The project after key b left the plan in a run of the producer alone: `pivot repro p/plan`
+    expands nothing, so it removes nothing, and `p/plan` is current with a listing without b."""
+    root, home = project(tmp_path)
+    write_plan(root, {"a": 1, "c": 3})
+    ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    return root, home
+
+
+def instance_files(root: pathlib.Path, instance: str) -> list[str]:
+    """The instance's files beside its lock, relative to the stages directory."""
+    stages = root / ".pivot" / "stages"
+    return sorted(str(path.relative_to(stages)) for path in stages.glob(f"{instance}[.=]*"))
+
+
+def outputs(root: pathlib.Path, instance: str) -> pathlib.Path:
+    """The instance's output in the workspace: `p/cut`'s a file, `p/pack`'s a directory."""
+    name = instance.removeprefix("p/")
+    return root / "data" / "p" / (f"{name}.yaml" if name.startswith("cut@") else name)
+
+
+def output_objects(root: pathlib.Path, instance: str) -> set[str]:
+    """Every cache object the instance's outputs need: each hash its lock records for them (a
+    file's, a directory's listing) and each file its outputs hold now."""
+    document = yaml.safe_load((root / ".pivot" / "stages" / f"{instance}.lock").read_text())
+    records = document["records"] if "records" in document else document
+    objects = set[str]()
+    for entry in records["outs"]:
+        objects.update(entry[key] for key in ("hash", "listing") if key in entry)
+    output = outputs(root, instance)
+    files = [output] if output.is_file() else [path for path in output.rglob("*") if path.is_file()]
+    objects.update(cache.hash_file(path, None)[0] for path in files)
+    return objects
+
+
+def status_document(root: pathlib.Path, home: pathlib.Path, *targets: str) -> dict[str, Any]:
+    ran = helpers.run_pivot(root, home, "status", "--stages-only", "--json", *targets)
+    return json.loads(stdout(ran))
+
+
+def status_rows(root: pathlib.Path, home: pathlib.Path) -> dict[str, str]:
+    return {row["name"]: row["status"] for row in status_document(root, home)["stages"]}
+
+
+def assert_kept_whole(root: pathlib.Path, instance: str) -> None:
+    assert (root / ".pivot" / "stages" / f"{instance}.lock").is_file(), instance
+    assert outputs(root, instance).exists(), instance
+    if instance.startswith("p/pack@"):
+        assert f"{instance}=.listing" in instance_files(root, instance), instance
+
+
+def rewrite_no_commit_record(
+    state_dir: pathlib.Path, instance: str, update: Mapping[str, object]
+) -> None:
+    with state.StateDB(state_dir) as state_db:
+        record = dict(state_db.get_no_commit_record(instance) or {})
+        record.update(update)
+        state_db.apply_deferred_writes(
+            instance,
+            [],
+            {"no_commit_record": record},  # pyright: ignore[reportArgumentType] - test fixture
+        )
+
+
+MAPPED = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def count(entry: dict[str, int]) -> dict[str, int]:
+    return {"count": 1}
+
+
+@stage
+def pack(
+    entry: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {"entry.yaml": entry}
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    count(pipeline.map(planned))
+    pack(pipeline.map(planned))
+"""
+
+
+OLD_COUNTS = ("p/count@a", "p/count@b", "p/count@c")
+
+
+PACKS = ("p/pack@a", "p/pack@b", "p/pack@c")
+
+
+def unmap_count() -> str:
+    """`_MAPPED` with `p/count` reading the whole directory under the same name."""
+    return MAPPED.replace(
+        'def count(entry: dict[str, int]) -> dict[str, int]:\n    return {"count": 1}',
+        "def count(files: dict[str, dict[str, int]]) -> dict[str, int]:\n"
+        + '    return {"count": len(files)}',
+    ).replace("    count(pipeline.map(planned))\n", "    count(planned)\n")
+
+
+def unmap_pack() -> str:
+    """`_MAPPED` with `p/pack` copying the whole directory under the same name."""
+    return (
+        MAPPED.replace(
+            "def pack(\n    entry: dict[str, int],\n",
+            "def pack(\n    files: dict[str, dict[str, int]],\n",
+        )
+        .replace(
+            '    return {"entry.yaml": entry}',
+            "    return files",
+        )
+        .replace("    pack(pipeline.map(planned))\n", "    pack(planned)\n")
+    )
+
+
+def count_output(root: pathlib.Path, instance: str) -> pathlib.Path:
+    return root / "data" / f"{instance}.yaml"
+
+
+def assert_old_count_kept(root: pathlib.Path, instance: str) -> None:
+    assert (root / ".pivot" / "stages" / f"{instance}.lock").is_file(), instance
+    assert yaml.safe_load(count_output(root, instance).read_text()) == {"count": 1}, instance
+
+
+def events(proc: subprocess.CompletedProcess[str]) -> list[dict[str, object]]:
+    return [json.loads(line) for line in stdout(proc).splitlines() if line.startswith("{")]
+
+
+def removals(out: str) -> list[str]:
+    """Each line of a run's output that names instances the run removed."""
+    return [line for line in out.splitlines() if "; removed " in line]
+
+
+def removed_stage_report(count: int) -> str:
+    """`pivot status`'s suggestion for ``count`` lock and listing files of removed stages."""
+    files = "file" if count == 1 else "files"
+    return (
+        f"{count} orphaned lock or listing {files} from renamed/removed stages. "
+        + "Old outputs may still exist on disk."
+    )
+
+
+def completed(events: list[dict[str, object]]) -> dict[object, tuple[object, object]]:
+    """Each stage a `--json` run completed, with its status and reason."""
+    return {
+        event["stage"]: (event["status"], event["reason"])
+        for event in events
+        if event["type"] == "stage_complete"
+    }
+
+
+LEFTOVER_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def pack(entry: dict[str, int]) -> dict[str, int]:
+    return {"packed": sum(entry.values())}
+
+
+with Pipeline("p") as pipeline:
+    entries = pipeline.input("plan.yaml", t=dict[str, int])
+    planned = plan(entries)
+    CALLS
+"""
+
+
+ONE_FILE_OR_ALL = LEFTOVER_PIPELINE.replace(
+    'return {"packed": sum(entry.values())}', 'return {"n": len(entry)}'
+)
+"""`pack` takes one key's file (an instance, or a variant reading that file) or the whole
+directory (unmapped), and writes how many entries it got."""
+
+
+VARIANT_LOOP = (
+    'for key in ("a", "b", "c"):\n'
+    + "        with pipeline.variant(key):\n"
+    + '            pack(planned[f"{key}.yaml"])'
+)
+
+
+def record_instance_of(root: pathlib.Path, stage: str) -> object:
+    """What the stage's `nocommit:` record names in `instance_of`: None without the field,
+    ``"no record"`` without a record."""
+    with state.StateDB(root / ".pivot", readonly=True) as state_db:
+        record = state_db.get_no_commit_record(stage)
+    if record is None:
+        return "no record"
+    return record["instance_of"] if "instance_of" in record else None

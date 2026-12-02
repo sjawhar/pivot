@@ -874,6 +874,8 @@ def prepare_worker_info(
     # The workers started with other digests: the coordinator loaded user code since then.
     if (digests := loaded_source.digests_for_stage()) is not None:
         info["loaded_sources"] = digests
+    if "instance_of" in stage_info:
+        info["instance_of"] = stage_info["instance_of"]
     # The submodules the stage reads through their packages (`read_submodules`), sent with the
     # stage as `_sent_submodules` decides, for the worker to bind on its package before anything
     # of the stage runs.

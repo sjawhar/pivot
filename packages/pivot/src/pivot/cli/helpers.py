@@ -405,7 +405,7 @@ def run_templates(targets: list[str] | None) -> list[str]:
     return [name for name in run_order(targets) if name in templates]
 
 
-def eligible_templates(
+def removing_stages(
     result: Expansion,
     order: list[str],
     *,
@@ -413,12 +413,14 @@ def eligible_templates(
     allow_uncached_incremental: bool = False,
     stages: dict[str, RegistryStageInfo] | None = None,
 ) -> list[str]:
-    """The templates a run whose execution order is ``order`` (``run_order`` of its targets)
-    expands and can therefore remove an orphan of: those in its order when no global
-    incremental-output refusal stops the run and no template incremental-output refusal stops
-    that template or one it is mapped over. Status and ``repro --dry-run`` use this rule so
-    neither promises a removal a run never reaches. ``stages``: the run's graph, which ``order``
-    is over, as ``run_order`` takes it."""
+    """The stages and templates of a run whose execution order is ``order`` (``run_order`` of
+    its targets) that can lose an orphan in it, in that order: when no global incremental-output
+    refusal stops the run, each stage, which loses the instances it keeps from when it was
+    mapped (``status.orphaned_instances``), and each template that no template
+    incremental-output refusal stops, itself or one it is mapped over, which loses each instance
+    whose key left its producer's listing when it expands. Status and ``repro --dry-run`` use
+    this rule so neither promises a removal a run never reaches. ``stages``: the run's graph,
+    which ``order`` is over, as ``run_order`` takes it."""
     pipeline = get_pipeline()
     templates = set(pipeline.list_templates())
     if stages is None:
@@ -442,7 +444,7 @@ def eligible_templates(
             force=force,
         ):
             refused.add(name)
-    return [name for name in order if name in templates and name not in refused]
+    return [name for name in order if name not in refused]
 
 
 def get_workspace_store() -> WorkspaceStore | None:

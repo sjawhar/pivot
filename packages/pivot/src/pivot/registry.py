@@ -64,6 +64,9 @@ class RegistryStageInfo(TypedDict):
             the module where it pickles it by value and it pickles alone, for its worker to bind
             on the package (`executor.core.prepare_worker_info`). Absent while the fingerprint is
             not computed.
+        instance_of: For an instance of a mapped stage (``instantiate``), that stage's name,
+            which every lock and ``--no-commit`` record of the instance records; absent for
+            every other stage.
     """
 
     func: Callable[..., Any]
@@ -84,6 +87,7 @@ class RegistryStageInfo(TypedDict):
     input_paths: dict[str, str]
     unsafe_fingerprint: bool
     read_submodules: NotRequired[tuple[str, ...]]
+    instance_of: NotRequired[str]
 
 
 class MapTemplate(TypedDict):
@@ -476,8 +480,8 @@ def instance_outputs(template: MapTemplate, key: str) -> list[types.ArtifactRef]
 def instantiate(template: MapTemplate, key: str, file_key: str) -> RegistryStageInfo:
     """Template ``template``'s stage for one key: named ``<template>@<key>``, its entry reading
     file ``file_key`` of the source directory, each mapped dependency on an upstream template
-    reading that template's instance of the key, and its outputs its own
-    (``instance_outputs``)."""
+    reading that template's instance of the key, its outputs its own (``instance_outputs``), and
+    ``instance_of`` the template's name."""
     declared = template["info"]
     name = f"{declared['name']}@{key}"
 
@@ -522,6 +526,7 @@ def instantiate(template: MapTemplate, key: str, file_key: str) -> RegistryStage
         code_deps=list(declared["code_deps"]),
         input_paths=dict(declared["input_paths"]),
         unsafe_fingerprint=False,
+        instance_of=declared["name"],
     )
 
 

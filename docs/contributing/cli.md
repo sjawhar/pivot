@@ -25,6 +25,9 @@ This decorator provides:
 2. **Error handling** - Converts `PivotError` exceptions to user-friendly `ClickException` messages with their suggestion. Any other exception becomes one line from `exceptions.describe_error`, never a Python repr: an `OSError` as `<strerror>: <path>` (`<strerror>: <path> -> <path2>` for two paths, `<strerror>` for none), anything else as `Unexpected <type>: <message>`; `pivot --verbose` logs its traceback. Let an unexpected exception reach this handler rather than printing `str(e)` or `repr(e)` yourself; `ctx.exit(code)` passes through with its exit code.
 
 `allow_all=True` adds a `--all` flag that discovers every pipeline in the project.
+Set `fail_on_partial_discovery=True` for commands that must exit 1 after
+processing the valid pipelines if initial `--all` discovery skips a failed load.
+`list`, `status`, `run`, and `repro` use this option.
 
 ```python
 from pivot.cli import decorators as cli_decorators

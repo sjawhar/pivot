@@ -60,7 +60,7 @@ import pytest
 import yaml
 
 from pivot import cli, run_history, types
-from pivot.cli import repro as repro_cmd
+from pivot.cli import _run_common
 from pivot.remote import keys, storage
 from pivot.storage import listing, lock, state
 from tests import conftest, helpers
@@ -517,8 +517,7 @@ def test_without_the_option_no_command_touches_a_row(
     ``replace_run_cache_entry``) patched to raise, exits 0 and ends as the same form ends in a
     fresh clone once the rows are gone: the same exit code and output, the same stage runs,
     files and local rows, and the remote the same but for the rows, which stay as placed. No row
-    call was made. The JSONL schema version stays 3, its value at v0.11.3 and on main
-    (``cli/repro.py``).
+    call was made. The JSONL schema version stays 4, its value on main (``cli/_run_common.py``).
 
     The patch reaches this process alone; a worker that read a row would restore its stage
     instead of running it, which the stage runs and the output would show."""
@@ -554,4 +553,4 @@ def test_without_the_option_no_command_touches_a_row(
     assert with_rows.exit_code == 0, with_rows.stdout + with_rows.stderr
     assert with_rows._replace(remote={}) == without_rows._replace(remote={})
     assert with_rows.remote == {**without_rows.remote, **placed}
-    assert repro_cmd._JSONL_SCHEMA_VERSION == 3
+    assert _run_common.JSONL_SCHEMA_VERSION == 4

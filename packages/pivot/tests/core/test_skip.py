@@ -336,6 +336,30 @@ def test_diff_dep_hashes_identity_keyed() -> None:
     assert added[0]["identity"] == _id("extra")
 
 
+def test_diff_dep_hashes_orders_keyless_and_keyed_dependencies_of_one_producer() -> None:
+    old: dict[ArtifactIdentity, HashInfo] = {
+        _id("plan"): FileHash(hash="directory-before"),
+        _id("plan", "removed"): FileHash(hash="gone"),
+        _id("plan", "unchanged"): FileHash(hash="same"),
+    }
+    new: dict[ArtifactIdentity, HashInfo] = {
+        _id("plan", "unchanged"): FileHash(hash="same"),
+        _id("plan", "added"): FileHash(hash="new"),
+        _id("plan"): FileHash(hash="directory-after"),
+    }
+
+    changes = skip.diff_dep_hashes(old, new)
+
+    assert [
+        (change["identity"], change["change_type"], change["old_hash"], change["new_hash"])
+        for change in changes
+    ] == [
+        (_id("plan"), "modified", "directory-before", "directory-after"),
+        (_id("plan", "added"), "added", None, "new"),
+        (_id("plan", "removed"), "removed", "gone", None),
+    ]
+
+
 def test_check_stage_identity_keyed_dep_hashes() -> None:
     """check_stage accepts ArtifactIdentity-keyed dep_hashes and out_paths."""
     lock_data = LockData(

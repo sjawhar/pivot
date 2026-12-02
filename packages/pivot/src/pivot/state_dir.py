@@ -507,8 +507,11 @@ def other_state_dir_for(state_dir: pathlib.Path) -> pathlib.Path | None:
     """The project's other state directory, where state it recorded earlier can still be.
 
     One resolver answers "where does this project's recorded state live for reading", in both
-    directions. A reader that misses an entry under ``state_dir`` looks there; a writer never
-    does. ``.pivot`` for the configured directory: Pivot 0.5.2 kept its state there, and so
+    directions. A reader that misses an entry under ``state_dir`` looks there.
+    Writers may update or remove an existing ``nocommit:`` record there. A
+    committed variant can clear stale instance membership from its lock there
+    (``storage.lock.StageLock``), but no run creates a new lock there.
+    ``.pivot`` for the configured directory: Pivot 0.5.2 kept its state there, and so
     does a run made before ``core.state_dir`` was set or while it cannot be used. The
     configured path for ``.pivot``, when the record fell back to ``.pivot`` because that path
     cannot be written although it still holds this project's state
@@ -532,6 +535,14 @@ def other_state_dir_for(state_dir: pathlib.Path) -> pathlib.Path | None:
     if configured != state_dir or configured == default:
         return None
     return default
+
+
+def readable_state_dirs(state_dir: pathlib.Path) -> list[pathlib.Path]:
+    """``state_dir`` and the project's other one (``other_state_dir_for``), when it has one:
+    every state directory that can hold a ``nocommit:`` record of a stage whose state is in
+    ``state_dir``, both readable during a ``core.state_dir`` move."""
+    other = other_state_dir_for(state_dir)
+    return [state_dir] if other is None else [state_dir, other]
 
 
 def other_stages_dir_for(stages_dir: pathlib.Path) -> pathlib.Path | None:

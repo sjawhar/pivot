@@ -397,21 +397,17 @@ def test_discover_all_pipelines_returns_none_when_empty(tmp_path: pathlib.Path) 
     assert discovery.discover_pipeline(project_root=tmp_path, all_pipelines=True) is None
 
 
-def test_discover_all_pipelines_skips_failed_loads(
-    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """--all skips invalid modules while retaining valid sibling pipelines."""
+def test_discover_all_pipelines_skips_non_pivot_files(tmp_path: pathlib.Path) -> None:
+    """--all retains valid stages when another file defines no Pivot pipeline."""
     _helper_write_pipeline(tmp_path / "valid", "valid", "stage")
-    bad = tmp_path / "invalid"
-    bad.mkdir()
-    (bad / "pipeline.py").write_text("pipeline = object()\n")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "pipeline.py").write_text("pipeline = object()\n")
 
-    with caplog.at_level(logging.WARNING):
-        combined = discovery.discover_pipeline(project_root=tmp_path, all_pipelines=True)
+    combined = discovery.discover_pipeline(project_root=tmp_path, all_pipelines=True)
 
     assert combined is not None
     assert combined.list_stages() == ["valid/stage"]
-    assert "failed to load pipeline" in caplog.text
 
 
 def test_discover_all_pipelines_debugs_unresolved_identity_deps(

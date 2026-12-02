@@ -363,6 +363,7 @@ successful run:
 | `deps` | One entry per input: producer, key, content hash |
 | `outs` | One entry per output: key, project-relative POSIX path, content hash |
 | `reads` | The content hashes of the objects the run read by hash ([`pivot.read_by_hash`](dependencies.md#objects-named-by-hash)), sorted, each once; absent when it read none |
+| `instance_of` | For an instance of a mapped stage (`p/cut@a`), the mapped stage (`p/cut`); absent for every other stage ([Which files are an instance's](outputs.md#one-stage-per-file-pipelinemap)) |
 
 This is the ground truth for "what did the stage look like last time it
 ran?" The skip algorithm compares current state against these fields.

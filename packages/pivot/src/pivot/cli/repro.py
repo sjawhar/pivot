@@ -56,10 +56,6 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-# JSONL schema version for forward compatibility. 3: `stages_expanded` names the instances the
-# expansion removed (`removed`)
-_JSONL_SCHEMA_VERSION = 3
-
 
 def _configure_watch_sources(
     eng: engine.Engine,
@@ -140,12 +136,13 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     mapped stage not yet expanded (``status.not_expanded_status``: the run would expand it
     once its producer is current; a mapped stage the run refuses to expand, or blocks behind
     one, is shown so too, as 0.10.4 shows it), and each orphaned instance the run would remove,
-    mapped to its mapped stage (``status.orphaned_instances``): of each mapped stage the run
-    expands without refusing (``cli_helpers.eligible_templates``), unless it commits nothing.
-    The targets resolve as `pivot status` resolves them (``cli_helpers.resolve_mapped_targets``:
-    a mapped stage not expanded stands for its producer), and a missing dependency stops it
-    unless ``allow_missing``. With ``remote`` (``--remote-run-cache``), the run-cache walk on it
-    decides each stage, the mapped stages' producers included (``status.walk_run_cache``).
+    mapped to its stage or mapped stage (``status.orphaned_instances``): of each stage the run
+    holds and each mapped stage it expands without refusing (``cli_helpers.removing_stages``),
+    unless it commits nothing. The targets resolve as `pivot status` resolves them
+    (``cli_helpers.resolve_mapped_targets``: a mapped stage not expanded stands for its
+    producer), and a missing dependency stops it unless ``allow_missing``. With ``remote``
+    (``--remote-run-cache``), the run-cache walk on it decides each stage, the mapped stages'
+    producers included (``status.walk_run_cache``).
 
     In leave-out mode (``repro --all --keep-going``, which refuses ``allow_missing``) it shows
     what that run would do instead, with ``checkout_missing``
@@ -178,7 +175,7 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
     removing = (
         []
         if no_commit
-        else cli_helpers.eligible_templates(
+        else cli_helpers.removing_stages(
             result,
             order,
             force=force,
@@ -287,9 +284,10 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
     run expands it once its producer is current, then runs its instances. A mapped stage the run
     refuses to expand would not run: the run fails it, and blocks each mapped stage behind it
     (``status_cli.DRY_RUN_SHOWN`` says how each such row is listed). An instance whose key left
-    its producer's listing would be removed (``status.orphaned_instances``); nothing is. With
-    ``remote`` (``--remote-run-cache``), the run-cache walk decides each stage, and the JSON of a
-    stage it resolves says where from (``source``).
+    its producer's listing, or that a stage keeps from when it was mapped, would be removed
+    (``status.orphaned_instances``); nothing is. With ``remote`` (``--remote-run-cache``), the
+    run-cache walk decides each stage, and the JSON of a stage it resolves says where from
+    (``source``).
 
     Raises:
         TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
@@ -318,8 +316,8 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
     )
     pipeline = cli_helpers.get_pipeline()
     removals = {
-        instance: expansion.orphan_reason(pipeline.get_template(template))
-        for instance, template in explained.orphans.items()
+        instance: expansion.orphan_reason(pipeline, stage)
+        for instance, stage in explained.orphans.items()
     }
 
     if not (explained.explanations or explained.rows or removals):
@@ -424,7 +422,9 @@ def _run_pipeline(
     # Emit schema version early for JSONL mode (even if no stages to run)
     if as_json:
         cli_helpers.emit_jsonl(
-            SchemaVersionEvent(type=RunEventType.SCHEMA_VERSION, version=_JSONL_SCHEMA_VERSION)
+            SchemaVersionEvent(
+                type=RunEventType.SCHEMA_VERSION, version=_run_common.JSONL_SCHEMA_VERSION
+            )
         )
         _run_common.emit_refused(refused)
 
@@ -1072,7 +1072,7 @@ def _run_oneshot_mode(
     return results
 
 
-@cli_decorators.pivot_command(allow_all=True)
+@cli_decorators.pivot_command(allow_all=True, fail_on_partial_discovery=True)
 @click.argument("stages", nargs=-1, shell_complete=completion.complete_stages)
 @click.option("--dry-run", "-n", is_flag=True, help="Show what would run without executing")
 @click.option(

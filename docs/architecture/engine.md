@@ -79,6 +79,8 @@ Both console sinks treat each `engine_state_changed` event as a run boundary: th
 
 When a mapped stage's template (`pipeline.map`) expands, both console sinks print one line at once, such as `demo/cut: expanded into 3 stages`, which names the instances the expansion removed because their key left the producer's listing (`demo/cut: expanded into 2 stages; removed demo/cut@b, whose key left the plan`). They print no line per instance there: each instance appears in the run's report like any stage, and consecutive cached instances collapse into one line as other skips do.
 
+A run that removes the instances a stage keeps from when it was mapped, now that the stage has no `pipeline.map`, prints one line for that stage before any stage starts: `demo/count: no longer mapped; removed demo/count@a, demo/count@b`.
+
 Sinks are supervised by the Engine: each sink receives events via its own bounded
 queue. Slow or failing sinks are temporarily disabled and re-enabled after
 exponential backoff, emitting `SinkStateChanged` events.

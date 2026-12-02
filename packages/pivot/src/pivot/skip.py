@@ -21,6 +21,7 @@ from pivot.types import (
     ParamChange,
     Recovery,
     UnavailableReads,
+    identity_key,
 )
 
 # A lock's code manifest carries one of these prefixes, followed by module names, when its run
@@ -271,7 +272,7 @@ def diff_dep_hashes(
     old: dict[ArtifactIdentity, HashInfo], new: dict[ArtifactIdentity, HashInfo]
 ) -> list[DepChange]:
     changes = list[DepChange]()
-    all_keys = sorted(set(old.keys()) | set(new.keys()))
+    all_keys = sorted(set(old.keys()) | set(new.keys()), key=identity_key)
     for key in all_keys:
         in_old = key in old
         in_new = key in new

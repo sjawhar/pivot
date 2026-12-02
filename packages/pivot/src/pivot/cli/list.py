@@ -58,7 +58,7 @@ def _templates_json(result: expansion.Expansion) -> list[TemplateJsonOutput]:
     ]
 
 
-@cli_decorators.pivot_command("list", allow_all=True)
+@cli_decorators.pivot_command("list", allow_all=True, fail_on_partial_discovery=True)
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 @click.option("--deps", "show_deps", is_flag=True, help="Show stage dependencies")
 @click.pass_context

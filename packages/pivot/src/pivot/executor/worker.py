@@ -951,6 +951,9 @@ class WorkerStageInfo(TypedDict):
     # with no lock that matches and no local row, the stage is restored from the remote's row
     # when the remote holds one (`_read_remote_row`).
     remote_run_cache: run_cache.RemoteRef | None
+    # For an instance of a mapped stage, that stage's name (`RegistryStageInfo.instance_of`):
+    # each lock and `--no-commit` record of the stage records it.
+    instance_of: NotRequired[str]
 
 
 @dataclasses.dataclass(slots=True)
@@ -1128,6 +1131,7 @@ def _execute_stage(
         _sent_submodules_bound(stage_info.get("sent_submodules", ())),
     ):
         no_commit = stage_info["no_commit"]
+        instance_of = stage_info["instance_of"] if "instance_of" in stage_info else None
 
         production_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_info["state_dir"]))
         current_fingerprint = stage_info["fingerprint"]
@@ -1227,6 +1231,14 @@ def _execute_stage(
                                 register=register_before_restore,
                             )
                             if restoration.available:
+                                if not no_commit:
+                                    record_membership(
+                                        production_lock,
+                                        lock_data,
+                                        state_dir,
+                                        instance_of,
+                                        reader=state_db,
+                                    )
                                 return _make_result(
                                     StageStatus.CACHED,
                                     "unchanged (generation)",
@@ -1290,6 +1302,14 @@ def _execute_stage(
                             register=register_before_restore,
                         )
                         if restoration.available:
+                            if not no_commit:
+                                record_membership(
+                                    production_lock,
+                                    lock_data,
+                                    state_dir,
+                                    instance_of,
+                                    reader=state_db,
+                                )
                             # The dependencies read to decide, and the outputs read or restored
                             return _make_result(
                                 StageStatus.CACHED,
@@ -1336,6 +1356,7 @@ def _execute_stage(
                                     params=current_params,
                                     output_hashes=taken.output_hashes,
                                     read_hashes=taken.reads,
+                                    instance_of=instance_of,
                                 ),
                             )
                             if taken.source == "remote":
@@ -1390,6 +1411,7 @@ def _execute_stage(
                             dep_hashes=dep_hashes,
                             hashed_dirs=hashed_dirs,
                             lock_data=lock_data,
+                            instance_of=instance_of,
                         ),
                         store,
                         state_db,
@@ -1533,6 +1555,7 @@ def _execute_stage(
                             params=current_params,
                             output_hashes=output_hashes,
                             read_hashes=read_hashes,
+                            instance_of=instance_of,
                         ),
                     )
                     if fetched:
@@ -1602,8 +1625,10 @@ def _execute_stage(
                         )
                         if read_hashes:
                             new_lock_data["reads"] = read_hashes
+                        if instance_of is not None:
+                            new_lock_data["instance_of"] = instance_of
 
-                        # Single StateDB open for post-execution work. _open_state_db is #530's
+                        # Single StateDB open for post-execution work. _open_state_db is the
                         # one-line unexpected-error boundary; keep it inside the naming unit.
                         with _open_state_db(state_dir) as state_db:
                             _raise_if_stopped()
@@ -2072,11 +2097,14 @@ def restored_lock_data(
     outs: list[types.ArtifactRef],
     store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
+    *,
+    instance_of: str | None = None,
 ) -> LockData:
     """The lock a restore from a run-cache row writes: the stage's current fingerprint
     (``code_manifest``) and ``params``, its dependencies' hashes and the row's output hashes,
-    each sorted and keyed by identity, its outputs' paths (``lock_output_paths``), and ``reads``,
-    the objects the row's run read by hash, when it read any."""
+    each sorted and keyed by identity, its outputs' paths (``lock_output_paths``), ``reads``,
+    the objects the row's run read by hash, when it read any, and ``instance_of``, the mapped
+    stage of an instance, when it is one."""
     lock_data = LockData(
         code_manifest=code_manifest,
         params=params,
@@ -2086,7 +2114,41 @@ def restored_lock_data(
     )
     if reads:
         lock_data["reads"] = reads
+    if instance_of is not None:
+        lock_data["instance_of"] = instance_of
     return lock_data
+
+
+def record_membership(
+    stage_lock: lock.StageLock,
+    lock_data: LockData,
+    state_dir: pathlib.Path,
+    instance_of: str | None,
+    *,
+    reader: state.StateDB,
+) -> None:
+    """Record the membership the pipeline gives a stage now, as a committed run skips it on
+    ``lock_data``, its lock as read under the artifact locks the skip holds: ``instance_of``, the
+    mapped stage of an instance (``Pipeline.map``), or None for every other stage, such as a
+    variant that skips on the lock an instance of its name left. Its lock
+    (``lock.StageLock.record_instance_of``) and each of its `nocommit:` records in ``state_dir``
+    and the project's other state directory (``state.record_instance_of``) get it where they
+    record another; nothing else in either changes, and no generation or run-cache row is
+    written. So a record an earlier run left agrees with the lock again, as the rule that every
+    recorded membership must agree expects (``expansion.recorded_instance_of``).
+
+    A stage whose name holds no ``@`` is neither an instance nor a stage of an instance's name,
+    so no lock or record of it can hold the field: it is left alone, and a run of such stages
+    reads nothing and opens no database for them.
+
+    The coordinator's skip, in the thread call that decided it, and both skip tiers of
+    ``execute_stage`` call it, under the artifact locks they decided under, and never for a
+    run that commits nothing, a dry run or a command that only reads (``status``, ``verify``,
+    ``--explain``)."""
+    if "@" not in stage_lock.stage_name:
+        return
+    stage_lock.record_instance_of(lock_data, instance_of)
+    state.record_instance_of(state_dir, stage_lock.stage_name, instance_of, reader=reader)
 
 
 def _no_commit_run(
@@ -2099,11 +2161,12 @@ def _no_commit_run(
     params: dict[str, Any],
     output_hashes: Mapping[str, HashInfo],
     read_hashes: list[str],
+    instance_of: str | None,
 ) -> NoCommitRun:
     """The `nocommit:` record of a `--no-commit` run: the manifest its lock would have held, the
     inputs it read (``dep_hashes`` by identity key, and ``params``), the outputs it wrote or
-    restored from the run cache (``output_hashes`` by identity key) with their paths, and the
-    objects it read by hash."""
+    restored from the run cache (``output_hashes`` by identity key) with their paths, the
+    objects it read by hash, and, for an instance, its mapped stage (``instance_of``)."""
     record = NoCommitRun(
         code_manifest=code_manifest,
         dep_hashes={key: hash_info["hash"] for key, hash_info in sorted(dep_hashes.items())},
@@ -2116,6 +2179,8 @@ def _no_commit_run(
     )
     if read_hashes:
         record["reads"] = read_hashes
+    if instance_of is not None:
+        record["instance_of"] = instance_of
     return record
 
 
@@ -3414,6 +3479,7 @@ class RunCacheStage(NamedTuple):
     dep_hashes: dict[str, HashInfo]  # each dependency's current hash, by key
     hashed_dirs: Mapping[str, listing.HashedDirectory]  # the directory dependencies it hashed
     lock_data: LockData | None
+    instance_of: str | None = None
 
 
 class RowRestore(NamedTuple):
@@ -3560,6 +3626,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
                     stage.outs,
                     store,
                     project_root,
+                    instance_of=stage.instance_of,
                 ),
                 outputs_restored=skipped["outputs_restored"],
                 file_hash_entries=skipped["file_hash_entries"],
