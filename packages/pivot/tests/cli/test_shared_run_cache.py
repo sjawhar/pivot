@@ -1,5 +1,5 @@
 """Two clones of one project share run-cache rows through the remote: the subprocess rows of
-Tables A (A21, A23, A25), B (pushing a stage's row: B3, B9's command half, B13-B15, B19-B23,
+Tables A (A21, A23, A25, A28), B (pushing a stage's row: B3, B9's command half, B13-B15, B19-B23,
 B27-B29's end-to-end halves, B36, B46-B48), C (``pivot status --remote-run-cache`` agrees with the
 run it predicts), D (``pivot pull --remote-run-cache``) and G (a restored row's run id and
 prune).
@@ -524,6 +524,59 @@ def test_a_miss_is_named_on_stderr_in_every_output_mode(
     assert _lines_starting(unmissed.stderr, "Stage 'p/first': remote run cache miss") == []
     for text in ("Traceback", "botocore", "aiohttp", "ClientError", "RequestInfo"):
         assert text not in missed.stdout + missed.stderr, text
+
+
+# =============================================================================
+# Table A: a mapped instance restored from the remote records its membership (A28)
+# =============================================================================
+
+
+def test_a_mapped_instance_restored_from_the_remote_records_its_membership(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """A28: clone A runs a mapped pipeline with `pivot repro --push`; clone B, at another path
+    with no lock, cache or state, restores every stage, each mapped instance included, from the
+    remote's row with no run. Each restored instance's lock records `instance_of` from clone B's
+    registration, while the remote row JSON holds no `instance_of` key. Once clone B unmaps the
+    stage in `pipeline.py`, `pivot repro` removes the restored instances' locks and outputs."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _MAPPED_PIPELINE, _MAPPED_FILES)
+    _pushed(made, bucket)
+
+    restored = _repro(made.b, made, bucket.remote, "--remote-run-cache")
+
+    assert _outcomes(restored.stdout) == dict.fromkeys(_MAPPED_STAGES, _REMOTE_HIT), restored.stderr
+    instances = ("p/cut@a", "p/cut@b")
+    for instance in instances:
+        locked = _lock_data(made.b, instance)
+        assert "instance_of" in locked and locked["instance_of"] == "p/cut", (instance, locked)
+        assert (made.b / "data" / f"{instance}.yaml").is_file(), instance
+    for stage in ("p/plan", "p/pick"):
+        assert "instance_of" not in _lock_data(made.b, stage), stage
+    for stage in _MAPPED_STAGES:
+        row = json.loads(
+            _bucket_read(bucket, keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage)))
+        )
+        assert "instance_of" not in row, (stage, row)
+
+    pipeline = made.b / "pipeline.py"
+    unmapped = pipeline.read_text().replace("cut(pipeline.map(planned))", 'cut(planned["a.yaml"])')
+    assert unmapped != pipeline.read_text()
+    pipeline.write_text(unmapped)
+
+    ran = helpers.run_pivot(made.b, made.home, "repro", extra_env=bucket.remote.env)
+    helpers.ok(ran)
+    output = ran.stdout + ran.stderr
+    assert "p/cut: no longer mapped; removed p/cut@a, p/cut@b" in output, output
+    stages_dir = lock.get_stages_dir(made.b / ".pivot")
+    for instance in instances:
+        assert not lock.StageLock(instance, stages_dir).path.exists(), instance
+        assert not (made.b / "data" / f"{instance}.yaml").exists(), instance
+    status = helpers.run_pivot(
+        made.b, made.home, "status", "--stages-only", extra_env=bucket.remote.env
+    )
+    helpers.ok(status)
+    assert "orphaned" not in status.stdout + status.stderr, status.stdout + status.stderr
 
 
 # =============================================================================

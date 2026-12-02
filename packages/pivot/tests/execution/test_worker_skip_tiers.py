@@ -866,6 +866,7 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
             dep_hashes={"raw": dep_hash},
             hashed_dirs={},
             lock_data=lock_data,
+            instance_of=None,
         ),
         store,
         state_db,

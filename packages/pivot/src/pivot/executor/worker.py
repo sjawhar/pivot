@@ -2098,7 +2098,7 @@ def restored_lock_data(
     store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
     *,
-    instance_of: str | None = None,
+    instance_of: str | None,
 ) -> LockData:
     """The lock a restore from a run-cache row writes: the stage's current fingerprint
     (``code_manifest``) and ``params``, its dependencies' hashes and the row's output hashes,
@@ -3479,7 +3479,7 @@ class RunCacheStage(NamedTuple):
     dep_hashes: dict[str, HashInfo]  # each dependency's current hash, by key
     hashed_dirs: Mapping[str, listing.HashedDirectory]  # the directory dependencies it hashed
     lock_data: LockData | None
-    instance_of: str | None = None
+    instance_of: str | None
 
 
 class RowRestore(NamedTuple):
