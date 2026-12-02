@@ -27,7 +27,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
     from pathlib import Path
 
     import pygtrie
@@ -101,6 +101,9 @@ type ReadListings = dict[
 """Each directory listing read (``listing.read``), by its committed listing file and its
 directory hash: the listing, or why it could not be read (``listed_file_hashes``)."""
 
+type ResolvedListingLookup = Callable[[ArtifactIdentity, str], listing.DirListing | None]
+"""Look up a run-cache walk listing by directory identity and hash."""
+
 
 def producer_output_hashes(
     locks: Mapping[str, LockData | None],
@@ -137,25 +140,23 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     cache_dir: pathlib.Path | None,
     unreadable: dict[ArtifactIdentity, str] | None = None,
     *,
-    fetched: Mapping[str, listing.DirListing] | None = None,
+    resolved: ResolvedListingLookup | None = None,
     read: ReadListings | None = None,
 ) -> dict[ArtifactIdentity, HashInfo]:
     """The hash of each dependency in ``deps`` on one file of a directory output, by the
     directory's record in ``outputs`` (its producer's lock in ``locks``, merged by
     ``merged_output_hashes``).
 
-    The file's hash is in the directory's listing: ``fetched``'s when it holds the directory's
-    hash, else its producer's committed listing file (in ``stages_dirs``), else the cache's
-    object. ``fetched`` holds listings read from the remote, by directory hash, already checked
-    against their records (``status.walk_run_cache``'s): such a record is the one a restore of the
-    producer from its row writes, so its listing comes before a committed file of the producer's
-    older lock, whose bytes hash to another record. A listing is read only for a dependency on
-    one of its directory's files, once per directory, so a fresh clone needs no pull; ``read``,
-    when given, keeps each listing read, so a caller that asks for many stages reads each one
-    once. A directory whose listing none holds, or whose committed listing cannot be used
-    (``listing.read``), leaves its files to be hashed on disk; for the latter, ``unreadable``
-    receives why, naming the file, by each file dependency on it: it is the consumer's problem,
-    not every stage's.
+    The file's hash is in the directory's listing: first from ``resolved`` for a producer whose
+    lock the walk synthesized from a row, else its committed listing file (in ``stages_dirs``),
+    else the cache's object. A committed file of a producer's older lock can hash to another
+    record, so the walk's checked listing takes priority for that producer. A listing is read
+    only for a dependency on one of its directory's files, once per directory, so a fresh
+    clone needs no pull; ``read``, when given, keeps each listing read, so a caller that asks
+    for many stages reads each one once. If the listing is missing or its committed file
+    cannot be used (``listing.read``), the files are left to be hashed on disk. For an
+    unusable committed listing, ``unreadable`` receives the reason for each dependency on it.
+    It is the consumer's problem, not every stage's.
     """
     hashes = dict[ArtifactIdentity, HashInfo]()
     wanted = dict[ArtifactIdentity, set[ArtifactIdentity]]()
@@ -166,7 +167,7 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         record = outputs.get(directory)
         if record is None or not types.is_dir_hash(record) or directory.producer not in stages_dirs:
             continue
-        members = None if fetched is None else fetched.get(record["hash"])
+        members = None if resolved is None else resolved(directory, record["hash"])
         if members is None:
             committed = listing.output_listing_path(stages_dirs[directory.producer], directory)
             producer_lock = locks.get(directory.producer)

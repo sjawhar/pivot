@@ -48,20 +48,18 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   takes the bytes alone (`get_run_cache_body`: GCS one media download, no metadata request).
 - Raise `RemoteUnreachableError` only when no connection could be made after the retries (DNS,
   refused, connect timeout, TLS, proxy connect; on S3 also a connection an OS error broke before
-  the answer began, a reset among them). A run-cache row read raises it also when an OS or
-  network error breaks its connection before the answer begins, or when it times out: on S3,
-  botocore sends the row request again up to `remote.retries` times (`_get_s3_config`), while a
-  stalled body is not read again; on GCS, `_with_retries` retries the whole read (request and
-  body, and the metadata request in `get_run_cache_entry`) up to `remote.retries` times. Each
-  backend's row-read function names the classes (S3 `S3Remote.get_run_cache_entry`,
-  `storage._row_error` and `_row_stream_error`; GCS `gcs.GCSRemote._read_row`). `get` then stops
-  using the remote for the rest of the command. In a run, the worker that finds it unreachable
-  sets a shared flag before sending the finding to the coordinator. No stage of that run then
-  starts a row read on the remote, even if it was already dispatched. Reads in flight still
-  wait out their retries. Any other failure is that object's or that call's error (a
-  `RemoteError` subclass): a row read whose connection the server closed with no answer, or
-  whose answer broke off; a GCS object request's connection reset; an object request's read
-  timeout. Each backend's docstrings say which.
+  the answer began, a reset among them). A run-cache row read also raises it when an OS or
+  network error breaks the connection before the answer begins or a read times out after 60
+  seconds without progress. See the [guide's backend retry rules](../../../../../docs/guides/remote-storage.md#when-a-row-restores-nothing).
+  Each backend's row-read functions name the classes (S3 `storage._row_error` and
+  `_row_stream_error`; GCS `gcs.GCSRemote._read_row`). `get` then stops using the remote for
+  the rest of the command. In a run, the worker sets a shared flag before sending the finding
+  to the coordinator. A worker that checks the flag after it is set sends no row request.
+  A read that already passed the check may still send its first request and wait for its
+  retries. If the flag cannot be read, the worker tries the remote anyway. Any other failure
+  is that object's or that call's error (a `RemoteError` subclass): a row read whose connection
+  the server closed with no answer, or whose answer broke off; a GCS object request's connection
+  reset; an object request's read timeout. Each backend's docstrings say which.
 - No GCS error or log line carries an HTTP client exception's str or repr, or chains one as its
   cause: aiohttp's repr holds the request headers, and so the bearer token. Report the status and
   Google's message and raise `from None` (`gcs._describe`, `gcs._remote_error`).

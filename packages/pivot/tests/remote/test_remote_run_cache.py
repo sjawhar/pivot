@@ -1283,6 +1283,83 @@ def test_a_remote_row_with_an_inline_directory_restores(
     assert _runs(clone_b) == []
 
 
+@pytest.mark.parametrize(
+    "member",
+    [
+        pytest.param(
+            {"manifest": [{"relpath": "\ud800.txt", "hash": "0" * 16, "size": 1}]}, id="file"
+        ),
+        pytest.param({"manifest": [], "empty_dirs": ["\ud800"]}, id="empty-directory"),
+    ],
+)
+def test_an_unencodable_inline_member_is_a_named_unreadable_miss(
+    remote: _Remote,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    member: dict[str, object],
+) -> None:
+    info = _info(clone_b, _TREE, remote=_ref(remote))
+    key = _run_key(clone_b, info)
+    path = types.identity_key(_TREE.outs[0].identity)
+    _put_row(
+        remote,
+        key,
+        _json(
+            {
+                "run_id": "an-older-pivots-run",
+                "output_hashes": [{"path": path, "hash": "0" * 16, **member}],
+            }
+        ),
+    )
+    detail = f"the row cannot be read: the inline listing of the directory {path} is malformed"
+    miss = run_cache.RowMiss("unreadable", detail)
+
+    assert (
+        asyncio.run(run_cache.lookup_row(remote, _STAGE, key, info["outs"], clone_b.files)) == miss
+    )
+    assert asyncio.run(run_cache.fetch_row(remote, _STAGE, key, info["outs"], clone_b.files)) == (
+        miss,
+        [],
+    )
+    result = _execute(clone_b, info, output_queue)
+    _ran_after_a_miss(result, clone_b)
+    assert _miss_detail(result, remote.url, key) == detail
+
+
+def test_a_remote_row_restores_an_inline_filename_with_a_filesystem_byte_escape(
+    remote: _Remote, clone_b: _Clone, output_queue: mp.Queue[types.OutputMessage]
+) -> None:
+    info = _info(clone_b, _TREE, remote=_ref(remote))
+    key = _run_key(clone_b, info)
+    source = clone_b.root / "raw.txt"
+    content_hash, file_stat = cache.hash_file(source)
+    asyncio.run(remote.upload_file(source, content_hash))
+    filename = "\udcff.txt"
+    _put_row(
+        remote,
+        key,
+        _json(
+            {
+                "run_id": "an-older-pivots-run",
+                "output_hashes": [
+                    {
+                        "path": types.identity_key(_TREE.outs[0].identity),
+                        "hash": "0" * 16,
+                        "manifest": [
+                            {"relpath": filename, "hash": content_hash, "size": file_stat.st_size}
+                        ],
+                    }
+                ],
+            }
+        ),
+    )
+
+    result = _execute(clone_b, info, output_queue)
+
+    assert (result["status"], result["reason"]) == _REMOTE_HIT, result
+    assert _tree_files(clone_b) == {filename: "hello"}
+
+
 # =============================================================================
 # A row that cannot restore is a miss the result names (A8-A13)
 # =============================================================================
@@ -1478,6 +1555,38 @@ def test_a_corrupt_remote_object_is_a_named_miss(
     assert "delete" in detail.lower()
     in_cache, _ = cache.hash_file(cache.get_cache_path(clone_b.files, corrupt))
     assert in_cache == corrupt, "the cache object is the stage's own output"
+
+
+def test_a_restore_reports_a_later_connection_failure_before_a_corrupt_object(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    plain = _info(clone_a, _BOTH)
+    pushed = _push(remote, clone_a, plain, _produce(clone_a, plain, output_queue))
+    first, second = pushed.objects
+    mocker.patch.object(
+        remote,
+        "download_batch",
+        autospec=True,
+        return_value=[
+            types.TransferResult(hash=first, success=False, error="Hash mismatch"),
+            types.TransferResult(
+                hash=second, success=False, error="cannot connect", connection_failed=True
+            ),
+        ],
+    )
+
+    hit, downloaded = asyncio.run(
+        run_cache.fetch_row(remote, _STAGE, pushed.key, plain["outs"], clone_b.files)
+    )
+
+    assert hit == run_cache.RowMiss(
+        "unreachable", f"object {second} could not be downloaded: cannot connect"
+    )
+    assert downloaded == []
 
 
 def test_a_row_whose_directory_listing_cannot_be_read_is_a_named_miss(

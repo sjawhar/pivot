@@ -377,6 +377,14 @@ class WalkResult(NamedTuple):
     """Each stage resolved from the remote's row: that row as read, at its run key, with every
     object it names, each of which the remote held (``run_cache.lookup_row``)."""
 
+    def resolved_listing(
+        self, source: ArtifactIdentity, content_hash: str
+    ) -> listing.DirListing | None:
+        """The walk's listing for a directory whose producer it resolved from a row."""
+        if source.producer not in self.restored_locks:
+            return None
+        return self.listings.get(content_hash)
+
 
 def no_walk() -> WalkResult:
     """A walk that decided nothing."""
@@ -509,7 +517,7 @@ class _Walk:
                 info,
                 state_dir,
                 entries,
-                self._producer_hashes(deps.values(), self.lock_producers, unreadable, fetched=None),
+                self._producer_hashes(deps.values(), self.lock_producers, unreadable),
                 unreadable,
             )
         fingerprint = cast("dict[str, str]", info["fingerprint"])
@@ -517,7 +525,7 @@ class _Walk:
         # Each stage the walk called cached gives its output hashes: its lock's, or the lock a
         # restore from its row writes, whose directories' listings the remote's may hold alone
         producer_hashes = self._producer_hashes(
-            deps.values(), self.producers, unreadable, fetched=self.result.listings
+            deps.values(), self.producers, unreadable, resolved=self.result.resolved_listing
         )
         hashed_dirs = dict[str, listing.HashedDirectory]()
         with state_mod.open_readonly(state_dir, create=False) as state_db:
@@ -616,13 +624,13 @@ class _Walk:
         producers: _Producers,
         unreadable: dict[ArtifactIdentity, str],
         *,
-        fetched: Mapping[str, listing.DirListing] | None,
+        resolved: explain.ResolvedListingLookup | None = None,
     ) -> dict[ArtifactIdentity, HashInfo]:
         """What ``explain.producer_output_hashes`` gives a stage whose dependencies are
         ``deps``, for ``producers``: the hash of each dependency their output hashes hold, then
-        of each file of a directory output, from its listing (``explain.listed_file_hashes``,
-        with ``fetched``), each listing read once in the walk. Only the stage's own dependencies
-        are looked up, so no stage copies every output."""
+        of each file of a directory output, from its listing (``explain.listed_file_hashes``),
+        each listing read once in the walk. Only the stage's own dependencies are looked up, so
+        no stage copies every output."""
         refs = list(deps)
         outputs = producers.outputs
         hashes = {ref.identity: outputs[ref.identity] for ref in refs if ref.identity in outputs}
@@ -634,7 +642,7 @@ class _Walk:
                 self.stages_dirs,
                 self.store.cache_dir,
                 unreadable,
-                fetched=fetched,
+                resolved=resolved,
                 read=self.read_listings,
             )
         )
@@ -994,7 +1002,7 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
                 default_state_dir=default_state_dir,
                 cache_dir=files_dir,
                 fetched=fetched,
-                resolved=walked.listings or None,
+                resolved=walked.resolved_listing if walked.listings else None,
                 checks=checks,
                 pulled=current - unchanged,
                 workspace=_make_workspace_store(pipeline) if no_commit else None,

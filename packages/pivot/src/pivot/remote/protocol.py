@@ -61,9 +61,9 @@ class RemoteStorage(Protocol):
     async def get_run_cache_entry(self, stage_name: str, run_key: str) -> keys.RowVersion | None:
         """The row's bytes with the version they were read at, or None when there is no row. A
         row whose reported length is over ``keys.MAX_ROW_BYTES`` raises ``keys.row_too_large``'s
-        error with its bytes unread; when the remote names no length, ``keys.read_row_body`` reads
-        through one byte past the cap before it refuses. Any other failure of the read, whatever
-        raised it, raises the backend's ``RemoteError``."""
+        error with its bytes unread; otherwise, ``keys.read_row_body`` refuses the row if it
+        reads one byte past the cap. Any other read failure raises the backend's ``RemoteError``.
+        """
         ...
 
     async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:

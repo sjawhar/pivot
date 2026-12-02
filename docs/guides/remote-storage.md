@@ -304,18 +304,21 @@ request the remote refuses or fails) is named on stderr, and the stage runs:
 Stage 'p/first': remote run cache miss at s3://team-bucket/pivot-cache/ac/p/first/38fe83ea…48bfe.json: the row cannot be read: Expecting value: line 1 column 1 (char 0). The stage runs.
 ```
 
-A remote that cannot be reached is named once (`Remote 'origin' (…) cannot be reached: …`), and
-the run reads no more rows from it. Such a remote is one no connection can be made to, one
-whose connection fails with a network error (a reset, for one) before it starts its answer to a
-row read, or one that does not answer a row read within 60 seconds: on S3, the row request is
-sent again up to `remote.retries` times, while a body that stalls after the answer starts is not
-read again; on GCS, the whole read (request and body) is retried up to `remote.retries` times.
-The row read that finds the remote unreachable waits out every try. When it finishes, its
-worker stops new row reads for the rest of the run, even for stages that already have a worker.
-Reads already in flight still wait out their own tries. A connection the remote closes without
-an answer, and an answer that breaks off part-way, are failed requests like any other: the
-stage is named and runs, and the next stage asks the remote again. An object download whose
-answer times out still fails only that object.
+A remote that cannot be reached is named once (`Remote 'origin' (…) cannot be reached: …`).
+Such a remote is one Pivot cannot connect to, one whose connection fails with a network error
+(a reset, for example) before it starts its answer to a row read, or one that makes no progress
+on a row read for 60 seconds. This is not a deadline for reading the entire row. S3 retries the
+request up to `remote.retries` times but does not retry a stalled response body. GCS retries
+the whole read (request and body) up to `remote.retries` times.
+
+The worker that finds the remote unreachable sets a shared flag before reporting it. A worker
+that checks the flag after it is set sends no row request, even if its stage was already
+dispatched. A read that already passed the check may still send its first request and wait for
+its retries. If the worker cannot read the flag, it tries the remote anyway.
+
+A connection the remote closes without an answer, and an answer that breaks off part-way, are
+failed requests like any other: the stage is named and runs, and the next stage asks the remote
+again. An object download whose answer times out still fails only that object.
 
 To clear a broken row:
 

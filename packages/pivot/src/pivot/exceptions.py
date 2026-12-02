@@ -574,11 +574,10 @@ class RemoteConnectionError(RemoteError):
 class RemoteUnreachableError(RemoteConnectionError):
     """Raised when a connection to the remote cannot be made after the retries: a DNS failure, a
     refused connection, a connect timeout, a TLS failure or a proxy that cannot be connected to.
-    A run-cache row read also raises it, so a run reads no more rows from that remote, for a
-    read that after the retries the remote did not answer in time, or whose connection an OS
-    error broke before the answer began, a reset among them (each backend's row read names the
-    classes). A connection the remote closed with no answer, and an answer that broke off, are
-    that read's own ``RemoteConnectionError``. Every object of the remote fails the same way,
+    A run-cache row read also raises it when a read times out or an OS error such as a reset
+    breaks the connection before the answer begins. The backend decides which reads it retries.
+    A connection the remote closed with no answer, and an answer that broke off, are that read's
+    own ``RemoteConnectionError``. Every object of the remote fails the same way,
     unlike a failure of one object on a remote that answered."""
 
 
@@ -589,11 +588,10 @@ class RemoteAccessDeniedError(RemoteConnectionError):
 
 
 class RemoteRowTooLargeError(RemoteError):
-    """Raised when a run-cache row on the remote holds more bytes than a row may
-    (``remote.keys.MAX_ROW_BYTES``): the backend refuses it before reading the bytes when the
-    remote reports a length over the cap, and otherwise (``remote.keys.read_row_body``) reads
-    through one byte past the cap before refusing. A read of the row counts it as one this pivot
-    cannot read."""
+    """Raised when a run-cache row exceeds ``remote.keys.MAX_ROW_BYTES``: the backend refuses
+    it without reading the body if the reported length exceeds the cap. Otherwise,
+    ``remote.keys.read_row_body`` refuses it as soon as it reads one byte past the cap.
+    Callers treat the row as unreadable."""
 
 
 class InvalidRemoteURLError(RemoteError):

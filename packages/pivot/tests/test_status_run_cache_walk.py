@@ -1183,6 +1183,76 @@ def test_walk_takes_the_remote_listing_over_an_older_committed_one(
     assert walked == [_hit(name) for name in names]
 
 
+def test_repro_runs_after_a_remote_row_with_an_unencodable_filename(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+) -> None:
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as pushed:
+        _invoke(runner, "repro", "--push", "p/plan")
+    ((identity, record),) = shared._lock_data(pushed, "p/plan")["output_hashes"].items()
+    assert types.is_dir_hash(record)
+    members = listing.read(None, record, pushed / ".pivot" / "cache" / "files")
+    path = types.identity_key(identity)
+    key = shared._run_key(pushed, "p/plan")
+    bucket.client.put_object(
+        Bucket=bucket.name,
+        Key=_row_key("p/plan", key),
+        Body=restores._json(
+            {
+                "run_id": "inline-directory",
+                "output_hashes": [
+                    {
+                        "path": path,
+                        "hash": listing.legacy_digest(members),
+                        "manifest": [{**members["files"][0], "relpath": "\ud800.txt"}],
+                    }
+                ],
+            }
+        ),
+    )
+    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
+        result = _invoke(runner, "repro", "--remote-run-cache", "p/plan")
+        assert (root / "data" / "p" / "plan" / "a.yaml").read_text() == "value: 1\n"
+
+    detail = f"the row cannot be read: the inline listing of the directory {path} is malformed"
+    assert _miss_lines(result.stderr) == [_miss_line(url, "p/plan", key, detail)]
+
+
+def test_walk_does_not_use_another_producers_listing_for_the_same_hash(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+) -> None:
+    url = bucket.remote.url
+    pushed = _pushed_clone(runner, tmp_path, url, _TWIN_PRODUCERS_PIPELINE, _TREE_FILES)
+    (record_a,) = shared._lock_data(pushed, "p/plan_a")["output_hashes"].values()
+    with _clone(runner, tmp_path, url, _TWIN_PRODUCERS_PIPELINE, _TREE_FILES) as root:
+        _invoke(runner, "repro", "p/plan_b")
+        ((identity_b, record_b),) = shared._lock_data(root, "p/plan_b")["output_hashes"].items()
+        assert record_a == record_b
+        listing.output_listing_path(lock.get_stages_dir(root / ".pivot"), identity_b).write_bytes(
+            b"0000000000000000 1 - stale.yaml\n"
+        )
+        cache.get_cache_path(root / ".pivot" / "cache" / "files", record_b["hash"]).unlink()
+        assert (root / "data" / "p" / "plan_b" / "a.yaml").is_file()
+        plain = {row["name"]: row for row in _status_rows(runner)}
+        walked = {row["name"]: row for row in _walk_rows(runner)}
+        assert record_b["hash"] not in _cache_objects(root)
+
+    assert walked["p/plan_a"] == _hit("p/plan_a")
+    assert walked["p/plan_b"]["status"] == "cached"
+    assert walked["p/plan_b"]["source"] == "local"
+    assert {name for name in walked if name.startswith("p/cut_a@")} == {
+        "p/cut_a@a",
+        "p/cut_a@b",
+    }
+    assert plain["p/cut_b"]["status"] == "not_expanded"
+    assert walked.get("p/cut_b") == plain["p/cut_b"]
+    assert not any(name.startswith("p/cut_b@") for name in walked)
+
+
 def test_optionless_pull_dry_run_refuses_stale_listing_when_same_hash_is_fetched(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,

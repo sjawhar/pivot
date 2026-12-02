@@ -3370,15 +3370,12 @@ def _run_cache_output_hash(
     output: run_history.OutputHashEntry,
     cache_dir: pathlib.Path | None,
     *,
-    store_listing: bool = True,
-    listings: dict[str, listing.DirListing] | None = None,
+    inline: dict[str, listing.DirListing] | None,
 ) -> HashInfo | None:
     """A run-cache output entry's hash. An entry an older pivot filed for a directory lists its
-    files inline: it becomes the record of its listing, which is put in ``cache_dir`` for the
-    restore to read when ``store_listing`` is True, as ``StageLock.read`` does for an older
-    pivot's lock; when ``store_listing`` is False (a read-only walk), nothing is written to
-    ``cache_dir`` and the decoded listing is given to ``listings`` by its directory hash. None
-    when such an entry is malformed or there is no cache."""
+    files inline: it becomes the record of its listing. When ``inline`` is None, store the
+    listing in ``cache_dir`` for the restore to read. Otherwise collect it by directory hash
+    in ``inline`` without writing to disk. None when the entry is malformed or has no cache."""
     raw = cast("Mapping[str, object]", output)
     if "manifest" not in raw:
         return run_history.entry_to_output_hash(output)
@@ -3387,10 +3384,10 @@ def _run_cache_output_hash(
         return None
     data = listing.encode(members)
     record = listing.record_of(members, data)
-    if store_listing:
+    if inline is None:
         listing.store_object(cache_dir, record["hash"], data)
-    elif listings is not None:
-        listings[record["hash"]] = members
+    else:
+        inline[record["hash"]] = members
     return record
 
 
@@ -3422,28 +3419,19 @@ def _row_output_hashes(
     stage_outs: list[types.ArtifactRef],
     cache_dir: pathlib.Path | None,
     *,
-    store_listing: bool = True,
-    listings: dict[str, listing.DirListing] | None = None,
+    inline: dict[str, listing.DirListing] | None,
 ) -> dict[str, HashInfo] | None:
     """The hash of each output a run-cache row records, by output key (``_run_cache_output_hash``),
     when it records exactly the stage's outputs (``stage_outs``); None otherwise."""
     output_hashes = dict[str, HashInfo]()
-    inline_listings = dict[str, listing.DirListing]()
     for output in entry["output_hashes"]:
-        output_hash = _run_cache_output_hash(
-            output,
-            cache_dir,
-            store_listing=store_listing,
-            listings=None if store_listing else inline_listings,
-        )
+        output_hash = _run_cache_output_hash(output, cache_dir, inline=inline)
         if output_hash is None:
             return None
         output_hashes[output["path"]] = output_hash
     expected_keys = {types.identity_key(ref.identity) for ref in stage_outs}
     if output_hashes.keys() != expected_keys:
         return None
-    if listings is not None:
-        listings.update(inline_listings)
     return output_hashes
 
 
@@ -3476,8 +3464,7 @@ def _try_skip_via_run_cache_with_store(
         entry,
         stage_outs,
         store_cache_dir(store),
-        store_listing=restore,
-        listings=None if restore else inline_listings,
+        inline=None if restore else inline_listings,
     )
     if output_hashes is None:
         return None
@@ -3638,8 +3625,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
                 entry,
                 stage.outs,
                 cache_dir,
-                store_listing=False,
-                listings=inline_listings,
+                inline=inline_listings,
             )
             assert output_hashes is not None, "the remote read checked the row's outputs"
             skipped = RunCacheSkipResult(
@@ -3704,9 +3690,10 @@ def _read_remote_row(
     row at the key, and whether the remote could not be reached.
 
     Once a row read finds the remote unreachable, set the shared flag before sending
-    ``RemoteUnreachable`` on ``output_queue``. No stage of this run then starts another row read,
-    including stages already dispatched; return None without recording a miss. Reads in flight
-    still wait out their own retries. If the flag cannot be read, try the remote.
+    ``RemoteUnreachable`` on ``output_queue``. A worker that reads the set flag returns None
+    without requesting the row or recording a miss. Reads that already passed the check may
+    still send their first request and wait for retries. If the flag cannot be read, try the
+    remote.
 
     Run outside any naming unit, as a read by hash downloads (``reads._fetch``).
     """

@@ -39,6 +39,7 @@ from pivot.storage import state as state_mod
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping
 
+    from pivot.explain import ResolvedListingLookup
     from pivot.storage import store as store_mod
 
 
@@ -390,7 +391,7 @@ def expand_current(
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
     fetched: Mapping[str, listing.DirListing] | None = None,
-    resolved: Mapping[str, listing.DirListing] | None = None,
+    resolved: ResolvedListingLookup | None = None,
     checks: InstanceChecks | None = None,
     pulled: Collection[str] = (),
     workspace: store_mod.WorkspaceStore | None = None,
@@ -406,14 +407,13 @@ def expand_current(
     them in, and the result holds them in the pipeline's order. Each template expands all or
     nothing (``registry.StageRegistry.expand``); a refusal leaves it unexpanded with the reason,
     and names it in ``refused`` unless its producer is in ``pulled`` and no listing could be
-    read. ``resolved`` holds listings the run-cache walk read from the remote (or decoded from an
-    older pivot's inline row), by directory hash, already checked against their records: a listing
-    it holds is taken before the committed file or the cache is read, as a committed file of an
-    older lock of the producer hashes to another record. ``fetched`` holds listings read from the
-    remote for a pull dry run, by directory hash, consulted only when neither the committed file
-    nor the cache holds the listing (a corrupt committed listing still refuses). A listing that
-    neither ``resolved``, the committed file, the cache nor ``fetched`` holds is named in
-    ``listings`` for every template mapped over that source, the ones that reuse its read
+    read. ``resolved`` looks up a checked run-cache walk listing for the source of a producer
+    whose lock the walk synthesized from a row. That listing takes priority over the committed
+    file and the cache: a committed file of the producer's older lock can hash to another
+    record. ``fetched`` holds listings read from the remote for a pull dry run, by directory
+    hash, consulted only when neither the committed file nor the cache holds the listing (a
+    corrupt committed listing still refuses). If none of these holds the listing, it is named
+    in ``listings`` for every template mapped over that source, the ones that reuse its read
     included.
     ``checks``, when given, are a run's: each template adds the instances ``plan_instances``
     plans over them, or fails with its reason, recorded as any other refusal (the dry run of
@@ -545,7 +545,7 @@ def _source_keys(
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
     fetched: Mapping[str, listing.DirListing] | None,
-    resolved: Mapping[str, listing.DirListing] | None = None,
+    resolved: ResolvedListingLookup | None,
     workspace: store_mod.WorkspaceStore | None,
 ) -> _SourceKeys:
     """The (key, file key) of each file of directory output ``source`` of ``producer``, whose
@@ -554,7 +554,7 @@ def _source_keys(
     else ``read_keys``, then ``workspace`` or (for a missing listing only) ``fetched``. Or why its
     templates cannot expand, with the record of a listing that none holds."""
     record = recorded_directory(source, lock_data)
-    members = None if record is None or resolved is None else resolved.get(record["hash"])
+    members = None if record is None or resolved is None else resolved(source, record["hash"])
     if members is not None:
         try:
             return _SourceKeys(keys_of(members), None)

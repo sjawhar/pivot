@@ -126,7 +126,10 @@ def _named_objects(
         if "manifest" in raw:
             # An older pivot's directory: its members inline (`worker._run_cache_output_hash`),
             # with no empty directory when it lists none
-            inline = listing.from_inline(raw["manifest"], raw.get("empty_dirs", []))
+            try:
+                inline = listing.from_inline(raw["manifest"], raw.get("empty_dirs", []))
+            except UnicodeEncodeError:
+                inline = None
             if inline is None:
                 return _unreadable(
                     f"the inline listing of the directory {output['path']} is malformed"
@@ -145,9 +148,8 @@ def _named_objects(
 def _request_miss(error: exceptions.RemoteError) -> RowMiss:
     """The miss a failed request to the remote is: ``unreadable`` for a row over the size a row
     may hold (``keys.MAX_ROW_BYTES``), ``unreachable`` for ``RemoteUnreachableError`` (no
-    connection could be made or, after the retries, a row read timed out or an OS error broke
-    its connection before the answer began), ``refused`` when the remote refused it (403),
-    ``error`` otherwise."""
+    connection, a row read timeout, or an OS error that broke its connection before the answer
+    began), ``refused`` when the remote refused it (403), ``error`` otherwise."""
     if isinstance(error, exceptions.RemoteRowTooLargeError):
         return _unreadable(exceptions.describe_error(error))
     detail = _one_line(exceptions.describe_error(error))
@@ -201,56 +203,55 @@ async def _held(
     return lacking
 
 
-async def _download(  # noqa: PLR0913 - remote, batch, target, counters and error wording
+async def _download_batch(
+    remote: protocol.RemoteStorage,
+    hashes: list[str],
+    files_dir: pathlib.Path,
+    jobs: int,
+    *,
+    downloaded: list[str] | None = None,
+) -> list[types.TransferResult]:
+    """Download ``hashes`` in a verified batch, recording successes in ``downloaded`` if given."""
+    if not hashes:
+        return []
+    results = await remote.download_batch(
+        [(content_hash, cache.get_cache_path(files_dir, content_hash)) for content_hash in hashes],
+        concurrency=jobs,
+        readonly=True,
+    )
+    if downloaded is not None:
+        downloaded.extend(result["hash"] for result in results if result["success"])
+    return results
+
+
+async def _download(
     remote: protocol.RemoteStorage,
     hashes: list[str],
     files_dir: pathlib.Path,
     downloaded: list[str],
-    jobs: int,
-    *,
-    noun: str = "object",
-    batch_noun: str | None = None,
-    unreachable_first: bool = True,
 ) -> RowMiss | None:
-    """Download each of ``hashes`` from ``remote`` into the object root ``files_dir``, ``jobs`` at
-    once (no request for no hashes), appending each one downloaded to ``downloaded``. Each
-    download checks its bytes against the hash before it publishes them (``readonly``,
-    ``keys.atomic_download``). None when every one was downloaded; else the miss. A request that
-    failed is ``_request_miss``'s, its text "<batch_noun> could not be downloaded: <error>" when
-    ``batch_noun`` is given; a download that failed is the first one in batch order, or one that
-    could make no connection before any other when ``unreachable_first`` is True, its text
-    "<noun> <hash> could not be downloaded: <error>"."""
-    if not hashes:
-        return None
+    """Download a row's objects; report a connection failure before other transfer failures."""
     try:
-        results = await remote.download_batch(
-            [
-                (content_hash, cache.get_cache_path(files_dir, content_hash))
-                for content_hash in hashes
-            ],
-            concurrency=jobs,
-            readonly=True,
+        results = await _download_batch(
+            remote, hashes, files_dir, batch.DEFAULT_CONCURRENCY, downloaded=downloaded
         )
     except exceptions.RemoteError as e:
-        miss = _request_miss(e)
-        if batch_noun is None:
-            return miss
-        why = exceptions.describe_error(e)
-        return miss._replace(detail=_one_line(f"{batch_noun} could not be downloaded: {why}"))
-    downloaded.extend(result["hash"] for result in results if result["success"])
-    failed = [result for result in results if not result["success"]]
-    if not failed:
+        return _request_miss(e)
+    first = None
+    for result in results:
+        if result["success"]:
+            continue
+        if "connection_failed" in result:
+            first = result
+            break
+        if first is None:
+            first = result
+    if first is None:
         return None
-    # For a restore, a connection failure makes the remote unreachable, whatever the others;
-    # for a push's repair, batch order keeps an earlier corruption visible
-    unreachable = (
-        [result for result in failed if "connection_failed" in result] if unreachable_first else []
-    )
-    first = (unreachable or failed)[0]
     error = first["error"] if "error" in first else "the download failed"
     return RowMiss(
-        "unreachable" if unreachable else "error",
-        _one_line(f"{noun} {first['hash']} could not be downloaded: {error}"),
+        "unreachable" if "connection_failed" in first else "error",
+        _one_line(f"object {first['hash']} could not be downloaded: {error}"),
     )
 
 
@@ -346,7 +347,7 @@ async def _checked_row(
     lacking = await _held(remote, listing_hashes, cache_dir)
     if isinstance(lacking, RowMiss):
         return lacking
-    miss = await _download(remote, lacking, listings_dir, downloaded, batch.DEFAULT_CONCURRENCY)
+    miss = await _download(remote, lacking, listings_dir, downloaded)
     if miss is not None:
         return miss
     for record in records:
@@ -393,7 +394,7 @@ async def fetch_row(
     if isinstance(checked, RowMiss):
         return checked, downloaded
     hit, to_download = checked
-    miss = await _download(remote, to_download, cache_dir, downloaded, batch.DEFAULT_CONCURRENCY)
+    miss = await _download(remote, to_download, cache_dir, downloaded)
     return (hit if miss is None else miss), downloaded
 
 
@@ -432,14 +433,12 @@ async def fetch_hit(
 ) -> tuple[RowMiss | None, list[str]]:
     """Download into the cache at ``cache_dir`` (the object root) each object ``hit`` names that
     the cache lacks (``uncached``), each checked against its hash (``_download``), without
-    reading the row again: the walk's ``lookup_row`` that found ``hit`` asked the remote for
-    each such object. `pivot pull --remote-run-cache` brings in a walked row's objects with it.
-    Returns None when the cache then holds them all, else the miss; and each object downloaded,
-    in order, a miss's too."""
+    reading the row again. A pull scans the cache again, so it can also fetch and check an
+    object that was local during the walk and whose remote existence was not checked then.
+    Returns None when the cache then holds every object, else the miss; and each object
+    downloaded, in order, a miss's too."""
     downloaded = list[str]()
-    miss = await _download(
-        remote, uncached(cache_dir, hit.objects), cache_dir, downloaded, batch.DEFAULT_CONCURRENCY
-    )
+    miss = await _download(remote, uncached(cache_dir, hit.objects), cache_dir, downloaded)
     return miss, downloaded
 
 
@@ -733,6 +732,22 @@ class _Repaired(NamedTuple):
     lost: list[str]
 
 
+async def _download_repair_listings(
+    remote: protocol.RemoteStorage, hashes: list[str], cache_dir: pathlib.Path, jobs: int
+) -> str | None:
+    """Download listings for repair and name the first failure in batch order."""
+    try:
+        results = await _download_batch(remote, hashes, cache_dir, jobs)
+    except exceptions.RemoteError as e:
+        why = exceptions.describe_error(e)
+        return _one_line(f"the row's directory listings could not be downloaded: {why}")
+    for result in results:
+        if not result["success"]:
+            error = result["error"] if "error" in result else "the download failed"
+            return _one_line(f"listing {result['hash']} could not be downloaded: {error}")
+    return None
+
+
 async def _repair(  # noqa: PLR0913 - the row's objects, the stores, and what the push did
     remote: protocol.RemoteStorage,
     cache_dir: pathlib.Path,
@@ -747,7 +762,8 @@ async def _repair(  # noqa: PLR0913 - the row's objects, the stores, and what th
     ``listings``, as ``_named_objects`` reads them from the row. The remote is not asked again
     for an object of ``confirmed``, which this push found it holds or sent it. A directory's
     files are read from its listing in the cache, else from the remote's, downloaded into the
-    cache (``_download``: checked against its hash), as a restore reads them (``_members``).
+    cache (``_download_repair_listings``, with hash verification), as a restore reads them
+    (``_members``).
     Returns what then remains lost, or why the repair failed."""
     listing_hashes = uncached(cache_dir, sorted({record["hash"] for record in listings}))
     lost = await _lacking(
@@ -758,18 +774,14 @@ async def _repair(  # noqa: PLR0913 - the row's objects, the stores, and what th
     )
     if isinstance(lost, str):
         return lost
-    miss = await _download(
+    failure = await _download_repair_listings(
         remote,
         [content_hash for content_hash in listing_hashes if content_hash not in lost],
         cache_dir,
-        [],
         jobs,
-        noun="listing",
-        batch_noun="the row's directory listings",
-        unreachable_first=False,
     )
-    if miss is not None:
-        return miss.detail
+    if failure is not None:
+        return failure
     for record in listings:
         if record["hash"] in lost:
             continue

@@ -296,13 +296,15 @@ its hash (`remote.run_cache.fetch_row`). A hit restores the outputs as a local r
 files the row in the local run cache with the run id `__remote__`. A miss other than no row is
 named on stderr by the coordinator (`StageResult.remote_miss`) and the stage runs.
 
-A row read finds the remote unreachable (`exceptions.RemoteUnreachableError`) if, after
-`remote.retries` retries, no connection could be made, an OS error such as a reset broke the
-connection before the answer began, or the row read timed out. Its worker sets a shared flag
-and puts the finding on the output queue as the read returns, before the stage runs
-(`types.RemoteUnreachable`). No stage of the run then starts a row read on the remote, even
-if the coordinator dispatched it already. A read already in flight still waits out its
-retries. The coordinator logs the first report once (`Engine._name_unreachable_remote`),
+A row read finds the remote unreachable (`exceptions.RemoteUnreachableError`) if no connection
+could be made, an OS error such as a reset broke the connection before the answer began, or a
+read timed out after 60 seconds without progress. The
+[retry rules depend on the backend](../guides/remote-storage.md#when-a-row-restores-nothing).
+The worker sets a shared flag before it puts the finding on the output queue
+(`types.RemoteUnreachable`). A worker that checks the flag after it is set sends no row request,
+even if its stage was already dispatched. A read that already passed the check may still send
+its first request and wait for its retries. If the worker cannot read the flag, it tries the
+remote anyway. The coordinator logs the first report once (`Engine._name_unreachable_remote`),
 whether it comes from the queue or the fallback in `StageResult.remote_unreachable`.
 
 `--force`, a metric or incremental output, and unsafe fingerprinting take no row, local or
