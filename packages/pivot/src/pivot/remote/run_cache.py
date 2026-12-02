@@ -77,9 +77,10 @@ class RowMiss(NamedTuple):
 
 def _one_line(text: str) -> str:
     """``text`` on one line, safe to print (``display.safe_message``: control characters escaped,
-    URL credentials redacted), without a closing full stop: the message it goes in ends the
-    sentence."""
-    return display.safe_message(" ".join(text.split())).rstrip(".")
+    URL credentials redacted; a lone surrogate, which a row's JSON can hold, escaped so the text
+    encodes), without a closing full stop: the message it goes in ends the sentence."""
+    encodable = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return display.safe_message(" ".join(encodable.split())).rstrip(".")
 
 
 def _unreadable(why: str) -> RowMiss:

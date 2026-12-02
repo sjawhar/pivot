@@ -1002,7 +1002,7 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
                 default_state_dir=default_state_dir,
                 cache_dir=files_dir,
                 fetched=fetched,
-                resolved=walked.resolved_listing if walked.listings else None,
+                resolved=walked.resolved_listing,
                 checks=checks,
                 pulled=current - unchanged,
                 workspace=_make_workspace_store(pipeline) if no_commit else None,

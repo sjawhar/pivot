@@ -133,9 +133,9 @@ class WorkerPool:
         self._output_queue = typing.cast("mp.Queue[OutputMessage]", self._new_output_queue())
         if track_remote_unreachable:
             assert self._manager is not None
-            # EventProxy calls the queue's manager from each worker (inspect.getsource(EventProxy)).
-            with contextlib.suppress(OSError, EOFError):
-                self.remote_unreachable_event = self._manager.Event()
+            # EventProxy calls the queue's manager from each worker (inspect.getsource(EventProxy));
+            # a manager that cannot make it fails the run's start, as a failed Queue() does
+            self.remote_unreachable_event = self._manager.Event()
         self._shutdown_event = threading.Event()
         self._accepting = True
         self._in_run = True

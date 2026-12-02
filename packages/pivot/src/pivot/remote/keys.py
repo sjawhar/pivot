@@ -29,9 +29,10 @@ if TYPE_CHECKING:
 _HEX_PATTERN = re.compile(r"^[a-f0-9]{16}$")
 _RUN_KEY_PATTERN = re.compile(r"[a-f0-9]{64}")
 
-# The most bytes a run-cache row may hold. A backend refuses a larger row by the size the remote
-# reports, before it reads the bytes (``exceptions.RemoteRowTooLargeError``): a row names a
-# stage's outputs and reads, so a larger object at a row's key is no row this pivot wrote.
+# The most bytes a run-cache row may hold (``exceptions.RemoteRowTooLargeError``): a backend
+# refuses a larger row before it reads a byte of it when the remote reports a length over this,
+# and otherwise as soon as one byte past it has come (``read_row_body``). A row names a stage's
+# outputs and reads, so a larger object at a row's key is no row this pivot wrote.
 MAX_ROW_BYTES = 16 * 1024 * 1024
 
 

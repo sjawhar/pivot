@@ -639,6 +639,29 @@ def test_walk_a_bad_remote_row_is_stale_and_named(
     assert _miss_lines(result.stderr) == [_miss_line(url, "p/first", run_key, detail)]
 
 
+def test_text_status_names_a_row_whose_output_path_holds_a_lone_surrogate(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+) -> None:
+    """C6, text mode: the remote's row of p/first names an output path with a lone surrogate,
+    which JSON's ``\\ud800`` escape can hold. `pivot status --remote-run-cache` prints p/first
+    as stale with the miss, the path escaped, and exits 0: the miss's text encodes."""
+    url = bucket.remote.url
+    clone_a = _pushed_clone(runner, tmp_path, url)
+    row = _row_key("p/first", shared._run_key(clone_a, "p/first"))
+    entry = json.loads(shared._local_row(clone_a, "p/first"))
+    (output,) = entry["output_hashes"]
+    body = restores._json({**entry, "output_hashes": [{**output, "path": "q/\ud800"}]})
+    bucket.client.put_object(Bucket=bucket.name, Key=row, Body=body)
+    with _clone(runner, tmp_path, url):
+        result = runner.invoke(cli.cli, ["status", "--remote-run-cache"])
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "p/first" in result.stdout, result.stdout
+    assert "q/\\ud800" in result.stdout, result.stdout
+
+
 def test_walk_an_unreachable_remote_is_named_once(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
