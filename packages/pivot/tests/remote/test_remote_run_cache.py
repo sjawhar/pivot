@@ -40,6 +40,7 @@ import inspect
 import json
 import pathlib
 import re
+import shutil
 import socket
 import struct
 import threading
@@ -200,6 +201,14 @@ def _stamped_tree(data: str) -> dict[str, str]:
     return {"a.txt": data.upper() + uuid.uuid4().hex, "sub/b.txt": data.lower()}
 
 
+def _stamped_two_trees(data: str) -> dict[str, dict[str, str]]:
+    _log_run()
+    return {
+        "left": {"a.txt": data.upper() + uuid.uuid4().hex},
+        "right": {"b.txt": data.lower() + uuid.uuid4().hex},
+    }
+
+
 def _wide(data: str) -> dict[str, str]:
     _log_run()
     return {f"f{index:02d}.txt": f"file {index}\n" for index in range(int(data))}
@@ -209,6 +218,14 @@ def _wide(data: str) -> dict[str, str]:
 _STAMPED = _Stage(_stamped, [contracts._ref(_STAGE)])
 # One directory output whose a.txt differs on each run, and whose sub/b.txt does not
 _STAMPED_TREE = _Stage(_stamped_tree, [contracts._ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
+# Two directory outputs whose bytes differ on each run
+_STAMPED_TWO_TREES = _Stage(
+    _stamped_two_trees,
+    [
+        contracts._ref(_STAGE, "left", tag=types.ArtifactTag.DIRECTORY),
+        contracts._ref(_STAGE, "right", tag=types.ArtifactTag.DIRECTORY),
+    ],
+)
 # One directory output of as many files as raw.txt says
 _WIDE = _Stage(_wide, [contracts._ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
 
@@ -1005,6 +1022,50 @@ def test_a_lookup_reads_a_directory_listing_the_cache_holds_from_the_cache(
     assert hit.objects == first.objects
     assert listings == {}
     assert _downloaded(calls) == []
+
+
+def test_fetch_row_downloads_only_the_objects_its_checked_read_confirmed(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """``fetch_row`` downloads the exact list of objects its checked read confirmed on the remote:
+    a local object removed from the cache after ``bulk_exists`` (never asked about on the remote)
+    is not downloaded by a second cache scan."""
+    first = _ran(clone_a, output_queue, _TREE)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 3, "")
+    (output,) = first.entry["output_hashes"]
+    listing_hash = output["hash"]
+    cached_file, remote_file = sorted(h for h in first.objects if h != listing_hash)
+    for h in (listing_hash, cached_file):
+        src = cache.get_cache_path(clone_a.files, h)
+        dst = cache.get_cache_path(clone_b.files, h)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    cached_copy = cache.get_cache_path(clone_b.files, cached_file)
+
+    calls = _record(mocker, remote)
+    real_bulk_exists = remote.bulk_exists
+    checked = list[list[str]]()
+
+    async def drop_cached_after_check(hashes: list[str], concurrency: int = 20) -> dict[str, bool]:
+        checked.append(list(hashes))
+        held = await real_bulk_exists(hashes, concurrency=concurrency)
+        cached_copy.unlink(missing_ok=True)
+        return held
+
+    mocker.patch.object(remote, "bulk_exists", drop_cached_after_check)
+
+    hit, downloaded = asyncio.run(
+        run_cache.fetch_row(remote, _STAGE, first.key, _info(clone_b, _TREE)["outs"], clone_b.files)
+    )
+
+    assert isinstance(hit, run_cache.RowHit), hit
+    assert checked == [[remote_file]], "bulk_exists was asked only for the uncached file"
+    assert downloaded == [remote_file]
+    assert _downloaded(calls) == [remote_file]
 
 
 def test_a_remote_row_brings_the_objects_its_run_read(
@@ -2897,6 +2958,60 @@ def test_a_push_that_cannot_download_another_writers_listing_fails(
 
     assert (pushed.outcome, pushed.objects_sent) == ("failed", 2)
     assert pushed.detail.startswith(head), pushed.detail
+    assert _stored(remote, first.key) == first.body
+
+
+def test_a_repair_batch_names_a_corrupt_listing_before_a_later_connection_failure(
+    remote: _Remote,
+    clone_a: _Clone,
+    clone_b: _Clone,
+    output_queue: mp.Queue[types.OutputMessage],
+    mocker: MockerFixture,
+    tmp_path: pathlib.Path,
+) -> None:
+    """In a push's repair batch with a corrupt listing first and a connection failure second,
+    the push reports the corrupt first listing in batch order rather than letting the later
+    connection failure hide it."""
+    first = _ran(clone_a, output_queue, _STAMPED_TWO_TREES)
+    assert _push_row(remote, clone_a, first) == run_cache.RowPush("created", 4, "")
+    first_hash, second_hash = sorted(output["hash"] for output in first.entry["output_hashes"])
+    tampered = tmp_path / "tampered"
+    tampered.write_bytes(b"tampered")
+    _lose_on_remote(remote, [first_hash])
+    asyncio.run(remote.upload_file(tampered, first_hash))
+    second = _ran(clone_b, output_queue, _STAMPED_TWO_TREES)
+
+    real_download_batch = remote.download_batch
+
+    async def corrupt_then_connection_failed(
+        items: list[tuple[str, pathlib.Path]],
+        concurrency: int = 20,
+        callback: Callable[[int, int, str], None] | None = None,
+        *,
+        readonly: bool = False,
+    ) -> list[types.TransferResult]:
+        assert [h for h, _ in items] == [first_hash, second_hash]
+        first_results = await real_download_batch(
+            [items[0]], concurrency=concurrency, callback=callback, readonly=readonly
+        )
+        return [
+            *first_results,
+            types.TransferResult(
+                hash=second_hash,
+                success=False,
+                error="cannot connect",
+                connection_failed=True,
+            ),
+        ]
+
+    mocker.patch.object(remote, "download_batch", corrupt_then_connection_failed)
+
+    pushed = _push_row(remote, clone_b, second)
+
+    assert (pushed.outcome, pushed.objects_sent) == ("failed", 4)
+    assert pushed.detail.startswith(
+        f"listing {first_hash} could not be downloaded: Hash mismatch: "
+    ), pushed.detail
     assert _stored(remote, first.key) == first.body
 
 

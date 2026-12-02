@@ -590,8 +590,10 @@ class RemoteAccessDeniedError(RemoteConnectionError):
 
 class RemoteRowTooLargeError(RemoteError):
     """Raised when a run-cache row on the remote holds more bytes than a row may
-    (``remote.keys.MAX_ROW_BYTES``): the backend refuses it by the size the remote reports,
-    before it reads the bytes, and a read of the row counts it as one this pivot cannot read."""
+    (``remote.keys.MAX_ROW_BYTES``): the backend refuses it before reading the bytes when the
+    remote reports a length over the cap, and otherwise (``remote.keys.read_row_body``) reads
+    through one byte past the cap before refusing. A read of the row counts it as one this pivot
+    cannot read."""
 
 
 class InvalidRemoteURLError(RemoteError):

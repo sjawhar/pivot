@@ -49,8 +49,11 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
 - Raise `RemoteUnreachableError` only when no connection could be made after the retries (DNS,
   refused, connect timeout, TLS, proxy connect; on S3 also a connection an OS error broke before
   the answer began, a reset among them). A run-cache row read raises it also when an OS or
-  network error breaks its connection before the answer begins, or when it times out after the
-  retries; each backend's row-read function names the classes (S3 `S3Remote.get_run_cache_entry`,
+  network error breaks its connection before the answer begins, or when it times out: on S3,
+  botocore sends the row request again up to `remote.retries` times (`_get_s3_config`), while a
+  stalled body is not read again; on GCS, `_with_retries` retries the whole read (request and
+  body, and the metadata request in `get_run_cache_entry`) up to `remote.retries` times. Each
+  backend's row-read function names the classes (S3 `S3Remote.get_run_cache_entry`,
   `storage._row_error` and `_row_stream_error`; GCS `gcs.GCSRemote._read_row`). `get` then stops
   using the remote for the rest of the command, and a run reads no more rows from it: the worker
   sends the finding to the coordinator as the row read returns, before its stage runs, so no

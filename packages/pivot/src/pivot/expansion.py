@@ -390,6 +390,7 @@ def expand_current(
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
     fetched: Mapping[str, listing.DirListing] | None = None,
+    resolved: Mapping[str, listing.DirListing] | None = None,
     checks: InstanceChecks | None = None,
     pulled: Collection[str] = (),
     workspace: store_mod.WorkspaceStore | None = None,
@@ -405,12 +406,15 @@ def expand_current(
     them in, and the result holds them in the pipeline's order. Each template expands all or
     nothing (``registry.StageRegistry.expand``); a refusal leaves it unexpanded with the reason,
     and names it in ``refused`` unless its producer is in ``pulled`` and no listing could be
-    read. ``fetched`` holds listings read from the remote, by directory hash, already checked
-    against their records (a dry run's read, which writes nothing to the cache): a listing it
-    holds is taken from it before the committed file or the cache is read, as a committed file
-    of an older lock of the producer hashes to another record. A listing that neither
-    ``fetched``, the committed file nor the cache holds is named in ``listings`` for every
-    template mapped over that source, the ones that reuse its read included.
+    read. ``resolved`` holds listings the run-cache walk read from the remote (or decoded from an
+    older pivot's inline row), by directory hash, already checked against their records: a listing
+    it holds is taken before the committed file or the cache is read, as a committed file of an
+    older lock of the producer hashes to another record. ``fetched`` holds listings read from the
+    remote for a pull dry run, by directory hash, consulted only when neither the committed file
+    nor the cache holds the listing (a corrupt committed listing still refuses). A listing that
+    neither ``resolved``, the committed file, the cache nor ``fetched`` holds is named in
+    ``listings`` for every template mapped over that source, the ones that reuse its read
+    included.
     ``checks``, when given, are a run's: each template adds the instances ``plan_instances``
     plans over them, or fails with its reason, recorded as any other refusal (the dry run of
     ``pivot repro --all --keep-going`` passes the run's own). ``pulled`` names the producers of
@@ -452,6 +456,7 @@ def expand_current(
                 default_state_dir=default_state_dir,
                 cache_dir=cache_dir,
                 fetched=fetched,
+                resolved=resolved,
                 # The run runs a pulled producer again and reads the directory it rewrites
                 workspace=None if producer in pulled else workspace,
             )
@@ -540,16 +545,16 @@ def _source_keys(
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
     fetched: Mapping[str, listing.DirListing] | None,
+    resolved: Mapping[str, listing.DirListing] | None = None,
     workspace: store_mod.WorkspaceStore | None,
 ) -> _SourceKeys:
     """The (key, file key) of each file of directory output ``source`` of ``producer``, whose
-    lock is ``lock_data``, as ``expand_current`` reads them: from ``fetched`` when it holds the
-    listing of the directory the lock records, which comes before a committed file of an older
-    lock of the producer, whose bytes hash to another record; else ``read_keys``, then
-    ``workspace``. Or why its templates cannot expand, with the record of a listing that neither
-    ``fetched``, the committed file nor the cache holds."""
+    lock is ``lock_data``, as ``expand_current`` reads them: from ``resolved`` when it holds the
+    listing of the directory the lock records (beating an older committed file of the producer);
+    else ``read_keys``, then ``workspace`` or (for a missing listing only) ``fetched``. Or why its
+    templates cannot expand, with the record of a listing that none holds."""
     record = recorded_directory(source, lock_data)
-    members = None if record is None or fetched is None else fetched.get(record["hash"])
+    members = None if record is None or resolved is None else resolved.get(record["hash"])
     if members is not None:
         try:
             return _SourceKeys(keys_of(members), None)
@@ -580,7 +585,13 @@ def _source_keys(
             return _SourceKeys(keys, None)
         if isinstance(e, exceptions.CorruptListingError):
             return _SourceKeys(e, None)
-        return _SourceKeys(e, record)
+        members = None if record is None or fetched is None else fetched.get(record["hash"])
+        if members is None:
+            return _SourceKeys(e, record)
+        try:
+            return _SourceKeys(keys_of(members), None)
+        except exceptions.PipelineConfigError as error:
+            return _SourceKeys(error, None)
     except exceptions.PipelineConfigError as e:
         return _SourceKeys(e, None)
 

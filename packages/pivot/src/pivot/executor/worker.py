@@ -1878,6 +1878,7 @@ def restore_outputs_to_hashes(
     file_hash_entries: list[FileHashEntry] | None = None,
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
+    listings: Mapping[str, listing.DirListing] | None = None,
 ) -> bool: ...
 
 
@@ -1895,6 +1896,7 @@ def restore_outputs_to_hashes(
     file_hash_entries: list[FileHashEntry] | None = None,
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
+    listings: Mapping[str, listing.DirListing] | None = None,
 ) -> OutputRestoreResult: ...
 
 
@@ -1911,6 +1913,7 @@ def restore_outputs_to_hashes(
     file_hash_entries: list[FileHashEntry] | None = None,
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
+    listings: Mapping[str, listing.DirListing] | None = None,
 ) -> bool | OutputRestoreResult:
     """Verify outputs match recorded hashes and restore cacheable mismatches.
 
@@ -1954,22 +1957,24 @@ def restore_outputs_to_hashes(
                 continue
             members = None
             if is_dir_hash(expected_hash):
-                try:
-                    members = (
-                        listing.read(
-                            listing_lock.output_listing_path(ref.identity),
-                            expected_hash,
-                            store.cache_dir,
+                members = None if listings is None else listings.get(expected_hash["hash"])
+                if members is None:
+                    try:
+                        members = (
+                            listing.read(
+                                listing_lock.output_listing_path(ref.identity),
+                                expected_hash,
+                                store.cache_dir,
+                            )
+                            if listing_lock is not None
+                            else store.cached_listing(expected_hash)
                         )
-                        if listing_lock is not None
-                        else store.cached_listing(expected_hash)
-                    )
-                except exceptions.ListingMissingError:
-                    pass
-                except exceptions.CorruptListingError as e:
-                    # The output cannot be restored from this listing: the stage runs,
-                    # which rewrites it.
-                    logger.warning("%s. %s", e, e.REMEDY)
+                    except exceptions.ListingMissingError:
+                        pass
+                    except exceptions.CorruptListingError as e:
+                        # The output cannot be restored from this listing: the stage runs,
+                        # which rewrites it.
+                        logger.warning("%s. %s", e, e.REMEDY)
             if (
                 members is not None
                 and actual_listing is not None
@@ -3353,15 +3358,22 @@ class RunCacheSkipResult(TypedDict):
     outputs_restored: bool
     file_hash_entries: list[FileHashEntry]
     reads: list[str]  # the objects the restored run read by hash, for the lock it writes
+    listings: dict[str, listing.DirListing]  # inline listings decoded without writing the cache
 
 
 def _run_cache_output_hash(
-    output: run_history.OutputHashEntry, cache_dir: pathlib.Path | None
+    output: run_history.OutputHashEntry,
+    cache_dir: pathlib.Path | None,
+    *,
+    store_listing: bool = True,
+    listings: dict[str, listing.DirListing] | None = None,
 ) -> HashInfo | None:
     """A run-cache output entry's hash. An entry an older pivot filed for a directory lists its
     files inline: it becomes the record of its listing, which is put in ``cache_dir`` for the
-    restore to read, as ``StageLock.read`` does for an older pivot's lock. None when such an
-    entry is malformed or there is no cache."""
+    restore to read when ``store_listing`` is True, as ``StageLock.read`` does for an older
+    pivot's lock; when ``store_listing`` is False (a read-only walk), nothing is written to
+    ``cache_dir`` and the decoded listing is given to ``listings`` by its directory hash. None
+    when such an entry is malformed or there is no cache."""
     raw = cast("Mapping[str, object]", output)
     if "manifest" not in raw:
         return run_history.entry_to_output_hash(output)
@@ -3370,7 +3382,10 @@ def _run_cache_output_hash(
         return None
     data = listing.encode(members)
     record = listing.record_of(members, data)
-    listing.store_object(cache_dir, record["hash"], data)
+    if store_listing:
+        listing.store_object(cache_dir, record["hash"], data)
+    elif listings is not None:
+        listings[record["hash"]] = members
     return record
 
 
@@ -3401,18 +3416,29 @@ def _row_output_hashes(
     entry: run_history.RunCacheEntry,
     stage_outs: list[types.ArtifactRef],
     cache_dir: pathlib.Path | None,
+    *,
+    store_listing: bool = True,
+    listings: dict[str, listing.DirListing] | None = None,
 ) -> dict[str, HashInfo] | None:
     """The hash of each output a run-cache row records, by output key (``_run_cache_output_hash``),
     when it records exactly the stage's outputs (``stage_outs``); None otherwise."""
     output_hashes = dict[str, HashInfo]()
+    inline_listings = dict[str, listing.DirListing]()
     for output in entry["output_hashes"]:
-        output_hash = _run_cache_output_hash(output, cache_dir)
+        output_hash = _run_cache_output_hash(
+            output,
+            cache_dir,
+            store_listing=store_listing,
+            listings=None if store_listing else inline_listings,
+        )
         if output_hash is None:
             return None
         output_hashes[output["path"]] = output_hash
     expected_keys = {types.identity_key(ref.identity) for ref in stage_outs}
     if output_hashes.keys() != expected_keys:
         return None
+    if listings is not None:
+        listings.update(inline_listings)
     return output_hashes
 
 
@@ -3429,7 +3455,8 @@ def _try_skip_via_run_cache_with_store(
     """Restore all cached outputs from the run-cache row ``entry``: the local one
     (``_run_cache_row``, an older pivot's read in memory by ``_run_cache_output_hash``) or one
     read from the remote (``_read_remote_row``). With ``restore`` False, only check that every
-    output can be restored, writing nothing to the workspace (``restore_outputs_to_hashes``).
+    output can be restored, writing nothing to the workspace or cache
+    (``restore_outputs_to_hashes``).
 
     No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
     each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
@@ -3439,7 +3466,14 @@ def _try_skip_via_run_cache_with_store(
     entry_reads = entry["reads"] if "reads" in entry else []
     if entry_reads and reads.unavailable(entry_reads, store_cache_dir(store)) is not None:
         return None
-    output_hashes = _row_output_hashes(entry, stage_outs, store_cache_dir(store))
+    inline_listings = dict[str, listing.DirListing]()
+    output_hashes = _row_output_hashes(
+        entry,
+        stage_outs,
+        store_cache_dir(store),
+        store_listing=restore,
+        listings=None if restore else inline_listings,
+    )
     if output_hashes is None:
         return None
     restored_entries = list[FileHashEntry]()
@@ -3453,6 +3487,7 @@ def _try_skip_via_run_cache_with_store(
         report_changes=True,
         file_hash_entries=restored_entries,
         claims=claims,
+        listings=None if restore else inline_listings,
     )
     if not restoration.available:
         return None
@@ -3461,6 +3496,7 @@ def _try_skip_via_run_cache_with_store(
         outputs_restored=restoration.outputs_restored,
         file_hash_entries=restored_entries,
         reads=entry_reads,
+        listings=inline_listings,
     )
 
 
@@ -3493,6 +3529,7 @@ class RowRestore(NamedTuple):
     outputs_restored: bool  # whether the restore wrote workspace bytes
     file_hash_entries: list[FileHashEntry]  # of each file the restore read or wrote
     hit: run_cache.RowHit | None  # the remote's row as read, with its run key and objects; or None
+    listings: dict[str, listing.DirListing]  # inline listings decoded without writing the cache
 
 
 def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how each side reads, restores and commits
@@ -3590,13 +3627,21 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
             if entry is None:
                 return None
         if source == "remote" and not restore:
-            output_hashes = _row_output_hashes(entry, stage.outs, cache_dir)
+            inline_listings = dict[str, listing.DirListing]()
+            output_hashes = _row_output_hashes(
+                entry,
+                stage.outs,
+                cache_dir,
+                store_listing=False,
+                listings=inline_listings,
+            )
             assert output_hashes is not None, "the remote read checked the row's outputs"
             skipped = RunCacheSkipResult(
                 output_hashes=output_hashes,
                 outputs_restored=False,
                 file_hash_entries=[],
                 reads=entry["reads"] if "reads" in entry else [],
+                listings=inline_listings,
             )
         else:
             restored = _try_skip_via_run_cache_with_store(
@@ -3631,6 +3676,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
                 outputs_restored=skipped["outputs_restored"],
                 file_hash_entries=skipped["file_hash_entries"],
                 hit=hit,
+                listings=skipped["listings"],
             )
         )
 

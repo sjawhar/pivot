@@ -24,10 +24,10 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 
-from pivot import cli, discovery, skip, status, types
+from pivot import cli, discovery, run_history, skip, status, types
 from pivot.engine import graph as engine_graph
 from pivot.remote import keys, run_cache, storage
-from pivot.storage import listing, lock
+from pivot.storage import cache, listing, lock, state
 from tests import conftest
 from tests.cli import test_remote_run_cache_options as options
 from tests.cli import test_shared_run_cache as shared
@@ -106,6 +106,42 @@ with Pipeline("p") as pipeline:
 _TREE_FILES = {"data/raw/plan.yaml": "a: 1\nb: 2\n"}
 # Other values for each file of p/plan's directory: a run on them leaves every lock below stale
 _OTHER_TREE_FILES = {"data/raw/plan.yaml": "a: 7\nb: 8\n"}
+# Two producers that write identical directories (same directory hash) and two mapped templates
+_TWIN_PRODUCERS_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan_a(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def plan_b(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def cut_a(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 2}
+
+
+@stage
+def cut_b(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 3}
+
+
+with Pipeline("p") as pipeline:
+    source = pipeline.input("plan.yaml", t=dict[str, int])
+    cut_a(pipeline.map(plan_a(source)))
+    cut_b(pipeline.map(plan_b(source)))
+"""
 
 # A stage with a metric output
 _METRIC_PIPELINE = """\
@@ -836,6 +872,107 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
     assert _cache_objects(root) == set()
 
 
+def _inline_directory_row(
+    clone_a: pathlib.Path, stage_name: str
+) -> tuple[dict[str, object], types.DirHash, listing.DirListing]:
+    """An older pivot's run-cache row for ``stage_name``'s one directory output in ``clone_a``,
+    listing its files inline under ``manifest``."""
+    ((identity, record),) = shared._lock_data(clone_a, stage_name)["output_hashes"].items()
+    assert types.is_dir_hash(record)
+    members = listing.read(None, record, clone_a / ".pivot" / "cache" / "files")
+    inline: dict[str, object] = {
+        "run_id": "an-older-pivots-run",
+        "output_hashes": [
+            {
+                "path": types.identity_key(identity),
+                "hash": listing.legacy_digest(members),
+                "manifest": members["files"],
+            }
+        ],
+    }
+    return inline, record, members
+
+
+def test_walk_a_remote_row_with_an_inline_directory_writes_no_cache_file(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+) -> None:
+    """A read-only walk over a remote row whose directory output is in the older inline format
+    writes nothing under ``.pivot/cache/files/`` and still reports the producer, a stage reading
+    one file of that directory, and a mapped template over it as remote hits."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as clone_a:
+        _invoke(runner, "repro", "--push")
+        names = [row["name"] for row in _status_rows(runner)]
+    inline, record, _ = _inline_directory_row(clone_a, "p/plan")
+    key = shared._run_key(clone_a, "p/plan")
+    bucket.client.put_object(
+        Bucket=bucket.name,
+        Key=keys.run_cache_key(shared._PREFIX, "p/plan", key),
+        Body=json.dumps(inline).encode(),
+    )
+    bucket.client.delete_object(
+        Bucket=bucket.name, Key=keys.hash_to_key(shared._PREFIX, record["hash"])
+    )
+    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
+        before = _cache_objects(root)
+        walked = _walk_rows(runner)
+        after = _cache_objects(root)
+
+    assert before == set()
+    assert after == set(), f"walk wrote into the cache: {after}"
+    assert walked == [_hit(name) for name in names]
+
+
+def test_walk_a_local_row_with_an_inline_directory_writes_no_cache_file(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+) -> None:
+    """A read-only walk over a local row whose directory output is in the older inline format
+    writes no listing object under ``.pivot/cache/files/`` and still reports the producer, a
+    stage reading one file of that directory, and a mapped template over it as cached."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as clone_a:
+        _invoke(runner, "repro", "--push")
+        names = [row["name"] for row in _status_rows(runner)]
+    inline, record, members = _inline_directory_row(clone_a, "p/plan")
+    plan_key = shared._run_key(clone_a, "p/plan")
+    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
+        files_dir = root / ".pivot" / "cache" / "files"
+        for member in members["files"]:
+            src = cache.get_cache_path(clone_a / ".pivot" / "cache" / "files", member["hash"])
+            dst = cache.get_cache_path(files_dir, member["hash"])
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        with state.StateDB(root / ".pivot") as db:
+            db.apply_deferred_writes(
+                "p/plan",
+                [],
+                types.DeferredWrites(
+                    run_cache_input_hash=run_history.local_run_cache_key(plan_key),
+                    run_cache_entry=inline,  # pyright: ignore[reportArgumentType] - older pivot's inline directory row
+                ),
+            )
+        before = _cache_objects(root)
+        assert record["hash"] not in before
+        walked = _walk_rows(runner)
+        after = _cache_objects(root)
+
+    assert after == before, f"walk wrote into the cache: {after - before}"
+    assert walked == [
+        {
+            "name": "p/plan",
+            "status": "cached",
+            "reason": status.LOCAL_RUN_CACHE_REASON,
+            "upstream_stale": [],
+            "source": "local",
+        },
+        *[_hit(name) for name in names if name != "p/plan"],
+    ]
+
+
 def test_pull_walks_the_run_cache_tiers_once(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
@@ -1044,6 +1181,37 @@ def test_walk_takes_the_remote_listing_over_an_older_committed_one(
         walked = _walk_rows(runner)
 
     assert walked == [_hit(name) for name in names]
+
+
+def test_optionless_pull_dry_run_refuses_stale_listing_when_same_hash_is_fetched(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    bucket: shared._Bucket,
+) -> None:
+    """Two targeted templates whose producers' locks record the same directory hash, with the
+    cache empty: one producer's committed listing is missing and the other's is stale. Under
+    optionless `pivot pull --dry-run`, fetching the missing listing into scratch does not bypass
+    the stale committed listing: the stale target is refused, matching main."""
+    url = bucket.remote.url
+    with _clone(runner, tmp_path, url, _TWIN_PRODUCERS_PIPELINE, _TREE_FILES) as root:
+        _invoke(runner, "repro")
+        _invoke(runner, "push")
+        ((id_a, rec_a),) = shared._lock_data(root, "p/plan_a")["output_hashes"].items()
+        ((id_b, rec_b),) = shared._lock_data(root, "p/plan_b")["output_hashes"].items()
+        assert rec_a == rec_b, "both producers must record the same directory hash"
+        stages_dir = lock.get_stages_dir(root / ".pivot")
+        listing_a = listing.output_listing_path(stages_dir, id_a)
+        listing_b = listing.output_listing_path(stages_dir, id_b)
+        shutil.rmtree(root / ".pivot" / "cache" / "files")
+        listing_a.unlink()
+        listing_b.write_bytes(b"0000000000000000 1 - stale.yaml\n")
+
+        refused = runner.invoke(cli.cli, ["pull", "--dry-run", "p/cut_a", "p/cut_b"])
+        missing_only = runner.invoke(cli.cli, ["pull", "--dry-run", "p/cut_a"])
+
+    assert refused.exit_code != 0, refused.output
+    assert "p/cut_b" in refused.output
+    assert missing_only.exit_code == 0, missing_only.output
 
 
 def test_walk_a_remote_producer_whose_listing_cannot_be_read_leaves_the_template_unexpanded(
