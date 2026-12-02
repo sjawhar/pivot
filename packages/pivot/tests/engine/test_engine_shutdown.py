@@ -332,11 +332,9 @@ async def test_an_unreachable_remote_is_named_once_while_the_run_sends_stages(
         output_queue: mp.Queue[OutputMessage] = cast("Any", manager.Queue())
         async with engine_mod.Engine(pipeline=minimal_pipeline) as eng:
             eng._run_remote_run_cache = remote
-            for stage in ("first", "second")[:messages]:
+            for _ in range(messages):
                 output_queue.put(
-                    RemoteUnreachable(
-                        kind=OutputMessageKind.REMOTE_UNREACHABLE, stage=stage, line=line
-                    )
+                    RemoteUnreachable(kind=OutputMessageKind.REMOTE_UNREACHABLE, line=line)
                 )
             output_queue.put(None)
             with (

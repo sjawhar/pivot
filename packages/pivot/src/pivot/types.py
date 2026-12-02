@@ -538,7 +538,6 @@ class RemoteUnreachable(TypedDict):
     (``StageResult.remote_unreachable``)."""
 
     kind: Literal[OutputMessageKind.REMOTE_UNREACHABLE]
-    stage: str
     line: str  # the miss's line (``run_cache.describe_miss``), which names the remote
 
 

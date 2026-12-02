@@ -3669,9 +3669,7 @@ def _read_remote_row(
                 with contextlib.suppress(queue.Full):
                     output_queue.put_nowait(
                         RemoteUnreachable(
-                            kind=OutputMessageKind.REMOTE_UNREACHABLE,
-                            stage=stage_name,
-                            line=found.miss,
+                            kind=OutputMessageKind.REMOTE_UNREACHABLE, line=found.miss
                         )
                     )
     else:
