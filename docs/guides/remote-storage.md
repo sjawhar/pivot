@@ -310,12 +310,12 @@ whose connection fails with a network error (a reset, for one) before it starts 
 row read, or one that does not answer a row read within 60 seconds: on S3, the row request is
 sent again up to `remote.retries` times, while a body that stalls after the answer starts is not
 read again; on GCS, the whole read (request and body) is retried up to `remote.retries` times.
-The row read that finds it waits out every try. Its stage's worker
-tells Pivot as that read ends, before the stage runs, so no stage that starts after then reads
-the remote; a stage whose row read had already begun waits out its own tries. A connection the
-remote closes without an answer, and an answer that breaks off part-way, are failed requests
-like any other: the stage is named and runs, and the next stage asks the remote again. An
-object download whose answer times out still fails only that object.
+The row read that finds the remote unreachable waits out every try. When it finishes, its
+worker stops new row reads for the rest of the run, even for stages that already have a worker.
+Reads already in flight still wait out their own tries. A connection the remote closes without
+an answer, and an answer that breaks off part-way, are failed requests like any other: the
+stage is named and runs, and the next stage asks the remote again. An object download whose
+answer times out still fails only that object.
 
 To clear a broken row:
 

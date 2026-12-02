@@ -532,10 +532,11 @@ class StateChange(TypedDict):
 
 
 class RemoteUnreachable(TypedDict):
-    """The read of the stage's remote run-cache row found the remote unreachable. The worker
-    sends it as the read returns, before the stage runs, so the coordinator sends no stage it
-    starts from then on the remote; the stage's result reports it again
-    (``StageResult.remote_unreachable``)."""
+    """A worker's row read found the remote unreachable. Before it sends this message, the
+    worker sets the run's shared flag so no stage starts another row read. Reads already in
+    flight still wait out their retries. The stage's result reports the finding again
+    (``StageResult.remote_unreachable``).
+    """
 
     kind: Literal[OutputMessageKind.REMOTE_UNREACHABLE]
     line: str  # the miss's line (``run_cache.describe_miss``), which names the remote

@@ -2570,6 +2570,7 @@ class Engine:
             self._worker_pool.start(
                 max_workers=self._effective_max_workers,
                 idle_timeout_s=self._worker_idle_timeout_s,
+                track_remote_unreachable=self._run_remote_run_cache is not None,
             )
         return self._worker_pool
 
@@ -2689,6 +2690,11 @@ class Engine:
                     pickle_trials=pickle_trials,
                     remote_run_cache=self._run_remote_run_cache,
                 )
+                if (
+                    worker_info["remote_run_cache"] is not None
+                    and (unreachable_event := pool.remote_unreachable_event) is not None
+                ):
+                    worker_info["remote_unreachable_event"] = unreachable_event
 
                 active_after_parent = len(self._futures)
                 prestart_limit = self._effective_max_workers - active_after_parent
@@ -3199,17 +3205,22 @@ class Engine:
             _logger.warning("%s", result["remote_miss"])
 
     def _name_unreachable_remote(self, line: str) -> None:
-        """Name the run's remote, which a stage's row read could not reach, once in the run: log
-        ``line`` (the miss's, ``run_cache.describe_miss``) at WARNING, and send no stage the run
-        starts from then on the remote (``_run_remote_run_cache``). A worker reports the finding
-        twice, on its output queue as the read returns, before the stage runs
-        (``_drain_output_queue``), and in the stage's result (``_report_remote_read``); another
-        stage whose read was in flight reports it too. Whichever comes first names the remote;
-        the others name nothing. A stage whose read was in flight when the first came still pays
-        that read's retries; no stage the run starts after it reads the remote."""
+        """Stop the run's remote row reads and log the first finding at WARNING.
+
+        The worker sets the run's shared flag and reports the finding on the output queue
+        before its stage runs. The stage's result repeats the report as a fallback. After the
+        first finding no stage of the run starts a row read on this remote; reads already in
+        flight still wait out their retries. Later reports do not log again.
+        """
         if self._run_remote_run_cache is None:
             return
         self._run_remote_run_cache = None
+        if (
+            self._worker_pool is not None
+            and (unreachable_event := self._worker_pool.remote_unreachable_event) is not None
+        ):
+            with contextlib.suppress(OSError, EOFError):
+                unreachable_event.set()
         _logger.warning("%s", line)
 
     async def _record_cached_stage(

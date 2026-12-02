@@ -951,6 +951,8 @@ class WorkerStageInfo(TypedDict):
     # with no lock that matches and no local row, the stage is restored from the remote's row
     # when the remote holds one (`_read_remote_row`).
     remote_run_cache: run_cache.RemoteRef | None
+    # Shared only when the run reads this remote; already-dispatched stages check it too.
+    remote_unreachable_event: NotRequired[threading.Event]
     # For an instance of a mapped stage, that stage's name (`RegistryStageInfo.instance_of`):
     # each lock and `--no-commit` record of the stage records it.
     instance_of: NotRequired[str]
@@ -1426,6 +1428,9 @@ def _execute_stage(
                             stage_outs,
                             remote_read,
                             output_queue,
+                            stage_info["remote_unreachable_event"]
+                            if "remote_unreachable_event" in stage_info
+                            else None,
                         ),
                         restore=True,
                         unit=functools.partial(
@@ -1742,9 +1747,9 @@ def execute_stage(
     """Execute a stage and report every user-code module resident in this worker, and what the
     read of its remote run-cache row found: a miss other than no row (``remote_miss``), and a
     remote that could not be reached (``remote_unreachable``), whatever the stage then did. A
-    remote that could not be reached was put on ``output_queue`` already, as the read returned
-    and before the stage ran (``_read_remote_row``); the result reports it again, for a
-    coordinator that has not read that message.
+    worker stops new row reads in the run and reports the finding on ``output_queue`` as its
+    read returns, before the stage runs (``_read_remote_row``). Reads already in flight still
+    wait out their retries. The result repeats the report in case the queue message was lost.
 
     A stage interrupted by a stop signal (``unwind_when_stopped``) fails without committing
     anything. After SIGTERM or the death of its Pivot process, the worker exits once the stage
@@ -3539,7 +3544,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
     *,
     state_dir: pathlib.Path,
     project_root: pathlib.Path,
-    read_remote: Callable[[str, pathlib.Path], run_cache.RowHit | run_cache.RowMiss] | None,
+    read_remote: Callable[[str, pathlib.Path], run_cache.RowHit | run_cache.RowMiss | None] | None,
     restore: bool,
     unit: Callable[[], contextlib.AbstractContextManager[object]],
     commit: Callable[[RowRestore], T],
@@ -3556,10 +3561,11 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
     its run key, else the one an older pivot filed at its unmarked key (``_run_cache_row``, in
     ``state_db``, None for none); else, when no lock matches (``skip.check_stage``: a matching
     lock whose outputs merely cannot be restored reads no remote row), the remote's, read by
-    ``read_remote`` (None: no remote) at the 64-hex run key into the cache's object root, filed
-    with the run id ``run_history.REMOTE_RUN_ID``. A local row is never passed over for the
-    remote's. What it restores, inside ``unit`` (the worker's naming unit), where the local row
-    is read again (a row a prune removed since restores nothing): the row's outputs and reads
+    ``read_remote`` at the 64-hex run key into the cache's object root, filed with the run id
+    ``run_history.REMOTE_RUN_ID``. A missing callback or a callback that returns None takes no
+    remote row. A local row is never passed over for the remote's. What it restores, inside
+    ``unit`` (the worker's naming unit), where the local row is read again (a row a prune
+    removed since restores nothing): the row's outputs and reads
     (``_try_skip_via_run_cache_with_store``, which with ``restore`` False only checks that the
     outputs can be restored, in ``state_dir``); for the remote's row with ``restore`` False,
     nothing is checked locally, since the read confirmed that the remote holds every object the
@@ -3616,7 +3622,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
         if lock_matches:
             return None
         read = read_remote(run_key, cache_dir)
-        if isinstance(read, run_cache.RowMiss):
+        if read is None or isinstance(read, run_cache.RowMiss):
             return read
         hit = read
         entry = run_history.as_remote_row(hit.entry)
@@ -3687,39 +3693,46 @@ def _read_remote_row(
     stage_outs: list[types.ArtifactRef],
     found: _RemoteRowRead,
     output_queue: Queue[OutputMessage],
+    unreachable_event: threading.Event | None,
     run_key: str,
     objects_root: pathlib.Path,
-) -> run_cache.RowHit | run_cache.RowMiss:
+) -> run_cache.RowHit | run_cache.RowMiss | None:
     """The worker's read of the stage's row at ``run_key`` on ``remote``
     (``take_run_cache_row``'s ``read_remote``): ``run_cache.fetch_row``, which brings every
     object a row that can restore the stage names into the cache at ``objects_root``. ``found``
     records the objects downloaded for a hit; for a miss, the miss, unless the remote holds no
     row at the key, and whether the remote could not be reached.
 
-    A remote it could not reach is also put on ``output_queue`` as the read returns
-    (``RemoteUnreachable``), before the stage runs, so the coordinator sends no stage it starts
-    from then on the remote. A stage whose read was already in flight when the coordinator got
-    the first such message waits out its own read's retries.
+    Once a row read finds the remote unreachable, set the shared flag before sending
+    ``RemoteUnreachable`` on ``output_queue``. No stage of this run then starts another row read,
+    including stages already dispatched; return None without recording a miss. Reads in flight
+    still wait out their own retries. If the flag cannot be read, try the remote.
 
     Run outside any naming unit, as a read by hash downloads (``reads._fetch``).
     """
+    if unreachable_event is not None:
+        with contextlib.suppress(OSError, EOFError):
+            if unreachable_event.is_set():
+                return None
     storage = protocol.open_remote(remote.url)
     hit, fetched = reads.run_async(
         lambda: run_cache.fetch_row(storage, stage_name, run_key, stage_outs, objects_root)
     )
-    if isinstance(hit, run_cache.RowMiss):
-        if hit.kind != "no_row":
-            found.miss = run_cache.describe_miss(stage_name, remote, run_key, hit)
-            found.unreachable = hit.kind == "unreachable"
-            if found.unreachable:
-                with contextlib.suppress(queue.Full):
-                    output_queue.put_nowait(
-                        RemoteUnreachable(
-                            kind=OutputMessageKind.REMOTE_UNREACHABLE, line=found.miss
-                        )
-                    )
-    else:
+    if isinstance(hit, run_cache.RowHit):
         found.fetched = fetched
+        return hit
+    if hit.kind == "no_row":
+        return hit
+    found.unreachable = hit.kind == "unreachable"
+    if found.unreachable and unreachable_event is not None:
+        with contextlib.suppress(OSError, EOFError):
+            unreachable_event.set()
+    found.miss = run_cache.describe_miss(stage_name, remote, run_key, hit)
+    if found.unreachable:
+        with contextlib.suppress(OSError, EOFError, queue.Full):
+            output_queue.put_nowait(
+                RemoteUnreachable(kind=OutputMessageKind.REMOTE_UNREACHABLE, line=found.miss)
+            )
     return hit
 
 

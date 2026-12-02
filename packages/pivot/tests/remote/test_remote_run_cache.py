@@ -1,5 +1,5 @@
 """A stage restored from a run-cache row on the remote, and a stage's row pushed there: the
-in-process rows of Table A (A1-A20, A22, A24, A26, A27) and Table B (``run_cache.push_row``: B1,
+in-process rows of Table A (A1-A20, A22, A24, A26, A27, A29) and Table B (``run_cache.push_row``: B1,
 B2, B4-B8, B12, B24-B26, B28-B35, B37, B38).
 
 Most tests call the worker (``worker.execute_stage``) in this process, as an engine's worker
@@ -14,13 +14,13 @@ the worker's included, so a test sees which rows were read and which objects wer
 
 A15 and A22 run `pivot repro` (``CliRunner``) on the chain project of
 ``test_shared_run_cache``; a spy on ``WorkerPool.submit`` gives the remote each stage was sent to
-a worker with and the result its worker returned. A27 runs `pivot repro` (``CliRunner``) on a
-project of its own, and its remote's server records each request it receives, the worker
+a worker with and the result its worker returned. A27 and A29 run `pivot repro` (``CliRunner``) on
+projects of their own, and their remote's server records each request it receives, the worker
 processes' included.
 
 The remote is a fresh bucket on moto (S3) or on fake-gcs-server (GCS, which needs Docker: skipped
-without it, run in CI). A14-A16 and A27 need no bucket: their remote refuses, fails or cannot be
-reached.
+without it, run in CI). A14-A16, A27 and A29 need no bucket: their remote refuses, fails or cannot
+be reached.
 
 A push test runs the stage in clone A (and, for a row another clone pushed first, in clone B), then
 pushes its row as `pivot push --remote-run-cache` and `pivot repro --push` do, with
@@ -33,6 +33,7 @@ at once, for the pushes of many stages, which share ``remote.jobs`` (``run_cache
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import dataclasses
 import functools
@@ -44,22 +45,25 @@ import shutil
 import socket
 import struct
 import threading
+import time
 import uuid
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import aioboto3
 import aiohttp
+import anyio
 import pytest
 import yaml
 from gcloud.aio import storage as gcloud_storage
 
 import pivot
-from pivot import cli, config, exceptions, loaders, run_history, skip, types
+from pivot import cli, config, discovery, exceptions, loaders, run_history, skip, types
 from pivot.engine import engine as engine_mod
-from pivot.engine import worker_pool
+from pivot.engine import sources, worker_pool
+from pivot.engine.types import EngineState
 from pivot.executor import worker
 from pivot.remote import gcs, keys, protocol, run_cache, storage
-from pivot.storage import cache, listing, lock, naming, state
+from pivot.storage import artifact_lock, cache, listing, lock, naming, state
 from tests import conftest, test_reads
 from tests.cli import test_shared_run_cache as shared
 from tests.execution import test_worker_contracts as contracts
@@ -71,7 +75,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 
     import click.testing
+    from anyio.streams.memory import MemoryObjectSendStream
     from pytest_mock import MockerFixture, MockType
+
+    from pivot.engine.types import InputEvent, OutputEvent
 
 type _Remote = storage.S3Remote | gcs.GCSRemote
 
@@ -1820,7 +1827,9 @@ def test_an_unreachable_remote_is_named_once_and_every_stage_runs(
 
 
 @contextlib.contextmanager
-def _resetting_server() -> Iterator[tuple[str, list[str]]]:
+def _resetting_server(
+    *, before_first_reset: Callable[[], None] | None = None
+) -> Iterator[tuple[str, list[str]]]:
     """A local server that reads the head of each request, records its request line, then resets
     the connection (``SO_LINGER`` 1, 0, then close), as a remote whose connections break does.
     aiobotocore reports the reset (an aiohttp ``ClientConnectionError``) as botocore's
@@ -1828,7 +1837,8 @@ def _resetting_server() -> Iterator[tuple[str, list[str]]]:
     S3 row read of it is an ``unreachable`` miss, in a worker process too, which no patch of this
     process reaches. aiohttp sends an idempotent request once more after a reset, so each read is
     recorded twice (``ClientSession._request`` of aiohttp 3.13, read with ``inspect.getsource``).
-    Yields its URL and the request lines, in the order they came."""
+    Optional ``before_first_reset`` gates the first reset. Yields its URL and request lines
+    in the order they came."""
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen(64)
@@ -1849,6 +1859,8 @@ def _resetting_server() -> Iterator[tuple[str, list[str]]]:
                     while b"\r\n\r\n" not in head and (chunk := connection.recv(65536)):
                         head += chunk
                 requests.append(head.partition(b"\r\n")[0].decode())
+                if len(requests) == 1 and before_first_reset is not None:
+                    before_first_reset()
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
 
     thread = threading.Thread(target=serve, daemon=True)
@@ -1964,6 +1976,196 @@ def test_no_stage_started_after_the_remote_is_found_unreachable_reads_it(
     ), named
     assert named[0].endswith(_UNREACHABLE_TAIL), named
     assert [line for line in stderr if "remote run cache miss" in line] == []
+
+
+_LOCKED_PIPELINE = """\
+from pathlib import Path
+from typing import TypedDict
+
+from pivot import Pipeline, stage
+
+_MARKS = {marks!r}
+
+
+@stage
+def first() -> str:
+    Path(_MARKS, "first").touch()
+    return "first"
+
+
+class Outputs(TypedDict):
+    ready: str
+    waiting: str
+
+
+@stage
+def second() -> Outputs:
+    Path(_MARKS, "second").touch()
+    return Outputs(ready="ready", waiting="waiting")
+
+
+with Pipeline("p") as pipeline:
+    first()
+    second()
+"""
+
+
+def _stop_lock_probe(key: str, _mode: artifact_lock.LockMode, _elapsed: float) -> None:
+    raise BlockingIOError(key)
+
+
+def _wait_for_held_lock(
+    service: artifact_lock.LocalFlockLockService, key: str, observed: threading.Event
+) -> None:
+    """Wait for the second worker to hold its first output lock."""
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            with service.acquire_many(
+                [artifact_lock.LockRequest(key=key, mode=artifact_lock.LockMode.WRITE)],
+                on_status=_stop_lock_probe,
+            ):
+                pass
+        except BlockingIOError:
+            observed.set()
+            return
+        time.sleep(0.05)
+
+
+def _release_after_mark(held: artifact_lock.LockHandle, mark: pathlib.Path) -> bool:
+    """Release the second worker after the first stage starts, even if the test must time out."""
+    deadline = time.monotonic() + 30
+    try:
+        while time.monotonic() < deadline:
+            if mark.exists():
+                return True
+            time.sleep(0.05)
+        return False
+    finally:
+        held.release()
+
+
+def test_a_dispatched_stage_waiting_for_a_lock_reads_no_row_after_the_finding(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A29: The first row read is in flight while the second worker waits for its output lock.
+    The second worker gets the lock only after the first read found the remote unreachable.
+    Only the first stage reads a row; both stages run and stderr names the remote once."""
+    url = "s3://unreachable-bucket/cache"
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    second_dispatched = threading.Event()
+
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        service = artifact_lock.LocalFlockLockService(root / ".pivot" / "locks")
+        # The worker acquires its two output locks in key order. It can hold "ready" only
+        # after dispatch, and cannot get "waiting" and read a row until the first stage runs.
+        wait_for_second = functools.partial(
+            _wait_for_held_lock, service, "p/second:ready", second_dispatched
+        )
+        with (
+            _resetting_server(before_first_reset=wait_for_second) as (endpoint, requests),
+            service.acquire_many(
+                [
+                    artifact_lock.LockRequest(
+                        key="p/second:waiting", mode=artifact_lock.LockMode.WRITE
+                    )
+                ]
+            ) as held,
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as threads,
+        ):
+            for name, value in {"AWS_ENDPOINT_URL": endpoint, **_AWS_KEYS}.items():
+                monkeypatch.setenv(name, value)
+            (root / "pipeline.py").write_text(_LOCKED_PIPELINE.format(marks=str(marks)))
+            (root / ".pivot" / "config.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "remotes": {_REMOTE: url},
+                        "remote": {"retries": 0},
+                        "core": {"max_workers": 2},
+                    }
+                )
+            )
+            released = threads.submit(_release_after_mark, held, marks / "first")
+            result = runner.invoke(cli.cli, ["repro", "--remote-run-cache"])
+            assert result.exit_code == 0, result.output
+            assert released.result(), (result.output, requests)
+        first_row = keys.run_cache_key("cache/", "p/first", shared._run_key(root, "p/first"))
+
+    assert second_dispatched.is_set(), "the second worker did not take its first output lock"
+    assert sorted(mark.name for mark in marks.iterdir()) == ["first", "second"], "both stages ran"
+    assert set(requests) == {f"GET /unreachable-bucket/{first_row} HTTP/1.1"}, requests
+    named = [line for line in result.stderr.splitlines() if "cannot be reached" in line]
+    assert len(named) == 1 and f"Remote '{_REMOTE}' ({url})" in named[0], named
+    assert "remote run cache miss" not in result.stderr, result.stderr
+
+
+class _ConsecutiveRemoteRuns:
+    """Send one request at a time and wait for each run to go idle."""
+
+    remote: run_cache.RemoteRef
+    idle: tuple[anyio.Event, anyio.Event]
+    _finished: int
+
+    def __init__(self, remote: run_cache.RemoteRef) -> None:
+        self.remote = remote
+        self.idle = (anyio.Event(), anyio.Event())
+        self._finished = 0
+
+    async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
+        for stage, idle in zip(("p/first", "p/second"), self.idle, strict=True):
+            await sources.OneShotSource(
+                stages=[stage],
+                force=False,
+                reason="test",
+                max_workers=1,
+                remote_run_cache=self.remote,
+            ).run(send)
+            await idle.wait()
+
+    async def handle(self, event: OutputEvent) -> None:
+        if event["type"] == "engine_state_changed" and event["state"] == EngineState.IDLE:
+            self.idle[self._finished].set()
+            self._finished += 1
+
+    async def close(self) -> None:
+        pass
+
+
+@pytest.mark.anyio
+async def test_a_second_run_of_one_engine_reads_the_remote_again(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed read in one run does not prevent a different stage from reading in the next."""
+    url = "s3://unreachable-bucket/cache"
+    log = tmp_path / "stage-runs.log"
+    with (
+        _resetting_server() as (endpoint, requests),
+        conftest.isolated_pivot_dir(runner, tmp_path) as root,
+    ):
+        for name, value in {"AWS_ENDPOINT_URL": endpoint, **_AWS_KEYS}.items():
+            monkeypatch.setenv(name, value)
+        _chain_project(root, log, url)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the test project should define a pipeline"
+        runs = _ConsecutiveRemoteRuns(run_cache.RemoteRef(_REMOTE, url))
+        async with engine_mod.Engine(pipeline=pipeline) as eng:
+            eng.add_source(runs)
+            eng.add_sink(runs)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
+                with anyio.move_on_after(45):
+                    await runs.idle[-1].wait()
+                tg.cancel_scope.cancel()
+        assert runs.idle[-1].is_set(), "the second run did not finish"
+        rows = (
+            keys.run_cache_key("cache/", stage, shared._run_key(root, stage))
+            for stage in ("p/first", "p/second")
+        )
+        expected = {f"GET /unreachable-bucket/{row} HTTP/1.1" for row in rows}
+
+    assert shared._ran(log) == ["p/first", "p/second"], "both stages ran in the same engine"
+    assert set(requests) == expected, requests
 
 
 @contextlib.contextmanager

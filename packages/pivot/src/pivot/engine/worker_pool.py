@@ -67,7 +67,7 @@ if typing.TYPE_CHECKING:
 
 @dataclass(slots=True)
 class WorkerPool:
-    """Manage engine-lifetime workers and the per-run output queue.
+    """Manage engine-lifetime workers and per-run communication with them.
 
     Workers are reused only while every user-code file they may have imported keeps the stat
     signature and content digest Pivot recorded before they imported it. Stamps are compared
@@ -79,6 +79,7 @@ class WorkerPool:
     _manager: SyncManager | None = None
     _output_queue: mp.Queue[OutputMessage] | None = None
     _shutdown_event: threading.Event | None = None
+    remote_unreachable_event: threading.Event | None = field(init=False, default=None)
     _accepting: bool = True
     _in_run: bool = False
     _max_workers: int = 0
@@ -93,7 +94,13 @@ class WorkerPool:
     # `loaded_source.token()` when this pool's workers were started: they hold those digests.
     _sources_token: str | None = None
 
-    def start(self, *, max_workers: int, idle_timeout_s: float | None = None) -> None:
+    def start(
+        self,
+        *,
+        max_workers: int,
+        idle_timeout_s: float | None = None,
+        track_remote_unreachable: bool = False,
+    ) -> None:
         """Start a run without shrinking workers warmed by earlier runs."""
         if self._in_run:
             return
@@ -124,6 +131,11 @@ class WorkerPool:
         self._sources_token = loaded_source.token()
         self._idle_timeout_s = idle_timeout_s
         self._output_queue = typing.cast("mp.Queue[OutputMessage]", self._new_output_queue())
+        if track_remote_unreachable:
+            assert self._manager is not None
+            # EventProxy calls the queue's manager from each worker (inspect.getsource(EventProxy)).
+            with contextlib.suppress(OSError, EOFError):
+                self.remote_unreachable_event = self._manager.Event()
         self._shutdown_event = threading.Event()
         self._accepting = True
         self._in_run = True
@@ -314,11 +326,12 @@ class WorkerPool:
         self._accepting = False
 
     def end_run(self) -> None:
-        """Release this run's queue while keeping workers warm for the next run."""
+        """Release this run's queue and flag while keeping workers warm for the next run."""
         self._accepting = False
         self._stop_keepalives()
         self._output_queue = None
         self._shutdown_event = None
+        self.remote_unreachable_event = None
         self._in_run = False
 
     def shutdown(self) -> None:
@@ -334,6 +347,7 @@ class WorkerPool:
             self._manager = None
         self._output_queue = None
         self._shutdown_event = None
+        self.remote_unreachable_event = None
 
     def hard_cancel(self) -> None:
         """Stop workers mid-stage and signal the drain thread to stop.
@@ -367,6 +381,7 @@ class WorkerPool:
                 self._shutdown_event.set()
             self._output_queue = None
             self._shutdown_event = None
+            self.remote_unreachable_event = None
 
     @staticmethod
     def _stop_workers(executor: loky.ProcessPoolExecutor) -> None:
