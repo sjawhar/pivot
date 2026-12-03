@@ -3,7 +3,8 @@
 The stand-in receives real requests, bearer tokens included. These tests check what reaches a
 user when Google refuses a request: no error, result, log line or traceback may carry the token
 or an HTTP client exception. They also check that an upload counts only when the object the
-server reports storing matches the local file.
+server reports storing matches the local file, and that the run-cache row calls read Cloud
+Storage's answers right, real answers captured from Cloud Storage among them.
 """
 
 from __future__ import annotations
@@ -11,13 +12,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
+import contextlib
 import datetime
 import gc
 import hashlib
 import json
 import logging
 import os
+import pathlib
 import socket
+import struct
 import traceback
 import tracemalloc
 import types
@@ -31,11 +35,10 @@ from gcloud.aio.auth import token as gcloud_token
 from gcloud.aio.storage import storage as gcloud_storage_impl
 
 from pivot import config, exceptions, project
-from pivot.remote import gcs, sync
+from pivot.remote import gcs, keys, sync
 from pivot.storage import cache, restore, state
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from pytest_mock import MockerFixture
@@ -843,6 +846,116 @@ async def test_download_whose_body_keeps_breaking_off_fails_only_that_object(
     assert error.startswith(f"GCS read error for gs://{_BUCKET}/p/files/ab/cdef1234567890: "), error
 
 
+async def _one_download_fails_and_each_row_read_is_unreachable(
+    remote: gcs.GCSRemote, tmp_path: pathlib.Path, cause: str
+) -> None:
+    """Download one object from ``remote``, then read one row's bytes, alone and with their
+    generation, where every read fails with the client exception whose class is named ``cause``:
+    the download is that object's failed transfer, not an unreachable remote, and each row read
+    raises ``RemoteUnreachableError``, each naming ``cause`` alone."""
+    results = await remote.download_batch([(_HASH, tmp_path / "dest")], readonly=True)
+    with pytest.raises(exceptions.RemoteError) as body_read:
+        await remote.get_run_cache_body("train", _RUN_KEY)
+    with pytest.raises(exceptions.RemoteError) as versioned_read:
+        await remote.get_run_cache_entry("train", _RUN_KEY)
+
+    object_location = f"gs://{_BUCKET}/p/files/ab/cdef1234567890"
+    assert results == [
+        {
+            "hash": _HASH,
+            "success": False,
+            "error": f"GCS read error for {object_location}: {cause}",
+        }
+    ]
+    unreachable = (
+        f"Cannot reach Google Cloud Storage to read {_ROW_LOCATION}: {cause}. "
+        + "Check network connectivity."
+    )
+    for read in (body_read.value, versioned_read.value):
+        assert type(read) is exceptions.RemoteUnreachableError
+        assert str(read) == unreachable
+
+
+async def test_a_connection_reset_fails_one_download_and_makes_a_row_read_unreachable(
+    google: _Google, tmp_path: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """The connection drops as each read's request is sent (aiohttp's
+    ``ClientConnectionResetError``, an OS ``ConnectionError`` too), after remote.retries
+    retries. An object download is that object's failed transfer, as before the shared run
+    cache: the result does not say the remote could not be reached, so get keeps using it. A row
+    read, the bytes alone or with their generation, raises ``RemoteUnreachableError``, which a
+    restore, a walk and a pull read as an unreachable remote, as on S3, whose client reports a
+    reset as a ``ConnectionError``."""
+    reset = aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+    for read_call in ("download_metadata", "download_stream"):
+        mocker.patch.object(
+            gcloud_storage_impl.Storage, read_call, new=mocker.AsyncMock(side_effect=reset)
+        )
+
+    await _one_download_fails_and_each_row_read_is_unreachable(
+        gcs.GCSRemote(f"gs://{_BUCKET}/p"), tmp_path, "ClientConnectionResetError"
+    )
+
+
+async def _reset(request: web.Request) -> web.StreamResponse:
+    """Take the request and reset its connection with no answer (closed with SO_LINGER 0, a TCP
+    RST), as a proxy whose upstream went away does."""
+    assert request.transport is not None
+    request.transport.get_extra_info("socket").setsockopt(
+        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+    )
+    request.transport.close()
+    # aiohttp writes this answer to the closed transport and drops the ConnectionError it raises
+    return web.StreamResponse()
+
+
+async def test_a_reset_before_any_answer_fails_one_download_and_makes_a_row_read_unreachable(
+    google: _Google, tmp_path: pathlib.Path
+) -> None:
+    """The server takes each read's request and resets the connection with no answer, which
+    aiohttp raises as ``ClientOSError``, no OS ``ConnectionError``. An object download is that
+    object's failed transfer, as before the shared run cache: the result does not say the remote
+    could not be reached. A row read, the bytes alone or with their generation, raises
+    ``RemoteUnreachableError``, as on S3, whose client reports such a reset as a
+    ``ConnectionError``, so a run reads no more rows from a remote that resets them."""
+    google.routes["metadata"] = _reset
+    google.routes["media"] = _reset
+
+    await _one_download_fails_and_each_row_read_is_unreachable(
+        gcs.GCSRemote(f"gs://{_BUCKET}/p"), tmp_path, "ClientOSError"
+    )
+
+
+async def _hung(request: web.Request) -> web.StreamResponse:
+    """Answer nothing until after the 0.2 s read timeout the test sets, as a hung server does."""
+    await asyncio.sleep(1)
+    return _error(503, "answered too late")
+
+
+async def test_a_read_timeout_fails_one_download_and_makes_a_row_read_unreachable(
+    google: _Google, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """The server takes each request and answers none within the read timeout (0.2 s here), on
+    the one retry of remote.retries too (aiohttp's ``SocketTimeoutError``). An object download is
+    that object's failed transfer, as before the shared run cache: the result does not say the
+    remote could not be reached, so get keeps using it. A row read, the bytes alone or with their
+    generation, raises ``RemoteUnreachableError``, as a connection reset before its answer does,
+    so a run reads no more rows from a remote that hangs and waits out its timeouts once (design
+    item 7)."""
+    monkeypatch.setattr(gcs, "STREAM_READ_TIMEOUT", 0.2)
+    mocker.patch.object(config, "get_remote_retries", return_value=1)
+    google.routes["metadata"] = _hung
+    google.routes["media"] = _hung
+
+    await _one_download_fails_and_each_row_read_is_unreachable(
+        gcs.GCSRemote(f"gs://{_BUCKET}/p"), tmp_path, "SocketTimeoutError"
+    )
+
+    # Each read was sent once more before it failed: the object's and the row's media
+    # downloads, and the versioned read's metadata request, after which it asks for no media
+    assert (google.counts["metadata"], google.counts["media"]) == (2, 4)
+
+
 async def test_download_from_a_host_that_refuses_connections_is_unreachable(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
 ) -> None:
@@ -945,3 +1058,430 @@ async def test_get_keeps_using_gcs_after_one_object_fails(
     restored = [(repo_path / name).read_bytes() for name in ("b.csv", "c.csv")]
     assert restored == [b"bbb\n", b"ccc\n"], messages
     assert google.counts["media"] == 3, "each target asked the remote for its own object"
+
+
+# -----------------------------------------------------------------------------
+# Run-cache rows: a create-only put, a get, and a replace at the generation read
+# -----------------------------------------------------------------------------
+
+_RUN_KEY = "0123456789abcdef" * 4  # 64 lower-case hex characters
+_ROW_KEY = f"p/ac/train/{_RUN_KEY}.json"
+_ROW_LOCATION = f"gs://{_BUCKET}/{_ROW_KEY}"
+
+# Real Cloud Storage answers: fixtures/gcs/README.md says the request behind each. The bodies
+# the capture sent: each 200 answer's size and md5Hash are theirs.
+_CAPTURED = pathlib.Path(__file__).parent / "fixtures" / "gcs"
+_CAPTURED_CREATE_BODY = b'{"run_id":"x","output_hashes":[]}'
+_CAPTURED_REPLACE_BODIES = (
+    b'{"run_id":"y1","output_hashes":[]}',
+    b'{"run_id":"y2","output_hashes":[]}',
+)
+_CAPTURED_DELETED_BODY = b'{"run_id":"z","output_hashes":[]}'
+_CAPTURED_GENERATION = "1796020403557754"  # metadata.json and create-1.json
+_CAPTURED_REPLACED_GENERATION = "1796020404030969"  # replace-1.json
+
+
+def _captured(answer: str, name: str) -> web.Response:
+    """The captured Cloud Storage answer ``answer`` (``fixtures/gcs/<answer>.json`` and its
+    ``.status``), its status and bytes as captured, except that an object resource names
+    ``name``, the object this stand-in was asked about, in place of the capture's scratch
+    object."""
+    status = int((_CAPTURED / f"{answer}.status").read_text())
+    body = (_CAPTURED / f"{answer}.json").read_bytes()
+    resource = json.loads(body)
+    if "name" in resource:
+        body = json.dumps({**resource, "name": name}, indent=2).encode()
+    return web.Response(body=body, status=status, content_type="application/json", charset="UTF-8")
+
+
+class _StoredRow:
+    """One object as Cloud Storage keeps it: its bytes and its generation. An upload whose
+    ``ifGenerationMatch`` is not the object's generation (``0``: there is no object) gets the
+    real 412 answer and stores nothing; any other upload stores the bytes under a new
+    generation and answers with the object resource."""
+
+    body: bytes | None
+    generation: int
+
+    def __init__(self, body: bytes | None = None) -> None:
+        self.body = body
+        self.generation = int(_CAPTURED_GENERATION)
+
+    def upload(self, body: bytes, precondition: str | None) -> web.Response:
+        current = "0" if self.body is None else str(self.generation)
+        if precondition is not None and precondition != current:
+            return _captured("create-2", _ROW_KEY)
+        self.body = body
+        self.generation += 1
+        return self.metadata()
+
+    def metadata(self) -> web.Response:
+        if self.body is None:
+            return _error(404, "No such object")
+        return web.json_response(
+            {**_resource(_ROW_KEY, self.body), "generation": str(self.generation)}
+        )
+
+    def media(self) -> web.Response:
+        if self.body is None:
+            return _error(404, "No such object")
+        return web.Response(body=self.body)
+
+
+async def test_gcs_put_reads_the_real_precondition_failure(google: _Google) -> None:
+    """E9: the stand-in replays the real answers to two create-only uploads of one object,
+    captured from Cloud Storage (``fixtures/gcs/README.md``: ``create-1``, 200, and
+    ``create-2``, 412 ``conditionNotMet``). The first put returns True,
+    the second False; both sent ``ifGenerationMatch=0`` and the captured body, whose size and
+    MD5 the 200 answer reports."""
+    answers = iter(["create-1", "create-2"])
+    sent = list[tuple[str | None, bytes]]()
+
+    async def replay(request: web.Request) -> web.StreamResponse:
+        sent.append((request.query.get("ifGenerationMatch"), await request.read()))
+        return _captured(next(answers), request.query["name"])
+
+    google.routes["simple"] = replay
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    created = await remote.put_run_cache_entry("train", _RUN_KEY, _CAPTURED_CREATE_BODY)
+    again = await remote.put_run_cache_entry("train", _RUN_KEY, _CAPTURED_CREATE_BODY)
+
+    assert (created, again) == (True, False)
+    assert sent == [("0", _CAPTURED_CREATE_BODY), ("0", _CAPTURED_CREATE_BODY)]
+
+
+async def test_gcs_replace_reads_the_real_answers(google: _Google) -> None:
+    """E15: the stand-in replays the real answers captured from Cloud Storage
+    (``fixtures/gcs/README.md``): the row's metadata (``metadata``, its
+    generation), a replace at that generation (``replace-1``, 200), the same replace again, now
+    at a stale generation (``replace-2``, 412), and a replace of the row deleted since
+    (``replace-deleted``, 412). The get returns the row at the captured generation; the
+    replaces return True, False, False, each sent with the generation it was given."""
+    answers = iter(["replace-1", "replace-2", "replace-deleted"])
+    sent = list[tuple[str | None, bytes]]()
+
+    async def metadata(request: web.Request) -> web.StreamResponse:
+        return _captured("metadata", _ROW_KEY)
+
+    async def media(request: web.Request) -> web.StreamResponse:
+        return web.Response(body=_CAPTURED_CREATE_BODY)
+
+    async def replay(request: web.Request) -> web.StreamResponse:
+        sent.append((request.query.get("ifGenerationMatch"), await request.read()))
+        return _captured(next(answers), request.query["name"])
+
+    google.routes.update(metadata=metadata, media=media, simple=replay)
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    row = await remote.get_run_cache_entry("train", _RUN_KEY)
+    assert row is not None
+    first, second = _CAPTURED_REPLACE_BODIES
+    replaced = await remote.replace_run_cache_entry("train", _RUN_KEY, first, row.version)
+    stale = await remote.replace_run_cache_entry("train", _RUN_KEY, second, row.version)
+    deleted = await remote.replace_run_cache_entry(
+        "train", _RUN_KEY, _CAPTURED_DELETED_BODY, _CAPTURED_REPLACED_GENERATION
+    )
+
+    assert row == keys.RowVersion(_CAPTURED_CREATE_BODY, _CAPTURED_GENERATION)
+    assert (replaced, stale, deleted) == (True, False, False)
+    assert sent == [
+        (_CAPTURED_GENERATION, first),
+        (_CAPTURED_GENERATION, second),
+        (_CAPTURED_REPLACED_GENERATION, _CAPTURED_DELETED_BODY),
+    ]
+
+
+@pytest.mark.parametrize("retries", [pytest.param(0, id="0"), pytest.param(1, id="1")])
+async def test_row_put_retries(google: _Google, mocker: MockerFixture, retries: int) -> None:
+    """E10: the first upload of a row put answers 503. With ``remote.retries`` 0 the put fails
+    naming the status and stores nothing; with 1 it is sent again, whole and with the same
+    create-only condition, and creates the row."""
+    mocker.patch.object(config, "get_remote_retries", return_value=retries)
+    stored = _StoredRow()
+    sent = list[tuple[str | None, bytes]]()
+
+    async def one_503_then_stored(request: web.Request) -> web.StreamResponse:
+        body = await request.read()
+        sent.append((request.query.get("ifGenerationMatch"), body))
+        if len(sent) == 1:
+            return _error(503, "Backend Error")
+        return stored.upload(body, request.query.get("ifGenerationMatch"))
+
+    google.routes["simple"] = one_503_then_stored
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+    body = _CAPTURED_CREATE_BODY
+
+    if retries == 0:
+        with pytest.raises(exceptions.RemoteConnectionError) as exc_info:
+            await remote.put_run_cache_entry("train", _RUN_KEY, body)
+        assert (
+            str(exc_info.value) == f"GCS write error for {_ROW_LOCATION}: HTTP 503: Backend Error"
+        )
+        assert (sent, stored.body) == ([("0", body)], None)
+    else:
+        assert await remote.put_run_cache_entry("train", _RUN_KEY, body) is True
+        assert (sent, stored.body) == ([("0", body), ("0", body)], body)
+
+
+async def test_a_gcs_row_read_never_pairs_old_bytes_with_a_newer_generation(
+    google: _Google,
+) -> None:
+    """E14: another pusher replaces the row between the get's two requests, whichever comes
+    first. Read in the plan's order, the generation (metadata) and then the bytes, the get
+    returns the newer bytes with the older generation, so a replace at that generation answers
+    412 and the newer row stays. Read the other way, it would pair the older bytes with the
+    newer generation, and that replace would overwrite the newer row."""
+    older, newer = (
+        b'{"run_id":"older","output_hashes":[]}',
+        b'{"run_id":"newer","output_hashes":[]}',
+    )
+    stored = _StoredRow(older)
+    read_at = str(stored.generation)
+    order = list[str]()
+
+    def rewritten_after_the_first_read(answer: web.Response) -> web.Response:
+        if len(order) == 1:
+            stored.body = newer
+            stored.generation += 1
+        return answer
+
+    async def metadata(request: web.Request) -> web.StreamResponse:
+        order.append("metadata")
+        return rewritten_after_the_first_read(stored.metadata())
+
+    async def media(request: web.Request) -> web.StreamResponse:
+        order.append("media")
+        return rewritten_after_the_first_read(stored.media())
+
+    async def upload(request: web.Request) -> web.StreamResponse:
+        order.append("upload")
+        return stored.upload(await request.read(), request.query.get("ifGenerationMatch"))
+
+    google.routes.update(metadata=metadata, media=media, simple=upload)
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    row = await remote.get_run_cache_entry("train", _RUN_KEY)
+    assert row is not None
+    replaced = await remote.replace_run_cache_entry(
+        "train", _RUN_KEY, b'{"run_id":"ours","output_hashes":[]}', row.version
+    )
+
+    assert order == ["metadata", "media", "upload"]
+    assert row == keys.RowVersion(newer, read_at)
+    assert replaced is False
+    assert stored.body == newer
+
+
+def _misreporting(stored: Callable[[str, bytes], dict[str, str]]) -> Handler:
+    """An upload handler that answers 200 with the object resource ``stored`` makes of the
+    request's name and bytes, at a new generation."""
+
+    async def misreport(request: web.Request) -> web.StreamResponse:
+        resource = stored(request.query["name"], await request.read())
+        return web.json_response({**resource, "generation": "2"})
+
+    return misreport
+
+
+async def test_a_gcs_row_write_checks_what_was_stored(google: _Google) -> None:
+    """E17: a create or a replace answered 200 with an object resource of another size, another
+    MD5, no MD5 or another name than the row sent is a ``RemoteError`` (the remote answered:
+    not ``RemoteUnreachableError``) naming the row and the MD5 of the bytes sent, as an object
+    upload's check (``gcs._not_stored``) names the object; it is never a created or replaced
+    row."""
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+    body = _CAPTURED_CREATE_BODY
+    refused = list[exceptions.RemoteError]()
+
+    for stored in (_short, _wrong_md5, _no_md5, _wrong_name):
+        google.routes["simple"] = _misreporting(stored)
+        with pytest.raises(exceptions.RemoteError) as created:
+            await remote.put_run_cache_entry("train", _RUN_KEY, body)
+        with pytest.raises(exceptions.RemoteError) as replaced:
+            await remote.replace_run_cache_entry("train", _RUN_KEY, body, "1")
+        refused += [created.value, replaced.value]
+
+    assert len(refused) == 8
+    for error in refused:
+        message = str(error)
+        assert not isinstance(error, exceptions.RemoteUnreachableError), message
+        assert _ROW_LOCATION in message
+        assert _md5(body) in message
+
+
+async def test_a_retried_row_put_that_finds_its_own_row_is_not_a_failure(
+    google: _Google, mocker: MockerFixture
+) -> None:
+    """B10, at the backend: the first upload of a row put is stored, but its answer is lost
+    (the stand-in drops the connection mid-answer). The retry, with the same create-only
+    condition, gets Cloud Storage's 412: the put returns False, not an error, and the row read
+    back is the bytes sent, which a push counts as already on the remote (B7)."""
+    mocker.patch.object(config, "get_remote_retries", return_value=1)
+    stored = _StoredRow()
+    sent = list[str | None]()
+
+    async def store_then_lose_the_first_answer(request: web.Request) -> web.StreamResponse:
+        sent.append(request.query.get("ifGenerationMatch"))
+        answer = stored.upload(await request.read(), request.query.get("ifGenerationMatch"))
+        if len(sent) == 1:
+            return await _cut_off(request)
+        return answer
+
+    async def metadata(request: web.Request) -> web.StreamResponse:
+        return stored.metadata()
+
+    async def media(request: web.Request) -> web.StreamResponse:
+        return stored.media()
+
+    google.routes.update(simple=store_then_lose_the_first_answer, metadata=metadata, media=media)
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+    body = _CAPTURED_CREATE_BODY
+
+    created = await remote.put_run_cache_entry("train", _RUN_KEY, body)
+    row = await remote.get_run_cache_entry("train", _RUN_KEY)
+
+    assert created is False
+    assert sent == ["0", "0"]
+    assert row == keys.RowVersion(body, str(stored.generation))
+
+
+async def test_a_gcs_row_over_the_size_limit_is_refused_before_its_bytes_are_read(
+    google: _Google,
+) -> None:
+    """C7: the row's metadata reports one byte over the size a row may hold
+    (``keys.MAX_ROW_BYTES``). The get refuses the row by that size, naming the row and both
+    sizes, and never asks for its bytes."""
+    limit = keys.MAX_ROW_BYTES
+
+    async def metadata(request: web.Request) -> web.StreamResponse:
+        return web.json_response(
+            {"name": _ROW_KEY, "size": str(limit + 1), "generation": _CAPTURED_GENERATION}
+        )
+
+    google.routes["metadata"] = metadata
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    with pytest.raises(exceptions.RemoteError) as exc_info:
+        await remote.get_run_cache_entry("train", _RUN_KEY)
+
+    assert type(exc_info.value) is exceptions.RemoteRowTooLargeError
+    assert str(exc_info.value) == (
+        f"{_ROW_LOCATION} holds {limit + 1} bytes, more than the {limit} bytes a run-cache row "
+        + "may hold"
+    )
+    assert google.counts["media"] == 0
+
+
+async def test_a_gcs_row_read_whose_answer_is_not_json_is_a_remote_error(
+    google: _Google,
+) -> None:
+    """C8 (R5): the row's metadata answer is 200 with bytes that are not JSON, which the client
+    library's parse raises as a ``ValueError``. The get turns it into a ``RemoteError`` naming
+    the row (the remote answered: not ``RemoteUnreachableError``), so a row read names a miss
+    instead of failing the stage with the parse's exception."""
+
+    async def metadata(request: web.Request) -> web.StreamResponse:
+        return web.Response(body=b"not json", content_type="application/json")
+
+    google.routes["metadata"] = metadata
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    with pytest.raises(exceptions.RemoteError) as exc_info:
+        await remote.get_run_cache_entry("train", _RUN_KEY)
+
+    assert not isinstance(exc_info.value, exceptions.RemoteUnreachableError)
+    assert str(exc_info.value).startswith(f"GCS read error for {_ROW_LOCATION}: "), exc_info.value
+    assert google.counts["media"] == 0
+
+
+async def test_a_gcs_row_body_read_asks_for_the_bytes_alone(google: _Google) -> None:
+    """A read of a row's bytes alone (``get_run_cache_body``, what a restore and a walk read a
+    row by) is one media download, with no metadata request; a versioned read
+    (``get_run_cache_entry``, a push's) is the metadata and then the media. Where no row is, the
+    one download's 404 gives None."""
+    stored = _StoredRow(_CAPTURED_CREATE_BODY)
+
+    async def metadata(request: web.Request) -> web.StreamResponse:
+        return stored.metadata()
+
+    async def media(request: web.Request) -> web.StreamResponse:
+        return stored.media()
+
+    google.routes.update(metadata=metadata, media=media)
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    body = await remote.get_run_cache_body("train", _RUN_KEY)
+    alone = (google.counts["metadata"], google.counts["media"])
+    row = await remote.get_run_cache_entry("train", _RUN_KEY)
+    stored.body = None
+    missing = await remote.get_run_cache_body("train", _RUN_KEY)
+
+    assert (body, alone) == (_CAPTURED_CREATE_BODY, (0, 1))
+    assert row == keys.RowVersion(_CAPTURED_CREATE_BODY, str(stored.generation))
+    assert missing is None
+    assert (google.counts["metadata"], google.counts["media"]) == (1, 3)
+
+
+async def test_a_gcs_row_body_over_the_size_limit_is_refused_before_its_bytes_are_read(
+    google: _Google,
+) -> None:
+    """C7, for a read of the bytes alone: the media answer's ``Content-Length`` is one byte over
+    the size a row may hold, and the answer then breaks off. The read refuses the row by that
+    length, naming the row and both sizes, before it reads a byte: reading would have failed on
+    the broken answer instead."""
+    limit = keys.MAX_ROW_BYTES
+
+    async def too_large(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Length": str(limit + 1)})
+        await response.prepare(request)
+        await response.write(b" " * 10)
+        assert request.transport is not None
+        request.transport.close()
+        return response
+
+    google.routes["media"] = too_large
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    with pytest.raises(exceptions.RemoteError) as exc_info:
+        await remote.get_run_cache_body("train", _RUN_KEY)
+
+    assert type(exc_info.value) is exceptions.RemoteRowTooLargeError
+    assert str(exc_info.value) == (
+        f"{_ROW_LOCATION} holds {limit + 1} bytes, more than the {limit} bytes a run-cache row "
+        + "may hold"
+    )
+    assert google.counts["metadata"] == 0
+
+
+async def test_a_gcs_row_body_that_names_no_length_is_refused_past_the_size_limit(
+    google: _Google,
+) -> None:
+    """C7, for a read of the bytes alone: the media answer names no length (chunked, as Cloud
+    Storage sends an object it decompresses) and sends more than the size a row may hold. The
+    read stops one byte past that size, as S3's does, and refuses the row, naming it and the
+    bytes that came."""
+    limit = keys.MAX_ROW_BYTES
+    chunk = b" " * (1024 * 1024)
+
+    async def endless(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()
+        response.enable_chunked_encoding()
+        await response.prepare(request)
+        with contextlib.suppress(ConnectionError):
+            for _ in range(limit // len(chunk) + 2):
+                await response.write(chunk)
+        return response
+
+    google.routes["media"] = endless
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    with pytest.raises(exceptions.RemoteError) as exc_info:
+        await remote.get_run_cache_body("train", _RUN_KEY)
+
+    assert type(exc_info.value) is exceptions.RemoteRowTooLargeError
+    message = str(exc_info.value)
+    assert message == (
+        f"{_ROW_LOCATION} holds {limit + 1} bytes, more than the {limit} bytes a run-cache row "
+        + "may hold"
+    )

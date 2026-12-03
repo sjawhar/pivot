@@ -876,6 +876,39 @@ def _convert_old(data: object) -> _ConvertedLock | None:
     return _ConvertedLock(_shaped(document), output_listings, listing_bytes, inline, legacy_hashes)
 
 
+class _LockCheck(NamedTuple):
+    """What ``_check_lock`` found of a parsed lock document."""
+
+    document: object  # the document, converted to this format when an older pivot wrote it
+    converted: _ConvertedLock | None  # that conversion; None for none
+    newer: bool  # a newer pivot wrote it: its schema_version is above this pivot's
+    error: str | UnsafeLockPath | None  # why this pivot reads it as missing; None: it reads it
+
+
+def _check_lock(data: object) -> _LockCheck:
+    """Whether this pivot reads the parsed lock ``data``, the rule of ``StageLock.read``: a lock
+    an older pivot wrote is converted first (``_convert_old``), then the document must pass
+    ``lock_data_error``; one whose ``schema_version`` is above this pivot's is a newer pivot's,
+    whatever field that check names."""
+    version = _schema_version(data)
+    converted = _convert_old(data) if version is not None and version < SCHEMA_VERSION else None
+    document = data if converted is None else converted.document
+    newer = version is not None and version > SCHEMA_VERSION
+    return _LockCheck(document, converted, newer, lock_data_error(document))
+
+
+def unread_reason(data: object) -> str | None:
+    """Why this pivot reads the parsed lock ``data`` as missing (``_check_lock``), as a message
+    says it after the lock's path: it ``was written by a newer pivot``, or it ``is not a lock
+    this pivot reads: <the field lock_data_error names>``. None when this pivot reads it."""
+    checked = _check_lock(data)
+    if checked.error is None:
+        return None
+    if checked.newer:
+        return "was written by a newer pivot"
+    return f"is not a lock this pivot reads: {checked.error}"
+
+
 def parse_committed(document: object) -> CommittedLock | UnsafeLockPath | None:
     """A lock as git history or another repository holds it: this format, or an older pivot's
     format, read whole so a past revision stays readable.
@@ -1227,15 +1260,10 @@ class StageLock:
         data = self._load()
         if data is None:
             return None
-        version = _schema_version(data)
-        converted = None
-        if version is not None and version < SCHEMA_VERSION:
-            converted = _convert_old(data)
-            if converted is not None:
-                data = converted.document
-        error = lock_data_error(data)
+        checked = _check_lock(data)
+        error = checked.error
         if error is not None:
-            if version is not None and version > SCHEMA_VERSION:
+            if checked.newer:
                 if warn_newer_format:
                     self._warn_format(older=False)
             elif isinstance(error, UnsafeLockPath):
@@ -1251,6 +1279,7 @@ class StageLock:
                     error,
                 )
             return None
+        converted = checked.converted
         if converted is not None:
             if warn_old_format:
                 self._warn_format(older=True)
@@ -1260,7 +1289,9 @@ class StageLock:
                         listing.store_object(cache_dir, directory_hash, listing_data)
                     except OSError as e:
                         logger.debug("Could not cache a listing %s holds: %s", self.path, e)
-        result = _convert_from_storage_format(_from_document(data), stage_name=self.stage_name)
+        result = _convert_from_storage_format(
+            _from_document(checked.document), stage_name=self.stage_name
+        )
         if converted is not None:
             result["older_format"] = True
         return result

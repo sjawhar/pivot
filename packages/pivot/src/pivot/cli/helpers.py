@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import enum
 import importlib
 import pathlib
@@ -10,13 +11,15 @@ import click
 from tqdm.asyncio import tqdm as async_tqdm
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
     from networkx import DiGraph
 
     from pivot.cli import CliContext
     from pivot.expansion import Expansion, InstanceChecks
     from pivot.registry import PipelineLike, RegistryStageInfo
+    from pivot.remote.run_cache import RemoteRef, RowPush
+    from pivot.status import WalkResult
     from pivot.storage import listing, track
     from pivot.storage.store import WorkspaceStore
     from pivot.types import StageExplanation
@@ -105,6 +108,35 @@ def expand_mapped_stages(
 
     return status_mod.expand_current(
         get_pipeline(),
+        force=force,
+        allow_missing=allow_missing,
+        fetched=fetched,
+        restorable=restorable,
+        checks=checks,
+        no_commit=no_commit,
+        not_current=not_current,
+    )
+
+
+def expand_mapped_stages_walked(
+    remote: RemoteRef,
+    *,
+    force: bool = False,
+    allow_missing: bool = False,
+    fetched: Mapping[str, listing.DirListing] | None = None,
+    restorable: Mapping[str, track.PvtData] | None = None,
+    checks: InstanceChecks | None = None,
+    no_commit: bool = False,
+    not_current: set[str] | None = None,
+) -> tuple[Expansion, WalkResult]:
+    """``expand_mapped_stages`` under ``--remote-run-cache``: the run-cache walk on ``remote``
+    decides whether each producer is current (``status.expand_current_walked``). Returns the
+    expansion with the walk, which the command passes on as ``walked``."""
+    from pivot import status as status_mod
+
+    return status_mod.expand_current_walked(
+        get_pipeline(),
+        remote,
         force=force,
         allow_missing=allow_missing,
         fetched=fetched,
@@ -555,6 +587,138 @@ def resolve_stage_names(stages: list[str] | None) -> list[str] | None:
     if unknown:
         raise exceptions.StageNotFoundError(unknown, available_stages=registered)
     return resolved
+
+
+def remote_run_cache_ref(flag: bool | None, *, remote_name: str | None = None) -> RemoteRef | None:
+    """The remote whose run-cache rows the command reads (`pivot repro`, `status`, `pull`) or
+    sends (`pivot push`): the remote ``remote_name`` (`push -r NAME`; None: the default remote)
+    when ``--remote-run-cache`` is given (``flag`` True), or when neither it nor
+    ``--no-remote-run-cache`` is (``flag`` None) and ``remote.run_cache`` is true; None
+    otherwise. A remote it cannot open is refused (``_remote_ref``)."""
+    from pivot import config
+
+    return _remote_ref(
+        flag, "--remote-run-cache", "remote.run_cache", config.get_remote_run_cache, remote_name
+    )
+
+
+def push_ref(flag: bool | None) -> RemoteRef | None:
+    """The remote `pivot repro` pushes each stage it finishes to: the default remote when
+    ``--push`` is given (``flag`` True), or when neither it nor ``--no-push`` is (``flag`` None)
+    and ``remote.push_on_repro`` is true; None otherwise. Refused as ``remote_run_cache_ref``
+    refuses."""
+    from pivot import config
+
+    return _remote_ref(
+        flag, "--push", "remote.push_on_repro", config.get_remote_push_on_repro, None
+    )
+
+
+def _remote_ref(
+    flag: bool | None,
+    option: str,
+    key: str,
+    configured: Callable[[], bool],
+    remote_name: str | None,
+) -> RemoteRef | None:
+    """The remote ``remote_name`` (None: the default remote) when ``flag`` asks for it
+    (``option`` given: True; its ``--no-`` form: False), or when there is no flag (None) and the
+    config ``key`` is true (``configured``, read only then); None otherwise. The remote is opened
+    once (``sync.create_remote_from_name``); one it cannot open (no remote configured, several
+    and no ``default_remote``, no remote of that name, the backend's library not installed) is
+    refused, exit 1, naming what asked for it (and, for ``key``, how to turn it off), then the
+    cause, which names the setting to fix."""
+    from pivot.remote import run_cache, sync
+
+    if flag is None:
+        if not configured():
+            return None
+        asked_by = (
+            f"{key} is true and needs a usable remote (turn it off with "
+            + f"--no-{option.removeprefix('--')} or 'pivot config set {key} false')"
+        )
+    elif flag:
+        asked_by = f"{option} needs a usable remote"
+    else:
+        return None
+    try:
+        remote, name = sync.create_remote_from_name(remote_name)
+    except exceptions.RemoteError as e:
+        raise click.ClickException(f"{asked_by}: {e.format_user_message()}") from e
+    return run_cache.RemoteRef(name, remote.url)
+
+
+# A --watch, --serve or --tui session takes neither remote option: the refusal of either one
+# there, and the note for a config key that would turn one on
+_REMOTE_OPTIONS_IN_A_SESSION = (
+    "--push and --remote-run-cache do not work with --watch, --serve or --tui: Pivot gives those "
+    + 'modes bug fixes only (docs/design/decisions.md, "Consumers and deletion")'
+)
+_REMOTE_KEYS_IN_A_SESSION = (
+    "remote.run_cache and remote.push_on_repro do not apply with --watch, --serve or --tui: this "
+    + "session reads and pushes no run-cache row."
+)
+
+
+def repro_remote_refs(  # noqa: PLR0913 - one flag per mode that decides
+    remote_run_cache: bool | None,
+    push: bool | None,
+    *,
+    watch: bool,
+    serve: bool,
+    tui: bool,
+    dry_run: bool,
+    explain: bool,
+) -> tuple[RemoteRef | None, RemoteRef | None]:
+    """The remotes a `pivot repro` run reads run-cache rows from (``remote_run_cache_ref``) and
+    pushes each stage it finishes to (``push_ref``), from ``--remote-run-cache`` and ``--push``
+    (None: neither form given) and their config keys, each resolved once, before any stage.
+
+    A --watch, --serve or --tui session takes neither option, with --dry-run or --explain too:
+    either one given is refused (exit 2), and a config key that would turn one on there is named
+    once on stderr and gives no remote. Else --dry-run and --explain finish no stage: ``--push``
+    with either is refused (exit 2), and ``remote.push_on_repro`` there is named once on stderr
+    and pushes nothing; they read the remote's rows through the run-cache walk
+    (``status.walk_run_cache``) and push nothing. Only a one-shot run, and --dry-run and
+    --explain outside those sessions, get the remote they read rows from."""
+    from pivot import config
+
+    if watch or serve or tui:
+        if remote_run_cache or push:
+            raise click.UsageError(_REMOTE_OPTIONS_IN_A_SESSION)
+        if (remote_run_cache is None and config.get_remote_run_cache()) or (
+            push is None and config.get_remote_push_on_repro()
+        ):
+            click.echo(_REMOTE_KEYS_IN_A_SESSION, err=True)
+        return None, None
+    if dry_run or explain:
+        option = "--explain" if explain else "--dry-run"
+        if push:
+            why = "it finishes no stage" if explain else "a dry run finishes no stage"
+            raise click.UsageError(f"--push cannot be used with {option}: {why}")
+        if push is None and config.get_remote_push_on_repro():
+            click.echo(
+                f"remote.push_on_repro does not apply to {option}: it pushes nothing", err=True
+            )
+        return remote_run_cache_ref(remote_run_cache), None
+    return remote_run_cache_ref(remote_run_cache), push_ref(push)
+
+
+def row_pushes_line(head: str, pushes: Iterable[RowPush], *, not_committed: bool) -> str:
+    """``head``, then how many of ``pushes`` had each outcome, in the order of
+    ``RowPush.outcome``; ``not committed`` only where a run counts it (`pivot repro --push`)."""
+    counts = collections.Counter(pushed.outcome for pushed in pushes)
+    parts = [
+        f"{counts['created']} created",
+        f"{counts['already']} already on the remote",
+        f"{counts['repaired']} repaired",
+        f"{counts['replaced']} replaced",
+        f"{counts['unreadable']} unreadable",
+        f"{counts['no_row']} without a row",
+        *([f"{counts['not_committed']} not committed"] if not_committed else []),
+        f"{counts['failed']} failed",
+    ]
+    return f"{head}: {', '.join(parts)}"
 
 
 class TransferProgress:

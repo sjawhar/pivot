@@ -5,7 +5,7 @@ from typing import NamedTuple, TextIO
 
 import click
 
-from pivot import display
+from pivot import display, types
 from pivot.types import ArtifactIdentity, StageExplanation, identity_key
 
 # ANSI color codes
@@ -148,7 +148,8 @@ class Console:
                 self._echo(f"      {self._color('(removed)', 'red')} {removed}")
 
     def explain_stage(self, explanation: StageExplanation) -> None:
-        """Print detailed explanation of why a stage would run."""
+        """Print detailed explanation of why a stage would run. A stage the remote's run-cache
+        row resolves (``source``, under ``--remote-run-cache``) is a skip from that row."""
         name = explanation["stage_name"]
         will_run = explanation["will_run"]
         is_forced = explanation["is_forced"]
@@ -159,6 +160,8 @@ class Console:
         if will_run:
             status_label = "WILL RUN (forced)" if is_forced else "WILL RUN"
             status_text = self._color(status_label, "green", "bold")
+        elif types.is_remote_hit(explanation):
+            status_text = self._color("SKIP (remote run cache)", "yellow")
         else:
             status_text = self._color("SKIP", "yellow")
         self._echo(f"  Status: {status_text}")
