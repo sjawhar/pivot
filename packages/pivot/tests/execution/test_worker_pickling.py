@@ -15,11 +15,11 @@ its subclasses inherit (``executor.core.Pickler``).
 In a worker, ``ForkingPickler``, with which a stage's own process pools pickle, sends what
 cloudpickle sends by value as the coordinator does, a copy of a ``TypeVar`` among it, sends as
 cloudpickle does each object of a type only cloudpickle pickles (a module, a mapping proxy, a code
-object, ...) but a text file open for writing, which it refuses, and pickles everything else as it
-would alone (``executor.core._forking_reducer_override``). A function it sends with one version of
-its module's code loads, in each process, into the one namespace that process keeps for that
-version, and a module it sends with that version loads as that namespace's module. Those tests run
-in this process and start no other.
+object, ...) but a text file open for writing, which it refuses, alone or inside what it sends by
+value, and pickles everything else as it would alone (``executor.core._forking_reducer_override``).
+A function it sends with one version of its module's code loads, in each process, into the one
+namespace that process keeps for that version, and a module it sends with that version loads as
+that namespace's module. Those tests run in this process and start no other.
 """
 
 from __future__ import annotations
@@ -1573,7 +1573,8 @@ def _open_this_file(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrappe
 # closes with the test's `ExitStack`), and whether what loads is equivalent to the sample. Some
 # load as cloudpickle loads them, as another type: a file opened for reading as a `StringIO` of its
 # text, a `memoryview` as the bytes it views and an `abc.abstractproperty` as a `property`. The
-# override refuses a file whose mode holds `+`, as a test below checks.
+# override refuses a file whose mode holds `+`, alone or inside what it sends by value, as tests
+# below check.
 _ONLY_CLOUDPICKLE_PICKLES: list[
     tuple[type, Callable[[contextlib.ExitStack[bool | None]], object], Callable[[Any, Any], bool]]
 ] = [
@@ -1749,6 +1750,41 @@ def test_a_stage_pool_refuses_a_text_file_open_for_writing(
 
     assert str(path) in str(raised.value), "the error should name the file"
     assert path.read_text(encoding="utf-8") == "first\nsecond\n", "the file should not change"
+
+
+# A project module whose function writes to a file its module holds.
+_JOURNAL_MODULE = """\
+JOURNAL = None
+
+
+def append_entry(entry):
+    JOURNAL.write(entry)
+"""
+
+
+def test_a_stage_pool_refuses_a_text_file_open_for_writing_that_a_copy_holds_as_a_global(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A text file whose mode holds ``+`` that a copy of a project function holds as a global
+    reaches the Pivot pickler inside the copy, not the override, and would arrive as an in-memory
+    copy of its text all the same: sending the function fails with a ``PicklingError`` that names
+    it and the file, caused by the ``TypeError`` that says to pass its path, and the file stays as
+    it was."""
+    path = tmp_path / "journal.txt"
+    path.write_text("first\n", encoding="utf-8")
+    copies = _helper_held_copies(monkeypatch, _JOURNAL_MODULE, "wp_journal")
+    function = copies["append_entry"]
+    _helper_install_override(monkeypatch)
+
+    with open(path, "a+", encoding="utf-8") as file:
+        copies["JOURNAL"] = file
+        with pytest.raises(pickle.PicklingError, match="Pass its path instead") as raised:
+            reduction.ForkingPickler.dumps(function)
+
+    assert repr(function) in str(raised.value), "the error should name the function"
+    assert str(path) in str(raised.value), "the error should name the file"
+    assert isinstance(raised.value.__cause__, TypeError), "the refusal should be its cause"
+    assert path.read_text(encoding="utf-8") == "first\n", "the file should not change"
 
 
 def test_a_stage_pool_sends_a_text_file_open_for_reading_as_a_copy_where_it_was_read_to(

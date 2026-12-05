@@ -104,11 +104,14 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). A text file
     open for reading only arrives as an `io.StringIO` of its text at the same position, a
     `memoryview` as `bytes`, and a `weakref.WeakSet` with only the members the same pickle
-    carries; a text file whose mode holds `+` raises `TypeError`, since a child's writes would go
-    to that copy. A `typing.TypeVar` that no module holds by its name, such as a worker's copy,
-    goes by value as a class does (`core._sent_by_value`). Under loky's start method a stage's
-    default-context `Queue`, `SimpleQueue` and `Process` pickled with loky's cloudpickle-based
-    pickler; under `spawn` they use `ForkingPickler`.
+    carries; a text file whose mode holds `+` raises `TypeError` (`core._open_file_refusal`),
+    since a child's writes would go to that copy, both where the override meets it and where
+    `core._JobPickler` meets it inside what it sends by value (a function's global, a class
+    attribute, a module's dictionary; `core._reduce_text_file`), whose `PicklingError` naming
+    what it sent then has that `TypeError` as its cause. A `typing.TypeVar` that no module holds
+    by its name, such as a worker's copy, goes by value as a class does (`core._sent_by_value`).
+    Under loky's start method a stage's default-context `Queue`, `SimpleQueue` and `Process`
+    pickled with loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`
     fails on a cloudpickle release that adds a type to that table.
   - The namespaces read cloudpickle internals: the reduce value its private

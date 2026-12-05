@@ -21,7 +21,7 @@ import types as _stdlib_types
 import typing
 import weakref
 from multiprocessing import managers
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, TypedDict, cast, final, override
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypedDict, cast, final, override
 
 import cloudpickle
 import loky
@@ -520,6 +520,15 @@ _TYPES_ONLY_CLOUDPICKLE_PICKLES: Final[frozenset[type]] = frozenset(
 )
 
 
+def _open_file_refusal(file: io.TextIOWrapper) -> str:
+    """Why a process pool's process cannot get ``file``, a text file whose mode holds ``+``, which
+    ``_forking_reducer_override`` and ``_JobPickler`` (``_reduce_text_file``) refuse."""
+    return (
+        f"Can't send the open file {file.name!r} (mode {file.mode!r}) to a process pool's "
+        + "process: a child's writes would go to an in-memory copy. Pass its path instead."
+    )
+
+
 def _forking_reducer_override(
     _pickler: multiprocessing.reduction.ForkingPickler, obj: object
 ) -> object:
@@ -529,11 +538,14 @@ def _forking_reducer_override(
     type only cloudpickle pickles (``_TYPES_ONLY_CLOUDPICKLE_PICKLES``), such as a module, go as
     the bytes ``_dumps_by_value`` makes of them, which ``_load_by_value`` loads, and a failure to
     make them raises ``pickle.PicklingError`` naming the object. A text file whose mode holds
-    ``+`` raises ``TypeError`` instead: cloudpickle sends an open text file as an ``io.StringIO``
-    of its text, so what a child wrote to it would be lost without an error. Anything else gets
-    ``NotImplemented``, so ``ForkingPickler`` pickles it as it does without the override: a
-    builtin type among them, which cloudpickle sends by name though ``_sent_by_value`` accepts
-    some (``NoneType``).
+    ``+`` raises ``TypeError`` instead (``_open_file_refusal``): cloudpickle sends an open text
+    file as an ``io.StringIO`` of its text, so what a child wrote to it would be lost without an
+    error. ``_JobPickler`` raises the same ``TypeError`` for such a file that it meets inside what
+    it sends by value (a function's global, a class attribute, a module's dictionary), so the
+    ``PicklingError`` that names the object sent has that ``TypeError`` as its cause and in its
+    message. Anything else gets ``NotImplemented``, so ``ForkingPickler`` pickles it as it does
+    without the override: a builtin type among them, which cloudpickle sends by name though
+    ``_sent_by_value`` accepts some (``NoneType``).
 
     The worker holds as copies what the coordinator sent it by value, among them the functions
     and classes of the root's modules whose dotted names map to their files
@@ -561,10 +573,7 @@ def _forking_reducer_override(
     elif type(obj) not in _TYPES_ONLY_CLOUDPICKLE_PICKLES:
         return NotImplemented
     elif isinstance(obj, io.TextIOWrapper) and "+" in obj.mode:
-        raise TypeError(
-            f"Can't send the open file {obj.name!r} (mode {obj.mode!r}) to a process pool's "
-            + "process: a child's writes would go to an in-memory copy. Pass its path instead."
-        )
+        raise TypeError(_open_file_refusal(obj))
     try:
         data = _dumps_by_value(obj)
     except Exception as error:
@@ -580,8 +589,9 @@ class _JobPickler(Pickler):
     pickles each call for a worker (``_get_executor``), built here rather than read from loky's
     process-wide pickler, and without loky's own reducers. A function it sends by value that has
     a module version loads into the namespace the loading process keeps for that version
-    (``_dynamic_function_reduce``), and a module it sends by value that has one loads as the
-    module whose dictionary that namespace is (``_reduce_module``)."""
+    (``_dynamic_function_reduce``), a module it sends by value that has one loads as the module
+    whose dictionary that namespace is (``_reduce_module``), and a text file whose mode holds
+    ``+`` raises ``TypeError`` (``_reduce_text_file``)."""
 
     def __init__(self, file: io.BytesIO) -> None:
         # The C pickler reads its dispatch table as it is initialized, not later.
@@ -589,6 +599,7 @@ class _JobPickler(Pickler):
             **Pickler.dispatch_table,
             **_JOB_REDUCERS,
             _stdlib_types.ModuleType: _reduce_module,
+            io.TextIOWrapper: _reduce_text_file,
         }
         super().__init__(file, protocol=pickle.HIGHEST_PROTOCOL)
 
@@ -761,6 +772,19 @@ def _load_module_of_version(
     held.update({name: value for name, value in contents.items() if name not in held})
     held["__builtins__"] = builtins.__dict__
     return module
+
+
+# ``tuple[Any, ...]``, a tuple of any length, fits each tuple form typeshed declares for a dispatch
+# table's reduce value (``pickle.Pickler.dispatch_table``), the form cloudpickle's reduce takes.
+def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
+    """``_JobPickler``'s reduce of ``file``: cloudpickle's, from its ``Pickler.dispatch_table``,
+    which sends an open text file as an ``io.StringIO`` of its text, but for a mode holding ``+``,
+    which raises ``TypeError`` (``_open_file_refusal``) as ``_forking_reducer_override`` does: a
+    file held in what this pickler sends by value (a function's global, a class attribute, a
+    module's dictionary) reaches this table, never that override."""
+    if "+" in file.mode:
+        raise TypeError(_open_file_refusal(file))
+    return Pickler.dispatch_table[io.TextIOWrapper](file)
 
 
 def _dumps_by_value(obj: object) -> bytes:

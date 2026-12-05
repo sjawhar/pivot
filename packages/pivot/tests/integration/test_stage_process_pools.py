@@ -8,9 +8,10 @@ cloudpickle by value, so the worker holds each function and class of theirs that
 as a copy cloudpickle sent by value, which ``multiprocessing.reduction.ForkingPickler`` cannot
 pickle by reference. In the worker, Pivot has that pickler send such copies by value, with Pivot's
 cloudpickle-based pickler, and with the same pickler an object only cloudpickle pickles, such as a
-module; a pool's child unpickles them through Pivot, which has the child's own pickler do the
-same, so the child runs the worker's copies without importing ``pipeline.py``, and a pool the
-child starts works too. A standard-library function still goes by reference.
+module, but for a text file whose mode holds ``+``, which it refuses; a pool's child unpickles
+them through Pivot, which has the child's own pickler do the same, so the child runs the worker's
+copies without importing ``pipeline.py``, and a pool the child starts works too. A
+standard-library function still goes by reference.
 
 So a stage's pool with a ``spawn``, ``forkserver``, ``fork`` or default context runs its tasks,
 whether a task is a function of ``pipeline.py``, a lambda written in the stage, a standard-library
@@ -46,10 +47,10 @@ if TYPE_CHECKING:
 # dataclass of pipeline.py, read a function of the project's helpers.py, and belong to pipeline
 # `pools`. Both modules sit at the project root, so the worker holds each function and class of
 # theirs that a stage reaches as a copy cloudpickle sent by value, and a pool sends such a copy by
-# value into its children. Each wait for a process pool's task, and row 19's waits for its process,
-# has a timeout. Leaving a pool's `with` block, and row 10's `executor.shutdown(wait=True)`, wait
-# without one: `helpers.run_cli` stops `pivot` after 300 s, so a hung pool fails the test rather
-# than hanging it.
+# value into its children. Each wait for a process pool's task, and each wait of rows 19, 21 and
+# 24 for their processes, has a timeout. Leaving a pool's `with` block, and row 10's
+# `executor.shutdown(wait=True)`, wait without one: `helpers.run_cli` stops `pivot` after 300 s,
+# so a hung pool fails the test rather than hanging it.
 _PIPELINE = """\
 import concurrent.futures
 import dataclasses
@@ -57,8 +58,11 @@ import math
 import multiprocessing
 import multiprocessing.queues
 import os
+import pathlib
 import sys
+import tempfile
 import types
+import typing
 
 import joblib
 import loky
@@ -126,6 +130,26 @@ def count_call(_: int) -> int:
 
 def put_module_name(queue: multiprocessing.queues.Queue[str], module: types.ModuleType) -> None:
     queue.put(module.__name__)
+
+
+def append_line(handle: typing.TextIO) -> None:
+    handle.write("child\\n")
+
+
+def set_model(value: int) -> None:
+    helpers.MODEL = value
+
+
+def read_model(_: int) -> int:
+    return helpers.MODEL
+
+
+def type_name(variable: typing.TypeVar) -> str:
+    return variable.__name__
+
+
+def put_line(handle: typing.TextIO, queue: multiprocessing.queues.Queue[str]) -> None:
+    queue.put(handle.readline())
 
 
 # Row 1
@@ -292,6 +316,68 @@ def default_process() -> str:
         process.join(timeout=60)
 
 
+# Row 21: a process with the worker's default start method is refused an open text file whose mode
+# holds `+`, with an error that names the file and says to pass its path, and the file is unchanged
+@stage
+def default_process_file() -> str:
+    with tempfile.TemporaryDirectory() as directory:
+        path = pathlib.Path(directory) / "f.txt"
+        with open(path, "a+") as handle:
+            handle.write("parent\\n")
+            handle.flush()
+            process = multiprocessing.Process(target=append_line, args=(handle,))
+            try:
+                process.start()
+            except TypeError as error:
+                message = str(error)
+                beside_path = message.replace(str(path), "")
+                outcome = f"refused {str(path) in message} {'path' in beside_path}"
+            else:
+                process.join(timeout=60)
+                outcome = "started"
+        content = path.read_text()
+    return f"{outcome} | {content!r}"
+
+
+# Row 22: the pool's initializer sets an attribute of helpers.py through the module object, and
+# the tasks in its child read it
+@stage
+def spawn_module_attribute() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn"), initializer=set_model, initargs=(5,)
+    ) as pool:
+        results = list(pool.map(read_model, range(4), timeout=60))
+    return ",".join(str(v) for v in results)
+
+
+# Row 23: a type variable the stage makes, which no module holds by its name, goes by value
+@stage
+def spawn_type_variable() -> str:
+    variable = typing.TypeVar("Item")
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        return pool.submit(type_name, variable).result(timeout=60)
+
+
+# Row 24: a process with the worker's default start method gets a text file open for reading as a
+# copy of its text at the line the stage had read to
+@stage
+def default_process_read_file() -> str:
+    with tempfile.TemporaryDirectory() as directory:
+        path = pathlib.Path(directory) / "r.txt"
+        path.write_text("first\\nsecond\\nthird\\n")
+        with open(path, "r") as handle:
+            handle.readline()
+            queue = multiprocessing.Queue()
+            process = multiprocessing.Process(target=put_line, args=(handle, queue))
+            process.start()
+            try:
+                return queue.get(timeout=60)
+            finally:
+                process.join(timeout=60)
+
+
 with Pipeline("pools") as pipeline:
     spawn_pool()
     spawn_mp_pool()
@@ -311,12 +397,18 @@ with Pipeline("pools") as pipeline:
     spawn_initializer()
     spawn_counter()
     default_process()
+    default_process_file()
+    spawn_module_attribute()
+    spawn_type_variable()
+    default_process_read_file()
 """
 
-# The project's own module helpers.py beside pipeline.py (row 15), not this test package's
+# The project's own module helpers.py beside pipeline.py (rows 15 and 22), not this test package's
 # `helpers`. Every test case writes it, so every row loads the same project.
 _HELPERS = """\
 import multiprocessing
+
+MODEL = 0
 
 
 def helper_square(x: int) -> tuple[int, str]:
@@ -346,6 +438,14 @@ def helper_square(x: int) -> tuple[int, str]:
         pytest.param("spawn_initializer", "0,5,10,15", id="row16-spawn_initializer"),
         pytest.param("spawn_counter", "1,2,3,4", id="row17-spawn_counter"),
         pytest.param("default_process", "math", id="row19-default_process"),
+        pytest.param(
+            "default_process_file",
+            "refused True True | 'parent\\n'",
+            id="row21-default_process_file",
+        ),
+        pytest.param("spawn_module_attribute", "5,5,5,5", id="row22-spawn_module_attribute"),
+        pytest.param("spawn_type_variable", "Item", id="row23-spawn_type_variable"),
+        pytest.param("default_process_read_file", "second\n", id="row24-default_process_read_file"),
     ],
 )
 def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
@@ -359,9 +459,12 @@ def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
     default, the method of its own context otherwise and `loky` under loky's executor. A
     standard-library task runs, the pool's child never imports pipeline.py, and each dataclass
     instance a task returns equals the stage's own. A global that the pool's initializer sets
-    reaches its tasks, a global that a task sets reaches the next task of the pool's one child,
-    and a process the stage starts gets the module passed to it. joblib's tasks run in the
-    stage's own process; a stage that starts no pool runs as before."""
+    reaches its tasks, as does an attribute it sets on helpers.py's module, a global that a task
+    sets reaches the next task of the pool's one child, and a type variable the stage makes
+    reaches its task. A process the stage starts gets the module passed to it, and a text file
+    open for reading at the line the stage had read to; a text file whose mode holds `+` is
+    refused with an error that names it and says to pass its path, and stays as it was.
+    joblib's tasks run in the stage's own process; a stage that starts no pool runs as before."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_PIPELINE)
     (root / "helpers.py").write_text(_HELPERS)
