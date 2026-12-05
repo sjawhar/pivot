@@ -116,8 +116,9 @@ event, so logs cannot cross run boundaries. A manager that cannot be reached whe
   and `forkserver` pools start: a loky worker starts with `loky` as its default, which such a
   child, never having imported loky, cannot set
 - **Stage code by value** - A stage's pool sends by value the code the worker got by value
-  (`core._forking_reducer_override`), and its children run that copy; code of a module the
-  worker imported goes by name, and the child imports it from its file
+  (`core._forking_reducer_override`), and its children run that copy; a function or a class that
+  a module the worker imported holds by its qualified name goes by name, and the child imports it
+  from its file
 
 ### Module globals in a stage's pool
 

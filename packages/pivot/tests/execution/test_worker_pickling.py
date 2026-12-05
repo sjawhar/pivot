@@ -15,12 +15,14 @@ its subclasses inherit (``executor.core.Pickler``).
 In a worker, ``ForkingPickler``, with which a stage's own process pools pickle, sends what
 cloudpickle sends by value as the coordinator does, a copy of a ``TypeVar`` among it, sends as
 cloudpickle does each object of a type only cloudpickle pickles (a module, a mapping proxy, a code
-object, ...) but a text file open for update, which it refuses, alone or inside what it sends by
-value, and pickles everything else as it would alone
+object, ...) but a text file, which it refuses where it is open for update and else sends at the
+character its sender had read to, alone or inside what it sends by value, and pickles everything
+else as it would alone
 (``executor.core._forking_reducer_override``). A function it sends with one version of its
 module's code loads, in each process, into the one namespace that process keeps for that version,
 and a module it sends with that version loads as that namespace's module, with its own values
-over the stale ones its functions carry. Those tests run in this process and start no other.
+over the stale ones its functions carry, whichever of them one message loads first. Those tests
+run in this process and start no other.
 """
 
 from __future__ import annotations
@@ -1259,8 +1261,9 @@ def read():
     return wp_shared.MODEL
 """
 
-# A module that the sender imported by name makes a function that is not its attribute, so it
-# goes by value; its globals are the module's own dictionary.
+# A module that the sender imported by name holds a nested function as `square`, which goes by
+# value since its qualified name, `make.<locals>.square`, is not an attribute of the module; its
+# globals are the module's own dictionary.
 _MAKES_A_NESTED_FUNCTION = """\
 def make():
     def square(value):
@@ -1282,9 +1285,9 @@ def override_with_no_module_versions(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _helper_send(monkeypatch: pytest.MonkeyPatch, obj: object, records: dict[str, str]) -> Any:
-    """``obj``, a function or a module, sent through ``ForkingPickler`` by a worker that started
-    with the coordinator's ``records``, and loaded in this process, as a pool's child loads it.
-    The records are restored when the test ends."""
+    """``obj``, a function, a module or a tuple of them, sent through ``ForkingPickler`` by a
+    worker that started with the coordinator's ``records``, and loaded in this process, as a
+    pool's child loads it. The records are restored when the test ends."""
     monkeypatch.setattr(loaded_source, "_coordinator", None)
     loaded_source.set_coordinator(records)
     return pickle.loads(reduction.ForkingPickler.dumps(obj))
@@ -1468,27 +1471,86 @@ def test_a_project_module_loads_with_its_own_values_over_its_functions_stale_glo
     assert loaded.get_model() == 5, "its function should read the module's value"
 
 
+# A task that reads `wp_shared`'s model through the module's function, then through the module,
+# which its globals hold as `get_model` and `wp_shared`: cloudpickle pickles a function's globals
+# in the order its code names them, so the function loads first.
+_FUNCTION_FIRST_TASK = """\
+def task():
+    return get_model(), wp_shared.MODEL
+"""
+
+# The same task, reading the module first.
+_MODULE_FIRST_TASK = """\
+def task():
+    return wp_shared.MODEL, get_model()
+"""
+
+
 @pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_project_module_that_holds_another_loads_as_the_one_module_of_its_version(
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(_FUNCTION_FIRST_TASK, id="function-first"),
+        pytest.param(_MODULE_FIRST_TASK, id="module-first"),
+    ],
+)
+def test_a_project_module_loads_with_its_own_values_whichever_of_it_a_task_holds_first(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A task whose globals hold a copy of a project module and a copy of its function loads them
+    in the order its code names them: where the function comes first, it adds its stale globals
+    to the module before the module loads. The module still loads with the value it holds, and
+    both read it, whichever comes first."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    vars(shared)["MODEL"] = 5
+    copies = _helper_held_copies(monkeypatch, source, "wp_task")
+    copies.update(get_model=shared.get_model, wp_shared=shared)
+
+    task = _helper_send(monkeypatch, copies["task"], {"wp_shared": "v1"})
+
+    assert task() == (5, 5), "the function and the module should read the module's own value"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_sent_after_its_function_in_one_message_loads_with_its_own_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy of a project function and a copy of its module, sent in one message, as a pool sends
+    a task and its arguments, go by value as two objects that load one after the other, the
+    function first: the module still loads with the value it holds, over the stale one the
+    function added, and the function reads it."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    vars(shared)["MODEL"] = 5
+
+    get_model, loaded = _helper_send(monkeypatch, (shared.get_model, shared), {"wp_shared": "v1"})
+
+    assert loaded.MODEL == 5, "the module should load with its own value"
+    assert get_model() == 5, "the function should read the module's value"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_keeps_its_globals_while_a_module_it_holds_loads_inside_its_load(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A copy of a project module that holds a copy of another, sent twice, loads as the one
-    module of its version both times, though the inner module loads inside each load: a global
-    set on the outer module since the first load keeps its value, and the module it holds is the
-    one module of the inner module's version."""
+    module of its version both times and keeps a global set on it since the first load, though
+    the inner module loads inside each load; the module it holds is the one module of the inner
+    module's version."""
     inner = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_inner")
     outer = _helper_held_module(monkeypatch, "STATE = 0\n", "wp_outer")
     vars(outer)["wp_inner"] = inner
     records = {"wp_inner": "v1", "wp_outer": "v1"}
 
     first = _helper_send(monkeypatch, outer, records)
+    held_after_first = first.wp_inner
+    kept_inner = _helper_send(monkeypatch, inner, records)
     first.STATE = 5
     second = _helper_send(monkeypatch, outer, records)
 
+    assert held_after_first is kept_inner, "the first load should hold the one inner module"
     assert second is first, "both loads should give the one module of the version"
     assert second.STATE == 5, "a global set on the module since the first load should stay"
-    kept_inner = _helper_send(monkeypatch, inner, records)
-    assert second.wp_inner is kept_inner, "it should hold the one module of the inner version"
+    assert second.wp_inner is kept_inner, "the second load should keep the module it held"
 
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
@@ -1819,29 +1881,40 @@ def test_a_stage_pool_refuses_a_text_file_open_for_update_that_a_copy_holds_as_a
     assert isinstance(raised.value.__cause__, TypeError), "the refusal should be its cause"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("first\nsecond\n", id="ascii"),
+        pytest.param("é\nsecond\n", id="non-ascii"),
+        pytest.param("first\r\nsecond\r\n", id="crlf"),
+    ],
+)
 def test_a_stage_pool_sends_a_text_file_open_for_reading_as_a_copy_where_it_was_read_to(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, text: str
 ) -> None:
-    """A text file open for reading only arrives, as cloudpickle sends it, as an ``io.StringIO``
-    of its text at the position the sender had read to."""
+    """A text file open for reading only arrives as an ``io.StringIO`` of its decoded text at the
+    character the sender had read to, which the file's ``tell()`` does not give where the text is
+    not ASCII or its lines end in CRLF, and the sender's file stays where it was."""
     path = tmp_path / "data.txt"
-    path.write_text("first\nsecond\n", encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="")
     _helper_install_override(monkeypatch)
 
     with open(path, encoding="utf-8") as file:
         file.readline()
         loaded = pickle.loads(reduction.ForkingPickler.dumps(file))
+        sender_next = file.readline()
 
     assert type(loaded) is io.StringIO, "the file should arrive as a copy of its text"
+    assert sender_next == "second\n", "the sender's file should stay where it was"
     assert loaded.readline() == "second\n", "the copy should be where the sender had read to"
 
 
 def test_a_stage_pool_leaves_a_text_file_without_a_mode_to_cloudpickle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A text file that ``open`` did not make, here one over an in-memory buffer, has no ``mode``:
-    the override leaves it to cloudpickle, whose own refusal, of a file that maps to none on disk,
-    comes inside the override's ``PicklingError``, not as an ``AttributeError``."""
+    """A text file with no ``mode``, here one over an in-memory buffer: the override leaves it to
+    cloudpickle, whose own refusal, of a file that maps to none on disk, comes inside the
+    override's ``PicklingError``, not as an ``AttributeError``."""
     _helper_install_override(monkeypatch)
     wrapper = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
 

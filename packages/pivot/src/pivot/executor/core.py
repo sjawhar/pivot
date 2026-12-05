@@ -5,6 +5,7 @@ import atexit
 import builtins
 import collections
 import contextlib
+import contextvars
 import functools
 import io
 import logging
@@ -485,7 +486,8 @@ def _install_forking_override() -> None:
 
 # What ``_forking_reducer_override`` asks ``_sent_by_value`` about. A tuple, since
 # ``type | FunctionType | TypeVar`` builds a new ``types.UnionType`` each time it runs, and the
-# override runs for each non-atomic object of each ``ForkingPickler`` dump in a worker.
+# override runs for each object of each ``ForkingPickler`` dump in a worker that the C pickler does
+# not pickle itself, as it does an exact ``int``, ``str``, ``list``, ``dict`` or ``tuple``.
 _CLASS_FUNCTION_OR_TYPEVAR: Final = (type, _stdlib_types.FunctionType, typing.TypeVar)
 
 # The types of cloudpickle 3.1's own dispatch table (``Pickler._dispatch_table``) that plain
@@ -519,7 +521,7 @@ _TYPES_ONLY_CLOUDPICKLE_PICKLES: Final[frozenset[type]] = frozenset(
 
 
 def _forking_reducer_override(
-    _pickler: multiprocessing.reduction.ForkingPickler, obj: object
+    pickler: multiprocessing.reduction.ForkingPickler, obj: object
 ) -> object:
     """``ForkingPickler``'s reducer override in a worker and in each process that loads what it
     sends (``_load_by_value``): a class, a function or a ``typing.TypeVar`` outside module
@@ -537,12 +539,12 @@ def _forking_reducer_override(
     (``discovery._track_root_modules``). No module holds a copy by its qualified name, and
     ``ForkingPickler``, with which a stage's ``concurrent.futures`` and ``multiprocessing`` pools
     pickle tasks, arguments and results, pickles a function, a class or a ``TypeVar`` only by
-    reference. A function or a class of a module the worker imported by name (a ``src`` layout's,
-    one outside the root, one a stage body imports) is the module's own, so it still goes by name,
-    and a pool's child imports it from its file. A class sent by value loads as the class the
-    loading process holds, where it holds one (``_make_class_once``), so a class a pool's child
-    sends back loads as the class the worker holds; a function sent by value that has a module
-    version loads, in each process, into the one namespace kept for that version
+    reference. A function or a class that a module the worker imported by name (a ``src``
+    layout's, one outside the root, one a stage body imports) holds by its qualified name still
+    goes by name, and a pool's child imports it from its file. A class sent by value loads as the
+    class the loading process holds, where it holds one (``_make_class_once``), so a class a pool's
+    child sends back loads as the class the worker holds; a function sent by value that has a
+    module version loads, in each process, into the one namespace kept for that version
     (``_JobPickler._dynamic_function_reduce``), and a module sent by value that has one loads as
     the module whose dictionary that namespace is (``_reduce_module``). The C pickler sends a
     function to ``save_global`` before it reads any dispatch table, so a reducer override is the
@@ -562,10 +564,16 @@ def _forking_reducer_override(
     try:
         data = _dumps_by_value(obj)
     except Exception as error:
+        # A ``concurrent.futures`` pool's feeder replaces ``__cause__`` with the formatted
+        # traceback as text, so the message names the error to keep it readable as ``str(error)``
+        # on every path.
         raise pickle.PicklingError(
-            f"Can't send {obj!r} by value to a child process: {error}"
+            f"Can't send {obj!r} by value to another process: {error}"
         ) from error
-    return _load_by_value, (data,)
+    # One dictionary per dump, kept on its pickler: pickle memoizes it, so every object the dump
+    # sends by value loads with the same new dictionary (``_HELD_BEFORE_MESSAGE``).
+    held_before = vars(pickler).setdefault("_pivot_held_before", {})
+    return _load_by_value, (held_before, data)
 
 
 @final
@@ -632,6 +640,22 @@ type _ModuleVersion = tuple[str, str]
 # ``sys.modules`` links two imports of one module.
 _MODULES: Final = dict[_ModuleVersion, _stdlib_types.ModuleType]()
 
+# For the message ``_load_by_value`` loads (every object one ``ForkingPickler`` dump sent by
+# value, which share this dictionary: ``_forking_reducer_override``), the names each module
+# version's module held before the message first touched the version (``_module_of_version``);
+# set only while one of those objects loads. A message can load a function of a version before
+# the version's module, as cloudpickle pickles a function's globals in the order its code names
+# them and a pool sends a task and its arguments as separate objects, and the function adds to the
+# module the globals it carries that the module lacks (``_set_function_state``): in a worker those
+# are stale, as cloudpickle gave the module's copy and its functions' copies two dictionaries. So
+# the module's contents are set over each name it did not hold before the message
+# (``_set_module_contents``), whichever comes first, and a name it held before, such as one a
+# pool's initializer set, keeps its value. Each version has its own entry, so a module that loads
+# inside another's load leaves the other's alone.
+_HELD_BEFORE_MESSAGE: Final = contextvars.ContextVar[dict[_ModuleVersion, frozenset[str]] | None](
+    "pivot_held_before_message", default=None
+)
+
 
 def _module_version(namespace: dict[str, object]) -> _ModuleVersion | None:
     """The module version of ``namespace``, a function's globals or a module's dictionary, where
@@ -657,24 +681,30 @@ def _module_version(namespace: dict[str, object]) -> _ModuleVersion | None:
 
 def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
     """The module this process keeps for ``version`` (``_MODULES``), made empty where it keeps
-    none yet."""
+    none yet. Where the message being loaded touches ``version`` for the first time, the names the
+    module holds are recorded first (``_HELD_BEFORE_MESSAGE``)."""
     module = _MODULES.get(version)
-    if module is not None:
-        return module
-    made = _stdlib_types.ModuleType(version[0])
-    # ``ModuleType`` also sets ``__doc__``, ``__package__``, ``__loader__`` and ``__spec__`` to
-    # None, which would count as held and keep out the values a load carries for them.
-    made.__dict__.clear()
-    # Another thread of this process may have made one since the lookup.
-    return _MODULES.setdefault(version, made)
+    if module is None:
+        made = _stdlib_types.ModuleType(version[0])
+        # ``ModuleType`` also sets ``__doc__``, ``__package__``, ``__loader__`` and ``__spec__`` to
+        # None, which would count as held and keep out the values a load carries for them.
+        made.__dict__.clear()
+        # Another thread of this process may have made one since the lookup.
+        module = _MODULES.setdefault(version, made)
+    held_before = _HELD_BEFORE_MESSAGE.get()
+    if held_before is not None and version not in held_before:
+        # ``frozenset`` copies the names in C under the GIL: another thread may set a global
+        # meanwhile.
+        held_before[version] = frozenset(module.__dict__)
+    return module
 
 
 def _names_not_held(sent: dict[str, object], held: Container[str]) -> dict[str, object]:
     """The entries of ``sent``, what a load carries for its module version's namespace, whose names
     are not in ``held``, the names whose values the load must keep; each caller says which set it
-    passes. A load sets only these, so a global that an earlier load added, or that a function has
-    set since, as a pool's initializer sets one its tasks read, keeps its value, as in an imported
-    module, rather than take the value the sender held."""
+    passes. A load sets only these, so a global that an earlier message added, or that a function
+    has set since, as a pool's initializer sets one its tasks read, keeps its value, as in an
+    imported module, rather than take the value the sender held."""
     return {name: value for name, value in sent.items() if name not in held}
 
 
@@ -730,15 +760,8 @@ def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
     module version (``_module_version``). Then it loads as the module the loading process keeps for
     that version (``_module_of_version``), the one whose dictionary the version's functions load
     into, so an initializer and a task sent apart whose globals hold a project module read and set
-    one module, as in an imported program. Its contents go in the state that
-    ``_set_module_contents`` sets once they have unpickled, not with the loader: in a worker,
-    cloudpickle gave the module's copy and its functions' copies two dictionaries, so the
-    functions' value of a global the stage has set on the module since is stale, and each function
-    adds its globals to the namespace as it loads. The state's first element (``_NamesHeld``)
-    unpickles before the contents, so it takes the names the module holds as the load begins.
-    Pickle keeps that snapshot on its own stack until the setter takes it, so a module that the
-    contents hold loads in its turn, two threads load apart, and a failed load leaves nothing
-    behind."""
+    one module, as in an imported program. Its contents go in the state, with the version, for
+    ``_set_module_contents`` to set once they have unpickled (``_HELD_BEFORE_MESSAGE`` says why)."""
     reduced = _MODULE_REDUCE(module)
     if not _is_module_reduce(reduced):
         return reduced
@@ -749,7 +772,7 @@ def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
     return (
         _module_of_version,
         (version,),
-        (_NamesHeld(version), contents),
+        (version, contents),
         None,
         None,
         _set_module_contents,
@@ -766,37 +789,18 @@ def _is_module_reduce(reduced: tuple[object, ...]) -> typing.TypeGuard[_ModuleRe
     return len(arguments) == 2 and isinstance(arguments[1], dict)
 
 
-@final
-class _NamesHeld:
-    """The names that the module this process keeps for ``version`` holds as a load of it begins,
-    which ``_reduce_module`` puts before the module's contents in its state, so pickle takes them
-    before those contents unpickle and their functions add their globals to the module."""
-
-    def __init__(self, version: _ModuleVersion) -> None:
-        self._version = version
-
-    @override
-    def __reduce__(self) -> tuple[object, ...]:
-        return _names_held, (self._version,)
-
-
-def _names_held(version: _ModuleVersion) -> frozenset[str]:
-    """The names that the module this process keeps for ``version`` (``_module_of_version``)
-    holds now (``_NamesHeld``)."""
-    # ``frozenset`` copies the names in C under the GIL: another thread may set a global meanwhile.
-    return frozenset(_module_of_version(version).__dict__)
-
-
 def _set_module_contents(
-    module: _stdlib_types.ModuleType, state: tuple[frozenset[str], dict[str, object]]
+    module: _stdlib_types.ModuleType, state: tuple[_ModuleVersion, dict[str, object]]
 ) -> None:
     """The state setter of a module ``_reduce_module`` loads as its version's module: ``state``
-    is the names the module held as the load began (``_NamesHeld``) and the module's contents. Set
-    on ``module`` each name of the contents that it did not hold then (``_names_not_held``, passed
-    that snapshot as ``held``), over the value a function of it added from its globals during the
-    load, and ``__builtins__`` as ``dynamic_subimport`` sets it."""
-    held, contents = state
+    is that version and the module's contents. Set on ``module`` each name of the contents that it
+    did not hold before the message being loaded touched the version (``_HELD_BEFORE_MESSAGE``),
+    or, for a ``_JobPickler`` pickle loaded without ``_load_by_value``, each it lacks
+    (``_names_not_held``), and ``__builtins__`` as ``dynamic_subimport`` sets it."""
+    version, contents = state
     namespace = module.__dict__
+    held_before = _HELD_BEFORE_MESSAGE.get()
+    held = namespace if held_before is None else held_before[version]
     namespace.update(_names_not_held(contents, held))
     namespace["__builtins__"] = builtins.__dict__
 
@@ -805,29 +809,37 @@ def _set_module_contents(
 # table's reduce value (``pickle.Pickler.dispatch_table``), the form cloudpickle's reduce takes.
 def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
     """``_JobPickler``'s reduce of ``file``: cloudpickle's, from its ``Pickler.dispatch_table``,
-    which sends an open text file as an ``io.StringIO`` of its text, but for a mode holding ``+``,
-    which raises ``TypeError`` (``_refuse_file_open_for_update``), since what a child wrote to that
-    copy would be lost without an error. A file held in what this pickler sends by value (a
-    function's global, a class attribute, a module's dictionary) reaches this table, never
+    but for a mode holding ``+``, which raises ``TypeError`` (``_refuse_file_open_for_update``),
+    since writes to the copy would be lost without an error. cloudpickle sends an open text file
+    as an ``io.StringIO`` of its text sought to the file's ``tell()``, an opaque number that is no
+    character index where the text is not ASCII or its lines end in CRLF, so the copy is sought
+    here to the character the sender had read to. A file held in what this pickler sends by value
+    (a function's global, a class attribute, a module's dictionary) reaches this table, never
     ``_forking_reducer_override``, whose ``PicklingError`` naming what it sent then holds that
-    ``TypeError`` in its message, and as its cause where it is raised: ``concurrent.futures``
-    replaces the cause with a ``_RemoteTraceback`` when its feeder thread fails to pickle a call
-    item (CPython's ``concurrent/futures/process.py``, ``_on_queue_feeder_error``), so the message
-    is what carries it to ``future.result()``. The override refuses a file that ``ForkingPickler``
-    meets itself before it pickles it, so that ``TypeError`` comes alone."""
+    ``TypeError`` in its message, and as its cause where it is raised. The override refuses a file
+    that ``ForkingPickler`` meets itself before it pickles it, so that ``TypeError`` comes
+    alone."""
     _refuse_file_open_for_update(file)
-    return Pickler.dispatch_table[io.TextIOWrapper](file)
+    reduced = Pickler.dispatch_table[io.TextIOWrapper](file)
+    arguments = reduced[1] if isinstance(reduced, tuple) else ()
+    if arguments and isinstance(arguments[0], io.StringIO):
+        # cloudpickle read the whole text and sought the file back to ``cookie``.
+        cookie = file.tell()
+        rest = file.read()
+        file.seek(cookie)
+        arguments[0].seek(len(arguments[0].getvalue()) - len(rest))
+    return reduced
 
 
 def _refuse_file_open_for_update(file: io.TextIOWrapper) -> None:
     """Raise ``TypeError`` where ``file``'s mode holds ``+`` (``_reduce_text_file``). A text file
-    that ``open`` did not make, over an in-memory buffer or a ``subprocess`` pipe, has no ``mode``,
-    and is left to cloudpickle, which refuses a file that maps to none on disk."""
+    with no ``mode`` (over an in-memory buffer or a ``subprocess`` pipe) is left to cloudpickle,
+    which refuses it."""
     mode = getattr(file, "mode", "")
     if "+" in mode:
         raise TypeError(
-            f"Can't send the open file {file.name!r} (mode {mode!r}) to a child process: the "
-            + "child's writes would go to an in-memory copy. Pass its path instead."
+            f"Can't send the open file {file.name!r} (mode {mode!r}) to another process: that "
+            + "process's writes would go to an in-memory copy. Pass its path instead."
         )
 
 
@@ -839,12 +851,17 @@ def _dumps_by_value(obj: object) -> bytes:
     return buffer.getvalue()
 
 
-def _load_by_value(data: bytes) -> object:
-    """Load what ``_dumps_by_value`` made, after installing ``_forking_reducer_override`` in this
-    process (``_install_forking_override``), so a pool this process starts sends what it loaded by
-    value in turn."""
+def _load_by_value(held_before: dict[_ModuleVersion, frozenset[str]], data: bytes) -> object:
+    """Load what ``_dumps_by_value`` made, with ``held_before``, its message's record
+    (``_HELD_BEFORE_MESSAGE``), set for this load only, after installing
+    ``_forking_reducer_override`` in this process (``_install_forking_override``), so a pool this
+    process starts sends what it loaded by value in turn."""
     _install_forking_override()
-    return pickle.loads(data)
+    token = _HELD_BEFORE_MESSAGE.set(held_before)
+    try:
+        return pickle.loads(data)
+    finally:
+        _HELD_BEFORE_MESSAGE.reset(token)
 
 
 def _requested_reusable_executor_kwargs(

@@ -81,18 +81,20 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   module is registered by value, so what goes by value is code no module holds by its qualified
   name, such as the copies the coordinator sent by value (among them the functions and classes of
   the root's modules whose dotted names map to their files, `discovery._track_root_modules`) and
-  the lambdas and nested functions a stage makes. A function or a class of a module the worker
-  imported by name (a `src` layout's, one a stage body imports) is that module's own, so it goes
+  the lambdas and nested functions a stage makes. A function or a class that a module the worker
+  imported by name (a `src` layout's, one a stage body imports) holds by its qualified name goes
   by name, and the pool's child imports it from its file. A pool's child unpickles a
   copy through `core._load_by_value`, which installs the override there too, so a pool the child
   starts sends its copies by value as well.
   - Each process keeps one module per module version (`core._MODULES`, process state by nature,
     as `sys.modules` is). A function sent by value whose module has a version loads into that
     module's dictionary (`core._make_function_in_namespace`), and a module sent by value that has
-    one loads as that module (`core._reduce_module`); each load sets only the names the module did
-    not hold before it (`core._names_not_held`), and a module's own values come after the
-    possibly stale globals its functions carry, so a pool's initializer and per-child state in
-    module globals, `helpers.MODEL = m` included, work as in a plain `multiprocessing` program.
+    one loads as that module (`core._reduce_module`); each message (all one `ForkingPickler` dump
+    sends) sets only the names the module did not hold before it (`core._names_not_held`), and a
+    module's own values win over the possibly stale globals its functions add during the message,
+    whichever comes first (`core._HELD_BEFORE_MESSAGE`), so a pool's initializer and per-child
+    state in module globals, `helpers.MODEL = m` included, work as in a plain `multiprocessing`
+    program.
     The version is the one whose module's dictionary is the function's globals or the module's
     own, found by identity, so a child sends on the version it got, else the worker's coordinator
     record of the module (`loaded_source.coordinator_record`). With neither, and for code of a
@@ -103,18 +105,21 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   - The override also sends with that pickler each object whose exact type is in
     `core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of cloudpickle's own dispatch table that
     plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). A text file
-    open for reading only arrives as an `io.StringIO` of its text at the same position, a
-    `memoryview` as `bytes`, and a `weakref.WeakSet` with only the members the same pickle
-    carries; a text file whose mode holds `+` raises `TypeError` (`core._reduce_text_file`),
-    since a child's writes would go to that copy, both where the override meets it and where
-    `core._JobPickler` meets it inside what it sends by value (a function's global, a class
-    attribute, a module's dictionary); the override's `PicklingError` naming what it sent then
-    holds that `TypeError` in its message, and as its cause where it is raised: `concurrent.futures`
-    replaces the cause with a `_RemoteTraceback` when its feeder thread fails to pickle a call item
-    (CPython's `concurrent/futures/process.py`, `_on_queue_feeder_error`), so the message is what
-    carries it to `future.result()`. A text file `open` did not make has no mode and gets
-    cloudpickle's own refusal. A `typing.TypeVar` that no module holds by its name, such as a
-    worker's copy, goes by value as a class does (`core._sent_by_value`).
+    open for reading only arrives as an `io.StringIO` of its decoded text at the character the
+    sender had read to: cloudpickle seeks that copy to the file's `tell()`, an opaque number, and
+    `core._reduce_text_file` seeks it again, in cloudpickle's reduce value, leaving any other form
+    alone. A `memoryview` arrives as `bytes`, and a `weakref.WeakSet` with only the members the
+    loading process holds by other references, such as a class it imports: the override pickles
+    the set in a pickle of its own, so a member sent beside it in the same message loads as another
+    copy and does not keep it. A text file whose mode holds `+` raises `TypeError`
+    (`core._reduce_text_file`), since writes to that copy would be lost, both where the override
+    meets it and where `core._JobPickler` meets it inside what it sends by value (a function's
+    global, a class attribute, a module's dictionary); the override's `PicklingError` naming what
+    it sent then holds that `TypeError` in its message, and as its cause where it is raised (the
+    comment on that `raise` in `core._forking_reducer_override` says why the message too). A text
+    file with no `mode` (over an in-memory buffer or a `subprocess` pipe) is left to cloudpickle,
+    which refuses it. A `typing.TypeVar` that no module holds by its name, such as a worker's
+    copy, goes by value as a class does (`core._sent_by_value`).
     Under loky's start method a stage's default-context `Queue`, `SimpleQueue` and `Process`
     pickled with loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`
