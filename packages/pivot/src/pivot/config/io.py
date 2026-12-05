@@ -4,7 +4,8 @@ import fcntl
 import logging
 import os
 import pathlib
-import tempfile
+import secrets
+import stat
 from collections.abc import Generator, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -72,21 +73,57 @@ def parse_config_yaml(raw: bytes, source: str) -> object:
     return config_files.parse_yaml(raw, source, as_dict=False)
 
 
-def _save_config(path: pathlib.Path, data: dict[str, Any]) -> None:
-    """Save YAML config atomically using temp file + rename."""
+def _comment_lines(path: pathlib.Path) -> str:
+    """The comment lines of the config file at ``path``, which parses to no document: its blank
+    lines and the lines whose first non-blank character is ``#``, in order, the last ending in a
+    newline; "" for an absent file or one with no such line.
+
+    Every other line such a file can hold (``---``, ``...``, a ``%`` directive, a bare null) is
+    dropped, so the YAML an edit writes can follow the kept lines.
+    """
+    try:
+        with path.open() as f:
+            kept = "".join(line for line in f if not line.strip() or line.lstrip().startswith("#"))
+    except FileNotFoundError:
+        return ""
+    except PermissionError:
+        raise exceptions.ConfigError(f"Permission denied reading {path}") from None
+    except OSError as e:
+        raise exceptions.ConfigError(f"Error reading {path}: {e}") from e
+    return kept if not kept or kept.endswith("\n") else kept + "\n"
+
+
+def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") -> None:
+    """Save ``header`` then ``data`` as YAML atomically: write a new file beside the file ``path``
+    resolves to, then rename it over that file.
+
+    ``path`` is resolved through its links (a chain of them, or one to a file not made yet), so a
+    link at ``path`` stays a link and the file it names gets the contents. The rename would give
+    the file the new file's mode, so the new file first takes the mode of the file it replaces; a
+    file the save creates gets the mode ``open(path, "w")`` gives it under the process umask.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
+    target = pathlib.Path(os.path.realpath(path))
+    tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
 
     try:
-        fd, tmp_path = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+        try:
+            mode: int | None = stat.S_IMODE(target.stat().st_mode)
+        except FileNotFoundError:
+            mode = None
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         try:
             yaml = ruamel.yaml.YAML(typ="rt")
             yaml.default_flow_style = False
             with os.fdopen(fd, "w") as f:
+                if mode is not None:
+                    os.fchmod(fd, mode)
+                f.write(header)
                 yaml.dump(data, f)
-            os.rename(tmp_path, path)
+            os.rename(tmp_path, target)
         except BaseException:
             with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+                tmp_path.unlink()
             raise
     except PermissionError:
         raise exceptions.ConfigError(f"Permission denied writing {path}") from None
@@ -105,7 +142,8 @@ def edit_config(
             config["cache"]["dir"] = "/new/path"
         # File is automatically saved on context exit, then the merged-config cache is cleared
 
-    A block that raises saves nothing and clears nothing.
+    A block that raises saves nothing and clears nothing. A file that holds only comments keeps
+    them, above the YAML the edit writes.
     """
     path = get_config_path(scope)
     lock_path = _config_lock_path(path)
@@ -116,11 +154,12 @@ def edit_config(
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
             raw_data = _load_config_preserving_structure(path)
+            header = "" if raw_data is not None else _comment_lines(path)
             data: dict[str, Any] = raw_data if raw_data is not None else {}
 
             yield data
 
-            _save_config(path, data)
+            _save_config(path, data, header=header)
             clear_config_cache()
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
