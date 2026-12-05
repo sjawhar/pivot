@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import functools
+import json
 import shutil
 import subprocess
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
 
@@ -15,7 +17,7 @@ from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 
 def _wait_until_removed(path: pathlib.Path, run: subprocess.Popen[str]) -> None:
@@ -107,20 +109,6 @@ def test_a_lock_written_between_the_scan_and_the_lock_goes_with_the_instance(
     assert map_removal_project.record_instance_of(root, "p/count@b") == "no record"
 
 
-def _settled(root: pathlib.Path, home: pathlib.Path, attempts: int = 4) -> str:
-    """`pivot repro` until it succeeds, with the output of every attempt. The first run after a
-    `core.state_dir` move expands a mapped stage from the listing in the old state directory,
-    so a key that left the plan is still planned and fails on its missing dependency; a run
-    that expands from the new listing decides the removal."""
-    output = ""
-    for _ in range(attempts):
-        run = helpers.run_pivot(root, home, "repro")
-        output += run.stdout + run.stderr
-        if run.returncode == 0:
-            return output
-    raise AssertionError(output)
-
-
 @pytest.mark.parametrize("moved", [True, False], ids=["moved", "not-moved"])
 @pytest.mark.parametrize(
     ("replacement", "after", "plan"),
@@ -177,7 +165,7 @@ def test_a_deleted_variant_keeps_its_files_while_the_state_directory_moves(
         assert "orphaned" not in rows.values(), rows
         assert "Would remove" not in dry_run.stdout + dry_run.stderr, dry_run.stdout
 
-    ran = _settled(root, home)
+    ran = map_removal_project.ok(helpers.run_pivot(root, home, "repro"))
 
     assert "removed p/pack@b" not in ran, ran
     assert {path: path.read_bytes() for path in kept if path.is_file()} == before
@@ -210,7 +198,7 @@ def test_an_instance_goes_once_the_record_in_the_other_state_directory_agrees(
     assert map_removal_project.record_instance_of(root, "p/pack@b") == "p/pack"
     map_removal_project.write_plan(root, {"a": 1, "c": 3})
 
-    ran = _settled(root, home)
+    ran = map_removal_project.ok(helpers.run_pivot(root, home, "repro"))
 
     assert "removed p/pack@b, whose key left the plan" in ran, ran
     assert not (root / "data" / "p" / "pack@b.yaml").exists()
@@ -271,7 +259,7 @@ def test_a_deleted_variant_keeps_its_files_once_the_state_directory_move_ends(
     (root / "pipeline.py").write_text(map_removal_project.ONE_FILE_OR_ALL.replace("CALLS", after))
     if plan is not None:
         map_removal_project.write_plan(root, plan)
-    deleted = _settled(root, home)
+    deleted = map_removal_project.ok(helpers.run_pivot(root, home, "repro"))
     assert "removed p/pack@b" not in deleted, deleted
     if ending == "finish":
         for source in sorted(path for path in old_stages.rglob("*") if path.is_file()):
@@ -286,9 +274,206 @@ def test_a_deleted_variant_keeps_its_files_once_the_state_directory_move_ends(
         map_removal_project.ok(helpers.run_pivot(root, home, "config", "unset", "core.state_dir"))
         lock_path = old_stages / "p" / "pack@b.lock"
 
-    ran = _settled(root, home)
+    ran = map_removal_project.ok(helpers.run_pivot(root, home, "repro"))
 
     assert "removed p/pack@b" not in ran, ran
     assert lock_path.is_file() and lock_path.read_bytes() == lock_bytes, ran
     output = root / "data" / "p" / "pack@b.yaml"
     assert output.is_file() and output.read_bytes() == output_bytes, ran
+
+
+def _move_state_dir(root: pathlib.Path, home: pathlib.Path) -> None:
+    """Set `core.state_dir` to `.state`: the state moves there, while every lock stays in
+    `.pivot/stages` until a run writes the stage's next lock in `.state/stages`."""
+    map_removal_project.ok(
+        helpers.run_pivot(root, home, "config", "set", "core.state_dir", ".state")
+    )
+
+
+def _move_then_plan(root: pathlib.Path, home: pathlib.Path, plan: Mapping[str, int]) -> None:
+    _move_state_dir(root, home)
+    map_removal_project.write_plan(root, plan)
+
+
+def _plan_without_a_move(root: pathlib.Path, home: pathlib.Path, plan: Mapping[str, int]) -> None:
+    map_removal_project.write_plan(root, plan)
+
+
+def _move_with_the_stages_then_plan(
+    root: pathlib.Path, home: pathlib.Path, plan: Mapping[str, int]
+) -> None:
+    """The move, with the stages directory moved by hand into the new state directory."""
+    _move_state_dir(root, home)
+    (root / ".state").mkdir(exist_ok=True)
+    shutil.move(root / ".pivot" / "stages", root / ".state" / "stages")
+    map_removal_project.write_plan(root, plan)
+
+
+def _move_then_restore_the_producer_from_the_run_cache(
+    root: pathlib.Path, home: pathlib.Path
+) -> None:
+    """After the move `p/plan` alone runs over keys a and c, then over a, b and c; the plan then
+    holds a and c again, so the next run restores `p/plan`'s output over a and c from the run
+    cache."""
+    _move_then_plan(root, home, {"a": 1, "c": 3})
+    map_removal_project.ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    map_removal_project.write_plan(root, {"a": 1, "b": 2, "c": 3})
+    map_removal_project.ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    map_removal_project.write_plan(root, {"a": 1, "c": 3})
+
+
+class _Row(NamedTuple):
+    """One case of the run after a state directory move: what changes after the project's first
+    run, the measured run's extra arguments, the `p/pack` instances that run expands and
+    removes, the status of each stage it completes, and `pivot status`'s rows after it."""
+
+    setup: Callable[[pathlib.Path, pathlib.Path], None]
+    args: tuple[str, ...]
+    expanded: list[str]
+    removed: list[str]
+    completed: dict[str, str]
+    status: dict[str, str]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(
+            _Row(
+                functools.partial(_move_then_plan, plan={"a": 1, "c": 3}),
+                args=(),
+                expanded=["p/pack@a", "p/pack@c"],
+                removed=["p/pack@b"],
+                completed={"p/plan": "ran", "p/pack@a": "cached", "p/pack@c": "cached"},
+                status=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+            ),
+            id="row-1-drops-a-key",
+        ),
+        pytest.param(
+            _Row(
+                functools.partial(_move_then_plan, plan={"a": 1, "b": 2, "c": 3, "d": 4}),
+                args=(),
+                expanded=["p/pack@a", "p/pack@b", "p/pack@c", "p/pack@d"],
+                removed=[],
+                completed={
+                    "p/plan": "ran",
+                    "p/pack@a": "cached",
+                    "p/pack@b": "cached",
+                    "p/pack@c": "cached",
+                    "p/pack@d": "ran",
+                },
+                status=dict.fromkeys(
+                    ["p/plan", "p/pack@a", "p/pack@b", "p/pack@c", "p/pack@d"], "cached"
+                ),
+            ),
+            id="row-2-adds-a-key",
+        ),
+        pytest.param(
+            _Row(
+                functools.partial(_move_then_plan, plan={"a": 10, "b": 2, "c": 3}),
+                args=(),
+                expanded=["p/pack@a", "p/pack@b", "p/pack@c"],
+                removed=[],
+                completed={
+                    "p/plan": "ran",
+                    "p/pack@a": "ran",
+                    "p/pack@b": "cached",
+                    "p/pack@c": "cached",
+                },
+                status=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@b", "p/pack@c"], "cached"),
+            ),
+            id="row-3-changes-a-file",
+        ),
+        pytest.param(
+            _Row(
+                _move_state_dir,
+                args=(),
+                expanded=["p/pack@a", "p/pack@b", "p/pack@c"],
+                removed=[],
+                completed=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@b", "p/pack@c"], "cached"),
+                status=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@b", "p/pack@c"], "cached"),
+            ),
+            id="row-4-nothing-changes",
+        ),
+        pytest.param(
+            _Row(
+                _move_then_restore_the_producer_from_the_run_cache,
+                args=(),
+                expanded=["p/pack@a", "p/pack@c"],
+                removed=["p/pack@b"],
+                completed=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+                status=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+            ),
+            id="row-5-restored-from-the-run-cache",
+        ),
+        pytest.param(
+            _Row(
+                functools.partial(_plan_without_a_move, plan={"a": 1, "c": 3}),
+                args=(),
+                expanded=["p/pack@a", "p/pack@c"],
+                removed=["p/pack@b"],
+                completed={"p/plan": "ran", "p/pack@a": "cached", "p/pack@c": "cached"},
+                status=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+            ),
+            id="row-6-no-move",
+        ),
+        pytest.param(
+            _Row(
+                functools.partial(_move_then_plan, plan={"a": 1, "c": 3}),
+                args=("--no-commit",),
+                expanded=["p/pack@a", "p/pack@c"],
+                removed=[],
+                completed={"p/plan": "ran", "p/pack@a": "cached", "p/pack@c": "cached"},
+                status=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+            ),
+            id="row-7-no-commit",
+        ),
+        pytest.param(
+            _Row(
+                functools.partial(_move_with_the_stages_then_plan, plan={"a": 1, "c": 3}),
+                args=(),
+                expanded=["p/pack@a", "p/pack@c"],
+                removed=["p/pack@b"],
+                completed={"p/plan": "ran", "p/pack@a": "cached", "p/pack@c": "cached"},
+                status=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+            ),
+            id="row-8-stages-moved-by-hand",
+        ),
+    ],
+)
+def test_a_run_after_a_state_directory_move_expands_from_the_listing_its_producer_left(
+    tmp_path: pathlib.Path, row: _Row
+) -> None:
+    """After `core.state_dir` moves the state from `.pivot` to `.state`, `p/plan`'s lock from
+    the first run stays in `.pivot/stages`. A run in which `p/plan` runs again, or is restored
+    from the run cache, writes its lock in `.state/stages`, and must expand `p/pack` from the
+    listing it left in that run, not from the old lock's: a key that left the plan is removed
+    and never runs, a new key runs, and `pivot status` then finds every stage current. The same
+    holds without a move, with the stages directory moved by hand, and under `--no-commit`,
+    which removes nothing."""
+    mapped = map_removal_project.ONE_FILE_OR_ALL.replace("CALLS", "pack(pipeline.map(planned))")
+    root, home = map_removal_project.project(tmp_path, mapped)
+    row.setup(root, home)
+
+    ran = helpers.run_pivot(root, home, "repro", "--json", *row.args)
+
+    events = [json.loads(line) for line in ran.stdout.splitlines() if line.startswith("{")]
+    expansions = [
+        event
+        for event in events
+        if event["type"] == "stages_expanded" and event["template"] == "p/pack"
+    ]
+    assert {
+        "exit": ran.returncode,
+        "expanded": [sorted(event["stages"]) for event in expansions],
+        "removed": [event["removed"] if "removed" in event else [] for event in expansions],
+        "completed": {
+            event["stage"]: event["status"] for event in events if event["type"] == "stage_complete"
+        },
+    } == {
+        "exit": 0,
+        "expanded": [row.expanded],
+        "removed": [row.removed],
+        "completed": row.completed,
+    }, ran.stdout + ran.stderr
+    assert map_removal_project.status_rows(root, home) == row.status
