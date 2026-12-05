@@ -159,9 +159,28 @@ def _report_order(events: list[StageCompleted]) -> list[StageCompleted]:
 
 
 # A stage's or a user's text prints with ``highlight=False``: Rich's default highlighter takes time
-# in the square of a run of word characters, so one long word in a reason or an output line took
-# minutes to print. Pivot's own lines keep the highlighter, and every line keeps the colours its
-# markup sets.
+# in the square of a run of word characters, so one long word in a reason or an output line would
+# take minutes to print. Pivot's own lines keep the highlighter, and every line keeps the colours
+# its markup sets.
+
+
+def _print_log_line(console: rich.console.Console, event: LogLine) -> None:
+    """Stream a stage's output line (``--show-output``), its stderr in red."""
+    stage = event["stage"]
+    line = display.escape_markup(event["line"])
+    if event["is_stderr"]:
+        console.print(f"[dim red]\\[{stage}] {line}[/dim red]", highlight=False)
+    else:
+        console.print(f"[dim]\\[{stage}] {line}[/dim]", highlight=False)
+
+
+def _print_diagnostic(console: rich.console.Console, event: EngineDiagnostic) -> None:
+    """Print an engine diagnostic, its message and its detail with any URL credential hidden."""
+    msg = display.escape_markup(display.redact_url_credentials(event["message"]))
+    console.print(f"[yellow bold]⚠ Engine diagnostic:[/yellow bold] {msg}", highlight=False)
+    if raw_detail := event["detail"]:
+        detail = display.escape_markup(display.redact_url_credentials(raw_detail))
+        console.print(f"  [dim]{detail}[/dim]", highlight=False)
 
 
 def _print_completions(
@@ -285,25 +304,6 @@ def _buffer_log_line(
         buffered.stage[line] = 1
     else:
         buffered.dropped += 1
-
-
-def _print_log_line(console: rich.console.Console, event: LogLine) -> None:
-    """Stream a stage's output line (``--show-output``), its stderr in red."""
-    stage = event["stage"]
-    line = display.escape_markup(event["line"])
-    if event["is_stderr"]:
-        console.print(f"[dim red]\\[{stage}] {line}[/dim red]", highlight=False)
-    else:
-        console.print(f"[dim]\\[{stage}] {line}[/dim]", highlight=False)
-
-
-def _print_diagnostic(console: rich.console.Console, event: EngineDiagnostic) -> None:
-    """Print an engine diagnostic, its message and its detail with any URL credential hidden."""
-    msg = display.escape_markup(display.redact_url_credentials(event["message"]))
-    console.print(f"[yellow bold]⚠ Engine diagnostic:[/yellow bold] {msg}", highlight=False)
-    if detail := event["detail"]:
-        detail = display.escape_markup(display.redact_url_credentials(detail))
-        console.print(f"  [dim]{detail}[/dim]", highlight=False)
 
 
 class StaticConsoleSink:

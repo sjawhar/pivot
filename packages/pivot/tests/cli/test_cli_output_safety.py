@@ -734,7 +734,7 @@ _LONG_ROWS = [
     ),
 ]
 
-_SHORT_ROWS = [
+_ROWS = [
     pytest.param(
         _Row(
             "cannot reach s3://key:secret@bucket/p",
@@ -802,8 +802,8 @@ _SHORT_ROWS = [
         id="url-at-line-end-then-at",
     ),
     pytest.param(_Row("", "", ()), id="empty"),
+    *_LONG_ROWS,
 ]
-_ROWS = [*_SHORT_ROWS, *_LONG_ROWS]
 
 
 def _multi_line(text: str) -> str:

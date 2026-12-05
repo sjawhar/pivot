@@ -14,7 +14,6 @@ import re
 import time
 import traceback
 from io import StringIO
-from typing import TYPE_CHECKING
 
 import pytest
 from rich.console import Console
@@ -24,15 +23,12 @@ from pivot.engine.types import (
     EngineDiagnostic,
     InstancesRemoved,
     LogLine,
+    OutputEvent,
     StageCompleted,
     StagesExpanded,
     StageStarted,
 )
-from pivot.types import StageStatus
-
-if TYPE_CHECKING:
-    from pivot.engine.types import OutputEvent
-    from pivot.types import CompletionType
+from pivot.types import CompletionType, StageStatus
 
 type _SinkType = type[sinks.StaticConsoleSink] | type[sinks.LiveConsoleSink]
 
@@ -138,7 +134,7 @@ def _helper_plain(printed: str) -> str:
 
 
 # =============================================================================
-# The Design table, one test per row
+# A stage's or a user's text: whole, in under a second, in Pivot's colours alone
 # =============================================================================
 
 
