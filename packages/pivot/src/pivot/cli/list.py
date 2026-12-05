@@ -52,7 +52,9 @@ def _templates_json(result: expansion.Expansion) -> list[TemplateJsonOutput]:
             source=types.identity_key(pipeline.get_template(name)["source"]),
             expanded=name in result["expanded"],
             instances=result["expanded"][name] if name in result["expanded"] else [],
-            reason=result["not_expanded"][name] if name in result["not_expanded"] else None,
+            reason=display.redact_url_credentials(result["not_expanded"][name])
+            if name in result["not_expanded"]
+            else None,
         )
         for name in pipeline.list_templates()
     ]
@@ -146,4 +148,4 @@ def list_cmd(ctx: click.Context, as_json: bool, show_deps: bool) -> None:
         click.echo(f"Mapped stages, not yet expanded ({len(result['not_expanded'])}):")
         for name, reason in result["not_expanded"].items():
             click.echo(f"  {name}")
-            click.echo(f"    {display.escape_control(reason)}")
+            click.echo(f"    {display.redact_url_credentials(display.escape_control(reason))}")

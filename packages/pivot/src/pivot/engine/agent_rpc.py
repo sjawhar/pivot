@@ -222,6 +222,40 @@ def _json_rpc_error(code: int, message: str, request_id: JsonRpcId) -> JsonRpcEr
     )
 
 
+def _shown_event(event: OutputEvent) -> OutputEvent:
+    """``event`` as a client polls it: each reason and error text with its URL user-info hidden
+    (``display.redact_url_credentials``), in a copy: the other sinks get the same event and keep
+    it as it is. A stage's own output line (``log_line``) is kept as the stage printed it, as the
+    console prints it."""
+    shown: OutputEvent
+    match event["type"]:
+        case "stage_completed":
+            shown = {**event, "reason": display.redact_url_credentials(event["reason"])}
+            if "display_reason" in event:
+                shown["display_reason"] = display.redact_url_credentials(event["display_reason"])
+        case "pipeline_reloaded":
+            error = event["error"]
+            shown = {
+                **event,
+                "error": None if error is None else display.redact_url_credentials(error),
+            }
+        case "engine_diagnostic":
+            shown = {
+                **event,
+                "message": display.redact_url_credentials(event["message"]),
+                "detail": display.redact_url_credentials(event["detail"]),
+            }
+        case "sink_state_changed":
+            shown = {**event, "reason": display.redact_url_credentials(event["reason"])}
+        case "stage_started" if "explanation" in event and event["explanation"] is not None:
+            explanation = event["explanation"]
+            reason = display.redact_url_credentials(explanation["reason"])
+            shown = {**event, "explanation": {**explanation, "reason": reason}}
+        case _:
+            shown = event
+    return shown
+
+
 def _validate_stages_param(raw: object) -> list[str] | None | str:
     """Validate 'stages' parameter for run command.
 
@@ -836,42 +870,10 @@ class EventBuffer:
     def handle_sync(self, event: OutputEvent) -> None:
         """Store event with version number (sync, thread-safe).
 
-        Each reason and error text of the event is stored with its URL user-info hidden
-        (``display.redact_url_credentials``), in a copy: the other sinks get the same event and
-        keep it as it is. A stage's own output line (``log_line``) is stored as the stage
-        printed it, as the console prints it.
-
         Version wraps at _MAX_VERSION to prevent overflow. Clients polling
         with a version from before wrap will receive all buffered events.
         """
-        stored: OutputEvent
-        match event["type"]:
-            case "stage_completed":
-                stored = {**event, "reason": display.redact_url_credentials(event["reason"])}
-                if "display_reason" in event:
-                    stored["display_reason"] = display.redact_url_credentials(
-                        event["display_reason"]
-                    )
-            case "pipeline_reloaded":
-                error = event["error"]
-                stored = {
-                    **event,
-                    "error": None if error is None else display.redact_url_credentials(error),
-                }
-            case "engine_diagnostic":
-                stored = {
-                    **event,
-                    "message": display.redact_url_credentials(event["message"]),
-                    "detail": display.redact_url_credentials(event["detail"]),
-                }
-            case "sink_state_changed":
-                stored = {**event, "reason": display.redact_url_credentials(event["reason"])}
-            case "stage_started" if "explanation" in event and event["explanation"] is not None:
-                explanation = event["explanation"]
-                reason = display.redact_url_credentials(explanation["reason"])
-                stored = {**event, "explanation": {**explanation, "reason": reason}}
-            case _:
-                stored = event
+        stored = _shown_event(event)
         with self._lock:
             self._version += 1
             # Wrap version to prevent overflow - clients will get all events on wrap

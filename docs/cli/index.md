@@ -43,11 +43,13 @@ All commands support:
 - **URL credentials are hidden.** Any URL Pivot prints — an import's repository URL, a remote
   cache URL, a URL in a warning, a log line or an error — shows `***` in place of its user-info:
   `https://user:token@host/repo.git` prints as `https://***@host/repo.git`. So does a URL in a
-  stage's reason or an error text in `--json` and `--jsonl` output, in the
-  [agent RPC](../architecture/agent-server.md) (`events_since` events and error replies), and in
-  `pivot history` and `pivot show`, whenever the run was recorded. The stored URL is unchanged, a
-  stored run keeps its reason as it was written, and a URL without credentials prints byte for
-  byte. An scp-like `git@host:path` is not a URL and prints as typed.
+  stage's reason or an error text in `--json` and `--jsonl` output, in the reason `pivot list`
+  and `pivot params` give a mapped stage not yet expanded, in the
+  [agent RPC](../architecture/agent-server.md) (`events_since` events, an `explain` result's
+  `reason`, and error replies), and in `pivot history` and `pivot show`, whenever the run was
+  recorded. The stored URL is unchanged, a stored run keeps its reason as it was written, and a
+  URL without credentials prints byte for byte. An scp-like `git@host:path` is not a URL and
+  prints as typed.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
   character as visible text (`\x1b`), tab and newline included, so one value stays on one line

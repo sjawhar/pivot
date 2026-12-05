@@ -54,7 +54,8 @@ def _echo_table(
         return
     lines = [f"Mapped stages, not yet expanded ({len(waiting)}):"]
     for name, why in waiting.items():
-        lines.extend((f"  {name}", f"    {display.escape_control(why)}"))
+        shown = display.redact_url_credentials(display.escape_control(why))
+        lines.extend((f"  {name}", f"    {shown}"))
     note = "\n".join(lines)
     if output_format == OutputFormat.JSON:
         click.echo(table)

@@ -780,11 +780,6 @@ _ROWS = [
 ]
 
 
-def _row_items() -> list[tuple[str, _Row]]:
-    """Each row of ``_ROWS`` with its id."""
-    return [(str(param.id), cast("_Row", param.values[0])) for param in _ROWS]
-
-
 def _multi_line(text: str) -> str:
     """``text`` as a writer that escapes control characters but keeps line breaks prints it."""
     return text.replace("\r", "\\x0d")
@@ -842,15 +837,15 @@ def _jsonl_leak_reasons(stdout: str) -> list[object]:
     records = [
         cast("dict[str, object]", _strict_loads(line)) for line in stdout.split("\n") if line
     ]
-    return _leak_reasons([r for r in records if r["type"] == "stage_complete"], "stage")
+    return _reasons([r for r in records if r["type"] == "stage_complete"], "stage", "demo/leak")
 
 
-def _leak_reasons(records: object, name_key: str) -> list[object]:
-    """The ``reason`` of each parsed JSON record in ``records`` whose ``name_key`` is demo/leak."""
+def _reasons(records: object, name_key: str, name: str) -> list[object]:
+    """The ``reason`` of each parsed JSON record in ``records`` whose ``name_key`` is ``name``."""
     return [
         record["reason"]
         for record in cast("list[dict[str, object]]", records)
-        if record.get(name_key) == "demo/leak"
+        if record.get(name_key) == name
     ]
 
 
@@ -862,44 +857,62 @@ def _dig(document: object, *path: str | int) -> object:
 
 
 class _Env(NamedTuple):
-    """The fixtures a writer's driver may use."""
+    """The fixtures a writer's driver may read. Each is set up at a driver's first read of it, so
+    a test sets up only the fixtures its drivers read."""
 
-    runner: click.testing.CliRunner
-    tmp_path: pathlib.Path
-    mocker: MockerFixture
+    request: pytest.FixtureRequest
+
+    @property
+    def runner(self) -> click.testing.CliRunner:
+        return cast("click.testing.CliRunner", self.request.getfixturevalue("runner"))
+
+    @property
+    def tmp_path(self) -> pathlib.Path:
+        return cast("pathlib.Path", self.request.getfixturevalue("tmp_path"))
+
+    @property
+    def mocker(self) -> MockerFixture:
+        return cast("MockerFixture", self.request.getfixturevalue("mocker"))
 
 
 class _Shown(NamedTuple):
-    """What one writer printed for one text."""
+    """What one writer printed for one text, and what it was given, once it wrote."""
 
-    fields: list[object]  # the parsed values that carry it, then what the writer must not change
+    printed: list[object]  # the parsed values that carry the text
+    inputs: list[object]  # what it was given and must leave unchanged: a stored run, events
     stream: str  # the text output a line is looked for in
     output: str  # everything the writer wrote, where no secret may appear
 
 
 class _Wanted(NamedTuple):
-    """What a writer prints when it shows a reason as some text."""
+    """What a writer prints when it shows a reason as some text, and what it was given."""
 
-    fields: list[object]
+    printed: list[object]
+    inputs: list[object]
     lines: list[str]
 
 
-class _Writer(NamedTuple):
-    """A writer of reason or error text: ``drive(text, env)`` hands it ``text`` and returns what
-    it printed; ``wanted(shown, text)`` is what it prints for ``text`` when it shows it as
-    ``shown``."""
+class _Writer[T](NamedTuple):
+    """A writer of reason or error text: ``drive(text, env)`` hands it ``text``, a ``T``, and
+    returns what it printed; ``wanted(shown, text)`` is what it prints for ``text`` when it shows
+    it as ``shown``."""
 
-    drive: Callable[[str, _Env], _Shown]
-    wanted: Callable[[str, str], _Wanted]
+    drive: Callable[[T, _Env], _Shown]
+    wanted: Callable[[T, T], _Wanted]
 
 
 def _shows(shown: _Shown, wanted: _Wanted) -> bool:
-    return shown.fields == wanted.fields and all(line in shown.stream for line in wanted.lines)
+    return (
+        shown.printed == wanted.printed
+        and shown.inputs == wanted.inputs
+        and all(line in shown.stream for line in wanted.lines)
+    )
 
 
 def _assert_hidden(shown: _Shown, wanted: _Wanted, secrets: tuple[str, ...]) -> None:
-    """The writer printed ``wanted``, and no secret anywhere."""
-    assert shown.fields == wanted.fields, shown.output
+    """The writer printed ``wanted``, left what it was given as it was, and printed no secret."""
+    assert shown.printed == wanted.printed, f"printed other values: {shown.output}"
+    assert shown.inputs == wanted.inputs, "changed what it was given"
     for line in wanted.lines:
         assert line in shown.stream, shown.stream
     for secret in secrets:
@@ -921,6 +934,11 @@ def _stderr_of(result: click.testing.Result) -> str:
     return result.stderr
 
 
+def _drive_without_env(drive: Callable[[str], _Shown], text: str, _env: _Env) -> _Shown:
+    """``drive``, a driver that reads no fixture, called as ``_WRITERS`` calls a driver."""
+    return drive(text)
+
+
 # --- A target the before_run hook refuses ------------------------------------
 
 
@@ -935,11 +953,17 @@ def _drive_refusal(argv: list[str], text: str, env: _Env) -> _Shown:
         (cwd / "pipeline.py").write_text(_LEAK_PIPELINE.replace("BODY", 'return "ok"'))
         with hooks.installed(hooks.Hooks(before_run=functools.partial(_helper_refuse_leak, text))):
             result = _invoke(env, argv, 1)
-    return _Shown([_jsonl_leak_reasons(result.stdout)], result.stderr, result.output)
+    return _Shown(
+        printed=[_jsonl_leak_reasons(result.stdout)],
+        inputs=[],
+        stream=result.stderr,
+        output=result.output,
+    )
 
 
 def _want_refusal(shown: str, text: str) -> _Wanted:
-    return _Wanted([[shown]], [f"demo/leak: refused: {_one_line(shown)}\n"])
+    line = f"demo/leak: refused: {_one_line(shown)}\n"
+    return _Wanted(printed=[[shown]], inputs=[], lines=[line])
 
 
 # --- The JSONL stream of a reload ----------------------------------------------
@@ -958,16 +982,20 @@ def _helper_reload_event(error: str | None) -> engine_types.PipelineReloaded:
     )
 
 
-def _drive_jsonl_reload(text: str | None, env: _Env) -> _Shown:
-    """Hand ``JsonlSink`` a reload whose error is ``text``: the records it writes, then the event."""
+def _drive_jsonl_reload(text: str | None) -> _Shown:
+    """Hand ``JsonlSink`` a reload whose error is ``text``: the records it writes."""
     event = _helper_reload_event(text)
     records = list[dict[str, object]]()
     anyio.run(_run_common.JsonlSink(callback=records.append).handle, event)
-    return _Shown([records, event], "", repr(records))
+    return _Shown(printed=[records], inputs=[event], stream="", output=repr(records))
 
 
 def _want_jsonl_reload(shown: str | None, text: str | None) -> _Wanted:
-    return _Wanted([[dict(_helper_reload_event(shown))], _helper_reload_event(text)], [])
+    return _Wanted(
+        printed=[[dict(_helper_reload_event(shown))]],
+        inputs=[_helper_reload_event(text)],
+        lines=[],
+    )
 
 
 # --- The agent RPC ---------------------------------------------------------------
@@ -1039,7 +1067,7 @@ async def _helper_reply(
 def _drive_rpc(handler: agent_rpc.AgentRpcHandler, request: dict[str, object], env: _Env) -> _Shown:
     """Hand ``request`` to ``handler`` as the socket does; its reply as a client decodes it."""
     wire = anyio.run(_helper_reply, handler, request, env.tmp_path / "agent.sock")
-    return _Shown([_strict_loads(wire)], "", wire)
+    return _Shown(printed=[_strict_loads(wire)], inputs=[], stream="", output=wire)
 
 
 def _helper_error_reply(code: int, message: str) -> dict[str, object]:
@@ -1170,9 +1198,8 @@ def _helper_events_reply(wire: list[dict[str, object]]) -> dict[str, object]:
 
 
 def _drive_rpc_events(events: list[engine_types.OutputEvent], env: _Env) -> _Shown:
-    """Buffer ``events`` and read them back as a client polls: the reply, then the events given.
-    A stage's own output line is sent as the stage printed it, as on the console, so no secret is
-    looked for in it."""
+    """Buffer ``events`` and read them back as a client polls. A stage's own output line is sent
+    as the stage printed it, as on the console, so no secret is looked for in it."""
     buffer = agent_rpc.EventBuffer()
     for event in events:
         buffer.handle_sync(event)
@@ -1184,45 +1211,28 @@ def _drive_rpc_events(events: list[engine_types.OutputEvent], env: _Env) -> _Sho
         "id": 1,
     }
     reply = _drive_rpc(handler, request, env)
-    polled = cast("list[dict[str, dict[str, object]]]", _dig(reply.fields[0], "result", "events"))
+    polled = cast("list[dict[str, dict[str, object]]]", _dig(reply.printed[0], "result", "events"))
     reasons = [item for item in polled if item["event"]["type"] != "log_line"]
-    return reply._replace(fields=[*reply.fields, events], output=repr(reasons))
+    return reply._replace(inputs=[events], output=repr(reasons))
 
 
-def _drive_rpc_events_of(text: str, env: _Env) -> _Shown:
-    return _drive_rpc_events(_helper_rpc_events(text), env)
+def _drive_rpc_events_of(text: str | None, env: _Env) -> _Shown:
+    """``_drive_rpc_events`` of an event of each kind that holds ``text``; with no text, of events
+    that leave out each optional reason, error and explanation."""
+    events = _helper_absent_rpc_events() if text is None else _helper_rpc_events(text)
+    return _drive_rpc_events(events, env)
 
 
-def _want_rpc_events(shown: str, text: str) -> _Wanted:
-    return _Wanted(
-        [_helper_events_reply(_helper_rpc_wire(shown, text)), _helper_rpc_events(text)], []
-    )
+def _want_rpc_events(shown: str | None, text: str | None) -> _Wanted:
+    if shown is None or text is None:
+        wire, events = _helper_absent_rpc_wire(), _helper_absent_rpc_events()
+    else:
+        wire, events = _helper_rpc_wire(shown, text), _helper_rpc_events(text)
+    return _Wanted(printed=[_helper_events_reply(wire)], inputs=[events], lines=[])
 
 
-class _RpcEventsCase(NamedTuple):
-    """Events to buffer, how a client reads them back, and what no reply may hold."""
-
-    events: Callable[[], list[engine_types.OutputEvent]]
-    wire: Callable[[], list[dict[str, object]]]
-    secrets: tuple[str, ...]
-
-
-_RPC_EVENTS_CASES = [
-    *(
-        pytest.param(
-            _RpcEventsCase(
-                functools.partial(_helper_rpc_events, row.text),
-                functools.partial(_helper_rpc_wire, row.expected, row.text),
-                row.secrets,
-            ),
-            id=ident,
-        )
-        for ident, row in _row_items()
-    ),
-    pytest.param(
-        _RpcEventsCase(_helper_absent_rpc_events, _helper_absent_rpc_wire, ()), id="absent"
-    ),
-]
+# The events a client polls, of a text or of no text at all (``_Absent``)
+_RPC_EVENTS: _Writer[str | None] = _Writer(_drive_rpc_events_of, _want_rpc_events)
 
 
 def _drive_rpc_pipeline_invalid(text: str, env: _Env) -> _Shown:
@@ -1234,9 +1244,8 @@ def _drive_rpc_pipeline_invalid(text: str, env: _Env) -> _Shown:
 
 
 def _want_rpc_pipeline_invalid(shown: str, text: str) -> _Wanted:
-    return _Wanted(
-        [_helper_error_reply(-32003, f"Pipeline invalid - waiting for fix: {shown}")], []
-    )
+    reply = _helper_error_reply(-32003, f"Pipeline invalid - waiting for fix: {shown}")
+    return _Wanted(printed=[reply], inputs=[], lines=[])
 
 
 def _drive_rpc_pivot_error(text: str, env: _Env) -> _Shown:
@@ -1251,7 +1260,7 @@ def _drive_rpc_pivot_error(text: str, env: _Env) -> _Shown:
 
 
 def _want_rpc_pivot_error(shown: str, text: str) -> _Wanted:
-    return _Wanted([_helper_error_reply(-32603, shown)], [])
+    return _Wanted(printed=[_helper_error_reply(-32603, shown)], inputs=[], lines=[])
 
 
 def _drive_rpc_unknown_stage(text: str, env: _Env) -> _Shown:
@@ -1268,7 +1277,8 @@ def _drive_rpc_unknown_stage(text: str, env: _Env) -> _Shown:
 
 
 def _want_rpc_unknown_stage(shown: str, text: str) -> _Wanted:
-    return _Wanted([_helper_error_reply(-32602, f"Invalid params: Unknown stage: {shown}")], [])
+    reply = _helper_error_reply(-32602, f"Invalid params: Unknown stage: {shown}")
+    return _Wanted(printed=[reply], inputs=[], lines=[])
 
 
 def _drive_rpc_explain(text: str, env: _Env) -> _Shown:
@@ -1287,7 +1297,8 @@ def _drive_rpc_explain(text: str, env: _Env) -> _Shown:
 def _want_rpc_explain(shown: str, text: str) -> _Wanted:
     reason = f"Not yet expanded: 'p/_helper_cut' failed in the latest run: {shown}"
     explanation = dict(_helper_explanation("p/_helper_cut", reason))
-    return _Wanted([{"jsonrpc": "2.0", "result": explanation, "id": 1}], [])
+    reply = {"jsonrpc": "2.0", "result": explanation, "id": 1}
+    return _Wanted(printed=[reply], inputs=[], lines=[])
 
 
 # --- A run record ------------------------------------------------------------------
@@ -1325,38 +1336,43 @@ def _drive_run_record(
 def _drive_history_json(text: str, env: _Env) -> _Shown:
     result, stored = _drive_run_record(["history", "--json"], text, env)
     reason = _dig(_strict_loads(result.stdout), 0, "stages", "demo/leak", "reason")
-    return _Shown([reason, stored], result.stdout, result.output)
+    return _Shown(printed=[reason], inputs=[stored], stream=result.stdout, output=result.output)
 
 
 def _drive_show_json(text: str, env: _Env) -> _Shown:
     result, stored = _drive_run_record(["show", "--json"], text, env)
     reason = _dig(_strict_loads(result.stdout), "stages", "demo/leak", "reason")
-    return _Shown([reason, stored], result.stdout, result.output)
+    return _Shown(printed=[reason], inputs=[stored], stream=result.stdout, output=result.output)
 
 
 def _want_record_json(shown: str, text: str) -> _Wanted:
-    return _Wanted([shown, _helper_run_manifest(text)], [])
+    return _Wanted(printed=[shown], inputs=[_helper_run_manifest(text)], lines=[])
 
 
 def _drive_show_text(text: str, env: _Env) -> _Shown:
     result, stored = _drive_run_record(["show"], text, env)
-    return _Shown([stored], result.stdout, result.output)
+    return _Shown(printed=[], inputs=[stored], stream=result.stdout, output=result.output)
 
 
 def _want_show_text(shown: str, text: str) -> _Wanted:
     line = f"  \u2717 {'demo/leak':<24} {'failed':<8} {'1.5s':>8}  {_one_line(shown)}\n"
-    return _Wanted([_helper_run_manifest(text)], [line])
+    return _Wanted(printed=[], inputs=[_helper_run_manifest(text)], lines=[line])
 
 
 # --- A stage's explanation -------------------------------------------------------
 
 
+def _fail_explanations(mocker: MockerFixture, text: str) -> None:
+    """Make explaining any stage raise ``RuntimeError(text)``."""
+    mocker.patch.object(
+        explain, "get_stage_explanation", autospec=True, side_effect=RuntimeError(text)
+    )
+
+
 def _drive_explained(argv: list[str], exit_code: int, text: str, env: _Env) -> click.testing.Result:
     """Run ``argv`` in a project whose one stage, demo/leak, cannot be explained: explaining it
     raises ``RuntimeError(text)``. No stage runs."""
-    env.mocker.patch.object(
-        explain, "get_stage_explanation", autospec=True, side_effect=RuntimeError(text)
-    )
+    _fail_explanations(env.mocker, text)
     with isolated_pivot_dir(env.runner, env.tmp_path) as cwd:
         (cwd / "pipeline.py").write_text(_LEAK_PIPELINE.replace("BODY", 'return "ok"'))
         return _invoke(env, argv, exit_code)
@@ -1366,21 +1382,26 @@ def _drive_explained_stages(argv: list[str], exit_code: int, text: str, env: _En
     """The reason of demo/leak in the ``stages`` list of the JSON document ``argv`` prints."""
     result = _drive_explained(argv, exit_code, text, env)
     stages = _dig(_strict_loads(result.stdout), "stages")
-    return _Shown([_leak_reasons(stages, "name")], result.stdout, result.output)
+    return _Shown(
+        printed=[_reasons(stages, "name", "demo/leak")],
+        inputs=[],
+        stream=result.stdout,
+        output=result.output,
+    )
 
 
 def _want_explained_stages(shown: str, text: str) -> _Wanted:
-    return _Wanted([[_explanation_error(shown)]], [])
+    return _Wanted(printed=[[_explanation_error(shown)]], inputs=[], lines=[])
 
 
 def _drive_dry_run_json(text: str, env: _Env) -> _Shown:
     result = _drive_explained(["repro", "--dry-run", "--json"], 0, text, env)
     reason = _dig(_strict_loads(result.stdout), "stages", "demo/leak", "reason")
-    return _Shown([reason], result.stdout, result.output)
+    return _Shown(printed=[reason], inputs=[], stream=result.stdout, output=result.output)
 
 
 def _want_dry_run_json(shown: str, text: str) -> _Wanted:
-    return _Wanted([_explanation_error(shown)], [])
+    return _Wanted(printed=[_explanation_error(shown)], inputs=[], lines=[])
 
 
 def _drive_explained_text(
@@ -1391,36 +1412,150 @@ def _drive_explained_text(
     env: _Env,
 ) -> _Shown:
     result = _drive_explained(argv, exit_code, text, env)
-    return _Shown([], stream_of(result), result.output)
+    return _Shown(printed=[], inputs=[], stream=stream_of(result), output=result.output)
 
 
 def _want_status_text(shown: str, text: str) -> _Wanted:
-    return _Wanted([], [f"  \u26a0 {'demo/leak':<20} {_multi_line(_explanation_error(shown))}\n"])
+    line = f"  \u26a0 {'demo/leak':<20} {_multi_line(_explanation_error(shown))}\n"
+    return _Wanted(printed=[], inputs=[], lines=[line])
 
 
 def _want_explain_text(shown: str, text: str) -> _Wanted:
-    return _Wanted([], [f"  Reason: {_multi_line(_explanation_error(shown))}\n"])
+    line = f"  Reason: {_multi_line(_explanation_error(shown))}\n"
+    return _Wanted(printed=[], inputs=[], lines=[line])
 
 
 def _want_dry_run_text(shown: str, text: str) -> _Wanted:
-    return _Wanted([], [f"  demo/leak: would run ({_multi_line(_explanation_error(shown))})\n"])
+    line = f"  demo/leak: would run ({_multi_line(_explanation_error(shown))})\n"
+    return _Wanted(printed=[], inputs=[], lines=[line])
 
 
 def _want_verify_text(shown: str, text: str) -> _Wanted:
-    return _Wanted([], [f"      {_multi_line(_explanation_error(shown))}\n"])
+    line = f"      {_multi_line(_explanation_error(shown))}\n"
+    return _Wanted(printed=[], inputs=[], lines=[line])
 
 
-def _drive_explain_row(text: str, env: _Env) -> _Shown:
+def _drive_explain_row(text: str) -> _Shown:
     """The ``--explain`` row of a mapped stage not yet expanded, whose reason is ``text``."""
     stream = io.StringIO()
     console.Console(stream=stream, color=False).explain_row(
         console.ExplainRow(status_cli.NOT_EXPANDED_ROW, "demo/cut", text)
     )
-    return _Shown([], stream.getvalue(), stream.getvalue())
+    return _Shown(printed=[], inputs=[], stream=stream.getvalue(), output=stream.getvalue())
 
 
 def _want_explain_row(shown: str, text: str) -> _Wanted:
-    return _Wanted([], [f"  Reason: {_multi_line(shown)}\n"])
+    return _Wanted(printed=[], inputs=[], lines=[f"  Reason: {_multi_line(shown)}\n"])
+
+
+# --- A mapped stage not yet expanded ---------------------------------------------
+
+
+# demo/cut is mapped over the files of demo/plan's directory output; its instances take
+# parameters, so `pivot params` names it while it is not expanded
+_MAPPED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, StageParams, directory, loaders, stage
+
+
+class CutParams(StageParams):
+    factor: int = 2
+
+
+@stage
+def plan(
+    raw: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in raw.items()}
+
+
+@stage
+def cut(entry: dict[str, int], params: CutParams) -> dict[str, int]:
+    return {"cut": entry["value"] * params.factor}
+
+
+with Pipeline("demo") as pipeline:
+    cut(pipeline.map(plan(pipeline.input("plan.yaml", t=dict[str, int]))), params=CutParams())
+"""
+
+
+def _not_expanded_reason(message: str) -> str:
+    """What demo/cut waits for while explaining demo/plan raises ``RuntimeError(message)``."""
+    return f"waits for 'demo/plan': {_explanation_error(message)}"
+
+
+def _not_expanded_row(message: str) -> str:
+    """The reason of demo/cut's row among the stages of a status or a dry run."""
+    return f"Not yet expanded: {_not_expanded_reason(message)}"
+
+
+def _drive_mapped(argv: list[str], text: str, env: _Env) -> click.testing.Result:
+    """Run ``argv`` in a project of ``_MAPPED_PIPELINE`` whose producer, demo/plan, cannot be
+    explained: explaining it raises ``RuntimeError(text)``, so demo/cut is not expanded and
+    waits for it. No stage runs."""
+    _fail_explanations(env.mocker, text)
+    with isolated_pivot_dir(env.runner, env.tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_MAPPED_PIPELINE)
+        (cwd / "data" / "raw").mkdir(parents=True)
+        (cwd / "data" / "raw" / "plan.yaml").write_text("a: 1\n")
+        return _invoke(env, argv, 0)
+
+
+def _drive_not_expanded_rows(text: str, env: _Env) -> _Shown:
+    """Each stage ``status --explain --json`` lists as not expanded, with its reason."""
+    result = _drive_mapped(["status", "--explain", "--json"], text, env)
+    stages = cast("list[dict[str, object]]", _dig(_strict_loads(result.stdout), "stages"))
+    rows = {row["name"]: row["reason"] for row in stages if row["status"] == "not_expanded"}
+    return _Shown(printed=[rows], inputs=[], stream=result.stdout, output=result.output)
+
+
+def _want_not_expanded_rows(shown: str, text: str) -> _Wanted:
+    return _Wanted(printed=[{"demo/cut": _not_expanded_row(shown)}], inputs=[], lines=[])
+
+
+def _drive_row_dry_run_json(text: str, env: _Env) -> _Shown:
+    result = _drive_mapped(["repro", "--dry-run", "--json"], text, env)
+    reason = _dig(_strict_loads(result.stdout), "stages", "demo/cut", "reason")
+    return _Shown(printed=[reason], inputs=[], stream=result.stdout, output=result.output)
+
+
+def _want_row_dry_run_json(shown: str, text: str) -> _Wanted:
+    return _Wanted(printed=[_not_expanded_row(shown)], inputs=[], lines=[])
+
+
+def _drive_list_json(text: str, env: _Env) -> _Shown:
+    result = _drive_mapped(["list", "--json"], text, env)
+    templates = _dig(_strict_loads(result.stdout), "templates")
+    return _Shown(
+        printed=[_reasons(templates, "name", "demo/cut")],
+        inputs=[],
+        stream=result.stdout,
+        output=result.output,
+    )
+
+
+def _want_list_json(shown: str, text: str) -> _Wanted:
+    return _Wanted(printed=[[_not_expanded_reason(shown)]], inputs=[], lines=[])
+
+
+def _drive_mapped_text(
+    argv: list[str], stream_of: Callable[[click.testing.Result], str], text: str, env: _Env
+) -> _Shown:
+    result = _drive_mapped(argv, text, env)
+    return _Shown(printed=[], inputs=[], stream=stream_of(result), output=result.output)
+
+
+def _want_row_dry_run_text(shown: str, text: str) -> _Wanted:
+    line = f"  demo/cut: would expand ({_multi_line(_not_expanded_row(shown))})\n"
+    return _Wanted(printed=[], inputs=[], lines=[line])
+
+
+def _want_not_expanded_note(shown: str, text: str) -> _Wanted:
+    """demo/cut and what it waits for, as `pivot list` and `pivot params` name the mapped stages
+    not yet expanded."""
+    note = f"  demo/cut\n    {_one_line(_not_expanded_reason(shown))}\n"
+    return _Wanted(printed=[], inputs=[], lines=[note])
 
 
 _WRITERS = {
@@ -1430,8 +1565,10 @@ _WRITERS = {
     "refusal-run": _Writer(
         functools.partial(_drive_refusal, ["run", "demo/leak", "--jsonl"]), _want_refusal
     ),
-    "jsonl-reload": _Writer(_drive_jsonl_reload, _want_jsonl_reload),
-    "rpc-events": _Writer(_drive_rpc_events_of, _want_rpc_events),
+    "jsonl-reload": _Writer(
+        functools.partial(_drive_without_env, _drive_jsonl_reload), _want_jsonl_reload
+    ),
+    "rpc-events": _RPC_EVENTS,
     "rpc-pipeline-invalid": _Writer(_drive_rpc_pipeline_invalid, _want_rpc_pipeline_invalid),
     "rpc-pivot-error": _Writer(_drive_rpc_pivot_error, _want_rpc_pivot_error),
     "rpc-value-error": _Writer(_drive_rpc_unknown_stage, _want_rpc_unknown_stage),
@@ -1467,7 +1604,36 @@ _WRITERS = {
     "verify-text": _Writer(
         functools.partial(_drive_explained_text, ["verify"], 1, _stdout_of), _want_verify_text
     ),
-    "explain-row": _Writer(_drive_explain_row, _want_explain_row),
+    "explain-row": _Writer(
+        functools.partial(_drive_without_env, _drive_explain_row), _want_explain_row
+    ),
+    "row-status-explain-json": _Writer(_drive_not_expanded_rows, _want_not_expanded_rows),
+    "row-dry-run-json": _Writer(_drive_row_dry_run_json, _want_row_dry_run_json),
+    "row-dry-run-text": _Writer(
+        functools.partial(_drive_mapped_text, ["repro", "--dry-run"], _stdout_of),
+        _want_row_dry_run_text,
+    ),
+    "list-json": _Writer(_drive_list_json, _want_list_json),
+    "list-text": _Writer(
+        functools.partial(_drive_mapped_text, ["list"], _stdout_of), _want_not_expanded_note
+    ),
+    "params-show-text": _Writer(
+        functools.partial(_drive_mapped_text, ["params", "show"], _stdout_of),
+        _want_not_expanded_note,
+    ),
+    # Beside `--json`, `pivot params` writes its note on stderr
+    "params-show-json-note": _Writer(
+        functools.partial(_drive_mapped_text, ["params", "show", "--json"], _stderr_of),
+        _want_not_expanded_note,
+    ),
+    "params-diff-text": _Writer(
+        functools.partial(_drive_mapped_text, ["params", "diff"], _stdout_of),
+        _want_not_expanded_note,
+    ),
+    "params-diff-json-note": _Writer(
+        functools.partial(_drive_mapped_text, ["params", "diff", "--json"], _stderr_of),
+        _want_not_expanded_note,
+    ),
 }
 
 
@@ -1515,48 +1681,34 @@ def test_jsonl_stage_reason_hides_url_credentials(
 @pytest.mark.parametrize("writer", _writer_params("refusal-repro", "refusal-run"))
 @pytest.mark.parametrize("row", _ROWS)
 def test_hook_refusal_hides_url_credentials(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    mocker: MockerFixture,
-    row: _Row,
-    writer: _Writer,
+    request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
 ) -> None:
     """The reason a ``before_run`` hook refuses a target for reads, in the JSONL stream and on
     stderr, with each URL user-info hidden."""
-    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+    shown = writer.drive(row.text, _Env(request))
 
     _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
 
 
 @pytest.mark.parametrize("row", [*_ROWS, pytest.param(_Absent(), id="absent")])
-def test_jsonl_reload_error_hides_url_credentials(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    mocker: MockerFixture,
-    row: _Row | _Absent,
-) -> None:
+def test_jsonl_reload_error_hides_url_credentials(row: _Row | _Absent) -> None:
     """A reload's error reads, in the JSONL stream, with each URL user-info hidden; every other
     field, a null error and the event the sink was given stay as they are."""
-    shown = _drive_jsonl_reload(row.text, _Env(runner, tmp_path, mocker))
+    shown = _drive_jsonl_reload(row.text)
 
     _assert_hidden(shown, _want_jsonl_reload(row.expected, row.text), row.secrets)
 
 
-@pytest.mark.parametrize("case", _RPC_EVENTS_CASES)
+@pytest.mark.parametrize("row", [*_ROWS, pytest.param(_Absent(), id="absent")])
 def test_rpc_events_hide_url_credentials(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    mocker: MockerFixture,
-    case: _RpcEventsCase,
+    request: pytest.FixtureRequest, row: _Row | _Absent
 ) -> None:
     """Every reason and error text of an event a client polls reads with each URL user-info
     hidden; a stage's own output line, every other field, an absent or null value and the events
     the buffer was given stay as they are."""
-    shown = _drive_rpc_events(case.events(), _Env(runner, tmp_path, mocker))
+    shown = _RPC_EVENTS.drive(row.text, _Env(request))
 
-    _assert_hidden(
-        shown, _Wanted([_helper_events_reply(case.wire()), case.events()], []), case.secrets
-    )
+    _assert_hidden(shown, _RPC_EVENTS.wanted(row.expected, row.text), row.secrets)
 
 
 @pytest.mark.parametrize(
@@ -1564,14 +1716,10 @@ def test_rpc_events_hide_url_credentials(
 )
 @pytest.mark.parametrize("row", _ROWS)
 def test_rpc_error_reply_hides_url_credentials(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    mocker: MockerFixture,
-    row: _Row,
-    writer: _Writer,
+    request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
 ) -> None:
     """The message of an RPC error reply reads with each URL user-info hidden."""
-    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+    shown = writer.drive(row.text, _Env(request))
 
     _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
 
@@ -1579,15 +1727,11 @@ def test_rpc_error_reply_hides_url_credentials(
 @pytest.mark.parametrize("writer", _writer_params("rpc-explain-reason"))
 @pytest.mark.parametrize("row", _ROWS)
 def test_rpc_explain_reason_hides_url_credentials(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    mocker: MockerFixture,
-    row: _Row,
-    writer: _Writer,
+    request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
 ) -> None:
     """An RPC explanation of a mapped stage the latest run failed reads with each URL user-info
     in the failure hidden."""
-    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+    shown = writer.drive(row.text, _Env(request))
 
     _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
 
@@ -1595,15 +1739,11 @@ def test_rpc_explain_reason_hides_url_credentials(
 @pytest.mark.parametrize("writer", _writer_params("history-json", "show-json", "show-text"))
 @pytest.mark.parametrize("row", _ROWS)
 def test_run_record_reason_hides_url_credentials(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    mocker: MockerFixture,
-    row: _Row,
-    writer: _Writer,
+    request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
 ) -> None:
     """A stored run's stage reason reads, in `history` and `show`, with each URL user-info
     hidden; the stored run keeps the reason as it was written."""
-    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+    shown = writer.drive(row.text, _Env(request))
 
     _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
 
@@ -1620,19 +1760,40 @@ def test_run_record_reason_hides_url_credentials(
         "verify-json",
         "verify-text",
         "explain-row",
+        "row-status-explain-json",
+        "row-dry-run-json",
+        "row-dry-run-text",
     ),
 )
 @pytest.mark.parametrize("row", _ROWS)
 def test_explanation_reason_hides_url_credentials(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    mocker: MockerFixture,
-    row: _Row,
-    writer: _Writer,
+    request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
 ) -> None:
     """The reason a stage's explanation gives reads, in every view of it, with each URL user-info
-    hidden."""
-    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+    hidden: a mapped stage not yet expanded gives its producer's in its own."""
+    shown = writer.drive(row.text, _Env(request))
+
+    _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
+
+
+@pytest.mark.parametrize(
+    "writer",
+    _writer_params(
+        "list-json",
+        "list-text",
+        "params-show-text",
+        "params-show-json-note",
+        "params-diff-text",
+        "params-diff-json-note",
+    ),
+)
+@pytest.mark.parametrize("row", _ROWS)
+def test_not_expanded_reason_hides_url_credentials(
+    request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
+) -> None:
+    """What a mapped stage not yet expanded waits for reads, in `pivot list` and in the note of
+    `pivot params`, with each URL user-info hidden."""
+    shown = writer.drive(row.text, _Env(request))
 
     _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
 
@@ -1640,15 +1801,11 @@ def test_explanation_reason_hides_url_credentials(
 @pytest.mark.parametrize("writer", _writer_params(*_WRITERS))
 @pytest.mark.parametrize("row", _ROWS)
 def test_reason_without_url_credentials_is_unchanged(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    mocker: MockerFixture,
-    row: _Row,
-    writer: _Writer,
+    request: pytest.FixtureRequest, row: _Row, writer: _Writer[str]
 ) -> None:
     """Each writer prints a reason either as it printed it before or with only its URL user-info
     hidden: a reason without user-info reads byte for byte as before."""
-    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+    shown = writer.drive(row.text, _Env(request))
 
     unchanged = writer.wanted(row.text, row.text)
     hidden = writer.wanted(row.expected, row.text)
