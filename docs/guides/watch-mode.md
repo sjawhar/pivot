@@ -110,6 +110,7 @@ The default is 300ms, configurable via `pivot config set watch.debounce <ms>`.
 | `pivot repro --watch` | Plain text — stage status printed to terminal |
 | `pivot repro --watch --tui` | Interactive TUI with panels and keyboard navigation |
 | `pivot repro --watch --jsonl` | JSONL stream — one JSON object per event (for tooling) |
+| `pivot repro --watch --serve --jsonl` | The same JSONL stream as `--watch --jsonl`, with the [RPC socket](#serve-mode) |
 | `pivot repro --watch --show-output` | Plain text with stage stdout/stderr streamed live |
 
 ## Serve Mode
