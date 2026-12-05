@@ -10,6 +10,7 @@ from pivot import cli, git
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
     import click.testing
     from pytest_mock import MockerFixture
@@ -195,6 +196,30 @@ def test_metrics_diff_no_metrics(
     result = runner.invoke(cli.cli, ["metrics", "diff"])
     assert result.exit_code == 0
     assert "No metrics found" in result.output
+
+
+@pytest.mark.parametrize(
+    ("options", "read_stdout", "expected"),
+    [
+        pytest.param(("--json",), json.loads, [], id="json"),
+        pytest.param((), str, "No metrics found in registered stages.\n", id="plain"),
+        pytest.param(("--md",), str, "No metrics found in registered stages.\n", id="md"),
+    ],
+)
+@pytest.mark.usefixtures("mock_discovery")
+def test_metrics_diff_json_with_no_metrics_writes_an_empty_list(
+    runner: click.testing.CliRunner,
+    options: tuple[str, ...],
+    read_stdout: Callable[[str], object],
+    expected: object,
+) -> None:
+    """With no Metric output to compare, `metrics diff --json` writes the empty list of changes
+    it writes when none changed, so stdout holds one JSON document. The plain and --md forms say
+    no metrics were found."""
+    result = runner.invoke(cli.cli, ["metrics", "diff", *options])
+
+    assert result.exit_code == 0, result.output
+    assert read_stdout(result.stdout) == expected, result.stdout
 
 
 def test_metrics_diff_explicit_file_no_stages(

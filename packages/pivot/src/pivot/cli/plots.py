@@ -96,6 +96,9 @@ def plots_diff(targets: tuple[str, ...], json_output: bool, md: bool, no_path: b
     """
     proj_root = project.get_project_root()
     _run_common.ensure_stages_registered()
+    output_format: OutputFormat | None = (
+        OutputFormat.JSON if json_output else (OutputFormat.MD if md else None)
+    )
 
     paths = cli_targets.resolve_and_validate(targets, proj_root, ArtifactTag.PLOT)
     if paths is not None:
@@ -105,15 +108,15 @@ def plots_diff(targets: tuple[str, ...], json_output: bool, md: bool, no_path: b
     else:
         old_hashes = plots_mod.get_plot_hashes_from_head()
         if not old_hashes:
-            click.echo("No plots found in registered stages.")
+            # With --json, stdout stays the list of changes: [] here, as when no plot changed
+            if output_format == OutputFormat.JSON:
+                click.echo(plots_mod.format_diff_table([], output_format, show_path=not no_path))
+            else:
+                click.echo("No plots found in registered stages.")
             return
         paths = set(old_hashes.keys())
 
     new_hashes = plots_mod.get_plot_hashes_from_workspace(list(paths), plots_mod.plot_state_dirs())
     diffs = plots_mod.diff_plots(old_hashes, new_hashes)
-
-    output_format: OutputFormat | None = (
-        OutputFormat.JSON if json_output else (OutputFormat.MD if md else None)
-    )
     result = plots_mod.format_diff_table(diffs, output_format, show_path=not no_path)
     click.echo(result)
