@@ -86,30 +86,41 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   by name, and the pool's child imports it from its file. A pool's child unpickles a
   copy through `core._load_by_value`, which installs the override there too, so a pool the child
   starts sends its copies by value as well.
-  - Each process keeps one namespace per module version (`core._MODULE_NAMESPACES`, process state
-    by nature, as `sys.modules` is), and a function sent by value whose module has a version loads
-    into it (`core._make_function_in_namespace`), adding only the globals it lacks
-    (`core._set_function_state`), so a pool's initializer and per-child state in module globals
-    work as in a plain `multiprocessing` program. The version is the one whose namespace in
-    `core._MODULE_NAMESPACES` the function reads, found by identity, so a child sends on the
-    version it got, else the worker's coordinator record of the module
-    (`loaded_source.coordinator_record`); with neither, cloudpickle's own reduce gives each load a
-    new namespace. Class attributes stay a snapshot: each load sets the sender's again, so a class
+  - Each process keeps one module per module version (`core._MODULES`, process state by nature,
+    as `sys.modules` is). A function sent by value whose module has a version loads into that
+    module's dictionary (`core._make_function_in_namespace`), adding only the globals it lacks
+    (`core._set_function_state`), and a module sent by value that has one loads as that module
+    (`core._reduce_module`), adding only the names it lacks, so a pool's initializer and per-child
+    state in module globals, `helpers.MODEL = m` included, work as in a plain `multiprocessing`
+    program. The version is the one whose module's dictionary is the function's globals or the
+    module's own, found by identity, so a child sends on the version it got, else the worker's
+    coordinator record of the module (`loaded_source.coordinator_record`). With neither, and for
+    code of a module the process imported by name (its globals are `sys.modules[name].__dict__`,
+    and its file can be newer than the record), cloudpickle's own reduce gives each load a new
+    namespace. Class attributes stay a snapshot: each load sets the sender's again, so a class
     attribute a task changes in a child is reset by the next load.
   - The override also sends with that pickler each object whose exact type is in
     `core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of cloudpickle's own dispatch table that
-    plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). Under loky's
-    start method a stage's default-context `Queue`, `SimpleQueue` and `Process` pickled with
-    loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`. A `typing.TypeVar`
-    that no module holds by its name, such as a worker's copy, still fails to pickle.
+    plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). A text file
+    open for reading only arrives as an `io.StringIO` of its text at the same position, a
+    `memoryview` as `bytes`, and a `weakref.WeakSet` with only the members the same pickle
+    carries; a text file whose mode holds `+` raises `TypeError`, since a child's writes would go
+    to that copy. A `typing.TypeVar` that no module holds by its name, such as a worker's copy,
+    goes by value as a class does (`core._sent_by_value`). Under loky's start method a stage's
+    default-context `Queue`, `SimpleQueue` and `Process` pickled with loky's cloudpickle-based
+    pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`
     fails on a cloudpickle release that adds a type to that table.
   - The namespaces read cloudpickle internals: the reduce value its private
     `Pickler._dynamic_function_reduce` gives a function (`core._FunctionReduce`), which
-    `core._JobPickler` overrides and refuses with a `PicklingError` in any other form, and its
-    private `_make_function` and `_function_setstate`, which `core.py` reads at import with the
-    same refusal as the class tracker.
-    `test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads` fails on a
+    `core._JobPickler` overrides and, for a function that has a version, refuses with a
+    `PicklingError` in any other form; its private `_make_function` and `_function_setstate`; and
+    the reduce value its private `_module_reduce` gives a module it sends by value
+    (`core._ModuleReduce`, naming `dynamic_subimport`), any other form of which keeps
+    cloudpickle's reduce. `core.py` reads `_make_function`, `_function_setstate`, `_module_reduce`
+    and `dynamic_subimport` at import with the same refusal as the class tracker.
+    `test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads` and
+    `test_cloudpickle_reduces_a_module_it_sends_by_value_in_the_form_pivot_reads` fail on a
     release that changes them.
 
   Everything else pickles as the standard library pickles it, byte for byte. loky's own traffic

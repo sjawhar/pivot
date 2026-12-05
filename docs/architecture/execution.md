@@ -121,11 +121,11 @@ event, so logs cannot cross run boundaries. A manager that cannot be reached whe
 
 ### Module globals in a stage's pool
 
-Each process keeps one namespace per version of a module's code, and a function sent by value
-loads into its version's namespace (`core._make_function_in_namespace`), so a pool's initializer
-and per-child state in module globals work as in a plain `multiprocessing` program. A class sent
-by value gets the sender's class attributes again with each load, so a class attribute a task
-changes in a child is reset by the next load.
+Each process keeps one namespace per version of a module whose copies the worker holds with the
+coordinator's record of it (`core._MODULES`): a function sent by value loads into it and a module
+object sent by value loads as its module, so a pool's initializer and per-child state in module
+globals work as in a plain `multiprocessing` program; without a record each load gets its own. A
+class sent by value gets the sender's class attributes on each load, undoing a task's change to one.
 
 ### Pool Size
 
