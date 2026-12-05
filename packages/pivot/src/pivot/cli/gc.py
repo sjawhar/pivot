@@ -168,8 +168,9 @@ def gc_cmd(
     Pivot keeps every object named by a stage lock, a `.pvt` file, a run-cache row or a
     workspace link, in this project and in every project the cache records;
     every object published in the last --grace-hours; and every object a directory entry
-    outside the cache still hardlinks. It removes the rest, and first prunes this project's
-    run history to core.run_history_retention, as every pipeline run does.
+    outside the cache, or a file of a tree this run keeps, still hardlinks. It removes the
+    rest, and first prunes this project's run history to core.run_history_retention, as every
+    pipeline run does.
 
     A cache outside the project root may hold another project's outputs, whose records this
     project cannot read. Pivot records each project that uses a cache under <cache>/projects/

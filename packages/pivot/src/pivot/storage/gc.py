@@ -1858,7 +1858,7 @@ def build_plan(
             waiting.prefix,
             waiting.stats,
             waiting.stats.st_size,
-            None,
+            reason=None,
             is_dir=False,
             tree_links=tree_links,
             remove_linked=remove_linked,

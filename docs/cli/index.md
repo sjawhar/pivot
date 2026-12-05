@@ -1277,11 +1277,12 @@ Pivot keeps every object named by a stage lock (`outs`, `deps` and `reads`, the 
 read by hash), a `.pvt` file, a run-cache row (its outputs and `reads`), a `--no-commit` run's
 record of what it read by hash or a workspace link, in this project and in every
 project the cache records; every object published in the last `--grace-hours`; and every object
-some directory entry outside the cache still hardlinks. It removes the rest. See
-[Caching](../concepts/caching.md#what-keeps-a-cache-object-alive) for the whole rule, and
-for what `pivot gc` does with a cache several projects share. A `--projects` path must be a
-real pivot project (a directory with a readable `.pivot` marker); its records are read from
-that project's configured `core.state_dir`, which can be outside `.pivot`. A path whose state
+some directory entry outside the cache, or a file of a tree the run keeps, still hardlinks. It
+removes the rest. See [Caching](../concepts/caching.md#what-keeps-a-cache-object-alive) for the
+whole rule (how a tree's files link their objects, and a link made or removed while the run
+collects), and for what `pivot gc` does with a cache several projects share. A `--projects` path
+must be a real pivot project (a directory with a readable `.pivot` marker); its records are read
+from that project's configured `core.state_dir`, which can be outside `.pivot`. A path whose state
 directory cannot be read is refused and nothing is removed. A registered project is read only
 when its root, `.pivot`, state directory and project id are visible; on the host that
 registered it, every recorded mount below it must also be mounted. Otherwise the run refuses,
@@ -1294,9 +1295,7 @@ outside the project and keeps everything.
 
 In the summary, `still hardlinked elsewhere` counts the objects kept only because a directory
 entry outside the cache, or a file of a tree the run keeps, still links them. Each inode's bytes
-count once in every total the run reports, however many names it has. See
-[Caching](../concepts/caching.md#what-keeps-a-cache-object-alive) for how a tree's files link
-their objects, and for a link made or removed while the run collects.
+count once in every total the run reports, however many names it has.
 
 When it collects, the run also prunes this project's run history to
 `core.run_history_retention`, as every pipeline run does, and counts the run-cache rows that
