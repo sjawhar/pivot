@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shutil
 from typing import TYPE_CHECKING
 
+import pytest
+
 from pivot import cli, compose, exceptions, executor, project
 from pivot.storage import cache, listing, lock, track
+from tests import helpers
+from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
     import click.testing
-    import pytest
     from pytest_mock import MockerFixture
 
 
@@ -694,3 +698,129 @@ def test_verify_allow_missing_preserves_remote_error_subclass(
 
     assert result.exit_code != 0
     assert "no-such" in result.output
+
+
+# =============================================================================
+# A Stage With a Lock in Both Stages Directories
+# =============================================================================
+
+
+_WHOLE_DIRECTORY_PIPELINE = map_removal_project.ONE_FILE_OR_ALL.replace(
+    "\n\n\nwith Pipeline",
+    "\n\n\n@stage\ndef whole(files: dict[str, dict[str, int]]) -> dict[str, int]:\n"
+    + '    return {"n": len(files)}\n\n\nwith Pipeline',
+).replace("CALLS", "pack(pipeline.map(planned))\n    whole(planned)")
+"""`p/pack` mapped over `p/plan`'s directory, one instance per key, and `p/whole`, which reads
+that whole directory and writes how many files it got."""
+
+
+_CORPUS_PIPELINE = """\
+import pathlib
+
+from pivot import Pipeline, stage
+
+
+@stage
+def note(corpus: pathlib.Path) -> dict[str, list[str]]:
+    return {"files": sorted(path.name for path in corpus.iterdir())}
+
+
+with Pipeline("p") as pipeline:
+    note(pipeline.input("corpus", t=pathlib.Path))
+"""
+"""`p/note` reads the directory input `data/raw/corpus`, whose listing its lock records in
+`=inputs/` beside it."""
+
+
+def _verified_stages(stdout: str) -> dict[str, tuple[str, str]] | str:
+    """Each stage `pivot verify --json` reports, with its status and reason; ``stdout`` itself
+    when it holds no JSON document (the command failed before it printed one)."""
+    try:
+        document = json.loads(stdout)
+    except json.JSONDecodeError:
+        return stdout
+    return {stage["name"]: (stage["status"], stage["reason"]) for stage in document["stages"]}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
+@pytest.mark.parametrize(
+    ("cached", "plan_row", "exit_code"),
+    [
+        pytest.param(True, ("passed", ""), 0, id="listing-in-the-cache"),
+        pytest.param(False, ("failed", "Missing files: data/p/plan"), 1, id="no-cache-copy"),
+    ],
+)
+def test_verify_reads_a_directory_dependency_beside_its_producers_current_lock(
+    tmp_path: pathlib.Path, cached: bool, plan_row: tuple[str, str], exit_code: int
+) -> None:
+    """After a run that fell back to `.pivot` while `.state` could not be written
+    (`map_removal_project.fallen_back_project`), `p/plan`'s current lock is its `.pivot` one, over
+    keys a and c, and `.state/stages` keeps the older lock and listing over a, b and c. `p/whole`
+    reads the whole of `p/plan`'s directory. `pivot verify` takes that directory's listing, for
+    `p/whole`'s dependency, from beside `p/plan`'s current lock, the one committed in
+    `.pivot/stages`, never the older one in `.state/stages`: `p/whole` and `p/pack`'s instances
+    pass, and nothing says that a committed listing does not hash to its lock's record.
+
+    Verify refuses a committed listing that does not hash to its record whether or not the cache
+    holds a copy, so this holds in both cases. Without the cache's copy `p/plan` itself fails,
+    naming its output: verify needs a directory's listing object in the cache, and the
+    committed listing does not stand in for it."""
+    root, home = map_removal_project.fallen_back_project(tmp_path, _WHOLE_DIRECTORY_PIPELINE)
+    if not cached:
+        map_removal_project.drop_cached_listing(root)
+
+    proc = helpers.run_pivot(root, home, "verify", "--json")
+    out = proc.stdout + proc.stderr
+
+    assert {
+        "exit": proc.returncode,
+        "stages": _verified_stages(proc.stdout),
+        "stale_listing": map_removal_project.STALE_LISTING in out,
+    } == {
+        "exit": exit_code,
+        "stages": {
+            "p/plan": plan_row,
+            "p/pack@a": ("passed", ""),
+            "p/pack@c": ("passed", ""),
+            "p/whole": ("passed", ""),
+        },
+        "stale_listing": False,
+    }, out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
+def test_verify_reads_a_directory_input_listing_beside_the_stages_current_lock(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`p/note` reads the directory input `data/raw/corpus`. It runs under `.pivot`; then
+    `core.state_dir` is set to `.state`, a file is added to the input, and a run writes
+    `p/note`'s lock and the input's listing in `.state/stages`; then another file is added and a
+    run falls back to `.pivot` while `.state` cannot be written (its `locks` directory made
+    first, the mode of `.state` alone set to 0o555), and `.state` is made writable again.
+    `p/note`'s current lock is then its `.pivot` one, and `.state/stages` keeps the older lock
+    and input listing. `pivot verify` takes the input's listing from beside that current lock,
+    in `.pivot/stages`, never the older one in `.state/stages`: `p/note` passes, and nothing
+    says that a committed listing does not hash to its lock's record."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(_CORPUS_PIPELINE)
+    corpus = root / "data" / "raw" / "corpus"
+    corpus.mkdir(parents=True)
+    (corpus / "a.txt").write_text("a")
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    map_removal_project.move_state_dir(root, home)
+    (corpus / "b.txt").write_text("b")
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    (root / ".state" / "locks").mkdir(exist_ok=True)
+    (root / ".state").chmod(0o555)
+    (corpus / "c.txt").write_text("c")
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    (root / ".state").chmod(0o755)
+
+    proc = helpers.run_pivot(root, home, "verify", "--json")
+    out = proc.stdout + proc.stderr
+
+    assert {
+        "exit": proc.returncode,
+        "stages": _verified_stages(proc.stdout),
+        "stale_listing": map_removal_project.STALE_LISTING in out,
+    } == {"exit": 0, "stages": {"p/note": ("passed", "")}, "stale_listing": False}, out
