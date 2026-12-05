@@ -22,9 +22,11 @@ stage) and loky's reusable executor.
 
 In each child, the copies of one module's functions share one namespace, as the functions of an
 imported module do: a global that a pool's initializer sets is the one its tasks read, a global
-that a task sets is the one the child's next task reads, and an attribute that a function of
-another module sets through the module object is the global the module's own functions read. A
-process the stage starts gets a module passed to it as an argument.
+that a task sets is the one the child's next task reads, an attribute that a function of another
+module sets through the module object is the global the module's own functions read, and one the
+stage set so before it started the pool is the value a task reads through the module, whichever
+of the module and a function of it the task's code names first. A process the stage starts gets a
+module passed to it as an argument.
 
 Each row of ``_PIPELINE`` (numbered in its comments and in the test ids) is one stage of pipeline
 ``pools``. Each test case writes ``_PIPELINE`` as ``pipeline.py`` and ``_HELPERS`` as
@@ -71,6 +73,7 @@ import loky
 from pivot import Pipeline, stage
 
 import helpers
+from helpers import predict
 
 
 def square_and_method(x: int) -> tuple[int, str]:
@@ -147,6 +150,14 @@ def type_name(variable: typing.TypeVar) -> str:
 
 def put_line(handle: typing.TextIO, queue: multiprocessing.queues.Queue[str]) -> None:
     queue.put(handle.readline())
+
+
+def above_predict_first(x: int) -> bool:
+    return predict(x) > helpers.THRESHOLD
+
+
+def above_helpers_first(x: int) -> bool:
+    return helpers.THRESHOLD < predict(x)
 
 
 # Row 1
@@ -378,6 +389,33 @@ def default_process_read_file() -> str:
                 process.join(timeout=60)
 
 
+# Row 26: the stage sets an attribute of helpers.py through the module object, and each task
+# compares what predict, a function of helpers.py, returns with it. In the worker, predict's
+# globals still hold the value helpers.py gave the attribute, and cloudpickle sends a task's
+# globals in the order its code names them, here predict before helpers.py's module: each result
+# compares with the stage's value only where the child's module keeps its own value over the
+# stale one predict carries
+@stage
+def spawn_threshold_predict_first() -> str:
+    helpers.THRESHOLD = 2
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        results = list(pool.map(above_predict_first, range(5), timeout=60))
+    return ",".join(str(v) for v in results)
+
+
+# Row 26 again, with a task whose code names helpers.py's module before predict
+@stage
+def spawn_threshold_helpers_first() -> str:
+    helpers.THRESHOLD = 2
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        results = list(pool.map(above_helpers_first, range(5), timeout=60))
+    return ",".join(str(v) for v in results)
+
+
 with Pipeline("pools") as pipeline:
     spawn_pool()
     spawn_mp_pool()
@@ -401,14 +439,20 @@ with Pipeline("pools") as pipeline:
     spawn_module_attribute()
     spawn_type_variable()
     default_process_read_file()
+    spawn_threshold_predict_first()
+    spawn_threshold_helpers_first()
 """
 
-# The project's own module helpers.py beside pipeline.py (rows 15 and 22), not this test package's
-# `helpers`. Every test case writes it, so every row loads the same project.
+# The project's own module helpers.py beside pipeline.py (rows 15, 22 and 26), not this test
+# package's `helpers`. Every test case writes it, so every row loads the same project. predict
+# names THRESHOLD, so cloudpickle sends THRESHOLD among predict's globals, but it returns x
+# whatever THRESHOLD holds, so row 26's tasks compare x with the THRESHOLD helpers.py's module
+# holds.
 _HELPERS = """\
 import multiprocessing
 
 MODEL = 0
+THRESHOLD = 10
 
 
 def helper_square(x: int) -> tuple[int, str]:
@@ -417,6 +461,10 @@ def helper_square(x: int) -> tuple[int, str]:
 
 def read_model(_: int) -> int:
     return MODEL
+
+
+def predict(x: int) -> int:
+    return x if THRESHOLD is not None else 0
 """
 
 
@@ -450,6 +498,16 @@ def read_model(_: int) -> int:
         pytest.param("spawn_module_attribute", "5,5,5,5", id="row22-spawn_module_attribute"),
         pytest.param("spawn_type_variable", "Item", id="row23-spawn_type_variable"),
         pytest.param("default_process_read_file", "second\n", id="row24-default_process_read_file"),
+        pytest.param(
+            "spawn_threshold_predict_first",
+            "False,False,False,True,True",
+            id="row26-spawn_threshold_predict_first",
+        ),
+        pytest.param(
+            "spawn_threshold_helpers_first",
+            "False,False,False,True,True",
+            id="row26-spawn_threshold_helpers_first",
+        ),
     ],
 )
 def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
