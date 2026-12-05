@@ -1,8 +1,10 @@
-"""The stage log writes a stage's lines with no Rich highlighter.
+"""The stage log writes a long stage line in linear time.
 
 Rich's default highlighter takes time in the square of a run of word characters, so one long word
-in a stage's output stopped the TUI for minutes. The search highlight, the log-level colours and
-the timestamps come from the log's own markup and stay.
+in a stage's output stopped the TUI for minutes; the log writes with no highlighter. Its log-level
+pattern took time in the square of a long run of spaces; its timestamp run is possessive. The
+search highlight, the log-level colours and the timestamps come from the log's own markup and
+stay.
 
 Each test runs ``StageLogPanel`` in a headless Textual app, through the calls the app makes: a
 line that arrives (``add_log``), a stage the person selects (``set_stage``) and a search
@@ -23,11 +25,15 @@ from pivot_tui.widgets.logs import StageLogPanel
 if TYPE_CHECKING:
     from textual.pilot import Pilot
 
-# One word of 200,000 characters: the 0.12.8 log took minutes to write it.
+# One word of 200,000 characters, and a run of 200,000 spaces with no log level: the 0.12.8 log
+# took minutes to write the first and about twenty minutes to write the second.
 _LONG = "a" * 200_000
-_HALF = "a" * 100_000
+_SPACES = " " * 200_000 + "x"
+_LONG_RUNS = [pytest.param("a" * 100_000, id="word"), pytest.param(" " * 100_000, id="spaces")]
 _SECONDS = 1.0
 _TIMESTAMP = 1_700_000_000.0
+# The timestamp the log shows before a line, in local time.
+_STAMP = time.strftime("[%H:%M:%S]", time.localtime(_TIMESTAMP))
 
 
 class _LogApp(textual.app.App[None]):
@@ -36,14 +42,6 @@ class _LogApp(textual.app.App[None]):
     @override
     def compose(self) -> textual.app.ComposeResult:
         yield StageLogPanel()
-
-
-def _helper_time(timestamp: float) -> str:
-    """The timestamp the log shows before a line, in local time."""
-    return time.strftime("[%H:%M:%S]", time.localtime(timestamp))
-
-
-_STAMP = _helper_time(_TIMESTAMP)
 
 
 def _helper_segments(panel: StageLogPanel, text: str) -> list[tuple[str, str]] | None:
@@ -66,14 +64,17 @@ async def _helper_seconds_until_shown(pilot: Pilot[None], panel: StageLogPanel, 
 
 
 @pytest.mark.parametrize(
-    ("is_stderr", "expected"),
+    ("line", "is_stderr", "expected"),
     [
-        pytest.param(False, [(_STAMP, "dim"), (f" {_LONG}", "none")], id="stdout"),
-        pytest.param(True, [(_STAMP, "dim"), (" ", "none"), (_LONG, "red")], id="stderr"),
+        pytest.param(_LONG, False, [(_STAMP, "dim"), (f" {_LONG}", "none")], id="word-stdout"),
+        pytest.param(
+            _LONG, True, [(_STAMP, "dim"), (" ", "none"), (_LONG, "red")], id="word-stderr"
+        ),
+        pytest.param(_SPACES, False, [(_STAMP, "dim"), (f" {_SPACES}", "none")], id="spaces"),
     ],
 )
 async def test_a_long_line_that_arrives_shows_whole_in_under_a_second(
-    is_stderr: bool, expected: list[tuple[str, str]]
+    line: str, is_stderr: bool, expected: list[tuple[str, str]]
 ) -> None:
     """The line shows whole with its timestamp, and in red when the stage wrote it to stderr."""
     app = _LogApp()
@@ -82,48 +83,54 @@ async def test_a_long_line_that_arrives_shows_whole_in_under_a_second(
         panel = app.query_one(StageLogPanel)
 
         start = time.perf_counter()
-        panel.add_log(_LONG, is_stderr, _TIMESTAMP)
+        panel.add_log(line, is_stderr, _TIMESTAMP)
         await pilot.pause()
         seconds = time.perf_counter() - start
 
-        shown = _helper_segments(panel, f"{_STAMP} {_LONG}")
+        shown = _helper_segments(panel, f"{_STAMP} {line}")
     assert shown == expected, "the line shows whole, in its stream's style"
     assert seconds < _SECONDS, f"the line took {seconds:.2f} s"
 
 
-async def test_a_selected_stage_with_a_long_line_shows_in_under_a_second() -> None:
+@pytest.mark.parametrize(
+    "line", [pytest.param(_LONG, id="word"), pytest.param(_SPACES, id="spaces")]
+)
+async def test_a_selected_stage_with_a_long_line_shows_in_under_a_second(line: str) -> None:
     stage = StageInfo("demo/s1", 1, 1)
-    stage.logs.append(LogEntry(_LONG, False, _TIMESTAMP))
+    stage.logs.append(LogEntry(line, False, _TIMESTAMP))
     app = _LogApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         panel = app.query_one(StageLogPanel)
 
         panel.set_stage(stage)
-        seconds = await _helper_seconds_until_shown(pilot, panel, f"{_STAMP} {_LONG}")
+        seconds = await _helper_seconds_until_shown(pilot, panel, f"{_STAMP} {line}")
 
-        shown = _helper_segments(panel, f"{_STAMP} {_LONG}")
-    assert shown == [(_STAMP, "dim"), (f" {_LONG}", "none")], "the stage's line shows whole"
+        shown = _helper_segments(panel, f"{_STAMP} {line}")
+    assert shown == [(_STAMP, "dim"), (f" {line}", "none")], "the stage's line shows whole"
     assert seconds < _SECONDS, f"the stage's log took {seconds:.2f} s"
 
 
-async def test_a_search_over_a_long_line_draws_in_under_a_second_and_keeps_its_highlight() -> None:
-    long_line = f"{_HALF}error{_HALF}"
+@pytest.mark.parametrize("half", _LONG_RUNS)
+async def test_a_search_over_a_long_line_draws_in_under_a_second_and_keeps_its_highlight(
+    half: str,
+) -> None:
+    long_line = f"{half}needle{half}"
     app = _LogApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         panel = app.query_one(StageLogPanel)
-        panel.add_log("x error y", False, _TIMESTAMP)
+        panel.add_log("x needle y", False, _TIMESTAMP)
         panel.add_log("no match here", False, _TIMESTAMP)
         panel.add_log(long_line, False, _TIMESTAMP)
         await pilot.pause()
 
         start = time.perf_counter()
-        panel.apply_search("error")
+        panel.apply_search("needle")
         await pilot.pause()
         seconds = time.perf_counter() - start
 
-        current = _helper_segments(panel, f"{_STAMP} x error y")
+        current = _helper_segments(panel, f"{_STAMP} x needle y")
         other = _helper_segments(panel, f"{_STAMP} {long_line}")
         match_count = panel.match_count
 
@@ -133,23 +140,26 @@ async def test_a_search_over_a_long_line_draws_in_under_a_second_and_keeps_its_h
         (_STAMP, "dim"),
         (" ", "none"),
         ("x ", "on dark_blue"),
-        ("error", "bold yellow on dark_blue"),
+        ("needle", "bold yellow on dark_blue"),
         (" y", "on dark_blue"),
     ], current
-    expected = [(_STAMP, "dim"), (f" {_HALF}", "none"), ("error", "bold yellow"), (_HALF, "none")]
+    expected = [(_STAMP, "dim"), (f" {half}", "none"), ("needle", "bold yellow"), (half, "none")]
     assert other == expected, "the long line shows whole, its match in the search highlight"
 
 
 @pytest.mark.parametrize(
     ("line", "colour"),
     [
-        pytest.param("ERROR: step 3 failed at /data/x.csv", "red", id="error"),
-        pytest.param("WARNING: step 3 slow at /data/x.csv", "yellow", id="warning"),
+        pytest.param("ERROR: step 3 failed at /data/x.csv", "red", id="error-path"),
+        pytest.param("WARNING: step 3 slow at /data/x.csv", "yellow", id="warning-path"),
+        pytest.param("ERROR: x", "red", id="error"),
+        pytest.param("[DEBUG] x", "dim", id="bracketed-debug"),
+        pytest.param("2024-01-01 10:00:00 WARNING x", "yellow", id="timestamped-warning"),
     ],
 )
 async def test_a_short_line_keeps_its_timestamp_and_level_colour(line: str, colour: str) -> None:
     """The timestamp is dim and the line takes its level's colour, with no colour of its own on
-    the number or the path."""
+    a number, a path or a timestamp in it."""
     app = _LogApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()

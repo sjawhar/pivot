@@ -17,7 +17,9 @@ from pivot_tui.types import LogEntry
 # Examples: "INFO: msg", "[DEBUG] msg", "2024-01-01 10:00:00 WARNING msg"
 _LOG_LEVEL_PATTERN = re.compile(
     r"^(?:\x1b\[[0-9;]*m)*"  # Skip leading ANSI escape sequences
-    + r"(?:\[?[\d\-:.\s,TZ]+\]?\s*)?"  # Optional timestamp (various formats)
+    # Possessive: no level starts with a character of the run, and a run that gave characters
+    # back would take time in the square of a long run of whitespace
+    + r"(?:\[?[\d\-:.\s,TZ]++\]?\s*)?"  # Optional timestamp (various formats)
     + r"(?:\[?(INFO|WARNING|WARN|ERROR|DEBUG|CRITICAL|FATAL)\]?)"  # Level
     + r"[\s:\-\]]",  # Delimiter after level
     re.IGNORECASE,
@@ -75,7 +77,7 @@ class StageLogPanel(textual.widgets.RichLog):
 
     def __init__(self, *, id: str | None = None, classes: str | None = None) -> None:
         # No highlighter: it takes time in the square of a run of word characters, so one long
-        # word in a stage's line stopped the TUI for minutes. The search highlight, the level
+        # word in a stage's line would stop the TUI for minutes. The search highlight, the level
         # colours and the timestamps are the log's own markup.
         super().__init__(highlight=False, markup=True, id=id, classes=classes)
         self._pending_stage = None
