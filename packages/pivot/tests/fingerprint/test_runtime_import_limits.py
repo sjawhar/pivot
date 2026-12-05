@@ -33,8 +33,7 @@ def _project(
         (project / rel).parent.mkdir(parents=True, exist_ok=True)
         (project / rel).write_text(text)
     subprocess.run(["git", "init", "-q"], cwd=project, check=True)
-    init = helpers.run_pivot(project, home, "init")
-    assert init.returncode == 0, init.stdout + init.stderr
+    helpers.ok(helpers.run_pivot(project, home, "init"))
     return project, home
 
 

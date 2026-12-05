@@ -488,15 +488,18 @@ def cli_env(home: pathlib.Path, **extra: str | None) -> dict[str, str]:
     """The environment an installed-CLI test starts a command in.
 
     This process's environment without any ``PIVOT*`` variable (a developer's
-    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command) and
-    without ``VIRTUAL_ENV``, with ``HOME`` set to ``home`` so the developer's global config
-    does not apply, then ``extra``: a string value sets its variable, and ``None`` removes it
-    (a variable already absent stays absent).
+    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command), without
+    ``VIRTUAL_ENV``, and with ``HOME`` set to ``home`` so the developer's global config does not
+    apply. Their AWS profile does not apply either: ``AWS_PROFILE`` and ``AWS_DEFAULT_PROFILE``
+    are dropped, since a host profile cannot resolve under the test ``HOME``. Then ``extra``: a
+    string value sets its variable, and ``None`` removes it (a variable already absent stays
+    absent).
     """
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("PIVOT") and key != "VIRTUAL_ENV"
+        if not key.startswith("PIVOT")
+        and key not in ("VIRTUAL_ENV", "AWS_PROFILE", "AWS_DEFAULT_PROFILE")
     }
     env["HOME"] = str(home)
     for key, value in extra.items():
