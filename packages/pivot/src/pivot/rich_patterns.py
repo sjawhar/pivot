@@ -18,12 +18,12 @@ reaches first, so every match starts where its run starts. Each linear form adds
 that tries a run only at its start, and finds the same matches.
 
 Rich reads both names at call time, so importing this module puts the linear forms in place for
-the console sinks and the TUI's log alike; ``display.escape_markup``, which every stage text
-passes before Pivot hands it to Rich, imports it, and escapes with ``LINEAR_TAGS`` once that is
-Rich's tag pattern. A pattern is replaced only while Rich holds it under rich 14.2.0's name and it
-equals rich 14.2.0's pattern, its flags included: a Rich release that changed, renamed or dropped
-one keeps what it has, ``escape_markup`` then uses that release's own escape, and this module
-still imports.
+the console sinks and the TUI's log alike. ``display.escape_markup``, which every stage text
+passes before Pivot hands it to Rich, imports it and escapes with ``escape``, which searches with
+``LINEAR_TAGS`` while that is Rich's tag pattern. A pattern is replaced only while Rich holds it
+under rich 14.2.0's name and it equals rich 14.2.0's pattern, its flags included: a Rich release
+that changed, renamed or dropped one keeps what it has, and this module still imports. When the
+tag pattern is the one that differs, ``escape`` uses that release's own escape.
 """
 
 from __future__ import annotations
@@ -46,3 +46,22 @@ if getattr(rich.markup, "RE_TAGS", None) == RICH_TAGS:
 
 if getattr(rich.text, "_re_whitespace", None) == RICH_TRAILING_WHITESPACE:
     rich.text._re_whitespace = LINEAR_TRAILING_WHITESPACE  # pyright: ignore[reportPrivateUsage] - Rich has no public name for its line-end pattern
+
+
+def escape(markup: str) -> str:
+    """``markup`` escaped for Rich's markup parse.
+
+    While Rich's tag pattern is ``LINEAR_TAGS``, the escape searches with it, in time linear in
+    the text's length, and gives the text of ``rich.markup.escape`` from rich 13.5.0 on (rich
+    14.2.0's) whatever the release. When Rich's tag pattern is not rich 14.2.0's, so this module
+    left it in place, the escape is Rich's own: ``rich.markup.escape`` of that release.
+    """
+    # Read with getattr, as the replacement above reads it: a Rich that renamed or dropped
+    # ``RE_TAGS`` gets its own escape too, not an AttributeError.
+    if getattr(rich.markup, "RE_TAGS", None) is not LINEAR_TAGS:
+        return rich.markup.escape(markup)
+    # Each backslash before a tag doubled, then one more that escapes the tag.
+    escaped = LINEAR_TAGS.sub(r"\2\2\\[\3]", markup)
+    if escaped.endswith("\\") and not escaped.endswith("\\\\"):
+        return escaped + "\\"
+    return escaped

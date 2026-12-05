@@ -76,31 +76,14 @@ def escape_markup(text: str) -> str:
     the C1 controls would otherwise reach the terminal; Rich's markup escape covers only
     markup. One value stays on one line, as in plain text output.
 
-    Importing ``rich_patterns`` puts its linear forms in Rich's place wherever Rich holds rich
-    14.2.0's patterns: ``rich_patterns.LINEAR_TAGS`` in Rich's markup parse and
-    ``rich_patterns.LINEAR_TRAILING_WHITESPACE`` in Rich's line wrap. Every stage text Pivot hands
-    to Rich passes here first, so the import has run before Rich parses or wraps it. With rich
-    14.2.0's tag pattern replaced, the markup escape searches with ``LINEAR_TAGS`` and gives
-    ``rich.markup.escape``'s text in time linear in the text's length. When Rich's tag pattern is
-    not rich 14.2.0's, ``rich_patterns`` leaves it in place, and the escape is Rich's own:
-    ``rich.markup.escape`` of the same Rich release.
-
-    ``rich_patterns`` and ``rich.markup`` import Rich, so they are imported here and not with
-    this module: ``path_policy`` and every worker import this module, and need no Rich.
+    The markup escape is ``rich_patterns.escape``. Importing ``rich_patterns`` first puts its
+    linear patterns in Rich's place (see that module). It imports Rich, so it is imported here
+    and not with this module: ``path_policy`` and every worker import this module, and need no
+    Rich.
     """
-    import rich.markup
-
     from pivot import rich_patterns
 
-    # Read with getattr, as ``rich_patterns`` reads it: a Rich that renamed or dropped ``RE_TAGS``
-    # gets its own escape too, not an AttributeError.
-    if getattr(rich.markup, "RE_TAGS", None) is not rich_patterns.LINEAR_TAGS:
-        return rich.markup.escape(escape_control(text))
-    # Each backslash before a tag doubled, then one more that escapes the tag.
-    markup = rich_patterns.LINEAR_TAGS.sub(r"\2\2\\[\3]", escape_control(text))
-    if markup.endswith("\\") and not markup.endswith("\\\\"):
-        return markup + "\\"
-    return markup
+    return rich_patterns.escape(escape_control(text))
 
 
 def to_json(
