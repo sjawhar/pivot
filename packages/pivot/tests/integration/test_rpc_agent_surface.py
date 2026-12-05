@@ -1,9 +1,12 @@
 """The JSON-RPC server as its clients see it: when it closes a connection, how it answers a
-malformed request, and when a new server may take the socket path.
+malformed request, when a new server may take the socket path, what ``status`` lists, what
+``run`` replies, what a client sees after a failed reload, and which runs ``set_on_error``
+reaches.
 
 Most tests run an ``AgentRpcSource`` on the test's own event loop and reach it through a real Unix
-socket. These start no process and send no signal, so they run anywhere, a sandbox that forbids
-process signals included:
+socket; others drive the engine's restart queue as its input loop does, with runs that only
+record that they started. These start no process and send no signal, so they run anywhere, a
+sandbox that forbids process signals included:
 
 - connections: test_client_that_closes_with_a_reply_unread_logs_no_error,
   test_closed_client_frees_its_connection, test_half_line_completed_later_gets_its_reply,
@@ -23,10 +26,25 @@ process signals included:
   test_directory_at_the_socket_path_stops_the_new_server,
   test_socket_path_that_cannot_be_removed_stops_the_new_server,
   test_other_connect_errors_stop_the_new_server,
-  test_refusal_names_an_outside_state_dir_by_its_absolute_path.
+  test_refusal_names_an_outside_state_dir_by_its_absolute_path;
+- the reply of ``run``: test_run_without_return_run_id_replies_accepted,
+  test_run_with_return_run_id_false_replies_accepted,
+  test_run_with_a_non_boolean_return_run_id_is_refused,
+  test_run_notification_with_return_run_id_gets_no_reply_and_does_not_wait,
+  test_request_after_a_waiting_run_on_one_connection_gets_its_reply_after_it,
+  test_run_the_engine_refuses_returns_the_pipeline_error;
+- the restart queue: test_run_while_a_replay_waits_returns_its_id,
+  test_cancel_after_a_queued_restart_still_runs_the_restart_under_its_id,
+  test_two_runs_queued_during_one_run_share_one_id, test_every_run_request_path_answers_once,
+  test_only_a_request_with_a_reply_gets_an_id_in_the_queue,
+  test_cancelled_run_with_other_options_replays_under_an_id_made_before_the_restart;
+- ``set_on_error`` and the requests that wait: test_set_on_error_reaches_a_queued_restart,
+  test_set_on_error_reaches_a_held_request, test_set_on_error_merges_no_two_waiting_requests,
+  test_set_on_error_during_a_run_reaches_its_restart.
 
 Each other test has a ``# CI:`` comment above it. It starts processes and stops them with
-signals, or runs commands that can start them, so it runs on CI.
+signals, or runs commands that can start them, or runs stages in worker processes, so it runs
+on CI.
 
 The connection tests find the socket that the server accepted a connection on in
 ``/proc/self/fd``, so they run on Linux, as CI does.
@@ -36,7 +54,9 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import datetime
 import errno
+import functools
 import json
 import logging
 import os
@@ -60,21 +80,34 @@ import anyio.to_thread
 import pytest
 
 import pivot_tui.run
-from pivot import cli, compose, exceptions, project, unix_socket
+from pivot import (
+    cli,
+    compose,
+    config,
+    discovery,
+    exceptions,
+    project,
+    run_history,
+    types,
+    unix_socket,
+)
 from pivot.engine import agent_rpc, engine, sources
 from pivot.engine import types as engine_types
 from pivot.executor import commit
+from pivot.storage import artifact_lock, state
 from tests import helpers
 from tests.conftest import send_rpc
 from tests.integration import serve_test_support
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
     from unittest import mock
 
     import click.testing
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
     from pytest_mock import MockerFixture
+
+    from pivot.registry import PipelineLike
 
 _PIVOT_BIN = str(pathlib.Path(sys.executable).parent / "pivot")
 
@@ -1474,3 +1507,2367 @@ def test_every_socket_serving_command_claims_the_socket_before_the_engine(
     assert result.exit_code == 1, result.output
     assert _helper_listening_refusal(".pivot/agent.sock") in result.output, result.output
     assert engine_built.call_count == 0, "the command built the engine before it checked"
+
+
+# =============================================================================
+# What `run` replies
+# =============================================================================
+
+_ACCEPTED_RUN: dict[str, object] = {"jsonrpc": "2.0", "result": "accepted", "id": 1}
+
+
+async def _helper_run_reply(
+    root: pathlib.Path, params: dict[str, object]
+) -> tuple[list[dict[str, object]], list[str]]:
+    """Send ``run`` with ``params`` and ``id`` 1 to a server whose engine never reads what it
+    is sent. Returns the server's replies to it and the type of each request the engine got."""
+    socket_path = root / "agent.sock"
+    async with _helper_engine(root) as eng:
+        handler = agent_rpc.AgentRpcHandler(engine=eng)
+        async with (
+            _helper_serving(socket_path, handler) as engine_queue,
+            await _Connection.open(socket_path) as connection,
+        ):
+            await connection.send({"jsonrpc": "2.0", "method": "run", "params": params, "id": 1})
+            replies = await connection.replies_before_probe()
+            requests = _helper_received(engine_queue)
+    return replies, requests
+
+
+@pytest.mark.anyio
+async def test_run_without_return_run_id_replies_accepted(set_project_root: pathlib.Path) -> None:
+    """A ``run`` without ``return_run_id`` gets ``"accepted"`` before the engine reads it: this
+    engine never does, and the reply still comes."""
+    replies, requests = await _helper_run_reply(set_project_root, {})
+
+    assert replies == [_ACCEPTED_RUN], f"the run got {replies}"
+    assert requests == ["run_requested"], f"the engine got {requests}"
+
+
+@pytest.mark.anyio
+async def test_run_with_return_run_id_false_replies_accepted(
+    set_project_root: pathlib.Path,
+) -> None:
+    """``return_run_id: false`` is the default: the reply is ``"accepted"``, sent before the
+    engine reads the request."""
+    replies, requests = await _helper_run_reply(set_project_root, {"return_run_id": False})
+
+    assert replies == [_ACCEPTED_RUN], f"the run got {replies}"
+    assert requests == ["run_requested"], f"the engine got {requests}"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("yes", id="string"),
+        pytest.param(1, id="integer"),
+        pytest.param(None, id="null"),
+    ],
+)
+async def test_run_with_a_non_boolean_return_run_id_is_refused(
+    set_project_root: pathlib.Path, value: object
+) -> None:
+    """A ``return_run_id`` that is not a boolean gets -32602, and nothing reaches the engine."""
+    replies, requests = await _helper_run_reply(set_project_root, {"return_run_id": value})
+
+    assert replies == [
+        {
+            "jsonrpc": "2.0",
+            "error": {
+                "code": -32602,
+                "message": "Invalid params: return_run_id must be boolean",
+            },
+            "id": 1,
+        }
+    ], f"return_run_id {value!r} got {replies}"
+    assert requests == [], f"the refused run reached the engine as {requests}"
+
+
+@pytest.mark.anyio
+async def test_run_notification_with_return_run_id_gets_no_reply_and_does_not_wait(
+    set_project_root: pathlib.Path,
+) -> None:
+    """A ``run`` notification (no ``id`` member) with ``return_run_id: true`` has no one to name
+    a run to: it gets no reply, it reaches the engine as any ``run`` does, and the server does
+    not wait for the engine, which here never reads it, before it answers the next request."""
+    socket_path = set_project_root / "agent.sock"
+
+    async with _helper_engine(set_project_root) as eng:
+        handler = agent_rpc.AgentRpcHandler(engine=eng)
+        async with (
+            _helper_serving(socket_path, handler) as engine_queue,
+            await _Connection.open(socket_path) as connection,
+        ):
+            await connection.send(
+                {"jsonrpc": "2.0", "method": "run", "params": {"return_run_id": True}}
+            )
+            replies = await connection.replies_before_probe()
+            requests = _helper_received(engine_queue)
+
+    assert replies == [], f"the notification got {replies}"
+    assert requests == ["run_requested"], f"the engine got {requests}"
+
+
+def _helper_unread(connection: _Connection) -> bytes:
+    """What the server has sent on ``connection`` that the client has not read, read without
+    waiting."""
+    try:
+        waiting = connection.raw_socket.recv(_ONE_MIB, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+    except BlockingIOError:
+        waiting = b""
+    return bytes(connection.reader.buffer) + waiting
+
+
+@pytest.mark.anyio
+async def test_request_after_a_waiting_run_on_one_connection_gets_its_reply_after_it(
+    set_project_root: pathlib.Path,
+) -> None:
+    """The server reads one line of a connection at a time: a ``status`` sent after a ``run``
+    that waits for the engine to name its run gets no reply until the ``run`` has its own."""
+    socket_path = set_project_root / "agent.sock"
+    run_id = run_history.generate_run_id()
+    run = {"jsonrpc": "2.0", "method": "run", "params": {"return_run_id": True}, "id": 1}
+    status = {"jsonrpc": "2.0", "method": "status", "id": 2}
+
+    async with _helper_engine(set_project_root) as eng:
+        handler = agent_rpc.AgentRpcHandler(engine=eng)
+        async with (
+            _helper_serving(socket_path, handler) as engine_queue,
+            await _Connection.open(socket_path) as connection,
+        ):
+            await connection.send_bytes(
+                json.dumps(run).encode() + b"\n" + json.dumps(status).encode() + b"\n"
+            )
+            with anyio.fail_after(_TIMEOUT):
+                request = await engine_queue.receive()
+            await anyio.wait_all_tasks_blocked()
+            unread = _helper_unread(connection)
+            assert unread == b"", f"the server answered while the run waited: {unread!r}"
+            assert request["type"] == "run_requested", f"the engine got {request}"
+            answers = request["reply"]
+            assert answers is not None, "the server sent the run with no stream to answer on"
+            await answers.send({"run_id": run_id, "error": None})
+            first = await connection.reply()
+            second = await connection.reply()
+
+    assert first == {"jsonrpc": "2.0", "result": {"run_id": run_id}, "id": 1}, first
+    assert second == {
+        "jsonrpc": "2.0",
+        "result": {"state": "idle", "running": [], "pending": []},
+        "id": 2,
+    }, second
+
+
+@pytest.mark.anyio
+async def test_run_the_engine_refuses_returns_the_pipeline_error(
+    set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pipeline becomes invalid after the server checked a ``run`` with ``return_run_id:
+    true`` and before the engine reads it: the engine refuses it, and the reply is -32003 with
+    the pipeline error, as the server's own check would have answered."""
+    socket_path = set_project_root / "agent.sock"
+
+    async with _helper_engine(set_project_root) as eng:
+        handler = agent_rpc.AgentRpcHandler(engine=eng)
+        async with (
+            _helper_serving(socket_path, handler) as engine_queue,
+            await _Connection.open(socket_path) as connection,
+        ):
+            await connection.send(
+                {"jsonrpc": "2.0", "method": "run", "params": {"return_run_id": True}, "id": 1}
+            )
+            with anyio.fail_after(_TIMEOUT):
+                request = await engine_queue.receive()
+            # As a rejected reload leaves the engine, between the server's check and the engine
+            monkeypatch.setattr(eng, "_pipeline_error", _PIPELINE_ERROR)
+            assert request["type"] == "run_requested", f"the engine got {request}"
+            await eng._handle_run_requested(request)
+            reply = await connection.reply()
+            state_after = eng.state
+
+    assert reply == {
+        "jsonrpc": "2.0",
+        "error": {
+            "code": -32003,
+            "message": f"Pipeline invalid - waiting for fix: {_PIPELINE_ERROR}",
+        },
+        "id": 1,
+    }, f"the refused run got {reply}"
+    assert state_after == engine_types.EngineState.IDLE, "the engine started the refused run"
+
+
+# =============================================================================
+# The restart queue: which run a request's id names
+# =============================================================================
+
+# The stages of the engine whose restart queue a test drives
+_QUEUE_STAGES = ("p/a", "p/b", "p/c", "p/d", "p/gone")
+
+# The input a run stopped on, in the tests of a request a missing input holds
+_MISSING_INPUT = pathlib.Path("/project/data/raw/missing.txt")
+
+
+@dataclasses.dataclass(frozen=True)
+class _StartedRun:
+    """A run the engine started: the id its events carry, its stages and its error mode."""
+
+    run_id: str | None
+    stages: object
+    on_error: object
+
+
+class _StagesOnly:
+    """A stand-in for the loaded pipeline that holds ``stages`` and no mapped stage: what the
+    restart queue reads to drop the stages a reload removed."""
+
+    stages: list[str]
+
+    def __init__(self, stages: list[str]) -> None:
+        self.stages = stages
+
+    def list_stages(self) -> list[str]:
+        return list(self.stages)
+
+    def list_templates(self) -> list[str]:
+        return list[str]()
+
+
+@dataclasses.dataclass
+class _QueueEngine:
+    """An engine whose runs only record that they started, driven as its input loop drives it,
+    with no worker. The first run stays in progress until the test sets ``release``, as a run
+    whose stage still runs does; every later run ends at once."""
+
+    eng: engine.Engine
+    pipeline: _StagesOnly
+    release: anyio.Event
+    runs: list[_StartedRun] = dataclasses.field(default_factory=list[_StartedRun])
+
+    def loaded_pipeline(self) -> _StagesOnly:
+        return self.pipeline
+
+    async def orchestrate(self, **options: object) -> dict[str, object]:
+        self.runs.append(
+            _StartedRun(self.eng._current_run_id, options["stages"], options["on_error"])
+        )
+        if len(self.runs) == 1:
+            with anyio.fail_after(_TIMEOUT):
+                await self.release.wait()
+        return {}
+
+
+@contextlib.asynccontextmanager
+async def _helper_queue_engine(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_QueueEngine]:
+    """A ``_QueueEngine`` of the stages ``_QUEUE_STAGES``, with the session's default options
+    (error mode ``fail``). The block ends once every run it started has ended."""
+    async with engine.Engine() as eng:
+        queue = _QueueEngine(eng, _StagesOnly(list(_QUEUE_STAGES)), anyio.Event())
+        monkeypatch.setattr(eng, "_orchestrate_execution", queue.orchestrate)
+        monkeypatch.setattr(eng, "_require_pipeline", queue.loaded_pipeline)
+        async with anyio.create_task_group() as tg:
+            monkeypatch.setattr(eng, "_run_task_group", tg)
+            yield queue
+
+
+def _helper_rpc_request(
+    eng: engine.Engine,
+    stages: list[str],
+    answers: MemoryObjectSendStream[engine_types.RunReply] | None,
+) -> engine_types.RunRequested:
+    """A ``run`` of ``stages`` with the session's options, as the server sends it to ``eng``:
+    with the stream on which the engine names the run when the client asked for its id."""
+    request = eng.session_request(stages, force=False, reason="agent")
+    request["reply"] = answers
+    return request
+
+
+def _helper_waiting(eng: engine.Engine, stages: list[str]) -> engine_types.RunRequested:
+    """A request of ``stages`` that waits to replay under an id its reply already named."""
+    request = eng.session_request(stages, force=False, reason="agent")
+    request["run_id"] = run_history.generate_run_id()
+    return request
+
+
+def _helper_reply_stream() -> tuple[
+    MemoryObjectSendStream[engine_types.RunReply], MemoryObjectReceiveStream[engine_types.RunReply]
+]:
+    """A stream on which the engine answers a ``run``, with room for more than one answer."""
+    return anyio.create_memory_object_stream["engine_types.RunReply"](8)
+
+
+def _helper_answers(
+    answers: MemoryObjectReceiveStream[engine_types.RunReply],
+) -> list[engine_types.RunReply]:
+    """Each answer the engine has sent on ``answers`` so far, oldest first."""
+    received: list[engine_types.RunReply] = []
+    with contextlib.suppress(anyio.WouldBlock, anyio.EndOfStream):
+        while True:
+            received.append(answers.receive_nowait())
+    return received
+
+
+def _helper_named_id(answers: MemoryObjectReceiveStream[engine_types.RunReply]) -> str:
+    """The run id the engine named on ``answers``: it must have answered once, with an id."""
+    received = _helper_answers(answers)
+    assert [answer["error"] for answer in received] == [None], (
+        f"the engine answered {received}, not once with a run id"
+    )
+    run_id = received[0]["run_id"]
+    assert run_id, f"the engine answered {received}, not once with a run id"
+    return run_id
+
+
+@pytest.mark.anyio
+async def test_run_while_a_replay_waits_returns_its_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An idle engine with a request waiting to replay under P (after a cancel or a deferred
+    reload): a ``run`` that asks for its id gets P, and one run under P runs both requests."""
+    send, answers = _helper_reply_stream()
+    async with send, answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            waiting = _helper_waiting(queue.eng, ["p/a"])
+            monkeypatch.setattr(queue.eng, "_restart_pending", [waiting])
+            queue.release.set()
+            await queue.eng._handle_run_requested(_helper_rpc_request(queue.eng, ["p/b"], send))
+        received = _helper_answers(answers)
+
+    assert received == [{"run_id": waiting["run_id"], "error": None}], (
+        f"the engine answered {received}, not with the waiting request's id"
+    )
+    assert queue.runs == [_StartedRun(waiting["run_id"], ["p/a", "p/b"], types.OnError.FAIL)]
+
+
+@pytest.mark.anyio
+async def test_cancel_after_a_queued_restart_still_runs_the_restart_under_its_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit ``cancel`` after a restart was queued under N stops the running run and
+    keeps its own stages from replaying; the restart still runs, under N."""
+    send, answers = _helper_reply_stream()
+    async with send, answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            eng = queue.eng
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+            await anyio.wait_all_tasks_blocked()
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], send))
+            await eng._handle_input_event(engine_types.CancelRequested(type="cancel_requested"))
+            queue.release.set()
+        restart_id = _helper_named_id(answers)
+
+    assert [run.stages for run in queue.runs] == [["p/a"], ["p/b"]], (
+        "the cancelled run's own stages replayed after an explicit cancel"
+    )
+    assert queue.runs[1].run_id == restart_id, "the restart ran under another id than its reply's"
+
+
+@pytest.mark.anyio
+async def test_two_runs_queued_during_one_run_share_one_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two ``run`` requests made during one run, each asking for its id, join one restart: both
+    replies name its id N, and one run under N runs both, with the cancelled run's stages."""
+    first_send, first_answers = _helper_reply_stream()
+    second_send, second_answers = _helper_reply_stream()
+    async with first_send, first_answers, second_send, second_answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            eng = queue.eng
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+            await anyio.wait_all_tasks_blocked()
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], first_send))
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/c"], second_send))
+            queue.release.set()
+        first_id = _helper_named_id(first_answers)
+        second_id = _helper_named_id(second_answers)
+
+    assert second_id == first_id, "the two requests of one restart were named two runs"
+    assert [run.stages for run in queue.runs] == [["p/a"], ["p/a", "p/b", "p/c"]]
+    assert queue.runs[1].run_id == first_id, "the restart ran under another id than its replies'"
+
+
+class _PathCase(NamedTuple):
+    """A path out of ``Engine._handle_run_requested``: ``drive`` takes the engine there with a
+    ``run`` of ``p/b``. Then ``runs`` holds the stages of each run that started, and ``answer``
+    the one answer the request's reply stream gets: ``("run", <index of the run it names>)`` or
+    ``("error", <the pipeline error>)``."""
+
+    drive: Callable[[_QueueEngine, engine_types.RunRequested, pytest.MonkeyPatch], Awaitable[None]]
+    runs: list[list[str]]
+    answer: tuple[str, object]
+
+
+async def _helper_path_start(
+    queue: _QueueEngine, request: engine_types.RunRequested, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle engine starts the request's run."""
+    queue.release.set()
+    await queue.eng._handle_run_requested(request)
+
+
+async def _helper_path_queue_while_running(
+    queue: _QueueEngine, request: engine_types.RunRequested, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The request cancels the run in progress and waits to replay after it."""
+    await queue.eng._handle_run_requested(_helper_rpc_request(queue.eng, ["p/a"], None))
+    await anyio.wait_all_tasks_blocked()
+    await queue.eng._handle_run_requested(request)
+    queue.release.set()
+
+
+async def _helper_path_queue_while_cancelling(
+    queue: _QueueEngine, request: engine_types.RunRequested, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An earlier request cancelled the run, which still stops: the request joins the queue."""
+    await queue.eng._handle_run_requested(_helper_rpc_request(queue.eng, ["p/a"], None))
+    await anyio.wait_all_tasks_blocked()
+    await queue.eng._handle_run_requested(_helper_rpc_request(queue.eng, ["p/c"], None))
+    await queue.eng._handle_run_requested(request)
+    queue.release.set()
+
+
+async def _helper_path_merge_into_a_waiting_request(
+    queue: _QueueEngine, request: engine_types.RunRequested, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle engine with a request waiting to replay under its id: the request merges into
+    it."""
+    monkeypatch.setattr(queue.eng, "_restart_pending", [_helper_waiting(queue.eng, ["p/c"])])
+    queue.release.set()
+    await queue.eng._handle_run_requested(request)
+
+
+async def _helper_path_pipeline_invalid(
+    queue: _QueueEngine, request: engine_types.RunRequested, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pipeline is invalid: the engine refuses the request."""
+    monkeypatch.setattr(queue.eng, "_pipeline_error", _PIPELINE_ERROR)
+    await queue.eng._handle_run_requested(request)
+
+
+async def _helper_path_missing_input_recovery(
+    queue: _QueueEngine, request: engine_types.RunRequested, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing input holds a request; the request comes as the recovery once it arrives."""
+    held = _helper_rpc_request(queue.eng, ["p/c"], None)
+    monkeypatch.setattr(
+        queue.eng,
+        "_missing_dependency_run",
+        engine._MissingDependencyRun(
+            request=held,
+            input_paths=frozenset({_MISSING_INPUT}),
+            resolved_input_paths=frozenset({_MISSING_INPUT}),
+        ),
+    )
+    monkeypatch.setattr(queue.eng, "_pipeline_error", _PIPELINE_ERROR)
+    queue.release.set()
+    await queue.eng._handle_run_requested(request, recover_missing=True)
+
+
+async def _helper_path_reload_emptied(
+    queue: _QueueEngine, request: engine_types.RunRequested, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request waits under its id for a stage a reload removed since: the request's run
+    start drops it."""
+    monkeypatch.setattr(queue.eng, "_restart_pending", [_helper_waiting(queue.eng, ["p/gone"])])
+    queue.pipeline.stages.remove("p/gone")
+    queue.release.set()
+    await queue.eng._handle_run_requested(request)
+
+
+def _helper_answer_outcome(
+    answer: engine_types.RunReply, runs: list[_StartedRun]
+) -> tuple[str, object]:
+    """``answer`` as ``_PathCase.answer`` gives it; a run id that names no started run gives
+    ``("run", None)``."""
+    if answer["error"] is not None:
+        return "error", answer["error"]
+    run_ids = [run.run_id for run in runs]
+    return "run", run_ids.index(answer["run_id"]) if answer["run_id"] in run_ids else None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("reply_given", "answer_count"),
+    [
+        pytest.param(True, 1, id="with-reply"),
+        pytest.param(False, 0, id="no-reply"),
+    ],
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(_PathCase(_helper_path_start, [["p/b"]], ("run", 0)), id="start"),
+        pytest.param(
+            _PathCase(_helper_path_queue_while_running, [["p/a"], ["p/a", "p/b"]], ("run", 1)),
+            id="queue-while-running",
+        ),
+        pytest.param(
+            _PathCase(
+                _helper_path_queue_while_cancelling,
+                [["p/a"], ["p/a", "p/c", "p/b"]],
+                ("run", 1),
+            ),
+            id="queue-while-cancelling",
+        ),
+        pytest.param(
+            _PathCase(_helper_path_merge_into_a_waiting_request, [["p/c", "p/b"]], ("run", 0)),
+            id="merge-into-a-waiting-request",
+        ),
+        pytest.param(
+            _PathCase(_helper_path_pipeline_invalid, [], ("error", _PIPELINE_ERROR)),
+            id="pipeline-invalid",
+        ),
+        pytest.param(
+            _PathCase(_helper_path_missing_input_recovery, [["p/c", "p/b"]], ("run", 0)),
+            id="missing-input-recovery",
+        ),
+        pytest.param(
+            _PathCase(_helper_path_reload_emptied, [["p/b"]], ("run", 0)),
+            id="request-a-reload-emptied",
+        ),
+    ],
+)
+async def test_every_run_request_path_answers_once(
+    monkeypatch: pytest.MonkeyPatch, case: _PathCase, reply_given: bool, answer_count: int
+) -> None:
+    """Each path out of ``Engine._handle_run_requested`` answers a request's reply stream
+    exactly once, with the id of the run that runs it or with the refusal; a request with no
+    reply stream (from the CLI, a watched change, a reload) gets nothing and runs as before."""
+    send, answers = _helper_reply_stream()
+    async with send, answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            request = _helper_rpc_request(queue.eng, ["p/b"], send if reply_given else None)
+            await case.drive(queue, request, monkeypatch)
+        received = _helper_answers(answers)
+
+    assert [run.stages for run in queue.runs] == case.runs, f"the runs were {queue.runs}"
+    assert [_helper_answer_outcome(answer, queue.runs) for answer in received] == (
+        [case.answer] * answer_count
+    ), f"the reply stream got {received} for runs {queue.runs}"
+
+
+@pytest.mark.anyio
+async def test_only_a_request_with_a_reply_gets_an_id_in_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A watched change and a library request wait in the queue with no id; a ``run`` that asks
+    for its id gets one there, and the watched change it merges with runs under it. The
+    library request gets its id when its run starts."""
+    send, answers = _helper_reply_stream()
+    async with send, answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            eng = queue.eng
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+            await anyio.wait_all_tasks_blocked()
+            await eng._handle_run_requested(
+                eng.session_request(["p/b"], force=False, reason="watch:affected")
+            )
+            after_watch = list(eng._restart_pending)
+            library = eng.session_request(["p/c"], force=False, reason="library")
+            library["no_commit"] = True
+            await eng._handle_run_requested(library)
+            after_library = list(eng._restart_pending)
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/d"], send))
+            after_reply = list(eng._restart_pending)
+            queue.release.set()
+        named = _helper_named_id(answers)
+
+    assert [request["run_id"] for request in after_watch] == [None], after_watch
+    assert [request["run_id"] for request in after_library] == [None, None], after_library
+    assert [request["run_id"] for request in after_reply] == [named, None], after_reply
+    assert [run.stages for run in queue.runs] == [["p/a"], ["p/a", "p/b", "p/d"], ["p/c"]]
+    assert queue.runs[1].run_id == named, "the merged restart ran under another id than named"
+    assert queue.runs[2].run_id not in (None, named, queue.runs[0].run_id), (
+        f"the library request ran under {queue.runs[2].run_id}, not an id of its own"
+    )
+
+
+@pytest.mark.anyio
+async def test_cancelled_run_with_other_options_replays_under_an_id_made_before_the_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restart named N cancels a one-shot run made with ``--checkout-missing``: the cancelled
+    run's request replays alone, first, under an id made when the restart cancelled it, never
+    the cancelled run's own and no later than N; then N runs."""
+    send, answers = _helper_reply_stream()
+    async with send, answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            eng = queue.eng
+            one_shot = eng.session_request(["p/a"], force=False, reason="cli")
+            one_shot["checkout_missing"] = True
+            await eng._handle_run_requested(one_shot)
+            await anyio.wait_all_tasks_blocked()
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], send))
+            queue.release.set()
+        restart_id = _helper_named_id(answers)
+
+    assert [run.stages for run in queue.runs] == [["p/a"], ["p/a"], ["p/b"]], queue.runs
+    cancelled, replay, restart = queue.runs
+    assert restart.run_id == restart_id, "the restart ran under another id than its reply's"
+    assert replay.run_id not in (None, cancelled.run_id, restart_id), (
+        f"the replay ran under {replay.run_id}: cancelled {cancelled.run_id}, restart {restart_id}"
+    )
+    replay_time = run_history.run_id_time(replay.run_id or "")
+    restart_time = run_history.run_id_time(restart_id)
+    assert replay_time is not None and restart_time is not None, (replay.run_id, restart_id)
+    assert replay_time <= restart_time, (
+        f"the replay's id {replay.run_id} was made after the restart's {restart_id}"
+    )
+
+
+# =============================================================================
+# `set_on_error` and the requests that wait
+# =============================================================================
+
+
+async def _helper_set_on_error(eng: engine.Engine, mode: types.OnError) -> None:
+    """Send ``set_on_error`` with ``mode`` to a server of ``eng``, as the TUI does; the server
+    must accept it."""
+    source = agent_rpc.AgentRpcSource(
+        socket_path=pathlib.Path("unused.sock"), handler=agent_rpc.AgentRpcHandler(engine=eng)
+    )
+    send, receive = anyio.create_memory_object_stream[engine_types.InputEvent](1)
+    async with send, receive:
+        reply = await source._handle_request(
+            {"jsonrpc": "2.0", "method": "set_on_error", "params": {"mode": mode.value}, "id": 1},
+            send,
+        )
+    assert reply == {"jsonrpc": "2.0", "result": True, "id": 1}, f"set_on_error got {reply}"
+
+
+@pytest.mark.anyio
+async def test_set_on_error_reaches_a_queued_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``set_on_error`` with ``keep_going`` while a restart is queued under Q: the restart runs
+    with ``keep_going``, under Q."""
+    send, answers = _helper_reply_stream()
+    async with send, answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            eng = queue.eng
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+            await anyio.wait_all_tasks_blocked()
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], send))
+            # An explicit cancel keeps the cancelled run's request out: the restart replays alone
+            await eng._handle_input_event(engine_types.CancelRequested(type="cancel_requested"))
+            await _helper_set_on_error(eng, types.OnError.KEEP_GOING)
+            queue.release.set()
+        received = _helper_answers(answers)
+
+    assert [(run.stages, run.on_error) for run in queue.runs] == [
+        (["p/a"], types.OnError.FAIL),
+        (["p/b"], types.OnError.KEEP_GOING),
+    ], f"the queued restart did not take the new mode: {queue.runs}"
+    assert received == [{"run_id": queue.runs[1].run_id, "error": None}], (
+        f"the restart ran under another id than its reply's: {received}"
+    )
+
+
+async def _helper_held_by_a_cancel(queue: _QueueEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A ``--no-commit`` request cancels the running run, whose request waits apart to replay
+    first, alone, as their options differ; ``set_on_error`` comes while it waits."""
+    eng = queue.eng
+    await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+    await anyio.wait_all_tasks_blocked()
+    other_options = eng.session_request(["p/b"], force=False, reason="library")
+    other_options["no_commit"] = True
+    await eng._handle_run_requested(other_options)
+    await _helper_set_on_error(eng, types.OnError.KEEP_GOING)
+    queue.release.set()
+
+
+async def _helper_held_by_a_missing_input(
+    queue: _QueueEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run stopped on a missing input holds its request; ``set_on_error`` comes while it
+    waits, then the input arrives and the engine runs the request it holds."""
+    eng = queue.eng
+    monkeypatch.setattr(
+        eng,
+        "_missing_dependency_run",
+        engine._MissingDependencyRun(
+            request=_helper_rpc_request(eng, ["p/a"], None),
+            input_paths=frozenset({_MISSING_INPUT}),
+            resolved_input_paths=frozenset({_MISSING_INPUT}),
+        ),
+    )
+    monkeypatch.setattr(eng, "_pipeline_error", _PIPELINE_ERROR)
+    await _helper_set_on_error(eng, types.OnError.KEEP_GOING)
+    queue.release.set()
+    held = eng._missing_dependency_run
+    assert held is not None, "set_on_error dropped the request the missing input holds"
+    await eng._handle_run_requested(held.request, recover_missing=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("hold", "runs"),
+    [
+        pytest.param(
+            _helper_held_by_a_cancel,
+            [
+                (["p/a"], types.OnError.FAIL),
+                (["p/a"], types.OnError.KEEP_GOING),
+                (["p/b"], types.OnError.KEEP_GOING),
+            ],
+            id="replay",
+        ),
+        pytest.param(
+            _helper_held_by_a_missing_input,
+            [(["p/a"], types.OnError.KEEP_GOING)],
+            id="missing-input",
+        ),
+    ],
+)
+async def test_set_on_error_reaches_a_held_request(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: Callable[[_QueueEngine, pytest.MonkeyPatch], Awaitable[None]],
+    runs: list[tuple[list[str], types.OnError]],
+) -> None:
+    """``set_on_error`` with ``keep_going`` while a cancel or a missing input holds a request
+    back: the request runs with ``keep_going`` when it starts."""
+    async with _helper_queue_engine(monkeypatch) as queue:
+        await hold(queue, monkeypatch)
+
+    assert [(run.stages, run.on_error) for run in queue.runs] == runs, (
+        f"the held request did not take the new mode: {queue.runs}"
+    )
+
+
+@pytest.mark.anyio
+async def test_set_on_error_merges_no_two_waiting_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two requests wait under Q1 (mode ``fail``) and Q2 (mode ``keep_going``); ``set_on_error``
+    with ``keep_going`` gives both its mode, and they stay two runs under Q1 and Q2 although
+    their options are now equal. A request made later joins the first, Q1."""
+    first_send, first_answers = _helper_reply_stream()
+    second_send, second_answers = _helper_reply_stream()
+    third_send, third_answers = _helper_reply_stream()
+    async with first_send, first_answers, second_send, second_answers, third_send, third_answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            eng = queue.eng
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+            await anyio.wait_all_tasks_blocked()
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], first_send))
+            keep_going = _helper_rpc_request(eng, ["p/c"], second_send)
+            keep_going["on_error"] = types.OnError.KEEP_GOING
+            await eng._handle_run_requested(keep_going)
+            # An explicit cancel keeps the cancelled run's request out of both replays
+            await eng._handle_input_event(engine_types.CancelRequested(type="cancel_requested"))
+            await _helper_set_on_error(eng, types.OnError.KEEP_GOING)
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/d"], third_send))
+            queue.release.set()
+        received = [
+            _helper_answers(answers) for answers in (first_answers, second_answers, third_answers)
+        ]
+
+    assert [(run.stages, run.on_error) for run in queue.runs] == [
+        (["p/a"], types.OnError.FAIL),
+        (["p/b", "p/d"], types.OnError.KEEP_GOING),
+        (["p/c"], types.OnError.KEEP_GOING),
+    ], f"the waiting requests merged or kept their modes: {queue.runs}"
+    first, second = (run.run_id for run in queue.runs[1:])
+    assert received == [
+        [{"run_id": first, "error": None}],
+        [{"run_id": second, "error": None}],
+        [{"run_id": first, "error": None}],
+    ], f"the replies named {received}; the runs were {queue.runs}"
+    assert first != second, "the two waiting requests ran under one id"
+
+
+@pytest.mark.anyio
+async def test_set_on_error_during_a_run_reaches_its_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``set_on_error`` with ``keep_going`` during a run, then a restart cancels that run: the
+    run kept ``fail``; one run under the restart's id, with ``keep_going``, runs its stages and
+    the cancelled run's."""
+    send, answers = _helper_reply_stream()
+    async with send, answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            eng = queue.eng
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+            await anyio.wait_all_tasks_blocked()
+            await _helper_set_on_error(eng, types.OnError.KEEP_GOING)
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], send))
+            queue.release.set()
+        received = _helper_answers(answers)
+
+    assert [(run.stages, run.on_error) for run in queue.runs] == [
+        (["p/a"], types.OnError.FAIL),
+        (["p/a", "p/b"], types.OnError.KEEP_GOING),
+    ], f"the restart did not take the new mode, or the running run changed: {queue.runs}"
+    assert received == [{"run_id": queue.runs[1].run_id, "error": None}], (
+        f"the restart ran under another id than its reply's: {received}"
+    )
+
+
+# =============================================================================
+# A served engine that runs its stages in workers
+# =============================================================================
+
+# The longest a test waits for a served engine to reach an event, in seconds: a run starts
+# worker processes
+_RUN_TIMEOUT = 60
+
+_IDLE_STATUS: dict[str, object] = {"state": "idle", "running": [], "pending": []}
+
+# demo/slow and demo/twin wait while the file HOLD exists; demo/after reads demo/slow's output
+_HELD_SOURCE = """\
+import os
+import time
+
+from pivot.compose import Pipeline, stage
+
+HOLD = {hold!r}
+
+
+@stage
+def slow() -> str:
+    while os.path.exists(HOLD):
+        time.sleep(0.05)
+    return "slow"
+
+
+@stage
+def after(text: str) -> str:
+    return text + "-after"
+
+
+@stage
+def twin() -> str:
+    while os.path.exists(HOLD):
+        time.sleep(0.05)
+    return "twin"
+
+
+@stage
+def other() -> str:
+    return "other"
+
+
+with Pipeline("demo") as pipeline:
+    after(slow())
+    twin()
+{other_call}"""
+
+_OTHER_CALL = "    other()\n"
+
+
+def _helper_held_source(hold: pathlib.Path, *, other_call: str = _OTHER_CALL) -> str:
+    """``_HELD_SOURCE`` for the file ``hold``; an empty ``other_call`` leaves demo/other out."""
+    return _HELD_SOURCE.format(hold=str(hold), other_call=other_call)
+
+
+# A run of every stage after its inputs change (held.txt, redone.txt, stopped.txt) ends each
+# stage its own way: demo/held waits while the file HOLD exists, demo/kept is cached, demo/redone
+# runs, demo/broken fails, demo/after_broken is blocked, and demo/stopped can be cancelled
+_COMPLETIONS_SOURCE = """\
+import os
+import time
+
+from pivot.compose import Pipeline, stage
+
+HOLD = {hold!r}
+
+
+@stage
+def held(text: str) -> str:
+    while os.path.exists(HOLD):
+        time.sleep(0.05)
+    return text
+
+
+@stage
+def kept() -> str:
+    return "kept"
+
+
+@stage
+def redone(text: str) -> str:
+    return text
+
+
+@stage
+def broken() -> str:
+    raise RuntimeError("broken on purpose")
+
+
+@stage
+def after_broken(text: str) -> str:
+    return text
+
+
+@stage
+def stopped(text: str) -> str:
+    return text
+
+
+with Pipeline("demo") as pipeline:
+    held(pipeline.input("held.txt"))
+    kept()
+    redone(pipeline.input("redone.txt"))
+    after_broken(broken())
+    stopped(pipeline.input("stopped.txt"))
+"""
+
+_COMPLETIONS_INPUTS = {
+    "data/raw/held.txt": "1",
+    "data/raw/redone.txt": "1",
+    "data/raw/stopped.txt": "1",
+}
+
+# demo/cut is mapped over demo/plan's files a.txt and b.txt (instances demo/cut@a, demo/cut@b);
+# demo/plan waits while HOLD_PLAN exists, each instance while HOLD_CUT exists
+_MAPPED_SOURCE = """\
+import os
+import time
+from typing import Annotated
+
+from pivot.compose import Pipeline, directory, stage
+
+HOLD_PLAN = {hold_plan!r}
+HOLD_CUT = {hold_cut!r}
+
+
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    while os.path.exists(HOLD_PLAN):
+        time.sleep(0.05)
+    return {{"a.txt": "a", "b.txt": "b"}}
+
+
+@stage
+def cut(entry: str) -> str:
+    while os.path.exists(HOLD_CUT):
+        time.sleep(0.05)
+    return entry
+
+
+with Pipeline("demo") as pipeline:
+    cut(pipeline.map(plan()))
+"""
+
+_INSTANCES = ("demo/cut@a", "demo/cut@b")
+
+
+def _helper_project(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    files: Mapping[str, str] | None = None,
+) -> PipelineLike:
+    """A project at ``tmp_path/project``, resolved as the paths in its pipeline's messages are,
+    with ``source`` as its ``pipeline.py`` and ``files`` (each path relative to its root, with
+    its text); it is the project root and the working directory. Returns its pipeline."""
+    pipeline = helpers.discover_project(tmp_path.resolve(), monkeypatch, files or {}, source)
+    monkeypatch.chdir(project.get_project_root())
+    return pipeline
+
+
+@dataclasses.dataclass(frozen=True)
+class _Served:
+    """An engine served on the project's socket as ``pivot repro --watch --serve`` serves its
+    own: its stages run in workers, and its events reach ``events_since`` through an
+    ``EventBuffer``. Its session's error mode is ``fail``."""
+
+    eng: engine.Engine
+    socket_path: pathlib.Path
+
+
+@contextlib.asynccontextmanager
+async def _helper_served(
+    pipeline: PipelineLike,
+    *,
+    watch: bool = False,
+    all_pipelines: bool = False,
+    max_workers: int = 2,
+) -> AsyncIterator[_Served]:
+    """Run an engine of ``pipeline`` with its server at ``.pivot/agent.sock`` while the block
+    runs. With ``watch`` it also watches the project, as a watch session does, and the block
+    starts once its startup snapshot is taken. No run starts until a client asks for one."""
+    root = project.get_project_root()
+    socket_path = root / _SOCKET
+    buffer = agent_rpc.EventBuffer()
+    ready = threading.Event()
+    async with engine.Engine(
+        pipeline=pipeline, all_pipelines=all_pipelines, max_workers=max_workers
+    ) as eng:
+        eng.add_sink(buffer)
+        eng.add_source(
+            agent_rpc.AgentRpcSource(
+                socket_path=socket_path,
+                handler=agent_rpc.AgentRpcHandler(engine=eng, event_buffer=buffer),
+                ready=ready,
+            )
+        )
+        if watch:
+            eng.add_source(sources.FilesystemSource(watch_paths=[root], debounce_ms=50))
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
+            with anyio.fail_after(_RUN_TIMEOUT):
+                while not ready.is_set():
+                    await anyio.sleep(0.01)
+                await eng.wait_for_fingerprints()
+            await anyio.wait_all_tasks_blocked()
+            yield _Served(eng, socket_path)
+            tg.cancel_scope.cancel()
+
+
+@contextlib.contextmanager
+def _helper_holding(hold: pathlib.Path) -> Iterator[None]:
+    """Keep each stage that waits on the file ``hold`` waiting while the block runs."""
+    hold.touch()
+    try:
+        yield
+    finally:
+        hold.unlink(missing_ok=True)
+
+
+class _Events:
+    """The engine's events as a client polls them with ``events_since`` on a connection of its
+    own, oldest first, each as it crossed the wire."""
+
+    _connection: _Connection
+    _version: int
+    events: list[dict[str, object]]
+
+    def __init__(self, connection: _Connection) -> None:
+        self._connection = connection
+        self._version = 0
+        self.events = list[dict[str, object]]()
+
+    async def poll(self) -> None:
+        """Read the events after the last one read."""
+        await self._connection.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "events_since",
+                "params": {"version": self._version},
+                "id": "events",
+            }
+        )
+        reply = await self._connection.reply()
+        result = cast("dict[str, list[dict[str, object]]]", reply["result"])
+        for versioned in result["events"]:
+            self.events.append(cast("dict[str, object]", versioned["event"]))
+            self._version = cast("int", versioned["version"])
+
+    async def wait_for(
+        self, predicate: Callable[[dict[str, object]], bool], *, start: int = 0
+    ) -> int:
+        """The index of the first event at or after ``start`` that matches ``predicate``,
+        polling until one arrives."""
+        with anyio.fail_after(_RUN_TIMEOUT):
+            while True:
+                for index in range(start, len(self.events)):
+                    if predicate(self.events[index]):
+                        return index
+                await anyio.sleep(0.05)
+                await self.poll()
+
+    async def wait_for_run(self, *, start: int = 0) -> tuple[int, int]:
+        """The indexes of the next ``active`` event at or after ``start`` and of the state
+        change that ends that run, once it has ended."""
+        active = await self.wait_for(
+            _helper_is("engine_state_changed", state="active"), start=start
+        )
+        end = await self.wait_for(_helper_is("engine_state_changed"), start=active + 1)
+        return active, end
+
+
+def _helper_is(event_type: str, **fields: object) -> Callable[[dict[str, object]], bool]:
+    """Whether a polled event is of ``event_type`` and holds each of ``fields``."""
+
+    def _matches(event: dict[str, object]) -> bool:
+        return event["type"] == event_type and all(
+            event.get(name) == value for name, value in fields.items()
+        )
+
+    return _matches
+
+
+def _helper_starts_one_of(*stages: str) -> Callable[[dict[str, object]], bool]:
+    """Whether a polled event starts one of ``stages``."""
+
+    def _matches(event: dict[str, object]) -> bool:
+        return event["type"] == "stage_started" and event["stage"] in stages
+
+    return _matches
+
+
+def _helper_starts_a_run_but(run_id: str) -> Callable[[dict[str, object]], bool]:
+    """Whether a polled event starts a run other than ``run_id``."""
+
+    def _matches(event: dict[str, object]) -> bool:
+        return (
+            event["type"] == "engine_state_changed"
+            and event["state"] == "active"
+            and event["run_id"] != run_id
+        )
+
+    return _matches
+
+
+def _helper_run_events(events: list[dict[str, object]], run_id: str) -> list[dict[str, object]]:
+    """Run ``run_id``'s events: its ``active`` event, the events after it, and the first state
+    change after it, which ends the run."""
+    starts = [
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "engine_state_changed"
+        and event["state"] == "active"
+        and event["run_id"] == run_id
+    ]
+    assert len(starts) == 1, f"run {run_id} started {len(starts)} times"
+    ends = [
+        index
+        for index in range(starts[0] + 1, len(events))
+        if events[index]["type"] == "engine_state_changed"
+    ]
+    assert ends, f"run {run_id} has not ended"
+    return events[starts[0] : ends[0] + 1]
+
+
+def _helper_completions(events: list[dict[str, object]]) -> dict[object, object]:
+    """Each stage that ``events`` complete, with its status."""
+    return {
+        event["stage"]: event["status"] for event in events if event["type"] == "stage_completed"
+    }
+
+
+def _helper_started(events: list[dict[str, object]]) -> list[object]:
+    """Each stage that ``events`` start, in order."""
+    return [event["stage"] for event in events if event["type"] == "stage_started"]
+
+
+def _helper_state_changes(events: list[dict[str, object]], run_id: str) -> list[object]:
+    """The state of each state change among ``events`` that carries ``run_id``."""
+    return [
+        event["state"]
+        for event in events
+        if event["type"] == "engine_state_changed" and event["run_id"] == run_id
+    ]
+
+
+async def _helper_call(
+    connection: _Connection, method: str, params: dict[str, object]
+) -> dict[str, object]:
+    """Send ``method`` with ``params`` on ``connection`` and return the server's reply."""
+    await connection.send({"jsonrpc": "2.0", "method": method, "params": params, "id": method})
+    return await connection.reply()
+
+
+async def _helper_status(connection: _Connection) -> object:
+    """The result of ``status`` on ``connection``."""
+    return (await _helper_call(connection, "status", {}))["result"]
+
+
+def _helper_named_run(reply: dict[str, object]) -> str:
+    """The run id that a ``run`` reply names: its result must be ``{"run_id": <id>}``."""
+    result = reply.get("result")
+    assert isinstance(result, dict), f"the run reply named no run id: {reply}"
+    named = cast("dict[str, object]", result)
+    run_id = named.get("run_id")
+    assert sorted(named) == ["run_id"] and isinstance(run_id, str) and run_id, (
+        f"the run reply named no run id: {reply}"
+    )
+    return run_id
+
+
+async def _helper_after_the_second_of(run_id: str) -> None:
+    """Wait until a run id made now carries a later time than ``run_id``: run ids sort by that
+    time (``run_history.run_id_time``), to the second."""
+    made = run_history.run_id_time(run_id)
+    with anyio.fail_after(_TIMEOUT):
+        while run_history.run_id_time(run_history.generate_run_id()) == made:
+            await anyio.sleep(0.05)
+
+
+async def _helper_wait_deferred(caplog: pytest.LogCaptureFixture) -> None:
+    """Wait until the engine defers a reload to the end of its run."""
+    with anyio.fail_after(_RUN_TIMEOUT):
+        while "deferring reload" not in caplog.text:
+            await anyio.sleep(0.05)
+
+
+def _helper_stage_lock(pipeline: PipelineLike, stage: str) -> list[artifact_lock.LockRequest]:
+    """The lock that ``stage`` takes to write its outputs."""
+    return artifact_lock.expand_lock_requests(
+        {}, pipeline.get_stage(stage)["outs"], project.get_project_root()
+    )
+
+
+def _helper_lock_service() -> artifact_lock.LocalFlockLockService:
+    """The artifact locks of the project's state directory, which its stages take."""
+    return artifact_lock.LocalFlockLockService(config.get_state_dir() / "locks")
+
+
+# =============================================================================
+# What `status` lists
+# =============================================================================
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_status_lists_are_empty_without_a_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before the first run and between two runs, ``status`` lists no stage."""
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(tmp_path / "hold"))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        before = await _helper_status(client)
+        await _helper_call(client, "run", {"stages": ["demo/after"]})
+        await events.wait_for_run()
+        between = await _helper_status(client)
+
+    assert before == _IDLE_STATUS, f"status before the first run: {before}"
+    assert between == _IDLE_STATUS, f"status between runs: {between}"
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_status_is_empty_before_the_schedule_of_a_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that has started but has not built its schedule lists no stage, not even one that
+    an earlier run left unfinished: demo/after_broken stays blocked in the scheduler after the
+    run in which demo/broken failed."""
+    pipeline = _helper_project(
+        tmp_path,
+        monkeypatch,
+        _COMPLETIONS_SOURCE.format(hold=str(tmp_path / "hold")),
+        _COMPLETIONS_INPUTS,
+    )
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        await _helper_call(client, "run", {"stages": ["demo/after_broken"]})
+        earlier_start, earlier_end = await events.wait_for_run()
+        # A run start waits for each reader of the registry, before it builds its schedule
+        async with served.eng.reading_registry():
+            await _helper_call(client, "run", {"stages": ["demo/kept"]})
+            await events.wait_for(
+                _helper_is("engine_state_changed", state="active"), start=earlier_end + 1
+            )
+            unscheduled = await _helper_status(client)
+        await events.wait_for_run(start=earlier_end + 1)
+
+    assert _helper_completions(events.events[earlier_start : earlier_end + 1]) == {
+        "demo/broken": types.StageStatus.FAILED,
+        "demo/after_broken": types.StageStatus.BLOCKED,
+    }
+    assert unscheduled == {"state": "active", "running": [], "pending": []}, (
+        f"status before the run's schedule: {unscheduled}"
+    )
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_status_names_running_and_pending_stages(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While demo/slow runs, demo/after, which reads its output, waits: ``status`` lists the
+    first as running and the second as pending."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/after"]})
+            await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            during = await _helper_status(client)
+        await events.wait_for_run()
+
+    assert during == {"state": "active", "running": ["demo/slow"], "pending": ["demo/after"]}, (
+        f"status while demo/slow runs: {during}"
+    )
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_status_lists_a_ready_stage_as_pending(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With one worker, of two stages that depend on nothing, one runs and the other is ready
+    and waits for the worker: ``status`` lists it as pending."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+
+    async with (
+        _helper_served(pipeline, max_workers=1) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow", "demo/twin"]})
+            started = await events.wait_for(_helper_starts_one_of("demo/slow", "demo/twin"))
+            during = await _helper_status(client)
+        await events.wait_for_run()
+
+    running = events.events[started]["stage"]
+    ready = [stage for stage in ("demo/slow", "demo/twin") if stage != running]
+    assert during == {"state": "active", "running": [running], "pending": ready}, (
+        f"status while {running} has the one worker: {during}"
+    )
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_status_lists_a_stage_waiting_on_a_lock_as_running(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The test holds the lock on demo/slow's output: the run's check of demo/slow waits on it,
+    and ``status`` lists demo/slow as running and demo/after as pending."""
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(tmp_path / "hold"))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        await _helper_call(client, "run", {"stages": ["demo/after"]})
+        _, first_end = await events.wait_for_run()
+        with _helper_lock_service().acquire_many(_helper_stage_lock(pipeline, "demo/slow")):
+            await _helper_call(client, "run", {"stages": ["demo/after"]})
+            await events.wait_for(
+                _helper_is(
+                    "stage_state_changed",
+                    stage="demo/slow",
+                    state=engine_types.StageExecutionState.WAITING_ON_LOCK,
+                ),
+                start=first_end + 1,
+            )
+            waiting = await _helper_status(client)
+        await events.wait_for_run(start=first_end + 1)
+
+    assert waiting == {"state": "active", "running": ["demo/slow"], "pending": ["demo/after"]}, (
+        f"status while demo/slow waits on its lock: {waiting}"
+    )
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_status_leaves_out_each_completed_stage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While demo/held runs, every other stage of the run has completed: demo/kept cached,
+    demo/redone ran, demo/broken failed, demo/after_broken blocked, and demo/stopped cancelled.
+    ``status`` lists none of them.
+
+    demo/stopped is cancelled while its check waits on the lock the test holds on its output:
+    the cancel comes first, so once the lock is free the run starts it no more.
+    """
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(
+        tmp_path, monkeypatch, _COMPLETIONS_SOURCE.format(hold=str(hold)), _COMPLETIONS_INPUTS
+    )
+    root = project.get_project_root()
+    completed = ("demo/kept", "demo/redone", "demo/broken", "demo/after_broken", "demo/stopped")
+
+    async with (
+        _helper_served(pipeline, max_workers=4) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        await _helper_call(
+            client,
+            "run",
+            {"stages": ["demo/held", "demo/kept", "demo/redone", "demo/stopped"]},
+        )
+        _, first_end = await events.wait_for_run()
+        for name in _COMPLETIONS_INPUTS:
+            (root / name).write_text("2")
+        with _helper_holding(hold):
+            with _helper_lock_service().acquire_many(_helper_stage_lock(pipeline, "demo/stopped")):
+                await _helper_call(client, "run", {"stages": None})
+                await events.wait_for(
+                    _helper_is(
+                        "stage_state_changed",
+                        stage="demo/stopped",
+                        state=engine_types.StageExecutionState.WAITING_ON_LOCK,
+                    ),
+                    start=first_end + 1,
+                )
+                await _helper_call(client, "cancel", {})
+                await anyio.wait_all_tasks_blocked()
+            for stage in completed:
+                await events.wait_for(
+                    _helper_is("stage_completed", stage=stage), start=first_end + 1
+                )
+            during = await _helper_status(client)
+        second_start, second_end = await events.wait_for_run(start=first_end + 1)
+
+    assert _helper_completions(events.events[second_start : second_end + 1]) == {
+        "demo/held": types.StageStatus.RAN,
+        "demo/kept": types.StageStatus.CACHED,
+        "demo/redone": types.StageStatus.RAN,
+        "demo/broken": types.StageStatus.FAILED,
+        "demo/after_broken": types.StageStatus.BLOCKED,
+        "demo/stopped": types.StageStatus.CANCELLED,
+    }
+    assert during == {"state": "active", "running": ["demo/held"], "pending": []}, (
+        f"status while only demo/held is unfinished: {during}"
+    )
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_status_lists_instances_and_no_template(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The template demo/cut is in neither list, before or after it expands; each instance it
+    adds is listed by its state: with one worker, one runs and the other is pending."""
+    hold_plan = tmp_path / "hold_plan"
+    hold_cut = tmp_path / "hold_cut"
+    pipeline = _helper_project(
+        tmp_path,
+        monkeypatch,
+        _MAPPED_SOURCE.format(hold_plan=str(hold_plan), hold_cut=str(hold_cut)),
+    )
+
+    async with (
+        _helper_served(pipeline, max_workers=1) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold_cut):
+            with _helper_holding(hold_plan):
+                await _helper_call(client, "run", {"stages": None})
+                await events.wait_for(_helper_is("stage_started", stage="demo/plan"))
+                producing = await _helper_status(client)
+            started = await events.wait_for(_helper_starts_one_of(*_INSTANCES))
+            expanded = await _helper_status(client)
+        await events.wait_for_run()
+
+    running = events.events[started]["stage"]
+    ready = [instance for instance in _INSTANCES if instance != running]
+    assert producing == {"state": "active", "running": ["demo/plan"], "pending": []}, (
+        f"status before the template expands: {producing}"
+    )
+    assert expanded == {"state": "active", "running": [running], "pending": ready}, (
+        f"status after the template expanded: {expanded}"
+    )
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_status_during_a_cancel_lists_running_until_they_end(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a ``cancel``, demo/slow still runs and demo/after, which the cancel keeps from
+    starting, is still pending until the engine marks it cancelled at the run's end."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/after"]})
+            await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            await _helper_call(client, "cancel", {})
+            await anyio.wait_all_tasks_blocked()
+            cancelling = await _helper_status(client)
+        start, end = await events.wait_for_run()
+        ended = await _helper_status(client)
+
+    assert _helper_completions(events.events[start : end + 1]) == {
+        "demo/slow": types.StageStatus.RAN,
+        "demo/after": types.StageStatus.CANCELLED,
+    }
+    assert cancelling == {"state": "active", "running": ["demo/slow"], "pending": ["demo/after"]}, (
+        f"status while the cancelled run stops: {cancelling}"
+    )
+    assert ended == _IDLE_STATUS, f"status after the cancelled run ended: {ended}"
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_status_keeps_its_three_keys(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Idle or during a run, the ``status`` result holds exactly ``state``, ``running`` and
+    ``pending``."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        idle = await _helper_status(client)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/after"]})
+            await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            during = await _helper_status(client)
+        await events.wait_for_run()
+
+    for result in (idle, during):
+        assert isinstance(result, dict), f"status gave {result}"
+        assert sorted(cast("dict[str, object]", result)) == ["pending", "running", "state"], result
+
+
+# =============================================================================
+# What `run` replies, through a served engine
+# =============================================================================
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_run_returns_the_id_of_the_run_it_starts(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``run`` with ``return_run_id: true`` on an idle engine names the run it starts, and every
+    event of that run carries that id."""
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(tmp_path / "hold"))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        reply = await _helper_call(client, "run", {"stages": ["demo/after"], "return_run_id": True})
+        run_id = _helper_named_run(reply)
+        await events.wait_for_run()
+
+    run_events = _helper_run_events(events.events, run_id)
+    assert {event["run_id"] for event in run_events} == {run_id}, run_events
+    assert _helper_completions(run_events) == {
+        "demo/slow": types.StageStatus.RAN,
+        "demo/after": types.StageStatus.RAN,
+    }
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_run_during_a_run_returns_the_restart_id(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``run`` with ``return_run_id: true`` during a run cancels it and names a new id N for the
+    restart it queues; the restart runs under N with the cancelled run's stages. The run's
+    manifest under N holds the time the restart started, and run history lists N before the
+    cancelled run."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow"]})
+            started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            cancelled_id = cast("str", events.events[started]["run_id"])
+            await _helper_after_the_second_of(cancelled_id)
+            reply = await _helper_call(
+                client, "run", {"stages": ["demo/after"], "return_run_id": True}
+            )
+        restart_id = _helper_named_run(reply)
+        restart_start = await events.wait_for(
+            _helper_is("engine_state_changed", state="active", run_id=restart_id)
+        )
+        await events.wait_for(_helper_is("engine_state_changed"), start=restart_start + 1)
+
+    with state.StateDB(config.get_state_dir()) as state_db:
+        listed = [run["run_id"] for run in state_db.list_runs()]
+        restart_manifest = state_db.read_run(restart_id)
+        cancelled_manifest = state_db.read_run(cancelled_id)
+    assert _helper_completions(_helper_run_events(events.events, cancelled_id)) == {
+        "demo/slow": types.StageStatus.RAN
+    }
+    assert _helper_completions(_helper_run_events(events.events, restart_id)) == {
+        "demo/slow": types.StageStatus.CACHED,
+        "demo/after": types.StageStatus.RAN,
+    }
+    assert listed == [restart_id, cancelled_id], f"run history lists {listed}"
+    assert restart_manifest is not None, f"no run manifest under {restart_id}"
+    assert cancelled_manifest is not None, f"no run manifest under {cancelled_id}"
+    assert datetime.datetime.fromisoformat(
+        restart_manifest["started_at"]
+    ) >= datetime.datetime.fromisoformat(cancelled_manifest["ended_at"]), (
+        "the restart's manifest holds a start before the cancelled run ended: "
+        + f"{restart_manifest['started_at']} < {cancelled_manifest['ended_at']}"
+    )
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_run_joining_a_queued_restart_returns_its_id(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``run`` with ``return_run_id: true`` while a restart with the session's options waits
+    under Q gets Q, and one run under Q runs both requests."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow"]})
+            await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            queued = await _helper_call(
+                client, "run", {"stages": ["demo/after"], "return_run_id": True}
+            )
+            joining = await _helper_call(
+                client, "run", {"stages": ["demo/other"], "return_run_id": True}
+            )
+        queued_id = _helper_named_run(queued)
+        queued_start = await events.wait_for(
+            _helper_is("engine_state_changed", state="active", run_id=queued_id)
+        )
+        await events.wait_for(_helper_is("engine_state_changed"), start=queued_start + 1)
+
+    assert _helper_named_run(joining) == queued_id, "the joining request was named another run"
+    assert _helper_completions(_helper_run_events(events.events, queued_id)) == {
+        "demo/slow": types.StageStatus.CACHED,
+        "demo/after": types.StageStatus.RAN,
+        "demo/other": types.StageStatus.RAN,
+    }
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_run_whose_client_left_still_starts(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A client sends ``run`` with ``return_run_id: true`` and closes its end at once: the run
+    still starts and runs, the server logs no error, and it goes on serving other clients."""
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(tmp_path / "hold"))
+    caplog.set_level(logging.ERROR, logger=agent_rpc.__name__)
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        async with await _Connection.open(served.socket_path) as leaving:
+            await leaving.send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "run",
+                    "params": {"stages": ["demo/other"], "return_run_id": True},
+                    "id": 1,
+                }
+            )
+        start, end = await events.wait_for_run()
+        after = await _helper_status(client)
+
+    assert _helper_completions(events.events[start : end + 1]) == {
+        "demo/other": types.StageStatus.RAN
+    }
+    assert after == _IDLE_STATUS, f"another client got {after}"
+    assert _helper_logged_errors(caplog) == [], "the server logged an error for the client"
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_replay_of_a_cancelled_run_never_takes_its_id(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``run`` during a run cancels it; the replay that runs the cancelled run's stages with
+    the new request's runs under another id than the cancelled run's."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow"]})
+            started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            cancelled_id = cast("str", events.events[started]["run_id"])
+            await _helper_call(client, "run", {"stages": ["demo/after"]})
+        replay_start = await events.wait_for(_helper_starts_a_run_but(cancelled_id))
+        replay_id = cast("str", events.events[replay_start]["run_id"])
+        await events.wait_for(_helper_is("engine_state_changed"), start=replay_start + 1)
+
+    assert replay_id not in (cancelled_id, ""), f"the replay ran under {replay_id!r}"
+    assert _helper_completions(_helper_run_events(events.events, replay_id)) == {
+        "demo/slow": types.StageStatus.CACHED,
+        "demo/after": types.StageStatus.RAN,
+    }
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_queued_request_whose_stages_a_reload_removes_is_dropped(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``run`` of demo/other waits to replay; an edit that removes demo/other reloads once the
+    running run ends, and the engine drops the request: demo/other never starts."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+    caplog.set_level(logging.INFO, logger=engine.__name__)
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow"]})
+            started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            await _helper_call(client, "run", {"stages": ["demo/other"]})
+            (project.get_project_root() / "pipeline.py").write_text(
+                _helper_held_source(hold, other_call="")
+            )
+            await _helper_wait_deferred(caplog)
+        reload = await events.wait_for(_helper_is("pipeline_reloaded", error=None), start=started)
+        rerun_start, rerun_end = await events.wait_for_run(start=reload)
+
+    assert events.events[reload]["stages_removed"] == ["demo/other"], events.events[reload]
+    assert "demo/other" not in _helper_started(events.events[started:]), (
+        "the request of the removed stage ran"
+    )
+    assert _helper_completions(events.events[rerun_start : rerun_end + 1]) == {
+        "demo/slow": types.StageStatus.CACHED,
+        "demo/after": types.StageStatus.RAN,
+        "demo/twin": types.StageStatus.RAN,
+    }
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_reload_that_empties_a_queued_request_ends_its_id(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``run`` of demo/other with ``return_run_id: true`` waits under Q; a reload removes
+    demo/other. The engine ends Q as a run of no stage: ``active`` then ``idle``, both under Q,
+    with no event between them, so a client that waits on Q sees its end."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+    caplog.set_level(logging.INFO, logger=engine.__name__)
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow"]})
+            started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            reply = await _helper_call(
+                client, "run", {"stages": ["demo/other"], "return_run_id": True}
+            )
+            queued_id = _helper_named_run(reply)
+            (project.get_project_root() / "pipeline.py").write_text(
+                _helper_held_source(hold, other_call="")
+            )
+            await _helper_wait_deferred(caplog)
+        await events.wait_for(
+            _helper_is("engine_state_changed", state="idle", run_id=queued_id), start=started
+        )
+        reload = await events.wait_for(_helper_is("pipeline_reloaded", error=None), start=started)
+        rerun = await events.wait_for(_helper_starts_a_run_but(queued_id), start=reload)
+        await events.wait_for(_helper_is("engine_state_changed"), start=rerun + 1)
+
+    assert _helper_state_changes(events.events, queued_id) == ["active", "idle"], (
+        f"the emptied request's id changed state as {_helper_state_changes(events.events, queued_id)}"
+    )
+    assert [event["type"] for event in _helper_run_events(events.events, queued_id)] == [
+        "engine_state_changed",
+        "engine_state_changed",
+    ], "the emptied request's run is not one of no event"
+    assert [event for event in events.events if event["run_id"] == queued_id] == (
+        _helper_run_events(events.events, queued_id)
+    ), "an event outside the emptied request's two state changes carries its id"
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_reload_that_empties_the_restart_replays_the_cancelled_run_under_its_own_id(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A restart named N cancels a run; a reload deferred to that run's end removes every stage
+    of N. N ends as a run of no stage, and the cancelled run's stages replay with the reload's
+    re-run under the id the engine made for them when the restart cancelled their run: neither
+    the cancelled run's id nor N, and no later than N."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+    caplog.set_level(logging.INFO, logger=engine.__name__)
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow"]})
+            started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            cancelled_id = cast("str", events.events[started]["run_id"])
+            reply = await _helper_call(
+                client, "run", {"stages": ["demo/other"], "return_run_id": True}
+            )
+            restart_id = _helper_named_run(reply)
+            (project.get_project_root() / "pipeline.py").write_text(
+                _helper_held_source(hold, other_call="")
+            )
+            await _helper_wait_deferred(caplog)
+            # A run id made from here on carries a later time than N
+            await _helper_after_the_second_of(restart_id)
+        reload = await events.wait_for(_helper_is("pipeline_reloaded", error=None), start=started)
+        replay_start = await events.wait_for(_helper_starts_a_run_but(restart_id), start=reload)
+        replay_id = cast("str", events.events[replay_start]["run_id"])
+        await events.wait_for(_helper_is("engine_state_changed"), start=replay_start + 1)
+        await events.wait_for(
+            _helper_is("engine_state_changed", state="idle", run_id=restart_id), start=started
+        )
+
+    assert _helper_state_changes(events.events, restart_id) == ["active", "idle"], (
+        f"the emptied restart changed state as {_helper_state_changes(events.events, restart_id)}"
+    )
+    assert replay_id not in (cancelled_id, restart_id, ""), f"the replay ran under {replay_id!r}"
+    replay_time = run_history.run_id_time(replay_id)
+    restart_time = run_history.run_id_time(restart_id)
+    assert replay_time is not None and restart_time is not None, (replay_id, restart_id)
+    assert replay_time <= restart_time, (
+        f"the replay's id {replay_id} was made after the restart's {restart_id}"
+    )
+    assert _helper_completions(_helper_run_events(events.events, replay_id)) == {
+        "demo/slow": types.StageStatus.CACHED,
+        "demo/after": types.StageStatus.RAN,
+        "demo/twin": types.StageStatus.RAN,
+    }
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_run_start_that_drops_an_emptied_queued_request_ends_its_id(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request waits to replay under S naming demo/gone, a stage the loaded pipeline no longer
+    has (the test puts it in the queue). A ``run`` with the same options takes it when its run
+    starts, drops it, and ends S as a run of no stage; the ``run`` runs under its own id."""
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(tmp_path / "hold"))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        stale_id = run_history.generate_run_id()
+        stale = served.eng.session_request(["demo/gone"], force=False, reason="agent")
+        stale["run_id"] = stale_id
+        monkeypatch.setattr(served.eng, "_restart_pending", [stale])
+        reply = await _helper_call(client, "run", {"stages": ["demo/other"], "return_run_id": True})
+        run_id = _helper_named_run(reply)
+        run_start = await events.wait_for(
+            _helper_is("engine_state_changed", state="active", run_id=run_id)
+        )
+        await events.wait_for(_helper_is("engine_state_changed"), start=run_start + 1)
+
+    assert _helper_state_changes(events.events, stale_id) == ["active", "idle"], (
+        f"the dropped request's id changed state as {_helper_state_changes(events.events, stale_id)}"
+    )
+    assert [event for event in events.events if event["run_id"] == stale_id] == (
+        _helper_run_events(events.events, stale_id)
+    ), "an event outside the dropped request's two state changes carries its id"
+    assert run_id != stale_id, "the run took the dropped request's id"
+    assert _helper_completions(_helper_run_events(events.events, run_id)) == {
+        "demo/other": types.StageStatus.RAN
+    }
+
+
+# =============================================================================
+# What a client sees after a failed reload
+# =============================================================================
+
+_SYNTAX_ERROR_SOURCE = "def broken(:\n"
+
+
+def _helper_syntax_error(pipeline_py: pathlib.Path) -> str:
+    """The error of a reload of ``_SYNTAX_ERROR_SOURCE`` at ``pipeline_py``."""
+    return f"Failed to load {pipeline_py}: invalid syntax (pipeline.py, line 1)"
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_failed_reload_event_ends_the_wait(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit that puts a syntax error in pipeline.py while the engine is idle: the events
+    hold one ``pipeline_reloaded`` whose ``error`` names pipeline.py and the syntax error, with
+    no run id, and no run starts after it."""
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(tmp_path / "hold"))
+    pipeline_py = project.get_project_root() / "pipeline.py"
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        await events.poll()
+        edited = len(events.events)
+        pipeline_py.write_text(_SYNTAX_ERROR_SOURCE)
+        failed = await events.wait_for(_helper_is("pipeline_reloaded"), start=edited)
+        await anyio.wait_all_tasks_blocked()
+        await events.poll()
+        after = await _helper_status(client)
+
+    assert events.events[failed]["error"] == _helper_syntax_error(pipeline_py), events.events[
+        failed
+    ]
+    assert events.events[failed]["run_id"] == "", events.events[failed]
+    assert [
+        event for event in events.events[failed:] if event["type"] == "engine_state_changed"
+    ] == [], "the engine changed state after the failed reload"
+    assert after == _IDLE_STATUS, f"status after the failed reload: {after}"
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_failed_reload_after_a_run_ends_the_wait(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The same edit during a run: the reload waits for the run to end; then come
+    ``pipeline_reloaded`` with the error and ``engine_state_changed`` with state ``idle``, and
+    no run starts."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+    pipeline_py = project.get_project_root() / "pipeline.py"
+    caplog.set_level(logging.INFO, logger=engine.__name__)
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow"]})
+            started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            pipeline_py.write_text(_SYNTAX_ERROR_SOURCE)
+            await _helper_wait_deferred(caplog)
+        failed = await events.wait_for(_helper_is("pipeline_reloaded"), start=started)
+        await events.wait_for(_helper_is("engine_state_changed"), start=failed)
+        await anyio.wait_all_tasks_blocked()
+        await events.poll()
+
+    changes = [
+        (event["type"], event.get("state"), event.get("error"))
+        for event in events.events[started:]
+        if event["type"] in ("pipeline_reloaded", "engine_state_changed")
+    ]
+    assert changes[:2] == [
+        ("pipeline_reloaded", None, _helper_syntax_error(pipeline_py)),
+        ("engine_state_changed", "idle", None),
+    ], f"after the run: {changes}"
+    assert ("engine_state_changed", "active", None) not in changes, (
+        f"a run started after the failed reload: {changes}"
+    )
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_fix_after_a_failed_reload_runs_under_the_queued_id(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``run`` with ``return_run_id: true`` queued under Q, then a failed reload: Q waits.
+    The edit that fixes the error reloads, and the re-run runs under Q, since it merges the
+    request that waits under Q."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+    pipeline_py = project.get_project_root() / "pipeline.py"
+    caplog.set_level(logging.INFO, logger=engine.__name__)
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow"]})
+            started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            queued_id = _helper_named_run(
+                await _helper_call(client, "run", {"stages": ["demo/after"], "return_run_id": True})
+            )
+            pipeline_py.write_text(_SYNTAX_ERROR_SOURCE)
+            await _helper_wait_deferred(caplog)
+        failed = await events.wait_for(_helper_is("pipeline_reloaded"), start=started)
+        await events.wait_for(_helper_is("engine_state_changed", state="idle"), start=failed)
+        pipeline_py.write_text(_helper_held_source(hold))
+        fixed = await events.wait_for(_helper_is("pipeline_reloaded", error=None), start=failed + 1)
+        fixed_start, fixed_end = await events.wait_for_run(start=fixed)
+
+    assert events.events[failed]["error"] == _helper_syntax_error(pipeline_py), events.events[
+        failed
+    ]
+    assert events.events[fixed_start]["run_id"] == queued_id, (
+        f"the run after the fix ran under {events.events[fixed_start]['run_id']}, not {queued_id}"
+    )
+    assert _helper_completions(events.events[fixed_start : fixed_end + 1]) == {
+        "demo/slow": types.StageStatus.CACHED,
+        "demo/after": types.StageStatus.RAN,
+        "demo/twin": types.StageStatus.RAN,
+        "demo/other": types.StageStatus.RAN,
+    }
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_request_queued_before_a_failed_reload_replays_after_the_fix(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A forced ``run`` of demo/after queued before a failed reload: nothing runs while the
+    pipeline is invalid, and the request replays with the re-run after the fix."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+    pipeline_py = project.get_project_root() / "pipeline.py"
+    caplog.set_level(logging.INFO, logger=engine.__name__)
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow"]})
+            started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            await _helper_call(client, "run", {"stages": ["demo/after"], "force": True})
+            pipeline_py.write_text(_SYNTAX_ERROR_SOURCE)
+            await _helper_wait_deferred(caplog)
+        failed = await events.wait_for(_helper_is("pipeline_reloaded"), start=started)
+        await events.wait_for(_helper_is("engine_state_changed", state="idle"), start=failed)
+        pipeline_py.write_text(_helper_held_source(hold))
+        fixed = await events.wait_for(_helper_is("pipeline_reloaded", error=None), start=failed + 1)
+        fixed_start, fixed_end = await events.wait_for_run(start=fixed)
+
+    assert events.events[failed]["error"] == _helper_syntax_error(pipeline_py), events.events[
+        failed
+    ]
+    assert _helper_started(events.events[failed:fixed]) == [], "a stage ran before the fix"
+    assert _helper_completions(events.events[fixed_start : fixed_end + 1]) == {
+        "demo/slow": types.StageStatus.RAN,
+        "demo/after": types.StageStatus.RAN,
+        "demo/twin": types.StageStatus.RAN,
+        "demo/other": types.StageStatus.RAN,
+    }
+
+
+# =============================================================================
+# `set_on_error` over the socket
+# =============================================================================
+
+# demo/failing fails, once the file HOLD_FAILING is gone; demo/slow waits while the file HOLD
+# exists; demo/downstream reads demo/slow's output, so it runs after a failure only in
+# keep-going mode
+_KEEP_GOING_SOURCE = """\
+import os
+import time
+
+from pivot.compose import Pipeline, stage
+
+HOLD = {hold!r}
+HOLD_FAILING = {hold_failing!r}
+
+
+@stage
+def failing(text: str) -> str:
+    while os.path.exists(HOLD_FAILING):
+        time.sleep(0.05)
+    raise RuntimeError("failing on purpose")
+
+
+@stage
+def slow(text: str) -> str:
+    while os.path.exists(HOLD):
+        time.sleep(0.05)
+    return text
+
+
+@stage
+def downstream(text: str) -> str:
+    return text + "-downstream"
+
+
+@stage
+def needs(text: str) -> str:
+    return text
+
+
+with Pipeline("demo") as pipeline:
+    raw = pipeline.input("data.txt")
+    failing(raw)
+    downstream(slow(raw))
+{needs_call}"""
+
+# demo/needs reads data/raw/missing.txt, which no test writes before it says so
+_NEEDS_CALL = '    needs(pipeline.input("missing.txt"))\n'
+
+_KEEP_GOING_INPUTS = {"data/raw/data.txt": "1"}
+
+_KEEP_GOING_REPLY: dict[str, object] = {"jsonrpc": "2.0", "result": True, "id": "set_on_error"}
+
+
+def _helper_keep_going_source(tmp_path: pathlib.Path, *, needs_call: str = "") -> str:
+    """``_KEEP_GOING_SOURCE`` for the files ``tmp_path/hold`` and ``tmp_path/hold_failing``."""
+    return _KEEP_GOING_SOURCE.format(
+        hold=str(tmp_path / "hold"),
+        hold_failing=str(tmp_path / "hold_failing"),
+        needs_call=needs_call,
+    )
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_set_on_error_reaches_the_next_watch_rerun(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``set_on_error`` with ``keep_going``, then a watch rerun in which demo/failing fails:
+    demo/downstream, which does not depend on it, still runs."""
+    pipeline = _helper_project(
+        tmp_path, monkeypatch, _helper_keep_going_source(tmp_path), _KEEP_GOING_INPUTS
+    )
+    root = project.get_project_root()
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        accepted = await _helper_call(client, "set_on_error", {"mode": "keep_going"})
+        await events.poll()
+        edited = len(events.events)
+        with _helper_holding(tmp_path / "hold"):
+            (root / "data" / "raw" / "data.txt").write_text("2")
+            await events.wait_for(_helper_is("stage_completed", stage="demo/failing"), start=edited)
+        rerun_start, rerun_end = await events.wait_for_run(start=edited)
+
+    assert accepted == _KEEP_GOING_REPLY, f"set_on_error got {accepted}"
+    assert _helper_completions(events.events[rerun_start : rerun_end + 1]) == {
+        "demo/failing": types.StageStatus.FAILED,
+        "demo/slow": types.StageStatus.RAN,
+        "demo/downstream": types.StageStatus.RAN,
+    }
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_set_on_error_leaves_the_running_run_alone(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``set_on_error`` with ``keep_going`` during a run of mode ``fail``: that run keeps
+    ``fail``, so demo/downstream is blocked when demo/failing fails; the next run, a watch
+    rerun, takes ``keep_going`` and runs it."""
+    pipeline = _helper_project(
+        tmp_path, monkeypatch, _helper_keep_going_source(tmp_path), _KEEP_GOING_INPUTS
+    )
+    root = project.get_project_root()
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(tmp_path / "hold"):
+            with _helper_holding(tmp_path / "hold_failing"):
+                await _helper_call(client, "run", {"stages": None})
+                await events.wait_for(_helper_is("stage_started", stage="demo/failing"))
+                await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+                accepted = await _helper_call(client, "set_on_error", {"mode": "keep_going"})
+            await events.wait_for(_helper_is("stage_completed", stage="demo/failing"))
+        first_start, first_end = await events.wait_for_run()
+        # demo/slow waits until demo/failing has failed, as in the first run
+        with _helper_holding(tmp_path / "hold"):
+            (root / "data" / "raw" / "data.txt").write_text("2")
+            await events.wait_for(
+                _helper_is("stage_completed", stage="demo/failing"), start=first_end + 1
+            )
+        rerun_start, rerun_end = await events.wait_for_run(start=first_end + 1)
+
+    assert accepted == _KEEP_GOING_REPLY, f"set_on_error got {accepted}"
+    assert _helper_completions(events.events[first_start : first_end + 1]) == {
+        "demo/failing": types.StageStatus.FAILED,
+        "demo/slow": types.StageStatus.RAN,
+        "demo/downstream": types.StageStatus.BLOCKED,
+    }, "the run in progress did not keep its mode"
+    assert _helper_completions(events.events[rerun_start : rerun_end + 1]) == {
+        "demo/failing": types.StageStatus.FAILED,
+        "demo/slow": types.StageStatus.RAN,
+        "demo/downstream": types.StageStatus.RAN,
+    }, "the next run did not take the new mode"
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_set_on_error_during_a_run_reaches_the_request_a_missing_input_holds(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``set_on_error`` with ``keep_going`` during a run that then stops on the missing input
+    data/raw/missing.txt: when the input arrives, the request the stop held runs with
+    ``keep_going``."""
+    pipeline = _helper_project(
+        tmp_path,
+        monkeypatch,
+        _helper_keep_going_source(tmp_path, needs_call=_NEEDS_CALL),
+        _KEEP_GOING_INPUTS,
+    )
+    root = project.get_project_root()
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        # The run waits for each reader of the registry before it checks its inputs
+        async with served.eng.reading_registry():
+            await _helper_call(client, "run", {"stages": None})
+            await events.wait_for(_helper_is("engine_state_changed", state="active"))
+            accepted = await _helper_call(client, "set_on_error", {"mode": "keep_going"})
+        stopped_start, stopped_end = await events.wait_for_run()
+        with _helper_holding(tmp_path / "hold"):
+            (root / "data" / "raw" / "missing.txt").write_text("m")
+            recovered = await events.wait_for(
+                _helper_is("engine_state_changed", state="active"), start=stopped_end + 1
+            )
+            await events.wait_for(
+                _helper_is("stage_completed", stage="demo/failing"), start=recovered
+            )
+        recovered_start, recovered_end = await events.wait_for_run(start=stopped_end + 1)
+
+    assert accepted == _KEEP_GOING_REPLY, f"set_on_error got {accepted}"
+    assert _helper_completions(events.events[stopped_start : stopped_end + 1]) == {}, (
+        "the run ran a stage although an input was missing"
+    )
+    assert _helper_completions(events.events[recovered_start : recovered_end + 1]) == {
+        "demo/failing": types.StageStatus.FAILED,
+        "demo/slow": types.StageStatus.RAN,
+        "demo/downstream": types.StageStatus.RAN,
+        "demo/needs": types.StageStatus.RAN,
+    }, "the held request did not take the new mode"
+
+
+# demo/needs reads data/raw/missing.txt, which never exists; demo/healthy returns VERSION
+_SKIP_SOURCE = """\
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def healthy() -> str:
+    return {version!r}
+
+
+@stage
+def needs(text: str) -> str:
+    return text
+
+
+with Pipeline("demo") as pipeline:
+    healthy()
+    needs(pipeline.input("missing.txt"))
+"""
+
+
+def _helper_ends_the_skip(event: dict[str, object]) -> bool:
+    """Whether a polled event is demo/healthy's completion, or the pipeline found invalid."""
+    return (event["type"] == "stage_completed" and event["stage"] == "demo/healthy") or (
+        event["type"] == "pipeline_reloaded" and event["error"] is not None
+    )
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_set_on_error_changes_the_reload_skip_of_missing_dependencies(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A watch session across all pipelines started in mode ``fail``; ``set_on_error`` with
+    ``keep_going``; then an edit of pipeline.py. The reload's re-run leaves out demo/needs,
+    whose input is missing, and runs demo/healthy, as keep-going across all pipelines does."""
+    _helper_project(tmp_path, monkeypatch, _SKIP_SOURCE.format(version="v1"))
+    root = project.get_project_root()
+    pipeline = discovery.discover_pipeline(root, all_pipelines=True)
+    assert pipeline is not None, "pipeline.py should define a pipeline"
+
+    async with (
+        _helper_served(pipeline, watch=True, all_pipelines=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        accepted = await _helper_call(client, "set_on_error", {"mode": "keep_going"})
+        await events.poll()
+        edited = len(events.events)
+        (root / "pipeline.py").write_text(_SKIP_SOURCE.format(version="v2"))
+        reload = await events.wait_for(_helper_is("pipeline_reloaded", error=None), start=edited)
+        outcome = await events.wait_for(_helper_ends_the_skip, start=reload + 1)
+        await events.wait_for(_helper_is("engine_state_changed", state="idle"), start=outcome)
+
+    assert accepted == _KEEP_GOING_REPLY, f"set_on_error got {accepted}"
+    assert (events.events[outcome]["type"], events.events[outcome].get("status")) == (
+        "stage_completed",
+        types.StageStatus.RAN,
+    ), f"the reload's re-run ended as {events.events[outcome]}"
+
+
+# CI: the served engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_cancel_over_the_socket_starts_no_new_stage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After ``cancel`` over the socket, the run starts no new stage: demo/slow, already
+    running, ends, and demo/after, which waited for it, is cancelled."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+
+    async with (
+        _helper_served(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/after"]})
+            await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            cancelled = await _helper_call(client, "cancel", {})
+            await anyio.wait_all_tasks_blocked()
+        start, end = await events.wait_for_run()
+
+    assert cancelled == {"jsonrpc": "2.0", "result": "accepted", "id": "cancel"}, cancelled
+    assert _helper_started(events.events[start : end + 1]) == ["demo/slow"], (
+        "the cancelled run started a stage after the cancel"
+    )
+    assert _helper_completions(events.events[start : end + 1]) == {
+        "demo/slow": types.StageStatus.RAN,
+        "demo/after": types.StageStatus.CANCELLED,
+    }
