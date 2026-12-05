@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import functools
 import os
 import re
@@ -14,9 +13,10 @@ from hypothesis import strategies as st
 
 from pivot import config_files, exceptions, project
 from pivot.remote import config as remote_config
+from tests import helpers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable
     from pathlib import Path
 
 # -----------------------------------------------------------------------------
@@ -186,16 +186,6 @@ def config_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     pivot_dir.mkdir()
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     return tmp_path
-
-
-@contextlib.contextmanager
-def _helper_umask(value: int) -> Generator[None]:
-    """The process umask set to ``value`` inside the block, and the previous umask back after it."""
-    previous = os.umask(value)
-    try:
-        yield
-    finally:
-        os.umask(previous)
 
 
 def test_add_remote(config_project: Path) -> None:
@@ -442,7 +432,8 @@ def test_add_remote_refuses_a_config_that_is_not_a_mapping(config_project: Path)
     ],
 )
 def test_add_remote_keeps_a_file_of_only_comments(config_project: Path, before: str) -> None:
-    """A project file that holds only a comment keeps it; the new remote follows it."""
+    """A project file that parses to no document keeps its comment lines and loses its other
+    lines (a directive, document markers, a bare null); the new remote follows them."""
     config_path = config_project / ".pivot" / "config.yaml"
     config_path.write_text(before)
 
@@ -472,6 +463,26 @@ def test_remove_remote_held_by_the_global_file_names_it_and_changes_no_file(
     assert project_path.read_bytes() == b"remotes:\n  origin: s3://b/p\n"
 
 
+def test_remove_remote_names_the_global_file_while_another_project_value_is_invalid(
+    config_project: Path,
+) -> None:
+    """The global file itself is asked whether it holds the remote: an invalid value elsewhere in
+    the project file, which fails the merged config, does not hide that answer."""
+    global_path = config_files.get_global_config_path()
+    global_path.parent.mkdir(parents=True)
+    global_path.write_text("remotes:\n  g: s3://g/p\n")
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text("core:\n  max_workers: abc\n")
+
+    with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
+        remote_config.remove_remote("g")
+
+    message = str(exc_info.value)
+    assert str(global_path) in message, message
+    assert "pivot config unset --global remotes.g" in message, message
+    assert project_path.read_bytes() == b"core:\n  max_workers: abc\n"
+
+
 # -----------------------------------------------------------------------------
 # Edits Keep the File's Mode and Link
 # -----------------------------------------------------------------------------
@@ -486,7 +497,7 @@ def test_add_remote_keeps_the_mode_of_the_project_file(config_project: Path, mod
     config_path.write_text("core:\n  max_workers: 4\n")
     config_path.chmod(mode)
 
-    with _helper_umask(0o022):
+    with helpers.umask(0o022):
         remote_config.add_remote("origin", "s3://b/p")
 
     assert stat.S_IMODE(config_path.stat().st_mode) == mode
@@ -505,7 +516,7 @@ def test_add_remote_creates_the_project_file_with_the_umask_mode(
     """A project file the edit creates gets the mode a new file gets under the umask."""
     config_path = config_project / ".pivot" / "config.yaml"
 
-    with _helper_umask(umask):
+    with helpers.umask(umask):
         remote_config.add_remote("origin", "s3://b/p")
 
     assert stat.S_IMODE(config_path.stat().st_mode) == expected_mode
@@ -529,7 +540,7 @@ def test_add_remote_writes_through_a_link_to_a_missing_project_file(
     link = relative or str(target)
     config_path.symlink_to(link)
 
-    with _helper_umask(0o022):
+    with helpers.umask(0o022):
         remote_config.add_remote("origin", "s3://b/p")
 
     assert config_path.is_symlink(), "the project file is no longer a link"

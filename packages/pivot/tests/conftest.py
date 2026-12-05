@@ -275,8 +275,8 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
 
 
 # The XDG base directories that hold other tools' caches and data, each with its default under
-# ``HOME``. Config (``XDG_CONFIG_HOME``) is left out: the isolated home keeps a developer's own
-# tool config, git's included, out of the tests, as the installed-CLI tests' home does.
+# ``HOME``. ``XDG_CONFIG_HOME`` is left as it is: where it is unset, a tool's config (git's) is
+# looked up under the isolated home, as under the installed-CLI tests' home.
 _XDG_STORAGE_DEFAULTS = (
     ("XDG_CACHE_HOME", ".cache"),
     ("XDG_DATA_HOME", ".local/share"),

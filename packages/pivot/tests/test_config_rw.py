@@ -7,6 +7,7 @@ import pytest
 
 from pivot import config_files, project
 from pivot.config import io, models
+from tests import helpers
 
 # --- parse_dotted_key tests ---
 
@@ -135,8 +136,6 @@ def test_load_config_file_empty_returns_empty(tmp_path: pathlib.Path) -> None:
 
 
 def test_edit_config_creates_file(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
 
@@ -153,8 +152,6 @@ def test_edit_config_creates_file(tmp_path: pathlib.Path, monkeypatch: pytest.Mo
 def test_edit_config_creates_parent_dirs(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     monkeypatch.setattr(
         io, "get_local_config_path", lambda: tmp_path / "nested" / "dir" / "config.yaml"
@@ -170,8 +167,6 @@ def test_edit_config_creates_parent_dirs(
 def test_edit_config_preserves_comments(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
 
@@ -260,8 +255,6 @@ def test_get_merged_config_merges_sections(
 def test_get_config_value_returns_local_value(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
     monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
@@ -278,8 +271,6 @@ def test_get_config_value_returns_local_value(
 def test_get_config_value_returns_global_value(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
 
@@ -296,8 +287,6 @@ def test_get_config_value_returns_global_value(
 def test_get_config_value_returns_default_value(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
     monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
@@ -311,8 +300,6 @@ def test_get_config_value_returns_default_value(
 def test_get_config_value_returns_none_for_unknown(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
     monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
@@ -329,8 +316,6 @@ def test_get_config_value_returns_none_for_unknown(
 def test_set_config_value_creates_local_file(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
     monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
@@ -346,8 +331,6 @@ def test_set_config_value_creates_local_file(
 def test_set_config_value_creates_global_file(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
 
@@ -362,8 +345,6 @@ def test_set_config_value_creates_global_file(
 def test_set_config_value_updates_existing(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
     monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
@@ -381,8 +362,6 @@ def test_set_config_value_updates_existing(
 def test_set_config_value_sets_remotes(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
     monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
@@ -413,11 +392,8 @@ def test_a_save_never_makes_a_private_config_readable_through_its_new_file(
         real_fchmod(fd, mode)
 
     monkeypatch.setattr(os, "fchmod", recording_fchmod)
-    previous_umask = os.umask(0o022)
-    try:
+    with helpers.umask(0o022):
         io.set_config_value("cache.dir", "/new", scope=models.ConfigScope.LOCAL)
-    finally:
-        os.umask(previous_umask)
 
     assert created_modes == [0o600]
     assert stat.S_IMODE(local_file.stat().st_mode) == 0o600
@@ -429,8 +405,6 @@ def test_a_save_never_makes_a_private_config_readable_through_its_new_file(
 def test_unset_config_value_removes_key(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
     monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
@@ -449,8 +423,6 @@ def test_unset_config_value_removes_key(
 def test_unset_config_value_returns_false_for_missing(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
     monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
@@ -464,8 +436,6 @@ def test_unset_config_value_returns_false_for_missing(
 def test_unset_config_value_cleans_empty_sections(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pivot.config import models
-
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     (tmp_path / ".pivot").mkdir()
     monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
