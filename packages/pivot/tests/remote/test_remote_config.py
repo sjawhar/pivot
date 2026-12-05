@@ -184,8 +184,6 @@ def config_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     pivot_dir = tmp_path / ".pivot"
     pivot_dir.mkdir()
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
-    # The tests never read the developer's global config.
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     return tmp_path
 
 

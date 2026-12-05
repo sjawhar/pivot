@@ -439,16 +439,16 @@ _052_EXIT_CODES: dict[str, dict[str, int]] = {
 
 # The exit codes this build gives on purpose where 0.5.2's differ, by (case, command).
 _RULED_EXIT_CODES: dict[tuple[str, str], int] = {
-    # Rulings (coordinator): `show` exits 0 where the base project's run is in `.pivot` and the
-    # directory 0.5.2 reads holds none, where 0.5.2 finds no runs and exits 1: it reads a run that
-    # exists and creates no state. Under '', 0.5.2 reads the project root (11:16Z). Under an
-    # unwritable `s1` holding only an empty database, Pivot reads the runs of both state
-    # directories (10-28); every other command there keeps 0.5.2's code, `checkout`'s 1 included.
+    # Rulings: `show` exits 0 where the base project's run is in `.pivot` and the directory 0.5.2
+    # reads holds none, where 0.5.2 finds no runs and exits 1: it reads a run that exists and
+    # creates no state. Under '', 0.5.2 reads the project root. Under an unwritable `s1` holding
+    # only an empty database, Pivot reads the runs of both state directories; every other command
+    # there keeps 0.5.2's code, `checkout`'s 1 included.
     ("empty", "show"): 0,
     ("unwritable-empty-database", "show"): 0,
-    # Ruling (coordinator, 10-28): #516 makes `status` read the hash cache read-only and
-    # best-effort, so a configured path whose parent is read-only, or that runs through a regular
-    # file, no longer fails it. Main 27488ddc exits 0 there too; 0.5.2 exits 1.
+    # Ruling: `status` reads the hash cache read-only and best-effort, so a configured path whose
+    # parent is read-only, or that runs through a regular file, no longer fails it. The main
+    # branch exits 0 there too; 0.5.2 exits 1.
     ("regular-file", "status"): 0,
     ("read-only-parent", "status"): 0,
     # Ruling: `remote list` reads the merged configuration, as `config list` and `push` do, so a

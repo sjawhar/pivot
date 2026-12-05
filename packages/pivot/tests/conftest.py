@@ -275,6 +275,16 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
 
 
 @pytest.fixture(autouse=True)
+def isolated_home(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point ``HOME`` at an empty directory of the test's own, outside ``tmp_path``, so no test
+    reads the developer's global config (``~/.config/pivot/config.yaml``), whose remotes and
+    other values merge into the project's. A test that sets ``HOME`` itself overrides this."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
+@pytest.fixture(autouse=True)
 def restore_import_machinery(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Give the next test the import machinery this test started with.
 
