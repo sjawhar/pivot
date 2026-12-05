@@ -1134,8 +1134,9 @@ Set a configuration value.
 
 `config set` and `config unset` rewrite the file in one step and keep the rest of it: its other
 keys and its comments (a file that holds only comments keeps them above the new keys), and its
-mode (a new file gets the mode the umask gives). A config file that is a symbolic link stays one:
-the file it names is the one rewritten.
+mode. A config file that `config set` creates is readable by its owner alone (mode 0600),
+whatever the umask, since a remote URL can hold credentials. A config file that is a symbolic
+link stays one: the file it names is the one rewritten.
 
 ```bash
 pivot config set KEY VALUE [OPTIONS]

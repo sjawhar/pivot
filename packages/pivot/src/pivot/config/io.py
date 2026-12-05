@@ -27,6 +27,9 @@ DEFAULT_CHECKOUT_MODE_ORDER: list[models.CheckoutMode] = list(models.CheckoutMod
 
 _CACHE_GITIGNORE_CONTENT = "# Pivot cache; never commit it\n*\n"
 
+# The mode of a config file a write creates: a config can hold a remote URL's credentials.
+_NEW_CONFIG_MODE = 0o600
+
 
 def get_local_config_path(root: pathlib.Path | None = None) -> pathlib.Path:
     """The supplied or current project's config path (.pivot/config.yaml)."""
@@ -79,29 +82,26 @@ def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") 
 
     ``path`` is resolved through its links (a chain of them, or one to a file not made yet), so a
     link at ``path`` stays a link and the file it names gets the contents. The rename gives the
-    file the new file's mode, so the new file takes the mode of the file it replaces. It is created
-    with that mode, not with 0o666 under the umask, which can be wider, so a private config is
-    never readable through the new file; the mode is set again once the file is open, since the
-    umask may have taken bits from it at creation. A file the save creates gets the mode
-    ``open(path, "w")`` gives it under the process umask.
+    file the new file's mode, so the new file takes the mode of the file it replaces, or 0o600
+    for a file the save creates: a config can hold a remote URL's credentials, so a new one is
+    readable by its owner alone. The new file is created with that mode, not with 0o666 under the
+    umask, which can be wider, so a private config is never readable through it; the mode is set
+    again once the file is open, since the umask may have taken bits from it at creation.
     """
     target = pathlib.Path(os.path.realpath(path))
     tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
 
     try:
         try:
-            mode: int | None = stat.S_IMODE(target.stat().st_mode)
+            mode = stat.S_IMODE(target.stat().st_mode)
         except FileNotFoundError:
-            mode = None
-        fd = os.open(
-            tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else mode
-        )
+            mode = _NEW_CONFIG_MODE
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         try:
             yaml = ruamel.yaml.YAML(typ="rt")
             yaml.default_flow_style = False
             with os.fdopen(fd, "w") as f:
-                if mode is not None:
-                    os.fchmod(fd, mode)
+                os.fchmod(fd, mode)
                 f.write(header)
                 yaml.dump(data, f)
             os.rename(tmp_path, target)
