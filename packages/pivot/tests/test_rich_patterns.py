@@ -8,6 +8,7 @@ escapes with its own escape; and a run of 200,000 characters takes under a secon
 
 from __future__ import annotations
 
+import importlib.metadata
 import subprocess
 import sys
 import time
@@ -18,6 +19,7 @@ import pytest
 import rich.markup
 import rich.text
 from hypothesis import strategies as st
+from packaging import requirements
 
 from pivot import display, rich_patterns
 
@@ -190,6 +192,28 @@ def test_a_rich_with_another_tag_pattern_escapes_with_its_own_escape() -> None:
     assert result.stdout.splitlines() == [r"rich:a\x1b[b]", pattern], (
         f"the escape, then Rich's tag pattern: {result.stdout!r}"
     )
+
+
+# =============================================================================
+# Every Rich that pivot admits escapes as Pivot's escape does
+# =============================================================================
+
+
+def test_pivot_admits_no_rich_whose_escape_lacks_the_rule_for_a_trailing_backslash() -> None:
+    r"""rich 13.0.0 to 13.4.2 hold rich 14.2.0's tag pattern, so Pivot puts its linear form in
+    their place and escapes with its own escape, which adds a backslash to a text that ends with
+    one, as ``rich.markup.escape`` does from rich 13.5.0 on. Their own escape does not: there
+    ``display.escape_markup("C:\\")`` gives ``C:\\\\`` and ``rich.markup.escape`` gives ``C:\\``,
+    so a stage line would print another text than 0.12.8 printed. The requirement on rich that
+    pivot publishes admits no such release."""
+    rich_requirements = [
+        requirement
+        for requirement in map(requirements.Requirement, importlib.metadata.requires("pivot") or [])
+        if requirement.name == "rich" and requirement.marker is None
+    ]
+    assert rich_requirements, "pivot publishes no requirement on rich"
+    admits = [str(r) for r in rich_requirements if r.specifier.contains("13.4.2")]
+    assert not admits, f"pivot admits rich 13.4.2: {admits}"
 
 
 # =============================================================================
