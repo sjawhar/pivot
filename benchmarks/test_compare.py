@@ -141,13 +141,18 @@ def test_head_exactly_at_its_limit_is_not_a_regression(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # The rule is strictly above the limit, so only the strict `>` decides this case.
+    limit = 25
     base_wall = [1.0] * 6
     head_wall = [1.25] * 6
-    assert 1.0 * (1 + 25 / 100) == 1.25, "the construction needs the head exactly at its limit"
-    assert compare.ratio_interval(base_wall, head_wall)[0] > 1, "and an interval entirely above 1"
+    assert base_wall[0] * (1 + limit / 100) == head_wall[0], (
+        "the construction needs the head exactly at its limit"
+    )
+    assert compare.ratio_interval(base_wall, head_wall)[0] > 1, (
+        "the construction needs an interval entirely above 1"
+    )
     base = _helper_rows(base_wall, [2.0] * 6)
     head = _helper_rows(head_wall, [2.0] * 6)
-    limits = {_SCENARIO: {"wall_pct": 25, "cpu_pct": 25}}
+    limits = {_SCENARIO: {"wall_pct": limit, "cpu_pct": limit}}
 
     exit_code = _helper_compare(tmp_path, base, head, limits=limits)
 
