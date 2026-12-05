@@ -2,11 +2,12 @@
 pipeline.py text, tracked files with no data or removed once tracked, a cache's whole-directory
 trees and a cache register on a read-only mount, git projects that the installed `pivot` runs in,
 the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
-repro --all --keep-going`, sockets, a call that must not wait on a FIFO or a lock, an entry of
-each kind where a path belongs, a cache object swapped once its lookup found it, a copy that must
-not go through userspace, hard links to one cache object refused, failed or filled to the
-filesystem's limit, a directory made writable for a block, a tree member or every member of a
-tree made a private copy, and venvs that CI-only tests install with uv."""
+repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
+that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
+swapped once its lookup found it, a copy that must not go through userspace, hard links to one
+cache object refused, failed or filled to the filesystem's limit, a directory made writable for a
+block, a tree member or every member of a tree made a private copy, and venvs that CI-only tests
+install with uv."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -18,6 +19,7 @@ import functools
 import importlib.util
 import inspect
 import json
+import logging
 import os
 import pathlib
 import re
@@ -41,7 +43,7 @@ from pivot.storage import mounts as mounts_module
 
 if TYPE_CHECKING:
     import types as stdlib_types
-    from collections.abc import Callable, Generator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
     from multiprocessing.synchronize import Event
 
     import click.testing
@@ -610,6 +612,33 @@ def run_pivot(
 ) -> subprocess.CompletedProcess[str]:
     """Run the installed ``pivot`` with ``args`` in ``cwd``, as ``run_cli`` runs a command."""
     return run_cli(cwd, home, PIVOT, *args, extra_env=extra_env)
+
+
+@contextlib.contextmanager
+def restored_cli_logging() -> Iterator[None]:
+    """Lend the root logger to the CLI's logging setup (``cli._setup_logging``) for the block,
+    then give back the root's handlers and level and the ``watchfiles`` logger's level.
+
+    The root's handlers (pytest's capture among them) leave it first, so the setup's
+    ``logging.basicConfig(force=True)`` does not close them; the handlers the block installed
+    leave it at the end.
+    """
+    root = logging.getLogger()
+    watchfiles_logger = logging.getLogger("watchfiles")
+    saved_handlers = root.handlers[:]
+    saved_level = root.level
+    saved_watchfiles_level = watchfiles_logger.level
+    for handler in saved_handlers:
+        root.removeHandler(handler)
+    try:
+        yield
+    finally:
+        for handler in root.handlers[:]:
+            root.removeHandler(handler)
+        for handler in saved_handlers:
+            root.addHandler(handler)
+        root.setLevel(saved_level)
+        watchfiles_logger.setLevel(saved_watchfiles_level)
 
 
 async def wait_for_socket(socket_path: pathlib.Path, timeout: float = 5.0) -> None:

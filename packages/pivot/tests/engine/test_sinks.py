@@ -36,6 +36,7 @@ from pivot.engine.types import (
     StageStateChanged,
 )
 from pivot.types import DisplayCategory, StageStatus
+from tests import helpers
 
 
 def _helper_render_markup(text: str) -> str:
@@ -1338,21 +1339,10 @@ def _helper_cli_logging(monkeypatch: pytest.MonkeyPatch, stderr: StringIO) -> It
     """Install the CLI's root logging handler with ``stderr`` as the process stderr."""
     from pivot import cli
 
-    root = logging.getLogger()
-    saved_handlers = root.handlers[:]
-    saved_level = root.level
-    for handler in saved_handlers:
-        root.removeHandler(handler)
     monkeypatch.setattr(sys, "stderr", stderr)
-    try:
+    with helpers.restored_cli_logging():
         cli._setup_logging(verbose=False, quiet=False)
         yield
-    finally:
-        for handler in root.handlers[:]:
-            root.removeHandler(handler)
-        for handler in saved_handlers:
-            root.addHandler(handler)
-        root.setLevel(saved_level)
 
 
 async def test_live_sink_prints_log_records_through_live_console(
