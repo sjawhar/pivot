@@ -106,7 +106,7 @@ def _blob_hashes(
 
 def _output_blobs(
     hash_info: HashInfo,
-    stages_dir: pathlib.Path,
+    stage_lock: lock.StageLock,
     identity: types.ArtifactIdentity,
     files_dir: pathlib.Path,
     lock_data: LockData | None,
@@ -115,20 +115,36 @@ def _output_blobs(
     unlisted: dict[str, types.DirHash] | None = None,
     unstored: set[str] | None = None,
 ) -> set[str]:
-    """The cache objects of a stage output, a directory's listing read beside its lock."""
-    committed = listing.output_listing_path(stages_dir, identity)
-    if lock_data is not None:
-        committed = lock.committed_listing(lock_data, committed)
-    if committed is not None and not committed.is_file():
-        other_stages_dir = state_dir_mod.other_stages_dir_for(stages_dir)
-        if other_stages_dir is not None:
-            legacy = listing.output_listing_path(other_stages_dir, identity)
-            if legacy.is_file():
-                state_dir_mod.report_legacy_state_dir(stages_dir.parent)
-                committed = legacy
+    """The cache objects of a stage output, a directory's listing read beside the lock
+    ``stage_lock`` read. When that listing is missing, the other stages directory's file is
+    used only if its bytes hash to the record; otherwise the cache's copy is read, silently.
+    A file output needs no listing."""
+
+    def read_members(record: types.DirHash) -> listing.DirListing:
+        committed = stage_lock.output_listing_path(identity)
+        if lock_data is not None:
+            committed = lock.committed_listing(lock_data, committed)
+        if committed is not None and not committed.is_file():
+            other_stages_dir = (
+                stage_lock.stages_dir
+                if stage_lock.read_elsewhere
+                else state_dir_mod.other_stages_dir_for(stage_lock.stages_dir)
+            )
+            if other_stages_dir is not None:
+                other = listing.output_listing_path(other_stages_dir, identity)
+                try:
+                    data = other.read_bytes()
+                    _ = listing.check(data, record, other)
+                except (OSError, exceptions.CorruptListingError):
+                    pass
+                else:
+                    state_dir_mod.report_legacy_state_dir(stage_lock.stages_dir.parent)
+                    return listing.read_found(data, str(other), record, files_dir)
+        return listing.read(committed, record, files_dir)
+
     return _blob_hashes(
         hash_info,
-        lambda record: listing.read(committed, record, files_dir),
+        read_members,
         files_dir,
         require_members=require_members,
         unlisted=unlisted,
@@ -171,7 +187,8 @@ def _get_file_hash_from_stages(
         for stage_name, stage_info in all_stages.items():
             stage_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
             stages_dir = lock.get_stages_dir(stage_state_dir)
-            lock_data = lock.StageLock(stage_name, stages_dir).read(cache_dir=files_dir)
+            stage_lock = lock.StageLock(stage_name, stages_dir)
+            lock_data = stage_lock.read(cache_dir=files_dir)
             if lock_data is None:
                 continue
             non_cached_paths = {
@@ -184,7 +201,7 @@ def _get_file_hash_from_stages(
                 if identity_key == target_identity_key and identity_key not in non_cached_paths:
                     return _output_blobs(
                         out_hash,
-                        stages_dir,
+                        stage_lock,
                         out_path,
                         files_dir,
                         lock_data,
@@ -221,7 +238,7 @@ def _get_file_hash_from_stages(
             if identity_key == target_identity_key and identity_key not in non_cached_paths:
                 return _output_blobs(
                     out_hash,
-                    stages_dir,
+                    stage_lock,
                     out_path,
                     files_dir,
                     lock_data,
@@ -298,13 +315,14 @@ def _mapped_source_listing(
     stages_dir = lock.get_stages_dir(
         registry.get_stage_state_dir(all_stages[source.producer], state_dir)
     )
-    lock_data = lock.StageLock(source.producer, stages_dir).read(cache_dir=files_dir)
+    stage_lock = lock.StageLock(source.producer, stages_dir)
+    lock_data = stage_lock.read(cache_dir=files_dir)
     record = expansion.recorded_directory(source, lock_data)
     if record is None:
         return source_listings[template]
     _output_blobs(
         record,
-        stages_dir,
+        stage_lock,
         source,
         files_dir,
         lock_data,
@@ -403,7 +421,7 @@ def get_target_hashes(
                         if types.identity_key(out_path) not in non_cached_paths:
                             hashes |= _output_blobs(
                                 out_hash,
-                                stage_lock.stages_dir,
+                                stage_lock,
                                 out_path,
                                 files_dir,
                                 lock_data,
@@ -823,16 +841,15 @@ def _pull_hashes(
         # its hashes, and reads the lock of a stage the pipeline no longer has, which is never
         # written again. A lock a newer pivot wrote reads as missing, with the warning that
         # says so, since its objects are then not fetched.
-        lock_data = lock.StageLock(stage_name, stages_dir).read(
-            cache_dir=files_dir, warn_old_format=False
-        )
+        stage_lock = lock.StageLock(stage_name, stages_dir)
+        lock_data = stage_lock.read(cache_dir=files_dir, warn_old_format=False)
         if lock_data is None:
             continue
         locked.append(stage_name)
         for identity, out_hash in lock_data["output_hashes"].items():
             hashes |= _output_blobs(
                 out_hash,
-                stages_dir,
+                stage_lock,
                 identity,
                 files_dir,
                 lock_data,
@@ -878,9 +895,10 @@ def _head_output_blobs(
         logger.warning("Not fetching what git HEAD's locks record: %s", e)
         return set()
     blobs = set[str]()
-    for committed in committed_locks.values():
-        if committed is None:
+    for at_head in committed_locks.values():
+        if at_head is None:
             continue
+        committed, _ = at_head
         for entry in committed.data["outs"]:
             inline = committed.listings.get(entry["key"])
             blobs |= _blob_hashes(

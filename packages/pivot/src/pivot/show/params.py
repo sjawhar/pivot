@@ -78,10 +78,10 @@ def get_params_from_head(
     )
 
     for stage_name in stage_list:
-        committed = lock_data_map.get(stage_name)
-        if committed is None:
+        at_head = lock_data_map.get(stage_name)
+        if at_head is None:
             continue
-        lock_data = committed.data
+        lock_data = at_head[0].data
 
         if "params" not in lock_data:
             continue
