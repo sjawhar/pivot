@@ -197,6 +197,27 @@ def test_metrics_diff_no_metrics(
     assert "No metrics found" in result.output
 
 
+@pytest.mark.parametrize(
+    ("options", "stdout"),
+    [
+        pytest.param(("--json",), "[]\n", id="json"),
+        pytest.param((), "No metrics found in registered stages.\n", id="plain"),
+        pytest.param(("--md",), "No metrics found in registered stages.\n", id="md"),
+    ],
+)
+@pytest.mark.usefixtures("mock_discovery")
+def test_metrics_diff_json_with_no_metrics_writes_an_empty_list(
+    runner: click.testing.CliRunner, options: tuple[str, ...], stdout: str
+) -> None:
+    """With no Metric output to compare, `metrics diff --json` writes the empty list of changes
+    it writes when none changed, so stdout holds one JSON document. The plain and --md forms say
+    no metrics were found."""
+    result = runner.invoke(cli.cli, ["metrics", "diff", *options])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == stdout
+
+
 def test_metrics_diff_explicit_file_no_stages(
     mock_discovery: PipelineLike,
     runner: click.testing.CliRunner,

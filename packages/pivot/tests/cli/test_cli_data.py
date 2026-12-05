@@ -393,6 +393,27 @@ def test_diff_no_stages(runner: click.testing.CliRunner, mock_discovery: compose
     assert "No data files found" in result.output
 
 
+@pytest.mark.parametrize(
+    ("options", "stdout"),
+    [
+        pytest.param(("--json",), "[]\n", id="json"),
+        pytest.param((), "No data files found in registered stages.\n", id="plain"),
+        pytest.param(("--md",), "No data files found in registered stages.\n", id="md"),
+    ],
+)
+@pytest.mark.usefixtures("mock_discovery")
+def test_diff_json_with_no_data_files_writes_an_empty_list(
+    runner: click.testing.CliRunner, options: tuple[str, ...], stdout: str
+) -> None:
+    """With no CSV, JSON or JSONL output to compare, `diff --json` writes the empty list of
+    changes it writes when none changed, so stdout holds one JSON document. The plain and --md
+    forms say no data files were found."""
+    result = runner.invoke(cli.cli, ["diff", *options, "data.csv"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == stdout
+
+
 # =============================================================================
 # Diff - Conflicting Options
 # =============================================================================

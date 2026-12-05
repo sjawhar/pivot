@@ -110,7 +110,15 @@ def metrics_diff(
     else:
         head_info = metrics_mod.get_metric_info_from_head()
         if not head_info:
-            click.echo("No metrics found in registered stages.")
+            # With --json, stdout stays the list of changes: [] here, as when no metric changed
+            if output_format == OutputFormat.JSON:
+                click.echo(
+                    metrics_mod.format_diff_table(
+                        [], output_format, precision, show_path=not no_path
+                    )
+                )
+            else:
+                click.echo("No metrics found in registered stages.")
             return
         all_paths = set(head_info.keys())
         head_metrics = metrics_mod.collect_metrics_from_head(list(all_paths), head_info)
