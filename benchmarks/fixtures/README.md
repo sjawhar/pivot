@@ -12,6 +12,11 @@ uncompressed files.
 - Jobs 121839456956 and 121873437875 are attempts 1 and 2 of `bench (multi)` in run 40398791765,
   on pull request #526: both measured the same two builds, and attempt 1 alone reported a
   regression of `multi/pipeline/cold` CPU, under the gate that compared the two sides' medians.
+  Rows 1 to 3 of `test_verdict_table.py` read them.
+- Job 118715583214 is sample 3's `multi` job, and also the fixture that rows 5 to 7 of
+  `test_verdict_table.py` scale: the `multi` sample whose median per-rep ratio of
+  `multi/pipeline/cold` `cpu_s` is nearest to 1 (+0.075%). The tests read it whether or not
+  `calibration.json` still holds sample 3.
 - Every other job is an A/A sample of `calibration.json`, under its sample number.
 
 | Job | Sample | Run, attempt | Project | Source | `base.jsonl` sha256 | `head.jsonl` sha256 |

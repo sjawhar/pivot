@@ -105,7 +105,8 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
   so within 90 days of each A/A run, before GitHub deletes its artifacts, keep each job's `base.jsonl` and `head.jsonl`
   as `benchmarks/fixtures/<job id>/base.jsonl.gz` and `head.jsonl.gz` (`gzip -n -9`), as `benchmarks/fixtures/README.md`
   says, with a row in that README's table; list each job with its sample in `_CALIBRATION_JOBS` of
-  `benchmarks/test_verdict_table.py`, in the order of `calibration.json`; and delete the fixtures of samples a new
-  `calibration.json` drops.
+  `benchmarks/test_verdict_table.py`, in the order of `calibration.json`; and delete the fixtures, and their rows in
+  that README's table, of the samples a new `calibration.json` drops, except the jobs that
+  `benchmarks/test_verdict_table.py` names itself (rows 1 to 3 and 5 to 7, as that README says).
 - Never pin `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS` or `MKL_NUM_THREADS` for a measurement: the benchmark runs
   pivot with a user's environment.

@@ -34,9 +34,11 @@ _COLD_CPU = f"{_COLD} cpu_s"
 _RUN = 40398791765
 _ATTEMPT_1_JOB = 121839456956
 _ATTEMPT_2_JOB = 121873437875
-# Sample 3's multi job: of the multi A/A samples, the one whose median per-rep ratio of
-# multi/pipeline/cold cpu_s is nearest to 1, so a scaled head moves that ratio by about the scale.
-_SAMPLE_3_MULTI_JOB = 118715583214
+# The fixture that rows 5 to 7 scale: of the multi A/A samples, the one whose median per-rep
+# ratio of multi/pipeline/cold cpu_s is nearest to 1 (sample 3 of calibration.json, +0.075%), so a
+# scaled head moves that ratio by about the scale. The tests read it whether or not
+# calibration.json still holds that sample.
+_SCALED_JOB = 118715583214
 # The cpu_pct of multi/pipeline/cold in `git show e1d6d49:benchmarks/threshold.json`.
 _E1D6D49_COLD_CPU_PCT = 2
 # L of the verdict table: the limit the committed threshold.json gives multi/pipeline/cold cpu_s.
@@ -294,7 +296,7 @@ _COLD_CPU_REGRESSED = _Verdicts(kind="verdicts", exit_code=1, regressed=(_COLD_C
             for entry in _CALIBRATION
         ),
         pytest.param(
-            _SAMPLE_3_MULTI_JOB,
+            _SCALED_JOB,
             functools.partial(_helper_scale_cold_cpu, 1 + (_LIMIT_PCT - 1) / 100),
             _ALL_OK,
             id="row-5",
@@ -303,13 +305,13 @@ _COLD_CPU_REGRESSED = _Verdicts(kind="verdicts", exit_code=1, regressed=(_COLD_C
         # ratio is +0.075%, so at L = 2 the scaled ratio is +2.08%, above L, with the interval's
         # low end at +1.66%: REGRESSION.
         pytest.param(
-            _SAMPLE_3_MULTI_JOB,
+            _SCALED_JOB,
             functools.partial(_helper_scale_cold_cpu, 1 + _LIMIT_PCT / 100),
             _COLD_CPU_REGRESSED,
             id="row-6",
         ),
         pytest.param(
-            _SAMPLE_3_MULTI_JOB,
+            _SCALED_JOB,
             functools.partial(_helper_scale_cold_cpu, 1 + (_LIMIT_PCT + 1) / 100),
             _COLD_CPU_REGRESSED,
             id="row-7",

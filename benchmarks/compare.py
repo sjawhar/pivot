@@ -23,10 +23,10 @@ paired bootstrap 95% interval of that same median lies entirely above 1 (the cha
 job's own noise). It exits 0 when nothing regressed, 1 when something did, and 2 when the files
 cannot be compared: a file is missing or cannot be read, is not UTF-8, or cannot be parsed (JSON
 nested too deeply, or an integer too long to read, included), a field has the wrong JSON type, a
-timing is not a positive finite number or is too large for a float, a limit, the median per-rep
-ratio or a threshold derived from it is not a finite number, a command failed, a scenario is on
-one side only or lacks a limit, a side's reps are not 0 to n-1 once each, or the two ran on
-machines with different core counts.
+timing is not a positive finite number or is too large for a float, a limit, the percent change
+of the median per-rep ratio from 1 or a threshold derived from it is not a finite number, a
+command failed, a scenario is on one side only or lacks a limit, a side's reps are not 0 to n-1
+once each, or the two ran on machines with different core counts.
 
 An A/A run measures the same build on both sides. With --derive-threshold, it prints a threshold
 file: for each scenario and metric, three times the largest absolute change of the median per-rep
@@ -281,7 +281,8 @@ def _changes(paired: dict[str, dict[_Metric, tuple[list[float], list[float]]]]) 
             change = (ratio - 1) * 100
             if not math.isfinite(change):
                 raise _CannotCompareError(
-                    f"{scenario} {metric}: the median per-rep ratio {ratio!r} is not finite"
+                    f"{scenario} {metric}: the change of the median per-rep ratio {ratio!r} "
+                    + "from 1 is not a finite percent"
                 )
             changes[scenario][key] = change
     return changes
@@ -433,7 +434,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(_derive_threshold(samples), indent=2, sort_keys=True))
             return 0
         paired = _paired(result_files[0], result_files[1])
-        # Refuses a median per-rep ratio that is not finite (exit 2) before any line prints.
+        # Refuses a median per-rep ratio whose percent change is not finite (exit 2) before any
+        # line prints.
         _changes(paired)
         limits = _read_limits(args.threshold_file, list(paired))
     except _CannotCompareError as error:
@@ -448,14 +450,14 @@ def main(argv: list[str] | None = None) -> int:
             base, head = statistics.median(base_values), statistics.median(head_values)
             limit = limits[scenario][key]
             verdict = judge(base_values, head_values, limit)
+            change = (verdict["ratio"] - 1) * 100
             outcome = "ok"
             if verdict["regressed"]:
                 outcome = "REGRESSION"
                 regressed = True
             print(
                 f"{outcome:10} {scenario} {metric}: base {base:.3f} head {head:.3f} "
-                + f"(median per-rep ratio {(verdict['ratio'] - 1) * 100:+.1f}%, "
-                + f"limit +{limit}%; 95% CI "
+                + f"(median per-rep ratio {change:+.1f}%, limit +{limit}%; 95% CI "
                 + f"{(verdict['low'] - 1) * 100:+.1f}% to {(verdict['high'] - 1) * 100:+.1f}%)"
             )
     return 1 if regressed else 0
