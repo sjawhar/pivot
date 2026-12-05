@@ -103,7 +103,9 @@ def edit_config(
     Usage:
         with edit_config(ConfigScope.LOCAL) as config:
             config["cache"]["dir"] = "/new/path"
-        # File is automatically saved on context exit
+        # File is automatically saved on context exit, then the merged-config cache is cleared
+
+    A block that raises saves nothing and clears nothing.
     """
     path = get_config_path(scope)
     lock_path = _config_lock_path(path)
@@ -119,6 +121,7 @@ def edit_config(
             yield data
 
             _save_config(path, data)
+            clear_config_cache()
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
@@ -304,7 +307,6 @@ def set_config_value(
     keys = config_files.parse_dotted_key(key)
     with edit_config(scope) as data:
         set_nested(data, keys, value)
-    clear_config_cache()
     if not changes_state_dir:
         return []
     return state_dir_mod.transition_local_state_dir(old_state_dir)
@@ -333,11 +335,10 @@ def unset_config_value(
     with lock_path.open("w") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            raw_data = _load_config_preserving_structure(path)
-            if raw_data is None:
+            data = _load_config_preserving_structure(path)
+            if data is None:
                 return False, []
 
-            data: dict[str, Any] = raw_data
             removed = unset_nested(data, keys)
             if removed:
                 _save_config(path, data)

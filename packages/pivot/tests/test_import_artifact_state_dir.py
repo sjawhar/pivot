@@ -187,16 +187,12 @@ def _git_in(cwd: pathlib.Path, home: pathlib.Path, *args: str) -> None:
 
 
 def _helper_import(
-    tmp_path: pathlib.Path,
-    text: str,
-    link: tuple[str, str] | None = None,
-    *,
-    real_copy: bool = False,
+    tmp_path: pathlib.Path, text: str, link: tuple[str, str] | None = None
 ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path]:
     """Commit a local git source whose `.pivot/config.yaml` is ``text``, with the symlink
-    ``link`` (name, target) when given and, when ``real_copy``, a decoy lock in ``real/sub``;
-    then run `pivot import --no-download` of its test/writes_state into a fresh consumer
-    project. Returns the import's result and the consumer's path."""
+    ``link`` (name, target) when given and a decoy lock in ``real/sub``; then run `pivot import
+    --no-download` of its test/writes_state into a fresh consumer project. Returns the import's
+    result and the consumer's path."""
     home = tmp_path / "home"
     home.mkdir()
     source = tmp_path / "source"
@@ -214,11 +210,11 @@ def _helper_import(
     (source / ".pivot" / "config.yaml").write_text(text.replace("{E}", str(decoy)))
     if link is not None:
         (source / link[0]).symlink_to(link[1])
-    if real_copy:
-        # The configured directory's real copy, with a lock that 0.5.2 never reads.
-        real_lock = source / "real" / "sub" / "stages" / "test" / "writes_state.lock"
-        real_lock.parent.mkdir(parents=True)
-        real_lock.write_text(yaml.safe_dump(_DECOY_LOCK))
+    # The real directory of `symlink-parent`'s configured `lnk/sub`, with a lock that 0.5.2 never
+    # reads. No other case's state directory resolves there.
+    real_lock = source / "real" / "sub" / "stages" / "test" / "writes_state.lock"
+    real_lock.parent.mkdir(parents=True)
+    real_lock.write_text(yaml.safe_dump(_DECOY_LOCK))
     _git_in(source, home, "add", "-A")
     _git_in(source, home, "commit", "-qm", "source")
     # Import reads the revision, never the source worktree.
@@ -244,7 +240,7 @@ def _helper_import(
 @pytest.mark.parametrize("case", list(_CASES))
 def test_import_reads_the_052_lock_location(tmp_path: pathlib.Path, case: str) -> None:
     text, link = _CASES[case]
-    result, consumer = _helper_import(tmp_path, text, link, real_copy=case == "symlink-parent")
+    result, consumer = _helper_import(tmp_path, text, link)
 
     output = result.stdout + result.stderr
     assert result.returncode == 0, output

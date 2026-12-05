@@ -7,6 +7,7 @@ import pytest
 from conftest import isolated_pivot_dir
 from pivot import cli
 from pivot import state_dir as state_dir_mod
+from tests import helpers
 
 # --- config list tests ---
 
@@ -364,6 +365,32 @@ def test_config_unset_global_flag(
 
         content = global_config.read_text()
         assert "precision" not in content
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("set", "remotes.origin", "s3://b/p"), id="set"),
+        pytest.param(("unset", "remotes.origin"), id="unset"),
+    ],
+)
+def test_config_edit_refuses_a_config_that_is_not_a_mapping(
+    tmp_path: pathlib.Path, args: tuple[str, ...]
+) -> None:
+    """`config set` and `config unset` on a file whose top level is a list fail with one error
+    that names the file, and leave the file as it is."""
+    root, home = helpers.git_project(tmp_path)
+    config_path = root / ".pivot" / "config.yaml"
+    config_path.write_text("- ab\n")
+
+    result = helpers.run_pivot(root, home, "config", *args)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    errors = [line for line in result.stderr.splitlines() if line.startswith("Error:")]
+    assert len(errors) == 1, result.stderr
+    assert str(config_path) in errors[0], result.stderr
+    assert "not a mapping" in errors[0], result.stderr
+    assert config_path.read_text() == "- ab\n"
 
 
 # --- config help tests ---

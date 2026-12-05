@@ -56,8 +56,10 @@ def _get_config_keys() -> dict[str, str]:
 
 
 def _get_config_paths() -> list[pathlib.Path]:
-    """Get config file paths without heavy imports."""
-    paths = [pathlib.Path.home() / ".config" / "pivot" / "config.yaml"]
+    """The global config path, then the project's config path when a project root is found."""
+    from pivot import config_files
+
+    paths = [config_files.get_global_config_path()]
 
     # Use existing fast project root finder
     if root := _find_project_root_fast():

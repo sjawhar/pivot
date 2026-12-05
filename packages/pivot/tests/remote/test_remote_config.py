@@ -11,7 +11,6 @@ from hypothesis import strategies as st
 
 from pivot import exceptions, project
 from pivot.remote import config as remote_config
-from tests import helpers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -406,36 +405,4 @@ def test_add_remote_refuses_a_config_that_is_not_a_mapping(config_project: Path)
     ):
         remote_config.add_remote("origin", "s3://b/p")
 
-    assert config_path.read_text() == "- ab\n"
-
-
-@pytest.mark.parametrize(
-    "args",
-    [
-        pytest.param(("set", "remotes.origin", "s3://b/p"), id="set"),
-        pytest.param(("unset", "remotes.origin"), id="unset"),
-    ],
-)
-def test_config_edit_refuses_a_config_that_is_not_a_mapping(
-    tmp_path: Path, args: tuple[str, ...]
-) -> None:
-    """`config set` and `config unset` on a file whose top level is a list fail with one error
-    that names the file, and leave the file as it is."""
-    home = tmp_path / "home"
-    root = tmp_path / "project"
-    home.mkdir()
-    root.mkdir()
-    assert helpers.run_cli(root, home, "git", "init", "-q").returncode == 0
-    initialized = helpers.run_pivot(root, home, "init")
-    assert initialized.returncode == 0, initialized.stdout + initialized.stderr
-    config_path = root / ".pivot" / "config.yaml"
-    config_path.write_text("- ab\n")
-
-    result = helpers.run_pivot(root, home, "config", *args)
-
-    assert result.returncode == 1, result.stdout + result.stderr
-    errors = [line for line in result.stderr.splitlines() if line.startswith("Error:")]
-    assert len(errors) == 1, result.stderr
-    assert str(config_path) in errors[0], result.stderr
-    assert "not a mapping" in errors[0], result.stderr
     assert config_path.read_text() == "- ab\n"

@@ -205,21 +205,21 @@ def test_read_remote_config_success(mocker: MockerFixture) -> None:
 
 
 @pytest.mark.parametrize(
-    ("raw", "remotes", "state_dir"),
+    ("raw", "remotes", "expected_core"),
     [
         pytest.param(
-            b"remotes:\n  origin: s3://b/p\n", {"origin": "s3://b/p"}, ".pivot", id="one-remote"
+            b"remotes:\n  origin: s3://b/p\n", {"origin": "s3://b/p"}, {}, id="one-remote"
         ),
         pytest.param(
             b"remotes:\n  no: s3://b/p\ndefault_remote: no\n",
             {"no": "s3://b/p"},
-            ".pivot",
+            {},
             id="yaml-1-1-default",
         ),
         pytest.param(
             b"core:\n  state_dir: on\nremotes:\n  origin: s3://b/p\n",
             {"origin": "s3://b/p"},
-            "on",
+            {"state_dir": "on"},
             id="yaml-1-1-state-dir",
         ),
     ],
@@ -229,22 +229,22 @@ def test_read_remote_config_reads_the_source_config_as_yaml_1_2(
     caplog: pytest.LogCaptureFixture,
     raw: bytes,
     remotes: dict[str, str],
-    state_dir: str,
+    expected_core: dict[str, str],
 ) -> None:
     """The source's remotes, default and state directory read as `config set` writes them
     (YAML 1.2): `no` and `on` are names, not booleans, and nothing is ignored with a warning."""
-    mocker.patch.object(import_artifact, "_read_remote_file", autospec=True, return_value=raw)
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
 
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
         url, source_config = asyncio.run(
-            import_artifact.read_remote_config("/source", "main", None)
+            import_artifact.read_remote_config("https://github.com/org/repo", "main", None)
         )
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert warnings == []
     assert url == "s3://b/p"
     assert source_config["remotes"] == remotes
-    assert import_artifact._remote_state_dir("/source", source_config) == state_dir
+    assert source_config.get("core", {}) == expected_core
 
 
 @pytest.mark.parametrize(
@@ -269,10 +269,10 @@ def test_read_remote_config_refuses_a_source_config_it_cannot_use(
 ) -> None:
     """A source config with a duplicate key, no remotes, or a top level that is not a mapping is
     refused; a list of two-character strings does not read as a mapping of their characters."""
-    mocker.patch.object(import_artifact, "_read_remote_file", autospec=True, return_value=raw)
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
 
     with pytest.raises(exceptions.RemoteError, match=message):
-        asyncio.run(import_artifact.read_remote_config("/source", "main", None))
+        asyncio.run(import_artifact.read_remote_config("https://github.com/org/repo", "main", None))
 
 
 async def test_import_artifact_creates_pvt(

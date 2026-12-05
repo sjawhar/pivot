@@ -31,8 +31,8 @@ def require_mapping(data: object, source: object) -> dict[str, Any]:
 def parse_yaml(stream: Any, source: object, *, as_dict: bool) -> Any:
     """Parse config YAML as ``config set`` writes it (YAML 1.2), with 0.5.2's error message.
 
-    ``as_dict`` returns a plain dict: ``{}`` for an empty document, and a ConfigError for a
-    document whose top level is not a mapping. Otherwise the document is returned as parsed.
+    ``as_dict`` returns a plain dict (``{}`` for an empty document) and raises a ConfigError for
+    a document whose top level is not a mapping; otherwise the document is returned as parsed.
     """
     try:
         data = ruamel.yaml.YAML(typ="rt").load(stream)

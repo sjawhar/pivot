@@ -44,20 +44,14 @@ _DEFAULT_ROW = re.compile(r"^default_remote = (.*) \((.+)\)$", re.MULTILINE)
 def _helper_project(
     tmp_path: pathlib.Path, files: dict[str, str]
 ) -> tuple[pathlib.Path, pathlib.Path]:
-    """A git repository `pivot init` set up at `tmp_path/project`, its home at `tmp_path/home`,
-    and `files` (paths relative to `tmp_path`) written with their text."""
-    home = tmp_path / "home"
-    root = tmp_path / "project"
-    home.mkdir()
-    root.mkdir()
-    assert helpers.run_cli(root, home, "git", "init", "-q").returncode == 0
-    initialized = helpers.run_pivot(root, home, "init")
-    assert initialized.returncode == 0, initialized.stdout + initialized.stderr
+    """A `helpers.git_project` under `tmp_path` (the project at `tmp_path/project`, its home at
+    `tmp_path/home`), with `files` (paths relative to `tmp_path`) written with their text."""
+    root, home = helpers.git_project(tmp_path)
     for relative, text in files.items():
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-    return home, root
+    return root, home
 
 
 def _helper_error_lines(stderr: str) -> list[str]:
@@ -178,10 +172,9 @@ def test_remote_list_and_config_list_show_the_same_remotes(
 ) -> None:
     """`remote list` prints the remotes and default `config list` shows, and the lookup push and
     pull use resolves the same remote, or refuses as the row says."""
-    home, root = _helper_project(tmp_path, files)
+    root, home = _helper_project(tmp_path, files)
     for args in setup:
-        configured = helpers.run_pivot(root, home, *args)
-        assert configured.returncode == 0, configured.stdout + configured.stderr
+        helpers.ok(helpers.run_pivot(root, home, *args))
 
     remote_listing = helpers.run_pivot(root, home, "remote", "list")
     config_listing = helpers.run_pivot(root, home, "config", "list")
@@ -287,7 +280,7 @@ def test_remote_list_and_config_list_fail_with_the_same_error(
 ) -> None:
     """A config file that cannot be read, parsed or validated fails `remote list` and
     `config list` with the same error through the same handler, and fails the lookup."""
-    home, root = _helper_project(tmp_path, files)
+    root, home = _helper_project(tmp_path, files)
     config_path = root / ".pivot" / "config.yaml"
     config_path.chmod(mode)
     escaped = {

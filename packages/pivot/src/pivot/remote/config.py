@@ -58,12 +58,13 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
 
 def _load_remotes() -> tuple[dict[str, str], str | None]:
     """The remotes and the default remote of the merged configuration (defaults < global <
-    project), as `pivot config list` shows it: a copy of the remotes, and None for no default.
+    project), as `pivot config list` shows it: the cached config's own remotes, which callers
+    inside this module only read, and None for no default.
 
     The model's default ``default_remote`` is empty, and an empty default means no default.
     """
     merged = config_io.get_merged_config()
-    return dict(merged.remotes), merged.default_remote or None
+    return merged.remotes, merged.default_remote or None
 
 
 def add_remote(name: str, url: str) -> None:
@@ -88,7 +89,6 @@ def remove_remote(name: str) -> None:
         cleared = data.get("default_remote") == name
         if cleared:
             del data["default_remote"]
-    config_io.clear_config_cache()
 
     if cleared:
         logger.info(f"Cleared default remote (was '{name}')")
@@ -97,7 +97,7 @@ def remove_remote(name: str) -> None:
 
 def list_remotes() -> dict[str, str]:
     """Return all configured remotes {name: url}."""
-    return _load_remotes()[0]
+    return dict(_load_remotes()[0])
 
 
 def get_remote_url(name: str | None = None) -> str:

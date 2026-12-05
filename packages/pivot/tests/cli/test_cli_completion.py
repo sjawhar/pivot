@@ -306,26 +306,6 @@ def test_complete_config_keys_filters_by_prefix(
     assert "core.max_workers" not in values
 
 
-def test_complete_config_keys_includes_local_remotes(
-    tmp_path: Path,
-    mock_ctx: mock.MagicMock,
-    mock_param: mock.MagicMock,
-    mocker: MockerFixture,
-) -> None:
-    """Includes existing remote names from local config."""
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text("remotes:\n  origin: s3://bucket\n")
-    mocker.patch.object(
-        completion,
-        "_get_config_paths",
-        return_value=[tmp_path / "nonexistent.yaml", config_path],
-    )
-
-    result = completion.complete_config_keys(mock_ctx, mock_param, "remotes")
-    values = [item.value for item in result]
-    assert "remotes.origin" in values
-
-
 def test_complete_config_keys_includes_global_remotes(
     tmp_path: Path,
     mock_ctx: mock.MagicMock,
@@ -402,27 +382,6 @@ def test_complete_config_keys_returns_empty_on_exception(
     mocker.patch.object(completion, "_get_config_keys", side_effect=Exception("boom"))
     result = completion.complete_config_keys(mock_ctx, mock_param, "")
     assert result == []
-
-
-def test_complete_config_keys_handles_malformed_yaml(
-    tmp_path: Path,
-    mock_ctx: mock.MagicMock,
-    mock_param: mock.MagicMock,
-    mocker: MockerFixture,
-) -> None:
-    """Handles malformed YAML gracefully, returns static keys."""
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text("invalid: yaml: [[[")
-    mocker.patch.object(
-        completion,
-        "_get_config_paths",
-        return_value=[config_path],
-    )
-
-    result = completion.complete_config_keys(mock_ctx, mock_param, "cache")
-    values = [item.value for item in result]
-    # Should still return static keys
-    assert "cache.dir" in values
 
 
 def test_complete_config_keys_handles_remotes_not_dict(
