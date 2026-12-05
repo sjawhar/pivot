@@ -2563,12 +2563,14 @@ def test_restore_from_cache_restores_file_by_file_past_legacy_symlink_tree_isexe
     output_hash = cache.save_to_cache(output, cache_dir, checkout_modes=modes)
     assert is_dir_hash(output_hash)
 
-    # Simulate a tree an older pivot built: force every file in the tree cache dir back to
-    # 0o444, as pivot 0.3.2 did regardless of isexec, and drop the mark this pivot gives a tree
-    # it built. The listing's record is unchanged.
+    # Simulate a tree an older pivot built: make each file in the tree cache dir a private copy,
+    # as pivot 0.12.8 left it, then force it back to 0o444, as pivot 0.3.2 did regardless of
+    # isexec, and drop the mark this pivot gives a tree it built. The listing's record is
+    # unchanged.
     tree_path = cache.tree_path(cache_dir, output_hash["hash"])
-    for f in tree_path.rglob("*"):
+    for f in list(tree_path.rglob("*")):
         if f.is_file() and not f.is_symlink():
+            helpers.copy_tree_member(f, stat.S_IMODE(f.stat().st_mode))
             os.chmod(f, 0o444)
     cache._tree_layout_marker(tree_path).unlink()
 
@@ -2584,7 +2586,7 @@ def test_restore_from_cache_restores_file_by_file_past_legacy_symlink_tree_isexe
 def test_save_to_cache_symlink_repairs_legacy_tree_isexec(tmp_path: pathlib.Path) -> None:
     """`_store_directory`'s SYMLINK branch must repair a legacy tree directory's isexec bits
     even when it already exists (so the ``not cache_dir_path.exists()`` build step is
-    skipped)."""
+    skipped): a file with the wrong bit becomes a hard link of its cache object."""
     cache_dir = tmp_path / "cache"
     modes = [cache.CheckoutMode.SYMLINK]
 
@@ -2595,9 +2597,11 @@ def test_save_to_cache_symlink_repairs_legacy_tree_isexec(tmp_path: pathlib.Path
     output_hash = cache.save_to_cache(first_output, cache_dir, checkout_modes=modes)
     assert is_dir_hash(output_hash)
 
+    # Each file a private copy, as pivot 0.12.8 left it, so the chmod reaches no cache object
     tree_path = cache.tree_path(cache_dir, output_hash["hash"])
-    for f in tree_path.rglob("*"):
+    for f in list(tree_path.rglob("*")):
         if f.is_file() and not f.is_symlink():
+            helpers.copy_tree_member(f, stat.S_IMODE(f.stat().st_mode))
             os.chmod(f, 0o444)
     cache._tree_layout_marker(tree_path).unlink()
 
@@ -2610,6 +2614,15 @@ def test_save_to_cache_symlink_repairs_legacy_tree_isexec(tmp_path: pathlib.Path
     assert os.access(second_output / "run.sh", os.X_OK), (
         "saving against an existing legacy tree must still produce an executable checkout"
     )
+    run_sh = next(
+        entry
+        for entry in _helper_cached_listing(cache_dir, output_hash)["files"]
+        if entry["relpath"] == "run.sh"
+    )
+    assert (
+        os.lstat(tree_path / "run.sh").st_ino
+        == os.lstat(cache.get_cache_path(cache_dir, run_sh["hash"])).st_ino
+    ), "the repaired file is a hard link of its cache object"
 
 
 def test_repair_tree_dir_isexec_rejects_path_traversal(tmp_path: pathlib.Path) -> None:
@@ -3000,17 +3013,16 @@ def test_copy_to_cache_refuses_a_source_that_is_not_a_regular_file_at_once(
 def test_symlink_save_of_a_directory_holding_a_fifo_fails_naming_its_kind(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A SYMLINK save copies the whole directory into the cache's tree with
-    ``regular_file.copy_regular_file``: a FIFO in it, which its listing leaves out, fails the
-    copy with a message that names its kind ("Is a FIFO, not a regular file", where
-    ``shutil.copy2``'s says "is a named pipe"), and stays where it is."""
+    """A SYMLINK save of a directory holding a FIFO, which its listing leaves out, fails with
+    ``exceptions.NotAFileError``, whose message names its kind ("Is a FIFO, not a regular file",
+    where ``shutil.copy2``'s says "is a named pipe"), and the FIFO stays where it is."""
     out = tmp_path / "out"
     out.mkdir()
     (out / "a.txt").write_text("a")
     fifo = out / "pipe"
     helpers.occupy(fifo, "fifo")
 
-    with pytest.raises(shutil.Error) as raised:
+    with pytest.raises(exceptions.NotAFileError) as raised:
         helpers.call_without_waiting(
             lambda: cache.save_to_cache(
                 out, tmp_path / "cache", checkout_mode=cache.CheckoutMode.SYMLINK
@@ -3113,20 +3125,6 @@ def test_hardlink_checkout_falls_through_a_link_the_filesystem_cannot_make(
     assert target.stat().st_ino != cache_path.stat().st_ino
 
 
-def _helper_refuse_links_to(
-    monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path, link_errno: int
-) -> None:
-    """Make os.link refuse, with link_errno, every new link to the cache object at cache_path."""
-    real_link = os.link
-
-    def _link(source: str, dest: str, **kwargs: Any) -> None:
-        if pathlib.Path(source) == cache_path:
-            raise OSError(link_errno, os.strerror(link_errno))
-        real_link(source, dest, **kwargs)
-
-    monkeypatch.setattr(os, "link", _link)
-
-
 _FULL_OBJECT_CONTENT = "#!/bin/sh\necho full\n"
 
 
@@ -3157,7 +3155,7 @@ def _helper_restore_with_one_link_refused(
     output_hash = cache.save_to_cache(output, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     cache.remove_output(output)
     full_object = cache.get_cache_path(cache_dir, full_hash)
-    _helper_refuse_links_to(monkeypatch, full_object, link_errno)
+    helpers.refuse_links_to(monkeypatch, full_object, link_errno)
 
     assert cache.restore_from_cache(
         output, output_hash, cache_dir, checkout_modes=modes, state_dir=tmp_path / ".pivot"
@@ -3230,7 +3228,7 @@ def test_copy_at_the_hard_link_limit_is_staged_under_the_targets_restore_name(
     output_hash = cache.save_to_cache(target, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     if operation == "restore":
         target.unlink()
-    _helper_refuse_links_to(
+    helpers.refuse_links_to(
         monkeypatch, cache.get_cache_path(cache_dir, output_hash["hash"]), errno.EMLINK
     )
     copied = list[pathlib.Path]()
@@ -3271,7 +3269,7 @@ def test_commit_keeps_a_written_output_whose_cache_object_is_at_the_hard_link_li
     output = tmp_path / "out.txt"
     output.write_text("")
     output_hash, written = cache.hash_file(output)
-    _helper_refuse_links_to(monkeypatch, cache.get_cache_path(cache_dir, output_hash), errno.EMLINK)
+    helpers.refuse_links_to(monkeypatch, cache.get_cache_path(cache_dir, output_hash), errno.EMLINK)
 
     cache.store_hashed_output(
         output, FileHash(hash=output_hash), cache_dir, state_dir=tmp_path / ".pivot"
@@ -3368,10 +3366,16 @@ def test_symlink_tree_appears_only_once_complete(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A restore that finds a tree's cache name symlinks to it at once, so the name exists
-    only once every file is in place with its final mode."""
+    only once every file is in place with its final mode, each file a hard link of its cache
+    object."""
     cache_dir = tmp_path / "cache"
     out, _ = _helper_same_tree_twice(tmp_path)
-    tree = cache.tree_path(cache_dir, cache.hash_directory(out)["record"]["hash"])
+    hashed = cache.hash_directory(out)
+    tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
+    objects = {
+        entry["relpath"]: cache.get_cache_path(cache_dir, entry["hash"])
+        for entry in hashed["listing"]["files"]
+    }
     real_copytree = shutil.copytree
     tree_named_after_copy = list[bool]()
 
@@ -3389,6 +3393,8 @@ def test_symlink_tree_appears_only_once_complete(
     assert out.resolve() == tree.resolve()
     assert (tree / "run.sh").stat().st_mode & 0o777 == 0o555
     assert (tree / "sub" / "f.txt").stat().st_mode & 0o777 == 0o444
+    assert os.lstat(tree / "run.sh").st_ino == os.lstat(objects["run.sh"]).st_ino
+    assert os.lstat(tree / "sub" / "f.txt").st_ino == os.lstat(objects["sub/f.txt"]).st_ino
 
 
 def _helper_crash_during_tree_copy(out: pathlib.Path, cache_dir: pathlib.Path) -> None:
@@ -3759,7 +3765,8 @@ def test_symlink_commit_repairs_a_tree_that_lost_a_file_while_it_was_copied(
 ) -> None:
     """A tree copy that loses a file before it is renamed into place (a sweep on another host
     whose flock is not coherent with this one's) is not marked complete; the commit then checks
-    the tree and repairs it from the file objects before it symlinks the output to it."""
+    the tree and repairs it from the file objects, linking the lost file back to its object,
+    before it symlinks the output to it."""
     out, _ = _helper_same_tree_twice(tmp_path)
     cache_dir = tmp_path / "cache"
     real_copytree = shutil.copytree
@@ -3779,6 +3786,8 @@ def test_symlink_commit_repairs_a_tree_that_lost_a_file_while_it_was_copied(
     assert (tree / "sub" / "f.txt").read_text() == "same"
     assert cache.hash_directory(out, cache_dir=cache_dir)["record"] == output_hash
     assert cache._tree_layout_marker(tree).exists()
+    lost_object = cache.get_cache_path(cache_dir, xxhash.xxh64(b"same").hexdigest())
+    assert os.lstat(tree / "sub" / "f.txt").st_ino == os.lstat(lost_object).st_ino
 
 
 def test_symlink_tree_refuses_forged_listing_bytes_that_share_its_xxh64_name(

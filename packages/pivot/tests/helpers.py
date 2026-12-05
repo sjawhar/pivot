@@ -4,7 +4,9 @@ trees and a cache register on a read-only mount, git projects that the installed
 the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
 repro --all --keep-going`, sockets, a call that must not wait on a FIFO or a lock, an entry of
 each kind where a path belongs, a cache object swapped once its lookup found it, a copy that must
-not go through userspace, and venvs that CI-only tests install with uv."""
+not go through userspace, hard links to one cache object refused, failed or filled to the
+filesystem's limit, a directory made writable for a block, a tree member made a private copy, and
+venvs that CI-only tests install with uv."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -19,6 +21,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -38,7 +41,7 @@ from pivot.storage import mounts as mounts_module
 
 if TYPE_CHECKING:
     import types as stdlib_types
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
     from multiprocessing.synchronize import Event
 
     import click.testing
@@ -476,6 +479,79 @@ def no_userspace_copy(*args: object, **kwargs: object) -> None:
     """Stands for ``shutil.copyfileobj`` where a copy must go through the kernel
     (``storage.regular_file.copy_regular_file``): a call fails the test."""
     raise AssertionError("the bytes were copied through userspace")
+
+
+def refuse_links_to(
+    monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path, link_errno: int
+) -> None:
+    """Make os.link refuse, with link_errno, every new link to the cache object at cache_path."""
+    real_link = os.link
+
+    def _link(source: str, dest: str, **kwargs: Any) -> None:
+        if pathlib.Path(source) == cache_path:
+            raise OSError(link_errno, os.strerror(link_errno))
+        real_link(source, dest, **kwargs)
+
+    monkeypatch.setattr(os, "link", _link)
+
+
+def remove_at_first_link(monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path) -> None:
+    """Make the first os.link from the cache object at cache_path remove the object before it
+    links, so that the link itself fails with ENOENT: an object a collection removed after the
+    caller found it. Every other link, a later one from cache_path included, is os.link's own."""
+    real_link = os.link
+    removed = list[pathlib.Path]()
+
+    def _link(source: str, dest: str, **kwargs: Any) -> None:
+        if pathlib.Path(source) == cache_path and not removed:
+            removed.append(cache_path)
+            cache_path.unlink()
+        real_link(source, dest, **kwargs)
+
+    monkeypatch.setattr(os, "link", _link)
+
+
+# Above ext4's limit of 65,000 hard links per file.
+_LINK_LIMIT_PROBE = 70_000
+
+
+def fill_hard_links(target: pathlib.Path, scratch: pathlib.Path) -> None:
+    """Hard-link ``target`` from ``scratch`` until the filesystem refuses another link with
+    EMLINK; skip the test on a filesystem that allows more than _LINK_LIMIT_PROBE links."""
+    scratch.mkdir()
+    for i in range(_LINK_LIMIT_PROBE):
+        try:
+            os.link(target, scratch / str(i))
+        except OSError as e:
+            if e.errno != errno.EMLINK:
+                raise
+            return
+    pytest.skip(f"{target}'s filesystem allows more than {_LINK_LIMIT_PROBE} hard links")
+
+
+@contextlib.contextmanager
+def writable_directory(directory: pathlib.Path) -> Generator[None]:
+    """Give the owner write on ``directory`` for the block, a cache tree's read-only one
+    included, then put its mode back. Directories only: a file there may be a hard link of a
+    cache object, which a chmod would change too."""
+    mode = stat.S_IMODE(os.lstat(directory).st_mode)
+    os.chmod(directory, mode | stat.S_IWUSR)
+    try:
+        yield
+    finally:
+        os.chmod(directory, mode)
+
+
+def copy_tree_member(member: pathlib.Path, mode: int) -> None:
+    """Make the file ``member`` of a whole-directory cache tree a private copy with ``mode``, as
+    pivot 0.12.8's ``copytree`` left every member: its bytes copied beside it, given ``mode``,
+    and renamed over it (``writable_directory``). A member that was a hard link of its cache
+    object no longer shares it, and the object keeps its mode and bytes."""
+    staged = member.with_name(f".{member.name}.private-copy")
+    with writable_directory(member.parent):
+        shutil.copyfile(member, staged)
+        os.chmod(staged, mode)
+        os.replace(staged, member)
 
 
 def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
