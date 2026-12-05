@@ -142,9 +142,10 @@ def test_head_exactly_at_its_limit_is_not_a_regression(
 ) -> None:
     # The rule is strictly above the limit, so only the strict `>` decides this case.
     limit = 25
-    base_wall = [1.0] * 6
-    head_wall = [1.25] * 6
-    assert base_wall[0] * (1 + limit / 100) == head_wall[0], (
+    base_median, head_median = 1.0, 1.25
+    base_wall = [base_median] * 6
+    head_wall = [head_median] * 6
+    assert base_median * (1 + limit / 100) == head_median, (
         "the construction needs the head exactly at its limit"
     )
     assert compare.ratio_interval(base_wall, head_wall)[0] > 1, (
