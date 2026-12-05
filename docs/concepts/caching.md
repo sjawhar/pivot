@@ -18,8 +18,10 @@ checkout. Each of its files is a hard link of its cache object where a link can 
 made, and a private copy otherwise: when the object's executable bit is not the one the
 listing records for the file, when the filesystem refuses the link or the tree is on
 another filesystem than the object, when the object already has as many links as the
-filesystem allows, or when a collection removed the object meanwhile (then the output's
-file is copied). The per-stage lock records a file's hash, or a directory's listing
+filesystem allows, when a collection removed the object meanwhile (then the output's
+file is copied), or when the object's bytes no longer match its key (changed outside
+Pivot, for example through a `hardlink` checkout edited in place): then the output's
+file is copied. The per-stage lock records a file's hash, or a directory's listing
 hash, total size and file count. `<state dir>` is `core.state_dir`, which defaults to
 `.pivot`.
 
@@ -53,8 +55,10 @@ uses a `.pivot_tmp_*` entry. In `symlink` mode, each cached directory tree has a
 the canonical listing bytes after Pivot verifies the tree. Pivot uses a tree without a check only
 when the listing bytes match that marker. It checks an unmarked tree by content first, and it does
 not use a tree marked for other listing bytes. A restore can mark a matching tree, but it never
-repairs a tree. Only a commit can repair a tree from its file objects. Pivot keeps lock files and
-removes stale `.pivot_tmp_*` entries at most once each hour per prefix directory. Do not delete
+repairs a tree. Only a commit can repair a tree from its file objects. A commit whose repair of
+an existing tree meets an object whose bytes no longer match its key fails and says to remove the
+tree; the next commit then publishes the tree afresh. Pivot keeps lock files and removes stale
+`.pivot_tmp_*` entries at most once each hour per prefix directory. Do not delete
 these files while Pivot runs. A tree that Pivot 0.5.11 or older marked `<hash>.verified` is
 checked by content again. A user who cannot write the cache cannot mark or repair a tree. Pivot
 then checks the tree on each of their symlink restores and commits, and their symlink commit

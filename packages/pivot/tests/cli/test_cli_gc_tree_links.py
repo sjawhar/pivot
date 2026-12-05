@@ -464,7 +464,7 @@ def test_pg20_a_tree_member_removed_while_the_plan_walks_its_tree_keeps_an_objec
     assert "1 still hardlinked elsewhere" in result.output, result.output
 
 
-def test_pg21_a_tree_the_grace_keeps_keeps_its_member_objects(
+def test_g9a_a_tree_the_grace_keeps_keeps_its_member_objects(
     workspace: gc_project.Workspace, runner: click.testing.CliRunner
 ) -> None:
     """A dead tree whose root changed within the grace while its member objects' change times
@@ -488,6 +488,53 @@ def test_pg21_a_tree_the_grace_keeps_keeps_its_member_objects(
         cache_object = cache.get_cache_path(workspace["object_root"], entry["hash"])
         member = tree_dir / entry["relpath"]
         assert os.path.samestat(os.lstat(cache_object), os.lstat(member)), member
+
+
+def test_g9b_remove_linked_removes_the_member_objects_of_a_tree_the_grace_keeps(
+    workspace: gc_project.Workspace, runner: click.testing.CliRunner
+) -> None:
+    """A dead tree whose root changed within the grace while its member objects' change times
+    passed it: ``--remove-linked`` removes each member object, disclosing them as linked in a
+    tree this run keeps, and the grace keeps the tree."""
+    tree = gc_project.publish_tree(workspace, "dead-output")
+    tree_dir = cache.tree_path(workspace["object_root"], tree["record"]["hash"])
+    time.sleep(2.5)
+    os.chmod(tree_dir, stat.S_IMODE(os.lstat(tree_dir).st_mode))
+
+    result = gc_project.run(runner, "--yes", "--grace-hours", str(2 / 3600), "--remove-linked")
+
+    assert result.exit_code == 0, result.output
+    assert gc_project.trees(workspace) == {tree["record"]["hash"]}, result.output
+    assert gc_project.keys(workspace) == set(), result.output
+    assert "--remove-linked: 2 of the 3 objects to remove" in result.output, result.output
+    assert "in a tree this run keeps" in result.output, result.output
+
+
+def test_g9c_a_run_after_the_trees_grace_removes_the_tree_and_its_member_objects(
+    workspace: gc_project.Workspace, runner: click.testing.CliRunner
+) -> None:
+    """A dead tree whose root changed within the grace while its member objects' change times
+    passed it: a first run keeps the tree and each member object, still hardlinked elsewhere,
+    and a run once the tree's root is past the same grace removes the tree, its listing and
+    each member object."""
+    tree = gc_project.publish_tree(workspace, "dead-output")
+    tree_dir = cache.tree_path(workspace["object_root"], tree["record"]["hash"])
+    time.sleep(2.5)
+    os.chmod(tree_dir, stat.S_IMODE(os.lstat(tree_dir).st_mode))
+    grace_hours = str(2 / 3600)
+
+    first = gc_project.run(runner, "--yes", "--grace-hours", grace_hours)
+
+    assert first.exit_code == 0, first.output
+    assert "2 still hardlinked elsewhere" in first.output, first.output
+    assert gc_project.keys(workspace) == gc_project.members(tree), first.output
+
+    time.sleep(2.5)
+    second = gc_project.run(runner, "--yes", "--grace-hours", grace_hours)
+
+    assert second.exit_code == 0, second.output
+    assert gc_project.keys(workspace) == set(), second.output
+    assert gc_project.trees(workspace) == set(), second.output
 
 
 # =============================================================================

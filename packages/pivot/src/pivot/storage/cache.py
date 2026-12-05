@@ -1471,27 +1471,48 @@ def _tree_object_mode(cache_object: pathlib.Path) -> int | None:
     )
 
 
+def _tree_object_holds(cache_object: pathlib.Path, expected_hash: str) -> bool:
+    """Whether a tree member's cache object, read now, hashes to ``expected_hash``. An object
+    gone by its read (a collection removed it) holds nothing: False. Any other error reading it
+    is raised."""
+    try:
+        return hash_file(cache_object)[0] == expected_hash
+    except FileNotFoundError:
+        return False
+
+
 def _place_tree_member(
     target: pathlib.Path,
     cache_object: pathlib.Path | None,
     *,
     executable: bool,
     source: pathlib.Path | None = None,
+    expected_hash: str | None = None,
 ) -> None:
     """Make ``target``, a name that does not exist yet, a member of a whole-directory SYMLINK
     cache tree whose mode is 0o555 or 0o444 by ``executable``, the bit its listing records.
 
     ``cache_object`` is the member's object, or None where the caller found none. Where it
     carries that bit, ``target`` is a hard link of it. Where its bit differs, or the link cannot
-    be made (``_TREE_MEMBER_COPY_ERRNO``), ``target`` is a private copy of it. Where it is absent,
-    before its link or at it (a collection removed it), ``target`` is a private copy of
-    ``source``; with no ``source``, ``FileNotFoundError`` is raised. Any other link error is
-    raised, and so is anything but a regular file at the object's path (``_tree_object_mode``).
-    The mode of a name it links is never changed: that name is the object, and a published
+    be made (``_TREE_MEMBER_COPY_ERRNO``), ``target`` is a private copy of it. Where it is
+    absent, or gone at its read, its link or its copy (a collection removed it), ``target`` is a
+    private copy of ``source``; with no ``source``, ``FileNotFoundError`` is raised. With
+    ``expected_hash`` (a publish passes the member's listed hash), the object is read first
+    (``_tree_object_holds``): one whose bytes do not hash to it, changed outside Pivot, counts
+    as absent too, and any other error reading it is raised. Without it (a repair), the object
+    is used unchecked, and the tree's hash check after the repair finds bytes that changed. Any
+    other link error is raised, and so is a ``FileNotFoundError`` of the copy from the object
+    while a name stands at the object's path (``target``'s directory is gone, say), and anything
+    but a regular file at the object's path (``_tree_object_mode``). The object is never
+    changed, nor is the mode of a name it links: that name is the object, and a published
     object never changes, mode included.
     """
     copy_from = source
-    if cache_object is not None and (object_mode := _tree_object_mode(cache_object)) is not None:
+    if (
+        cache_object is not None
+        and (object_mode := _tree_object_mode(cache_object)) is not None
+        and (expected_hash is None or _tree_object_holds(cache_object, expected_hash))
+    ):
         copy_from = cache_object
         if bool(object_mode & stat.S_IXUSR) == executable:
             try:
@@ -1504,7 +1525,14 @@ def _place_tree_member(
                     raise
     if copy_from is None:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cache_object)
-    regular_file.copy_regular_file(copy_from, target)
+    try:
+        regular_file.copy_regular_file(copy_from, target)
+    except FileNotFoundError:
+        # The object removed since its lstat (a collection) sends the copy to source; a missing
+        # name that is not the object, such as target's directory, is raised
+        if copy_from is not cache_object or source is None or os.path.lexists(copy_from):
+            raise
+        regular_file.copy_regular_file(source, target)
     os.chmod(target, 0o555 if executable else 0o444)
 
 
@@ -2254,10 +2282,12 @@ def _publish_tree(
 ) -> None:
     """Build the whole-directory SYMLINK tree ``cache_dir_path`` of directory output ``path``
     from its listing ``members``: each directory the listing implies, and each file placed from
-    its cache object (``_place_tree_member``), a hard link of the object where one can be made,
-    else a private copy, of the output's file where the object is absent. No member's mode is
-    changed once it is placed: a linked member is its cache object. A user symlink is not in
-    the listing, so the tree does not hold it. The output is walked first
+    its cache object (``_place_tree_member``, given the file's listed hash), a hard link of the
+    object where one can be made, else a private copy. The object is read first: where it is
+    absent, or its bytes no longer hash to the listed hash (changed outside Pivot), the member
+    is a copy of the output's file with its listed mode, and the object is left as it is. No
+    member's mode is changed once it is placed: a linked member is its cache object. A user
+    symlink is not in the listing, so the tree does not hold it. The output is walked first
     (``_refuse_unstored_special_files``): a FIFO, a socket or a device in it fails the publish.
 
     Each directory below the root takes the permission bits of the output's directory at its
@@ -2295,6 +2325,7 @@ def _publish_tree(
                     get_cache_path(cache_dir, entry["hash"]),
                     executable=entry["isexec"],
                     source=path / relpath,
+                    expected_hash=entry["hash"],
                 )
             # Deepest first, as copytree set each directory's mode once its contents were in
             for relpath in reversed(directories):

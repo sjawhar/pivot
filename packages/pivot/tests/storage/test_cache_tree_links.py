@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from pivot import exceptions, types
-from pivot.storage import cache, listing
+from pivot.storage import cache, listing, regular_file
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 _SYMLINK = [cache.CheckoutMode.SYMLINK]
 _RUN = b"#!/bin/sh\necho run\n"
 _DATA = b"data\n"
+# What an edit outside Pivot leaves in the object of ``sub/f.txt`` (``_helper_change_object``)
+_CHANGED = b"DATA\n"
 
 _CACHING_DOC = pathlib.Path(__file__).parents[4] / "docs" / "concepts" / "caching.md"
 _DELETE_HEADING = re.compile(r"^(#+) Deleting a project\n", re.MULTILINE)
@@ -70,6 +72,26 @@ def _helper_remove_at_first_link(monkeypatch: pytest.MonkeyPatch, cache_path: pa
         real_link(source, dest, **kwargs)
 
     monkeypatch.setattr(os, "link", _link)
+
+
+def _helper_remove_at_read(
+    monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path
+) -> list[pathlib.Path]:
+    """Make each ``cache.hash_file`` of the cache object at cache_path remove the object before
+    it reads, so that the read itself raises ``FileNotFoundError``: an object a collection
+    removed after the caller found it. Every other path goes to ``hash_file`` unchanged. Return
+    the record of the paths read that way."""
+    real_hash_file = cache.hash_file
+    removed = list[pathlib.Path]()
+
+    def _hash_file(path: pathlib.Path, *args: Any, **kwargs: Any) -> tuple[str, os.stat_result]:
+        if path == cache_path:
+            removed.append(path)
+            path.unlink()
+        return real_hash_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(cache, "hash_file", _hash_file)
+    return removed
 
 
 def _helper_store(
@@ -187,6 +209,14 @@ def _helper_remove_member(tree: pathlib.Path, relpath: str) -> None:
     member = tree / relpath
     with helpers.writable_directory(member.parent):
         member.unlink()
+
+
+def _helper_change_object(cache_object: pathlib.Path) -> None:
+    """Put ``_CHANGED`` in ``cache_object`` in place, as an edit outside Pivot through a
+    ``hardlink`` checkout made writable does, and give the object its mode 0o444 back."""
+    cache_object.chmod(0o644)
+    cache_object.write_bytes(_CHANGED)
+    cache_object.chmod(0o444)
 
 
 def _helper_mkdir_mode(scratch: pathlib.Path) -> int:
@@ -376,6 +406,70 @@ def test_row09_an_object_removed_before_its_link_is_copied_from_the_output(
         tree / "sub" / "f.txt", objects["sub/f.txt"], executable=False, content=_DATA
     )
     assert _helper_states(objects.values()) == before
+
+
+def test_row09_an_object_removed_before_it_is_read_is_copied_from_the_output(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An object removed between its lookup and the read that checks its bytes (a collection),
+    so the read raises ``FileNotFoundError``: the member is a private copy of the output's
+    file, and the commit completes."""
+    cache_dir, state_dir = _helper_cache(tmp_path)
+    out = _helper_output(tmp_path)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    objects = _helper_objects(cache_dir, hashed)
+    _helper_store_objects(out, hashed, cache_dir, state_dir)
+    removed = _helper_remove_at_read(monkeypatch, objects["sub/f.txt"])
+
+    _helper_commit(out, hashed, cache_dir, state_dir)
+
+    tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
+    assert out.resolve() == tree.resolve()
+    member = os.lstat(tree / "sub" / "f.txt")
+    assert stat.S_ISREG(member.st_mode)
+    assert member.st_nlink == 1, "the member is a private copy, a link of nothing"
+    assert stat.S_IMODE(member.st_mode) == 0o444
+    assert (tree / "sub" / "f.txt").read_bytes() == _DATA
+    assert removed == [objects["sub/f.txt"]]
+
+
+def test_row09_an_object_removed_before_it_is_copied_is_copied_from_the_output(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An executable member whose object is stored 0o444 (row 3), so the member is copied from
+    the object, and the object removed between its lstat and that copy (a collection), so the
+    copy raises ``FileNotFoundError``: the member is a private copy of the output's file, and
+    the commit completes."""
+    cache_dir, state_dir = _helper_cache(tmp_path)
+    out = _helper_output(tmp_path)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    objects = _helper_objects(cache_dir, hashed)
+    pulled = tmp_path / "pulled"
+    pulled.write_bytes(_RUN)
+    cache.copy_to_cache(pulled, objects["run.sh"], executable=False)
+    _helper_store_objects(out, hashed, cache_dir, state_dir)
+    assert _helper_mode(objects["run.sh"]) == 0o444
+    real_copy = regular_file.copy_regular_file
+    removed = list[pathlib.Path]()
+
+    def _copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if pathlib.Path(src) == objects["run.sh"]:
+            removed.append(pathlib.Path(src))
+            objects["run.sh"].unlink()
+        real_copy(src, dst)
+
+    monkeypatch.setattr(regular_file, "copy_regular_file", _copy)
+
+    _helper_commit(out, hashed, cache_dir, state_dir)
+
+    tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
+    assert out.resolve() == tree.resolve()
+    member = os.lstat(tree / "run.sh")
+    assert stat.S_ISREG(member.st_mode)
+    assert member.st_nlink == 1, "the member is a private copy, a link of nothing"
+    assert stat.S_IMODE(member.st_mode) == 0o555
+    assert (tree / "run.sh").read_bytes() == _RUN
+    assert removed == [objects["run.sh"]]
 
 
 @pytest.mark.parametrize(
@@ -1130,33 +1224,63 @@ def test_an_object_whose_bytes_changed_outside_pivot_never_leaves_a_symlink_comm
 ) -> None:
     """The object of ``sub/f.txt`` holds other bytes than its key says, changed outside Pivot
     (a hardlink checkout's file edited in place, which "Checkout Modes" says changes the cache),
-    and a symlink-first commit then stores an output whose ``sub/f.txt`` holds the real bytes.
-    pivot 0.12.8 copied the output into the tree, so that commit linked a tree holding the
-    output's bytes. The commit may do the same, or refuse naming the changed object, so that the
-    user removes it and the next commit goes through. It may not refuse with a remedy that the
-    next commit refuses again: removing the tree, which the next publish links to the changed
-    object again."""
+    and a symlink-first commit then publishes an output whose ``sub/f.txt`` holds the listed
+    bytes: the commit links the output to its tree, whose ``sub/f.txt`` is a private copy of the
+    output's file with its listed mode, ``run.sh`` is still a link of its object, and the
+    changed object keeps its bytes and its mode."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
-    changed = _helper_objects(cache_dir, hashed)["sub/f.txt"]
+    objects = _helper_objects(cache_dir, hashed)
+    changed = objects["sub/f.txt"]
     _helper_store_objects(out, hashed, cache_dir, state_dir)
-    changed.chmod(0o644)
-    changed.write_bytes(b"DATA\n")
-    changed.chmod(0o444)
+    _helper_change_object(changed)
 
-    try:
-        _helper_commit(out, hashed, cache_dir, state_dir)
-    except exceptions.CacheError as refusal:
-        assert str(changed) in str(refusal), f"the refusal names no changed object: {refusal}"
-        assert (out / "sub" / "f.txt").read_bytes() == _DATA, "a refusal leaves the output"
-        changed.unlink()
-        _helper_commit(out, hashed, cache_dir, state_dir)
+    _helper_commit(out, hashed, cache_dir, state_dir)
 
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     assert out.resolve() == tree.resolve()
-    assert (tree / "sub" / "f.txt").read_bytes() == _DATA
-    assert (tree / "run.sh").read_bytes() == _RUN
+    _helper_assert_copy(tree / "sub" / "f.txt", changed, executable=False, content=_DATA)
+    assert _helper_inode(tree / "run.sh") == _helper_inode(objects["run.sh"])
+    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
+
+
+def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_is_removed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An unmarked tree missing ``sub/f.txt``, whose object's bytes then changed outside Pivot:
+    the commit's repair places the changed object, the tree's hash check fails, and the commit
+    raises ``exceptions.CacheRestoreError`` saying to remove the tree, which stays unmarked,
+    and leaves the output as the stage wrote it. Once the tree is removed, the next commit
+    publishes it with ``sub/f.txt`` a private copy of the output's file, and the object keeps
+    its bytes and its mode."""
+    cache_dir, state_dir = _helper_cache(tmp_path)
+    first = _helper_output(tmp_path, "first")
+    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    _helper_commit(first, hashed, cache_dir, state_dir)
+    tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
+    changed = _helper_objects(cache_dir, hashed)["sub/f.txt"]
+    cache._tree_layout_marker(tree).unlink()
+    _helper_remove_member(tree, "sub/f.txt")
+    _helper_change_object(changed)
+    second = _helper_output(tmp_path, "second")
+    second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
+    written = _helper_written(second)
+
+    with pytest.raises(exceptions.CacheRestoreError) as refused:
+        _helper_commit(second, second_hashed, cache_dir, state_dir)
+
+    assert "remove the tree" in str(refused.value)
+    assert str(tree) in str(refused.value)
+    assert not cache._tree_layout_marker(tree).exists()
+    assert _helper_written(second) == written, "a refusal leaves the output as the stage wrote it"
+
+    cache.clear_path(tree)
+    _helper_commit(second, second_hashed, cache_dir, state_dir)
+
+    assert second.resolve() == tree.resolve()
+    _helper_assert_copy(tree / "sub" / "f.txt", changed, executable=False, content=_DATA)
+    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
 
 
 def test_a_copied_member_with_the_wrong_mode_and_no_object_becomes_a_private_copy(
@@ -1289,6 +1413,31 @@ def test_a_marked_tree_shows_an_object_changed_outside_pivot(tmp_path: pathlib.P
 
     assert restored.resolve() == tree.resolve()
     assert _helper_mode(restored / "run.sh") == 0o444
+
+
+def test_row24_a_marked_tree_shows_an_object_whose_bytes_changed_after_the_publish(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A marked tree whose member ``sub/f.txt`` is a link of its object, and the object's bytes
+    then changed outside Pivot: a symlink restore links the tree, which is not checked again,
+    and ``sub/f.txt`` reads the changed bytes, since the member is the object's file."""
+    cache_dir, state_dir = _helper_cache(tmp_path)
+    out = _helper_output(tmp_path)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    _helper_commit(out, hashed, cache_dir, state_dir)
+    tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
+    changed = _helper_objects(cache_dir, hashed)["sub/f.txt"]
+    assert _helper_inode(tree / "sub" / "f.txt") == _helper_inode(changed)
+    _helper_change_object(changed)
+    out.unlink()
+
+    assert cache.restore_from_cache(
+        out, hashed["record"], cache_dir, checkout_modes=_SYMLINK, state_dir=state_dir
+    )
+
+    assert out.is_symlink()
+    assert out.resolve() == tree.resolve()
+    assert (out / "sub" / "f.txt").read_bytes() == _CHANGED
 
 
 # --- Table D: deleting a project --------------------------------------------------------------
