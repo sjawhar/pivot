@@ -695,30 +695,20 @@ def _status_rows(root: pathlib.Path, status: subprocess.CompletedProcess[str]) -
     return {row["name"]: row["status"] for row in json.loads(status.stdout)["stages"]}
 
 
-class _RunThenStatus(NamedTuple):
-    """A `pivot repro --json` run's outcome (`_run_outcome`) with the exit code of the
-    `pivot status --stages-only --json` after it and its rows (`_status_rows`), then each
-    command's output."""
-
-    outcome: dict[str, object]
-    repro_output: str
-    status_output: str
-
-
-def _run_then_status_apart(root: pathlib.Path, home: pathlib.Path) -> _RunThenStatus:
-    """A `pivot repro --json` run, then a `pivot status --stages-only --json`, with each
-    command's output apart."""
+def _run_then_status_apart(
+    root: pathlib.Path, home: pathlib.Path
+) -> tuple[dict[str, object], str, str]:
+    """A `pivot repro --json` run, then a `pivot status --stages-only --json`: the run's outcome
+    (`_run_outcome`) with the status command's exit code (`status_exit`) and rows (`status`,
+    `_status_rows`), then the run's output, then the status command's output."""
     ran = helpers.run_pivot(root, home, "repro", "--json")
     status = helpers.run_pivot(root, home, "status", "--stages-only", "--json")
-    return _RunThenStatus(
-        outcome={
-            **_run_outcome(ran),
-            "status_exit": status.returncode,
-            "status": _status_rows(root, status),
-        },
-        repro_output=ran.stdout + ran.stderr,
-        status_output=status.stdout + status.stderr,
-    )
+    outcome = {
+        **_run_outcome(ran),
+        "status_exit": status.returncode,
+        "status": _status_rows(root, status),
+    }
+    return outcome, ran.stdout + ran.stderr, status.stdout + status.stderr
 
 
 def _run_then_status(root: pathlib.Path, home: pathlib.Path) -> tuple[dict[str, object], str]:
