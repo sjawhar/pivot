@@ -115,14 +115,9 @@ def resolve_stage_lock_path(stages_dir: pathlib.Path, stage_name: str) -> pathli
 
 
 def record_lock_written(stage_name: str, state_dir: pathlib.Path) -> None:
-    """Record that the run under way wrote ``stage_name``'s lock in ``state_dir``.
-
-    Within one run, a stage whose lock the run wrote takes that lock as current, whatever the
-    run records say: the run writes its own record only when it ends. The entry is ``state_dir``
-    as the engine named it; the order compares its real path (``_order_with``). It lasts until
-    the current record's entries are cleared (``clear_locks_written``), which the engine does
-    when a run starts and when it ends. Outside a record this does nothing.
-    """
+    """Record that the run under way wrote ``stage_name``'s lock in ``state_dir``, so that lock is
+    current for the stage (``state_dir.LockOrdering.written``). Outside a record this does
+    nothing."""
     ordering = state_dir_mod.lock_ordering()
     if ordering is not None:
         ordering["written"][stage_name] = os.fspath(state_dir)
@@ -307,9 +302,8 @@ def _order_with(
     """Order two lock files, retaining an answer while their inputs stay unchanged.
 
     A lock the run under way wrote for the stage (its ``written`` entry, the state directory
-    that holds it as the engine named it) is current: the entry's real path is compared with
-    each directory's. Without an entry, or with one naming neither directory, the run records
-    decide (``_answer``).
+    that holds it as the engine named it) is current. Without an entry, or with one naming
+    neither directory, the run records decide (``_answer``).
     """
     ordering = state_dir_mod.lock_ordering()
     primary_key = os.fspath(primary.path)
