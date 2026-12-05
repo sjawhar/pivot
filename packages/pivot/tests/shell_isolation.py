@@ -3,19 +3,25 @@
 ``packages/pivot/tests/conftest.py`` and ``packages/pivot-tui/tests/conftest.py`` each load this
 file by path at their top, before their first ``from pivot import`` (``pivot.metrics`` reads
 ``PIVOT_METRICS`` when it is imported), call ``isolate_from_shell(os.environ)``, and bind
-``isolate_home`` into their own namespace so pytest applies it to their suite. No conftest above
-both suites would do: CI runs pivot-tui's suite with ``packages/pivot-tui`` as its rootdir, which
-loads no conftest above it. This file imports nothing from Pivot or from either suite.
+``isolate_session_home`` and ``isolate_home`` into their own namespace so pytest applies them to
+their suite. Both load it under one name in ``sys.modules``, so a run of both suites in one
+process shares one module and one ``_home_ids`` counter. No conftest above both suites would do:
+CI runs pivot-tui's suite with ``packages/pivot-tui`` as its rootdir, which loads no conftest
+above it. This file imports nothing from Pivot or from either suite, and importing it changes
+nothing.
 """
 
 from __future__ import annotations
 
+import itertools
+import os
+import pathlib
 from typing import TYPE_CHECKING
 
 import pytest
 
 if TYPE_CHECKING:
-    from collections.abc import MutableMapping
+    from collections.abc import Generator, MutableMapping
 
 # The suite's own inputs, which Pivot's source reads nowhere: CI names its uv in PIVOT_TEST_UV
 # after taking uv off PATH (.github/workflows/pr-and-main.yaml), and the other two widen two
@@ -25,23 +31,32 @@ SHELL_VARIABLES_KEPT = frozenset(
     {"PIVOT_TEST_UV", "PIVOT_DIFFERENTIAL_SEEDS", "PIVOT_IGNORE_GIT_CASES"}
 )
 
+# Shell settings outside PIVOT* that leave too: the shell's virtualenv, and its AWS profile, which
+# boto3 looks for in the ~/.aws/config of the HOME that isolate_home replaces and refuses to make
+# a client without. tests.helpers.cli_env drops the same names from a command a test starts.
+SHELL_VARIABLES_REMOVED = frozenset({"VIRTUAL_ENV", "AWS_PROFILE", "AWS_DEFAULT_PROFILE"})
+
+# One entry of GIT_CONFIG_PARAMETERS in the quoted 'key=value' form every git reads (git 2.47
+# writes 'key'='value' for `git -c`, and reads both).
+_MAINTENANCE_OFF_PARAMETER = "'maintenance.auto=false'"
+
 
 def isolate_from_shell(environ: MutableMapping[str, str]) -> None:
     """Take the shell's Pivot settings out of ``environ`` and turn off git's background
     maintenance for every git command run with it.
 
-    Every ``PIVOT*`` variable but ``SHELL_VARIABLES_KEPT`` leaves, and ``VIRTUAL_ENV``,
-    ``AWS_PROFILE`` and ``AWS_DEFAULT_PROFILE``: the rule ``tests.helpers.cli_env`` applies to a
-    pivot command a test starts, applied to the test process. The profile goes because
-    ``isolate_home`` replaces the ``HOME`` whose ``~/.aws/config`` defines it, and boto3 refuses
-    to make a client for a profile it cannot find.
+    Every ``PIVOT*`` variable but ``SHELL_VARIABLES_KEPT`` leaves, and every name in
+    ``SHELL_VARIABLES_REMOVED``.
 
-    Then ``maintenance.auto`` = ``false`` becomes git config entry ``GIT_CONFIG_COUNT``, after the
-    shell's own entries: git reads ``GIT_CONFIG_KEY_<n>`` and ``GIT_CONFIG_VALUE_<n>`` after its
-    config files (the ``GIT_CONFIG_GLOBAL`` file ``init_git_repo`` sets among them) and the last
-    value wins, so no ``git commit`` starts ``git maintenance run --auto`` in the background, whose
-    lock in ``.git/objects`` races a test that copies the repository. An entry already last, as a
-    child pytest inherits it, is not added again.
+    Then ``maintenance.auto`` is ``false`` for git, so no ``git commit`` starts ``git maintenance
+    run --auto`` in the background, whose lock in ``.git/objects`` races a test that copies the
+    repository. git reads its config files (the ``GIT_CONFIG_GLOBAL`` file ``init_git_repo`` sets
+    among them), then the ``GIT_CONFIG_KEY_<n>`` and ``GIT_CONFIG_VALUE_<n>`` entries
+    ``GIT_CONFIG_COUNT`` counts, then ``GIT_CONFIG_PARAMETERS``, and the last value wins. So the
+    setting becomes entry ``GIT_CONFIG_COUNT``, after the shell's own entries, and, where the
+    shell set ``GIT_CONFIG_PARAMETERS`` (empty or not), is appended to it as ``git -c`` appends,
+    after the shell's own settings there. Neither is added where it is already last, as a child
+    pytest inherits it.
 
     A ``GIT_CONFIG_COUNT`` that is not empty and not ASCII digits raises ``ValueError`` before
     anything changes: where the shell's entries end is then unknown.
@@ -52,11 +67,18 @@ def isolate_from_shell(environ: MutableMapping[str, str]) -> None:
     shell = [
         key
         for key in environ
-        if key in ("VIRTUAL_ENV", "AWS_PROFILE", "AWS_DEFAULT_PROFILE")
+        if key in SHELL_VARIABLES_REMOVED
         or (key.startswith("PIVOT") and key not in SHELL_VARIABLES_KEPT)
     ]
     for key in shell:
         del environ[key]
+    parameters = environ.get("GIT_CONFIG_PARAMETERS")
+    # `git -c` puts one space between entries, and in a value git accepts a space inside quotes is
+    # never followed by a whole quoted entry: the text after the last space is ours only when the
+    # last entry is.
+    if parameters is not None and parameters.rpartition(" ")[2] != _MAINTENANCE_OFF_PARAMETER:
+        separator = " " if parameters else ""
+        environ["GIT_CONFIG_PARAMETERS"] = f"{parameters}{separator}{_MAINTENANCE_OFF_PARAMETER}"
     entries = int(count or "0")
     last = entries - 1
     if (
@@ -70,12 +92,51 @@ def isolate_from_shell(environ: MutableMapping[str, str]) -> None:
     environ["GIT_CONFIG_COUNT"] = str(entries + 1)
 
 
+_home_ids = itertools.count()
+
+
+def _new_home(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """A new empty directory ``home-<n>`` in pytest's base temporary directory, ``n`` the next of
+    ``_home_ids``: a numbered ``mktemp`` lists the whole base directory to pick its number."""
+    return str(tmp_path_factory.mktemp(f"home-{next(_home_ids)}", numbered=False))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolate_session_home(tmp_path_factory: pytest.TempPathFactory) -> Generator[None]:
+    """Give the session a ``HOME`` of its own: the one a module-scoped fixture, or a
+    session-scoped one a test requests, sees, since pytest sets those up after the autouse
+    session fixtures and before the function-scoped ``isolate_home``.
+
+    ``DOCKER_CONFIG`` is first set to the shell's ``~/.docker``, where docker looks by default,
+    when the shell had a ``HOME`` and no ``DOCKER_CONFIG``: the docker commands
+    ``fake_gcs_server`` runs keep the developer's docker context and credential helpers. Docker's
+    config is not Pivot's; the suite keeps only ``~/.config/pivot/`` and the Pivot cache from the
+    shell.
+
+    Both are set through a ``pytest.MonkeyPatch`` of this fixture's own and put back when the
+    session ends.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        shell_home = os.environ.get("HOME")
+        if shell_home and "DOCKER_CONFIG" not in os.environ:
+            patch.setenv("DOCKER_CONFIG", str(pathlib.Path(shell_home) / ".docker"))
+        patch.setenv("HOME", _new_home(tmp_path_factory))
+        yield
+
+
 @pytest.fixture(autouse=True)
-def isolate_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+def isolate_home(
+    isolate_session_home: None, tmp_path_factory: pytest.TempPathFactory
+) -> Generator[None]:
     """Give each test a ``HOME`` of its own: a fresh directory beside its ``tmp_path``, not in it.
 
     ``pivot.config_files.get_global_config_path()`` reads ``pathlib.Path.home()``, so no test
-    reads or writes the shell's ``~/.config/pivot/``. A test that sets ``HOME`` itself, in its
-    body or in a fixture it requests, keeps its own value: autouse fixtures run first.
+    reads or writes the shell's ``~/.config/pivot/``. ``HOME`` is set through a
+    ``pytest.MonkeyPatch`` of this fixture's own, so a test's ``monkeypatch.undo()`` leaves it in
+    place, and the ``HOME`` it replaced comes back at the test's teardown. A test that sets
+    ``HOME`` itself, in its body or in a function-scoped fixture it requests, keeps its own value:
+    pytest sets up a scope's autouse fixtures before its other fixtures.
     """
-    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("HOME", _new_home(tmp_path_factory))
+        yield

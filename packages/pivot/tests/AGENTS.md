@@ -26,6 +26,3 @@ Run one file with `uv run pytest packages/pivot/tests/<dir>/test_<module>.py`, o
   (fake-gcs-server, needs Docker) give remote buckets.
 - `tmp_path` gives owner access back to every directory at teardown, so a read-only tree left
   there needs no cleanup.
-- Both suites' `conftest.py` run `shell_isolation.py` before importing pivot: the shell's `PIVOT*`
-  variables (but its three suite inputs), `VIRTUAL_ENV` and AWS profile leave the process, git's
-  background maintenance is off, and the autouse `isolate_home` gives each test its own `HOME`.

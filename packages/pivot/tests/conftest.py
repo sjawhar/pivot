@@ -28,10 +28,9 @@ import click.testing
 import pytest
 from moto import server as moto_server
 
-# The shell's PIVOT* variables and VIRTUAL_ENV leave this process before the first `from pivot`
-# below: pivot.metrics reads PIVOT_METRICS when it is imported. shell_isolation.py holds the rule;
-# pivot-tui's conftest loads the same file under the same name, so a run of both suites in one
-# process shares one module.
+# shell_isolation.py runs before the first `from pivot` below: pivot.metrics reads PIVOT_METRICS
+# when it is imported. pivot-tui's conftest loads it under the same name, so a run of both suites
+# in one process shares one module.
 _SHELL_ISOLATION = "pivot_tests_shell_isolation"
 if _SHELL_ISOLATION not in sys.modules:
     _spec = importlib.util.spec_from_file_location(
@@ -41,6 +40,7 @@ if _SHELL_ISOLATION not in sys.modules:
     sys.modules[_SHELL_ISOLATION] = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(sys.modules[_SHELL_ISOLATION])
 sys.modules[_SHELL_ISOLATION].isolate_from_shell(os.environ)
+isolate_session_home = sys.modules[_SHELL_ISOLATION].isolate_session_home
 isolate_home = sys.modules[_SHELL_ISOLATION].isolate_home
 
 from pivot import discovery, installed_distributions, project  # noqa: E402

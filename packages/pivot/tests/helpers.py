@@ -37,6 +37,7 @@ from pivot import cli, compose, discovery, exceptions, project, stage_def
 from pivot import names as stage_names
 from pivot.storage import cache, naming, state, store, track
 from pivot.storage import mounts as mounts_module
+from tests import shell_isolation
 
 if TYPE_CHECKING:
     import types as stdlib_types
@@ -490,17 +491,17 @@ def cli_env(home: pathlib.Path, **extra: str | None) -> dict[str, str]:
     """The environment an installed-CLI test starts a command in.
 
     This process's environment without any ``PIVOT*`` variable (a developer's
-    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command), without
-    ``VIRTUAL_ENV``, and with ``HOME`` set to ``home`` so the developer's global config does not
-    apply; ``AWS_PROFILE`` and ``AWS_DEFAULT_PROFILE`` are dropped too, so their AWS profile does
-    not apply either. Then ``extra``: a string value sets its variable, and ``None`` removes it (a
-    variable already absent stays absent).
+    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command, nor do the
+    suite inputs the test process keeps), without the names in
+    ``shell_isolation.SHELL_VARIABLES_REMOVED`` (``VIRTUAL_ENV``, and ``AWS_PROFILE`` and
+    ``AWS_DEFAULT_PROFILE``, so their AWS profile does not apply), and with ``HOME`` set to
+    ``home`` so the developer's global config does not apply. Then ``extra``: a string value sets
+    its variable, and ``None`` removes it (a variable already absent stays absent).
     """
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("PIVOT")
-        and key not in ("VIRTUAL_ENV", "AWS_PROFILE", "AWS_DEFAULT_PROFILE")
+        if not key.startswith("PIVOT") and key not in shell_isolation.SHELL_VARIABLES_REMOVED
     }
     env["HOME"] = str(home)
     for key, value in extra.items():
