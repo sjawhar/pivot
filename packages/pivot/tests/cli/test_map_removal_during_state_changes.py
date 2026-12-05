@@ -687,19 +687,44 @@ def test_a_run_after_a_state_directory_move_expands_from_the_listing_its_produce
     assert map_removal_project.status_rows(root, home) == row.status
 
 
-def _run_then_status(root: pathlib.Path, home: pathlib.Path) -> tuple[dict[str, object], str]:
+def _status_rows(root: pathlib.Path, status: subprocess.CompletedProcess[str]) -> object:
+    """The rows of a `pivot status --stages-only --json`: each stage's status when it exits 0,
+    else the last line of its error output, the project's path replaced."""
+    if status.returncode != 0:
+        return status.stderr.rstrip("\n").rpartition("\n")[2].replace(str(root), "<project>")
+    return {row["name"]: row["status"] for row in json.loads(status.stdout)["stages"]}
+
+
+class _RunThenStatus(NamedTuple):
     """A `pivot repro --json` run's outcome (`_run_outcome`) with the exit code of the
-    `pivot status --stages-only --json` after it and its rows (when it fails, the last line of
-    its error output, the project's path replaced), and both commands' output."""
+    `pivot status --stages-only --json` after it and its rows (`_status_rows`), then each
+    command's output."""
+
+    outcome: dict[str, object]
+    repro_output: str
+    status_output: str
+
+
+def _run_then_status_apart(root: pathlib.Path, home: pathlib.Path) -> _RunThenStatus:
+    """A `pivot repro --json` run, then a `pivot status --stages-only --json`, with each
+    command's output apart."""
     ran = helpers.run_pivot(root, home, "repro", "--json")
     status = helpers.run_pivot(root, home, "status", "--stages-only", "--json")
-    rows: object = (
-        {row["name"]: row["status"] for row in json.loads(status.stdout)["stages"]}
-        if status.returncode == 0
-        else status.stderr.rstrip("\n").rpartition("\n")[2].replace(str(root), "<project>")
+    return _RunThenStatus(
+        outcome={
+            **_run_outcome(ran),
+            "status_exit": status.returncode,
+            "status": _status_rows(root, status),
+        },
+        repro_output=ran.stdout + ran.stderr,
+        status_output=status.stdout + status.stderr,
     )
-    outcome = {**_run_outcome(ran), "status_exit": status.returncode, "status": rows}
-    return outcome, ran.stdout + ran.stderr + status.stdout + status.stderr
+
+
+def _run_then_status(root: pathlib.Path, home: pathlib.Path) -> tuple[dict[str, object], str]:
+    """`_run_then_status_apart`'s outcome, and both commands' output together."""
+    outcome, repro_output, status_output = _run_then_status_apart(root, home)
+    return outcome, repro_output + status_output
 
 
 def test_a_producer_that_writes_no_file_after_a_move_runs_as_without_the_move(
@@ -864,15 +889,6 @@ def test_a_changed_output_file_is_restored_from_the_listing_beside_the_current_l
     }, output
 
 
-def _status_rows(root: pathlib.Path, status: subprocess.CompletedProcess[str]) -> object:
-    """The rows of a `pivot status --stages-only --json`, as `_run_then_status` gives them: each
-    stage's status when it exits 0, else the last line of its error output, the project's path
-    replaced."""
-    if status.returncode != 0:
-        return status.stderr.rstrip("\n").rpartition("\n")[2].replace(str(root), "<project>")
-    return {row["name"]: row["status"] for row in json.loads(status.stdout)["stages"]}
-
-
 def test_right_after_a_move_every_reader_takes_the_listing_beside_the_only_lock(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -995,16 +1011,11 @@ def test_every_reader_names_the_damaged_listing_beside_the_current_lock_never_th
     prepare(root)
     (root / ".pivot" / "stages" / "p" / "plan=.listing").write_bytes(damage(root))
 
-    ran = helpers.run_pivot(root, home, "repro", "--json")
-    status = helpers.run_pivot(root, home, "status", "--stages-only", "--json")
+    outcome, repro_output, status_output = _run_then_status_apart(root, home)
 
     damaged = [".pivot/stages/p/plan=.listing"]
     assert {
-        **_run_outcome(ran),
-        "status_exit": status.returncode,
-        "status": _status_rows(root, status),
-        "repro_named": _named_stale(root, ran.stdout + ran.stderr),
-        "status_named": _named_stale(root, status.stdout + status.stderr),
-    } == {**expected, "repro_named": damaged, "status_named": damaged}, (
-        ran.stdout + ran.stderr + status.stdout + status.stderr
-    )
+        **outcome,
+        "repro_named": _named_stale(root, repro_output),
+        "status_named": _named_stale(root, status_output),
+    } == {**expected, "repro_named": damaged, "status_named": damaged}, repro_output + status_output

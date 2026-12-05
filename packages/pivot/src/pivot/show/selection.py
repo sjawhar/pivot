@@ -128,9 +128,10 @@ def _diff_outputs(
     paths_by_identity = dict[types.ArtifactIdentity, list[str]]()
     for stage_name, outs in outs_by_stage.items():
         at_head = lock_data_by_stage[stage_name]
-        committed = None if at_head is None else at_head.committed
         entries = (
-            {} if committed is None else {entry["key"]: entry for entry in committed.data["outs"]}
+            {}
+            if at_head is None
+            else {entry["key"]: entry for entry in at_head.committed.data["outs"]}
         )
         state_dir = registry.get_stage_state_dir(stage_infos[stage_name], default_state_dir)
         for out in outs:
@@ -144,8 +145,8 @@ def _diff_outputs(
                 listing_at_head = listing.output_listing_path(
                     pathlib.Path(at_head.stages_rel), out.identity
                 ).as_posix()
-                if committed is not None and out.identity.key in committed.listings:
-                    listing_at_head = committed.listings[out.identity.key]
+                if out.identity.key in at_head.committed.listings:
+                    listing_at_head = at_head.committed.listings[out.identity.key]
             head_path = rel_path if entry is None or "path" not in entry else entry["path"]
             if head is not None and head_path != rel_path:
                 moved_heads.setdefault(head_path, (head, paths, listing_at_head))

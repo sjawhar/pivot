@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import posixpath
 import threading
@@ -23,6 +24,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from pathlib import Path
 
     from pytest_mock import MockerFixture
@@ -1433,8 +1435,43 @@ def _helper_plan_lock_data(hashed: listing.HashedDirectory) -> LockData:
     )
 
 
+@pytest.fixture
+def moving_state_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A project, which this process works in, whose `core.state_dir` moves the state from
+    `.pivot` to `.state`."""
+    root = tmp_path.resolve()
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    (root / ".pivot").mkdir()
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .state\n")
+    return root
+
+
+@contextlib.contextmanager
+def _helper_run_that_wrote_the_plan_lock_in_pivot(root: Path) -> Generator[None]:
+    """A run under way in project ``root`` that wrote `p/plan`'s lock in `.pivot`: that lock is
+    current."""
+    token = state_dir_mod.begin_invocation(report=False)
+    try:
+        lock.record_lock_written("p/plan", root / ".pivot")
+        yield
+    finally:
+        state_dir_mod.end_invocation(token)
+
+
+def _helper_written_listing(
+    stages_dir: Path, caplog: pytest.LogCaptureFixture
+) -> dict[str, object]:
+    """The listing of `p/plan` in stages directory ``stages_dir``, and each warning logged."""
+    return {
+        "listing": (stages_dir / "p" / "plan=.listing").read_bytes(),
+        "warnings": [
+            record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
+        ],
+    }
+
+
 def test_a_lock_write_takes_a_listing_it_did_not_hash_from_beside_the_current_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    moving_state_root: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A run-cache restore writes a stage's lock for a directory the run did not list, so the
     write takes that directory's listing from a committed file or the cache. While
@@ -1443,10 +1480,7 @@ def test_a_lock_write_takes_a_listing_it_did_not_hash_from_beside_the_current_lo
     the listing of another directory. The write takes the listing beside the current lock,
     writes it in the configured stages directory, beside the lock it writes there, and warns
     nothing, though the cache holds no copy of that listing."""
-    root = tmp_path.resolve()
-    monkeypatch.setattr(project, "_project_root_cache", root)
-    (root / ".pivot").mkdir()
-    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .state\n")
+    root = moving_state_root
     current = _hashed_directory(
         [
             DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
@@ -1468,38 +1502,28 @@ def test_a_lock_write_takes_a_listing_it_did_not_hash_from_beside_the_current_lo
         _helper_plan_lock_data(older), hashed_dirs={older["record"]["hash"]: older}
     )
 
-    token = state_dir_mod.begin_invocation(report=False)
-    try:
-        # The run under way wrote `p/plan`'s lock in `.pivot`: that lock is current
-        lock.record_lock_written("p/plan", root / ".pivot")
+    with _helper_run_that_wrote_the_plan_lock_in_pivot(root):
         lock.StageLock("p/plan", configured).write(
             _helper_plan_lock_data(current),
             hashed_dirs={},
             cache_dir=root / ".state" / "cache" / "files",
         )
-    finally:
-        state_dir_mod.end_invocation(token)
 
-    assert {
-        "listing": (configured / "p" / "plan=.listing").read_bytes(),
-        "warnings": [
-            record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
-        ],
-    } == {"listing": current["data"], "warnings": []}
+    assert _helper_written_listing(configured, caplog) == {
+        "listing": current["data"],
+        "warnings": [],
+    }
 
 
 def test_a_second_lock_write_takes_a_listing_from_beside_the_lock_the_first_wrote(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    moving_state_root: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A `StageLock` that no read chose a lock for, written twice, takes the listing its second
     write did not hash from beside the lock its first write wrote in the configured stages
     directory, keeps it there and warns nothing, though the cache holds no copy of it. While
     `core.state_dir` moves the state from `.pivot` to `.state`, the run under way can still take
     the stage's `.pivot` lock, beside the listing of another directory, as current."""
-    root = tmp_path.resolve()
-    monkeypatch.setattr(project, "_project_root_cache", root)
-    (root / ".pivot").mkdir()
-    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .state\n")
+    root = moving_state_root
     in_pivot = _hashed_directory(
         [
             DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
@@ -1517,10 +1541,7 @@ def test_a_second_lock_write_takes_a_listing_from_beside_the_lock_the_first_wrot
         _helper_plan_lock_data(in_pivot), hashed_dirs={in_pivot["record"]["hash"]: in_pivot}
     )
 
-    token = state_dir_mod.begin_invocation(report=False)
-    try:
-        # The run under way wrote `p/plan`'s lock in `.pivot`: that lock stays current
-        lock.record_lock_written("p/plan", root / ".pivot")
+    with _helper_run_that_wrote_the_plan_lock_in_pivot(root):
         stage_lock = lock.StageLock("p/plan", configured)
         stage_lock.write(
             _helper_plan_lock_data(written), hashed_dirs={written["record"]["hash"]: written}
@@ -1530,12 +1551,8 @@ def test_a_second_lock_write_takes_a_listing_from_beside_the_lock_the_first_wrot
             hashed_dirs={},
             cache_dir=root / ".state" / "cache" / "files",
         )
-    finally:
-        state_dir_mod.end_invocation(token)
 
-    assert {
-        "listing": (configured / "p" / "plan=.listing").read_bytes(),
-        "warnings": [
-            record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
-        ],
-    } == {"listing": written["data"], "warnings": []}
+    assert _helper_written_listing(configured, caplog) == {
+        "listing": written["data"],
+        "warnings": [],
+    }
