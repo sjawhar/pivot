@@ -1,10 +1,12 @@
+import os
 import pathlib
+import stat
 from typing import Any
 
 import pytest
 
 from pivot import config_files, project
-from pivot.config import io
+from pivot.config import io, models
 
 # --- parse_dotted_key tests ---
 
@@ -391,6 +393,34 @@ def test_set_config_value_sets_remotes(
     content = local_file.read_text()
     assert "origin" in content
     assert "s3://my-bucket/cache" in content
+
+
+def test_a_save_never_makes_a_private_config_readable_through_its_new_file(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The new file a save renames over a 0o600 config is created at 0o600, not at 0o666 under
+    the umask, so no other user can open it while the save writes it."""
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    (tmp_path / ".pivot").mkdir()
+    local_file = tmp_path / ".pivot" / "config.yaml"
+    local_file.write_text("cache:\n  dir: /old\n")
+    local_file.chmod(0o600)
+    created_modes = list[int]()
+    real_fchmod = os.fchmod
+
+    def recording_fchmod(fd: int, mode: int) -> None:
+        created_modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", recording_fchmod)
+    previous_umask = os.umask(0o022)
+    try:
+        io.set_config_value("cache.dir", "/new", scope=models.ConfigScope.LOCAL)
+    finally:
+        os.umask(previous_umask)
+
+    assert created_modes == [0o600]
+    assert stat.S_IMODE(local_file.stat().st_mode) == 0o600
 
 
 # --- unset_config_value tests ---
