@@ -1091,9 +1091,11 @@ Without `--global` or `--local`, `config list` shows the merged configuration af
 It fails in one line when the local `core.state_dir` is not a string. It marks any other
 `core.state_dir` that is not a path, such as an empty value, with
 `invalid: core.state_dir must be a path`. A config file whose top level is not a mapping (a list
-or a scalar) fails, in one line naming the file, each command that reads its settings, such as
-`config list`, `remote list` and `push`; `config set` and `config unset` refuse it the same way and
-leave it as it is.
+or a scalar) fails, in one line naming the file, each command that reads the merged configuration
+or one config file's settings, such as `config list`, `config get`, `remote list`, `status`, `push`
+and `checkout`; `config set` and `config unset` refuse it the same way and leave it as it is. The
+read of `core.state_dir` alone takes such a file as one that holds no key, so a command that reads
+nothing else from it, such as `list` or `dag`, still runs.
 
 `--local` and `--global` show the values stored in that one file, as written, and exit 0 for any
 stored `core.state_dir`: `core.state_dir: 5` shows as `core.state_dir = 5 (local)`. Inside a
@@ -1129,6 +1131,11 @@ pivot config get KEY [OPTIONS]
 ### `pivot config set`
 
 Set a configuration value.
+
+`config set` and `config unset` rewrite the file in one step and keep the rest of it: its other
+keys and its comments (a file that holds only comments keeps them above the new keys), and its
+mode (a new file gets the mode the umask gives). A config file that is a symbolic link stays one:
+the file it names is the one rewritten.
 
 ```bash
 pivot config set KEY VALUE [OPTIONS]
