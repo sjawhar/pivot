@@ -66,8 +66,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   Both read cloudpickle internals: the reduce value its private `_dynamic_class_reduce` gives a
   class, which any other form leaves alone, and its private class tracker
   `_DYNAMIC_CLASS_TRACKER_BY_ID`, which `core.py` reads at import, refusing a release without it
-  with an `ImportError` that names the supported range. `packages/pivot/pyproject.toml` caps
-  cloudpickle below 3.2 for them (keep that message in step); check both before widening it.
+  with an `ImportError` that names the supported range (`core._SUPPORTED_CLOUDPICKLE`).
+  `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them and for those the next item
+  names (keep that constant in step); check each before widening it.
   `test_worker_pickling.py` fails on a cloudpickle release that changes either, and its control
   fails on one that builds such a class by itself.
 - `core._init_worker` sets the worker's default start method to `spawn` and installs
@@ -84,11 +85,36 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   imported by name (a `src` layout's, one a stage body imports) is that module's own, so it goes
   by name, as before, and the pool's child imports it from its file. A pool's child unpickles a
   copy through `core._load_by_value`, which installs the override there too, so a pool the child
-  starts sends its copies by value as well. Everything else pickles as the standard library
-  pickles it, byte for byte. loky's own traffic does not use `ForkingPickler`: its queues and its
-  process start use loky's pickler. Tests: `tests/execution/test_worker_pickling.py` (the
-  override's unit tests) and `tests/integration/test_stage_process_pools.py` (each kind of pool a
-  stage can start, under `pivot repro` and `pivot run`).
+  starts sends its copies by value as well.
+  - Each process keeps one namespace per module version (`core._MODULE_NAMESPACES`, process state
+    by nature, as `sys.modules` is), and a function sent by value whose module has a version loads
+    into it, adding only the globals it lacks (`core._set_function_state`), so a pool's
+    initializer and per-child state in module globals work as in a plain `multiprocessing`
+    program. The version is the one the function's namespace was made for
+    (`core._NAMESPACE_VERSIONS`, by `id`), so a child sends on the version it got, else the
+    worker's coordinator record of the module (`loaded_source.coordinator_record`); with
+    neither, cloudpickle's own reduce gives each load a new namespace. Class attributes stay a
+    snapshot: each load sets the sender's again, so a class attribute a task changes in a child
+    is reset by the next load.
+  - The override also sends with that pickler each object whose exact type is in
+    `core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of cloudpickle's own dispatch table that
+    plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). Under loky's
+    start method a stage's default-context `Queue`, `SimpleQueue` and `Process` pickled with
+    loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`. A `typing.TypeVar`
+    that no module holds by its name, such as a worker's copy, still fails to pickle.
+  - The namespaces read cloudpickle internals: the reduce value its private
+    `Pickler._dynamic_function_reduce` gives a function (`core._FunctionReduce`), which
+    `core._JobPickler` overrides and refuses with a `PicklingError` in any other form, and its
+    private `_make_function` and `_function_setstate`, which `core.py` reads at import with the
+    same refusal as the class tracker.
+    `test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads` fails on a
+    release that changes them.
+
+  Everything else pickles as the standard library pickles it, byte for byte. loky's own traffic
+  does not use `ForkingPickler`: its queues and its process start use loky's pickler. Tests:
+  `tests/execution/test_worker_pickling.py` (the override's unit tests) and
+  `tests/integration/test_stage_process_pools.py` (each kind of pool a stage can start, under
+  `pivot repro` and `pivot run`).
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker

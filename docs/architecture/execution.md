@@ -117,6 +117,11 @@ event, so logs cannot cross run boundaries. A manager that cannot be reached whe
 - **Stage code by value** - A stage's pool sends by value the code the worker got by value
   (`core._forking_reducer_override`), and its children run that copy; code of a module the
   worker imported goes by name, as before
+- **One namespace per module version** - Each child keeps one namespace per version of a module's
+  code (`core._module_namespace`), so a pool's initializer and per-child state in module globals
+  work as in a plain `multiprocessing` program
+- **Class attributes are a snapshot** - A class sent by value gets the sender's class attributes
+  again with each load, so a class attribute a task changes in a child is reset by the next load
 
 ### Pool Size
 

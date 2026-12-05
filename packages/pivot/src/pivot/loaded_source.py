@@ -412,9 +412,16 @@ def is_worker() -> bool:
     return _coordinator is not None
 
 
+def coordinator_record(module_name: str) -> str | None:
+    """The coordinator's record of `module_name` that this worker started with
+    (`set_coordinator`), as `digests` gives it: the module's resolved path and the digest of the
+    code the coordinator loaded. None where it started with none, and in any other process."""
+    return None if _coordinator is None else _coordinator[1].get(module_name)
+
+
 def coordinator_records(module_name: str) -> bool:
     """Whether this worker started with a coordinator record for `module_name`."""
-    return _coordinator is not None and module_name in _coordinator[1]
+    return coordinator_record(module_name) is not None
 
 
 def getsource(obj: Callable[..., Any] | types.CodeType) -> str:

@@ -1,6 +1,6 @@
 import pickle
 from collections.abc import Callable
-from types import ModuleType
+from types import FunctionType, ModuleType
 from typing import override
 
 from _typeshed import SupportsWrite
@@ -17,6 +17,8 @@ class Pickler(pickle.Pickler):
     # cloudpickle defines it as a method, where typeshed's ``pickle.Pickler`` has an attribute.
     @override
     def reducer_override(self, obj: object) -> object: ...  # pyright: ignore[reportIncompatibleMethodOverride] - see above
+    # Private: Pivot's executor overrides it to read the reduce value it gives a function.
+    def _dynamic_function_reduce(self, func: FunctionType) -> tuple[object, ...]: ...
 
 def dump(obj: object, file: SupportsWrite[bytes], protocol: int | None = None) -> None: ...
 def dumps(obj: object, protocol: int | None = None) -> bytes: ...

@@ -1308,12 +1308,12 @@ def test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_read
     function = _helper_held_copies(monkeypatch, _SHARED_GLOBAL)["get_value"]
     pickler = cloudpickle.Pickler(io.BytesIO())
 
-    reduced = cast("object", cloudpickle.Pickler._dynamic_function_reduce(pickler, function))  # pyright: ignore[reportAttributeAccessIssue] - Pivot's cloudpickle stub declares no private method
+    reduced = cast("object", cloudpickle.Pickler._dynamic_function_reduce(pickler, function))
 
     parts = _tuple_items(reduced)
     assert len(parts) == 6, reduced
     make, args, state, listitems, dictitems, set_state = parts
-    assert make is cloudpickle_module._make_function, make  # pyright: ignore[reportAttributeAccessIssue] - Pivot's cloudpickle stub declares no private function
+    assert make is cloudpickle_module._make_function, make
     arguments = _tuple_items(args)
     assert len(arguments) == 5, args
     code, base_globals, *_ = arguments
@@ -1324,7 +1324,7 @@ def test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_read
     _, slot_state = halves
     assert isinstance(slot_state, dict) and slot_state["__globals__"] == {"VALUE": 0}, state
     assert listitems is None and dictitems is None, reduced
-    assert set_state is cloudpickle_module._function_setstate, set_state  # pyright: ignore[reportAttributeAccessIssue] - Pivot's cloudpickle stub declares no private function
+    assert set_state is cloudpickle_module._function_setstate, set_state
 
 
 def _tuple_items(value: object) -> tuple[object, ...]:
@@ -1454,7 +1454,7 @@ def test_the_types_only_cloudpickle_pickles_are_those_of_the_samples() -> None:
     added to its list without a sample, or a sample whose type it drops, fails here."""
     kinds = {kind for kind, _, _ in _ONLY_CLOUDPICKLE_PICKLES}
 
-    assert kinds == executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES  # pyright: ignore[reportAttributeAccessIssue] - read before core defines it
+    assert kinds == executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES
 
 
 @pytest.mark.parametrize(
