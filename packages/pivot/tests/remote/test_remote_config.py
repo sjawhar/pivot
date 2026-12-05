@@ -463,7 +463,6 @@ def test_add_remote_keeps_the_comments_of_a_file_that_starts_with_a_byte_order_m
     assert config_path.read_text(encoding="utf-8-sig") == expected
 
 
-
 def test_remove_remote_held_by_the_global_file_names_it_and_changes_no_file(
     config_project: Path,
 ) -> None:
