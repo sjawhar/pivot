@@ -134,7 +134,7 @@ def test_each_scenario_is_held_to_its_own_threshold(
         pytest.param([1.0, 1.0, 1.0, 1.0, 1.0, 9.0], [2.0] * 6, id="one-slow-rep"),
     ],
 )
-def test_head_within_threshold_of_base_medians_passes(
+def test_head_within_its_limit_passes(
     tmp_path: pathlib.Path, head_wall: list[float], head_cpu: list[float]
 ) -> None:
     base = _helper_rows([1.0] * 6, [2.0] * 6)
@@ -171,7 +171,7 @@ def test_median_over_limit_inside_the_noise_is_not_a_regression(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     base = _helper_rows([1.0] * 6, [2.0] * 6)
-    # The head's median wall time is 20% above the base's, past the 10% limit, but the reps
+    # The median per-rep ratio of wall time is 1.2 (+20%), past the 10% limit, but the reps
     # scatter on both sides of the base, so the paired bootstrap interval includes no change.
     head = _helper_rows([0.7, 0.8, 0.9, 1.5, 1.6, 1.7], [2.0] * 6)
 
@@ -183,8 +183,8 @@ def test_median_over_limit_inside_the_noise_is_not_a_regression(
 def test_interval_with_lower_bound_at_one_is_not_a_regression(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The median change is +25% against a 10% limit, but half the reps did not change at all,
-    # so the interval's lower bound is exactly 1, which is not entirely above 1.
+    # The median per-rep ratio is 1.25 (+25%) against a 10% limit, but half the reps did not change
+    # at all, so the interval's lower bound is exactly 1, which is not entirely above 1.
     base_wall = [1.0] * 6
     head_wall = [1.0, 1.0, 1.0, 1.5, 1.5, 1.5]
     assert compare.ratio_interval(base_wall, head_wall)[0] == 1.0, "the construction needs a 1"

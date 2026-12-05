@@ -300,8 +300,8 @@ _COLD_CPU_REGRESSED = _Verdicts(kind="verdicts", exit_code=1, regressed=(_COLD_C
             id="row-5",
         ),
         # The spec allows either verdict at the limit itself. On this fixture the sample's own
-        # ratio is +0.075%, so the scaled ratio is +2.08%, above L, with the interval's low end
-        # at +1.66%: REGRESSION.
+        # ratio is +0.075%, so at L = 2 the scaled ratio is +2.08%, above L, with the interval's
+        # low end at +1.66%: REGRESSION.
         pytest.param(
             _SAMPLE_3_MULTI_JOB,
             functools.partial(_helper_scale_cold_cpu, 1 + _LIMIT_PCT / 100),
@@ -495,4 +495,15 @@ def test_gate_compares_the_statistic_calibration_records(tmp_path: pathlib.Path)
 
     assert [tested] == [entry["changes"] for entry in recorded], (
         "the gate must test the statistic that calibration.json records for each limit"
+    )
+
+    # Row 1's interval lies above 1, so the limit alone decides, and the verdict turns on the
+    # recorded change: the change between the two medians (+2.25%) would exceed both limits.
+    change = recorded[0]["changes"][_COLD]["cpu_pct"]
+    cold_base, cold_head = base[_COLD]["cpu_s"], head[_COLD]["cpu_s"]
+    assert compare.judge(cold_base, cold_head, change - 1e-6)["regressed"] is True, (
+        f"a limit just under the recorded change of {change}% must report a regression"
+    )
+    assert compare.judge(cold_base, cold_head, change + 1e-6)["regressed"] is False, (
+        f"a limit just over the recorded change of {change}% must pass"
     )

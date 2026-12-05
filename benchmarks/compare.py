@@ -433,7 +433,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(_derive_threshold(samples), indent=2, sort_keys=True))
             return 0
         paired = _paired(result_files[0], result_files[1])
-        changes = _changes(paired)
+        # Refuses a median per-rep ratio that is not finite (exit 2) before any line prints.
+        _changes(paired)
         limits = _read_limits(args.threshold_file, list(paired))
     except _CannotCompareError as error:
         # One line, whatever a path or a scenario name holds.
@@ -445,7 +446,7 @@ def main(argv: list[str] | None = None) -> int:
         for metric, key in _METRICS:
             base_values, head_values = by_metric[metric]
             base, head = statistics.median(base_values), statistics.median(head_values)
-            change, limit = changes[scenario][key], limits[scenario][key]
+            limit = limits[scenario][key]
             verdict = judge(base_values, head_values, limit)
             outcome = "ok"
             if verdict["regressed"]:
@@ -453,7 +454,8 @@ def main(argv: list[str] | None = None) -> int:
                 regressed = True
             print(
                 f"{outcome:10} {scenario} {metric}: base {base:.3f} head {head:.3f} "
-                + f"(median per-rep ratio {change:+.1f}%, limit +{limit}%; 95% CI "
+                + f"(median per-rep ratio {(verdict['ratio'] - 1) * 100:+.1f}%, "
+                + f"limit +{limit}%; 95% CI "
                 + f"{(verdict['low'] - 1) * 100:+.1f}% to {(verdict['high'] - 1) * 100:+.1f}%)"
             )
     return 1 if regressed else 0
