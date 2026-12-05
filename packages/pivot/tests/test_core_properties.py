@@ -485,14 +485,14 @@ def test_input_hash_ignores_ordering_and_tracks_param_values(
     data: st.DataObject,
 ) -> None:
     out_specs = [("out", True)]
-    base = run_history.compute_input_hash(manifest, params, deps, out_specs)
+    base = run_history.compute_run_key(manifest, params, deps, out_specs)
 
-    reordered = run_history.compute_input_hash(
+    reordered = run_history.compute_run_key(
         dict(reversed(manifest.items())), dict(reversed(params.items())), deps[::-1], out_specs
     )
     assert reordered == base, "key and dependency order must not change the run-cache key"
 
     key = data.draw(st.sampled_from(sorted(params)))
     new_value = data.draw(_param_values.filter(lambda v: v != params[key]))
-    changed = run_history.compute_input_hash(manifest, {**params, key: new_value}, deps, out_specs)
+    changed = run_history.compute_run_key(manifest, {**params, key: new_value}, deps, out_specs)
     assert changed != base, "a changed param value must change the run-cache key"

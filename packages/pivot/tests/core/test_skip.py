@@ -523,11 +523,10 @@ def test_carry_rerun_marks_onto_a_marked_manifest_of_the_same_static_code_keeps_
         (_EDITED_MARK, "Previous run imported modules edited after pivot loaded them: helpers"),
     ],
 )
-def test_marked_lock_reruns_with_its_reason_and_never_from_the_run_cache(
-    mark: str, reason: str
-) -> None:
-    """A lock with either mark never matches its fingerprint, names why, and is never satisfied
-    from the run cache."""
+def test_marked_lock_reruns_with_its_reason(mark: str, reason: str) -> None:
+    """A lock with either mark never matches its fingerprint, and names why. That the run cache
+    never restores it either is ``worker.take_run_cache_row``'s rule
+    (``test_worker_skip_tiers.py::test_a_marked_lock_never_restores_from_the_run_cache``)."""
     fingerprint = {"self:count": "aa"}
     lock_data = LockData(
         code_manifest={**fingerprint, mark: ""},
@@ -541,7 +540,6 @@ def test_marked_lock_reruns_with_its_reason_and_never_from_the_run_cache(
 
         assert decision["changed"] is True
         assert decision["reason"] == reason
-        assert decision["run_cache_allowed"] is False
 
 
 # =============================================================================

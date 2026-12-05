@@ -113,6 +113,7 @@ def _worker_info(
         unsafe_fingerprint=False,
         no_fingerprint=False,
         loaded_sources_token="",
+        remote_run_cache=None,
     )
 
 

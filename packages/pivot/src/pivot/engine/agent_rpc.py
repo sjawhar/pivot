@@ -688,6 +688,9 @@ class AgentRpcSource:
                     cache_dir=None,
                     allow_uncached_incremental=False,
                     checkout_missing=False,
+                    # An agent's run reads no remote run-cache rows and pushes nothing
+                    remote_run_cache=None,
+                    push=None,
                 )
             )
             await send.send(event)

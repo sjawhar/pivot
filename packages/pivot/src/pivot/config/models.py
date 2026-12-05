@@ -77,6 +77,8 @@ class RemoteTransferConfig(pydantic.BaseModel):
     jobs: Annotated[int, pydantic.Field(gt=0)] = 20
     retries: Annotated[int, pydantic.Field(ge=0)] = 10
     connect_timeout: Annotated[int, pydantic.Field(gt=0)] = 30
+    run_cache: bool = False
+    push_on_repro: bool = False
 
 
 class WatchConfig(pydantic.BaseModel):
@@ -170,6 +172,10 @@ CONFIG_KEY_DESCRIPTIONS: dict[str, str] = {
     "remote.jobs": "Concurrent transfer jobs",
     "remote.retries": "Retry attempts",
     "remote.connect_timeout": "Connection timeout (seconds)",
+    "remote.run_cache": "Read run-cache rows from the default remote (pivot repro, status, pull) "
+    + "and send them (pivot push)",
+    "remote.push_on_repro": "pivot repro pushes each stage's objects and run-cache row to the "
+    + "default remote as it finishes",
     "watch.debounce": "Debounce delay (ms)",
     "display.precision": "Decimal precision for metrics",
     "diff.max_rows": "Max rows for diff operations",
@@ -310,7 +316,7 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
                 msg = "; ".join(err["msg"] for err in e.errors())
                 raise exceptions.ConfigValidationError(f"'{key}': {msg}") from None
 
-        case "core.unsafe_fingerprinting":
+        case "core.unsafe_fingerprinting" | "remote.run_cache" | "remote.push_on_repro":
             if isinstance(value, bool):
                 return value
             if isinstance(value, str) and value.lower() in ("true", "false"):

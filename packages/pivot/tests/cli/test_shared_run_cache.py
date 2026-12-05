@@ -1,0 +1,2141 @@
+"""Two clones of one project share run-cache rows through the remote: the subprocess rows of
+Tables A (A21, A23, A25, A28), B (pushing a stage's row: B3, B9's command half, B13-B15, B19-B23,
+B27-B29's end-to-end halves, B36, B46-B48), C (``pivot status --remote-run-cache`` agrees with the
+run it predicts), D (``pivot pull --remote-run-cache``) and G (a restored row's run id and
+prune).
+
+Each test drives the installed ``pivot`` (``helpers.run_pivot``) as a user does. The project is
+committed with its remote (``.pivot/config.yaml``) and no lock, cache or state; clone A, at one
+path, runs it and pushes its objects and run-cache rows (``pivot push --remote-run-cache``);
+clone B, at another path and depth, starts from the commit alone. The remote is a bucket on the
+in-process moto server (``moto_services``), or on fake-gcs-server (``gcs_bucket``, which needs
+Docker: skipped without it, run in CI). Each stage function appends its name to a log outside
+both clones, so a test sees which stages ran.
+
+This module imports no module that v0.11.3 lacks (``pivot.remote.run_cache`` is new): there it
+collects, and each test fails on the option, the row layout or the restore it names. Keys are
+computed inside test bodies (``run_history.stage_run_key``, ``keys.run_cache_key``). B15 stops a
+`pivot repro --push` it started, so it runs in CI only; B9's command half needs fake-gcs-server.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+import uuid
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
+
+import aiohttp
+import boto3
+import pytest
+import yaml
+from gcloud.aio import storage as gcloud_storage
+
+from pivot import loaders, run_history, skip, types
+from pivot.remote import keys
+from pivot.storage import cache, lock, state
+from tests import helpers
+
+if TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Callable, Iterable, Mapping
+
+# The project's chain, in the order it runs; each stage reads the output of the one before
+_CHAIN = ("p/first", "p/second", "p/third")
+# What `pivot repro --jsonl` reports for a stage restored from a remote row
+_REMOTE_HIT = ("cached", "unchanged (remote run cache)")
+# The prefix of the remote in every bucket these tests make (`<bucket>/cache`)
+_PREFIX = "cache/"
+
+
+def _pipeline(log: pathlib.Path, gate: pathlib.Path | None = None) -> str:
+    """A pipeline of three stages, p/first -> p/second -> p/third, over the input in.txt. Each
+    stage appends its name to ``log``, a path outside every clone, so every clone of one commit
+    logs there. With ``gate``, p/third, once it has logged, waits until ``gate`` exists, so a run
+    can be stopped while it runs."""
+    return f"""\
+import os
+import time
+
+from pivot import Pipeline, stage
+
+_LOG = {str(log)!r}
+_GATE = {None if gate is None else str(gate)!r}
+
+
+def _log_run(name: str) -> None:
+    with open(_LOG, "a") as log:
+        log.write(name + "\\n")
+    deadline = time.monotonic() + 300
+    while _GATE is not None and name == "p/third" and not os.path.exists(_GATE):
+        if time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
+
+
+@stage
+def first(text: str) -> str:
+    _log_run("p/first")
+    return text.upper()
+
+
+@stage
+def second(first: str) -> str:
+    _log_run("p/second")
+    return first + "!"
+
+
+@stage
+def third(second: str) -> str:
+    _log_run("p/third")
+    return second * 2
+
+
+with Pipeline("p") as pipeline:
+    third(second(first(pipeline.input("in.txt", t=str))))
+"""
+
+
+def _ran(log: pathlib.Path) -> list[str]:
+    """Each stage whose function ran, in the order it ran, by the stage log."""
+    return log.read_text().splitlines() if log.exists() else []
+
+
+# =============================================================================
+# The remote
+# =============================================================================
+
+
+class _Remote(NamedTuple):
+    """A remote as a `pivot` process reaches it."""
+
+    url: str  # as pivot normalizes it (``RemoteStorage.url``)
+    env: dict[str, str]  # the environment that reaches it
+    endpoint_var: str  # the variable of ``env`` that names the server's endpoint
+
+
+class _S3Client(Protocol):
+    """The boto3 S3 client calls these tests make; boto3 ships no stubs."""
+
+    def create_bucket(self, **kwargs: object) -> object: ...
+
+    def put_object(self, **kwargs: object) -> object: ...
+
+    def get_object(self, **kwargs: object) -> dict[str, Any]: ...
+
+    def delete_object(self, **kwargs: object) -> object: ...
+
+    def list_objects_v2(self, **kwargs: object) -> dict[str, Any]: ...
+
+
+class _Bucket(NamedTuple):
+    """A moto bucket that is a project's remote, and a client for what it holds."""
+
+    remote: _Remote
+    client: _S3Client
+    name: str
+
+
+def _s3_bucket(endpoint: str) -> _Bucket:
+    """A fresh bucket on the moto server at ``endpoint``, as the remote ``s3://<bucket>/cache``."""
+    client = cast(
+        "_S3Client",
+        boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            region_name="us-east-1",
+            aws_access_key_id="x",
+            aws_secret_access_key="x",
+        ),
+    )
+    name = f"shared-{uuid.uuid4().hex[:8]}"
+    client.create_bucket(Bucket=name)
+    env = {
+        "AWS_ENDPOINT_URL": endpoint,
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
+    return _Bucket(_Remote(f"s3://{name}/cache", env, "AWS_ENDPOINT_URL"), client, name)
+
+
+def _bucket_keys(bucket: _Bucket, prefix: str) -> list[str]:
+    """Every object name under ``prefix`` in ``bucket``, sorted."""
+    listed = bucket.client.list_objects_v2(Bucket=bucket.name, Prefix=prefix)
+    return sorted(str(item["Key"]) for item in listed.get("Contents", []))
+
+
+def _bucket_read(bucket: _Bucket, key: str) -> bytes:
+    body = bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"]
+    return cast("bytes", body.read())
+
+
+def _remote_for(request: pytest.FixtureRequest, kind: str) -> _Remote:
+    """The remote of kind ``kind``: a moto bucket (``s3``) or a fake-gcs-server bucket (``gcs``,
+    skipped without Docker)."""
+    if kind == "s3":
+        return _s3_bucket(request.getfixturevalue("moto_services")["s3"]).remote
+    server: str = request.getfixturevalue("fake_gcs_server")
+    name: str = request.getfixturevalue("gcs_bucket")
+    return _Remote(f"gs://{name}/cache", {"STORAGE_EMULATOR_HOST": server}, "STORAGE_EMULATOR_HOST")
+
+
+@pytest.fixture(params=["s3", "gcs"])
+def remote(request: pytest.FixtureRequest) -> _Remote:
+    return _remote_for(request, request.param)
+
+
+# =============================================================================
+# The project and its clones
+# =============================================================================
+
+
+class _Clones(NamedTuple):
+    """One commit of a project, cloned twice."""
+
+    home: pathlib.Path
+    a: pathlib.Path  # the clone that runs the pipeline and pushes
+    b: pathlib.Path  # a clone at another path and depth, holding the commit alone
+    log: pathlib.Path  # each stage run appends its stage's name here
+
+
+def _project(
+    tmp_path: pathlib.Path, remote_url: str | None, pipeline: str, files: Mapping[str, str]
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A committed pivot project in a git repository (``helpers.git_project``): ``pipeline`` as
+    its pipeline.py, ``files`` beside it, and ``remote_url``, when given, as its one remote,
+    ``origin``, the default. Returns its root and the home its commands run with."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(pipeline)
+    (root / ".gitignore").write_text("/data/p/\n__pycache__/\n")
+    for relpath, text in files.items():
+        (root / relpath).parent.mkdir(parents=True, exist_ok=True)
+        (root / relpath).write_text(text)
+    if remote_url is not None:
+        helpers.ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", remote_url))
+        helpers.ok(helpers.run_pivot(root, home, "config", "set", "default_remote", "origin"))
+    helpers.ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, home, "git", "commit", "-qm", "project"))
+    return root, home
+
+
+def _clones(
+    tmp_path: pathlib.Path,
+    remote: _Remote,
+    pipeline: str | None = None,
+    files: Mapping[str, str] | None = None,
+) -> _Clones:
+    """The chain project (``_pipeline``, in.txt holding ``hello``), or ``pipeline`` with
+    ``files``, committed with ``remote`` and cloned at two paths of different depths."""
+    log = tmp_path / "stage-runs.log"
+    origin, home = _project(
+        tmp_path,
+        remote.url,
+        _pipeline(log) if pipeline is None else pipeline,
+        {"data/raw/in.txt": "hello\n"} if files is None else files,
+    )
+    a = tmp_path / "a" / "project"
+    b = tmp_path / "b" / "elsewhere" / "project"
+    for clone in (a, b):
+        clone.parent.mkdir(parents=True)
+        helpers.ok(
+            helpers.run_cli(clone.parent, home, "git", "clone", "-q", str(origin), str(clone))
+        )
+    return _Clones(home, a, b, log)
+
+
+def _run_and_push(made: _Clones, remote: _Remote) -> None:
+    """Clone A runs the pipeline, then pushes its objects and run-cache rows."""
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=remote.env))
+    helpers.ok(
+        helpers.run_pivot(made.a, made.home, "push", "--remote-run-cache", extra_env=remote.env)
+    )
+
+
+def _repro(
+    clone: pathlib.Path, made: _Clones, remote: _Remote, *args: str
+) -> subprocess.CompletedProcess[str]:
+    """`pivot repro --jsonl` with ``args`` in ``clone``, which must exit 0."""
+    proc = helpers.run_pivot(clone, made.home, "repro", "--jsonl", *args, extra_env=remote.env)
+    helpers.ok(proc)
+    return proc
+
+
+def _outcomes(stdout: str) -> dict[str, tuple[object, object]]:
+    """The status and reason a `--jsonl` run reports for each stage."""
+    return {
+        stage: (event["status"], event["reason"])
+        for stage, event in helpers.completed_stages(stdout).items()
+    }
+
+
+# =============================================================================
+# What a clone holds
+# =============================================================================
+
+
+def _lock_data(clone: pathlib.Path, stage: str) -> types.LockData:
+    locked = lock.StageLock(stage, lock.get_stages_dir(clone / ".pivot")).read()
+    assert locked is not None, f"{stage} has no lock in {clone}"
+    return locked
+
+
+def _refs(identities: Iterable[types.ArtifactIdentity]) -> list[types.ArtifactRef]:
+    """Artifact references for ``identities``, none a metric, as the registry declares them."""
+    return [
+        types.ArtifactRef(
+            identity=identity, format=loaders.Text(), python_type=str, tag=types.ArtifactTag.DATA
+        )
+        for identity in identities
+    ]
+
+
+def _run_key(clone: pathlib.Path, stage: str) -> str:
+    """The 64-hex run key of the run of ``stage`` that its lock in ``clone`` records."""
+    locked = _lock_data(clone, stage)
+    return run_history.stage_run_key(
+        locked["code_manifest"],
+        locked["params"],
+        _refs(locked["dep_hashes"]),
+        locked["dep_hashes"],
+        _refs(locked["output_hashes"]),
+    )
+
+
+def _output_hashes(clone: pathlib.Path, stage: str) -> set[str]:
+    """The hash of each output the lock of ``stage`` in ``clone`` records."""
+    return {output["hash"] for output in _lock_data(clone, stage)["output_hashes"].values()}
+
+
+def _rows(clone: pathlib.Path) -> dict[str, dict[str, object]]:
+    """Each local run-cache row of ``clone``, parsed, by its key (``<stage>:<16-hex key>``)."""
+    with state.StateDB(clone / ".pivot", readonly=True) as db:
+        stored = db.list_run_cache_rows()
+    return {name: json.loads(body) for name, body in stored}
+
+
+def _runs(clone: pathlib.Path) -> list[run_history.RunManifest]:
+    """The run history of ``clone``, newest first."""
+    with state.StateDB(clone / ".pivot", readonly=True) as db:
+        return db.list_runs(limit=1000)
+
+
+def _cached(clone: pathlib.Path) -> set[str]:
+    """Every object the cache of ``clone`` holds."""
+    files = clone / ".pivot" / "cache" / "files"
+    return {
+        prefix.name + entry.name
+        for prefix in files.iterdir()
+        if len(prefix.name) == 2
+        for entry in prefix.iterdir()
+        if cache.is_valid_hash(prefix.name + entry.name)
+    }
+
+
+def _outputs(clone: pathlib.Path) -> dict[str, bytes]:
+    """The bytes of the output file of each stage of the chain that ``clone`` holds."""
+    return {
+        stage: (clone / "data" / f"{stage}.txt").read_bytes()
+        for stage in _CHAIN
+        if (clone / "data" / f"{stage}.txt").exists()
+    }
+
+
+def _set_input(clone: pathlib.Path, text: str) -> None:
+    (clone / "data" / "raw" / "in.txt").write_text(text)
+
+
+def _lines_starting(stderr: str, head: str) -> list[str]:
+    return [line for line in stderr.splitlines() if line.startswith(head)]
+
+
+# =============================================================================
+# Table A: a whole chain restores in a clone at another path (A21)
+# =============================================================================
+
+
+def test_clone_at_another_path_reuses_results_another_clone_pushed(
+    tmp_path: pathlib.Path, remote: _Remote
+) -> None:
+    """A21: clone B, at another path, with no lock, cache or state, restores p/first from the
+    remote; p/second computes its key from that restored output and restores, and so does
+    p/third. No stage function runs, and each output equals clone A's by hash."""
+    made = _clones(tmp_path, remote)
+    _run_and_push(made, remote)
+    assert _ran(made.log) == list(_CHAIN)
+
+    restored = _repro(made.b, made, remote, "--remote-run-cache")
+
+    assert _outcomes(restored.stdout) == dict.fromkeys(_CHAIN, _REMOTE_HIT), restored.stderr
+    assert _ran(made.log) == list(_CHAIN), "no stage function ran in clone B"
+    for stage in _CHAIN:
+        assert (
+            _lock_data(made.b, stage)["output_hashes"] == _lock_data(made.a, stage)["output_hashes"]
+        ), stage
+    assert _outputs(made.b) == _outputs(made.a)
+    assert set(_outputs(made.b)) == set(_CHAIN)
+
+
+# =============================================================================
+# Table A: no usable remote (A23)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("remotes", "shadowed", "message"),
+    [
+        pytest.param(
+            {},
+            (),
+            "No remotes configured. Use 'pivot config set remotes.<name> <url>' to add one.",
+            id="none",
+        ),
+        pytest.param(
+            {"origin": "s3://origin-bucket/cache", "backup": "s3://backup-bucket/cache"},
+            (),
+            "No default remote set and multiple remotes configured. Pass --remote <name> to "
+            + "push, pull, fetch or get, or run 'pivot config set default_remote <name>' to set "
+            + "a default.",
+            id="several",
+        ),
+        pytest.param(
+            {"origin": "s3://origin-bucket/cache"},
+            ("aioboto3",),
+            "aioboto3 is required for S3 remote storage. Install with: pip install pivot[s3]",
+            id="no-extra",
+        ),
+    ],
+)
+def test_remote_run_cache_with_no_usable_remote_is_refused(
+    tmp_path: pathlib.Path, remotes: dict[str, str], shadowed: tuple[str, ...], message: str
+) -> None:
+    """A23: `pivot repro --remote-run-cache` with no remote configured, with several and no
+    `default_remote`, or without the backend's extra installed, is refused before any stage
+    runs, exit 1, naming the option and the setting to fix (``remote_config.get_remote_url``'s
+    messages, and the backend's own when its library is missing). The extra is missing as it is
+    for a user without it: a directory first on ``PYTHONPATH`` whose ``aioboto3`` package raises
+    the ``ModuleNotFoundError`` Python raises for a package that is not installed."""
+    log = tmp_path / "stage-runs.log"
+    root, home = _project(tmp_path, None, _pipeline(log), {"data/raw/in.txt": "hello\n"})
+    for name, url in remotes.items():
+        helpers.ok(helpers.run_pivot(root, home, "config", "set", f"remotes.{name}", url))
+    shadow = tmp_path / "shadow"
+    shadow.mkdir()
+    for module in shadowed:
+        (shadow / module).mkdir()
+        (shadow / module / "__init__.py").write_text(
+            f"raise ModuleNotFoundError(\"No module named '{module}'\", name={module!r})\n"
+        )
+    search_path = [str(shadow), *filter(None, os.environ.get("PYTHONPATH", "").split(os.pathsep))]
+
+    refused = helpers.run_pivot(
+        root,
+        home,
+        "repro",
+        "--remote-run-cache",
+        extra_env={"PYTHONPATH": os.pathsep.join(search_path)},
+    )
+
+    out = refused.stdout + refused.stderr
+    assert refused.returncode == 1, out
+    assert "--remote-run-cache" in refused.stderr, out
+    assert message in refused.stderr, out
+    assert _ran(log) == [], "refused before any stage"
+    assert not (root / ".pivot" / "stages" / "p").exists(), "no stage wrote a lock"
+
+
+# =============================================================================
+# Table A: a miss is named on stderr in every output mode (A25)
+# =============================================================================
+
+_TIMING_KEYS = frozenset({"duration_ms", "total_duration_ms", "timestamp"})
+
+
+def _events_without_timing(stdout: str) -> list[dict[str, object]]:
+    """Each JSONL event of ``stdout`` (every line must parse), without its wall-clock fields."""
+    return [
+        {key: value for key, value in event.items() if key not in _TIMING_KEYS}
+        for event in helpers.jsonl_events(stdout)
+    ]
+
+
+def _report_without_timing(stdout: str) -> list[str]:
+    """The lines of the plain report, each duration replaced by ``<t>``."""
+    return [re.sub(r"\d+(\.\d+)?(ms|s)\b", "<t>", line) for line in stdout.splitlines()]
+
+
+def _json_error(body: bytes) -> str:
+    """What ``json`` says of ``body``, which must not parse as JSON."""
+    try:
+        json.loads(body)
+    except json.JSONDecodeError as error:
+        return str(error)
+    raise AssertionError(f"{body!r} parses as JSON")
+
+
+@pytest.mark.parametrize(
+    ("args", "normalized"),
+    [
+        pytest.param((), _report_without_timing, id="plain"),
+        pytest.param(("--json",), _events_without_timing, id="json"),
+        pytest.param(("--jsonl",), _events_without_timing, id="jsonl"),
+    ],
+)
+def test_a_miss_is_named_on_stderr_in_every_output_mode(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    args: tuple[str, ...],
+    normalized: Callable[[str], object],
+) -> None:
+    """A25: the remote's row of p/first is not JSON. The stdout of clone B's `pivot repro
+    --remote-run-cache` is what the same run prints with no row at that key (p/first runs,
+    p/second and p/third restore from their rows), wall-clock values aside; its stderr holds one
+    warning naming the stage, the remote URL, the row key and the cause; neither stream holds an
+    HTTP client's exception text."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _run_and_push(made, bucket.remote)
+    key = _run_key(made.a, "p/first")
+    row = keys.run_cache_key(_PREFIX, "p/first", key)
+    assert row in _bucket_keys(bucket, f"{_PREFIX}ac/"), "clone A pushed the row of p/first"
+    bucket.client.put_object(Bucket=bucket.name, Key=row, Body=b"not json")
+    command = ("repro", "--remote-run-cache", *args)
+
+    missed = helpers.run_pivot(made.b, made.home, *command, extra_env=bucket.remote.env)
+    helpers.ok(helpers.run_cli(made.b, made.home, "git", "clean", "-xdfq"))
+    bucket.client.delete_object(Bucket=bucket.name, Key=row)
+    unmissed = helpers.run_pivot(made.b, made.home, *command, extra_env=bucket.remote.env)
+
+    helpers.ok(missed)
+    helpers.ok(unmissed)
+    assert normalized(missed.stdout) == normalized(unmissed.stdout), missed.stdout
+    head = f"Stage 'p/first': remote run cache miss at {bucket.remote.url}/ac/p/first/{key}.json: "
+    (warning,) = _lines_starting(missed.stderr, head)
+    assert warning.endswith(". The stage runs."), warning
+    detail = warning.removeprefix(head).removesuffix(". The stage runs.")
+    assert "cannot be read" in detail, warning
+    assert _json_error(b"not json") in detail, warning
+    assert _lines_starting(unmissed.stderr, "Stage 'p/first': remote run cache miss") == []
+    for text in ("Traceback", "botocore", "aiohttp", "ClientError", "RequestInfo"):
+        assert text not in missed.stdout + missed.stderr, text
+
+
+# =============================================================================
+# Table A: a mapped instance restored from the remote records its membership (A28)
+# =============================================================================
+
+
+def test_a_mapped_instance_restored_from_the_remote_records_its_membership(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """A28: clone A runs a mapped pipeline with `pivot repro --push`; clone B, at another path
+    with no lock, cache or state, restores every stage, each mapped instance included, from the
+    remote's row with no run. Each restored instance's lock records `instance_of` from clone B's
+    registration, while the remote row JSON holds no `instance_of` key. Once clone B unmaps the
+    stage in `pipeline.py`, `pivot repro` removes the restored instances' locks and outputs."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _MAPPED_PIPELINE, _MAPPED_FILES)
+    _pushed(made, bucket)
+
+    restored = _repro(made.b, made, bucket.remote, "--remote-run-cache")
+
+    assert _outcomes(restored.stdout) == dict.fromkeys(_MAPPED_STAGES, _REMOTE_HIT), restored.stderr
+    instances = ("p/cut@a", "p/cut@b")
+    for instance in instances:
+        locked = _lock_data(made.b, instance)
+        assert "instance_of" in locked and locked["instance_of"] == "p/cut", (instance, locked)
+        assert (made.b / "data" / f"{instance}.yaml").is_file(), instance
+    for stage in ("p/plan", "p/pick"):
+        assert "instance_of" not in _lock_data(made.b, stage), stage
+    for stage in _MAPPED_STAGES:
+        row = json.loads(
+            _bucket_read(bucket, keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage)))
+        )
+        assert "instance_of" not in row, (stage, row)
+
+    pipeline = made.b / "pipeline.py"
+    unmapped = pipeline.read_text().replace("cut(pipeline.map(planned))", 'cut(planned["a.yaml"])')
+    assert unmapped != pipeline.read_text()
+    pipeline.write_text(unmapped)
+
+    ran = helpers.run_pivot(made.b, made.home, "repro", extra_env=bucket.remote.env)
+    helpers.ok(ran)
+    output = ran.stdout + ran.stderr
+    assert "p/cut: no longer mapped; removed p/cut@a, p/cut@b" in output, output
+    stages_dir = lock.get_stages_dir(made.b / ".pivot")
+    for instance in instances:
+        assert not lock.StageLock(instance, stages_dir).path.exists(), instance
+        assert not (made.b / "data" / f"{instance}.yaml").exists(), instance
+    status = helpers.run_pivot(
+        made.b, made.home, "status", "--stages-only", extra_env=bucket.remote.env
+    )
+    helpers.ok(status)
+    assert "orphaned" not in status.stdout + status.stderr, status.stdout + status.stderr
+
+
+# =============================================================================
+# Table G: a restored row's run id and prune
+# =============================================================================
+
+
+def _restored(made: _Clones, bucket: _Bucket) -> None:
+    """Clone A runs and pushes; clone B restores the whole chain from the remote's rows."""
+    _run_and_push(made, bucket.remote)
+    restored = _repro(made.b, made, bucket.remote, "--remote-run-cache")
+    assert _outcomes(restored.stdout) == dict.fromkeys(_CHAIN, _REMOTE_HIT), restored.stderr
+
+
+def _remote_rows(made: _Clones, bucket: _Bucket) -> dict[str, dict[str, object]]:
+    """Each stage's row as clone B files it from the remote: the row clone A pushed at the 64-hex
+    key, at that key's first 16 characters, the local key, with the run id ``__remote__``."""
+    expected = dict[str, dict[str, object]]()
+    for stage in _CHAIN:
+        key = _run_key(made.a, stage)
+        pushed = json.loads(_bucket_read(bucket, keys.run_cache_key(_PREFIX, stage, key)))
+        expected[f"{stage}:{key[:16]}"] = {**pushed, "run_id": "__remote__"}
+    return expected
+
+
+def test_a_remote_restore_files_its_row_as_remote(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """G1: each stage restored from the remote is filed locally at its 16-hex key, the key clone
+    A filed its own row at, with the bytes clone A pushed and the run id ``__remote__``."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+
+    _restored(made, bucket)
+
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == sorted(
+        keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage)) for stage in _CHAIN
+    )
+    assert _rows(made.b) == _remote_rows(made, bucket)
+    assert set(_rows(made.b)) == set(_rows(made.a)), "the local key is the one clone A filed at"
+
+
+@pytest.mark.parametrize("later_runs", [0, 1, 2])
+def test_a_remote_row_outlives_run_history_retention(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], later_runs: int
+) -> None:
+    """G2: with `core.run_history_retention` at 1, each run prunes the history to one run and
+    drops the rows of the runs it removes; after 0, 1 and 2 more runs, the rows restored from
+    the remote stay, filed as ``__remote__``."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    helpers.ok(
+        helpers.run_pivot(made.b, made.home, "config", "set", "core.run_history_retention", "1")
+    )
+    _restored(made, bucket)
+    expected = _remote_rows(made, bucket)
+
+    for _ in range(later_runs):
+        _repro(made.b, made, bucket.remote)
+
+    assert len(_runs(made.b)) == 1, "each run pruned the history to the retention"
+    assert _rows(made.b) == expected
+
+
+def test_gc_keeps_a_remote_rows_objects(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """G3: clone B restores the chain from the remote, then runs it on two other inputs, so its
+    locks name the last run's objects and the first input's objects are named only by the rows
+    restored from the remote. `pivot gc`, with the retention now 1, prunes the history to the
+    last run, which drops the second run's rows, and removes the second run's objects, which
+    nothing names; the rows restored from the remote stay, and gc keeps their objects."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _restored(made, bucket)
+    restored_rows = _remote_rows(made, bucket)
+    restored_objects = {key for stage in _CHAIN for key in _output_hashes(made.a, stage)}
+    _set_input(made.b, "second input\n")
+    _repro(made.b, made, bucket.remote)
+    second_objects = {key for stage in _CHAIN for key in _output_hashes(made.b, stage)}
+    _set_input(made.b, "third input\n")
+    _repro(made.b, made, bucket.remote)
+    third_objects = {key for stage in _CHAIN for key in _output_hashes(made.b, stage)}
+    assert len(_runs(made.b)) == 3
+    helpers.ok(
+        helpers.run_pivot(made.b, made.home, "config", "set", "core.run_history_retention", "1")
+    )
+
+    collected = helpers.run_pivot(
+        made.b, made.home, "gc", "--yes", "--grace-hours", "0", extra_env=bucket.remote.env
+    )
+
+    out = helpers.ok(collected)
+    assert "Pruned 2 runs beyond the retention of 1" in out, out
+    current = _rows(made.b)
+    assert {name: current[name] for name in restored_rows if name in current} == restored_rows
+    assert _cached(made.b) == restored_objects | third_objects, out
+    assert second_objects.isdisjoint(_cached(made.b)), "gc removed what nothing names"
+
+
+def test_a_local_restore_from_a_remote_row_keeps_its_run_id(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """G4: clone B restores the chain from the remote (input A), runs it on input B, and is then
+    given input A again: each stage restores from its local row (tier 3), and the row keeps the
+    run id ``__remote__``."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _restored(made, bucket)
+    expected = _remote_rows(made, bucket)
+    _set_input(made.b, "other input\n")
+    _repro(made.b, made, bucket.remote)
+    ran_before = _ran(made.log)
+    _set_input(made.b, "hello\n")
+
+    back = _repro(made.b, made, bucket.remote)
+
+    assert _outcomes(back.stdout) == dict.fromkeys(_CHAIN, ("cached", "unchanged (run cache)"))
+    assert _ran(made.log) == ran_before, "no stage function ran"
+    current = _rows(made.b)
+    assert {name: current[name] for name in expected if name in current} == expected
+
+
+def test_a_local_restore_from_a_local_row_is_as_today(tmp_path: pathlib.Path) -> None:
+    """G5, as at v0.11.3: a project runs the chain on input A, then on input B, and is then given
+    input A again. Each stage restores from the row its first run filed, and that row is filed
+    again under the run id of the run that restored it."""
+    log = tmp_path / "stage-runs.log"
+    root, home = _project(tmp_path, None, _pipeline(log), {"data/raw/in.txt": "hello\n"})
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    _set_input(root, "other input\n")
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    ran_before = _ran(log)
+    _set_input(root, "hello\n")
+
+    back = helpers.run_pivot(root, home, "repro", "--jsonl")
+
+    helpers.ok(back)
+    assert _outcomes(back.stdout) == dict.fromkeys(_CHAIN, ("cached", "unchanged (run cache)"))
+    assert _ran(log) == ran_before, "no stage function ran"
+    (restoring,) = [
+        run for run in _runs(root) if run["stages"]["p/first"]["reason"] == "unchanged (run cache)"
+    ]
+    current = _rows(root)
+    for stage in _CHAIN:
+        input_hash = restoring["stages"][stage]["input_hash"]
+        assert current[f"{stage}:{input_hash}"]["run_id"] == restoring["run_id"], stage
+
+
+_FLAGGED_PIPELINE = """\
+import os
+
+from pivot import Pipeline, stage
+
+_FLAG = {flag!r}
+
+
+@stage
+def first(text: str) -> str:
+    if os.path.exists(_FLAG):
+        scope = {{}}
+        exec("import helpers.lib as loaded", scope)
+    return text.upper()
+
+
+with Pipeline("p") as pipeline:
+    first(pipeline.input("in.txt", t=str))
+"""
+
+
+def test_a_flagged_run_deletes_a_remote_row_at_its_key(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """G6: p/first imports a user module its fingerprint does not cover only while a flag file
+    outside the project exists. Clone A runs it without the flag and pushes; clone B restores it
+    from the remote, filed as ``__remote__``; then, with the flag, a forced run at the same key
+    imports the module, so its result is not reusable, and it deletes the row at its key, the
+    ``__remote__`` row too, as it deletes any row there (``worker.py:3100-3104``)."""
+    flag = tmp_path / "import-the-helper"
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(
+        tmp_path,
+        bucket.remote,
+        _FLAGGED_PIPELINE.format(flag=str(flag)),
+        {"data/raw/in.txt": "hello\n", "helpers/__init__.py": "", "helpers/lib.py": "VALUE = 1\n"},
+    )
+    _run_and_push(made, bucket.remote)
+    key = _run_key(made.a, "p/first")
+    restored = _repro(made.b, made, bucket.remote, "--remote-run-cache")
+    assert _outcomes(restored.stdout) == {"p/first": _REMOTE_HIT}, restored.stderr
+    assert _rows(made.b)[f"p/first:{key[:16]}"]["run_id"] == "__remote__"
+    flag.write_text("")
+
+    flagged = _repro(made.b, made, bucket.remote, "--force", "p/first")
+
+    assert _outcomes(flagged.stdout) == {"p/first": ("ran", "forced")}, flagged.stderr
+    marks = [
+        name
+        for name in _lock_data(made.b, "p/first")["code_manifest"]
+        if name.startswith(skip.UNCOVERED_IMPORT_KEY_PREFIX)
+    ]
+    assert marks == [f"{skip.UNCOVERED_IMPORT_KEY_PREFIX}helpers, helpers.lib"], "flagged"
+    assert _rows(made.b) == {}, "the row at the flagged run's key is gone"
+
+
+# =============================================================================
+# Table B: pushing a stage's row (`pivot push --remote-run-cache`, `pivot repro --push`)
+# =============================================================================
+
+_ROW_COUNTS = re.compile(
+    r"(\d+) created, (\d+) already on the remote, (\d+) repaired, (\d+) replaced, "
+    + r"(\d+) unreadable, (\d+) without a row, (\d+) failed$"
+)
+
+
+def rows_line(  # noqa: PLR0913 - one count per outcome
+    name: str,
+    *,
+    created: int = 0,
+    already: int = 0,
+    repaired: int = 0,
+    replaced: int = 0,
+    unreadable: int = 0,
+    no_row: int = 0,
+    failed: int = 0,
+) -> str:
+    """The line `pivot push --remote-run-cache` prints after its object line."""
+    return (
+        f"Run-cache rows to '{name}': {created} created, {already} already on the remote, "
+        + f"{repaired} repaired, {replaced} replaced, {unreadable} unreadable, "
+        + f"{no_row} without a row, {failed} failed"
+    )
+
+
+def pushed_line(  # noqa: PLR0913 - one count per outcome
+    name: str,
+    *,
+    created: int = 0,
+    already: int = 0,
+    repaired: int = 0,
+    replaced: int = 0,
+    unreadable: int = 0,
+    no_row: int = 0,
+    not_committed: int = 0,
+    failed: int = 0,
+) -> str:
+    """The line `pivot repro --push` prints after its summary."""
+    return (
+        f"Run-cache rows pushed to '{name}': {created} created, {already} already on the remote, "
+        + f"{repaired} repaired, {replaced} replaced, {unreadable} unreadable, "
+        + f"{no_row} without a row, {not_committed} not committed, {failed} failed"
+    )
+
+
+def _objects_line(transferred: int, skipped: int = 0) -> str:
+    """The object line of `pivot push` (v0.11.3's)."""
+    return f"Pushed to 'origin': {transferred} transferred, {skipped} skipped, 0 failed"
+
+
+def _row_keys(clone: pathlib.Path, stages: Iterable[str]) -> list[str]:
+    """The bucket key of the row of each of ``stages`` at the run key of its lock in ``clone``,
+    sorted."""
+    return sorted(keys.run_cache_key(_PREFIX, stage, _run_key(clone, stage)) for stage in stages)
+
+
+def _object_keys(hashes: Iterable[str]) -> list[str]:
+    """The bucket key of each object of ``hashes``, sorted."""
+    return sorted(keys.hash_to_key(_PREFIX, content_hash) for content_hash in hashes)
+
+
+def _local_row(clone: pathlib.Path, stage: str) -> bytes:
+    """The bytes of the local run-cache row of ``stage`` at its lock's key in ``clone``, as the
+    state database holds them."""
+    with state.StateDB(clone / ".pivot", readonly=True) as db:
+        stored = dict(db.list_run_cache_rows())
+    return stored[f"{stage}:{_run_key(clone, stage)[:16]}"]
+
+
+def _push(clone: pathlib.Path, made: _Clones, env: dict[str, str], *args: str) -> list[str]:
+    """`pivot push` with ``args`` in ``clone``, which must exit 0; its stdout lines."""
+    pushed = helpers.run_pivot(clone, made.home, "push", *args, extra_env=env)
+    helpers.ok(pushed)
+    return pushed.stdout.splitlines()
+
+
+def _ran_chain(bucket: _Bucket, tmp_path: pathlib.Path, pipeline: str | None = None) -> _Clones:
+    """The chain project (or ``pipeline``) on ``bucket``, cloned twice; clone A ran it."""
+    made = _clones(tmp_path, bucket.remote, pipeline)
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
+    return made
+
+
+def _another_clone(made: _Clones, name: str) -> pathlib.Path:
+    """A third clone of the commit, at ``<tmp>/<name>/project``, holding the commit alone."""
+    clone = made.log.parent / name / "project"
+    clone.parent.mkdir(parents=True)
+    helpers.ok(
+        helpers.run_cli(clone.parent, made.home, "git", "clone", "-q", str(made.a), str(clone))
+    )
+    return clone
+
+
+def _stamped_pipeline(log: pathlib.Path) -> str:
+    """The chain (``_pipeline``) whose p/first writes other bytes on each run: a fresh random
+    token ends its output, so two runs at one run key leave two rows that name other objects."""
+    plain = _pipeline(log)
+    stamped = plain.replace("import os\n", "import os\nimport uuid\n", 1).replace(
+        "    return text.upper()\n", "    return text.upper() + uuid.uuid4().hex\n", 1
+    )
+    assert stamped.count("uuid") == 3, stamped
+    return stamped
+
+
+_FOUR_PIPELINE = """\
+from pivot import Pipeline, stage
+
+_LOG = {log!r}
+
+
+def _log_run(name: str) -> None:
+    with open(_LOG, "a") as log:
+        log.write(name + "\\n")
+
+
+@stage
+def first(text: str) -> str:
+    _log_run("p/first")
+    return text.upper()
+
+
+@stage
+def second(first: str) -> str:
+    _log_run("p/second")
+    return first + "!"
+
+
+@stage
+def third(second: str) -> str:
+    _log_run("p/third")
+    return second * 2
+
+
+@stage
+def fourth(third: str) -> str:
+    _log_run("p/fourth")
+    raise RuntimeError("the fourth stage fails")
+
+
+with Pipeline("p") as pipeline:
+    fourth(third(second(first(pipeline.input("in.txt", t=str)))))
+"""
+
+
+def test_repro_push_pushes_each_stage_as_it_finishes(
+    tmp_path: pathlib.Path, remote: _Remote
+) -> None:
+    """B14 (the c-two-clones case): clone A's `pivot repro --push` on a chain of four stages whose
+    fourth fails exits 1 for that stage, after pushing the three that finished; clone B's
+    `pivot repro --remote-run-cache` then restores those three from the remote with no run, and
+    runs the fourth, which has no row there."""
+    made = _clones(tmp_path, remote, _FOUR_PIPELINE.format(log=str(tmp_path / "stage-runs.log")))
+
+    pushed = helpers.run_pivot(made.a, made.home, "repro", "--push", extra_env=remote.env)
+    restored = helpers.run_pivot(
+        made.b, made.home, "repro", "--jsonl", "--remote-run-cache", extra_env=remote.env
+    )
+
+    assert pushed.returncode == 1, pushed.stdout + pushed.stderr
+    assert pushed.stdout.splitlines()[-1] == pushed_line("origin", created=3), pushed.stdout
+    assert restored.returncode == 1, restored.stdout + restored.stderr
+    outcomes = _outcomes(restored.stdout)
+    assert {stage: outcomes[stage] for stage in _CHAIN} == dict.fromkeys(_CHAIN, _REMOTE_HIT)
+    assert outcomes["p/fourth"][0] == "failed"
+    assert _ran(made.log) == [*_CHAIN, "p/fourth", "p/fourth"], "clone B ran the fourth alone"
+    assert _outputs(made.b) == _outputs(made.a)
+
+
+def test_repro_push_keeps_each_finished_stage_when_the_run_is_killed(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B15 (CI only: it stops a process): `pivot repro --push` on the chain, p/third held at a
+    gate. While p/third runs, the rows of p/first and p/second reach the remote; the run is
+    then stopped with SIGTERM, and those two rows stay, the only rows there."""
+    bucket = _s3_bucket(moto_services["s3"])
+    gate = tmp_path / "gate"
+    made = _clones(tmp_path, bucket.remote, _pipeline(tmp_path / "stage-runs.log", gate))
+    run = subprocess.Popen(
+        [helpers.PIVOT, "repro", "--push"],
+        cwd=made.a,
+        env=helpers.cli_env(made.home, **bucket.remote.env),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and (
+            _ran(made.log) != list(_CHAIN) or len(_bucket_keys(bucket, f"{_PREFIX}ac/")) < 2
+        ):
+            time.sleep(0.1)
+        assert run.poll() is None, "p/third still runs"
+        run.send_signal(signal.SIGTERM)
+        run.communicate(timeout=120)
+    finally:
+        if run.poll() is None:
+            run.kill()
+            run.communicate()
+
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, _CHAIN[:2])
+
+
+@pytest.mark.parametrize(
+    ("option", "message"),
+    [
+        pytest.param(
+            "--dry-run", "--push cannot be used with --dry-run: a dry run finishes no stage"
+        ),
+        pytest.param("--explain", "--push cannot be used with --explain: it finishes no stage"),
+    ],
+    ids=["dry-run", "explain"],
+)
+def test_repro_push_refuses_modes_that_run_nothing(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], option: str, message: str
+) -> None:
+    """B19: `pivot repro --push` with --dry-run or --explain is refused before any stage, exit
+    2, as a usage error with the refusal text; nothing reaches the remote."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+
+    refused = helpers.run_pivot(
+        made.a, made.home, "repro", "--push", option, extra_env=bucket.remote.env
+    )
+
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert refused.stderr.splitlines()[-1] == f"Error: {message}", refused.stderr
+    assert refused.stdout == ""
+    assert _ran(made.log) == []
+    assert _bucket_keys(bucket, _PREFIX) == []
+
+
+@pytest.mark.parametrize("option", ["--dry-run", "--explain"], ids=["dry-run", "explain"])
+def test_push_on_repro_is_ignored_with_a_note_where_push_is_refused(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], option: str
+) -> None:
+    """B20: with `remote.push_on_repro: true`, `pivot repro --dry-run` (or --explain) goes on and
+    prints what it prints with the key off, and one note on stderr besides; nothing reaches the
+    remote."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    plain = helpers.run_pivot(made.a, made.home, "repro", option, extra_env=bucket.remote.env)
+    helpers.ok(
+        helpers.run_pivot(made.a, made.home, "config", "set", "remote.push_on_repro", "true")
+    )
+
+    noted = helpers.run_pivot(made.a, made.home, "repro", option, extra_env=bucket.remote.env)
+
+    helpers.ok(plain)
+    helpers.ok(noted)
+    assert noted.stdout == plain.stdout
+    note = f"remote.push_on_repro does not apply to {option}: it pushes nothing"
+    stderr = noted.stderr.splitlines()
+    assert stderr.count(note) == 1, noted.stderr
+    stderr.remove(note)
+    assert stderr == plain.stderr.splitlines()
+    assert _ran(made.log) == []
+    assert _bucket_keys(bucket, _PREFIX) == []
+
+
+# A project whose p/plan writes a directory output; p/pick reads one file of it, and p/cut is
+# mapped over it (``Pipeline.map``), one instance per file
+_MAPPED_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def pick(entry: dict[str, int]) -> dict[str, int]:
+    return {"picked": entry["value"]}
+
+
+@stage
+def cut(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 2}
+
+
+with Pipeline("p") as pipeline:
+    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
+    pick(planned["a.yaml"])
+    cut(pipeline.map(planned))
+"""
+_MAPPED_FILES = {"data/raw/plan.yaml": "a: 1\nb: 2\n"}
+_MAPPED_STAGES = ("p/plan", "p/pick", "p/cut@a", "p/cut@b")
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "files", "stages"),
+    [
+        pytest.param(None, None, _CHAIN, id="chain"),
+        pytest.param(_MAPPED_PIPELINE, _MAPPED_FILES, _MAPPED_STAGES, id="mapped"),
+    ],
+)
+def test_untargeted_push_sends_every_stage_row(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    pipeline: str | None,
+    files: dict[str, str] | None,
+    stages: tuple[str, ...],
+) -> None:
+    """B21: `pivot push --remote-run-cache` with no targets sends every cached object, as
+    v0.11.3 does, and the row of each stage with a lock and a local row, holding that row's
+    bytes: with a mapped stage (``Pipeline.map``), the row of each of its instances, which the
+    push expands as `pivot pull` and `pivot repro` do."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, pipeline, files)
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
+    cached = _cached(made.a)
+
+    lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache")
+
+    assert lines == [_objects_line(len(cached)), rows_line("origin", created=len(stages))]
+    assert _bucket_keys(bucket, f"{_PREFIX}files/") == _object_keys(cached)
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, stages)
+    for stage in stages:
+        row = keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
+        assert _bucket_read(bucket, row) == _local_row(made.a, stage), stage
+
+
+def test_a_tracked_file_target_pushes_no_row(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B22: `pivot push --remote-run-cache <tracked file>` sends the file's object, as v0.11.3
+    does, and no row: a tracked file has none."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path)
+    (made.a / "notes.txt").write_text("notes\n")
+    helpers.ok(helpers.run_pivot(made.a, made.home, "track", "notes.txt"))
+    notes_hash, _ = cache.hash_file(made.a / "notes.txt")
+
+    lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "notes.txt")
+
+    assert lines == [_objects_line(1), rows_line("origin")]
+    assert _bucket_keys(bucket, _PREFIX) == _object_keys([notes_hash])
+
+
+def test_push_dry_run_names_the_rows_it_would_push(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B23: `pivot push --remote-run-cache --dry-run` prints today's object line, then the stages
+    whose rows it would push, in target order, or that it would push none (a tracked file); it
+    writes nothing on the remote, and nothing in the state: the run-cache rows and the remote
+    index stay as they were."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path)
+    cached = _cached(made.a)
+    (made.a / "notes.txt").write_text("notes\n")
+    helpers.ok(helpers.run_pivot(made.a, made.home, "track", "notes.txt"))
+    rows_before = _rows(made.a)
+
+    named = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "--dry-run", *_CHAIN)
+    tracked = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "--dry-run", "notes.txt")
+
+    assert named == [
+        f"Would push {len(cached)} file(s) to 'origin'",
+        "Would push run-cache rows to 'origin': p/first, p/second, p/third",
+    ]
+    assert tracked == [
+        "Would push 1 file(s) to 'origin'",
+        "Would push no run-cache rows to 'origin'",
+    ]
+    assert _bucket_keys(bucket, _PREFIX) == []
+    assert _rows(made.a) == rows_before
+    with state.StateDB(made.a / ".pivot", readonly=True) as db:
+        assert db.remote_hashes_intersection("origin", _cached(made.a)) == set()
+
+
+def test_without_the_option_push_writes_no_row(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B27 (also Table H): without --remote-run-cache and with `remote.run_cache` unset, `pivot
+    push --dry-run` and `pivot push` print what v0.11.3 prints, exit 0, send every cached object
+    and write no key under ``ac/``."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path)
+    cached = _cached(made.a)
+
+    dry = helpers.run_pivot(made.a, made.home, "push", "--dry-run", extra_env=bucket.remote.env)
+    pushed = helpers.run_pivot(made.a, made.home, "push", extra_env=bucket.remote.env)
+
+    assert (dry.returncode, dry.stdout) == (0, f"Would push {len(cached)} file(s) to 'origin'\n")
+    assert (pushed.returncode, pushed.stdout) == (0, _objects_line(len(cached)) + "\n")
+    assert _bucket_keys(bucket, _PREFIX) == _object_keys(cached)
+
+
+def test_push_sends_only_the_row_of_the_stage_s_current_lock(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B36: clone A ran p/first on two inputs, so its local run cache holds a row at the older
+    run key and one at its lock's; `pivot push --remote-run-cache p/first` sends the second
+    alone."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path)
+    older = _run_key(made.a, "p/first")
+    _set_input(made.a, "other input\n")
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
+    current = _run_key(made.a, "p/first")
+    assert {f"p/first:{older[:16]}", f"p/first:{current[:16]}"} <= set(_rows(made.a))
+
+    lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "p/first")
+
+    assert lines[-1] == rows_line("origin", created=1)
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == [
+        keys.run_cache_key(_PREFIX, "p/first", current)
+    ]
+
+
+def test_a_push_with_no_files_still_pushes_rows(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B46: clone A pushed its objects, then lost its local cache; `pivot push
+    --remote-run-cache` has no file to push, says so, and still pushes each stage's row, whose
+    objects the remote holds."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path)
+    _push(made.a, made, bucket.remote.env)
+    shutil.rmtree(made.a / ".pivot" / "cache" / "files")
+
+    lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache")
+
+    assert lines == ["No files to push", rows_line("origin", created=3)]
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, _CHAIN)
+
+
+_SPLIT_PIPELINE = """\
+from typing import TypedDict
+
+from pivot import Pipeline, stage
+
+
+class Split(TypedDict):
+    upper: str
+    lower: str
+
+
+@stage
+def first(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def split(text: str) -> Split:
+    return {"upper": text.upper() + "!", "lower": text.lower()}
+
+
+with Pipeline("p") as pipeline:
+    text = pipeline.input("in.txt", t=str)
+    first(text)
+    split(text)
+"""
+
+
+@pytest.mark.parametrize(
+    ("target", "stage"),
+    [
+        pytest.param("data/p/first.txt", "p/first", id="path"),
+        pytest.param("p/split:upper", "p/split", id="identity"),
+    ],
+)
+def test_push_of_an_output_target_sends_its_stages_row(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], target: str, stage: str
+) -> None:
+    """B47: `pivot push --remote-run-cache <output path or output identity>` sends that output's
+    object, as v0.11.3 does, and the row of the stage that produces it, alone."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path, _SPLIT_PIPELINE)
+
+    lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache", target)
+
+    assert lines == [_objects_line(1), rows_line("origin", created=1)]
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, [stage])
+
+
+def test_row_push_reuploads_an_object_the_index_lists_but_the_remote_lost(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B3: clone A pushed its objects, so its `remote:` index lists them; the remote then lost
+    p/first's output (deleted by hand). `pivot push --remote-run-cache` skips that object in its
+    object transfer, which reads the index as v0.11.3 does, and the row push, which asks the
+    remote itself, sends it again before the row."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path)
+    cached = _cached(made.a)
+    _push(made.a, made, bucket.remote.env)
+    (lost,) = _output_hashes(made.a, "p/first")
+    bucket.client.delete_object(Bucket=bucket.name, Key=keys.hash_to_key(_PREFIX, lost))
+
+    lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache")
+
+    assert lines == [_objects_line(0, len(cached)), rows_line("origin", created=3)]
+    assert _bucket_keys(bucket, f"{_PREFIX}files/") == _object_keys(cached)
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, _CHAIN)
+
+
+def test_a_stage_without_a_lock_pushes_no_row(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B13: clone A ran p/first alone. `pivot push --remote-run-cache p/second` (no lock) has
+    nothing to push, as v0.11.3, and its row line counts no row (C6); an untargeted push sends
+    p/first's row alone."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    helpers.ok(
+        helpers.run_pivot(made.a, made.home, "repro", "p/first", extra_env=bucket.remote.env)
+    )
+
+    unlocked = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "p/second")
+    untargeted = _push(made.a, made, bucket.remote.env, "--remote-run-cache")
+
+    assert unlocked == ["No files to push", rows_line("origin")]
+    assert untargeted[-1] == rows_line("origin", created=1)
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, ["p/first"])
+
+
+def _yaml_problem(text: str) -> str:
+    """The first line of what YAML says of ``text``, which must not parse."""
+    try:
+        yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        return str(error).strip().splitlines()[0]
+    raise AssertionError(f"{text!r} parses as YAML")
+
+
+@pytest.mark.parametrize("broken", ["lock", "row"])
+def test_a_push_whose_lock_or_row_cannot_be_read_fails_that_stage(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], broken: str
+) -> None:
+    """B48: clone A pushed its objects, then p/second's lock no longer parses, or its local row
+    is not JSON; the remote has lost p/second's output. `pivot push --remote-run-cache` of the
+    chain pushes the rows of p/first and p/third, fails p/second's push naming the file or the
+    row key and the error, sends none of p/second's objects, and exits 1."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path)
+    _push(made.a, made, bucket.remote.env)
+    key = _run_key(made.a, "p/second")
+    (lost,) = _output_hashes(made.a, "p/second")
+    if broken == "lock":
+        lock_path = lock.StageLock("p/second", lock.get_stages_dir(made.a / ".pivot")).path
+        lock_path.write_text("outs: [unclosed\n")
+        detail = f"the lock {lock_path} does not parse as YAML: {_yaml_problem('outs: [unclosed')}"
+    else:
+        with state.StateDB(made.a / ".pivot") as db:
+            db.put_raw(f"runcache:p/second:{key[:16]}".encode(), b"not json")
+        detail = f"the local run-cache row p/second:{key[:16]} cannot be read: " + _json_error(
+            b"not json"
+        )
+    bucket.client.delete_object(Bucket=bucket.name, Key=keys.hash_to_key(_PREFIX, lost))
+
+    pushed = helpers.run_pivot(
+        made.a, made.home, "push", "--remote-run-cache", *_CHAIN, extra_env=bucket.remote.env
+    )
+
+    assert pushed.returncode == 1, pushed.stdout + pushed.stderr
+    assert pushed.stdout.splitlines()[-1] == rows_line("origin", created=2, failed=1)
+    assert pushed.stderr.splitlines()[-1] == f"  Error: p/second: {detail}", pushed.stderr
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == sorted(
+        keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
+        for stage in ("p/first", "p/third")
+    )
+    assert keys.hash_to_key(_PREFIX, lost) not in _bucket_keys(bucket, f"{_PREFIX}files/")
+
+
+# A chain of six stages, p/one -> ... -> p/six, over the input in.txt
+_SIX_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def one(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def two(one: str) -> str:
+    return one + "2"
+
+
+@stage
+def three(two: str) -> str:
+    return two + "3"
+
+
+@stage
+def four(three: str) -> str:
+    return three + "4"
+
+
+@stage
+def five(four: str) -> str:
+    return four + "5"
+
+
+@stage
+def six(five: str) -> str:
+    return five + "6"
+
+
+with Pipeline("p") as pipeline:
+    six(five(four(three(two(one(pipeline.input("in.txt", t=str)))))))
+"""
+_SIX_STAGES = ("p/one", "p/two", "p/three", "p/four", "p/five", "p/six")
+
+
+def test_a_push_names_each_stage_whose_row_push_fails(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B48, past five: clone A ran a chain of six stages, and the local row of each is not JSON.
+    `pivot push --remote-run-cache` of the six fails each one's row push and names every one on
+    stderr, a line per stage in target order, none left out, and exits 1."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path, _SIX_PIPELINE)
+    run_keys = {stage: _run_key(made.a, stage)[:16] for stage in _SIX_STAGES}
+    with state.StateDB(made.a / ".pivot") as db:
+        for stage, key in run_keys.items():
+            db.put_raw(f"runcache:{stage}:{key}".encode(), b"not json")
+
+    pushed = helpers.run_pivot(
+        made.a, made.home, "push", "--remote-run-cache", *_SIX_STAGES, extra_env=bucket.remote.env
+    )
+
+    assert pushed.returncode == 1, pushed.stdout + pushed.stderr
+    assert pushed.stdout.splitlines()[-1] == rows_line("origin", failed=6)
+    assert _lines_starting(pushed.stderr, "  ") == [
+        f"  Error: {stage}: the local run-cache row {stage}:{key} cannot be read: "
+        + _json_error(b"not json")
+        for stage, key in run_keys.items()
+    ], pushed.stderr
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == []
+
+
+def test_a_lost_object_is_resent_and_the_next_clone_restores(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B28, end to end: clone A pushed its objects and rows; the remote then lost p/first's
+    output. Clone A's next `pivot push --remote-run-cache` skips it in the object transfer (the
+    index lists it); its row push finds p/first's row on the remote, sends the lost object
+    again, which its cache holds, and keeps that row byte for byte (repaired); the other rows
+    are already there. Clone B then restores the whole chain from the remote."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _run_and_push(made, bucket.remote)
+    cached = _cached(made.a)
+    (lost,) = _output_hashes(made.a, "p/first")
+    bucket.client.delete_object(Bucket=bucket.name, Key=keys.hash_to_key(_PREFIX, lost))
+    rows_before = {key: _bucket_read(bucket, key) for key in _row_keys(made.a, _CHAIN)}
+
+    lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache")
+    restored = _repro(made.b, made, bucket.remote, "--remote-run-cache")
+
+    assert lines == [_objects_line(0, len(cached)), rows_line("origin", already=2, repaired=1)]
+    assert {key: _bucket_read(bucket, key) for key in rows_before} == rows_before
+    assert _outcomes(restored.stdout) == dict.fromkeys(_CHAIN, _REMOTE_HIT), restored.stderr
+    assert _outputs(made.b) == _outputs(made.a)
+
+
+def test_a_row_naming_lost_bytes_is_replaced_and_the_next_clone_restores(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """B29, end to end: p/first writes other bytes on each run. Clone A ran and pushed; the
+    remote then lost clone A's p/first output. Clone B runs at the same run key, makes other
+    bytes, and its `pivot push --remote-run-cache` replaces the row naming the lost object with
+    its own (the downstream stages, keyed on its output, are created). A third clone then
+    restores the whole chain from the remote, with clone B's bytes."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _stamped_pipeline(tmp_path / "stage-runs.log"))
+    _run_and_push(made, bucket.remote)
+    (lost,) = _output_hashes(made.a, "p/first")
+    bucket.client.delete_object(Bucket=bucket.name, Key=keys.hash_to_key(_PREFIX, lost))
+    helpers.ok(helpers.run_pivot(made.b, made.home, "repro", extra_env=bucket.remote.env))
+    assert _run_key(made.b, "p/first") == _run_key(made.a, "p/first")
+    assert _output_hashes(made.b, "p/first") != {lost}
+
+    lines = _push(made.b, made, bucket.remote.env, "--remote-run-cache")
+    third = _another_clone(made, "c")
+    restored = _repro(third, made, bucket.remote, "--remote-run-cache")
+
+    assert lines[-1] == rows_line("origin", created=2, replaced=1)
+    row = keys.run_cache_key(_PREFIX, "p/first", _run_key(made.b, "p/first"))
+    assert _bucket_read(bucket, row) == _local_row(made.b, "p/first")
+    assert _outcomes(restored.stdout) == dict.fromkeys(_CHAIN, _REMOTE_HIT), restored.stderr
+    assert _outputs(third) == _outputs(made.b)
+
+
+def _gcs_rows(bucket_name: str) -> dict[str, bytes]:
+    """Every object under ``cache/ac/`` of fake-gcs-server bucket ``bucket_name``, by name
+    (``STORAGE_EMULATOR_HOST`` names the server)."""
+
+    async def read() -> dict[str, bytes]:
+        async with aiohttp.ClientSession() as session:
+            client = gcloud_storage.Storage(session=session)
+            listed = await client.list_objects(bucket_name, params={"prefix": f"{_PREFIX}ac/"})
+            names = sorted(str(item["name"]) for item in listed.get("items", []))
+            return {name: await client.download(bucket_name, name) for name in names}
+
+    return asyncio.run(read())
+
+
+def test_two_pushes_of_one_key_at_once_keep_one_row(
+    tmp_path: pathlib.Path, fake_gcs_server: str, gcs_bucket: str
+) -> None:
+    """B9, the command half (fake-gcs-server only, which checks a create's precondition under its
+    lock): clones A and B ran the chain, at the same run keys, and two `pivot push
+    --remote-run-cache`, started together, push their rows at once. Both exit 0; for each stage
+    one creates the row and the other finds it there; the remote holds one row per stage,
+    with one clone's bytes."""
+    remote = _Remote(
+        f"gs://{gcs_bucket}/cache",
+        {"STORAGE_EMULATOR_HOST": fake_gcs_server},
+        "STORAGE_EMULATOR_HOST",
+    )
+    made = _clones(tmp_path, remote)
+    for clone in (made.a, made.b):
+        helpers.ok(helpers.run_pivot(clone, made.home, "repro", extra_env=remote.env))
+    pushes = [
+        subprocess.Popen(
+            [helpers.PIVOT, "push", "--remote-run-cache"],
+            cwd=clone,
+            env=helpers.cli_env(made.home, **remote.env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for clone in (made.a, made.b)
+    ]
+    outputs = [push.communicate(timeout=300) for push in pushes]
+
+    assert [push.returncode for push in pushes] == [0, 0], outputs
+    counts = list[tuple[int, ...]]()
+    for stdout, _ in outputs:
+        matched = _ROW_COUNTS.search(stdout.splitlines()[-1])
+        assert matched is not None, stdout
+        counts.append(tuple(int(count) for count in matched.groups()))
+    assert [sum(column) for column in zip(*counts, strict=True)] == [3, 3, 0, 0, 0, 0, 0]
+    stored = _gcs_rows(gcs_bucket)
+    assert sorted(stored) == _row_keys(made.a, _CHAIN)
+    for stage in _CHAIN:
+        row = keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
+        assert stored[row] in (_local_row(made.a, stage), _local_row(made.b, stage)), stage
+
+
+# =============================================================================
+# Table C: `pivot status --remote-run-cache` agrees with the run it predicts
+# =============================================================================
+
+# What a stage's status row predicts the run does with it, and what the run then did: restore it
+# from its matching lock, from a local run-cache row, from a remote run-cache row, or run it
+_LOCK = "lock"
+_LOCAL_ROW = "local row"
+_REMOTE_ROW = "remote row"
+_RUNS = "runs"
+
+
+def _predicted(row: dict[str, object]) -> object:
+    """What the status row ``row`` (`pivot status --remote-run-cache --json`) predicts: design
+    item 10's shapes, ``stale`` (with no ``source``) for a stage that runs; the row itself when it
+    is none of them."""
+    match (row["status"], row.get("source"), row["reason"]):
+        case ("cached", "remote", "remote run cache"):
+            return _REMOTE_ROW
+        case ("cached", "local", "local run cache"):
+            return _LOCAL_ROW
+        case ("cached", "local", _):
+            return _LOCK
+        case ("stale", None, _):
+            return _RUNS
+        case _:
+            return row
+
+
+def _observed(outcome: tuple[object, object]) -> object:
+    """What `pivot repro --remote-run-cache --jsonl` did with a stage, by its status and reason;
+    the outcome itself when it is none of them."""
+    match outcome:
+        case ("cached", "unchanged (remote run cache)"):
+            return _REMOTE_ROW
+        case ("cached", "unchanged (run cache)"):
+            return _LOCAL_ROW
+        case ("cached", "unchanged" | "unchanged (generation)"):
+            return _LOCK
+        case ("ran", _):
+            return _RUNS
+        case _:
+            return outcome
+
+
+def _pushed(made: _Clones, bucket: _Bucket) -> None:
+    """Clone A runs the chain with `pivot repro --push`: each stage's objects, then its row, go to
+    the remote as the stage finishes."""
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", "--push", extra_env=bucket.remote.env))
+
+
+def _stage_lock_path(clone: pathlib.Path, stage: str) -> pathlib.Path:
+    return lock.StageLock(stage, lock.get_stages_dir(clone / ".pivot")).path
+
+
+def _lose_locks(clone: pathlib.Path) -> None:
+    for stage in _CHAIN:
+        _stage_lock_path(clone, stage).unlink()
+
+
+def _lose_outputs_and_cache(clone: pathlib.Path) -> None:
+    """Remove each output of the chain from the workspace of ``clone``, and every cache object."""
+    for stage in _CHAIN:
+        (clone / "data" / f"{stage}.txt").unlink()
+    shutil.rmtree(clone / ".pivot" / "cache" / "files")
+
+
+def _walk_lock(made: _Clones, bucket: _Bucket) -> pathlib.Path:
+    """C1: clone A, whose locks match."""
+    _pushed(made, bucket)
+    return made.a
+
+
+def _walk_local_row(made: _Clones, bucket: _Bucket) -> pathlib.Path:
+    """C2, stale lock: clone A ran on in.txt ``hello``, then on another input, and is given
+    ``hello`` again: each lock is stale, and the local rows of the first run match."""
+    _pushed(made, bucket)
+    _set_input(made.a, "other input\n")
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
+    _set_input(made.a, "hello\n")
+    return made.a
+
+
+def _walk_local_row_no_lock(made: _Clones, bucket: _Bucket) -> pathlib.Path:
+    """C2, no lock: clone A lost its locks; its local rows and cache stay."""
+    _pushed(made, bucket)
+    _lose_locks(made.a)
+    return made.a
+
+
+def _walk_local_row_objects_gone(made: _Clones, bucket: _Bucket) -> pathlib.Path:
+    """C3: clone A lost its locks, its outputs and its cache; its local rows stay, and the remote
+    holds every row and object."""
+    _pushed(made, bucket)
+    _lose_locks(made.a)
+    _lose_outputs_and_cache(made.a)
+    return made.a
+
+
+def _walk_remote_rows(made: _Clones, bucket: _Bucket) -> pathlib.Path:
+    """C4 and C10: clone B, with no lock, cache or state, and every row on the remote."""
+    _pushed(made, bucket)
+    return made.b
+
+
+def _walk_no_row(made: _Clones, bucket: _Bucket) -> pathlib.Path:
+    """C5: clone A ran the chain and pushed nothing; clone B has no row anywhere."""
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
+    return made.b
+
+
+def _walk_bad_row(made: _Clones, bucket: _Bucket) -> pathlib.Path:
+    """C6: clone B, and the remote's row of p/third is not JSON."""
+    _pushed(made, bucket)
+    row = keys.run_cache_key(_PREFIX, "p/third", _run_key(made.a, "p/third"))
+    bucket.client.put_object(Bucket=bucket.name, Key=row, Body=b"not json")
+    return made.b
+
+
+def _walk_below_a_stale_stage(made: _Clones, bucket: _Bucket) -> pathlib.Path:
+    """C9: clone B's input differs, so p/first has no row at its key; its workspace holds the
+    output clone A's p/first wrote, which a run replaces."""
+    _pushed(made, bucket)
+    _set_input(made.b, "bye\n")
+    (made.b / "data" / "p").mkdir(parents=True)
+    (made.b / "data" / "p" / "first.txt").write_bytes(_outputs(made.a)["p/first"])
+    return made.b
+
+
+def _walk_changed_middle(made: _Clones, bucket: _Bucket) -> pathlib.Path:
+    """C11: clone B, whose p/second's code changed."""
+    _pushed(made, bucket)
+    pipeline = made.b / "pipeline.py"
+    changed = pipeline.read_text().replace('return first + "!"', 'return first + "?"')
+    assert changed != pipeline.read_text()
+    pipeline.write_text(changed)
+    return made.b
+
+
+def _walk_outputs_gone(made: _Clones, bucket: _Bucket) -> pathlib.Path:
+    """C22: clone A's locks match, and its outputs and cache are gone; the remote holds every
+    row and object."""
+    _pushed(made, bucket)
+    _lose_outputs_and_cache(made.a)
+    return made.a
+
+
+@pytest.mark.parametrize(
+    ("arrange", "expected"),
+    [
+        pytest.param(_walk_lock, dict.fromkeys(_CHAIN, _LOCK), id="C1-lock"),
+        pytest.param(_walk_local_row, dict.fromkeys(_CHAIN, _LOCAL_ROW), id="C2-stale-lock"),
+        pytest.param(_walk_local_row_no_lock, dict.fromkeys(_CHAIN, _LOCAL_ROW), id="C2-no-lock"),
+        pytest.param(_walk_local_row_objects_gone, dict.fromkeys(_CHAIN, _RUNS), id="C3"),
+        pytest.param(_walk_remote_rows, dict.fromkeys(_CHAIN, _REMOTE_ROW), id="C4-C10"),
+        pytest.param(_walk_no_row, dict.fromkeys(_CHAIN, _RUNS), id="C5"),
+        pytest.param(
+            _walk_bad_row,
+            {"p/first": _REMOTE_ROW, "p/second": _REMOTE_ROW, "p/third": _RUNS},
+            id="C6",
+        ),
+        pytest.param(_walk_below_a_stale_stage, dict.fromkeys(_CHAIN, _RUNS), id="C9"),
+        pytest.param(
+            _walk_changed_middle,
+            {"p/first": _REMOTE_ROW, "p/second": _RUNS, "p/third": _RUNS},
+            id="C11",
+        ),
+        pytest.param(_walk_outputs_gone, dict.fromkeys(_CHAIN, _RUNS), id="C22"),
+    ],
+)
+def test_status_and_repro_agree_on_every_walk_row(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    arrange: Callable[[_Clones, _Bucket], pathlib.Path],
+    expected: dict[str, str],
+) -> None:
+    """Table C's preamble: in each row's project, `pivot status --remote-run-cache --json`, then
+    `pivot repro --remote-run-cache --jsonl`. A stage the status calls ``cached`` with ``source:
+    remote`` is one the run restores as ``unchanged (remote run cache)``; ``cached`` with
+    ``source: local`` and reason ``local run cache``, one it restores as ``unchanged (run
+    cache)``; ``cached`` with ``source: local`` and another reason, one its lock skips; and a
+    ``stale`` stage, one that runs. Each row's project gives the stated outcome for each stage,
+    and status and run agree on each."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    clone = arrange(made, bucket)
+
+    predicted = helpers.run_pivot(
+        clone, made.home, "status", "--remote-run-cache", "--json", extra_env=bucket.remote.env
+    )
+    helpers.ok(predicted)
+    ran = _repro(clone, made, bucket.remote, "--remote-run-cache")
+
+    stages: list[dict[str, object]] = json.loads(predicted.stdout)["stages"]
+    assert {str(row["name"]): _predicted(row) for row in stages} == expected, predicted.stdout
+    observed = {stage: _observed(outcome) for stage, outcome in _outcomes(ran.stdout).items()}
+    assert observed == expected, ran.stdout
+
+
+def test_status_and_repro_agree_when_an_older_listing_of_a_remote_producer_is_on_disk(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """Table C's preamble for C23, on the mapped project, as the chain of the test above writes
+    no directory: clone A ran it with `pivot repro --push`; clone B ran it on other values, which
+    leaves the listing file of p/plan's older lock on disk, and then took clone A's values.
+    `pivot status --remote-run-cache --json`, then `pivot repro --remote-run-cache --jsonl` in
+    clone B: the status calls p/plan, p/pick and each instance of p/cut remote hits, and the run
+    restores each from its remote row, p/pick included; none runs."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _MAPPED_PIPELINE, _MAPPED_FILES)
+    _pushed(made, bucket)
+    values = made.b / "data" / "raw" / "plan.yaml"
+    values.write_text("a: 7\nb: 8\n")
+    helpers.ok(helpers.run_pivot(made.b, made.home, "repro", extra_env=bucket.remote.env))
+    values.write_text(_MAPPED_FILES["data/raw/plan.yaml"])
+
+    predicted = helpers.run_pivot(
+        made.b, made.home, "status", "--remote-run-cache", "--json", extra_env=bucket.remote.env
+    )
+    helpers.ok(predicted)
+    ran = _repro(made.b, made, bucket.remote, "--remote-run-cache")
+
+    expected = dict.fromkeys(_MAPPED_STAGES, _REMOTE_ROW)
+    stages: list[dict[str, object]] = json.loads(predicted.stdout)["stages"]
+    assert {str(row["name"]): _predicted(row) for row in stages} == expected, predicted.stdout
+    observed = {stage: _observed(outcome) for stage, outcome in _outcomes(ran.stdout).items()}
+    assert observed == expected, ran.stdout
+
+
+# =============================================================================
+# Table D: `pivot pull --remote-run-cache <stage>`
+# =============================================================================
+
+# The object line of a pull that fetched nothing (v0.11.3's)
+_FETCHED_NOTHING = "Fetched from 'origin': 0 transferred, 0 skipped, 0 failed"
+
+
+def _row_counts(fetched: int, without: int) -> str:
+    """The line `pivot pull --remote-run-cache` prints after its object line."""
+    return f"Run-cache rows from 'origin': {fetched} fetched, {without} without a row"
+
+
+def _fetched_note(stage: str) -> str:
+    """The line that names a stage whose row a pull fetched."""
+    return f"  {stage}: row fetched; pivot repro restores it with no run"
+
+
+def _pull(
+    clone: pathlib.Path, made: _Clones, bucket: _Bucket, *args: str
+) -> subprocess.CompletedProcess[str]:
+    return helpers.run_pivot(clone, made.home, "pull", *args, extra_env=bucket.remote.env)
+
+
+def _cache_objects(clone: pathlib.Path) -> set[str]:
+    """``_cached``, or nothing for a clone with no cache."""
+    return _cached(clone) if (clone / ".pivot" / "cache" / "files").exists() else set()
+
+
+def _filed_rows(clone: pathlib.Path) -> dict[str, dict[str, object]]:
+    """``_rows``, or none for a clone with no state database."""
+    return _rows(clone) if (clone / ".pivot" / "state.lmdb").exists() else {}
+
+
+def _row_on_remote(bucket: _Bucket, made: _Clones, stage: str) -> str:
+    """The bucket key of the row of ``stage`` at the run key of clone A's lock."""
+    return keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
+
+
+def _filed_as_remote(bucket: _Bucket, made: _Clones, stages: Iterable[str]) -> dict[str, object]:
+    """Each of ``stages`` as a pull files its row: the bytes clone A pushed, at the 16-hex key,
+    with the run id ``__remote__``."""
+    return {
+        f"{stage}:{_run_key(made.a, stage)[:16]}": {
+            **json.loads(_bucket_read(bucket, _row_on_remote(bucket, made, stage))),
+            "run_id": "__remote__",
+        }
+        for stage in stages
+    }
+
+
+def test_pull_of_a_stage_with_a_lock_is_as_today(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """D1: clone B holds clone A's locks, as a commit of them gives, and every row on the remote
+    is not JSON. `pivot pull --remote-run-cache p/first` prints, exits and restores what `pivot
+    pull p/first` does in a third clone with the same locks: it reads, names and files no row."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+    for stage in _CHAIN:
+        row = _row_on_remote(bucket, made, stage)
+        bucket.client.put_object(Bucket=bucket.name, Key=row, Body=b"not json")
+    third = _another_clone(made, "c")
+    for clone in (made.b, third):
+        for stage in _CHAIN:
+            locked = _stage_lock_path(clone, stage)
+            locked.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(_stage_lock_path(made.a, stage), locked)
+
+    with_option = _pull(made.b, made, bucket, "--remote-run-cache", "p/first")
+    without = _pull(third, made, bucket, "p/first")
+
+    helpers.ok(without)
+    assert (with_option.returncode, with_option.stdout) == (without.returncode, without.stdout)
+    assert with_option.stderr.replace(str(made.b), "<clone>") == without.stderr.replace(
+        str(third), "<clone>"
+    )
+    assert _outputs(made.b) == _outputs(third) == {"p/first": _outputs(made.a)["p/first"]}
+    assert _filed_rows(made.b) == {}
+
+
+def test_pull_of_a_stage_with_no_lock_fetches_its_row_and_objects(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """D2 (and G7): clone B has no lock. `pivot pull --remote-run-cache p/first` fetches the row
+    of p/first at its current key and the object it names, files the row at the 16-hex key with
+    the run id ``__remote__``, writes no lock and checks out nothing, and says so; `pivot repro
+    p/first` without the option then restores p/first from that row with no run."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+
+    pulled = _pull(made.b, made, bucket, "--remote-run-cache", "p/first")
+
+    helpers.ok(pulled)
+    assert pulled.stdout.splitlines() == [
+        _FETCHED_NOTHING,
+        _row_counts(1, 0),
+        _fetched_note("p/first"),
+    ]
+    assert _filed_rows(made.b) == _filed_as_remote(bucket, made, ["p/first"])
+    assert _cache_objects(made.b) == _output_hashes(made.a, "p/first")
+    assert not _stage_lock_path(made.b, "p/first").exists(), "no lock is written"
+    assert _outputs(made.b) == {}, "nothing is checked out"
+
+    restored = _repro(made.b, made, bucket.remote, "p/first")
+
+    assert _outcomes(restored.stdout) == {"p/first": ("cached", "unchanged (run cache)")}
+    assert _ran(made.log) == list(_CHAIN), "no stage function ran in clone B"
+    assert _outputs(made.b) == {"p/first": _outputs(made.a)["p/first"]}
+
+
+def test_pull_of_a_downstream_stage_fetches_only_its_own_row(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """D3: clone B has no lock for any stage. `pivot pull --remote-run-cache p/third` takes
+    p/third's key through the walk, from the rows of p/first and p/second, and fetches and files
+    p/third's row and object alone."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+
+    pulled = _pull(made.b, made, bucket, "--remote-run-cache", "p/third")
+
+    helpers.ok(pulled)
+    assert pulled.stdout.splitlines() == [
+        _FETCHED_NOTHING,
+        _row_counts(1, 0),
+        _fetched_note("p/third"),
+    ]
+    assert _filed_rows(made.b) == _filed_as_remote(bucket, made, ["p/third"])
+    assert _cache_objects(made.b) == _output_hashes(made.a, "p/third")
+
+
+@pytest.mark.parametrize(
+    ("push", "target", "line"),
+    [
+        pytest.param(False, "p/first", "  p/first: No previous run", id="no-row"),
+        pytest.param(True, "p/second", "  p/second: Upstream stale (p/first)", id="stale"),
+    ],
+)
+def test_pull_with_no_row_names_the_stage_and_fetches_nothing(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], push: bool, target: str, line: str
+) -> None:
+    """D4: clone B has no lock, and the remote holds no row at the stage's key (clone A pushed
+    nothing), or the walk calls the stage stale (the remote lost p/first's row, so p/second's key
+    cannot be known). The pull fetches and files nothing, names the stage and why, and exits 0."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    if push:
+        _pushed(made, bucket)
+        first_row = _row_on_remote(bucket, made, "p/first")
+        bucket.client.delete_object(Bucket=bucket.name, Key=first_row)
+    else:
+        helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
+
+    pulled = _pull(made.b, made, bucket, "--remote-run-cache", target)
+
+    helpers.ok(pulled)
+    assert pulled.stdout.splitlines() == [_FETCHED_NOTHING, _row_counts(0, 1), line]
+    assert _filed_rows(made.b) == {}
+    assert _cache_objects(made.b) == set()
+
+
+def _row_not_json(made: _Clones, bucket: _Bucket) -> tuple[str, ...]:
+    bucket.client.put_object(
+        Bucket=bucket.name, Key=_row_on_remote(bucket, made, "p/first"), Body=b"not json"
+    )
+    return ("cannot be read", _json_error(b"not json"))
+
+
+def _object_lost(made: _Clones, bucket: _Bucket) -> tuple[str, ...]:
+    (lost,) = _output_hashes(made.a, "p/first")
+    bucket.client.delete_object(Bucket=bucket.name, Key=keys.hash_to_key(_PREFIX, lost))
+    return (lost,)
+
+
+def _object_corrupt(made: _Clones, bucket: _Bucket) -> tuple[str, ...]:
+    (corrupt,) = _output_hashes(made.a, "p/first")
+    bucket.client.put_object(
+        Bucket=bucket.name, Key=keys.hash_to_key(_PREFIX, corrupt), Body=b"tampered"
+    )
+    return (corrupt,)
+
+
+@pytest.mark.parametrize(
+    ("spoil", "head", "exit_code"),
+    [
+        pytest.param(
+            _row_not_json, "  p/first: No previous run; remote run cache: ", 0, id="unreadable"
+        ),
+        pytest.param(
+            _object_lost, "  p/first: No previous run; remote run cache: ", 0, id="object-missing"
+        ),
+        pytest.param(_object_corrupt, "  p/first: remote run cache: ", 1, id="object-corrupt"),
+    ],
+)
+def test_pull_of_a_bad_row_files_nothing(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    spoil: Callable[[_Clones, _Bucket], tuple[str, ...]],
+    head: str,
+    exit_code: int,
+) -> None:
+    """D5: clone B has no lock, and the remote's row of p/first is not JSON, or names an object
+    the remote lost, or one whose bytes on the remote hash to another key. The pull files no row
+    and names the cause on the stage's line; the walk saw the first two, and the pull exits 0 as
+    a pull that fetches nothing; the third fails its download, and the pull exits 1, as a pull
+    whose download failed."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+    named = spoil(made, bucket)
+
+    pulled = _pull(made.b, made, bucket, "--remote-run-cache", "p/first")
+
+    assert pulled.returncode == exit_code, pulled.stdout + pulled.stderr
+    lines = pulled.stdout.splitlines()
+    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(0, 1)], pulled.stdout
+    (line,) = lines[2:]
+    assert line.startswith(head), line
+    for text in named:
+        assert text in line, (text, line)
+    assert _filed_rows(made.b) == {}
+
+
+def test_pull_dry_run_names_the_row_it_would_fetch(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """D6: the remote lost p/third's row. `pivot pull --remote-run-cache --dry-run p/second
+    p/third` in clone B prints today's dry-run line, the row it would fetch for p/second with the
+    number of objects, and why it would fetch none for p/third; it writes nothing."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+    bucket.client.delete_object(Bucket=bucket.name, Key=_row_on_remote(bucket, made, "p/third"))
+
+    dry = _pull(made.b, made, bucket, "--remote-run-cache", "--dry-run", "p/second", "p/third")
+
+    helpers.ok(dry)
+    assert dry.stdout.splitlines() == [
+        "Would pull 0 file(s) from 'origin'",
+        "Would fetch the run-cache row of p/second from 'origin' (1 objects)",
+        "  p/third: No previous run",
+    ]
+    assert _filed_rows(made.b) == {}
+    assert _cache_objects(made.b) == set()
+
+
+def test_without_the_option_pull_reads_no_row(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """D7 (also Table H): without the option, `pivot pull p/first` of a stage with no lock does
+    what v0.11.3 does, whatever rows the remote holds: it transfers nothing, then the checkout
+    refuses the stage, which has no cached outputs, exit 1; it files no row and caches
+    nothing."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+
+    pulled = _pull(made.b, made, bucket, "p/first")
+
+    assert pulled.returncode == 1, pulled.stdout + pulled.stderr
+    assert pulled.stdout.splitlines() == [_FETCHED_NOTHING]
+    assert pulled.stderr.splitlines()[-1] == (
+        "Error: Stage 'p/first' has no cached outputs. Run 'pivot repro p/first' first."
+    )
+    assert _filed_rows(made.b) == {}
+    assert _cache_objects(made.b) == set()
+
+
+def test_untargeted_pull_files_the_rows_of_every_stage_without_a_lock(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """D8: `pivot pull --remote-run-cache` with no targets fetches what `pivot pull` with no
+    targets fetches (only the objects the clone references: none here, as clone B has no lock
+    and no ``.pvt`` file), then walks every stage: each, with no lock, has its row filed
+    and the objects it names downloaded; the row line counts them. `pivot repro` then restores
+    the chain from those rows with no run."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+
+    pulled = _pull(made.b, made, bucket, "--remote-run-cache")
+
+    helpers.ok(pulled)
+    assert pulled.stdout.splitlines() == [
+        "Fetched from 'origin': 0 transferred, 0 skipped, 0 failed",
+        _row_counts(3, 0),
+        *(_fetched_note(stage) for stage in _CHAIN),
+    ]
+    assert _filed_rows(made.b) == _filed_as_remote(bucket, made, _CHAIN)
+    assert _cache_objects(made.b) == set[str]().union(
+        *(_output_hashes(made.a, stage) for stage in _CHAIN)
+    )
+
+    restored = _repro(made.b, made, bucket.remote)
+
+    assert _outcomes(restored.stdout) == dict.fromkeys(_CHAIN, ("cached", "unchanged (run cache)"))
+    assert _ran(made.log) == list(_CHAIN), "no stage function ran in clone B"
+
+
+def test_pull_of_a_tracked_file_reads_no_row(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """D9: `pivot pull --remote-run-cache notes.txt`, a tracked file, prints, exits and restores
+    what `pivot pull notes.txt` does in a third clone: no row line, no row filed."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+    (made.a / "notes.txt").write_text("notes\n")
+    helpers.ok(helpers.run_pivot(made.a, made.home, "track", "notes.txt"))
+    helpers.ok(helpers.run_pivot(made.a, made.home, "push", extra_env=bucket.remote.env))
+    third = _another_clone(made, "c")
+    for clone in (made.b, third):
+        shutil.copyfile(made.a / "notes.txt.pvt", clone / "notes.txt.pvt")
+
+    with_option = _pull(made.b, made, bucket, "--remote-run-cache", "notes.txt")
+    without = _pull(third, made, bucket, "notes.txt")
+
+    helpers.ok(without)
+    assert (with_option.returncode, with_option.stdout) == (without.returncode, without.stdout)
+    assert (made.b / "notes.txt").read_text() == (third / "notes.txt").read_text() == "notes\n"
+    assert _filed_rows(made.b) == {}
+
+
+@pytest.mark.parametrize(
+    ("target", "stage"),
+    [
+        pytest.param("data/p/first.txt", "p/first", id="path"),
+        pytest.param("p/split:upper", "p/split", id="identity"),
+    ],
+)
+def test_pull_of_an_output_of_a_stage_with_no_lock_fetches_its_stages_row(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], target: str, stage: str
+) -> None:
+    """D10: `pivot pull --remote-run-cache <output path or output identity>` of a stage with no
+    lock fetches and files the row of the stage that produces it, as D2 does for the stage."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _SPLIT_PIPELINE)
+    _pushed(made, bucket)
+
+    pulled = _pull(made.b, made, bucket, "--remote-run-cache", target)
+
+    helpers.ok(pulled)
+    assert pulled.stdout.splitlines() == [_FETCHED_NOTHING, _row_counts(1, 0), _fetched_note(stage)]
+    assert _filed_rows(made.b) == _filed_as_remote(bucket, made, [stage])
+    assert _cache_objects(made.b) == _output_hashes(made.a, stage)
+
+
+def test_pull_from_an_unreachable_remote_files_nothing_and_fails(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """D11: the remote refuses every connection. `pivot pull --remote-run-cache p/first` in clone
+    B (no lock) names the remote it cannot reach, fails as a pull on an unreachable remote does,
+    exit 1, with the cause, and files nothing."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+    helpers.ok(helpers.run_pivot(made.b, made.home, "config", "set", "remote.retries", "0"))
+    refused = {**bucket.remote.env, "AWS_ENDPOINT_URL": "http://127.0.0.1:9"}
+
+    pulled = helpers.run_pivot(
+        made.b, made.home, "pull", "--remote-run-cache", "p/first", extra_env=refused
+    )
+
+    assert pulled.returncode == 1, pulled.stdout + pulled.stderr
+    assert pulled.stdout.splitlines() == [_FETCHED_NOTHING]
+    head = f"Remote 'origin' ({bucket.remote.url}) cannot be reached: "
+    tail = ". Pivot reads no more run-cache rows from it in this run; each stage runs."
+    (warning,) = _lines_starting(pulled.stderr, head)
+    assert warning.endswith(tail), warning
+    detail = warning.removeprefix(head).removesuffix(tail)
+    assert f"Error: {detail}" in pulled.stderr.splitlines(), pulled.stderr
+    assert _filed_rows(made.b) == {}
+    assert _cache_objects(made.b) == set()
