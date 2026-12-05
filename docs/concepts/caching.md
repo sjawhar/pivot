@@ -125,9 +125,10 @@ Two more rules cover objects no record names yet:
   re-uses is protected by the naming lock below, not by its age.
 - **Hard links.** An object that a directory entry outside the cache also links is kept.
   `--remove-linked` removes it anyway, for a worktree that was deleted without unlinking its
-  outputs; the plan then says how many objects that is. A tree member's link keeps no object:
-  the collection subtracts, from each object's link count, the links that members of the
-  trees it lists hold (a member it cannot read counts as a link outside the cache). A link or
+  outputs; the plan then says how many objects that is. A link held by a tree the collection
+  would remove keeps no object: the collection subtracts, from each object's link count, the
+  links that members of the trees it would remove hold (a member it cannot read, or a tree it
+  keeps, counts as a link outside the cache). A link or
   an unlink of a second name moves an object's change time, so it restarts the object's
   grace; so does a collection's own removal of a dead tree that links an object that stays.
   A link added or removed between the plan and the removal keeps the object, with

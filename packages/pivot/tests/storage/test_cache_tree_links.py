@@ -56,16 +56,20 @@ def _helper_output(root: pathlib.Path, name: str = "out") -> pathlib.Path:
     return out
 
 
-def _helper_publish(
-    out: pathlib.Path,
-    hashed: listing.HashedDirectory,
-    cache_dir: pathlib.Path,
-    state_dir: pathlib.Path,
-    modes: list[cache.CheckoutMode] | None = _SYMLINK,
-) -> None:
-    """``WorkspaceStore.prepare_commit``'s publish: the objects, the listing and, symlink
-    first, the tree."""
-    cache.publish_hashed_output(out, hashed, cache_dir, modes, state_dir=state_dir)
+def _helper_remove_at_first_link(monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path) -> None:
+    """Make the first os.link from the cache object at cache_path remove the object before it
+    links, so that the link itself fails with ENOENT: an object a collection removed after the
+    caller found it. Every other link, a later one from cache_path included, is os.link's own."""
+    real_link = os.link
+    removed = list[pathlib.Path]()
+
+    def _link(source: str, dest: str, **kwargs: Any) -> None:
+        if pathlib.Path(source) == cache_path and not removed:
+            removed.append(cache_path)
+            cache_path.unlink()
+        real_link(source, dest, **kwargs)
+
+    monkeypatch.setattr(os, "link", _link)
 
 
 def _helper_store(
@@ -97,8 +101,8 @@ def _helper_commit(
     state_dir: pathlib.Path,
     modes: list[cache.CheckoutMode] | None = _SYMLINK,
 ) -> list[pathlib.Path]:
-    """Commit ``out``, whose hash is ``hashed``: ``_helper_publish``, then ``_helper_store``."""
-    _helper_publish(out, hashed, cache_dir, state_dir, modes)
+    """Commit ``out``, whose hash is ``hashed``: publish, then ``_helper_store``."""
+    cache.publish_hashed_output(out, hashed, cache_dir, modes, state_dir=state_dir)
     return _helper_store(out, hashed, cache_dir, state_dir, modes)
 
 
@@ -110,7 +114,9 @@ def _helper_store_objects(
 ) -> None:
     """Put ``out``'s objects and listing in the cache as a ``copy`` commit's publish does, with
     no tree, so a test reads each object before a symlink commit publishes the tree."""
-    _helper_publish(out, hashed, cache_dir, state_dir, [cache.CheckoutMode.COPY])
+    cache.publish_hashed_output(
+        out, hashed, cache_dir, [cache.CheckoutMode.COPY], state_dir=state_dir
+    )
 
 
 def _helper_objects(
@@ -368,7 +374,7 @@ def test_row09_an_object_removed_before_its_link_is_copied_from_the_output(
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     before = _helper_states(objects.values())
-    helpers.remove_at_first_link(monkeypatch, objects["sub/f.txt"])
+    _helper_remove_at_first_link(monkeypatch, objects["sub/f.txt"])
 
     _helper_commit(out, hashed, cache_dir, state_dir)
 
@@ -430,7 +436,7 @@ def test_an_object_gone_between_a_repairs_check_and_its_link_fails_the_commit(
     second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
     kept = [objects["run.sh"]]
     before = _helper_states(kept)
-    helpers.remove_at_first_link(monkeypatch, objects["sub/f.txt"])
+    _helper_remove_at_first_link(monkeypatch, objects["sub/f.txt"])
 
     with pytest.raises(FileNotFoundError):
         _helper_commit(second, second_hashed, cache_dir, state_dir)
@@ -777,7 +783,7 @@ def test_an_output_gone_after_its_tree_exists_is_linked_to_the_tree(
         )
     out = _helper_output(tmp_path)
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
-    _helper_publish(out, hashed, cache_dir, state_dir)
+    cache.publish_hashed_output(out, hashed, cache_dir, _SYMLINK, state_dir=state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     assert stat.S_ISDIR(os.lstat(tree).st_mode)
     shutil.rmtree(out)
@@ -831,7 +837,7 @@ def test_a_file_or_a_link_at_the_output_path_is_replaced_by_the_existing_tree(
     helpers.occupy(pipe, "fifo")
     out = _helper_output(tmp_path)
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
-    _helper_publish(out, hashed, cache_dir, state_dir)
+    cache.publish_hashed_output(out, hashed, cache_dir, _SYMLINK, state_dir=state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     shutil.rmtree(out)
     put(out, elsewhere)

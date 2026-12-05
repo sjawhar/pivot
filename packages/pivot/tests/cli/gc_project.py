@@ -141,10 +141,12 @@ def run_json(runner: click.testing.CliRunner, *args: str) -> gc.GcResult:
     return json.loads(result.output[result.output.index("{") :])
 
 
-def keys(space: Workspace) -> set[str]:
-    """Every cache key still in the object store."""
+def _store_keys(store: pathlib.Path) -> set[str]:
+    """Every valid cache key under a store directory (``files/`` or ``trees/``)."""
     found = set[str]()
-    for prefix in space["object_root"].iterdir():
+    if not store.is_dir():
+        return found
+    for prefix in store.iterdir():
         if len(prefix.name) != 2:
             continue
         found.update(
@@ -153,20 +155,18 @@ def keys(space: Workspace) -> set[str]:
             if cache.is_valid_hash(prefix.name + entry.name)
         )
     return found
+
+
+def keys(space: Workspace) -> set[str]:
+    """Every cache key still in the object store."""
+    return _store_keys(space["object_root"])
 
 
 def trees(space: Workspace) -> set[str]:
     """Every whole-directory tree still in the cache."""
-    found = set[str]()
-    tree_store = space["cache_dir"] / gc.TREES_DIR
-    if not tree_store.is_dir():
-        return found
-    for prefix in tree_store.iterdir():
-        if len(prefix.name) != 2:
-            continue
-        found.update(
-            prefix.name + entry.name
-            for entry in prefix.iterdir()
-            if cache.is_valid_hash(prefix.name + entry.name)
-        )
-    return found
+    return _store_keys(space["cache_dir"] / gc.TREES_DIR)
+
+
+def members(hashed: listing.HashedDirectory) -> set[str]:
+    """The key of each member object ``hashed``'s listing names."""
+    return {entry["hash"] for entry in hashed["listing"]["files"]}

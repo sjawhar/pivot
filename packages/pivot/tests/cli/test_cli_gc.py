@@ -177,8 +177,9 @@ def test_gc_keeps_the_members_a_run_cache_rows_directory_names(
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
     assert result.exit_code == 0, result.output
-    members = {entry["hash"] for entry in tree["listing"]["files"]}
-    assert gc_project.keys(workspace) == {tree["record"]["hash"], *members}, result.output
+    assert gc_project.keys(workspace) == {tree["record"]["hash"], *gc_project.members(tree)}, (
+        result.output
+    )
 
 
 def test_gc_keeps_what_a_killed_runs_backup_still_links(
@@ -203,8 +204,11 @@ def test_gc_keeps_what_a_killed_runs_backup_still_links(
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
     assert result.exit_code == 0, result.output
-    members = {entry["hash"] for entry in tree["listing"]["files"]}
-    assert gc_project.keys(workspace) == {linked, tree["record"]["hash"], *members}, result.output
+    assert gc_project.keys(workspace) == {
+        linked,
+        tree["record"]["hash"],
+        *gc_project.members(tree),
+    }, result.output
     assert gc_project.trees(workspace) == {tree["record"]["hash"]}, result.output
     assert (backup / "member.txt").resolve().exists(), "the backup's link dangles"
 
@@ -531,8 +535,9 @@ def test_gc_keeps_a_trees_members_while_the_tree_lives(
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
     assert result.exit_code == 0, result.output
-    members = {entry["hash"] for entry in tree["listing"]["files"]}
-    assert gc_project.keys(workspace) == {tree["record"]["hash"], *members}, result.output
+    assert gc_project.keys(workspace) == {tree["record"]["hash"], *gc_project.members(tree)}, (
+        result.output
+    )
     assert gc_project.trees(workspace) == {tree["record"]["hash"]}, "the tree a lock names went"
 
 

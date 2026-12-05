@@ -47,21 +47,6 @@ def workspace(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> gc_pro
     return gc_project.internal_workspace(tmp_path, monkeypatch)
 
 
-def _helper_tree(space: gc_project.Workspace, hashed: listing.HashedDirectory) -> pathlib.Path:
-    """The whole-directory tree of ``hashed`` in ``space``'s cache."""
-    return cache.tree_path(space["object_root"], hashed["record"]["hash"])
-
-
-def _helper_object(space: gc_project.Workspace, key: str) -> pathlib.Path:
-    """The cache object ``key`` in ``space``'s object store."""
-    return cache.get_cache_path(space["object_root"], key)
-
-
-def _helper_members(hashed: listing.HashedDirectory) -> set[str]:
-    """The key of each member object ``hashed``'s listing names."""
-    return {entry["hash"] for entry in hashed["listing"]["files"]}
-
-
 def _helper_add_inode(sizes: dict[tuple[int, int], int], path: pathlib.Path) -> None:
     """Record the size of ``path``'s inode, read with ``os.lstat``, when it is a regular file."""
     found = os.lstat(path)
@@ -74,7 +59,7 @@ def _helper_inode_bytes(space: gc_project.Workspace) -> int:
     once: every object under ``files/`` and every file of every tree under ``trees/``."""
     sizes = dict[tuple[int, int], int]()
     for key in gc_project.keys(space):
-        _helper_add_inode(sizes, _helper_object(space, key))
+        _helper_add_inode(sizes, cache.get_cache_path(space["object_root"], key))
     for key in gc_project.trees(space):
         for directory, _dirs, files in os.walk(cache.tree_path(space["object_root"], key)):
             for name in files:
@@ -87,7 +72,7 @@ def _helper_link_tree(space: gc_project.Workspace, hashed: listing.HashedDirecto
     checkout does, and return the link."""
     out = space["root"] / "data" / "demo" / "out"
     out.parent.mkdir(parents=True)
-    out.symlink_to(_helper_tree(space, hashed).resolve())
+    out.symlink_to(cache.tree_path(space["object_root"], hashed["record"]["hash"]).resolve())
     return out
 
 
@@ -132,7 +117,7 @@ def test_g2_a_member_object_a_workspace_file_hardlinks_is_kept_unless_remove_lin
     ``--remove-linked`` removes it, and its disclosure counts that object alone."""
     tree = gc_project.publish_tree(workspace, "dead-output")
     held = tree["listing"]["files"][0]["hash"]
-    os.link(_helper_object(workspace, held), workspace["root"] / "held.txt")
+    os.link(cache.get_cache_path(workspace["object_root"], held), workspace["root"] / "held.txt")
 
     planned = gc_project.run(runner, "--dry-run", "--grace-hours", "0", "--remove-linked")
 
@@ -166,7 +151,9 @@ def test_g3_a_named_tree_keeps_its_member_objects(
 
     document = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
 
-    assert gc_project.keys(workspace) == {tree["record"]["hash"], *_helper_members(tree)}, document
+    assert gc_project.keys(workspace) == {tree["record"]["hash"], *gc_project.members(tree)}, (
+        document
+    )
     assert gc_project.trees(workspace) == {tree["record"]["hash"]}, document
     assert document["kept"]["by"] == {**_NO_REASON, "locks": 4}, document
     assert document["removed"]["objects"] == 1, document
@@ -211,8 +198,8 @@ def test_g4_a_link_added_or_removed_after_the_plan_keeps_the_object(
     ``--remove-linked`` too. The grace is 0, so no grace keeps it."""
     tree = gc_project.publish_tree(workspace, "dead-output")
     entry = tree["listing"]["files"][0]
-    cache_object = _helper_object(workspace, entry["hash"])
-    member = _helper_tree(workspace, tree) / entry["relpath"]
+    cache_object = cache.get_cache_path(workspace["object_root"], entry["hash"])
+    member = cache.tree_path(workspace["object_root"], tree["record"]["hash"]) / entry["relpath"]
     real_execute = gc.execute_plan
 
     def change_then_execute(plan: gc.Plan, **kwargs: object) -> gc.ObjectCount:
@@ -240,7 +227,9 @@ def test_g5_scanned_bytes_count_each_inode_once(
     ``trees/``, so a member that is a link of its object counts once."""
     gc_project.publish_tree(workspace, "linked-output")
     copied = gc_project.publish_tree(workspace, "copied-output")
-    helpers.copy_tree_members(_helper_tree(workspace, copied), copied)
+    helpers.copy_tree_members(
+        cache.tree_path(workspace["object_root"], copied["record"]["hash"]), copied
+    )
     total = _helper_inode_bytes(workspace)
 
     document = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
@@ -255,7 +244,9 @@ def test_g6_a_copied_tree_is_counted_and_collected_as_before(
     tree, beside its member objects' own, and one run removes the tree, its member objects and
     its listing."""
     copied = gc_project.publish_tree(workspace, "copied-output")
-    helpers.copy_tree_members(_helper_tree(workspace, copied), copied)
+    helpers.copy_tree_members(
+        cache.tree_path(workspace["object_root"], copied["record"]["hash"]), copied
+    )
     total = _helper_inode_bytes(workspace)
 
     document = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
@@ -284,7 +275,9 @@ def test_pg7_one_run_removes_objects_before_trees_whatever_their_paths(
     monkeypatch.setattr(project, "_project_root_cache", None)
     tree = gc_project.publish_tree(space, "own-root-output")
     assert gc_project.trees(space) == {tree["record"]["hash"]}, "the tree is under the own root"
-    assert os.path.realpath(_helper_tree(space, tree)) < os.path.realpath(store)
+    assert os.path.realpath(
+        cache.tree_path(space["object_root"], tree["record"]["hash"])
+    ) < os.path.realpath(store)
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
@@ -318,7 +311,7 @@ def test_pg9_a_member_whose_object_is_gone_counts_once(
     first = gc_project.publish_tree(workspace, "first", _FIRST)
     gc_project.publish_tree(workspace, "second", _SECOND)
     shared = {entry["relpath"]: entry["hash"] for entry in first["listing"]["files"]}["shared.txt"]
-    _helper_object(workspace, shared).unlink()
+    cache.get_cache_path(workspace["object_root"], shared).unlink()
     total = _helper_inode_bytes(workspace)
 
     document = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
@@ -365,7 +358,7 @@ def test_pg11_a_tree_the_walk_cannot_read_keeps_its_members_objects(
         {"top.txt": "read by the walk", "sub/inner.txt": "under a directory the walk cannot read"},
     )
     by_relpath = {entry["relpath"]: entry["hash"] for entry in tree["listing"]["files"]}
-    (_helper_tree(workspace, tree) / "sub").chmod(0o000)
+    (cache.tree_path(workspace["object_root"], tree["record"]["hash"]) / "sub").chmod(0o000)
 
     planned = gc_project.run_json(runner, "--dry-run", "--grace-hours", "0")
     collected = gc_project.run(runner, "--yes", "--grace-hours", "0")
@@ -395,7 +388,7 @@ def test_pg12_a_tree_under_another_root_keeps_its_objects(
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
     assert result.exit_code == 0, result.output
-    assert gc_project.keys(workspace) == _helper_members(tree), result.output
+    assert gc_project.keys(workspace) == gc_project.members(tree), result.output
     assert "2 still hardlinked elsewhere" in result.output, result.output
     assert gc_project.trees(other) == {tree["record"]["hash"]}, result.output
 
@@ -412,8 +405,8 @@ def test_pg15_a_link_made_between_an_objects_stat_and_the_tree_pass_keeps_the_ob
     second run removes it."""
     tree = gc_project.publish_tree(workspace, "dead-output")
     entry = tree["listing"]["files"][0]
-    cache_object = _helper_object(workspace, entry["hash"])
-    tree_dir = _helper_tree(workspace, tree)
+    cache_object = cache.get_cache_path(workspace["object_root"], entry["hash"])
+    tree_dir = cache.tree_path(workspace["object_root"], tree["record"]["hash"])
     total = _helper_inode_bytes(workspace)
     walk = gc._walk_tree
     linked = list[pathlib.Path]()
@@ -438,6 +431,71 @@ def test_pg15_a_link_made_between_an_objects_stat_and_the_tree_pass_keeps_the_ob
 
     assert gc_project.keys(workspace) == set(), second
     assert gc_project.trees(workspace) == set(), second
+
+
+def test_pg20_a_tree_member_removed_while_the_plan_walks_its_tree_keeps_an_object_linked_outside(
+    workspace: gc_project.Workspace,
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dead tree's member object that a workspace file also hard-links loses that member
+    right after the plan's walk of the tree counted it. The object was stat'd before any tree
+    was walked, so a member removed during the walk only lowers the links the plan subtracts
+    from a link count that still holds it: the workspace file's link is left, and the object
+    stays as still hardlinked elsewhere. A plan that walked trees before it stat'd objects would
+    subtract a link the object no longer has and remove an object a workspace file holds."""
+    tree = gc_project.publish_tree(workspace, "dead-output")
+    entry = tree["listing"]["files"][0]
+    cache_object = cache.get_cache_path(workspace["object_root"], entry["hash"])
+    held = workspace["root"] / "held.txt"
+    os.link(cache_object, held)
+    tree_dir = cache.tree_path(workspace["object_root"], tree["record"]["hash"])
+    member = tree_dir / entry["relpath"]
+    walk = gc._walk_tree
+    removed = list[pathlib.Path]()
+
+    def walk_then_remove(prefix_fd: int, name: str) -> Generator[os.stat_result]:
+        yield from walk(prefix_fd, name)
+        if name == tree_dir.name:
+            with helpers.writable_directory(member.parent):
+                member.unlink()
+            removed.append(member)
+
+    monkeypatch.setattr(gc, "_walk_tree", walk_then_remove)
+
+    result = gc_project.run(runner, "--yes", "--grace-hours", "0")
+
+    assert removed == [member], "the test never removed the tree member"
+    assert result.exit_code == 0, result.output
+    assert entry["hash"] in gc_project.keys(workspace), result.output
+    assert os.path.samestat(os.lstat(held), os.lstat(cache_object)), "the object was replaced"
+    assert "1 still hardlinked elsewhere" in result.output, result.output
+
+
+def test_pg21_a_tree_the_grace_keeps_keeps_its_member_objects(
+    workspace: gc_project.Workspace, runner: click.testing.CliRunner
+) -> None:
+    """A dead tree whose root changed within the grace while its member objects' change times
+    passed it, as a repair, which writes in the root, leaves it: the grace keeps the tree, so
+    its members' links count as links outside the cache, and each member object stays, still
+    the inode of its member. Removing them would leave the kept tree the only holder of each
+    member's inode."""
+    tree = gc_project.publish_tree(workspace, "dead-output")
+    tree_dir = cache.tree_path(workspace["object_root"], tree["record"]["hash"])
+    time.sleep(2.5)
+    os.chmod(tree_dir, stat.S_IMODE(os.lstat(tree_dir).st_mode))
+
+    result = gc_project.run(runner, "--yes", "--grace-hours", str(2 / 3600))
+
+    assert result.exit_code == 0, result.output
+    assert gc_project.trees(workspace) == {tree["record"]["hash"]}, result.output
+    assert "1 published in the last" in result.output, result.output
+    assert "2 still hardlinked elsewhere" in result.output, result.output
+    assert gc_project.keys(workspace) == gc_project.members(tree), result.output
+    for entry in tree["listing"]["files"]:
+        cache_object = cache.get_cache_path(workspace["object_root"], entry["hash"])
+        member = tree_dir / entry["relpath"]
+        assert os.path.samestat(os.lstat(cache_object), os.lstat(member)), member
 
 
 # =============================================================================
@@ -466,13 +524,15 @@ def test_g7_a_tree_only_a_workspace_symlink_names_keeps_its_member_objects(
     objects nothing else names: the tree, its listing and each member object the listing names
     stay, kept by the link."""
     tree = gc_project.publish_tree(workspace, "linked-output")
-    form(_helper_tree(workspace, tree), tree)
+    form(cache.tree_path(workspace["object_root"], tree["record"]["hash"]), tree)
     gc_project.publish(workspace, "unnamed")
     out = _helper_link_tree(workspace, tree)
 
     document = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
 
-    assert gc_project.keys(workspace) == {tree["record"]["hash"], *_helper_members(tree)}, document
+    assert gc_project.keys(workspace) == {tree["record"]["hash"], *gc_project.members(tree)}, (
+        document
+    )
     assert gc_project.trees(workspace) == {tree["record"]["hash"]}, document
     assert document["kept"]["by"] == {**_NO_REASON, "links": 4}, document
     assert out.resolve().is_dir(), "the checked-out directory must not dangle"
@@ -487,7 +547,7 @@ def test_g8_a_linked_tree_whose_listing_is_gone_refuses_the_collection(
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
     out = _helper_link_tree(workspace, tree)
-    _helper_object(workspace, tree["record"]["hash"]).unlink()
+    cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]).unlink()
     before = (gc_project.keys(workspace), gc_project.trees(workspace))
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
@@ -509,7 +569,7 @@ def test_pg16_a_linked_tree_whose_listing_cannot_be_read_refuses_the_collection(
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
     _helper_link_tree(workspace, tree)
-    _helper_object(workspace, tree["record"]["hash"]).chmod(0o000)
+    cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]).chmod(0o000)
     before = (gc_project.keys(workspace), gc_project.trees(workspace))
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
@@ -557,7 +617,9 @@ def test_pg17_a_linked_tree_whose_listing_is_corrupt_refuses_the_collection(
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
     _helper_link_tree(workspace, tree)
-    _helper_rewrite(_helper_object(workspace, tree["record"]["hash"]), corrupt(tree))
+    _helper_rewrite(
+        cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]), corrupt(tree)
+    )
     before = (gc_project.keys(workspace), gc_project.trees(workspace))
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
@@ -599,10 +661,10 @@ def test_pg19_a_linked_tree_reads_a_committed_listing_when_the_cache_lost_it(
         ),
         tree["data"],
     )
-    _helper_object(workspace, tree["record"]["hash"]).unlink()
+    cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]).unlink()
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
     assert result.exit_code == 0, result.output
-    assert gc_project.keys(workspace) == _helper_members(tree), result.output
+    assert gc_project.keys(workspace) == gc_project.members(tree), result.output
     assert gc_project.trees(workspace) == {tree["record"]["hash"]}, result.output

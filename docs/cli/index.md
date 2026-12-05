@@ -1294,9 +1294,10 @@ outside the project and keeps everything.
 
 A workspace link to a directory's tree under `trees/` keeps the tree, its listing and each file
 object its listing names. A tree's files are hard links of their objects where a link can be
-made, and a tree member's link keeps no object: `still hardlinked elsewhere` counts only objects
-that a directory entry outside the cache links. A link or an unlink of a second name of an
-object moves its change time, so it restarts the object's grace. Each inode's bytes count once
+made, and a link held by a tree the run would remove keeps no object: `still hardlinked
+elsewhere` counts objects that a directory entry outside the cache (or a tree the run keeps)
+links. A link or an unlink of a second name of an object moves its change time, so it restarts
+the object's grace. Each inode's bytes count once
 in every total the run reports, however many names it has. Before it removes an object, the run
 compares the object's change time and link count with the plan's, and keeps the object when
 either has moved, with `--remove-linked` too. On a filesystem with whole-second change times,

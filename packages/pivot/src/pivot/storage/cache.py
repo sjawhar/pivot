@@ -2350,8 +2350,7 @@ def _store_directory(
         cache_dir_path = tree_path(cache_dir, hashed["record"]["hash"])
         if _links_whole_tree(checkout_modes, cache_dir_path):
             # SYMLINK mode: cache entire directory, symlink to it
-            published_here = not cache_dir_path.exists()
-            if published_here:
+            if not cache_dir_path.exists():
                 _publish_tree(path, cache_dir_path, members, cache_dir)
 
             # A tree missing files from a copy a publisher was killed in stays so forever
@@ -2366,16 +2365,15 @@ def _store_directory(
                     + "to let this commit publish it again"
                 )
 
-            # Before the output is removed: a refusal leaves it as the stage wrote it.
-            # _publish_tree walked it if it ran here; a tree published before (by an earlier
+            # Before the output is removed: a refusal leaves it as the stage wrote it. The output
+            # is walked whoever published the tree: a tree published before (by an earlier
             # commit, or by publish_hashed_output) says nothing of what the output holds now.
-            if not published_here:
-                try:
-                    holds_directory = stat.S_ISDIR(os.lstat(path).st_mode)
-                except FileNotFoundError:  # nothing to remove: the tree is linked in its place
-                    holds_directory = False
-                if holds_directory:
-                    _refuse_unstored_special_files(path)
+            try:
+                holds_directory = stat.S_ISDIR(os.lstat(path).st_mode)
+            except FileNotFoundError:  # nothing to remove: the tree is linked in its place
+                holds_directory = False
+            if holds_directory:
+                _refuse_unstored_special_files(path)
             refuse_unregistered_link(cache_dir_path, path)
             if before_remove is None:
                 _clear_path(path)

@@ -79,10 +79,10 @@ writer: naming.turnstile SH → naming.lock SH → turnstile UN → prefix .pivo
   stage inside one. Get the lock paths from `naming.naming_lock_paths(<cache root as configured>)`.
 - Every unit registers its project; a restore that links objects outside a unit registers first.
 - Between publish and record, gc keeps every object whose `st_ctime` is inside the grace period
-  (`--grace-hours`) and every object a directory entry outside the cache hardlinks. A tree
-  member's link keeps no object: `gc.build_plan` subtracts the links that members of the listed
-  trees hold. A link or an unlink restarts the grace (`st_ctime`), and `gc.execute_plan` keeps an
-  object whose `st_ctime_ns` or `st_nlink` moved since the plan.
+  (`--grace-hours`) and every object a directory entry outside the cache hardlinks. A link held
+  by a tree the collection would remove keeps no object: `gc.build_plan` subtracts the links that
+  members of the trees it would remove hold. A link or an unlink restarts the grace (`st_ctime`),
+  and `gc.execute_plan` keeps an object whose `st_ctime_ns` or `st_nlink` moved since the plan.
 - gc refuses, writers proceed. Where flock is refused, `gc.collection_lock` refuses the collection,
   so writers run unlocked. Change both sides together.
 - Writers refuse when they cannot open `naming.turnstile` or `naming.lock`, except on `EROFS`.

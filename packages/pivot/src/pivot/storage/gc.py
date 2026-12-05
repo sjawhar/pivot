@@ -153,8 +153,6 @@ class Doomed(TypedDict):
     # change time or link count has moved since (``execute_plan``).
     ctime_ns: int
     nlink: int
-    # The links to it that members of the trees the plan listed hold (``build_plan``)
-    tree_links: int
 
 
 class Plan(TypedDict):
@@ -847,6 +845,18 @@ class _Listings:
             self._committed = committed
         return self._committed
 
+    def _find(self, key: str) -> tuple[bytes, pathlib.Path] | None:
+        """Read the listing bytes for ``key`` and the file they came from, cache object first,
+        then a committed file whose bytes hash to ``key``; None when neither holds it."""
+        cached = cache.resolve_cache_object_path(self._object_root, key)
+        if cached is not None:
+            with contextlib.suppress(FileNotFoundError):
+                return cached.read_bytes(), cached
+        committed = self._by_digest().get(key)
+        if committed is not None:
+            return committed.read_bytes(), committed
+        return None
+
     def members(self, record: DirHash, source: pathlib.Path) -> listing.DirListing:
         """The files of the directory ``record`` names, as ``source`` records it.
 
@@ -854,13 +864,10 @@ class _Listings:
             exceptions.ListingMissingError: no listing for it is in the cache or committed.
             exceptions.CorruptListingError: the listing found does not hold what ``record`` says.
         """
-        cached = cache.resolve_cache_object_path(self._object_root, record["hash"])
-        if cached is not None:
-            with contextlib.suppress(FileNotFoundError):
-                return listing.read_found(cached.read_bytes(), str(cached), record, None)
-        committed = self._by_digest().get(record["hash"])
-        if committed is not None:
-            return listing.read_found(committed.read_bytes(), str(committed), record, None)
+        found = self._find(record["hash"])
+        if found is not None:
+            data, where = found
+            return listing.read_found(data, str(where), record, None)
         raise exceptions.ListingMissingError(
             f"{source} records the directory {record['hash']}, and no listing of it is in the "
             + f"cache ({cache.get_cache_path(self._object_root, record['hash'])}) or committed "
@@ -872,9 +879,9 @@ class _Listings:
         tree's key ``key`` alone.
 
         A link carries no file count or size to hold the listing to, as a record does
-        (``members``). So the listing is found as ``members`` finds one, the cache's object
-        first, then a committed file whose bytes hash to ``key``, and the bytes taken must hash
-        to ``key`` and decode (``_keyed_listing``).
+        (``members``). So the listing is found as ``members`` finds one (``_find``), and the
+        bytes taken must hash to ``key`` (``listing.check_hash``) and decode
+        (``listing.decode_from``).
 
         Raises:
             exceptions.ListingMissingError: no listing of it is in the cache or committed.
@@ -882,42 +889,23 @@ class _Listings:
                 not decode.
             OSError: the listing found cannot be read.
         """
-        cached = cache.resolve_cache_object_path(self._object_root, key)
-        if cached is not None:
-            with contextlib.suppress(FileNotFoundError):
-                return _keyed_listing(cached.read_bytes(), key, cached, link)
-        committed = self._by_digest().get(key)
-        if committed is not None:
-            return _keyed_listing(committed.read_bytes(), key, committed, link)
+        found = self._find(key)
+        if found is not None:
+            data, where = found
+            checked = listing.check_hash(
+                data,
+                key,
+                where,
+                recorded_by=f"of the tree the workspace link {link} names",
+            )
+            return listing.decode_from(
+                checked, f"{where}, the listing of the tree the workspace link {link} names"
+            )
         raise exceptions.ListingMissingError(
             f"the workspace link {link} names the directory tree {key}, and no listing of it is "
             + f"in the cache ({cache.get_cache_path(self._object_root, key)}) or committed in "
             + "this project; its files are unknown"
         )
-
-
-def _keyed_listing(
-    data: bytes, key: str, source: pathlib.Path, link: pathlib.Path
-) -> listing.DirListing:
-    """The listing ``data``, read from ``source``, holds for the tree ``key`` that the
-    workspace link ``link`` names.
-
-    Raises:
-        exceptions.CorruptListingError: ``data`` does not hash to ``key`` (``listing.digest``) or
-            does not decode (``listing.decode``).
-    """
-    actual = listing.digest(data)
-    if actual != key:
-        raise exceptions.CorruptListingError(
-            f"{source}: its bytes hash to {actual}, not to the directory hash {key} of the tree "
-            + f"the workspace link {link} names"
-        )
-    try:
-        return listing.decode(data)
-    except exceptions.CorruptListingError as e:
-        raise exceptions.CorruptListingError(
-            f"{source}, the listing of the tree the workspace link {link} names: {e}"
-        ) from e
 
 
 class _UninterpretableRecordError(Exception):
@@ -1759,7 +1747,7 @@ class _Inodes(NamedTuple):
 
     # Every object under ``files/``, each stat'd before any tree is walked
     objects: set[tuple[int, int]]
-    # How many links to each of those objects the members of the listed trees hold
+    # How many links to each of those objects the members of the trees the plan would remove hold
     tree_links: collections.Counter[tuple[int, int]]
     # Every other tree member with more than one link, once a tree has counted its bytes
     seen: set[tuple[int, int]]
@@ -1796,17 +1784,20 @@ def build_plan(
     collection needs a fixed number of descriptors whatever ``ulimit -n`` allows. The plan's
     paths only name what it lists.
 
-    A tree's members are hard links of their objects where they can be, so a tree member's link
-    keeps no object. ``files/`` is listed first, and each object is stat'd before any tree is
-    walked: an object a record or the grace keeps is kept, one no other name links is decided at
-    once, and one another name links waits (``_plan_prefix``). Each tree is then walked once,
-    counting the links its members hold to each object (``_tree_size``), and a waiting object is
-    decided with those links taken from its link count (``_keep_reason``): what is left is its
-    own name and the names outside every tree the plan lists. A tree under another root of the
-    store, which this collection does not list, counts as outside. That order is safe while
-    commits run beside the plan: a link added to an object after its stat moves the object's
-    change time and link count, which ``execute_plan`` checks, and a link removed after its stat
-    only makes the subtraction smaller, which keeps more.
+    A tree's members are hard links of their objects where they can be, so a link held by a
+    tree this collection would remove keeps no object. ``files/`` is listed first, and each
+    object is stat'd before any tree is walked: an object a record or the grace keeps is kept,
+    one no other name links is decided at once, and one another name links waits
+    (``_plan_prefix``). Each tree is then decided by its records and grace before it is walked
+    once (``_tree_size``); only a tree the plan would remove adds its members' links to each
+    object's count, so a tree kept by the grace alone keeps its member objects too. Each
+    waiting object is then decided with those links taken from its link count
+    (``_keep_reason``): what is left is its own name and the names outside every tree the plan
+    would remove. A tree kept here, or under another root of the store (which this collection
+    does not list), counts as outside. That order is safe while commits run beside the plan: a
+    link added to an object after its stat moves the object's change time and link count, which
+    ``execute_plan`` checks, and a link removed after its stat only makes the subtraction
+    smaller, which keeps more.
 
     Each inode's bytes count once, in ``scanned`` and in ``Doomed.bytes``, and so in what a dry
     run and a real run remove: an object counts its own size, and a tree counts each member that
@@ -1901,7 +1892,8 @@ def _plan_prefix(
     ``pending`` is given for a prefix of the object store, and None for one of a tree store.
     Each object's inode goes into ``inodes.objects``, and an object that no record and no grace
     keeps and that another name links goes into ``pending`` for ``build_plan`` to decide. Each
-    tree is walked, counting its members' bytes and links (``_tree_size``).
+    tree is decided by its records and grace before it is walked (``_tree_size``), and adds its
+    members' links to ``inodes.tree_links`` only when the tree itself is doomed.
     """
     for entry in sorted(entries, key=lambda e: e.name):
         key = prefix_dir.name + entry.name
@@ -1915,13 +1907,6 @@ def _plan_prefix(
         except OSError:
             continue
         path = prefix_dir / entry.name
-        if pending is not None:
-            inodes.objects.add((stats.st_dev, stats.st_ino))
-            size = _tree_bytes(prefix_fd, entry.name) if is_dir else stats.st_size
-        else:
-            size = _tree_size(prefix_fd, entry.name, inodes) if is_dir else stats.st_size
-        plan["scanned"]["objects"] += 1
-        plan["scanned"]["bytes"] += size
         # A symlinked directory that leaves a project hides the records under it, so a
         # collection that met one keeps every object and removes none (``collect_roots``).
         # Otherwise the object stays only when a record, the grace or the hardlink rule holds
@@ -1939,30 +1924,40 @@ def _plan_prefix(
                 tree_links=0,
             )
         )
+        if pending is not None:
+            inodes.objects.add((stats.st_dev, stats.st_ino))
+            size = _tree_bytes(prefix_fd, entry.name) if is_dir else stats.st_size
+        else:
+            size = (
+                _tree_size(prefix_fd, entry.name, inodes, count_links=reason is None)
+                if is_dir
+                else stats.st_size
+            )
+        plan["scanned"]["objects"] += 1
+        plan["scanned"]["bytes"] += size
         # No record and no grace keeps this object, and another name links it: whether that
-        # name is outside the cache is known once every tree's links to it are counted.
+        # name is outside the cache is known once every doomed tree's links to it are counted.
         if (
             pending is not None
             and reason in (None, "hardlinked")
-            and not is_dir
-            and stats.st_nlink > 1
+            and _linked_elsewhere(stats, is_dir=is_dir, tree_links=0)
         ):
             pending.append(_Pending(path, key, stats, prefix))
             continue
         _decide(plan, path, prefix, stats, size, reason, is_dir=is_dir, tree_links=0)
 
 
-def _tree_size(prefix_fd: int, name: str, inodes: _Inodes) -> int:
+def _tree_size(prefix_fd: int, name: str, inodes: _Inodes, *, count_links: bool) -> int:
     """The bytes the tree ``name`` in the held prefix directory ``prefix_fd`` counts, walked
-    once (``_walk_tree``), adding each link its members hold to an object to
-    ``inodes.tree_links``.
+    once (``_walk_tree``); when ``count_links`` (a tree the plan would remove), also adds each
+    link its members hold to an object to ``inodes.tree_links``.
 
     A member with one link counts its size. A member with more whose inode is an object's
-    counts nothing, since the object counts it, and adds one to that object's tree links. Any
-    other member with more links (a link whose object is gone, which another tree may share)
-    counts its size the first time the plan meets its inode, and nothing after. A member the
-    walk cannot read counts no bytes and no link, so its object counts that link as one outside
-    the cache.
+    counts nothing, since the object counts it, and adds one to that object's tree links when
+    ``count_links``. Any other member with more links (a link whose object is gone, which
+    another tree may share) counts its size the first time the plan meets its inode, and
+    nothing after. A member the walk cannot read counts no bytes and no link, so its object
+    counts that link as one outside the cache.
     """
     total = 0
     for member in _walk_tree(prefix_fd, name):
@@ -1971,7 +1966,8 @@ def _tree_size(prefix_fd: int, name: str, inodes: _Inodes) -> int:
             continue
         inode = (member.st_dev, member.st_ino)
         if inode in inodes.objects:
-            inodes.tree_links[inode] += 1
+            if count_links:
+                inodes.tree_links[inode] += 1
         elif inode not in inodes.seen:
             inodes.seen.add(inode)
             total += member.st_size
@@ -1994,7 +1990,7 @@ def _decide(
 ) -> None:
     """Add the object at ``path`` (listed in the prefix directory ``prefix``) to ``plan``: kept
     for ``reason``, or, with none, doomed. ``size`` is the bytes it counts and ``tree_links``
-    the links to it that members of the listed trees hold."""
+    the links to it that members of the trees the plan would remove hold."""
     if reason is not None:
         plan["kept"]["objects"] += 1
         plan["kept"]["bytes"] += size
@@ -2010,7 +2006,6 @@ def _decide(
             prefix=prefix,
             ctime_ns=stats.st_ctime_ns,
             nlink=stats.st_nlink,
-            tree_links=tree_links,
         )
     )
     plan["doomed_bytes"] += size
@@ -2021,9 +2016,35 @@ def _decide(
 
 def _linked_elsewhere(stats: os.stat_result, *, is_dir: bool, tree_links: int) -> bool:
     """Whether some directory entry outside the cache still hardlinks this object: a name
-    besides its own and besides the ``tree_links`` links that members of the listed trees hold.
-    A directory's ``st_nlink`` counts its subdirectories, so only a file can be."""
+    besides its own and besides the ``tree_links`` links that members of the trees the plan
+    would remove hold. A directory's ``st_nlink`` counts its subdirectories, so only a file
+    can be."""
     return not is_dir and stats.st_nlink - tree_links > 1
+
+
+def _record_or_grace_reason(
+    key: str,
+    stats: os.stat_result,
+    roots: Roots,
+    *,
+    cutoff: float,
+) -> _KeepReason | None:
+    """Why a record or the grace keeps this object, or None.
+
+    ``st_ctime`` is the publication time: ``copy_to_cache`` copies its source's times, as
+    ``shutil.copy2`` does, so an object's mtime is its source file's and can be arbitrarily
+    older (``storage/cache.py``). A link or an unlink of a second name restarts it, so linking
+    an object into a tree restarts its grace.
+    """
+    if key in roots["named"]:
+        return "locks"
+    if key in roots["run_cache"]:
+        return "run_cache"
+    if key in roots["linked"]:
+        return "links"
+    if stats.st_ctime > cutoff:
+        return "grace"
+    return None
 
 
 def _keep_reason(
@@ -2038,22 +2059,14 @@ def _keep_reason(
 ) -> _KeepReason | None:
     """Why this object stays, or None when no record and no rule holds it.
 
-    ``st_ctime`` is the publication time: ``copy_to_cache`` copies its source's times, as
-    ``shutil.copy2`` does, so an object's mtime is its source file's and can be arbitrarily
-    older (``storage/cache.py``). A link or an unlink of a second name restarts it, so linking
-    an object into a tree restarts its grace.
-    The hardlink rule keeps, unless ``remove_linked``, an object some directory entry outside
-    the cache still hardlinks: one with a name besides its own and the ``tree_links`` links that
-    members of the listed trees hold (``_linked_elsewhere``).
+    Checks the records and the grace (``_record_or_grace_reason``), then, unless
+    ``remove_linked``, the hardlink rule: an object stays while some directory entry outside
+    the cache still hardlinks it, besides its own name and the ``tree_links`` links that
+    members of the trees the plan would remove hold (``_linked_elsewhere``).
     """
-    if key in roots["named"]:
-        return "locks"
-    if key in roots["run_cache"]:
-        return "run_cache"
-    if key in roots["linked"]:
-        return "links"
-    if stats.st_ctime > cutoff:
-        return "grace"
+    reason = _record_or_grace_reason(key, stats, roots, cutoff=cutoff)
+    if reason is not None:
+        return reason
     if _linked_elsewhere(stats, is_dir=is_dir, tree_links=tree_links) and not remove_linked:
         return "hardlinked"
     return None
@@ -2065,29 +2078,29 @@ def execute_plan(
     snapshot: StoreSnapshot,
     roots: Roots,
     grace_hours: float,
-    remove_linked: bool,
     now: float | None = None,
 ) -> ObjectCount:
     """Remove what the plan condemns and return what went.
 
     The caller holds ``naming_exclusive`` and passes the ``roots`` it collected under that lock,
     so no writer can name an object between the caller's ``collect_roots`` and this pass's
-    unlinks. Each object is still re-checked against the grace and the hardlink rule, with the
-    tree links the plan counted (``Doomed.tree_links``): a checkout already in flight before the
-    lock was taken may have hardlinked it.
+    unlinks. Each object is still re-checked against those records and the grace
+    (``_record_or_grace_reason``), after the change guard below; a link made or removed since
+    the plan (a checkout already in flight before the lock was taken, a commit, a tree member
+    removed) is caught by the guard itself, which compares the entry's change time and link
+    count with the plan's.
 
     Every object is removed before any tree, each prefix directory's entries together. Removing
     a tree unlinks its members, which moves the change time and link count of each object a
     member links, and a tree store's path can sort before the object store's
     (``StoreSnapshot.trees``): a tree removed first would leave its objects to a second run.
     Before the re-check, an entry's non-following ``stat`` must show the change time and link
-    count the plan read (``Doomed.ctime_ns``, ``Doomed.nlink``). A link made or removed since (a
-    checkout, a commit, a tree member removed) means the cache is no longer the one the plan
-    read, so the entry stays, with ``remove_linked`` too, and counts in nothing. The link count
-    is compared beside the change time because a filesystem with whole-second change times can
-    hide a change made in the same second as the plan's ``stat``; there, a link added and
-    another removed in that second pass both, and only the grace, which that change restarted,
-    keeps the object.
+    count the plan read (``Doomed.ctime_ns``, ``Doomed.nlink``). A link made or removed since
+    means the cache is no longer the one the plan read, so the entry stays, with
+    ``--remove-linked`` too, and counts in nothing. The link count is compared beside the change
+    time because a filesystem with whole-second change times can hide a change made in the same
+    second as the plan's ``stat``; there, a link added and another removed in that second pass
+    both, and only the grace, which that change restarted, keeps the object.
 
     No removal goes through a path. Before the first deletion in each prefix directory the
     snapshot is checked again (``StoreSnapshot.check``: ``files/`` resolving elsewhere, or a
@@ -2138,18 +2151,7 @@ def execute_plan(
             if (stats.st_ctime_ns, stats.st_nlink) != (doomed["ctime_ns"], doomed["nlink"]):
                 continue
             key = path.parent.name + name
-            if (
-                _keep_reason(
-                    key,
-                    stats,
-                    roots,
-                    is_dir=doomed["is_dir"],
-                    cutoff=cutoff,
-                    remove_linked=remove_linked,
-                    tree_links=doomed["tree_links"],
-                )
-                is not None
-            ):
+            if _record_or_grace_reason(key, stats, roots, cutoff=cutoff) is not None:
                 continue
             # M5: unlink markers before the tree, so a partial removal never leaves a marker on
             # a truncated tree that a later checkout would trust.

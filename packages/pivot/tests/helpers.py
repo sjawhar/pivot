@@ -497,22 +497,6 @@ def refuse_links_to(
     monkeypatch.setattr(os, "link", _link)
 
 
-def remove_at_first_link(monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path) -> None:
-    """Make the first os.link from the cache object at cache_path remove the object before it
-    links, so that the link itself fails with ENOENT: an object a collection removed after the
-    caller found it. Every other link, a later one from cache_path included, is os.link's own."""
-    real_link = os.link
-    removed = list[pathlib.Path]()
-
-    def _link(source: str, dest: str, **kwargs: Any) -> None:
-        if pathlib.Path(source) == cache_path and not removed:
-            removed.append(cache_path)
-            cache_path.unlink()
-        real_link(source, dest, **kwargs)
-
-    monkeypatch.setattr(os, "link", _link)
-
-
 # Above ext4's limit of 65,000 hard links per file.
 _LINK_LIMIT_PROBE = 70_000
 

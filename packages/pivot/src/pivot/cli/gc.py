@@ -286,7 +286,6 @@ def gc_cmd(
                                 snapshot=snapshot,
                                 roots=roots,
                                 grace_hours=grace_hours,
-                                remove_linked=remove_linked,
                             )
         except gc.ProjectUnreadableError as e:
             raise exceptions.CacheCollectionRefusedError(
