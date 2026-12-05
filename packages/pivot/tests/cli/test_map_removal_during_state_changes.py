@@ -762,3 +762,102 @@ def test_a_kept_producer_expands_from_the_listing_beside_its_current_lock(
         "status": dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
         "stale_listing": False,
     }, output
+
+
+def _a_lock_no_run_record_names(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """The mapped project (`map_removal_project.ONE_FILE_MAPPED`) run once over keys a, b and c,
+    then `core.state_dir` set to `.state`, with `.state/stages` holding a lock and listing of
+    `p/plan` over keys a and c that no run of this project wrote: a twin project built the same
+    way wrote them in a run of `p/plan` alone after its own move, and they are copied here. The
+    plan is still a, b and c, and `p/plan`'s lock in `.pivot/stages`, the one the run records
+    name, is current. A lock records project-relative paths and a code fingerprint without
+    absolute source paths, so the twin's lock reads here as a lock of this project."""
+    (tmp_path / "twin").mkdir()
+    (tmp_path / "main").mkdir()
+    twin, twin_home = map_removal_project.project(
+        tmp_path / "twin", map_removal_project.ONE_FILE_MAPPED
+    )
+    map_removal_project.move_state_dir(twin, twin_home)
+    map_removal_project.write_plan(twin, {"a": 1, "c": 3})
+    map_removal_project.ok(helpers.run_pivot(twin, twin_home, "repro", "p/plan"))
+    root, home = map_removal_project.project(tmp_path / "main", map_removal_project.ONE_FILE_MAPPED)
+    map_removal_project.move_state_dir(root, home)
+    stages = root / ".state" / "stages" / "p"
+    stages.mkdir(parents=True, exist_ok=True)
+    for name in ("plan.lock", "plan=.listing"):
+        shutil.copyfile(twin / ".state" / "stages" / "p" / name, stages / name)
+    return root, home
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="skipped as root, as the fallback cases beside it are"
+)
+@pytest.mark.parametrize("cached", [True, False], ids=["listing-in-the-cache", "no-cache-copy"])
+def test_a_producer_reads_its_listing_beside_the_lock_the_run_records_name(
+    tmp_path: pathlib.Path, cached: bool
+) -> None:
+    """After `core.state_dir` moves the state from `.pivot` to `.state`, `.state/stages` can hold
+    a lock of `p/plan`, with its listing over keys a and c, that no run record names, while
+    `p/plan`'s lock in `.pivot/stages`, over a, b and c, is the one the run records name: that
+    lock is current. A run, and the `pivot status` after it, read `p/plan`'s listing beside that
+    current lock, never the one beside the other lock: `p/plan` and every instance stay cached,
+    `p/pack` expands into a, b and c and removes nothing, and neither command warns that a
+    committed listing does not hash to its lock's record, whether or not the cache holds a copy
+    of that listing."""
+    root, home = _a_lock_no_run_record_names(tmp_path)
+    if not cached:
+        map_removal_project.drop_cached_listing(root)
+
+    outcome, output = _run_then_status(root, home)
+
+    stages = ["p/plan", "p/pack@a", "p/pack@b", "p/pack@c"]
+    assert {**outcome, "stale_listing": map_removal_project.STALE_LISTING in output} == {
+        "exit": 0,
+        "templates": ["p/pack"],
+        "expansions": {"p/pack": (["p/pack@a", "p/pack@b", "p/pack@c"], [])},
+        "completed": dict.fromkeys(stages, "cached"),
+        "status_exit": 0,
+        "status": dict.fromkeys(stages, "cached"),
+        "stale_listing": False,
+    }, output
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
+@pytest.mark.parametrize("cached", [True, False], ids=["listing-in-the-cache", "no-cache-copy"])
+def test_a_changed_output_file_is_restored_from_the_listing_beside_the_current_lock(
+    tmp_path: pathlib.Path, cached: bool
+) -> None:
+    """After a run that fell back to `.pivot` while `.state` could not be written
+    (`map_removal_project.fallen_back_project`), `p/plan`'s current lock is its `.pivot` one,
+    over keys a and c, and `.state/stages` keeps the older lock and listing over a, b and c. When
+    a file of `p/plan`'s output then differs from what that current lock records, the run
+    restores the output from the cache by the listing beside that lock: `p/plan` is cached,
+    `data/p/plan/a.yaml` holds again the bytes that listing names, `p/pack` expands into a and c
+    and removes nothing, its instances and `p/plan` are cached in the `pivot status` after it, and
+    neither command warns that a committed listing does not hash to its lock's record, whether or
+    not the cache holds a copy of that listing (the objects of its files stay in the cache)."""
+    root, home = map_removal_project.fallen_back_project(tmp_path)
+    if not cached:
+        map_removal_project.drop_cached_listing(root)
+    changed = root / "data" / "p" / "plan" / "a.yaml"
+    committed = changed.read_bytes()
+    # Remove first: the workspace file may be a link into the cache
+    changed.unlink()
+    changed.write_text(yaml.safe_dump({"value": 99}))
+
+    outcome, output = _run_then_status(root, home)
+
+    assert {
+        **outcome,
+        "a.yaml": changed.read_bytes(),
+        "stale_listing": map_removal_project.STALE_LISTING in output,
+    } == {
+        "exit": 0,
+        "templates": ["p/pack"],
+        "expansions": {"p/pack": (["p/pack@a", "p/pack@c"], [])},
+        "completed": dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+        "status_exit": 0,
+        "status": dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+        "a.yaml": committed,
+        "stale_listing": False,
+    }, output

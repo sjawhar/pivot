@@ -331,3 +331,51 @@ def record_instance_of(root: pathlib.Path, stage: str) -> object:
     if record is None:
         return "no record"
     return record["instance_of"] if "instance_of" in record else None
+
+
+STALE_LISTING = "its bytes hash to"
+"""What a reader writes after a committed listing's path when that listing's bytes do not hash to
+the directory hash its lock records (`<path>: its bytes hash to <h>, not to the directory hash
+<h> its lock or .pvt records`): the warning when it then uses the cache's copy of the listing,
+the error when the cache holds none."""
+
+
+def fallen_back_project(
+    tmp_path: pathlib.Path, pipeline: str = ONE_FILE_MAPPED
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """``pipeline``, by default `p/pack` mapped over `p/plan`'s directory, run once under `.pivot`
+    over keys a, b and c (``project``); then `core.state_dir` set to `.state` and a run over keys
+    a (now 10), b and c, which writes `p/plan`'s lock and listing over a, b and c in
+    `.state/stages`; then a run over keys a and c while `.state` itself cannot be written (its
+    `locks` directory made first, the mode of `.state` alone set to 0o555), so the run falls back
+    to `.pivot`; then `.state` writable again (0o755).
+
+    `p/plan`'s current lock is then its lock in `.pivot/stages`, over keys a and c, the one the
+    run records name as written last; `.state/stages` keeps the older lock and listing over keys
+    a, b and c. Root ignores directory permission bits, so a test that builds this skips as
+    root."""
+    root, home = project(tmp_path, pipeline)
+    move_state_dir(root, home)
+    write_plan(root, {"a": 10, "b": 2, "c": 3})
+    ok(helpers.run_pivot(root, home, "repro"))
+    (root / ".state" / "locks").mkdir(exist_ok=True)
+    (root / ".state").chmod(0o555)
+    write_plan(root, {"a": 10, "c": 3})
+    ok(helpers.run_pivot(root, home, "repro"))
+    (root / ".state").chmod(0o755)
+    return root, home
+
+
+def drop_cached_listing(root: pathlib.Path, stage: str = "p/plan") -> str:
+    """Delete from the cache of each state directory, `.pivot` and `.state`, the object of the
+    listing that ``stage``'s lock in `.pivot/stages` records for its directory output (in
+    ``fallen_back_project``'s state, `p/plan`'s current lock), and return that listing's hash.
+    A reader then finds that listing only in the file committed beside the lock: no copy in the
+    cache makes up for a read of another stages directory's listing. The objects of the
+    directory's files stay in the cache."""
+    document = yaml.safe_load((root / ".pivot" / "stages" / f"{stage}.lock").read_text())
+    listing_hash: str = document["records"]["outs"][0]["listing"]
+    for state_dir in (".pivot", ".state"):
+        cache_files = root / state_dir / "cache" / "files"
+        (cache_files / listing_hash[:2] / listing_hash[2:]).unlink(missing_ok=True)
+    return listing_hash
