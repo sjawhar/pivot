@@ -88,28 +88,31 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   starts sends its copies by value as well.
   - Each process keeps one module per module version (`core._MODULES`, process state by nature,
     as `sys.modules` is). A function sent by value whose module has a version loads into that
-    module's dictionary (`core._make_function_in_namespace`), adding only the globals it lacks
-    (`core._set_function_state`), and a module sent by value that has one loads as that module
-    (`core._reduce_module`), adding only the names it lacks, so a pool's initializer and per-child
-    state in module globals, `helpers.MODEL = m` included, work as in a plain `multiprocessing`
-    program. The version is the one whose module's dictionary is the function's globals or the
-    module's own, found by identity, so a child sends on the version it got, else the worker's
-    coordinator record of the module (`loaded_source.coordinator_record`). With neither, and for
-    code of a module the process imported by name (its globals are `sys.modules[name].__dict__`,
-    and its file can be newer than the record), cloudpickle's own reduce gives each load a new
-    namespace. Class attributes stay a snapshot: each load sets the sender's again, so a class
-    attribute a task changes in a child is reset by the next load.
+    module's dictionary (`core._make_function_in_namespace`), and a module sent by value that has
+    one loads as that module (`core._reduce_module`); each load sets only the names the module did
+    not hold before it (`core._names_not_held`), and a module's own values come after the
+    possibly stale globals its functions carry, so a pool's initializer and per-child state in
+    module globals, `helpers.MODEL = m` included, work as in a plain `multiprocessing` program.
+    The version is the one whose module's dictionary is the function's globals or the module's
+    own, found by identity, so a child sends on the version it got, else the worker's coordinator
+    record of the module (`loaded_source.coordinator_record`). With neither, and for code of a
+    module `sys.modules` holds by its name (its globals are `sys.modules[name].__dict__`, made at
+    run time or imported from a file that can be newer than the record), cloudpickle's own reduce
+    gives each load a new namespace. Class attributes stay a snapshot: each load sets the
+    sender's again, so a class attribute a task changes in a child is reset by the next load.
   - The override also sends with that pickler each object whose exact type is in
     `core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of cloudpickle's own dispatch table that
     plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). A text file
     open for reading only arrives as an `io.StringIO` of its text at the same position, a
     `memoryview` as `bytes`, and a `weakref.WeakSet` with only the members the same pickle
-    carries; a text file whose mode holds `+` raises `TypeError` (`core._open_file_refusal`),
+    carries; a text file whose mode holds `+` raises `TypeError` (`core._reduce_text_file`),
     since a child's writes would go to that copy, both where the override meets it and where
     `core._JobPickler` meets it inside what it sends by value (a function's global, a class
-    attribute, a module's dictionary; `core._reduce_text_file`), whose `PicklingError` naming
-    what it sent then has that `TypeError` as its cause. A `typing.TypeVar` that no module holds
-    by its name, such as a worker's copy, goes by value as a class does (`core._sent_by_value`).
+    attribute, a module's dictionary); the override's `PicklingError` naming what it sent then
+    holds that `TypeError` in its message, and as its cause where it is raised. A text file
+    `open` did not make has no mode and gets cloudpickle's own refusal. A `typing.TypeVar` that no
+    module holds by its name, such as a worker's copy, goes by value as a class does
+    (`core._sent_by_value`).
     Under loky's start method a stage's default-context `Queue`, `SimpleQueue` and `Process`
     pickled with loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`

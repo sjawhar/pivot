@@ -21,9 +21,10 @@ that a task returns comes back as an instance of the class the worker holds. So 
 stage) and loky's reusable executor.
 
 In each child, the copies of one module's functions share one namespace, as the functions of an
-imported module do: a global that a pool's initializer sets is the one its tasks read, and a
-global that a task sets is the one the child's next task reads. A process the stage starts gets a
-module passed to it as an argument.
+imported module do: a global that a pool's initializer sets is the one its tasks read, a global
+that a task sets is the one the child's next task reads, and an attribute that a function of
+another module sets through the module object is the global the module's own functions read. A
+process the stage starts gets a module passed to it as an argument.
 
 Each row of ``_PIPELINE`` (numbered in its comments and in the test ids) is one stage of pipeline
 ``pools``. Each test case writes ``_PIPELINE`` as ``pipeline.py`` and ``_HELPERS`` as
@@ -138,10 +139,6 @@ def append_line(handle: typing.TextIO) -> None:
 
 def set_model(value: int) -> None:
     helpers.MODEL = value
-
-
-def read_model(_: int) -> int:
-    return helpers.MODEL
 
 
 def type_name(variable: typing.TypeVar) -> str:
@@ -330,8 +327,9 @@ def default_process_file() -> str:
                 process.start()
             except TypeError as error:
                 message = str(error)
-                beside_path = message.replace(str(path), "")
-                outcome = f"refused {str(path) in message} {'path' in beside_path}"
+                names_file = str(path) in message
+                says_pass_path = "Pass its path instead" in message
+                outcome = f"refused names-file={names_file} says-pass-path={says_pass_path}"
             else:
                 process.join(timeout=60)
                 outcome = "started"
@@ -339,14 +337,16 @@ def default_process_file() -> str:
     return f"{outcome} | {content!r}"
 
 
-# Row 22: the pool's initializer sets an attribute of helpers.py through the module object, and
-# the tasks in its child read it
+# Row 22: the pool's initializer, a function of pipeline.py, sets an attribute of helpers.py
+# through the module object, and the tasks in its child, a function of helpers.py, return it as
+# their own module global: the same value only where the child loads that module object as the
+# module whose dictionary the functions of helpers.py load into
 @stage
 def spawn_module_attribute() -> str:
     with concurrent.futures.ProcessPoolExecutor(
         2, mp_context=multiprocessing.get_context("spawn"), initializer=set_model, initargs=(5,)
     ) as pool:
-        results = list(pool.map(read_model, range(4), timeout=60))
+        results = list(pool.map(helpers.read_model, range(4), timeout=60))
     return ",".join(str(v) for v in results)
 
 
@@ -413,6 +413,10 @@ MODEL = 0
 
 def helper_square(x: int) -> tuple[int, str]:
     return x * x, multiprocessing.get_start_method()
+
+
+def read_model(_: int) -> int:
+    return MODEL
 """
 
 
@@ -440,7 +444,7 @@ def helper_square(x: int) -> tuple[int, str]:
         pytest.param("default_process", "math", id="row19-default_process"),
         pytest.param(
             "default_process_file",
-            "refused True True | 'parent\\n'",
+            "refused names-file=True says-pass-path=True | 'parent\\n'",
             id="row21-default_process_file",
         ),
         pytest.param("spawn_module_attribute", "5,5,5,5", id="row22-spawn_module_attribute"),
@@ -459,12 +463,13 @@ def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
     default, the method of its own context otherwise and `loky` under loky's executor. A
     standard-library task runs, the pool's child never imports pipeline.py, and each dataclass
     instance a task returns equals the stage's own. A global that the pool's initializer sets
-    reaches its tasks, as does an attribute it sets on helpers.py's module, a global that a task
-    sets reaches the next task of the pool's one child, and a type variable the stage makes
-    reaches its task. A process the stage starts gets the module passed to it, and a text file
-    open for reading at the line the stage had read to; a text file whose mode holds `+` is
-    refused with an error that names it and says to pass its path, and stays as it was.
-    joblib's tasks run in the stage's own process; a stage that starts no pool runs as before."""
+    reaches its tasks, as does an attribute it sets through helpers.py's module object, which a
+    task of helpers.py reads as its own global, a global that a task sets reaches the next task of
+    the pool's one child, and a type variable the stage makes reaches its task. A process the
+    stage starts gets the module passed to it, and a text file open for reading at the line the
+    stage had read to; a text file whose mode holds `+` is refused with an error that names it and
+    says to pass its path, and stays as it was. joblib's tasks run in the stage's own process; a
+    stage that starts no pool runs as before."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_PIPELINE)
     (root / "helpers.py").write_text(_HELPERS)

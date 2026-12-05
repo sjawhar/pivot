@@ -48,7 +48,7 @@ from pivot.types import OnError, StageStatus
 
 if TYPE_CHECKING:
     import concurrent.futures
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Container, Mapping, Sequence
 
     from pivot.engine import types as engine_types
     from pivot.registry import RegistryStageInfo
@@ -490,13 +490,11 @@ _CLASS_FUNCTION_OR_TYPEVAR: Final = (type, _stdlib_types.FunctionType, typing.Ty
 
 # The types of cloudpickle 3.1's own dispatch table (``Pickler._dispatch_table``) that plain
 # ``ForkingPickler`` refuses, whose objects ``_forking_reducer_override`` sends with
-# ``_JobPickler``, but for a text file whose mode holds ``+``, which it refuses: cloudpickle sends
-# an open text file as an ``io.StringIO`` of its text, so what a child wrote to it would be lost.
-# ``ForkingPickler`` pickles the objects of the table's other types: a ``logging.Logger`` or
-# ``RootLogger``, a bound method, a ``dataclasses`` field sentinel, a ``typing.TypeVar`` that its
-# module holds by its name (the override sends any other by value) and, as this module imports
-# ``multiprocessing.managers``, a ``dict`` view, as a list (``abc.abstractmethod``, a function, is
-# the type of no object).
+# ``_JobPickler``. ``ForkingPickler`` pickles the objects of the table's other types: a
+# ``logging.Logger`` or ``RootLogger``, a bound method, a ``dataclasses`` field sentinel, a
+# ``typing.TypeVar`` that its module holds by its name (the override sends any other by value)
+# and, as this module imports ``multiprocessing.managers``, a ``dict`` view, as a list
+# (``abc.abstractmethod``, a function, is the type of no object).
 _TYPES_ONLY_CLOUDPICKLE_PICKLES: Final[frozenset[type]] = frozenset(
     {
         _stdlib_types.ModuleType,
@@ -520,15 +518,6 @@ _TYPES_ONLY_CLOUDPICKLE_PICKLES: Final[frozenset[type]] = frozenset(
 )
 
 
-def _open_file_refusal(file: io.TextIOWrapper) -> str:
-    """Why a process pool's process cannot get ``file``, a text file whose mode holds ``+``, which
-    ``_forking_reducer_override`` and ``_JobPickler`` (``_reduce_text_file``) refuse."""
-    return (
-        f"Can't send the open file {file.name!r} (mode {file.mode!r}) to a process pool's "
-        + "process: a child's writes would go to an in-memory copy. Pass its path instead."
-    )
-
-
 def _forking_reducer_override(
     _pickler: multiprocessing.reduction.ForkingPickler, obj: object
 ) -> object:
@@ -537,15 +526,11 @@ def _forking_reducer_override(
     ``builtins`` that cloudpickle sends by value (``_sent_by_value``), and an object whose exact
     type only cloudpickle pickles (``_TYPES_ONLY_CLOUDPICKLE_PICKLES``), such as a module, go as
     the bytes ``_dumps_by_value`` makes of them, which ``_load_by_value`` loads, and a failure to
-    make them raises ``pickle.PicklingError`` naming the object. A text file whose mode holds
-    ``+`` raises ``TypeError`` instead (``_open_file_refusal``): cloudpickle sends an open text
-    file as an ``io.StringIO`` of its text, so what a child wrote to it would be lost without an
-    error. ``_JobPickler`` raises the same ``TypeError`` for such a file that it meets inside what
-    it sends by value (a function's global, a class attribute, a module's dictionary), so the
-    ``PicklingError`` that names the object sent has that ``TypeError`` as its cause and in its
-    message. Anything else gets ``NotImplemented``, so ``ForkingPickler`` pickles it as it does
-    without the override: a builtin type among them, which cloudpickle sends by name though
-    ``_sent_by_value`` accepts some (``NoneType``).
+    make them raises ``pickle.PicklingError`` naming the object, though a text file whose mode
+    holds ``+`` raises ``TypeError`` (``_reduce_text_file``). Anything else gets
+    ``NotImplemented``, so ``ForkingPickler`` pickles it as it does without the override: a
+    builtin type among them, which cloudpickle sends by name though ``_sent_by_value`` accepts
+    some (``NoneType``).
 
     The worker holds as copies what the coordinator sent it by value, among them the functions
     and classes of the root's modules whose dotted names map to their files
@@ -572,8 +557,8 @@ def _forking_reducer_override(
             return NotImplemented
     elif type(obj) not in _TYPES_ONLY_CLOUDPICKLE_PICKLES:
         return NotImplemented
-    elif isinstance(obj, io.TextIOWrapper) and "+" in obj.mode:
-        raise TypeError(_open_file_refusal(obj))
+    elif isinstance(obj, io.TextIOWrapper):
+        _refuse_file_open_for_update(obj)
     try:
         data = _dumps_by_value(obj)
     except Exception as error:
@@ -606,8 +591,8 @@ class _JobPickler(Pickler):
     @override
     def _dynamic_function_reduce(self, func: _stdlib_types.FunctionType) -> tuple[object, ...]:
         """cloudpickle's reduce of ``func``, which it sends by value, with a new namespace for each
-        load, except where ``func`` has a module version (``_namespace_key``): then ``func`` loads
-        into the namespace the loading process keeps for that version
+        load, except where ``func`` has a module version (``_module_version``): then ``func``
+        loads into the namespace the loading process keeps for that version
         (``_make_function_in_namespace``) and adds to it only the globals it lacks
         (``_set_function_state``), as the functions of an imported module share its dictionary. So
         a global that a pool's initializer sets is the one its tasks read, and one that a task sets
@@ -615,8 +600,8 @@ class _JobPickler(Pickler):
         another form than ``_FunctionReduce`` raises ``pickle.PicklingError``; for one that has
         none, cloudpickle's reduce is returned unchanged, whatever its form."""
         reduced = super()._dynamic_function_reduce(func)
-        key = _namespace_key(func.__globals__)
-        if key is None:
+        version = _module_version(func.__globals__)
+        if version is None:
             return reduced
         if not _is_function_reduce(reduced):
             raise pickle.PicklingError(
@@ -627,7 +612,7 @@ class _JobPickler(Pickler):
         _, (code, base_globals, name, argdefs, closure), state, listitems, dictitems, _ = reduced
         return (
             _make_function_in_namespace,
-            (key, code, base_globals, name, argdefs, closure),
+            (version, code, base_globals, name, argdefs, closure),
             state,
             listitems,
             dictitems,
@@ -637,7 +622,7 @@ class _JobPickler(Pickler):
 
 # A module version: the module's name and the coordinator's record of its code
 # (``loaded_source.coordinator_record``).
-type _NamespaceKey = tuple[str, str]
+type _ModuleVersion = tuple[str, str]
 
 # The module this process keeps for each module version: its dictionary is the namespace that the
 # version's functions sent by value load into (``_make_function_in_namespace``), and the version's
@@ -645,14 +630,30 @@ type _NamespaceKey = tuple[str, str]
 # is, rather than a context variable or a parameter: a pool's child loads its initializer and each
 # of its tasks in a separate unpickle, and nothing but the process links them, as nothing but
 # ``sys.modules`` links two imports of one module.
-_MODULES: Final = dict[_NamespaceKey, _stdlib_types.ModuleType]()
+_MODULES: Final = dict[_ModuleVersion, _stdlib_types.ModuleType]()
 
 
-def _namespace_key(namespace: dict[str, object]) -> _NamespaceKey | None:
+@final
+class _ModuleLoads(threading.local):
+    """This thread's loads of a module sent by value that has a module version, each begun by
+    ``_load_module_of_version`` and not yet finished by ``_set_module_contents``: the names its
+    module held as it began, innermost last. Pickle calls the two apart, with only the module
+    between them, and unpickles the module's contents, with each module they hold, between them,
+    so one thread's loads nest."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.held = list[frozenset[str]]()
+
+
+_MODULE_LOADS: Final = _ModuleLoads()
+
+
+def _module_version(namespace: dict[str, object]) -> _ModuleVersion | None:
     """The module version of ``namespace``, a function's globals or a module's dictionary, where
     ``_JobPickler`` sends it: None where it is the dictionary of the module ``sys.modules`` holds by
-    its ``__name__``, which this process imported from its file, and that file can be newer than
-    the coordinator's record of it; else the version whose module in this process has
+    its ``__name__``, one this process made at run time or imported from its file, which can be
+    newer than the coordinator's record of it; else the version whose module in this process has
     ``namespace`` as its dictionary (``_MODULES``), so a pool's child sends on the version it got;
     else its module's name and this worker's coordinator record of that module; else None."""
     name = namespace.get("__name__")
@@ -662,27 +663,35 @@ def _namespace_key(namespace: dict[str, object]) -> _NamespaceKey | None:
     if isinstance(imported, _stdlib_types.ModuleType) and imported.__dict__ is namespace:
         return None
     # A snapshot, which ``tuple`` builds in C under the GIL: a pool's result thread in this process
-    # can unpickle a function or a module of another version, and so add a key, meanwhile.
-    for key, module in tuple(_MODULES.items()):
+    # can unpickle a function or a module of another version, and so add one, meanwhile.
+    for version, module in tuple(_MODULES.items()):
         if module.__dict__ is namespace:
-            return key
+            return version
     record = loaded_source.coordinator_record(name)
     return None if record is None else (name, record)
 
 
-def _module_of_version(key: _NamespaceKey, contents: dict[str, object]) -> _stdlib_types.ModuleType:
-    """The module this process keeps for the module version ``key`` (``_MODULES``), made, where it
-    keeps none yet, with ``contents`` alone in its dictionary."""
-    module = _MODULES.get(key)
+def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
+    """The module this process keeps for ``version`` (``_MODULES``), made empty where it keeps
+    none yet."""
+    module = _MODULES.get(version)
     if module is not None:
         return module
-    made = _stdlib_types.ModuleType(key[0])
+    made = _stdlib_types.ModuleType(version[0])
     # ``ModuleType`` also sets ``__doc__``, ``__package__``, ``__loader__`` and ``__spec__`` to
-    # None: without them, the value a later load carries for one of them counts as missing.
+    # None, which would count as held and keep out the values a load carries for them.
     made.__dict__.clear()
-    made.__dict__.update(contents)
     # Another thread of this process may have made one since the lookup.
-    return _MODULES.setdefault(key, made)
+    return _MODULES.setdefault(version, made)
+
+
+def _names_not_held(sent: dict[str, object], held: Container[str]) -> dict[str, object]:
+    """The names of ``sent``, what a load carries for its module version's namespace, that are not
+    in ``held``, the names that namespace held before the load: a load sets only those, so a
+    global that an earlier load added, or that a function has set since, as a pool's initializer
+    sets one its tasks read, keeps its value, as in an imported module, rather than take the value
+    the sender held."""
+    return {name: value for name, value in sent.items() if name not in held}
 
 
 def _is_function_reduce(reduced: tuple[object, ...]) -> typing.TypeGuard[_FunctionReduce]:
@@ -701,7 +710,7 @@ def _is_function_reduce(reduced: tuple[object, ...]) -> typing.TypeGuard[_Functi
 
 
 def _make_function_in_namespace(
-    key: _NamespaceKey,
+    version: _ModuleVersion,
     code: _stdlib_types.CodeType,
     base_globals: dict[str, object],
     name: str | None,
@@ -709,49 +718,51 @@ def _make_function_in_namespace(
     closure: tuple[_stdlib_types.CellType, ...] | None,
 ) -> _stdlib_types.FunctionType:
     """cloudpickle's ``_make_function`` with the dictionary of the module this process keeps for
-    the module version ``key`` (``_module_of_version``) in place of a new namespace: made from
-    ``base_globals``, the module attributes cloudpickle sends with a function (``__package__``,
-    ``__name__``, ``__path__``, ``__file__``), when the first function or module of that version
-    loads, and that same dictionary for each later one, whoever sent it."""
-    module = _module_of_version(key, base_globals)
-    return _MAKE_FUNCTION(code, module.__dict__, name, argdefs, closure)
+    ``version`` (``_module_of_version``) in place of a new namespace, whoever sent the function,
+    given the names of ``base_globals``, the module attributes cloudpickle sends with a function
+    (``__package__``, ``__name__``, ``__path__``, ``__file__``), that it lacks
+    (``_names_not_held``)."""
+    namespace = _module_of_version(version).__dict__
+    namespace.update(_names_not_held(base_globals, namespace))
+    return _MAKE_FUNCTION(code, namespace, name, argdefs, closure)
 
 
 def _set_function_state(func: _stdlib_types.FunctionType, state: _FunctionState) -> None:
     """cloudpickle's ``_function_setstate`` for a function loaded into its module version's
-    namespace, given only the globals that namespace lacks: a global that an earlier load added,
-    or that a function has set since, as a pool's initializer sets one its tasks read, keeps its
-    value, as in an imported module, rather than take the value the sender held."""
+    namespace, given only the globals that namespace lacks (``_names_not_held``)."""
     func_dict, slot_state = state
     sent = cast("dict[str, object]", slot_state["__globals__"])
-    held = func.__globals__
-    missing = {name: value for name, value in sent.items() if name not in held}
+    missing = _names_not_held(sent, func.__globals__)
     _FUNCTION_SETSTATE(func, (func_dict, {**slot_state, "__globals__": missing}))
 
 
-def _reduce_module(
-    module: _stdlib_types.ModuleType,
-) -> tuple[typing.Callable[..., _stdlib_types.ModuleType], tuple[object, ...]]:
+# ``tuple[Any, ...]``, as for ``_reduce_text_file``: typeshed declares no dispatch table's reduce
+# value with a state setter.
+def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
     """``_JobPickler``'s reduce of ``module``: cloudpickle's (``_module_reduce``), which sends a
     module ``sys.modules`` holds by its name and makes any other a new module at each load, except
     where cloudpickle sends ``module`` by value in the form ``_ModuleReduce`` and ``module`` has a
-    module version (``_namespace_key``). Then it loads as the module the loading process keeps for
+    module version (``_module_version``). Then it loads as the module the loading process keeps for
     that version (``_load_module_of_version``), the one whose dictionary the version's functions
     load into, so an initializer and a task sent apart whose globals hold a project module read
-    and set one module, as in an imported program."""
+    and set one module, as in an imported program. Its contents go as the state that
+    ``_set_module_contents`` sets once they have unpickled, not with the loader: in a worker,
+    cloudpickle gave the module's copy and its functions' copies two dictionaries, so the
+    functions' value of a global the stage has set on the module since is stale, and each function
+    adds its globals to the namespace as it loads."""
     reduced = _MODULE_REDUCE(module)
     if not _is_module_reduce(reduced):
         return reduced
-    key = _namespace_key(module.__dict__)
-    if key is None:
+    version = _module_version(module.__dict__)
+    if version is None:
         return reduced
     _, (_, contents) = reduced
-    return _load_module_of_version, (key, contents)
+    return _load_module_of_version, (version,), contents, None, None, _set_module_contents
 
 
 def _is_module_reduce(reduced: tuple[object, ...]) -> typing.TypeGuard[_ModuleReduce]:
     """Whether ``reduced`` has the form of ``_ModuleReduce``, with cloudpickle's own loader, whose
-    arguments ``_load_module_of_version`` reads."""
+    arguments ``_reduce_module`` reads."""
     if len(reduced) != 2 or reduced[0] is not _DYNAMIC_SUBIMPORT:
         return False
     args = reduced[1]
@@ -759,19 +770,25 @@ def _is_module_reduce(reduced: tuple[object, ...]) -> typing.TypeGuard[_ModuleRe
     return len(arguments) == 2 and isinstance(arguments[1], dict)
 
 
-def _load_module_of_version(
-    key: _NamespaceKey, contents: dict[str, object]
-) -> _stdlib_types.ModuleType:
-    """cloudpickle's ``dynamic_subimport`` with the module this process keeps for the module
-    version ``key`` (``_module_of_version``) in place of a new one, given only the names its
-    dictionary lacks: a global that an earlier load added, or that a function has set since, as a
-    pool's initializer sets one its tasks read, keeps its value, as in an imported module, rather
-    than take the value the sender held. ``__builtins__`` is set as ``dynamic_subimport`` sets it."""
-    module = _module_of_version(key, contents)
-    held = module.__dict__
-    held.update({name: value for name, value in contents.items() if name not in held})
-    held["__builtins__"] = builtins.__dict__
+def _load_module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
+    """cloudpickle's ``dynamic_subimport`` with the module this process keeps for ``version``
+    (``_module_of_version``) in place of a new one, whose contents ``_set_module_contents`` sets
+    later: the names the module holds now, before those contents unpickle and their functions add
+    their globals to it, are recorded for it (``_MODULE_LOADS``)."""
+    module = _module_of_version(version)
+    # ``frozenset`` copies the names in C under the GIL: another thread may set a global meanwhile.
+    _MODULE_LOADS.held.append(frozenset(module.__dict__))
     return module
+
+
+def _set_module_contents(module: _stdlib_types.ModuleType, contents: dict[str, object]) -> None:
+    """The state setter of a module ``_load_module_of_version`` loaded: set on ``module`` each name
+    of ``contents`` that it did not hold as that load began (``_names_not_held``), over the value a
+    function of it added from its globals during the load, and ``__builtins__`` as
+    ``dynamic_subimport`` sets it."""
+    namespace = module.__dict__
+    namespace.update(_names_not_held(contents, _MODULE_LOADS.held.pop()))
+    namespace["__builtins__"] = builtins.__dict__
 
 
 # ``tuple[Any, ...]``, a tuple of any length, fits each tuple form typeshed declares for a dispatch
@@ -779,12 +796,26 @@ def _load_module_of_version(
 def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
     """``_JobPickler``'s reduce of ``file``: cloudpickle's, from its ``Pickler.dispatch_table``,
     which sends an open text file as an ``io.StringIO`` of its text, but for a mode holding ``+``,
-    which raises ``TypeError`` (``_open_file_refusal``) as ``_forking_reducer_override`` does: a
-    file held in what this pickler sends by value (a function's global, a class attribute, a
-    module's dictionary) reaches this table, never that override."""
-    if "+" in file.mode:
-        raise TypeError(_open_file_refusal(file))
+    which raises ``TypeError`` (``_refuse_file_open_for_update``), since what a child wrote to that
+    copy would be lost without an error. A file held in what this pickler sends by value (a
+    function's global, a class attribute, a module's dictionary) reaches this table, never
+    ``_forking_reducer_override``, whose ``PicklingError`` naming what it sent then holds that
+    ``TypeError`` in its message, and as its cause where it is raised. The override refuses a file
+    that ``ForkingPickler`` meets itself before it pickles it, so that ``TypeError`` comes alone."""
+    _refuse_file_open_for_update(file)
     return Pickler.dispatch_table[io.TextIOWrapper](file)
+
+
+def _refuse_file_open_for_update(file: io.TextIOWrapper) -> None:
+    """Raise ``TypeError`` where ``file``'s mode holds ``+`` (``_reduce_text_file``). A text file
+    that ``open`` did not make, over an in-memory buffer or a ``subprocess`` pipe, has no ``mode``,
+    and is left to cloudpickle, which refuses a file that maps to none on disk."""
+    mode = getattr(file, "mode", "")
+    if "+" in mode:
+        raise TypeError(
+            f"Can't send the open file {file.name!r} (mode {mode!r}) to a child process: the "
+            + "child's writes would go to an in-memory copy. Pass its path instead."
+        )
 
 
 def _dumps_by_value(obj: object) -> bytes:

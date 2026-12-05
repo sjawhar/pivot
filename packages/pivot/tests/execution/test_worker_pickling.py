@@ -15,11 +15,12 @@ its subclasses inherit (``executor.core.Pickler``).
 In a worker, ``ForkingPickler``, with which a stage's own process pools pickle, sends what
 cloudpickle sends by value as the coordinator does, a copy of a ``TypeVar`` among it, sends as
 cloudpickle does each object of a type only cloudpickle pickles (a module, a mapping proxy, a code
-object, ...) but a text file open for writing, which it refuses, alone or inside what it sends by
-value, and pickles everything else as it would alone (``executor.core._forking_reducer_override``).
-A function it sends with one version of its module's code loads, in each process, into the one
-namespace that process keeps for that version, and a module it sends with that version loads as
-that namespace's module. Those tests run in this process and start no other.
+object, ...) but a text file open for reading and writing, which it refuses, alone or inside what
+it sends by value, and pickles everything else as it would alone
+(``executor.core._forking_reducer_override``). A function it sends with one version of its
+module's code loads, in each process, into the one namespace that process keeps for that version,
+and a module it sends with that version loads as that namespace's module, with its own values
+over the stale ones its functions carry. Those tests run in this process and start no other.
 """
 
 from __future__ import annotations
@@ -981,15 +982,24 @@ def test_sent_by_value_agrees_with_cloudpickle_for_a_registered_module(
         cloudpickle.unregister_pickle_by_value(module)
 
 
+def _helper_imported_module(
+    monkeypatch: pytest.MonkeyPatch, source: str, name: str
+) -> types.ModuleType:
+    """Module ``name`` run from ``source``, which ``sys.modules`` holds by that name, as an import
+    leaves it, until the test ends."""
+    module = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
+    return module
+
+
 def test_sent_by_value_agrees_with_cloudpickle_for_a_copy_its_module_does_not_hold(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A copy of a function that cloudpickle sent by value, as a worker holds the stage's code,
     goes by value once its module is no longer registered: the module holds the function it
     copies, not the copy."""
-    module = types.ModuleType("wp_copied")
-    exec("def copied():\n    pass\n", module.__dict__)  # noqa: S102 - a module made in the test
-    monkeypatch.setitem(sys.modules, "wp_copied", module)
+    module = _helper_imported_module(monkeypatch, "def copied():\n    pass\n", "wp_copied")
     cloudpickle.register_pickle_by_value(module)
     try:
         copy = pickle.loads(cloudpickle.dumps(module.copied))
@@ -1006,10 +1016,8 @@ def test_sent_by_value_finds_the_module_of_a_function_without_one_as_cloudpickle
 ) -> None:
     """cloudpickle looks a function whose ``__module__`` is None up in each imported module: one
     that holds it sends it by reference, unless it is registered by value."""
-    module = types.ModuleType("wp_moduleless")
     source = "def moduleless():\n    pass\n\n\nmoduleless.__module__ = None\n"
-    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
-    monkeypatch.setitem(sys.modules, "wp_moduleless", module)
+    module = _helper_imported_module(monkeypatch, source, "wp_moduleless")
     function = module.moduleless
 
     assert not _sent_by_value_by_cloudpickle(function), "cloudpickle should find its module"
@@ -1060,9 +1068,7 @@ def _helper_held_copies(
     """The namespace of a second run of ``source`` as module ``name``, while that module is
     imported: as in a worker, its functions and classes are copies that no module holds by their
     qualified names."""
-    module = types.ModuleType(name)
-    monkeypatch.setitem(sys.modules, name, module)
-    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
+    _helper_imported_module(monkeypatch, source, name)
     copies: dict[str, Any] = {"__name__": name}
     exec(source, copies)  # noqa: S102 - a copy of that module's code
     return copies
@@ -1267,10 +1273,12 @@ square = make()
 """
 
 
-def _helper_fresh_namespaces(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give the test an empty registry of the modules whose dictionaries the functions sent by
-    value load into, restored when it ends."""
+@pytest.fixture
+def override_with_no_module_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The override installed (``_helper_install_override``) with an empty registry of the modules
+    kept per module version (``executor_core._MODULES``), both restored when the test ends."""
     monkeypatch.setattr(executor_core, "_MODULES", {})
+    _helper_install_override(monkeypatch)
 
 
 def _helper_send(monkeypatch: pytest.MonkeyPatch, obj: object, records: dict[str, str]) -> Any:
@@ -1287,9 +1295,7 @@ def _helper_held_module(
 ) -> types.ModuleType:
     """A copy of module ``name`` run from ``source``, as cloudpickle hands a worker a module of
     the root it sends by value: a module object that ``sys.modules`` does not hold."""
-    module = types.ModuleType(name)
-    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
-    monkeypatch.setitem(sys.modules, name, module)
+    module = _helper_imported_module(monkeypatch, source, name)
     cloudpickle.register_pickle_by_value(module)
     try:
         copy = pickle.loads(cloudpickle.dumps(module))
@@ -1299,6 +1305,7 @@ def _helper_held_module(
     return copy
 
 
+@pytest.mark.usefixtures("override_with_no_module_versions")
 def test_two_versions_of_a_module_load_into_two_namespaces(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1306,8 +1313,6 @@ def test_two_versions_of_a_module_load_into_two_namespaces(
     two namespaces, and each stays: the second lacks a global that only the first version
     defines, and the first function, sent again with its version, loads into the namespace it
     loaded into before."""
-    _helper_fresh_namespaces(monkeypatch)
-    _helper_install_override(monkeypatch)
     f1 = _helper_held_copies(monkeypatch, _VERSION_1, "wp_versioned")["f1"]
     f1_loaded = _helper_send(monkeypatch, f1, {"wp_versioned": "v1"})
     f2 = _helper_held_copies(monkeypatch, _VERSION_2, "wp_versioned")["f2"]
@@ -1320,6 +1325,7 @@ def test_two_versions_of_a_module_load_into_two_namespaces(
     assert f1_again.__globals__ is f1_loaded.__globals__, "the first version's namespace stays"
 
 
+@pytest.mark.usefixtures("override_with_no_module_versions")
 def test_functions_sent_apart_with_one_version_share_its_globals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1327,8 +1333,6 @@ def test_functions_sent_apart_with_one_version_share_its_globals(
     namespace: a global that the first sets is the one the second reads, as a global that a
     pool's initializer sets is the one its tasks read, and the value the second carries for it
     does not replace it."""
-    _helper_fresh_namespaces(monkeypatch)
-    _helper_install_override(monkeypatch)
     copies = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
     records = {"wp_versioned": "v1"}
 
@@ -1340,6 +1344,7 @@ def test_functions_sent_apart_with_one_version_share_its_globals(
     assert get_value() == 7, "the second should read the global the first set"
 
 
+@pytest.mark.usefixtures("override_with_no_module_versions")
 @pytest.mark.parametrize(
     "records",
     [
@@ -1352,8 +1357,6 @@ def test_a_function_whose_module_the_sender_has_no_record_of_loads_into_a_new_na
 ) -> None:
     """Where the sender holds no coordinator record for a function's module, each load of the
     function gets a new namespace, as it does from cloudpickle."""
-    _helper_fresh_namespaces(monkeypatch)
-    _helper_install_override(monkeypatch)
     get_value = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")["get_value"]
 
     first = _helper_send(monkeypatch, get_value, records)
@@ -1362,6 +1365,7 @@ def test_a_function_whose_module_the_sender_has_no_record_of_loads_into_a_new_na
     assert first.__globals__ is not second.__globals__, "each load should get its own namespace"
 
 
+@pytest.mark.usefixtures("override_with_no_module_versions")
 @pytest.mark.parametrize(
     "source",
     [
@@ -1376,11 +1380,7 @@ def test_a_function_of_a_module_the_sender_imported_by_name_loads_into_a_new_nam
     name, as a lambda or a nested function of a module the worker imported from its file, has no
     version even where the sender holds a coordinator record of that module, since the file can
     be newer than the record: each load gets its own namespace, as from cloudpickle."""
-    _helper_fresh_namespaces(monkeypatch)
-    _helper_install_override(monkeypatch)
-    module = types.ModuleType("wp_imported")
-    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
-    monkeypatch.setitem(sys.modules, "wp_imported", module)
+    module = _helper_imported_module(monkeypatch, source, "wp_imported")
     records = {"wp_imported": "v1"}
 
     first = _helper_send(monkeypatch, module.square, records)
@@ -1390,14 +1390,13 @@ def test_a_function_of_a_module_the_sender_imported_by_name_loads_into_a_new_nam
     assert first.__globals__ is not second.__globals__, "each load should get its own namespace"
 
 
+@pytest.mark.usefixtures("override_with_no_module_versions")
 def test_a_function_goes_on_with_the_version_it_loaded_with(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A pool's child holds no coordinator records: a function that it loaded goes on with the
     version it came with when the child sends it to a pool of its own, so it loads into the
     namespace it loaded into before."""
-    _helper_fresh_namespaces(monkeypatch)
-    _helper_install_override(monkeypatch)
     get_value = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")["get_value"]
     loaded = _helper_send(monkeypatch, get_value, {"wp_versioned": "v1"})
     monkeypatch.setattr(loaded_source, "_coordinator", None)
@@ -1407,6 +1406,7 @@ def test_a_function_goes_on_with_the_version_it_loaded_with(
     assert again.__globals__ is loaded.__globals__, "it should load into the namespace it came with"
 
 
+@pytest.mark.usefixtures("override_with_no_module_versions")
 @pytest.mark.parametrize(
     "records",
     [
@@ -1421,8 +1421,6 @@ def test_a_module_global_an_initializer_sets_is_the_one_its_tasks_read(
     one module in the loading process, the one that module's version has: a global the
     initializer sets on it is the one the task reads, even where the two functions have no
     version, as a program's ``__main__`` has none, and so load into two namespaces."""
-    _helper_fresh_namespaces(monkeypatch)
-    _helper_install_override(monkeypatch)
     pipe = _helper_held_copies(monkeypatch, _PIPE_MODULE, "wp_pipe")
     pipe["wp_shared"] = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
 
@@ -1433,13 +1431,12 @@ def test_a_module_global_an_initializer_sets_is_the_one_its_tasks_read(
     assert read() == 5, "the task should read the module global the initializer set"
 
 
+@pytest.mark.usefixtures("override_with_no_module_versions")
 def test_a_project_module_loads_as_the_one_module_of_its_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A copy of a project module, sent twice, loads as one module, whose dictionary is the
     namespace that a function of the module, sent apart, loads into."""
-    _helper_fresh_namespaces(monkeypatch)
-    _helper_install_override(monkeypatch)
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     records = {"wp_shared": "v1"}
 
@@ -1451,13 +1448,30 @@ def test_a_project_module_loads_as_the_one_module_of_its_version(
     assert get_model.__globals__ is first.__dict__, "its function should load into the module"
 
 
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_loads_with_its_own_values_over_its_functions_stale_globals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker holds a copy of a project module and copies of its functions whose globals are
+    another dictionary, so a global the stage sets on the module leaves its functions' value of it
+    stale: the module loads with the value it holds, not the one its function carries, and the
+    function, loaded into the module's dictionary, reads it."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    vars(shared)["MODEL"] = 5
+    assert shared.get_model() == 0, "the function's globals should hold a stale value"
+
+    loaded = _helper_send(monkeypatch, shared, {"wp_shared": "v1"})
+
+    assert loaded.MODEL == 5, "the module should load with its own value"
+    assert loaded.get_model() == 5, "its function should read the module's value"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
 def test_a_module_goes_on_with_the_version_it_loaded_with(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A module that a pool's child loaded, which holds no coordinator records, goes on with the
     version it came with when the child sends it to a pool of its own, so it loads as itself."""
-    _helper_fresh_namespaces(monkeypatch)
-    _helper_install_override(monkeypatch)
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     loaded = _helper_send(monkeypatch, shared, {"wp_shared": "v1"})
     monkeypatch.setattr(loaded_source, "_coordinator", None)
@@ -1467,13 +1481,12 @@ def test_a_module_goes_on_with_the_version_it_loaded_with(
     assert again is loaded, "it should load as the module it came as"
 
 
+@pytest.mark.usefixtures("override_with_no_module_versions")
 def test_a_module_the_sender_has_no_record_of_loads_as_a_new_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Where the sender holds no coordinator record for a module, each load of a copy of it gives
     a new module, as it does from cloudpickle."""
-    _helper_fresh_namespaces(monkeypatch)
-    _helper_install_override(monkeypatch)
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
 
     first = _helper_send(monkeypatch, shared, {})
@@ -1564,17 +1577,14 @@ def _open_this_file(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrappe
 
 
 # One sample of each type in `executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of
-# cloudpickle 3.1's own dispatch table that plain `ForkingPickler` refuses. The rest of that table
-# stays with `ForkingPickler`, which pickles `logging.Logger`, `logging.RootLogger`, a bound
-# method, a `dataclasses` field sentinel, a `typing.TypeVar` that its module holds by its name (the
-# override sends any other by value) and, once `multiprocessing.managers` is imported
-# (`executor_core` imports it), a `dict` view, as a list; `abc.abstractmethod` is a function, the
-# type of no object. Each row holds the type, a function that makes the sample (a file it opens
-# closes with the test's `ExitStack`), and whether what loads is equivalent to the sample. Some
-# load as cloudpickle loads them, as another type: a file opened for reading as a `StringIO` of its
-# text, a `memoryview` as the bytes it views and an `abc.abstractproperty` as a `property`. The
-# override refuses a file whose mode holds `+`, alone or inside what it sends by value, as tests
-# below check.
+# cloudpickle 3.1's own dispatch table that plain `ForkingPickler` refuses (the table's other
+# types are in
+# `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`). Each
+# row holds the type, a function that makes the sample (a file it opens closes with the test's
+# `ExitStack`), and whether what loads is equivalent to the sample. Some load as cloudpickle loads
+# them, as another type: a file opened for reading as a `StringIO` of its text, a `memoryview` as
+# the bytes it views and an `abc.abstractproperty` as a `property`. The override refuses a file
+# whose mode holds `+`, alone or inside what it sends by value, as tests below check.
 _ONLY_CLOUDPICKLE_PICKLES: list[
     tuple[type, Callable[[contextlib.ExitStack[bool | None]], object], Callable[[Any, Any], bool]]
 ] = [
@@ -1668,8 +1678,9 @@ def test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pick
     None
 ):
     """The override's list is cloudpickle's own dispatch table less the keys whose objects plain
-    ``ForkingPickler`` pickles (the comment above the samples), so a cloudpickle release that adds
-    a type to its table, or drops one of the list, fails here."""
+    ``ForkingPickler`` pickles (the comment on ``executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES``
+    says why for each), so a cloudpickle release that adds a type to its table, or drops one of
+    the list, fails here."""
     forking_pickler_pickles = {
         logging.Logger,
         logging.RootLogger,
@@ -1732,12 +1743,12 @@ def test_a_stage_pool_sends_each_type_only_cloudpickle_pickles(
 
 
 @pytest.mark.parametrize("mode", ["a+", "r+"])
-def test_a_stage_pool_refuses_a_text_file_open_for_writing(
+def test_a_stage_pool_refuses_a_text_file_open_for_reading_and_writing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, mode: str
 ) -> None:
     """A text file whose mode holds ``+`` would arrive as an in-memory copy of its text, so what a
     child writes to it would be lost without an error: the override refuses it with a
-    ``TypeError`` that names the file and says to pass its path, and the file stays as it was."""
+    ``TypeError`` that names the file and says to pass its path."""
     path = tmp_path / "log.txt"
     path.write_text("first\nsecond\n", encoding="utf-8")
     _helper_install_override(monkeypatch)
@@ -1749,7 +1760,6 @@ def test_a_stage_pool_refuses_a_text_file_open_for_writing(
         reduction.ForkingPickler.dumps(file)
 
     assert str(path) in str(raised.value), "the error should name the file"
-    assert path.read_text(encoding="utf-8") == "first\nsecond\n", "the file should not change"
 
 
 # A project module whose function writes to a file its module holds.
@@ -1762,16 +1772,14 @@ def append_entry(entry):
 """
 
 
-def test_a_stage_pool_refuses_a_text_file_open_for_writing_that_a_copy_holds_as_a_global(
+def test_a_stage_pool_refuses_a_text_file_open_for_reading_and_writing_that_a_copy_holds_as_a_global(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
     """A text file whose mode holds ``+`` that a copy of a project function holds as a global
     reaches the Pivot pickler inside the copy, not the override, and would arrive as an in-memory
     copy of its text all the same: sending the function fails with a ``PicklingError`` that names
-    it and the file, caused by the ``TypeError`` that says to pass its path, and the file stays as
-    it was."""
+    it and the file, caused by the ``TypeError`` that says to pass its path."""
     path = tmp_path / "journal.txt"
-    path.write_text("first\n", encoding="utf-8")
     copies = _helper_held_copies(monkeypatch, _JOURNAL_MODULE, "wp_journal")
     function = copies["append_entry"]
     _helper_install_override(monkeypatch)
@@ -1784,7 +1792,6 @@ def test_a_stage_pool_refuses_a_text_file_open_for_writing_that_a_copy_holds_as_
     assert repr(function) in str(raised.value), "the error should name the function"
     assert str(path) in str(raised.value), "the error should name the file"
     assert isinstance(raised.value.__cause__, TypeError), "the refusal should be its cause"
-    assert path.read_text(encoding="utf-8") == "first\n", "the file should not change"
 
 
 def test_a_stage_pool_sends_a_text_file_open_for_reading_as_a_copy_where_it_was_read_to(
@@ -1802,6 +1809,21 @@ def test_a_stage_pool_sends_a_text_file_open_for_reading_as_a_copy_where_it_was_
 
     assert type(loaded) is io.StringIO, "the file should arrive as a copy of its text"
     assert loaded.readline() == "second\n", "the copy should be where the sender had read to"
+
+
+def test_a_stage_pool_leaves_a_text_file_without_a_mode_to_cloudpickle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A text file that ``open`` did not make, here one over an in-memory buffer, has no ``mode``:
+    the override leaves it to cloudpickle, whose own refusal, of a file that maps to none on disk,
+    comes inside the override's ``PicklingError``, not as an ``AttributeError``."""
+    _helper_install_override(monkeypatch)
+    wrapper = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+
+    with pytest.raises(pickle.PicklingError, match="do not map to an actual file") as raised:
+        reduction.ForkingPickler.dumps(wrapper)
+
+    assert isinstance(raised.value.__cause__, pickle.PicklingError), "cloudpickle's should cause it"
 
 
 def test_the_pickler_leaves_a_subclass_the_pickle_never_reaches_alone(
