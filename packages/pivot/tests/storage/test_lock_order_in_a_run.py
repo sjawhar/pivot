@@ -22,14 +22,20 @@ if TYPE_CHECKING:
     import pathlib
 
 
-@pytest.fixture
-def upgraded_root(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+@pytest.fixture(scope="module")
+def upgraded_project(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     """A project whose `test/a` has a lock in `.pivot/stages` and a newer one in `s1/stages`, the
-    `s1` one current by the run records; this process works in it."""
-    _home, root = state_dir_project.upgraded(tmp_path, edit=("a",))
-    monkeypatch.chdir(root)
-    monkeypatch.setattr(project, "_project_root_cache", root)
+    `s1` one current by the run records. Built once: no test here writes to it."""
+    _home, root = state_dir_project.upgraded(tmp_path_factory.mktemp("upgraded"), edit=("a",))
     return root
+
+
+@pytest.fixture
+def upgraded_root(upgraded_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """`upgraded_project`, which this process works in."""
+    monkeypatch.chdir(upgraded_project)
+    monkeypatch.setattr(project, "_project_root_cache", upgraded_project)
+    return upgraded_project
 
 
 @pytest.mark.parametrize(

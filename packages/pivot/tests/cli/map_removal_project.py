@@ -71,6 +71,12 @@ def write_plan(root: pathlib.Path, plan: Mapping[str, int]) -> None:
     (root / "data" / "raw" / "plan.yaml").write_text(yaml.safe_dump(dict(plan)))
 
 
+def move_state_dir(root: pathlib.Path, home: pathlib.Path) -> None:
+    """Set `core.state_dir` to `.state`: the state moves there, while every lock stays in
+    `.pivot/stages` until a run writes the stage's next lock in `.state/stages`."""
+    ok(helpers.run_pivot(root, home, "config", "set", "core.state_dir", ".state"))
+
+
 def project(
     tmp_path: pathlib.Path,
     pipeline: str = PIPELINE,
@@ -242,8 +248,13 @@ def assert_old_count_kept(root: pathlib.Path, instance: str) -> None:
     assert yaml.safe_load(count_output(root, instance).read_text()) == {"count": 1}, instance
 
 
+def json_events(stdout: str) -> list[dict[str, object]]:
+    """Each JSON line of a `--json` run's output."""
+    return [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
+
+
 def events(proc: subprocess.CompletedProcess[str]) -> list[dict[str, object]]:
-    return [json.loads(line) for line in stdout(proc).splitlines() if line.startswith("{")]
+    return json_events(stdout(proc))
 
 
 def removals(out: str) -> list[str]:
@@ -299,6 +310,10 @@ ONE_FILE_OR_ALL = LEFTOVER_PIPELINE.replace(
 )
 """`pack` takes one key's file (an instance, or a variant reading that file) or the whole
 directory (unmapped), and writes how many entries it got."""
+
+
+ONE_FILE_MAPPED = ONE_FILE_OR_ALL.replace("CALLS", "pack(pipeline.map(planned))")
+"""`p/pack` mapped over `p/plan`'s directory: one instance per key of the plan."""
 
 
 VARIANT_LOOP = (
