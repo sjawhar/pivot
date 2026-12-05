@@ -51,13 +51,19 @@ def _helper_jsonl(rows: list[dict[str, object]]) -> str:
 
 _ROWS = _helper_jsonl(_helper_rows([1.0] * 6, [2.0] * 6))
 _LIMITS = json.dumps({_SCENARIO: {"wall_pct": 10, "cpu_pct": 10}})
+_CALIBRATION = json.dumps({"samples": [{"changes": {_SCENARIO: {"wall_pct": 1, "cpu_pct": 1}}}]})
 _COMPARE_ARGV = ("base.jsonl", "head.jsonl", "--threshold-file", "threshold.json")
 _DERIVE_ARGV = ("--derive-threshold", "--calibration", "calibration.json")
 
 
 def _helper_write(tmp_path: pathlib.Path, files: Mapping[str, str | bytes]) -> None:
-    """Write valid result and threshold files under `tmp_path`, overlaid with `files`."""
-    defaults = {"base.jsonl": _ROWS, "head.jsonl": _ROWS, "threshold.json": _LIMITS}
+    """Write valid result, threshold and calibration files in `tmp_path`, overlaid with `files`."""
+    defaults = {
+        "base.jsonl": _ROWS,
+        "head.jsonl": _ROWS,
+        "threshold.json": _LIMITS,
+        "calibration.json": _CALIBRATION,
+    }
     for name, data in {**defaults, **files}.items():
         (tmp_path / name).write_bytes(data.encode() if isinstance(data, str) else data)
 
@@ -142,11 +148,10 @@ def test_head_exactly_at_its_limit_is_not_a_regression(
 ) -> None:
     # The rule is strictly above the limit, so only the strict `>` decides this case.
     limit = 25
-    base_median, head_median = 1.0, 1.25
-    base_wall = [base_median] * 6
-    head_wall = [head_median] * 6
-    assert base_median * (1 + limit / 100) == head_median, (
-        "the construction needs the head exactly at its limit"
+    base_wall = [1.0] * 6
+    head_wall = [1.25] * 6
+    assert compare.median_ratio(base_wall, head_wall) == 1 + limit / 100, (
+        "the construction needs a median per-rep ratio exactly at the limit"
     )
     assert compare.ratio_interval(base_wall, head_wall)[0] > 1, (
         "the construction needs an interval entirely above 1"
@@ -158,7 +163,7 @@ def test_head_exactly_at_its_limit_is_not_a_regression(
     exit_code = _helper_compare(tmp_path, base, head, limits=limits)
 
     out = capsys.readouterr().out
-    assert exit_code == 0, f"a head exactly at its limit is not above it:\n{out}"
+    assert exit_code == 0, f"a median per-rep ratio exactly at its limit is not above it:\n{out}"
     assert "REGRESSION" not in out, out
 
 
@@ -196,21 +201,23 @@ def test_interval_with_lower_bound_at_one_is_not_a_regression(
 @pytest.mark.parametrize(
     ("ratios", "expected_exit"),
     [
-        # Head median 5.0 against base median 3.0 (+67%); median per-rep ratio 1.01 (+1%).
-        pytest.param([5.0, 2.5, 1.01, 1.01, 1.01], 1, id="median-change-over-limit"),
-        # Head median 3.06 against base median 3.0 (+2%); median per-rep ratio 1.2 (+20%).
-        pytest.param([2.0, 1.3, 1.02, 1.2, 1.01], 0, id="median-change-under-limit"),
+        # Median per-rep ratio 1.01 (+1%), under the limit; head median 5.0 against base median
+        # 3.0 (+67%).
+        pytest.param([5.0, 2.5, 1.01, 1.01, 1.01], 0, id="ratio-under-limit"),
+        # Median per-rep ratio 1.2 (+20%), over the limit; head median 3.06 against base median
+        # 3.0 (+2%).
+        pytest.param([2.0, 1.3, 1.02, 1.2, 1.01], 1, id="ratio-over-limit"),
     ],
 )
-def test_minimum_effect_is_the_change_between_medians(
+def test_minimum_effect_is_the_median_per_rep_ratio(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture[str],
     ratios: list[float],
     expected_exit: int,
 ) -> None:
-    # The interval is taken over the per-rep ratios head[i] / base[i], but the minimum effect is
-    # the change from the base's median to the head's, the statistic threshold.json was
-    # calibrated on. Every ratio here is above 1, so only the minimum effect decides.
+    # The limit applies to the median per-rep ratio head[i] / base[i], the statistic the
+    # interval is taken over and threshold.json is calibrated on, not to the change between the
+    # two medians. Every ratio here is above 1, so only the limit decides.
     base_wall = [1.0, 2.0, 3.0, 4.0, 5.0]
     head_wall = [round(b * r, 6) for b, r in zip(base_wall, ratios, strict=True)]
     base = _helper_rows(base_wall, [2.0] * 5)
@@ -220,7 +227,7 @@ def test_minimum_effect_is_the_change_between_medians(
 
     out = capsys.readouterr().out
     assert exit_code == expected_exit, (
-        "the limit applies to the change between the medians, not to the median per-rep ratio:\n"
+        "the limit applies to the median per-rep ratio, not to the change between the medians:\n"
         + out
     )
 
@@ -438,9 +445,9 @@ def test_committed_calibration_rebuilds_the_committed_thresholds(
     calibration = _BENCHMARKS / "calibration.json"
 
     assert compare.main(["--derive-threshold", "--calibration", str(calibration)]) == 0
-    assert json.loads(capsys.readouterr().out) == json.loads(
-        (_BENCHMARKS / "threshold.json").read_text()
-    ), "threshold.json must be exactly what calibration.json derives"
+    assert capsys.readouterr().out == (_BENCHMARKS / "threshold.json").read_text(), (
+        "threshold.json must be exactly what calibration.json derives"
+    )
 
 
 def _helper_remove(path: pathlib.Path) -> None:
@@ -457,27 +464,53 @@ def _helper_cut_mid_row(path: pathlib.Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "damage", "message"),
+    ("name", "damage", "message", "argv"),
     [
-        pytest.param("head.jsonl", _helper_remove, ": no such file", id="missing-result-file"),
         pytest.param(
-            "threshold.json", _helper_remove, ": no such file", id="missing-threshold-file"
+            "head.jsonl", _helper_remove, ": no such file", _COMPARE_ARGV, id="missing-result-file"
+        ),
+        pytest.param(
+            "threshold.json",
+            _helper_remove,
+            ": no such file",
+            _COMPARE_ARGV,
+            id="missing-threshold-file",
         ),
         pytest.param(
             "head.jsonl",
             _helper_replace_with_a_directory,
             ": cannot read",
+            _COMPARE_ARGV,
             id="result-path-is-a-directory",
         ),
         pytest.param(
             "threshold.json",
             _helper_replace_with_a_directory,
             ": cannot read",
+            _COMPARE_ARGV,
             id="threshold-path-is-a-directory",
         ),
         # A writer killed mid-line leaves the last row truncated.
         pytest.param(
-            "head.jsonl", _helper_cut_mid_row, ":6: not a result row", id="truncated-result-file"
+            "head.jsonl",
+            _helper_cut_mid_row,
+            ":6: not a result row",
+            _COMPARE_ARGV,
+            id="truncated-result-file",
+        ),
+        pytest.param(
+            "calibration.json",
+            _helper_remove,
+            ": no such file",
+            _DERIVE_ARGV,
+            id="missing-calibration-file",
+        ),
+        pytest.param(
+            "calibration.json",
+            _helper_replace_with_a_directory,
+            ": cannot read",
+            _DERIVE_ARGV,
+            id="calibration-path-is-a-directory",
         ),
     ],
 )
@@ -487,11 +520,12 @@ def test_file_that_cannot_be_read_is_named_in_one_line(
     name: str,
     damage: Callable[[pathlib.Path], None],
     message: str,
+    argv: tuple[str, ...],
 ) -> None:
     _helper_write(tmp_path, {})
     damage(tmp_path / name)
 
-    exit_code = _helper_main(tmp_path, _COMPARE_ARGV)
+    exit_code = _helper_main(tmp_path, argv)
 
     err = capsys.readouterr().err
     assert exit_code == 2, f"{name} that cannot be read must exit 2, not {exit_code}: {err}"
@@ -626,7 +660,7 @@ def _helper_calibration(wall_pct: object) -> str:
             id="out-of-range-rep",
         ),
         # Python's json module reads the bare tokens NaN and Infinity as floats, and a zero base
-        # median leaves the change and the head/base ratio undefined.
+        # time leaves its per-rep ratio head/base undefined.
         pytest.param(
             {
                 "head.jsonl": _helper_jsonl(
@@ -659,13 +693,14 @@ def _helper_calibration(wall_pct: object) -> str:
             ("base.jsonl", "head.jsonl", "--derive-threshold"),
             id="timing-too-large-for-a-float-derive",
         ),
+        # Each per-rep ratio 1e10 / 1e-310 overflows to infinity.
         pytest.param(
             {
                 "base.jsonl": _helper_jsonl(_helper_rows([1e-310] * 6, [2.0] * 6)),
                 "head.jsonl": _helper_jsonl(_helper_rows([1e10] * 6, [2.0] * 6)),
             },
             ("base.jsonl", "head.jsonl", "--derive-threshold"),
-            id="change-between-medians-not-finite",
+            id="median-per-rep-ratio-not-finite",
         ),
         pytest.param(
             {
@@ -673,7 +708,7 @@ def _helper_calibration(wall_pct: object) -> str:
                 "head.jsonl": _helper_jsonl(_helper_rows([1e10] * 6, [2.0] * 6)),
             },
             _COMPARE_ARGV,
-            id="change-between-medians-not-finite-compare",
+            id="median-per-rep-ratio-not-finite-compare",
         ),
         pytest.param(
             {
@@ -682,7 +717,7 @@ def _helper_calibration(wall_pct: object) -> str:
             },
             ("--write-calibration", "calibration.json")
             + ("--sample", "1", "1", "1", "1", "base.jsonl", "head.jsonl"),
-            id="change-between-medians-not-finite-write-calibration",
+            id="median-per-rep-ratio-not-finite-write-calibration",
         ),
         pytest.param(
             {"head.jsonl": _ROWS.encode() + b"\xff\n"},
@@ -702,6 +737,7 @@ def _helper_calibration(wall_pct: object) -> str:
         # Threshold files. A NaN limit makes every comparison against it false, so the scenario
         # could never regress.
         pytest.param({"threshold.json": ""}, _COMPARE_ARGV, id="empty-threshold-file"),
+        pytest.param({"threshold.json": "[]"}, _COMPARE_ARGV, id="threshold-file-a-list"),
         pytest.param(
             {"threshold.json": json.dumps({_SCENARIO: 5})},
             _COMPARE_ARGV,
@@ -760,6 +796,11 @@ def _helper_calibration(wall_pct: object) -> str:
             id="sample-without-changes",
         ),
         pytest.param({"calibration.json": "not json"}, _DERIVE_ARGV, id="calibration-not-json"),
+        pytest.param({"calibration.json": ""}, _DERIVE_ARGV, id="calibration-file-empty"),
+        pytest.param(
+            {"calibration.json": b'{"\xff": 1}'}, _DERIVE_ARGV, id="calibration-file-not-utf8"
+        ),
+        pytest.param({"calibration.json": "[]"}, _DERIVE_ARGV, id="calibration-file-a-list"),
         pytest.param(
             {
                 "calibration.json": json.dumps(
