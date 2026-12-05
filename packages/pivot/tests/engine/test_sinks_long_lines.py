@@ -54,6 +54,16 @@ _LONG = "a" * 200_000
 _BACKSLASHES = "\\" * 200_000 + "x"
 _SPACES = " " * 200_000 + "x"
 _LONG_TEXTS = [pytest.param(_LONG, id="word"), pytest.param(_BACKSLASHES, id="backslashes")]
+# The streamed-line test takes _LONG_TEXTS alone: Rich drops the whitespace where it wraps a
+# streamed line of spaces, so that line cannot print whole.
+#
+# A failed stage's output line of spaces and a streamed line of spaces print in linear time with
+# Rich's own line-end pattern too: Rich cuts a line into pieces where it wraps it and searches for
+# the line end in one piece at a time, and no piece of these two holds a run of spaces wider than
+# the console that does not end the piece. Those cases hold the one-second bound but pass with
+# Rich's pattern; the reason case, printed with ``soft_wrap=True`` and so not cut, and
+# ``test_rich_finds_the_end_of_a_line_after_a_long_run_of_spaces_in_linear_time`` fail with it.
+_WHOLE_TEXTS = [*_LONG_TEXTS, pytest.param(_SPACES, id="spaces")]
 _SECONDS = 1.0
 # A number, a path and a URL: each is a word the default highlighter colours.
 _SHORT = "step 3 of /data/x.csv at https://example.com/y"
@@ -169,7 +179,7 @@ async def test_a_short_reason_keeps_its_text_and_colours_and_gets_no_others(
         assert expected in lines, f"{expected!r} not printed whole in dim red alone: {printed!r}"
 
 
-@pytest.mark.parametrize("message", [*_LONG_TEXTS, pytest.param(_SPACES, id="spaces")])
+@pytest.mark.parametrize("message", _WHOLE_TEXTS)
 @pytest.mark.parametrize("sink_type", _SINK_TYPES)
 async def test_a_long_reason_prints_whole_in_under_a_second(
     sink_type: _SinkType, message: str
@@ -248,7 +258,7 @@ async def test_a_long_streamed_run_of_spaces_prints_in_under_a_second(
     assert seconds < _SECONDS, f"the line took {seconds:.2f} s"
 
 
-@pytest.mark.parametrize("line", [*_LONG_TEXTS, pytest.param(_SPACES, id="spaces")])
+@pytest.mark.parametrize("line", _WHOLE_TEXTS)
 @pytest.mark.parametrize("sink_type", _SINK_TYPES)
 async def test_a_failed_stages_long_output_line_prints_whole_in_under_a_second(
     sink_type: _SinkType, line: str

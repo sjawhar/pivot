@@ -19,10 +19,11 @@ that tries a run only at its start, and finds the same matches.
 
 Rich reads both names at call time, so importing this module puts the linear forms in place for
 the console sinks and the TUI's log alike; ``display.escape_markup``, which every stage text
-passes before Pivot hands it to Rich, imports it and also escapes with ``LINEAR_TAGS``. A pattern
-is replaced only while Rich holds it under rich 14.2.0's name and it equals rich 14.2.0's pattern,
-its flags included: a Rich release that changed, renamed or dropped one keeps what it has, and
-this module still imports.
+passes before Pivot hands it to Rich, imports it, and escapes with ``LINEAR_TAGS`` once that is
+Rich's tag pattern. A pattern is replaced only while Rich holds it under rich 14.2.0's name and it
+equals rich 14.2.0's pattern, its flags included: a Rich release that changed, renamed or dropped
+one keeps what it has, ``escape_markup`` then uses that release's own escape, and this module
+still imports.
 """
 
 from __future__ import annotations

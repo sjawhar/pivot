@@ -3,8 +3,9 @@
 Rich's markup escape, its markup parse and its line wrap each search with a pattern whose time
 grows with the square of a long run of backslashes or of whitespace. ``display.escape_markup``
 escapes with ``pivot.rich_patterns.LINEAR_TAGS`` and, by importing that module, puts its linear
-forms in Rich's place. Each linear form must find exactly what Rich's pattern finds, on lines built
-from the pieces that decide a match, and a run of 200,000 characters must take under a second.
+forms in Rich's place; with a Rich whose tag pattern is not rich 14.2.0's, it escapes with Rich's
+own escape. Each linear form must find exactly what Rich's pattern finds, on lines built from the
+pieces that decide a match, and a run of 200,000 characters must take under a second.
 """
 
 from __future__ import annotations
@@ -162,6 +163,33 @@ def test_the_first_escape_puts_the_linear_forms_in_rich() -> None:
     )
     expected = [rich_patterns.LINEAR_TAGS.pattern, rich_patterns.LINEAR_TRAILING_WHITESPACE.pattern]
     assert result.stdout.splitlines() == expected, f"Rich searches with: {result.stdout!r}"
+
+
+# =============================================================================
+# A Rich with another tag pattern escapes with its own escape
+# =============================================================================
+
+
+def test_a_rich_with_another_tag_pattern_escapes_with_its_own_escape() -> None:
+    """A Rich release whose tag pattern is not rich 14.2.0's escapes with Rich's own escape.
+
+    Before Pivot is imported, the probe gives Rich a tag pattern that also reads capital letters
+    and an escape that marks its text; Rich keeps that pattern, and the escape is the marked text.
+    """
+    pattern = r"((\\*)\[([A-Za-z#/@][^[]*?)])"
+    probe = (
+        "import re, rich.markup; "
+        f"rich.markup.RE_TAGS = re.compile({pattern!r}, re.VERBOSE); "
+        "rich.markup.escape = lambda text: 'rich:' + text; "
+        "from pivot import display; "
+        "print(display.escape_markup('a[b]')); print(rich.markup.RE_TAGS.pattern)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.splitlines() == ["rich:a[b]", pattern], (
+        f"the escape, then Rich's tag pattern: {result.stdout!r}"
+    )
 
 
 # =============================================================================
