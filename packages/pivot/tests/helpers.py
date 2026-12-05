@@ -486,48 +486,70 @@ def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
     return {event["stage"]: event for event in events if event["type"] == "stage_complete"}
 
 
-def cli_env(home: pathlib.Path, **extra: str) -> dict[str, str]:
+def cli_env(home: pathlib.Path, **extra: str | None) -> dict[str, str]:
     """The environment an installed-CLI test starts a command in.
 
     This process's environment without any ``PIVOT*`` variable (a developer's
-    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command) and
-    without ``VIRTUAL_ENV``, with ``HOME`` set to ``home`` so the developer's global config
-    does not apply, then ``extra``.
+    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command), without
+    ``VIRTUAL_ENV``, and with ``HOME`` set to ``home`` so the developer's global config does not
+    apply; ``AWS_PROFILE`` and ``AWS_DEFAULT_PROFILE`` are dropped too, so their AWS profile does
+    not apply either. Then ``extra``: a string value sets its variable, and ``None`` removes it (a
+    variable already absent stays absent).
     """
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("PIVOT") and key != "VIRTUAL_ENV"
+        if not key.startswith("PIVOT")
+        and key not in ("VIRTUAL_ENV", "AWS_PROFILE", "AWS_DEFAULT_PROFILE")
     }
     env["HOME"] = str(home)
-    env.update(extra)
+    for key, value in extra.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
     return env
 
 
 def run_cli(
-    cwd: pathlib.Path, home: pathlib.Path, *argv: str, extra_env: Mapping[str, str] | None = None
+    cwd: pathlib.Path,
+    home: pathlib.Path,
+    *argv: str,
+    extra_env: Mapping[str, str | None] | None = None,
+    stdin: int | None = None,
+    timeout: float = 300,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``argv`` (``pivot`` or a setup command such as ``git``) in ``cli_env(home)``.
 
-    Output is captured as text, with undecodable bytes replaced; the exit code is not checked.
+    ``extra_env`` goes to ``cli_env``: a string value sets its variable, ``None`` removes it.
+    ``stdin`` is the command's standard input (``None`` inherits this process's, or pass
+    ``subprocess.DEVNULL``); a command still running after ``timeout`` seconds is killed and
+    ``subprocess.TimeoutExpired`` raised. Output is captured as text, with undecodable bytes
+    replaced; the exit code is not checked.
     """
     return subprocess.run(
         argv,
         cwd=cwd,
         env=cli_env(home, **(extra_env or {})),
+        stdin=stdin,
         capture_output=True,
         text=True,
         errors="replace",
-        timeout=300,
+        timeout=timeout,
         check=False,
     )
 
 
 def run_pivot(
-    cwd: pathlib.Path, home: pathlib.Path, *args: str, extra_env: Mapping[str, str] | None = None
+    cwd: pathlib.Path,
+    home: pathlib.Path,
+    *args: str,
+    extra_env: Mapping[str, str | None] | None = None,
+    stdin: int | None = None,
+    timeout: float = 300,
 ) -> subprocess.CompletedProcess[str]:
     """Run the installed ``pivot`` with ``args`` in ``cwd``, as ``run_cli`` runs a command."""
-    return run_cli(cwd, home, PIVOT, *args, extra_env=extra_env)
+    return run_cli(cwd, home, PIVOT, *args, extra_env=extra_env, stdin=stdin, timeout=timeout)
 
 
 @contextlib.contextmanager
