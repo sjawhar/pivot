@@ -173,7 +173,7 @@ def test_a_rich_with_another_tag_pattern_escapes_with_its_own_escape() -> None:
 
     Before Pivot is imported, the probe gives Rich a tag pattern that also reads capital letters
     and an escape that marks its text; Rich keeps that pattern, and a text with an ESC before a
-    tag comes back marked, its ESC written as ``\x1b``: controls are still escaped first.
+    tag comes back marked, its ESC written as ``\x1b``: controls are still escaped.
     """
     pattern = r"((\\*)\[([A-Za-z#/@][^[]*?)])"
     text = "a\x1b[b]"
