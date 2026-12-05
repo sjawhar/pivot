@@ -204,6 +204,9 @@ def _setup_logging(verbose: bool, quiet: bool) -> None:
     handler = _StderrHandler()
     handler.setFormatter(_SafeFormatter("%(message)s"))
     logging.basicConfig(level=level, handlers=[handler], force=True)
+    # watchfiles logs every batch of changes it sees, so a log of the session's own output kept
+    # inside the watched project would log its own writes without end
+    logging.getLogger("watchfiles").setLevel(logging.WARNING)
 
 
 @click.group(cls=PivotGroup)
