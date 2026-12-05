@@ -463,6 +463,28 @@ def test_add_remote_keeps_the_comments_of_a_file_that_starts_with_a_byte_order_m
     assert config_path.read_text(encoding="utf-8-sig") == expected
 
 
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param("  # keep me\n", id="no-mark"),
+        pytest.param("\ufeff  # keep me\n", id="byte-order-mark"),
+    ],
+)
+def test_add_remote_keeps_the_indent_of_the_first_comment(
+    config_project: Path, before: str
+) -> None:
+    """Only a byte order mark is taken off the first line of a file of only comments: the first
+    comment keeps its indent."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(before, encoding="utf-8")
+
+    remote_config.add_remote("origin", "s3://b/p")
+
+    assert (
+        config_path.read_text(encoding="utf-8-sig") == "  # keep me\nremotes:\n  origin: s3://b/p\n"
+    )
+
+
 def test_remove_remote_held_by_the_global_file_names_it_and_changes_no_file(
     config_project: Path,
 ) -> None:
