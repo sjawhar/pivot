@@ -1891,15 +1891,18 @@ def test_redaction_matches_the_0_12_8_pattern(row: _Row, prefix: str, suffix: st
     assert display.redact_url_credentials(text) == _OLD_URL_USER_INFO.sub(r"\1***@", text)
 
 
-# Beside the long rows, runs that mix letters with digits or "+": a lookbehind that checked
-# letters only would still try a scheme at each letter of such a run, in time quadratic in the
-# run's length
+# Beside the long rows, runs that mix letters with digits, "+", "." and "-": a lookbehind that
+# left any of them out would still try a scheme at each letter of such a run, in time quadratic
+# in the run's length
 @pytest.mark.parametrize(
     "row",
     [
         *_LONG_ROWS,
         pytest.param(_Row("a1" * 100_000, "a1" * 100_000, ()), id="mixed-letter-digit-run"),
         pytest.param(_Row("a+" * 100_000, "a+" * 100_000, ()), id="mixed-letter-plus-run"),
+        pytest.param(
+            _Row("a1a+a.a-" * 25_000, "a1a+a.a-" * 25_000, ()), id="mixed-scheme-character-run"
+        ),
     ],
 )
 def test_redaction_time_is_linear(row: _Row) -> None:
