@@ -25,8 +25,10 @@ from __future__ import annotations
 import abc
 import collections
 import contextlib
+import dataclasses
 import fractions
 import io
+import logging
 import math
 import os
 import pickle
@@ -35,7 +37,7 @@ import sys
 import types
 import weakref
 from multiprocessing import reduction
-from typing import TYPE_CHECKING, Any, ClassVar, cast, override
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast, override
 
 import cloudpickle
 import pandas as pd
@@ -1202,16 +1204,17 @@ def get_value():
 
 def _helper_fresh_namespaces(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give the test an empty registry of the namespaces that functions sent by value load into,
-    and no coordinator records until it sets some (``loaded_source.set_coordinator``), all
     restored when it ends."""
-    monkeypatch.setattr(executor_core, "_MODULE_NAMESPACES", {}, raising=False)
-    monkeypatch.setattr(executor_core, "_NAMESPACE_VERSIONS", {}, raising=False)
-    monkeypatch.setattr(loaded_source, "_coordinator", None)
+    monkeypatch.setattr(executor_core, "_MODULE_NAMESPACES", {})
 
 
-def _helper_send(function: Callable[..., object], records: dict[str, str]) -> Any:
+def _helper_send(
+    monkeypatch: pytest.MonkeyPatch, function: Callable[..., object], records: dict[str, str]
+) -> Any:
     """``function`` sent through ``ForkingPickler`` by a worker that started with the
-    coordinator's ``records``, and loaded in this process, as a pool's child loads it."""
+    coordinator's ``records``, and loaded in this process, as a pool's child loads it. The records
+    are restored when the test ends."""
+    monkeypatch.setattr(loaded_source, "_coordinator", None)
     loaded_source.set_coordinator(records)
     return pickle.loads(reduction.ForkingPickler.dumps(function))
 
@@ -1226,10 +1229,10 @@ def test_two_versions_of_a_module_load_into_two_namespaces(
     _helper_fresh_namespaces(monkeypatch)
     _helper_install_override(monkeypatch)
     f1 = _helper_held_copies(monkeypatch, _VERSION_1, "wp_versioned")["f1"]
-    f1_loaded = _helper_send(f1, {"wp_versioned": "v1"})
+    f1_loaded = _helper_send(monkeypatch, f1, {"wp_versioned": "v1"})
     f2 = _helper_held_copies(monkeypatch, _VERSION_2, "wp_versioned")["f2"]
-    f2_loaded = _helper_send(f2, {"wp_versioned": "v2"})
-    f1_again = _helper_send(f1, {"wp_versioned": "v1"})
+    f2_loaded = _helper_send(monkeypatch, f2, {"wp_versioned": "v2"})
+    f1_again = _helper_send(monkeypatch, f1, {"wp_versioned": "v1"})
 
     assert f1_loaded() == "v1", "the first version's function should run"
     assert f2_loaded.__globals__ is not f1_loaded.__globals__, "two versions should not share"
@@ -1249,9 +1252,9 @@ def test_functions_sent_apart_with_one_version_share_its_globals(
     copies = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
     records = {"wp_versioned": "v1"}
 
-    set_value = _helper_send(copies["set_value"], records)
+    set_value = _helper_send(monkeypatch, copies["set_value"], records)
     set_value(7)
-    get_value = _helper_send(copies["get_value"], records)
+    get_value = _helper_send(monkeypatch, copies["get_value"], records)
 
     assert get_value.__globals__ is set_value.__globals__, "both should load into one namespace"
     assert get_value() == 7, "the second should read the global the first set"
@@ -1273,8 +1276,8 @@ def test_a_function_whose_module_the_sender_has_no_record_of_loads_into_a_new_na
     _helper_install_override(monkeypatch)
     get_value = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")["get_value"]
 
-    first = _helper_send(get_value, records)
-    second = _helper_send(get_value, records)
+    first = _helper_send(monkeypatch, get_value, records)
+    second = _helper_send(monkeypatch, get_value, records)
 
     assert first.__globals__ is not second.__globals__, "each load should get its own namespace"
 
@@ -1288,7 +1291,7 @@ def test_a_function_goes_on_with_the_version_it_loaded_with(
     _helper_fresh_namespaces(monkeypatch)
     _helper_install_override(monkeypatch)
     get_value = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")["get_value"]
-    loaded = _helper_send(get_value, {"wp_versioned": "v1"})
+    loaded = _helper_send(monkeypatch, get_value, {"wp_versioned": "v1"})
     monkeypatch.setattr(loaded_source, "_coordinator", None)
 
     again = pickle.loads(reduction.ForkingPickler.dumps(loaded))
@@ -1455,6 +1458,33 @@ def test_the_types_only_cloudpickle_pickles_are_those_of_the_samples() -> None:
     kinds = {kind for kind, _, _ in _ONLY_CLOUDPICKLE_PICKLES}
 
     assert kinds == executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES
+
+
+def test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles() -> (
+    None
+):
+    """The override's list is cloudpickle's own dispatch table less the keys whose objects plain
+    ``ForkingPickler`` pickles (the comment above the samples), so a cloudpickle release that adds
+    a type to its table, or drops one of the list, fails here."""
+    forking_pickler_pickles = {
+        logging.Logger,
+        logging.RootLogger,
+        TypeVar,
+        dataclasses._FIELD_BASE,  # pyright: ignore[reportAttributeAccessIssue] - typeshed declares no private sentinel type
+        abc.abstractmethod,
+        type(dict[str, int]().keys()),
+        type(dict[str, int]().values()),
+        type(dict[str, int]().items()),
+        types.MethodType,
+    }
+    table = set(cloudpickle.Pickler._dispatch_table)
+
+    assert table - executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES == forking_pickler_pickles, (
+        "each type of the table the list leaves out should be one ForkingPickler pickles"
+    )
+    assert executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES.issubset(table), (
+        "each listed type should be one of the table's"
+    )
 
 
 @pytest.mark.parametrize(

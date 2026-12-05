@@ -419,11 +419,6 @@ def coordinator_record(module_name: str) -> str | None:
     return None if _coordinator is None else _coordinator[1].get(module_name)
 
 
-def coordinator_records(module_name: str) -> bool:
-    """Whether this worker started with a coordinator record for `module_name`."""
-    return coordinator_record(module_name) is not None
-
-
 def getsource(obj: Callable[..., Any] | types.CodeType) -> str:
     """`inspect.getsource(obj)`, read from the text `obj`'s file had when it was loaded.
 

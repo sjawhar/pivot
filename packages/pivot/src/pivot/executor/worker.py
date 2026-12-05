@@ -585,7 +585,7 @@ def _untrusted_modules(
         stage_func = inspect.unwrap(stage_info["func"])
         stage_file = inspect.getsourcefile(stage_func)
         if (
-            loaded_source.coordinator_records(stage_func.__module__)
+            loaded_source.coordinator_record(stage_func.__module__) is not None
             or isinstance(stage_file, str)
             and pathlib.Path(stage_file).resolve().is_relative_to(project_root)
         ):

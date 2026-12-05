@@ -74,34 +74,36 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 - `core._init_worker` sets the worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
   stage's `concurrent.futures` and `multiprocessing` pools pickle: a class or a function outside
-  module `builtins` that `core._sent_by_value` accepts goes as a pickle `core.Pickler` makes of
-  it with the job reducers, which holds it by value, and a failure to make that pickle raises
-  `PicklingError` naming it. The override leaves every builtin type to `ForkingPickler`, though
+  module `builtins` that `core._sent_by_value` accepts goes as a pickle `core._JobPickler` makes
+  of it, which holds it by value, and a failure to make that pickle raises `PicklingError` naming
+  it. The override leaves every builtin type to `ForkingPickler`, though
   `_sent_by_value` accepts some that cloudpickle sends by name (`NoneType`). In a worker no
   module is registered by value, so what goes by value is code no module holds by its qualified
   name, such as the copies the coordinator sent by value (among them the functions and classes of
   the root's modules whose dotted names map to their files, `discovery._track_root_modules`) and
   the lambdas and nested functions a stage makes. A function or a class of a module the worker
   imported by name (a `src` layout's, one a stage body imports) is that module's own, so it goes
-  by name, as before, and the pool's child imports it from its file. A pool's child unpickles a
+  by name, and the pool's child imports it from its file. A pool's child unpickles a
   copy through `core._load_by_value`, which installs the override there too, so a pool the child
   starts sends its copies by value as well.
   - Each process keeps one namespace per module version (`core._MODULE_NAMESPACES`, process state
     by nature, as `sys.modules` is), and a function sent by value whose module has a version loads
-    into it, adding only the globals it lacks (`core._set_function_state`), so a pool's
-    initializer and per-child state in module globals work as in a plain `multiprocessing`
-    program. The version is the one the function's namespace was made for
-    (`core._NAMESPACE_VERSIONS`, by `id`), so a child sends on the version it got, else the
-    worker's coordinator record of the module (`loaded_source.coordinator_record`); with
-    neither, cloudpickle's own reduce gives each load a new namespace. Class attributes stay a
-    snapshot: each load sets the sender's again, so a class attribute a task changes in a child
-    is reset by the next load.
+    into it (`core._make_function_in_namespace`), adding only the globals it lacks
+    (`core._set_function_state`), so a pool's initializer and per-child state in module globals
+    work as in a plain `multiprocessing` program. The version is the one whose namespace in
+    `core._MODULE_NAMESPACES` the function reads, found by identity, so a child sends on the
+    version it got, else the worker's coordinator record of the module
+    (`loaded_source.coordinator_record`); with neither, cloudpickle's own reduce gives each load a
+    new namespace. Class attributes stay a snapshot: each load sets the sender's again, so a class
+    attribute a task changes in a child is reset by the next load.
   - The override also sends with that pickler each object whose exact type is in
     `core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of cloudpickle's own dispatch table that
     plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). Under loky's
     start method a stage's default-context `Queue`, `SimpleQueue` and `Process` pickled with
     loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`. A `typing.TypeVar`
     that no module holds by its name, such as a worker's copy, still fails to pickle.
+    `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`
+    fails on a cloudpickle release that adds a type to that table.
   - The namespaces read cloudpickle internals: the reduce value its private
     `Pickler._dynamic_function_reduce` gives a function (`core._FunctionReduce`), which
     `core._JobPickler` overrides and refuses with a `PicklingError` in any other form, and its

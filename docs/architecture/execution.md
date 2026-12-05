@@ -113,15 +113,19 @@ event, so logs cannot cross run boundaries. A manager that cannot be reached whe
 - **Clean state** - Each worker starts fresh without inherited state
 - **Stage pools** - Inside a worker the default start method is `spawn` (`core._init_worker`),
   so a stage's default-context pool starts fresh interpreters, and the children of its `spawn`
-  and `forkserver` pools start
+  and `forkserver` pools start: a loky worker starts with `loky` as its default, which such a
+  child, never having imported loky, cannot set
 - **Stage code by value** - A stage's pool sends by value the code the worker got by value
   (`core._forking_reducer_override`), and its children run that copy; code of a module the
-  worker imported goes by name, as before
-- **One namespace per module version** - Each child keeps one namespace per version of a module's
-  code (`core._module_namespace`), so a pool's initializer and per-child state in module globals
-  work as in a plain `multiprocessing` program
-- **Class attributes are a snapshot** - A class sent by value gets the sender's class attributes
-  again with each load, so a class attribute a task changes in a child is reset by the next load
+  worker imported goes by name, and the child imports it from its file
+
+### Module globals in a stage's pool
+
+Each process keeps one namespace per version of a module's code, and a function sent by value
+loads into its version's namespace (`core._make_function_in_namespace`), so a pool's initializer
+and per-child state in module globals work as in a plain `multiprocessing` program. A class sent
+by value gets the sender's class attributes again with each load, so a class attribute a task
+changes in a child is reset by the next load.
 
 ### Pool Size
 
