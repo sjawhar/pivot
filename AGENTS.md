@@ -107,6 +107,7 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
   says, with a row in that README's table; list each job with its sample in `_CALIBRATION_JOBS` of
   `benchmarks/test_verdict_table.py`, in the order of `calibration.json`; and delete the fixtures, and their rows in
   that README's table, of the samples a new `calibration.json` drops, except the jobs that
-  `benchmarks/test_verdict_table.py` names itself (rows 1 to 3 and 5 to 7, as that README says).
+  `benchmarks/test_verdict_table.py` reads by their job ids, which that README names; a kept job's row then shows `—`
+  as its sample.
 - Never pin `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS` or `MKL_NUM_THREADS` for a measurement: the benchmark runs
   pivot with a user's environment.

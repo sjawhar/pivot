@@ -34,10 +34,10 @@ _COLD_CPU = f"{_COLD} cpu_s"
 _RUN = 40398791765
 _ATTEMPT_1_JOB = 121839456956
 _ATTEMPT_2_JOB = 121873437875
-# The fixture that rows 5 to 7 scale: of the multi A/A samples, the one whose median per-rep
-# ratio of multi/pipeline/cold cpu_s is nearest to 1 (sample 3 of calibration.json, +0.075%), so a
-# scaled head moves that ratio by about the scale. The tests read it whether or not
-# calibration.json still holds that sample.
+# The fixture that rows 5 to 7 scale: the multi job of run 39422515292 attempt 3, which was, of the
+# multi A/A samples in calibration.json when it was chosen, the one whose median per-rep ratio of
+# multi/pipeline/cold cpu_s is nearest to 1 (+0.075%, sample 3), so a scaled head moves that ratio
+# by about the scale. The tests read it by its job id, whatever calibration.json holds.
 _SCALED_JOB = 118715583214
 # The cpu_pct of multi/pipeline/cold in `git show e1d6d49:benchmarks/threshold.json`.
 _E1D6D49_COLD_CPU_PCT = 2
