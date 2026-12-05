@@ -1,4 +1,4 @@
-"""The console sinks print a stage's or a user's text whole, in time linear in its length.
+"""The console sinks print a stage's or a user's text in time linear in its length.
 
 Rich's default highlighter takes time in the square of a run of word characters, so one long word
 in a failed stage's reason or in its output took minutes to print: that text prints with no
@@ -7,6 +7,12 @@ backslashes, and its line wrap in the square of a run of whitespace that does no
 ``display.escape_markup``, which every such text passes before it prints, escapes in linear time
 and puts linear forms of Rich's two patterns in their place. Every line keeps the colours its
 markup sets, and Pivot's own lines keep the highlighter.
+
+These tests print each text whole but in two cases. Rich drops the whitespace that runs past the
+console's width where it wraps a line, so a streamed line of 200,000 spaces before a letter cannot
+print whole. And a line that ends with a run of backslashes prints as at 0.12.8: the closing tag
+after a failed stage's output line halves a run of two backslashes, and after a run of three
+prints one backslash and then itself.
 
 Each test runs on both console sinks, on a console 80 columns wide with Rich's colours and its
 default highlighter on, as the CLI makes it (``cli/_run_common.py``).
@@ -143,7 +149,7 @@ def _helper_plain(printed: str) -> str:
 
 
 # =============================================================================
-# A stage's or a user's text: whole, in under a second, in Pivot's colours alone
+# A stage's or a user's text: in under a second, in Pivot's colours alone
 # =============================================================================
 
 
@@ -223,7 +229,26 @@ async def test_a_long_streamed_line_prints_whole_in_under_a_second(
     assert seconds < _SECONDS, f"the line took {seconds:.2f} s"
 
 
-@pytest.mark.parametrize("line", _LONG_TEXTS)
+@pytest.mark.parametrize(
+    "is_stderr", [pytest.param(False, id="stdout"), pytest.param(True, id="stderr")]
+)
+@pytest.mark.parametrize("sink_type", _SINK_TYPES)
+async def test_a_long_streamed_run_of_spaces_prints_in_under_a_second(
+    sink_type: _SinkType, is_stderr: bool
+) -> None:
+    """Rich wraps the line at its spaces and drops the whitespace where it wraps the line, so the
+    line cannot print whole: its stage prints, then its last character, in under a second."""
+    printed, seconds = await _helper_print(
+        sink_type, _helper_streamed(_SPACES, is_stderr=is_stderr), show_output=True
+    )
+
+    plain = _helper_plain(printed)
+    assert plain.startswith(f"[{_STAGE}]"), f"the line starts with its stage: {plain[:100]!r}"
+    assert plain.endswith("x"), f"the line ends with its last character: {plain[-100:]!r}"
+    assert seconds < _SECONDS, f"the line took {seconds:.2f} s"
+
+
+@pytest.mark.parametrize("line", [*_LONG_TEXTS, pytest.param(_SPACES, id="spaces")])
 @pytest.mark.parametrize("sink_type", _SINK_TYPES)
 async def test_a_failed_stages_long_output_line_prints_whole_in_under_a_second(
     sink_type: _SinkType, line: str
@@ -365,3 +390,28 @@ async def test_a_stage_line_keeps_pivots_colours_and_gets_no_others(
     lines = printed.split("\n")
     for line in expected:
         assert line in lines, f"{line!r} not printed in Pivot's colours alone: {printed!r}"
+
+
+# =============================================================================
+# A line that ends with a run of backslashes: the text 0.12.8 printed
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        # 0.12.8's text, printed with Rich's own escape: the closing tag after the line halves a
+        # trailing run of 2 backslashes, and after a run of 3 prints one backslash and the tag
+        pytest.param("x\\", "x\\", id="one-backslash"),
+        pytest.param("x\\\\", "x\\", id="two-backslashes"),
+        pytest.param("x\\\\\\", "x\\[/dim]", id="three-backslashes"),
+    ],
+)
+@pytest.mark.parametrize("sink_type", _SINK_TYPES)
+async def test_a_failed_stages_output_line_that_ends_with_backslashes_prints_as_in_0_12_8(
+    sink_type: _SinkType, line: str, expected: str
+) -> None:
+    printed, _ = await _helper_print(sink_type, _helper_failed(_helper_reason("boom"), line))
+
+    shown = [_helper_plain(row) for row in printed.split("\n")]
+    assert f"{_INDENT}{expected}" in shown, f"{expected!r} not printed as in 0.12.8: {printed!r}"

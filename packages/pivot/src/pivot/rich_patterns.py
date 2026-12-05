@@ -19,8 +19,10 @@ that tries a run only at its start, and finds the same matches.
 
 Rich reads both names at call time, so importing this module puts the linear forms in place for
 the console sinks and the TUI's log alike; ``display.escape_markup``, which every stage text
-passes before Pivot hands it to Rich, imports it. A pattern is replaced only while it is rich
-14.2.0's: a Rich release that changed one keeps its own.
+passes before Pivot hands it to Rich, imports it and also escapes with ``LINEAR_TAGS``. A pattern
+is replaced only while Rich holds it under rich 14.2.0's name and it equals rich 14.2.0's pattern,
+its flags included: a Rich release that changed, renamed or dropped one keeps what it has, and
+this module still imports.
 """
 
 from __future__ import annotations
@@ -30,21 +32,16 @@ import re
 import rich.markup
 import rich.text
 
-# rich 14.2.0's patterns, and the flags its source compiles them with
-RICH_TAGS = r"((\\*)\[([a-z#/@][^[]*?)])"
-RICH_TAGS_FLAGS = re.compile(RICH_TAGS, re.VERBOSE).flags
-RICH_TRAILING_WHITESPACE = r"\s+$"
-RICH_TRAILING_WHITESPACE_FLAGS = re.compile(RICH_TRAILING_WHITESPACE).flags
+# rich 14.2.0's patterns, compiled as its source compiles them: a compiled pattern equals one of
+# these exactly when its text and its flags are the same
+RICH_TAGS = re.compile(r"((\\*)\[([a-z#/@][^[]*?)])", re.VERBOSE)
+RICH_TRAILING_WHITESPACE = re.compile(r"\s+$")
 
 LINEAR_TAGS = re.compile(r"((?<!\\)(\\*)\[([a-z#/@][^[]*?)])", re.VERBOSE)
 LINEAR_TRAILING_WHITESPACE = re.compile(r"(?<!\s)\s+$")
 
-if rich.markup.RE_TAGS.pattern == RICH_TAGS and rich.markup.RE_TAGS.flags == RICH_TAGS_FLAGS:
+if getattr(rich.markup, "RE_TAGS", None) == RICH_TAGS:
     rich.markup.RE_TAGS = LINEAR_TAGS
 
-_rich_whitespace = rich.text._re_whitespace  # pyright: ignore[reportPrivateUsage] - Rich has no public name for its line-end pattern
-if (
-    _rich_whitespace.pattern == RICH_TRAILING_WHITESPACE
-    and _rich_whitespace.flags == RICH_TRAILING_WHITESPACE_FLAGS
-):
+if getattr(rich.text, "_re_whitespace", None) == RICH_TRAILING_WHITESPACE:
     rich.text._re_whitespace = LINEAR_TRAILING_WHITESPACE  # pyright: ignore[reportPrivateUsage] - Rich has no public name for its line-end pattern
