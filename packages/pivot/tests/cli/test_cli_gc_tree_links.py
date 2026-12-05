@@ -1,10 +1,11 @@
 """`pivot gc` over whole-directory cache trees published symlink first, each member a hard link
 of its cache object or a private copy (pivot 0.12.8's form, and the fallback).
 
-These tests require that a tree member's link keeps no object; that each inode's bytes count
-once; that an object whose change time or link count moved between the plan and the removal
-stays; and that a workspace symlink to a tree keeps the tree, its listing and each member object
-the listing names, or refuses the collection when it cannot read that listing.
+These tests require that a link held by a tree the collection would remove keeps no object (a
+tree it keeps counts as outside); that each inode's bytes count once; that an object whose
+change time or link count moved between the plan and the removal stays; and that a workspace
+symlink to a tree keeps the tree, its listing and each member object the listing names, or
+refuses the collection when it cannot read that listing.
 
 Every cache is built as production builds it (``gc_project.publish_tree`` saves a directory
 symlink first, ``gc_project.publish`` copies one file object in), and every collection runs
@@ -67,15 +68,6 @@ def _helper_inode_bytes(space: gc_project.Workspace) -> int:
     return sum(sizes.values())
 
 
-def _helper_link_tree(space: gc_project.Workspace, hashed: listing.HashedDirectory) -> pathlib.Path:
-    """Link the output ``data/demo/out`` to the tree of ``hashed``, as a whole-directory symlink
-    checkout does, and return the link."""
-    out = space["root"] / "data" / "demo" / "out"
-    out.parent.mkdir(parents=True)
-    out.symlink_to(cache.tree_path(space["object_root"], hashed["record"]["hash"]).resolve())
-    return out
-
-
 def _helper_rewrite(path: pathlib.Path, data: bytes) -> None:
     """Put ``data`` in the read-only cache object ``path`` in place, and give it its mode back."""
     mode = stat.S_IMODE(os.lstat(path).st_mode)
@@ -85,7 +77,7 @@ def _helper_rewrite(path: pathlib.Path, data: bytes) -> None:
 
 
 # =============================================================================
-# A tree member's link keeps no object
+# A link held by a tree the collection would remove keeps no object
 # =============================================================================
 
 
@@ -526,7 +518,7 @@ def test_g7_a_tree_only_a_workspace_symlink_names_keeps_its_member_objects(
     tree = gc_project.publish_tree(workspace, "linked-output")
     form(cache.tree_path(workspace["object_root"], tree["record"]["hash"]), tree)
     gc_project.publish(workspace, "unnamed")
-    out = _helper_link_tree(workspace, tree)
+    out = gc_project.link_tree(workspace, tree)
 
     document = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
 
@@ -546,7 +538,7 @@ def test_g8_a_linked_tree_whose_listing_is_gone_refuses_the_collection(
     how to bring the listing back, and removes nothing."""
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
-    out = _helper_link_tree(workspace, tree)
+    out = gc_project.link_tree(workspace, tree)
     cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]).unlink()
     before = (gc_project.keys(workspace), gc_project.trees(workspace))
 
@@ -568,7 +560,7 @@ def test_pg16_a_linked_tree_whose_listing_cannot_be_read_refuses_the_collection(
     the error and asking for access back, and removes nothing."""
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
-    _helper_link_tree(workspace, tree)
+    gc_project.link_tree(workspace, tree)
     cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]).chmod(0o000)
     before = (gc_project.keys(workspace), gc_project.trees(workspace))
 
@@ -616,7 +608,7 @@ def test_pg17_a_linked_tree_whose_listing_is_corrupt_refuses_the_collection(
     bring the listing back, and removes nothing."""
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
-    _helper_link_tree(workspace, tree)
+    gc_project.link_tree(workspace, tree)
     _helper_rewrite(
         cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]), corrupt(tree)
     )
@@ -637,7 +629,7 @@ def test_pg18_an_empty_linked_tree_keeps_its_listing(
     listing stay, with no member to keep."""
     tree = gc_project.publish_tree(workspace, "empty-output", {})
     gc_project.publish(workspace, "unnamed")
-    _helper_link_tree(workspace, tree)
+    gc_project.link_tree(workspace, tree)
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
@@ -654,7 +646,7 @@ def test_pg19_a_linked_tree_reads_a_committed_listing_when_the_cache_lost_it(
     it: the collection reads the members from that file and keeps each member object."""
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
-    _helper_link_tree(workspace, tree)
+    gc_project.link_tree(workspace, tree)
     listing.write(
         listing.output_listing_path(
             workspace["stages_dir"], types.ArtifactIdentity(gc_project.STAGE, None)

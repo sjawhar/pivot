@@ -19,9 +19,10 @@ and ``pull`` link objects), and refuses to collect an external cache that record
 Two rules cover the window between publishing an object and writing the record that names it
 (``storage/AGENTS.md``): every object whose ``st_ctime`` is inside the grace period is kept,
 and so is every object some directory entry outside the cache still hardlinks. A member of a
-whole-directory tree is a hard link of its object where it can be (``cache._place_tree_member``),
-and the member of a tree this collection lists is no such entry: the plan subtracts its link
-from the object's link count (``build_plan``).
+whole-directory tree is a hard link of its object where it can be (``cache._place_tree_member``).
+The link a member of a tree this collection would remove holds is no such entry: the plan
+subtracts it from the object's link count. The link a member of a tree it keeps holds counts as
+one outside the cache (``build_plan``).
 """
 
 from __future__ import annotations
@@ -60,7 +61,8 @@ logger = logging.getLogger(__name__)
 # two-character prefix directories only).
 # Whole-directory trees a symlink checkout links to, one per directory hash
 # (``cache.tree_path``), under each cache root. A tree's members are hard links of their objects
-# where they can be (copies where they cannot), so a tree member's link keeps no object. A tree is
+# where they can be (copies where they cannot): a link held by a tree the collection would remove
+# keeps no object, and one held by a tree it keeps counts as outside (``build_plan``). A tree is
 # collected on its own; the record that names the directory keeps the tree, the listing object and
 # each member object.
 TREES_DIR = "trees"
@@ -1758,7 +1760,6 @@ class _Pending(NamedTuple):
     only the hardlink rule can keep it, once every tree's links to it are counted."""
 
     path: pathlib.Path
-    key: str
     stats: os.stat_result
     prefix: tuple[int, int]
 
@@ -1791,13 +1792,13 @@ def build_plan(
     (``_plan_prefix``). Each tree is then decided by its records and grace before it is walked
     once (``_tree_size``); only a tree the plan would remove adds its members' links to each
     object's count, so a tree kept by the grace alone keeps its member objects too. Each
-    waiting object is then decided with those links taken from its link count
-    (``_keep_reason``): what is left is its own name and the names outside every tree the plan
-    would remove. A tree kept here, or under another root of the store (which this collection
-    does not list), counts as outside. That order is safe while commits run beside the plan: a
-    link added to an object after its stat moves the object's change time and link count, which
-    ``execute_plan`` checks, and a link removed after its stat only makes the subtraction
-    smaller, which keeps more.
+    waiting object is then decided by the hardlink rule alone (``_hardlink_reason``), with
+    those links taken from its link count: what is left is its own name and the names outside
+    every tree the plan would remove. A tree kept here, or under another root of the store
+    (which this collection does not list), counts as outside. That order is safe while commits
+    run beside the plan: a link added to an object after its stat moves the object's change
+    time and link count, which ``execute_plan`` checks, and a link removed after its stat only
+    makes the subtraction smaller, which keeps more.
 
     Each inode's bytes count once, in ``scanned`` and in ``Doomed.bytes``, and so in what a dry
     run and a real run remove: an object counts its own size, and a tree counts each member that
@@ -1852,14 +1853,8 @@ def build_plan(
                 os.close(prefix_fd)
     for waiting in pending:
         tree_links = inodes.tree_links[(waiting.stats.st_dev, waiting.stats.st_ino)]
-        reason = _keep_reason(
-            waiting.key,
-            waiting.stats,
-            roots,
-            is_dir=False,
-            cutoff=cutoff,
-            remove_linked=remove_linked,
-            tree_links=tree_links,
+        reason = _hardlink_reason(
+            waiting.stats, is_dir=False, tree_links=tree_links, remove_linked=remove_linked
         )
         _decide(
             plan,
@@ -1914,15 +1909,7 @@ def _plan_prefix(
         reason = (
             "locks"
             if roots["outward_dirs"]
-            else _keep_reason(
-                key,
-                stats,
-                roots,
-                is_dir=is_dir,
-                cutoff=cutoff,
-                remove_linked=remove_linked,
-                tree_links=0,
-            )
+            else _record_or_grace_reason(key, stats, roots, cutoff=cutoff)
         )
         if pending is not None:
             inodes.objects.add((stats.st_dev, stats.st_ino))
@@ -1935,15 +1922,16 @@ def _plan_prefix(
             )
         plan["scanned"]["objects"] += 1
         plan["scanned"]["bytes"] += size
-        # No record and no grace keeps this object, and another name links it: whether that
-        # name is outside the cache is known once every doomed tree's links to it are counted.
-        if (
-            pending is not None
-            and reason in (None, "hardlinked")
-            and _linked_elsewhere(stats, is_dir=is_dir, tree_links=0)
-        ):
-            pending.append(_Pending(path, key, stats, prefix))
-            continue
+        if reason is None:
+            # No record and no grace keeps this object. When it is an object of ``files/`` that
+            # another name links, whether that name is outside the cache is known once every
+            # doomed tree's links to it are counted.
+            if pending is not None and _linked_elsewhere(stats, is_dir=is_dir, tree_links=0):
+                pending.append(_Pending(path, stats, prefix))
+                continue
+            reason = _hardlink_reason(
+                stats, is_dir=is_dir, tree_links=0, remove_linked=remove_linked
+            )
         _decide(plan, path, prefix, stats, size, reason, is_dir=is_dir, tree_links=0)
 
 
@@ -2047,26 +2035,14 @@ def _record_or_grace_reason(
     return None
 
 
-def _keep_reason(
-    key: str,
-    stats: os.stat_result,
-    roots: Roots,
-    *,
-    is_dir: bool,
-    cutoff: float,
-    remove_linked: bool,
-    tree_links: int,
+def _hardlink_reason(
+    stats: os.stat_result, *, is_dir: bool, tree_links: int, remove_linked: bool
 ) -> _KeepReason | None:
-    """Why this object stays, or None when no record and no rule holds it.
-
-    Checks the records and the grace (``_record_or_grace_reason``), then, unless
-    ``remove_linked``, the hardlink rule: an object stays while some directory entry outside
-    the cache still hardlinks it, besides its own name and the ``tree_links`` links that
-    members of the trees the plan would remove hold (``_linked_elsewhere``).
-    """
-    reason = _record_or_grace_reason(key, stats, roots, cutoff=cutoff)
-    if reason is not None:
-        return reason
+    """``"hardlinked"`` when the hardlink rule keeps this object, or None: unless
+    ``remove_linked``, an object stays while some directory entry outside the cache still
+    hardlinks it, besides its own name and the ``tree_links`` links that members of the trees
+    the plan would remove hold (``_linked_elsewhere``). It decides only an object no record and
+    no grace keeps (``_record_or_grace_reason``)."""
     if _linked_elsewhere(stats, is_dir=is_dir, tree_links=tree_links) and not remove_linked:
         return "hardlinked"
     return None

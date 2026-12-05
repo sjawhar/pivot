@@ -189,14 +189,6 @@ def _helper_remove_member(tree: pathlib.Path, relpath: str) -> None:
         member.unlink()
 
 
-def _helper_link_member(member: pathlib.Path, cache_object: pathlib.Path) -> None:
-    """Make the tree member ``member`` a hard link of ``cache_object``, renamed over it."""
-    staged = member.with_name(f".{member.name}.link")
-    with helpers.writable_directory(member.parent):
-        os.link(cache_object, staged)
-        os.replace(staged, member)
-
-
 def _helper_mkdir_mode(scratch: pathlib.Path) -> int:
     """The mode ``mkdir`` gives a new directory here (``0o777 & ~umask``), read from one made
     under ``scratch``."""
@@ -1086,9 +1078,10 @@ def test_row16_a_commit_links_the_member_missing_from_a_copied_tree(
 def test_row17_a_missing_member_with_no_object_fails_the_commit(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A member missing from an unmarked tree, and its object removed once the repair's lookup
-    found it (a collection): the commit raises ``exceptions.CacheRestoreError``, and the tree
-    stays unmarked."""
+    """A member missing from an unmarked tree, and its object removed once
+    ``cache.resolve_cache_object_path`` returns it, before the repair checks that it exists (a
+    collection): the repair finds the object absent and changes nothing, the commit raises
+    ``exceptions.CacheRestoreError``, and the tree stays unmarked."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
     hashed = cache.hash_directory(first, cache_dir=cache_dir)
@@ -1120,7 +1113,7 @@ def test_row18_a_linked_member_whose_object_changed_mode_becomes_a_private_copy(
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     objects = _helper_objects(cache_dir, hashed)
-    _helper_link_member(tree / "run.sh", objects["run.sh"])
+    assert _helper_inode(tree / "run.sh") == _helper_inode(objects["run.sh"])
     objects["run.sh"].chmod(0o444)
     cache._tree_layout_marker(tree).unlink()
     before = _helper_states(objects.values())

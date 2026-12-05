@@ -1,7 +1,8 @@
 """The projects, caches and records the `pivot gc` tests build, and the collections they run.
 
 A test publishes objects and whole-directory trees as a stage does (``publish``,
-``publish_tree``), writes the records that name them (``write_lock``), runs `pivot gc` through
+``publish_tree``), links an output to a tree as a whole-directory symlink checkout does
+(``link_tree``), writes the records that name them (``write_lock``), runs `pivot gc` through
 the CLI (``run``, ``run_json``) and reads what the cache still holds (``keys``, ``trees``).
 """
 
@@ -99,6 +100,15 @@ def publish_tree(
     assert types.is_dir_hash(output_hash), "a directory hashes to a listing"
     cache.remove_output(source)
     return hashed_dirs[output_hash["hash"]]
+
+
+def link_tree(space: Workspace, hashed: listing.HashedDirectory) -> pathlib.Path:
+    """Link the output ``data/demo/out`` to the tree of ``hashed``, as a whole-directory symlink
+    checkout does, and return the link."""
+    out = space["root"] / "data" / "demo" / "out"
+    out.parent.mkdir(parents=True)
+    out.symlink_to(cache.tree_path(space["object_root"], hashed["record"]["hash"]).resolve())
+    return out
 
 
 def write_lock(

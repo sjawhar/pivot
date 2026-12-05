@@ -2564,14 +2564,12 @@ def test_restore_from_cache_restores_file_by_file_past_legacy_symlink_tree_isexe
     assert is_dir_hash(output_hash)
 
     # Simulate a tree an older pivot built: make each file in the tree cache dir a private copy,
-    # as pivot 0.12.8 left it, then force it back to 0o444, as pivot 0.3.2 did regardless of
-    # isexec, and drop the mark this pivot gives a tree it built. The listing's record is
-    # unchanged.
+    # as pivot 0.12.8 left it, with mode 0o444, as pivot 0.3.2 forced regardless of isexec, and
+    # drop the mark this pivot gives a tree it built. The listing's record is unchanged.
     tree_path = cache.tree_path(cache_dir, output_hash["hash"])
     for f in list(tree_path.rglob("*")):
         if f.is_file() and not f.is_symlink():
-            helpers.copy_tree_member(f, stat.S_IMODE(f.stat().st_mode))
-            os.chmod(f, 0o444)
+            helpers.copy_tree_member(f, 0o444)
     cache._tree_layout_marker(tree_path).unlink()
 
     cache.remove_output(output)
@@ -2597,12 +2595,12 @@ def test_save_to_cache_symlink_repairs_legacy_tree_isexec(tmp_path: pathlib.Path
     output_hash = cache.save_to_cache(first_output, cache_dir, checkout_modes=modes)
     assert is_dir_hash(output_hash)
 
-    # Each file a private copy, as pivot 0.12.8 left it, so the chmod reaches no cache object
+    # Each file a private copy with mode 0o444, as pivot 0.12.8 left it, so no cache object's
+    # mode changes
     tree_path = cache.tree_path(cache_dir, output_hash["hash"])
     for f in list(tree_path.rglob("*")):
         if f.is_file() and not f.is_symlink():
-            helpers.copy_tree_member(f, stat.S_IMODE(f.stat().st_mode))
-            os.chmod(f, 0o444)
+            helpers.copy_tree_member(f, 0o444)
     cache._tree_layout_marker(tree_path).unlink()
 
     second_output = tmp_path / "second"
@@ -3378,19 +3376,19 @@ def test_symlink_tree_appears_only_once_complete(
     }
     real_place = cache._place_tree_member
     placed = list[pathlib.Path]()
-    tree_named_after_copy = list[bool]()
+    tree_named_after_build = list[bool]()
 
     def _place_then_look(target: pathlib.Path, *args: Any, **kwargs: Any) -> None:
         real_place(target, *args, **kwargs)
         placed.append(target)
         if len(placed) == len(objects):  # the last member
-            tree_named_after_copy.append(tree.exists())
+            tree_named_after_build.append(tree.exists())
 
     monkeypatch.setattr(cache, "_place_tree_member", _place_then_look)
 
     cache.save_to_cache(out, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
 
-    assert tree_named_after_copy == [False]
+    assert tree_named_after_build == [False]
     assert out.resolve() == tree.resolve()
     assert (tree / "run.sh").stat().st_mode & 0o777 == 0o555
     assert (tree / "sub" / "f.txt").stat().st_mode & 0o777 == 0o444
@@ -3398,7 +3396,7 @@ def test_symlink_tree_appears_only_once_complete(
     assert os.lstat(tree / "sub" / "f.txt").st_ino == os.lstat(objects["sub/f.txt"]).st_ino
 
 
-def _helper_crash_during_tree_copy(out: pathlib.Path, cache_dir: pathlib.Path) -> None:
+def _helper_crash_during_tree_build(out: pathlib.Path, cache_dir: pathlib.Path) -> None:
     """Simulate a kill once a directory output's SYMLINK tree is built in the cache, before it
     is renamed into place."""
     real_rename = pathlib.Path.rename
@@ -3419,7 +3417,7 @@ def test_symlink_tree_publish_removes_a_killed_publishers_copy(tmp_path: pathlib
     out, _ = _helper_same_tree_twice(tmp_path)
     tree = cache.tree_path(cache_dir, cache.hash_directory(out)["record"]["hash"])
     process = multiprocessing.get_context("spawn").Process(
-        target=_helper_crash_during_tree_copy, args=(out, cache_dir)
+        target=_helper_crash_during_tree_build, args=(out, cache_dir)
     )
     process.start()
     process.join(timeout=60)
@@ -3427,7 +3425,7 @@ def test_symlink_tree_publish_removes_a_killed_publishers_copy(tmp_path: pathlib
     assert process.exitcode == 73
     assert not tree.exists()
     left = _helper_entries(tree.parent)
-    assert len(left) == 1 and left[0].startswith(cache._CACHE_TEMP_PREFIX), "the killed copy"
+    assert len(left) == 1 and left[0].startswith(cache._CACHE_TEMP_PREFIX), "the killed build"
     # The sweep of one prefix directory runs at most once per _CACHE_SWEEP_INTERVAL.
     os.utime(tree.parent / cache._PREFIX_LOCK, (0, 0))
 
@@ -3443,7 +3441,7 @@ def _helper_publish_tree_unseen(
     hashed: listing.HashedDirectory,
     cache_dir: pathlib.Path,
     unseen_pid: int,
-    copied: Event,
+    built: Event,
     release: Event,
 ) -> None:
     """Publish ``tree`` as a process the caller cannot see: one whose PID, from the caller's PID
@@ -3454,7 +3452,7 @@ def _helper_publish_tree_unseen(
 
     def _pause_then_rename(self: pathlib.Path, target: str | os.PathLike[str]) -> pathlib.Path:
         if pathlib.Path(target) == tree:
-            copied.set()
+            built.set()
             assert release.wait(60)
         return real_rename(self, target)
 
@@ -3483,14 +3481,13 @@ def test_symlink_tree_publish_keeps_a_live_publishers_copy_it_cannot_see(
     exited.start()
     exited.join(timeout=60)
     with ctx.Manager() as manager:
-        copied, release = manager.Event(), manager.Event()
+        built, release = manager.Event(), manager.Event()
         publisher = ctx.Process(
             target=_helper_publish_tree_unseen,
-            args=(src, prefix / "cdef0123456789", theirs, cache_dir, exited.pid)
-            + (copied, release),
+            args=(src, prefix / "cdef0123456789", theirs, cache_dir, exited.pid) + (built, release),
         )
         publisher.start()
-        assert copied.wait(60)
+        assert built.wait(60)
         cache._publish_tree(ours_src, prefix / "99990123456789", ours["listing"], cache_dir)
         release.set()
         publisher.join(timeout=60)

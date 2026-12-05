@@ -153,9 +153,7 @@ def test_gc_keeps_a_tree_only_a_workspace_symlink_names(
     leaves one whose record is in git history alone. The link names that tree."""
     tree = gc_project.publish_tree(workspace, "linked-tree")
     dead = gc_project.publish_tree(workspace, "dead-tree")
-    out = workspace["root"] / "data" / "demo" / "out"
-    out.parent.mkdir(parents=True)
-    out.symlink_to(cache.tree_path(workspace["object_root"], tree["record"]["hash"]).resolve())
+    out = gc_project.link_tree(workspace, tree)
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
