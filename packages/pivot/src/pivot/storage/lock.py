@@ -106,11 +106,33 @@ def stages_rel_path(state_dir: pathlib.Path, root: pathlib.Path) -> str:
 def resolve_stage_lock_path(stages_dir: pathlib.Path, stage_name: str) -> pathlib.Path:
     """Return the stage's current lock in either of the project's state directories.
 
-    A lock in only one directory is current. When both exist, run records decide which was
+    A lock in only one directory is current. When both exist, a lock the run under way wrote
+    for the stage is current (``record_lock_written``); otherwise run records decide which was
     written last: a fallback run in legacy ``.pivot`` must not be hidden by an older configured
     lock when the configured directory becomes writable again.
     """
     return _resolve_stage_lock(stages_dir, stage_name)[0]
+
+
+def record_lock_written(stage_name: str, state_dir: pathlib.Path) -> None:
+    """Record that the run under way wrote ``stage_name``'s lock in ``state_dir``.
+
+    Within one run, a stage whose lock the run wrote takes that lock as current, whatever the
+    run records say: the run writes its own record only when it ends. The entry lasts until
+    the current record's entries are cleared (``clear_locks_written``), which the engine does
+    when a run starts and when it ends. Outside a record this does nothing.
+    """
+    ordering = state_dir_mod.lock_ordering()
+    if ordering is not None:
+        ordering["written"][stage_name] = os.path.realpath(state_dir)
+
+
+def clear_locks_written() -> None:
+    """Forget every lock the current record's run wrote (``record_lock_written``), so the run
+    records order those stages' locks again. Outside a record this does nothing."""
+    ordering = state_dir_mod.lock_ordering()
+    if ordering is not None:
+        ordering["written"].clear()
 
 
 def _resolve_stage_lock(
@@ -137,7 +159,7 @@ class _LockChoice(NamedTuple):
     path: pathlib.Path
     stages_dir: pathlib.Path
     ordered: _LockFile | None
-    """The chosen file, when the stage has a lock in each directory and run records ordered
+    """The chosen file, when the stage has a lock in each directory and ``_order_with`` ordered
     them; None when it has one lock."""
     legacy: bool
     """The current lock is in the other directory (``state_dir.report_legacy_state_dir``)."""
@@ -267,7 +289,9 @@ def _order_locks(
     with contextlib.ExitStack() as stack:
         databases = _ordering_databases(stack, (primary_state_dir, other_state_dir))
         view = _ordering_view(databases)
-        return _order_with(stage_name, primary, other, databases, view, other_state_dir)
+        return _order_with(
+            stage_name, primary, other, databases, view, primary_state_dir, other_state_dir
+        )
 
 
 def _order_with(
@@ -276,18 +300,30 @@ def _order_with(
     other: _LockFile,
     databases: list[tuple[pathlib.Path, state.StateDB]],
     view: state_dir_mod.OrderingView,
+    primary_state_dir: pathlib.Path,
     other_state_dir: pathlib.Path,
 ) -> bool:
-    """Order two lock files, retaining an answer while their inputs stay unchanged."""
+    """Order two lock files, retaining an answer while their inputs stay unchanged.
+
+    A lock the run under way wrote for the stage (its ``written`` entry, the real path of the
+    state directory that holds it) is current. Without an entry, or with one naming neither
+    directory, the run records decide (``_answer``).
+    """
     ordering = state_dir_mod.lock_ordering()
     primary_key = os.fspath(primary.path)
+    written = None if ordering is None else ordering["written"].get(stage_name)
     key: object = None
     if ordering is not None:
-        key = (view["dirs"], view["markers"], primary.identity, other.identity)
+        key = (view["dirs"], view["markers"], primary.identity, other.identity, written)
         kept = ordering["decisions"].get(primary_key)
         if kept is not None and kept[0] == key:
             return kept[1]
-    answer = _answer(stage_name, primary, other, databases, view, os.fspath(other_state_dir))
+    if written is not None and written == os.path.realpath(other_state_dir):
+        answer = True
+    elif written is not None and written == os.path.realpath(primary_state_dir):
+        answer = False
+    else:
+        answer = _answer(stage_name, primary, other, databases, view, os.fspath(other_state_dir))
     if ordering is not None:
         ordering["decisions"][primary_key] = (key, answer)
     return answer
@@ -518,7 +554,9 @@ def _find_stale_locks(
                     continue
                 primary = _LockFile(primary_path, primary_identity)
                 other = _LockFile(other_path, other_identity)
-                if not _order_with(stage_name, primary, other, databases, view, other_state_dir):
+                if not _order_with(
+                    stage_name, primary, other, databases, view, state_dir, other_state_dir
+                ):
                     stale.append(other_path)
     except (exceptions.PivotError, state.StateDBError, lmdb.Error, OSError, ValueError):
         logger.debug("Cannot order the locks under %s; not reporting stale locks", other_stages_dir)

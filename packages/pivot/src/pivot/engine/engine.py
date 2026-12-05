@@ -1738,6 +1738,8 @@ class Engine:
         # A run start removes every instance, so it waits for a thread reading the registry
         await self._wait_for_registry_readers()
         pipeline.reset_expansions()
+        # Locks an earlier run in this record wrote are ordered by the run records again
+        lock.clear_locks_written()
         self._expansion_keys.clear()
         self._expansion_failures.clear()
         all_stages = self._get_all_stages()
@@ -2094,7 +2096,8 @@ class Engine:
                                     writes, file_hash_entries = _deferred_writes_to_apply(
                                         result, no_commit=no_commit
                                     )
-                                    if writes is not None or file_hash_entries:
+                                    lock_written = result.get("lock_written", False)
+                                    if writes is not None or file_hash_entries or lock_written:
                                         stage_info = self._get_stage(stage_name)
                                         stage_state_dir = registry.get_stage_state_dir(
                                             stage_info, default_state_dir
@@ -2120,6 +2123,11 @@ class Engine:
                                             state_mod.save_file_hashes(
                                                 stage_state_dir, file_hash_entries, create=False
                                             )
+                                        if lock_written:
+                                            # The expansion of a mapped stage and every other
+                                            # read later in this run take the lock this stage
+                                            # just wrote, before any run record names it.
+                                            lock.record_lock_written(stage_name, stage_state_dir)
 
                                     # Record result
                                     results[stage_name] = executor_core.ExecutionSummary(
@@ -2243,6 +2251,7 @@ class Engine:
             if self._worker_pool is not None and self._worker_pool.in_run:
                 self._worker_pool.end_run()
             self._map_run = None
+            lock.clear_locks_written()
 
         # Write run history after execution completes. The record's order holds each instance
         # the run added (stage_order grows with every expansion), and no template; its targets
