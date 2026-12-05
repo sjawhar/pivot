@@ -1335,11 +1335,11 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     assert not cache._tree_layout_marker(tree).exists()
     assert _helper_written(second) == written, "a refusal leaves the output as the stage wrote it"
     commands = re.findall(r"`([^`]+)`", message)[:2]
-    quoted = shlex.quote(str(tree))
-    assert commands == [line.replace("<project>", quoted) for line in _helper_delete_commands()]
+    assert commands == _helper_delete_commands(tree)
 
     for command in commands:
-        subprocess.run(["sh", "-c", command], check=True)
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, (command, proc.stderr)
 
     assert not os.path.lexists(tree)
     assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
@@ -1533,9 +1533,10 @@ def _helper_object_modes(files: pathlib.Path) -> dict[str, int]:
     }
 
 
-def _helper_delete_commands() -> list[str]:
+def _helper_delete_commands(path: pathlib.Path) -> list[str]:
     """Each command of the one ``sh`` block in the section "Deleting a project" of
-    ``docs/concepts/caching.md``, in order."""
+    ``docs/concepts/caching.md``, in order, with ``<project>`` replaced by ``path`` quoted for
+    ``sh`` (``shlex.quote``)."""
     text = _CACHING_DOC.read_text()
     heading = _DELETE_HEADING.search(text)
     assert heading is not None, f'{_CACHING_DOC} has no heading "Deleting a project"'
@@ -1545,7 +1546,8 @@ def _helper_delete_commands() -> list[str]:
         section = section[: following.start()]
     blocks = _SH_BLOCK.findall(section)
     assert len(blocks) == 1, f'"Deleting a project" in {_CACHING_DOC} holds {len(blocks)} sh blocks'
-    return [line for line in blocks[0].splitlines() if line.strip()]
+    quoted = shlex.quote(str(path))
+    return [line.replace("<project>", quoted) for line in blocks[0].splitlines() if line.strip()]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root removes entries of a read-only directory")
@@ -1573,9 +1575,9 @@ def test_row21_the_documented_commands_delete_the_project_and_keep_a_cp_al_copys
     ``<project>`` replaced, each exit 0 and remove a project whose output is linked to a tree in
     its own cache; a ``cp -al`` copy of the project, which shares the objects' inodes, keeps
     each object's mode."""
-    commands = _helper_delete_commands()
-    assert len(commands) == 2, commands
     project = tmp_path / "project"
+    commands = _helper_delete_commands(project)
+    assert len(commands) == 2, commands
     _helper_project(project)
     copy = tmp_path / "copy"
     subprocess.run(["cp", "-al", str(project), str(copy)], check=True)
@@ -1583,12 +1585,7 @@ def test_row21_the_documented_commands_delete_the_project_and_keep_a_cp_al_copys
     assert sorted(set(modes.values())) == [0o444, 0o555]
 
     for command in commands:
-        proc = subprocess.run(
-            ["sh", "-c", command.replace("<project>", shlex.quote(str(project)))],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, (command, proc.stderr)
 
     assert not os.path.lexists(project)

@@ -1491,8 +1491,9 @@ def _place_from_object(
     link fails with an errno of ``_TREE_MEMBER_COPY_ERRNO``. Return True once ``target`` is
     placed, and False where the object is absent, or gone at its read, its link or its copy (a
     missing name while ``target``'s directory stands), or where ``expected_hash`` is given and
-    the object's bytes do not hash to it. ``FileNotFoundError`` is raised where ``target``'s
-    directory is missing, and so is any other error of the read, the link or the copy."""
+    the object's bytes do not hash to it. ``FileNotFoundError`` is raised where its link or its
+    copy finds ``target``'s directory missing, and so is any other error of the read, the link
+    or the copy."""
     try:
         object_mode = _tree_object_mode(cache_object)
         if object_mode is None:
@@ -1511,8 +1512,9 @@ def _place_from_object(
     except FileNotFoundError:
         # A missing name while target's directory stands is the object, gone since its lstat
         # (a collection). The directory is checked, not the object: a concurrent commit or pull
-        # of the same key may have stored the object again by now. Only the tree builder makes
-        # target's directory, and nothing makes it again once it is gone
+        # of the same key may have stored the object again by now. Before this call,
+        # _publish_tree's staged build or a repair under the tree's lock has made target's
+        # directory, and nothing makes it again during the call.
         if not os.path.lexists(target.parent):
             raise
         return False
@@ -1532,15 +1534,12 @@ def _place_tree_member(
     ``cache_object`` is the member's object, or None where the caller found none. ``target`` is
     a hard link of the object where the object carries that bit, and a private copy of it where
     its bit differs or the link cannot be made (``_TREE_MEMBER_COPY_ERRNO``). It is a private
-    copy of ``source`` where ``_place_from_object`` returns False: the object is absent, or
-    gone at its read, its link or its copy (a collection removed it) while ``target``'s
-    directory stands, or its bytes do not hash to ``expected_hash`` (a publish passes the
-    member's listed hash; a repair passes none, and the tree's hash check after it finds bytes
-    that changed outside Pivot). ``FileNotFoundError`` is raised where that copy has no
-    ``source``, or where ``target``'s directory is missing; ``exceptions.CacheError`` where
-    anything but a regular file is at the object's path (``_tree_object_mode``); and any other
-    error of the read, the link or a copy. The object is never changed, nor is the mode of a
-    name it links: that name is the object.
+    copy of ``source`` where ``cache_object`` is None or ``_place_from_object``, given
+    ``expected_hash``, returns False. ``FileNotFoundError`` is raised where that copy has no
+    ``source``, or where it finds ``target``'s directory missing; ``exceptions.CacheError``
+    where anything but a regular file is at the object's path (``_tree_object_mode``); and any
+    other error of ``_place_from_object`` or of that copy. The object is never changed, nor is
+    the mode of a name it links: that name is the object.
     """
     if cache_object is not None and _place_from_object(
         target, cache_object, executable=executable, expected_hash=expected_hash
