@@ -219,9 +219,12 @@ for one stage, the current lock is the one the project's run records name (the n
 ran or kept the stage, matched to a lock by the outputs its run-cache entry records), never the
 first directory's or the newer file's. So a run made while a configured directory had lost its
 write permission stays the current one after the permission returns, and `pivot status`,
-`pivot checkout` and a restore read its lock, not the older one left in that directory. During a
-run, a stage whose lock that run wrote takes that lock as current for the rest of the run, so a
-mapped stage expands from the listing its producer just wrote.
+`pivot checkout` and a restore read its lock, not the older one left in that directory. Every
+command that reads a directory's committed listing, or an incremental stage's restart proof,
+reads the file beside the current lock, also when the other directory holds an older copy; at a
+git revision, it reads the file beside the lock it read there. A write still goes to the
+configured directory. During a run, a stage whose lock that run wrote takes that lock as current
+for the rest of the run, so a mapped stage expands from the listing its producer just wrote.
 
 When `core.state_dir` names another directory but `.pivot` holds stage locks or cache objects,
 Pivot reads a stage lock missing from the configured directory, and its cached objects, from
