@@ -1179,9 +1179,7 @@ def _run_installed(root: pathlib.Path, home: pathlib.Path, *argv: str) -> _Ran:
 
 
 @contextlib.contextmanager
-def _installed(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, mocker: MockerFixture
-) -> Iterator[_Project]:
+def _installed(tmp_path: pathlib.Path) -> Iterator[_Project]:
     """A git project at tmp_path/project where `pivot init` ran (``helpers.git_project``), the
     current directory while the context is open, where the installed pivot runs with HOME at
     tmp_path/home (``helpers.run_pivot``)."""
@@ -1488,8 +1486,8 @@ def test_status_json_writes_one_document_to_stdout(
     The whole of stdout is parsed as one document, so a line written before or after it fails
     the row, and stderr must hold the row's lines: exactly those, or in order among others.
     """
-    runs = _installed if "--all" in row.argv else _in_process
-    with runs(runner, tmp_path, mocker) as project:
+    made = _installed(tmp_path) if "--all" in row.argv else _in_process(runner, tmp_path, mocker)
+    with made as project:
         row.build(project)
         ran = project.pivot(*row.argv)
 
@@ -1510,8 +1508,8 @@ def test_status_json_failure_writes_nothing_to_stdout(tmp_path: pathlib.Path) ->
 
     It runs the installed `pivot`, the real console entry point, writing to the process's own
     stdout and stderr, where
-    `test_status_remote_only_json_without_remotes_writes_nothing_to_stdout` runs every option
-    set in this process."""
+    `test_status_remote_only_json_without_remotes_writes_nothing_to_stdout` runs, in this
+    process, each option set that holds --remote-only."""
     root, home = helpers.git_project(tmp_path)
 
     proc = helpers.run_pivot(root, home, "status", "--remote-only", "--json")
