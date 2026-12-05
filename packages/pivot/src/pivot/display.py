@@ -37,6 +37,12 @@ _URL_USER_INFO = re.compile(
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CONTROL_CHARACTER_BUT_NEWLINE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
+# A markup tag and the run of backslashes before it, as ``rich.markup.escape`` finds them, tried
+# only where a run of backslashes starts. Rich's pattern tries a match at every backslash of a
+# run, and each try reads to the run's end, so a run that no tag follows takes time in the square
+# of its length. A match always starts where its run starts, so the escaped text is Rich's.
+_MARKUP_TAG = re.compile(r"(?<!\\)(\\*)(\[[a-z#/@][^[]*?])")
+
 
 def redact_url_credentials(text: str) -> str:
     """Replace the user-info of every URL in ``text`` with ``***``.
@@ -73,17 +79,24 @@ def escape_markup(text: str) -> str:
     """``text`` ready for a Rich or Textual renderable: controls escaped, then markup escaped.
 
     Rich strips only five C0 codes (BEL, BS, VT, FF, CR) from a renderable, so ESC, DEL and
-    the C1 controls would otherwise reach the terminal; ``rich.markup.escape`` covers only
-    markup. One value stays on one line, as in plain text output.
+    the C1 controls would otherwise reach the terminal; Rich's markup escape covers only
+    markup. One value stays on one line, as in plain text output. The markup escape gives
+    ``rich.markup.escape``'s text, in time linear in the text's length.
 
-    Rich is imported here, not at module scope: ``path_policy`` imports this module for one
-    regex and every worker process imports ``path_policy`` through ``storage.lock``, so an
-    eager import loads Rich's 28 modules (about 14 ms) in every worker and 22 ms on
-    ``pivot --help``. Only a console or a TUI renderable needs Rich.
+    ``pivot.rich_patterns`` is imported here, not at module scope: it imports Rich, and
+    ``path_policy`` imports this module for one regex and every worker process imports
+    ``path_policy`` through ``storage.lock``, so an eager import loads Rich's 28 modules (about
+    14 ms) in every worker and 22 ms on ``pivot --help``. Only a console or a TUI renderable
+    needs Rich. Every stage text Pivot hands to Rich passes here first, so the import puts in
+    place the linear patterns that Rich's markup parse and line wrap then use on it.
     """
-    import rich.markup
+    import pivot.rich_patterns  # noqa: F401  # pyright: ignore[reportUnusedImport] - replaces Rich's patterns
 
-    return rich.markup.escape(escape_control(text))
+    # Each backslash before a tag doubled, then one more that escapes the tag.
+    markup = _MARKUP_TAG.sub(r"\1\1\\\2", escape_control(text))
+    if markup.endswith("\\") and not markup.endswith("\\\\"):
+        return markup + "\\"
+    return markup
 
 
 def to_json(
