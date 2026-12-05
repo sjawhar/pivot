@@ -90,11 +90,11 @@ def remove_remote(name: str) -> None:
     names that file and the command that removes the remote there."""
     with config_io.edit_config() as data:
         if not config_io.unset_nested(data, ["remotes", name]):
-            if name in list_remotes():
+            global_path = config_files.get_global_config_path()
+            if config_files.read_config_file_value(global_path, f"remotes.{name}")[0]:
                 raise exceptions.RemoteNotFoundError(
-                    f"Remote '{name}' is set in the global config "
-                    + f"{config_files.get_global_config_path()}, not in the project config; "
-                    + f"remove it with 'pivot config unset --global remotes.{name}'"
+                    f"Remote '{name}' is set in the global config {global_path}, not in the "
+                    + f"project config; remove it with 'pivot config unset --global remotes.{name}'"
                 )
             raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
         cleared = data.get("default_remote") == name

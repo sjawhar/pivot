@@ -1,12 +1,15 @@
-"""Reading one config file: the YAML parser, dotted keys, and the global config path.
+"""Reading one config file: the YAML parser, its comment lines, dotted keys, and the global config
+path.
 
 A leaf outside the ``pivot.config`` package: it imports nothing from pivot but ``exceptions``,
 so ``pivot.state_dir`` reads config files without loading ``pivot.config``, and the merged config
 in ``pivot.config.io`` imports ``pivot.state_dir`` without an import cycle.
 """
 
+import contextlib
 import pathlib
-from typing import Any, cast
+from collections.abc import Generator
+from typing import Any, TextIO, cast
 
 import ruamel.yaml
 
@@ -43,18 +46,42 @@ def parse_yaml(stream: Any, source: object, *, as_dict: bool) -> Any:
     return data
 
 
+@contextlib.contextmanager
+def _opened(path: pathlib.Path) -> Generator[TextIO]:
+    """The config file at ``path`` open for reading; an OSError opening it or reading it in the
+    block is a ConfigError naming ``path``."""
+    try:
+        with path.open() as f:
+            yield f
+    except PermissionError:
+        raise exceptions.ConfigError(f"Permission denied reading {path}") from None
+    except OSError as e:
+        raise exceptions.ConfigError(f"Error reading {path}: {e}") from e
+
+
 def load_yaml(path: pathlib.Path, *, as_dict: bool) -> Any:
     """Load YAML config with error handling."""
     if not path.exists():
         return {} if as_dict else None
 
-    try:
-        with path.open() as f:
-            return parse_yaml(f, path, as_dict=as_dict)
-    except PermissionError:
-        raise exceptions.ConfigError(f"Permission denied reading {path}") from None
-    except OSError as e:
-        raise exceptions.ConfigError(f"Error reading {path}: {e}") from e
+    with _opened(path) as f:
+        return parse_yaml(f, path, as_dict=as_dict)
+
+
+def comment_lines(path: pathlib.Path) -> str:
+    """The comment lines of the config file at ``path``, which parses to no document: its blank
+    lines and the lines whose first non-blank character is ``#``, in order, the last ending in a
+    newline; "" for an absent file or one with no such line.
+
+    Every other line such a file can hold (``---``, ``...``, a ``%`` directive, a bare null) is
+    dropped, so the YAML an edit writes can follow the kept lines.
+    """
+    if not path.exists():
+        return ""
+
+    with _opened(path) as f:
+        kept = "".join(line for line in f if not line.strip() or line.lstrip().startswith("#"))
+    return kept if not kept or kept.endswith("\n") else kept + "\n"
 
 
 def parse_dotted_key(key: str) -> list[str]:

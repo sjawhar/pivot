@@ -73,36 +73,18 @@ def parse_config_yaml(raw: bytes, source: str) -> object:
     return config_files.parse_yaml(raw, source, as_dict=False)
 
 
-def _comment_lines(path: pathlib.Path) -> str:
-    """The comment lines of the config file at ``path``, which parses to no document: its blank
-    lines and the lines whose first non-blank character is ``#``, in order, the last ending in a
-    newline; "" for an absent file or one with no such line.
-
-    Every other line such a file can hold (``---``, ``...``, a ``%`` directive, a bare null) is
-    dropped, so the YAML an edit writes can follow the kept lines.
-    """
-    try:
-        with path.open() as f:
-            kept = "".join(line for line in f if not line.strip() or line.lstrip().startswith("#"))
-    except FileNotFoundError:
-        return ""
-    except PermissionError:
-        raise exceptions.ConfigError(f"Permission denied reading {path}") from None
-    except OSError as e:
-        raise exceptions.ConfigError(f"Error reading {path}: {e}") from e
-    return kept if not kept or kept.endswith("\n") else kept + "\n"
-
-
 def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") -> None:
     """Save ``header`` then ``data`` as YAML atomically: write a new file beside the file ``path``
     resolves to, then rename it over that file.
 
     ``path`` is resolved through its links (a chain of them, or one to a file not made yet), so a
-    link at ``path`` stays a link and the file it names gets the contents. The rename would give
-    the file the new file's mode, so the new file first takes the mode of the file it replaces; a
-    file the save creates gets the mode ``open(path, "w")`` gives it under the process umask.
+    link at ``path`` stays a link and the file it names gets the contents. The rename gives the
+    file the new file's mode, so the new file takes the mode of the file it replaces. It is created
+    with that mode, not with 0o666 under the umask, which can be wider, so a private config is
+    never readable through the new file; the mode is set again once the file is open, since the
+    umask may have taken bits from it at creation. A file the save creates gets the mode
+    ``open(path, "w")`` gives it under the process umask.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
     target = pathlib.Path(os.path.realpath(path))
     tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
 
@@ -111,7 +93,9 @@ def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") 
             mode: int | None = stat.S_IMODE(target.stat().st_mode)
         except FileNotFoundError:
             mode = None
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        fd = os.open(
+            tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else mode
+        )
         try:
             yaml = ruamel.yaml.YAML(typ="rt")
             yaml.default_flow_style = False
@@ -153,9 +137,10 @@ def edit_config(
     with lock_path.open("w") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            raw_data = _load_config_preserving_structure(path)
-            header = "" if raw_data is not None else _comment_lines(path)
-            data: dict[str, Any] = raw_data if raw_data is not None else {}
+            data: dict[str, Any] | None = _load_config_preserving_structure(path)
+            header = ""
+            if data is None:
+                data, header = {}, config_files.comment_lines(path)
 
             yield data
 
