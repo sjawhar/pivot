@@ -72,17 +72,23 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   fails on one that builds such a class by itself.
 - `core._init_worker` sets the worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
-  stage's `concurrent.futures` and `multiprocessing` pools pickle: a class or a function that
-  `core._sent_by_value` accepts goes as a pickle `core.Pickler` makes of it with the job
-  reducers, which holds it by value, except the builtin types `_sent_by_value` accepts (such as
-  `NoneType`, `types.FunctionType` and `types.ModuleType`): cloudpickle pickles those by name
-  inside it. A pool's child unpickles it through `core._load_by_value`, which installs the
-  override there too, so a pool the child starts sends its copies by value as well. Everything
-  else pickles as the standard library pickles it, byte for byte. loky's own traffic does not use
-  `ForkingPickler`: its queues and its process start use loky's pickler. Tests:
-  `tests/execution/test_worker_pickling.py` (the override's unit tests) and
-  `tests/integration/test_stage_process_pools.py` (each kind of pool a stage can start, under
-  `pivot repro` and `pivot run`).
+  stage's `concurrent.futures` and `multiprocessing` pools pickle: a class or a function outside
+  module `builtins` that `core._sent_by_value` accepts goes as a pickle `core.Pickler` makes of
+  it with the job reducers, which holds it by value, and a failure to make that pickle raises
+  `PicklingError` naming it. The override leaves every builtin type to `ForkingPickler`, though
+  `_sent_by_value` accepts some that cloudpickle sends by name (`NoneType`). In a worker no
+  module is registered by value, so what goes by value is code no module holds by its qualified
+  name, such as the copies the coordinator sent by value (among them the functions and classes of
+  the root's modules whose dotted names map to their files, `discovery._track_root_modules`) and
+  the lambdas and nested functions a stage makes. A function or a class of a module the worker
+  imported by name (a `src` layout's, one a stage body imports) is that module's own, so it goes
+  by name, as before, and the pool's child imports it from its file. A pool's child unpickles a
+  copy through `core._load_by_value`, which installs the override there too, so a pool the child
+  starts sends its copies by value as well. Everything else pickles as the standard library
+  pickles it, byte for byte. loky's own traffic does not use `ForkingPickler`: its queues and its
+  process start use loky's pickler. Tests: `tests/execution/test_worker_pickling.py` (the
+  override's unit tests) and `tests/integration/test_stage_process_pools.py` (each kind of pool a
+  stage can start, under `pivot repro` and `pivot run`).
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker

@@ -114,9 +114,9 @@ event, so logs cannot cross run boundaries. A manager that cannot be reached whe
 - **Stage pools** - Inside a worker the default start method is `spawn` (`core._init_worker`),
   so a stage's default-context pool starts fresh interpreters, and the children of its `spawn`
   and `forkserver` pools start
-- **Stage code by value** - A project function or class a stage's pool sends goes by value
-  (`core._forking_reducer_override`), so its children run the code the stage's fingerprint
-  describes
+- **Stage code by value** - A stage's pool sends by value the code the worker got by value
+  (`core._forking_reducer_override`), and its children run that copy; code of a module the
+  worker imported goes by name, as before
 
 ### Pool Size
 

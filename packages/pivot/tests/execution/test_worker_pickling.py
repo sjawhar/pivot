@@ -1029,15 +1029,30 @@ def double(value):
 """
 
 
-def _helper_held_copies(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """The namespace of a second run of ``_PROJECT_MODULE`` as module ``wp_project``, while that
-    module is imported: as in a worker, its function and class are copies that no module holds by
-    their qualified names."""
+# A project module whose function reads a lock its module holds, which cloudpickle cannot pickle.
+_LOCKED_MODULE = """\
+import threading
+
+LOCK = threading.Lock()
+
+
+def read_under_lock():
+    with LOCK:
+        return 1
+"""
+
+
+def _helper_held_copies(
+    monkeypatch: pytest.MonkeyPatch, source: str = _PROJECT_MODULE
+) -> dict[str, Any]:
+    """The namespace of a second run of ``source`` as module ``wp_project``, while that module is
+    imported: as in a worker, its functions and classes are copies that no module holds by their
+    qualified names."""
     module = types.ModuleType("wp_project")
     monkeypatch.setitem(sys.modules, "wp_project", module)
-    exec(_PROJECT_MODULE, module.__dict__)  # noqa: S102 - a module made in the test
+    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
     copies: dict[str, Any] = {"__name__": "wp_project"}
-    exec(_PROJECT_MODULE, copies)  # noqa: S102 - a copy of that module's code
+    exec(source, copies)  # noqa: S102 - a copy of that module's code
     return copies
 
 
@@ -1071,6 +1086,24 @@ def test_a_stage_pool_sends_the_project_code_the_worker_holds_by_value(
     assert loaded_point.doubled() == point_class(2, 4), "its method should run"
 
 
+def test_a_stage_pool_names_a_copy_it_cannot_send_by_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy of a project function whose globals hold what cloudpickle cannot pickle (a lock)
+    fails to send with a ``PicklingError`` that names the function, caused by cloudpickle's own
+    error, rather than with that error alone, which names neither the function nor its module."""
+    function = _helper_held_copies(monkeypatch, _LOCKED_MODULE)["read_under_lock"]
+    _helper_install_override(monkeypatch)
+
+    with pytest.raises(pickle.PicklingError) as raised:
+        reduction.ForkingPickler.dumps(function)
+
+    assert function.__qualname__ in str(raised.value), "the error should name the function"
+    cause = raised.value.__cause__
+    assert isinstance(cause, TypeError), "the error should come from cloudpickle's own"
+    assert "_thread.lock" in str(cause), "cloudpickle's error should name the lock"
+
+
 # Each value reaches the override, whole or in part: the C pickler pickles an exact `int`, `str`,
 # `list` or `dict` itself before it asks the override, but not what such a list or dict holds.
 @pytest.mark.parametrize(
@@ -1090,6 +1123,9 @@ def test_a_stage_pool_sends_the_project_code_the_worker_holds_by_value(
         pytest.param(fractions.Fraction(1, 7), id="library-instance"),
         pytest.param(os.path.join, id="library-function"),
         pytest.param(math.factorial, id="builtin-function"),
+        pytest.param(type(None), id="none-type"),
+        pytest.param(int | None, id="optional-int"),
+        pytest.param(type(...), id="ellipsis-type"),
     ],
 )
 def test_a_stage_pool_pickles_everything_else_as_the_standard_library_does(
@@ -1098,7 +1134,8 @@ def test_a_stage_pool_pickles_everything_else_as_the_standard_library_does(
     """The override leaves to ``ForkingPickler`` all but what cloudpickle sends by value, so a
     class or a function that its module holds by its qualified name (the standard library's, a
     library's, Pivot's or this module's) still goes by reference, alone or inside a value such as
-    the worker's output-queue message: the bytes are those it makes without the override."""
+    the worker's output-queue message, and so does a builtin type that no module holds by its
+    name (``NoneType``), alone or in a union: the bytes are those it makes without the override."""
     monkeypatch.delattr(reduction.ForkingPickler, "reducer_override", raising=False)
     without = bytes(reduction.ForkingPickler.dumps(obj))
     _helper_install_override(monkeypatch)

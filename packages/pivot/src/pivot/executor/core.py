@@ -161,8 +161,8 @@ def _sent_by_value(obj: type | _stdlib_types.FunctionType) -> bool:
     ``_whichmodule`` finds it. cloudpickle still sends a few builtin types this answers ``True``
     for (``types.FunctionType``, ``types.ModuleType``, ``NoneType``) by name. For
     ``_reduce_bound_method``, nothing binds a method to ``None``, and a method bound to a function
-    or a module loads from the form it gives; ``_forking_reducer_override`` sends such a type in
-    its wrapper, inside which cloudpickle pickles it by name, so it loads as the same type."""
+    or a module loads from the form it gives; ``_forking_reducer_override`` leaves every builtin
+    type to ``ForkingPickler`` without asking this."""
     # Typeshed declares ``str``, but a function made with globals that lack ``__name__`` has None.
     module_name = cast("str | None", obj.__module__)
     if module_name is None:
@@ -436,10 +436,11 @@ def _keep_class(cls: type, _steps: object) -> type:
 
 
 def _install_forking_override() -> None:
-    """Have each ``ForkingPickler`` of this process send by value what ``_sent_by_value`` accepts
-    (``_forking_reducer_override``). The C pickler looks ``reducer_override`` up on the pickler
-    each time it dumps, so this class attribute reaches every ``ForkingPickler`` dump in the
-    process from then on, and setting it again changes nothing."""
+    """Have each ``ForkingPickler`` of this process send by value the classes and functions
+    outside module ``builtins`` that cloudpickle sends by value (``_forking_reducer_override``).
+    The C pickler looks ``reducer_override`` up on the pickler each time it dumps, so this class
+    attribute reaches every ``ForkingPickler`` dump in the process from then on, and setting it
+    again changes nothing."""
     multiprocessing.reduction.ForkingPickler.reducer_override = _forking_reducer_override  # pyright: ignore[reportAttributeAccessIssue] - typeshed declares the bound form; pickle binds this class attribute to each pickler
 
 
@@ -453,18 +454,34 @@ def _forking_reducer_override(
     _pickler: multiprocessing.reduction.ForkingPickler, obj: object
 ) -> object:
     """``ForkingPickler``'s reducer override in a worker and in each process that loads what it
-    sends (``_load_by_value``): a class or a function that cloudpickle sends by value
-    (``_sent_by_value``) goes as the bytes ``_dumps_by_value`` makes of it, which
-    ``_load_by_value`` loads; anything else gets ``NotImplemented``, so ``ForkingPickler`` pickles
-    it as it does without the override. The worker holds the project's functions and classes as
-    copies cloudpickle sent by value, which no module holds by their qualified names, and
+    sends (``_load_by_value``): a class or a function outside module ``builtins`` that cloudpickle
+    sends by value (``_sent_by_value``) goes as the bytes ``_dumps_by_value`` makes of it, which
+    ``_load_by_value`` loads, and a failure to make them raises ``pickle.PicklingError`` naming
+    it. Anything else gets ``NotImplemented``, so ``ForkingPickler`` pickles it as it does without
+    the override: a builtin type among them, which cloudpickle sends by name though
+    ``_sent_by_value`` accepts some (``NoneType``).
+
+    The worker holds as copies what the coordinator sent it by value, among them the functions
+    and classes of the root's modules whose dotted names map to their files
+    (``discovery._track_root_modules``). No module holds a copy by its qualified name, and
     ``ForkingPickler``, with which a stage's ``concurrent.futures`` and ``multiprocessing`` pools
-    pickle tasks, arguments and results, pickles a function or a class only by reference. The C
-    pickler sends a function to ``save_global`` before it reads any dispatch table, so a reducer
-    override is the only hook."""
-    if isinstance(obj, _CLASS_OR_FUNCTION) and _sent_by_value(obj):
-        return _load_by_value, (_dumps_by_value(obj),)
-    return NotImplemented
+    pickle tasks, arguments and results, pickles a function or a class only by reference. A
+    function or a class of a module the worker imported by name is the module's own, so it still
+    goes by name, and a pool's child imports it from its file. The C pickler sends a function to
+    ``save_global`` before it reads any dispatch table, so a reducer override is the only hook."""
+    if (
+        not isinstance(obj, _CLASS_OR_FUNCTION)
+        or obj.__module__ == "builtins"
+        or not _sent_by_value(obj)
+    ):
+        return NotImplemented
+    try:
+        data = _dumps_by_value(obj)
+    except Exception as error:
+        raise pickle.PicklingError(
+            f"Can't send {obj!r} by value to a process pool's process: {error}"
+        ) from error
+    return _load_by_value, (data,)
 
 
 @final
@@ -481,10 +498,10 @@ class _JobPickler(Pickler):
 
 def _dumps_by_value(obj: type | _stdlib_types.FunctionType) -> bytes:
     """``obj``, which cloudpickle sends by value, pickled with ``_JobPickler``, as the coordinator
-    pickles the stage's code for the worker: the process that loads it runs this copy of the code,
-    never the module's file, and builds a class only where it does not hold it yet
-    (``_make_class_once``), so a class a pool's child sends back loads as the class the worker
-    holds."""
+    pickles the stage's code for the worker: the process that loads it runs this copy of ``obj``,
+    as the worker does, rather than importing it from its module's file, and builds a class only
+    where it does not hold it yet (``_make_class_once``), so a class a pool's child sends back
+    loads as the class the worker holds."""
     buffer = io.BytesIO()
     _JobPickler(buffer).dump(obj)
     return buffer.getvalue()
@@ -492,8 +509,8 @@ def _dumps_by_value(obj: type | _stdlib_types.FunctionType) -> bytes:
 
 def _load_by_value(data: bytes) -> object:
     """Load what ``_dumps_by_value`` made, after installing ``_forking_reducer_override`` in this
-    process (``_install_forking_override``): a pool's child then holds copies of the project's
-    code as the worker does, and a pool the child starts sends them by value in turn."""
+    process (``_install_forking_override``): a pool's child then holds as copies what the worker
+    sent it by value, and a pool the child starts sends them by value in turn."""
     _install_forking_override()
     return pickle.loads(data)
 
@@ -624,7 +641,7 @@ def _init_worker(
     parent_pid: int, user_code_root: str | None, coordinator_sources: dict[str, str]
 ) -> None:
     """Loky worker initializer: set the worker's default start method to ``spawn``, have its
-    ``ForkingPickler`` send the project's functions and classes by value
+    ``ForkingPickler`` send by value what cloudpickle sends by value
     (``_install_forking_override``), stop the worker when it is told to or ``parent_pid`` dies
     (``worker.unwind_when_stopped``), record the user modules each stage imports
     (``worker.install_import_hooks``), keep the digests of the user code the coordinator loaded
@@ -639,10 +656,13 @@ def _init_worker(
     stage's default-context pool also starts fresh interpreters rather than forking the worker,
     whose parent-watch thread a fork would not carry.
 
-    The worker holds the project's functions and classes as copies cloudpickle sent by value,
-    which ``ForkingPickler`` cannot send by reference, so a stage's pool sends them by value
-    (``_forking_reducer_override``) and its children run the code the stage's fingerprint
-    describes.
+    The worker holds as copies what the coordinator sent it by value, among them the functions
+    and classes of the root's modules whose dotted names map to their files
+    (``discovery._track_root_modules``). ``ForkingPickler`` cannot send a copy by reference, so a
+    stage's pool sends it by value (``_forking_reducer_override``) and its children run that copy.
+    A function or a class of a module the worker imported by name (a ``src`` layout's, one
+    outside the root, one a stage body imports) is the module's own, which the pool still sends
+    by name, and a child imports it from its file.
     """
     mp.set_start_method("spawn", force=True)
     _install_forking_override()

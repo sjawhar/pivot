@@ -2,14 +2,14 @@
 
 A Pivot worker is a loky process, and CPython's process bootstrap makes ``"loky"`` the default
 start method of multiprocessing in it, a method no ``spawn`` or ``forkserver`` child can set, since
-such a child never imports loky; Pivot sets the worker's default start method to ``"spawn"``. The
-worker holds the project's functions and classes (those of ``pipeline.py`` and of the other modules
-under the project root) as copies cloudpickle sent by value, which
-``multiprocessing.reduction.ForkingPickler`` cannot pickle by reference. In the worker, Pivot has
-that pickler send such copies by value, with Pivot's cloudpickle-based pickler; a pool's child
-unpickles them through Pivot, which has the child's own pickler do the same, so the child runs the
-worker's copies without importing ``pipeline.py``, and a pool the child starts works too. A
-standard-library function still goes by reference.
+such a child never imports loky; Pivot sets the worker's default start method to ``"spawn"``.
+Discovery registers ``pipeline.py`` and ``helpers.py``, modules at the project root, with
+cloudpickle by value, so the worker holds each function and class of theirs that a stage reaches
+as a copy cloudpickle sent by value, which ``multiprocessing.reduction.ForkingPickler`` cannot
+pickle by reference. In the worker, Pivot has that pickler send such copies by value, with Pivot's
+cloudpickle-based pickler; a pool's child unpickles them through Pivot, which has the child's own
+pickler do the same, so the child runs the worker's copies without importing ``pipeline.py``, and
+a pool the child starts works too. A standard-library function still goes by reference.
 
 So a stage's pool with a ``spawn``, ``forkserver``, ``fork`` or default context runs its tasks,
 whether a task is a function of ``pipeline.py``, a lambda written in the stage, a standard-library
@@ -38,11 +38,11 @@ if TYPE_CHECKING:
 
 # A text constant, not helpers.create_pipeline_py: the stages share module-level tasks and a
 # dataclass of pipeline.py, read a function of the project's helpers.py, and belong to pipeline
-# `pools`. The worker holds every function and class of pipeline.py and helpers.py as a copy
-# cloudpickle sent by value, and a pool sends such a copy by value into its children. Each wait
-# for a process pool's task has a timeout. Leaving a pool's `with` block, and row 10's
-# `executor.shutdown(wait=True)`, wait without one: `helpers.run_cli` stops `pivot` after 300 s,
-# so a hung pool fails the test rather than hanging it.
+# `pools`. Both modules sit at the project root, so the worker holds each function and class of
+# theirs that a stage reaches as a copy cloudpickle sent by value, and a pool sends such a copy by
+# value into its children. Each wait for a process pool's task has a timeout. Leaving a pool's
+# `with` block, and row 10's `executor.shutdown(wait=True)`, wait without one: `helpers.run_cli`
+# stops `pivot` after 300 s, so a hung pool fails the test rather than hanging it.
 _PIPELINE = """\
 import concurrent.futures
 import dataclasses
