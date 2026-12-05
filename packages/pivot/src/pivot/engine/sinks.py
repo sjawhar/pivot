@@ -12,7 +12,13 @@ import rich.live
 import rich.text
 
 from pivot import display
-from pivot.engine.types import InstancesRemoved, LogLine, StageCompleted, StagesExpanded
+from pivot.engine.types import (
+    EngineDiagnostic,
+    InstancesRemoved,
+    LogLine,
+    StageCompleted,
+    StagesExpanded,
+)
 from pivot.types import LOSSY_OUTPUT_PHRASE, DisplayCategory, categorize_stage_result
 
 if TYPE_CHECKING:
@@ -152,6 +158,12 @@ def _report_order(events: list[StageCompleted]) -> list[StageCompleted]:
     return [events[i] for i in sorted(range(len(events)), key=positions.__getitem__)]
 
 
+# A stage's or a user's text prints with ``highlight=False``: Rich's default highlighter takes time
+# in the square of a run of word characters, so one long word in a reason or an output line took
+# minutes to print. Pivot's own lines keep the highlighter, and every line keeps the colours its
+# markup sets.
+
+
 def _print_completions(
     console: rich.console.Console,
     events: list[StageCompleted],
@@ -224,10 +236,10 @@ def _print_completions(
                 if stage_log:
                     for log_line in stage_log:
                         escaped = display.escape_markup(log_line)
-                        console.print(f"          [dim]{escaped}[/dim]")
+                        console.print(f"          [dim]{escaped}[/dim]", highlight=False)
                 if detail := _console_reason(event):
                     for line in _format_error_detail(detail, total=total):
-                        console.print(line, soft_wrap=True)
+                        console.print(line, soft_wrap=True, highlight=False)
             elif event["stage"] in warnings_by_stage:
                 buffered = warnings_by_stage[event["stage"]]
                 stage_lines = [
@@ -236,7 +248,7 @@ def _print_completions(
                 ]
                 for warning_line in [*buffered.lossy_outputs, *stage_lines]:
                     escaped = display.escape_markup(warning_line)
-                    console.print(f"          [yellow]{escaped}[/yellow]")
+                    console.print(f"          [yellow]{escaped}[/yellow]", highlight=False)
                 if buffered.dropped:
                     console.print(
                         f"          [yellow]… {buffered.dropped} more warnings "
@@ -275,6 +287,25 @@ def _buffer_log_line(
         buffered.dropped += 1
 
 
+def _print_log_line(console: rich.console.Console, event: LogLine) -> None:
+    """Stream a stage's output line (``--show-output``), its stderr in red."""
+    stage = event["stage"]
+    line = display.escape_markup(event["line"])
+    if event["is_stderr"]:
+        console.print(f"[dim red]\\[{stage}] {line}[/dim red]", highlight=False)
+    else:
+        console.print(f"[dim]\\[{stage}] {line}[/dim]", highlight=False)
+
+
+def _print_diagnostic(console: rich.console.Console, event: EngineDiagnostic) -> None:
+    """Print an engine diagnostic, its message and its detail with any URL credential hidden."""
+    msg = display.escape_markup(display.redact_url_credentials(event["message"]))
+    console.print(f"[yellow bold]⚠ Engine diagnostic:[/yellow bold] {msg}", highlight=False)
+    if detail := event["detail"]:
+        detail = display.escape_markup(display.redact_url_credentials(detail))
+        console.print(f"  [dim]{detail}[/dim]", highlight=False)
+
+
 class StaticConsoleSink:
     """Pipe/CI sink: buffers completions, prints a sorted report when each run ends."""
 
@@ -307,25 +338,11 @@ class StaticConsoleSink:
                 self._completion_buffer.append(event)
             case "log_line":
                 # Buffer for the report; stream if --show-output
-                stage = event["stage"]
                 _buffer_log_line(event, self._stage_logs, self._stage_warnings)
                 if self._show_output:
-                    line = display.escape_markup(event["line"])
-                    if event["is_stderr"]:
-                        self._console.print(f"[dim red]\\[{stage}] {line}[/dim red]")
-                    else:
-                        self._console.print(f"[dim]\\[{stage}] {line}[/dim]")
+                    _print_log_line(self._console, event)
             case "engine_diagnostic":
-                msg = display.escape_markup(display.redact_url_credentials(event["message"]))
-                raw_detail = event["detail"]
-                detail = (
-                    display.escape_markup(display.redact_url_credentials(raw_detail))
-                    if raw_detail
-                    else ""
-                )
-                self._console.print(f"[yellow bold]⚠ Engine diagnostic:[/yellow bold] {msg}")
-                if detail:
-                    self._console.print(f"  [dim]{detail}[/dim]")
+                _print_diagnostic(self._console, event)
             case "stages_expanded":
                 self._console.print(_format_expansion_line(event))
             case "instances_removed":
@@ -501,25 +518,11 @@ class LiveConsoleSink:
                 self._completion_buffer.append(event)
                 self._update_live()
             case "log_line":
-                stage = event["stage"]
                 _buffer_log_line(event, self._stage_logs, self._stage_warnings)
                 if self._show_output:
-                    line = display.escape_markup(event["line"])
-                    if event["is_stderr"]:
-                        self._console.print(f"[dim red]\\[{stage}] {line}[/dim red]")
-                    else:
-                        self._console.print(f"[dim]\\[{stage}] {line}[/dim]")
+                    _print_log_line(self._console, event)
             case "engine_diagnostic":
-                msg = display.escape_markup(display.redact_url_credentials(event["message"]))
-                raw_detail = event["detail"]
-                detail = (
-                    display.escape_markup(display.redact_url_credentials(raw_detail))
-                    if raw_detail
-                    else ""
-                )
-                self._console.print(f"[yellow bold]⚠ Engine diagnostic:[/yellow bold] {msg}")
-                if detail:
-                    self._console.print(f"  [dim]{detail}[/dim]")
+                _print_diagnostic(self._console, event)
             case "stages_expanded":
                 self._console.print(_format_expansion_line(event))
             case "instances_removed":
