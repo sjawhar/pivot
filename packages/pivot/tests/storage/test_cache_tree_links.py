@@ -1488,7 +1488,10 @@ def test_row24_a_marked_tree_shows_an_object_whose_bytes_changed_after_the_publi
 ) -> None:
     """A marked tree whose member ``sub/f.txt`` is a link of its object, and the object's bytes
     then changed outside Pivot: a symlink restore links the tree, which is not checked again,
-    and ``sub/f.txt`` reads the changed bytes, since the member is the object's file."""
+    and ``sub/f.txt`` reads the changed bytes, since the member is the object's file. A
+    symlink-first commit of a second output holding the listed bytes then links that output to
+    the tree, again with no check, so its ``sub/f.txt`` reads the changed bytes too; the changed
+    object keeps its bytes and its mode, and the tree stays marked."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
@@ -1506,6 +1509,18 @@ def test_row24_a_marked_tree_shows_an_object_whose_bytes_changed_after_the_publi
     assert out.is_symlink()
     assert out.resolve() == tree.resolve()
     assert (out / "sub" / "f.txt").read_bytes() == _CHANGED
+
+    second = _helper_output(tmp_path, "second")
+    second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
+    assert second_hashed["record"]["hash"] == hashed["record"]["hash"]
+
+    _helper_commit(second, second_hashed, cache_dir, state_dir)
+
+    assert second.is_symlink()
+    assert second.resolve() == tree.resolve()
+    assert (second / "sub" / "f.txt").read_bytes() == _CHANGED
+    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
+    assert cache._tree_layout_marker(tree).exists()
 
 
 # --- Table D: deleting a project --------------------------------------------------------------
