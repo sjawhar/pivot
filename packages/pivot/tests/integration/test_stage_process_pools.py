@@ -29,10 +29,11 @@ of the module and a function of it the task's code names first. A process the st
 module passed to it as an argument.
 
 Each row of ``_PIPELINE`` (numbered in its comments and in the test ids) is one stage of pipeline
-``pools``. Each test case writes ``_PIPELINE`` as ``pipeline.py`` and ``_HELPERS`` as
-``helpers.py`` in a fresh git project (``helpers.git_project``) and runs one row's stage alone with
-the installed ``pivot`` (``helpers.run_pivot``), once with ``pivot repro`` and once with ``pivot
-run``. Every stage returns ``str``, which Pivot writes as text to ``data/pools/<stage>.txt``.
+``pools``, but row 26, which is two, one for each order of names. Each test case writes
+``_PIPELINE`` as ``pipeline.py`` and ``_HELPERS`` as ``helpers.py`` in a fresh git project
+(``helpers.git_project``) and runs one row's stage alone with the installed ``pivot``
+(``helpers.run_pivot``), once with ``pivot repro`` and once with ``pivot run``. Every stage
+returns ``str``, which Pivot writes as text to ``data/pools/<stage>.txt``.
 """
 
 from __future__ import annotations

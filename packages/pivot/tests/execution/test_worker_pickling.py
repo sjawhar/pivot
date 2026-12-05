@@ -15,9 +15,9 @@ its subclasses inherit (``executor.core.Pickler``).
 In a worker, ``ForkingPickler``, with which a stage's own process pools pickle, sends what
 cloudpickle sends by value as the coordinator does, a copy of a ``TypeVar`` among it, sends as
 cloudpickle does each object of a type only cloudpickle pickles (a module, a mapping proxy, a code
-object, ...) but a text file, which it refuses where it is open for update and else sends at the
-character its sender had read to, alone or inside what it sends by value, and pickles everything
-else as it would alone
+object, ...) but a text file, which it refuses where it is open for update and else, where
+cloudpickle copies it, sends at the character its sender had read to, alone or inside what it
+sends by value, and pickles everything else as it would alone
 (``executor.core._forking_reducer_override``). A function it sends with one version of its
 module's code loads, in each process, into the one namespace that process keeps for that version,
 and a module it sends with that version loads as that namespace's module, with its own values
@@ -1958,10 +1958,11 @@ def _helper_iterated_file(stack: contextlib.ExitStack[bool | None]) -> io.TextIO
 
 
 # One text file for each case but a tty's in which `_reduce_text_file` hands a file to
-# cloudpickle's refusal (`_file_reduce`): its name, a function that makes it (a file it opens
-# closes with the test's `ExitStack`), and a part of cloudpickle's message. On Linux, where a tty
-# is not seekable, a tty meets the same refusal without the `isatty()` check, so its row would
-# test cloudpickle alone; `test_a_stage_pool_refuses_a_tty_without_seeking_it` tests that check.
+# cloudpickle's refusal (`_file_reduce`): its name, a function that makes it (a file it opens and
+# leaves open closes with the test's `ExitStack`), and a part of cloudpickle's message. On Linux,
+# where a tty is not seekable, a tty meets the same refusal without the `isatty()` check, so its
+# row would test cloudpickle alone; `test_a_stage_pool_refuses_a_tty_without_seeking_it` tests
+# that check.
 _FILES_CLOUDPICKLE_REFUSES: list[
     tuple[str, Callable[[contextlib.ExitStack[bool | None]], io.TextIOWrapper], str]
 ] = [
