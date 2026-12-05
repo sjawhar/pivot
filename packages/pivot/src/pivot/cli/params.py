@@ -149,7 +149,8 @@ def params_diff(
 
     head_params = head_result["params"]
 
-    if not head_params and not workspace_params:
+    # With --json, stdout stays the list of changes: [] here, as when no parameter changed
+    if not head_params and not workspace_params and output_format != OutputFormat.JSON:
         _echo_table(
             "No parameters found in registered stages.",
             has_rows=False,

@@ -325,6 +325,73 @@ def test_params_diff_json_format(
     assert parsed[0]["change_type"] == "modified"
 
 
+# A pipeline.py none of whose registered stages takes parameters: `cut` takes them, but it is
+# mapped over the files of `plan`'s directory output, so before `plan` has run it is not
+# expanded and its instances' parameters cannot be read. Each case adds its own stages.
+_PLAN_AND_CUT = """\
+from typing import Annotated
+
+from pivot import Pipeline, StageParams, directory, loaders, stage
+
+
+class CutParams(StageParams):
+    factor: int = 2
+
+
+@stage
+def plan(
+    raw: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in raw.items()}
+
+
+@stage
+def cut(entry: dict[str, int], params: CutParams) -> dict[str, int]:
+    return {"cut": entry["value"] * params.factor}
+
+
+with Pipeline("p") as pipeline:
+"""
+
+_PLAN = 'plan(pipeline.input("plan.yaml", t=dict[str, int]))'
+
+_NO_GIT_WARNING = "Warning: Not in a git repository or no commits yet.\n"
+
+
+@pytest.mark.parametrize(
+    ("registered", "stderr"),
+    [
+        pytest.param("pass", "", id="no-stage"),
+        pytest.param(_PLAN, _NO_GIT_WARNING, id="stage-without-params"),
+        pytest.param(
+            f"cut(pipeline.map({_PLAN}), params=CutParams())",
+            _NO_GIT_WARNING
+            + "Mapped stages, not yet expanded (1):\n"
+            + "  p/cut\n    waits for 'p/plan': No previous run\n",
+            id="mapped-stage-not-expanded",
+        ),
+    ],
+)
+def test_params_diff_json_with_no_parameters_writes_an_empty_list(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, registered: str, stderr: str
+) -> None:
+    """With no parameters to compare, `params diff --json` writes the empty list of changes it
+    writes when none changed, so stdout holds one JSON document. Stderr holds the discovery log,
+    the warning that .git holds no commit once a stage's HEAD lock is looked up, and the note
+    naming a mapped stage not yet expanded."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(f"{_PLAN_AND_CUT}    {registered}\n")
+        (cwd / "data" / "raw").mkdir(parents=True)
+        (cwd / "data" / "raw" / "plan.yaml").write_text("a: 1\n")
+
+        result = runner.invoke(cli.cli, ["params", "diff", "--json"])
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout) == [], result.stdout
+    discovered = f"Discovered {cwd / 'pipeline.py'}\nLoaded pipeline: p\n"
+    assert result.stderr == discovered + stderr, result.stderr
+
+
 def test_params_diff_md_format(
     mock_discovery: compose.Pipeline,
     runner: click.testing.CliRunner,
