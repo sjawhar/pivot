@@ -48,12 +48,13 @@ if getattr(rich.text, "_re_whitespace", None) == RICH_TRAILING_WHITESPACE:
 
 
 def escape(markup: str) -> str:
-    """``markup`` escaped for Rich's markup parse.
+    """``markup`` escaped for Rich's markup parse, as ``rich.markup.escape`` escapes it.
 
     While Rich's tag pattern is ``LINEAR_TAGS``, the escape searches with it, in time linear in
-    the text's length, and gives the text of ``rich.markup.escape`` from rich 13.5.0 on (rich
-    14.2.0's) whatever the release. When Rich's tag pattern is not rich 14.2.0's, so this module
-    left it in place, the escape is Rich's own: ``rich.markup.escape`` of that release.
+    the text's length. Its text is that of ``rich.markup.escape`` as rich 13.5.0 to 15.0.0 hold
+    it; pivot requires rich 13.5.0 or later, whose escape adds a backslash after a text that ends
+    with one. When Rich's tag pattern is not rich 14.2.0's, so this module left it in place, the
+    escape is Rich's own: ``rich.markup.escape`` of that release.
     """
     # Read with getattr, as the replacement above reads it: a Rich that renamed or dropped
     # ``RE_TAGS`` gets its own escape too, not an AttributeError.
