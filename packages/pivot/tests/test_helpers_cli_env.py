@@ -1,23 +1,12 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import pathlib
 
 import pytest
 
 from tests import helpers
 
-if TYPE_CHECKING:
-    import pathlib
-
-
-def _helper_in_tmp_path(
-    values: dict[str, str | None], tmp_path: pathlib.Path
-) -> dict[str, str | None]:
-    """``values`` with ``{tmp_path}`` in each string replaced by ``tmp_path``."""
-    return {
-        key: None if value is None else value.format(tmp_path=tmp_path)
-        for key, value in values.items()
-    }
+_HOME = pathlib.Path("/pivot-test-home")
 
 
 @pytest.mark.parametrize(
@@ -61,14 +50,14 @@ def _helper_in_tmp_path(
         ),
         pytest.param(
             {"PIVOT_CACHE_DIR": "/dev-cache"},
-            {"PIVOT_CACHE_DIR": "{tmp_path}/cache"},
-            {"PIVOT_CACHE_DIR": "{tmp_path}/cache"},
+            {"PIVOT_CACHE_DIR": "/test-cache"},
+            {"PIVOT_CACHE_DIR": "/test-cache"},
             id="extra-sets-pivot-variable",
         ),
         pytest.param(
             {"HOME": "/dev-home"},
             dict[str, str | None](),
-            {"HOME": "{tmp_path}/home"},
+            {"HOME": str(_HOME)},
             id="home-is-home",
         ),
         pytest.param(
@@ -81,7 +70,6 @@ def _helper_in_tmp_path(
 )
 def test_cli_env_applies_its_rule(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
     host: dict[str, str],
     extra: dict[str, str | None],
     expected: dict[str, str | None],
@@ -93,11 +81,9 @@ def test_cli_env_applies_its_rule(
         monkeypatch.delenv(key, raising=False)
     for key, value in host.items():
         monkeypatch.setenv(key, value)
-    home = tmp_path / "home"
-    wanted = _helper_in_tmp_path(expected, tmp_path)
 
-    env = helpers.cli_env(home, **_helper_in_tmp_path(extra, tmp_path))
+    env = helpers.cli_env(_HOME, **extra)
 
     assert {key: env[key] for key in expected if key in env} == {
-        key: value for key, value in wanted.items() if value is not None
+        key: value for key, value in expected.items() if value is not None
     }

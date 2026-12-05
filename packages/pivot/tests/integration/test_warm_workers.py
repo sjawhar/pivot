@@ -1136,8 +1136,9 @@ elif (
 
 
 def _helper_logging_vars(tmp_path: pathlib.Path) -> tuple[dict[str, str], pathlib.Path]:
-    """The variables to add to ``helpers.cli_env`` that run the worker-log hook in every process
-    the command starts, and the path of the log the hook writes (``tmp_path``/workers.log)."""
+    """The variables to add to ``helpers.cli_env`` that give the command a cache of its own and a
+    colour terminal and run the worker-log hook in every process it starts, and the path of the
+    log the hook writes (``tmp_path``/workers.log)."""
     hook = tmp_path / "hook"
     hook.mkdir()
     (hook / "sitecustomize.py").write_text(_WORKER_LOG_HOOK)
