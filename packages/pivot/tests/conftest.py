@@ -29,8 +29,8 @@ import pytest
 from moto import server as moto_server
 
 # shell_isolation.py runs before the first `from pivot` below: pivot.metrics reads PIVOT_METRICS
-# when it is imported. pivot-tui's conftest loads it under the same name, so a run of both suites
-# in one process shares one module.
+# when it is imported. pivot-tui's conftest loads it under the same name, so in a run of both
+# suites in one process both conftests bind the fixtures of one module.
 _SHELL_ISOLATION = "pivot_tests_shell_isolation"
 if _SHELL_ISOLATION not in sys.modules:
     _spec = importlib.util.spec_from_file_location(

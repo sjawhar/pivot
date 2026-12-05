@@ -244,11 +244,18 @@ def module_max_workers_source(tmp_path_factory: pytest.TempPathFactory) -> str:
         return config_io.get_config_value("core.max_workers")[1].value
 
 
+@pytest.fixture(scope="module")
+def module_home() -> str:
+    """The ``HOME`` a module-scoped fixture sees: the session's, not a test's."""
+    return os.environ["HOME"]
+
+
 def _isolated_observation(environ: Mapping[str, str]) -> dict[str, object]:
     """What the inner test sees in a process started with ``environ`` once the conftest has
     isolated it: of ``environ``'s ``PIVOT*`` variables only the suite's own inputs, no
     ``VIRTUAL_ENV``, metrics off, Pivot's default ``core.max_workers`` in a module-scoped fixture
-    and after ``monkeypatch.undo()``, no global config, and git's background maintenance off."""
+    and after ``monkeypatch.undo()``, no global config, a ``HOME`` of the test's own after
+    ``monkeypatch.undo()``, and git's background maintenance off."""
     return {
         "pivot_variables": {
             key: environ[key] for key in shell_isolation.SHELL_VARIABLES_KEPT if key in environ
@@ -258,6 +265,7 @@ def _isolated_observation(environ: Mapping[str, str]) -> dict[str, object]:
         "module_max_workers_source": "default",
         "max_workers_source": "default",
         "global_config_exists": False,
+        "home_of_its_own": True,
         "maintenance_auto": "false\n",
     }
 
@@ -268,15 +276,17 @@ def test_a_pivot_command_in_the_test_process_reads_no_shell_setting(
     pipeline_dir: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     module_max_workers_source: str,
+    module_home: str,
 ) -> None:
     """``pivot checkout`` runs in this process and registers its project in the cache it links
     from (``config.register_cache_use``); this process holds none of the shell's Pivot settings.
     Pivot's configuration is read after ``monkeypatch.undo()``, which tests call between Pivot
     runs (tests/cli/test_map_membership_reads.py), and in a module-scoped fixture: both read a
-    ``HOME`` of the suite's, not the shell's.
+    ``HOME`` of the suite's, not the shell's, and the test's ``HOME`` outlasts the undo.
 
     With ``SHELL_ISOLATION_REPORT`` set (the outer test below sets it) it first writes what it
-    saw there as JSON, with the rootdir pytest chose and this process's ``DOCKER_CONFIG``.
+    saw there as JSON, with the rootdir pytest chose and the paths the session points back at the
+    shell's home (``DOCKER_CONFIG``, ``UV_CACHE_DIR``, ``UV_PYTHON_INSTALL_DIR``).
     """
     result = runner.invoke(cli.cli, ["checkout"])
     monkeypatch.undo()
@@ -298,6 +308,7 @@ def test_a_pivot_command_in_the_test_process_reads_no_shell_setting(
         "module_max_workers_source": module_max_workers_source,
         "max_workers_source": max_workers_source,
         "global_config_exists": config_files.get_global_config_path().exists(),
+        "home_of_its_own": os.environ["HOME"] != module_home,
         "maintenance_auto": maintenance.stdout,
     }
     report = os.environ.get("SHELL_ISOLATION_REPORT")
@@ -308,6 +319,8 @@ def test_a_pivot_command_in_the_test_process_reads_no_shell_setting(
                     **observed,
                     "rootdir": str(request.config.rootpath),
                     "docker_config": os.environ.get("DOCKER_CONFIG"),
+                    "uv_cache_dir": os.environ.get("UV_CACHE_DIR"),
+                    "uv_python_install_dir": os.environ.get("UV_PYTHON_INSTALL_DIR"),
                 }
             )
         )
@@ -334,10 +347,12 @@ def test_a_suite_started_from_a_configured_shell_reads_and_writes_none_of_its_se
 ) -> None:
     """Each suite's inner test, run as CI runs that suite (pivot-tui from its own rootdir), from a
     shell with a Pivot cache, a global Pivot config, Pivot variables, a virtualenv, git's
-    background maintenance on, ``PYTEST_ADDOPTS`` and no ``DOCKER_CONFIG``: of the shell's
+    background maintenance on, and no ``DOCKER_CONFIG`` or uv directory variables: of the shell's
     ``PIVOT*`` variables the inner test sees only the suite's own inputs
     (``SHELL_VARIABLES_KEPT``), nothing is written into the shell's cache or ``~/.config/pivot/``,
-    docker still reads the shell's ``~/.docker``, and pytest picks the suite's rootdir."""
+    docker and uv still read the shell's ``~/.docker`` and uv cache and Pythons, and pytest picks
+    the suite's rootdir. The child starts without this process's ``PYTEST_ADDOPTS``, which this
+    test sets to a selection of no test so that a leak fails."""
     monkeypatch.setenv("PYTEST_ADDOPTS", "-k no_test_matches_this_selection")
     cache = tmp_path / "shell-cache"
     cache.mkdir()
@@ -352,9 +367,16 @@ def test_a_suite_started_from_a_configured_shell_reads_and_writes_none_of_its_se
     # The shell's PYTEST_ADDOPTS (a -k above that selects nothing) would join the child's command
     # line and leave it no test to run; the child gets none, so it runs the one test named below.
     env.pop("PYTEST_ADDOPTS", None)
-    # A shell without DOCKER_CONFIG, whatever this process holds: the child's isolate_session_home
-    # then sets it to this shell's ~/.docker.
-    env.pop("DOCKER_CONFIG", None)
+    # A shell without DOCKER_CONFIG and uv's directories, whatever this process holds: the child's
+    # isolate_session_home then points each at this shell's home.
+    for variable in (
+        "DOCKER_CONFIG",
+        "UV_CACHE_DIR",
+        "XDG_CACHE_HOME",
+        "UV_PYTHON_INSTALL_DIR",
+        "XDG_DATA_HOME",
+    ):
+        env.pop(variable, None)
     env.setdefault("PIVOT_TEST_UV", "/pivot-test-shell/bin/uv")
     env.update(
         PIVOT_CACHE_DIR=str(cache),
@@ -397,6 +419,8 @@ def test_a_suite_started_from_a_configured_shell_reads_and_writes_none_of_its_se
         **_isolated_observation(env),
         "rootdir": str(rootdir),
         "docker_config": str(home / ".docker"),
+        "uv_cache_dir": str(home / ".cache" / "uv"),
+        "uv_python_install_dir": str(home / ".local" / "share" / "uv" / "python"),
     }
     assert sorted(cache.iterdir()) == [], "Should write nothing into the shell's cache"
     assert sorted(global_config.parent.iterdir()) == [global_config]

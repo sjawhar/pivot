@@ -21,7 +21,8 @@ import pytest
 
 # pivot's tests/shell_isolation.py runs before the first `from pivot` below: pivot.metrics reads
 # PIVOT_METRICS when it is imported. It is loaded by path, which keeps pivot's tests directory off
-# sys.path, under the name pivot's conftest uses, so a run of both suites shares one module.
+# sys.path, under the name pivot's conftest uses, so in a run of both suites both conftests bind
+# the fixtures of one module.
 _SHELL_ISOLATION = "pivot_tests_shell_isolation"
 if _SHELL_ISOLATION not in sys.modules:
     _spec = importlib.util.spec_from_file_location(

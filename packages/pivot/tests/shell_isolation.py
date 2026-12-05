@@ -4,11 +4,12 @@
 file by path at their top, before their first ``from pivot import`` (``pivot.metrics`` reads
 ``PIVOT_METRICS`` when it is imported), call ``isolate_from_shell(os.environ)``, and bind
 ``isolate_session_home`` and ``isolate_home`` into their own namespace so pytest applies them to
-their suite. Both load it under one name in ``sys.modules``, so a run of both suites in one
-process shares one module and one ``_home_ids`` counter. No conftest above both suites would do:
-CI runs pivot-tui's suite with ``packages/pivot-tui`` as its rootdir, which loads no conftest
-above it. This file imports nothing from Pivot or from either suite, and importing it changes
-nothing.
+their suite. Both load it under one name in ``sys.modules``, so in a run of both suites in one
+process the fixtures they bind share one ``_home_ids`` counter (a module that imports
+``tests.shell_isolation`` for its constants gets a second copy, whose fixtures nothing binds).
+No conftest above both suites would do: CI runs pivot-tui's suite with ``packages/pivot-tui`` as
+its rootdir, which loads no conftest above it. This file imports nothing from Pivot or from either
+suite, and importing it changes nothing.
 """
 
 from __future__ import annotations
@@ -101,25 +102,38 @@ def _new_home(tmp_path_factory: pytest.TempPathFactory) -> str:
     return str(tmp_path_factory.mktemp(f"home-{next(_home_ids)}", numbered=False))
 
 
+# What the session points back at the shell's home, each a (variable, the variable that already
+# moves it off ~, the path under the shell's home the program reads by default) row: docker's
+# config, so fake_gcs_server's docker keeps the developer's context and credential helpers, and
+# uv's cache and Python installs, so a test that runs uv reuses what the developer has downloaded.
+_POINTED_BACK = (
+    ("DOCKER_CONFIG", None, ".docker"),
+    ("UV_CACHE_DIR", "XDG_CACHE_HOME", ".cache/uv"),
+    ("UV_PYTHON_INSTALL_DIR", "XDG_DATA_HOME", ".local/share/uv/python"),
+)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def isolate_session_home(tmp_path_factory: pytest.TempPathFactory) -> Generator[None]:
     """Give the session a ``HOME`` of its own: the one a module-scoped fixture, or a
     session-scoped one a test requests, sees, since pytest sets those up after the autouse
     session fixtures and before the function-scoped ``isolate_home``.
 
-    ``DOCKER_CONFIG`` is first set to the shell's ``~/.docker``, where docker looks by default,
-    when the shell had a ``HOME`` and no ``DOCKER_CONFIG``: the docker commands
-    ``fake_gcs_server`` runs keep the developer's docker context and credential helpers. Docker's
-    config is not Pivot's; the suite keeps only ``~/.config/pivot/`` and the Pivot cache from the
-    shell.
+    Every program that reads ``~`` sees this empty ``HOME``: git, boto3 and uv's own config lose
+    the shell's files there as Pivot does. Each variable of ``_POINTED_BACK`` that neither it nor
+    its ``XDG_*`` variable already sets is first set to the path under the shell's home (``~`` as
+    ``os.path.expanduser`` reads it, which falls back to the user database without ``HOME``) where
+    its program looks by default. None of them is Pivot's configuration.
 
-    Both are set through a ``pytest.MonkeyPatch`` of this fixture's own and put back when the
+    All are set through a ``pytest.MonkeyPatch`` of this fixture's own and put back when the
     session ends.
     """
     with pytest.MonkeyPatch.context() as patch:
-        shell_home = os.environ.get("HOME")
-        if shell_home and "DOCKER_CONFIG" not in os.environ:
-            patch.setenv("DOCKER_CONFIG", str(pathlib.Path(shell_home) / ".docker"))
+        shell_home = pathlib.Path(os.path.expanduser("~"))
+        if shell_home.is_absolute():
+            for variable, moved_by, default in _POINTED_BACK:
+                if variable not in os.environ and (moved_by is None or moved_by not in os.environ):
+                    patch.setenv(variable, str(shell_home / default))
         patch.setenv("HOME", _new_home(tmp_path_factory))
         yield
 
