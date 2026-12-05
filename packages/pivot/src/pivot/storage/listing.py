@@ -569,6 +569,22 @@ def read_bytes(
     return _read_located(committed, record, cache_dir, on_stale=on_stale)[0]
 
 
+def read_bytes_if_matching(
+    committed: pathlib.Path, record: DirHash, cache_dir: pathlib.Path | None
+) -> CheckedBytes | None:
+    """The bytes of the listing file at ``committed`` if they hash to ``record`` (and pass the
+    cache-object collision check of ``_resolve``), else None, with no warning."""
+    try:
+        found = committed.read_bytes()
+    except OSError as e:
+        logger.debug("%s: cannot be read (%s); passed over", committed, e.strerror or e)
+        return None
+    if digest(found) != record["hash"]:
+        logger.debug("%s: does not hash to directory %s; passed over", committed, record["hash"])
+        return None
+    return _resolve(found, committed, record, cache_dir, on_stale=OnStale.WARN)[0]
+
+
 def parse(data: CheckedBytes, record: DirHash, source: pathlib.Path | str) -> DirListing:
     """Decode listing bytes checked against ``record``, naming ``source`` on error."""
     try:

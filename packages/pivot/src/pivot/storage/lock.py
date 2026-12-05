@@ -1183,18 +1183,24 @@ def _hashed_directory(
     record: DirHash,
     hashed_dirs: Mapping[str, listing.HashedDirectory],
     source: pathlib.Path,
+    target: pathlib.Path,
     cache_dir: pathlib.Path | None,
 ) -> tuple[bytes, listing.DirListing]:
     """The listing bytes and members of directory ``record``: the caller's, else the committed
-    listing file at ``source`` or the cache's object (``listing.read_bytes``), checked against
-    ``record``. A run-cache hit or an output already on disk records a directory this run did
-    not list. ``source`` is the file beside the stage's current lock, which need not be where
-    the caller writes the listing (``StageLock.write``)."""
+    listing, checked against ``record``, for a directory this run did not list (a run-cache hit
+    or an output already on disk). That is read from ``source``, the file beside the stage's
+    current lock, when it is not ``target``, the file ``StageLock.write`` writes, with no
+    warning when its bytes do not hash to ``record``, since the write replaces it; then from
+    ``target`` or the cache's object (``listing.read_bytes``)."""
     if record["hash"] in hashed_dirs:
         hashed = hashed_dirs[record["hash"]]
         return hashed["data"], hashed["listing"]
-    data = listing.read_bytes(source, record, cache_dir)
-    return data, listing.parse(data, record, source)
+    if source != target:
+        data = listing.read_bytes_if_matching(source, record, cache_dir)
+        if data is not None:
+            return data, listing.parse(data, record, source)
+    data = listing.read_bytes(target, record, cache_dir)
+    return data, listing.parse(data, record, target)
 
 
 def _recorded_paths(
@@ -1387,10 +1393,12 @@ class StageLock:
         dependency named in ``input_paths`` (a pipeline input, by its project-relative path)
         has its listing at ``listing.input_listing_path``; both in the configured stages
         directory, beside the lock this writes. A listing comes from ``hashed_dirs`` (by
-        directory hash), else from the committed file beside the stage's current lock or the
-        cache object in ``cache_dir``. That lock is the one the last ``read`` took, or this lock
-        in the configured directory once a ``write`` has written it there; before either, the
-        one ``current_stages_dir`` names, resolved only when ``hashed_dirs`` lacks some listing.
+        directory hash), else from the committed file beside the stage's current lock when its
+        bytes hash to the directory, else from the file this writes or the cache object in
+        ``cache_dir`` (``_hashed_directory``). That lock is the one the last ``read`` took, or
+        this lock in the configured directory once a ``write`` has written it there; before
+        either, the one ``current_stages_dir`` names, resolved only when ``hashed_dirs`` lacks
+        some listing.
         Each listing, and the restart proof, is written before the lock, so no lock names a
         listing not yet written and none stands without its proof; a file already holding the
         bytes is left as it is.
@@ -1417,8 +1425,6 @@ class StageLock:
             for identity, hash_info in _ensure_identity_keys(data["dep_hashes"]).items()
             if is_dir_hash(hash_info) and identity in input_paths
         }
-        # Where a listing ``hashed_dirs`` lacks is read: beside the stage's current lock
-        # (``_source_known``).
         source_dir = self._read_stages_dir
         if not self._source_known and any(
             record["hash"] not in hashed_dirs
@@ -1432,6 +1438,7 @@ class StageLock:
                 hash_info,
                 hashed_dirs,
                 listing.output_listing_path(source_dir, identity),
+                target,
                 cache_dir,
             )
             to_write.append(
@@ -1455,6 +1462,7 @@ class StageLock:
                 hash_info,
                 hashed_dirs,
                 listing.input_listing_path(source_dir, input_path),
+                target,
                 cache_dir,
             )
             to_write.append(
