@@ -904,7 +904,7 @@ List configured remote storage locations.
 pivot remote list
 ```
 
-Shows all remotes configured in the project, with the default marked.
+Shows the configured remotes, with the default marked. Remotes and `default_remote` merge the global file (`~/.config/pivot/config.yaml`) and the project file (`.pivot/config.yaml`), as `pivot config list` shows them; where both set the same key, the project file wins.
 
 ---
 
