@@ -10,25 +10,35 @@ The threshold file gives each scenario its own limits, {"<scenario>": {"wall_pct
 "cpu_pct": N}}, because scenarios differ in noise: a warm no-op and a cold build do not vary
 alike.
 
-With --threshold-file, a scenario's metric is a REGRESSION only when both hold: the head's median
-exceeds the base's by more than that scenario's `wall_pct` or `cpu_pct` (the minimum effect),
-and a bootstrap 95% interval of the median per-rep ratio head/base, pairing reps by their `rep`
-number, lies entirely above 1 (the change is not the job's own noise). It exits 0 when nothing
-regressed, 1 when something did, and 2 when the files cannot be compared: a file is missing or
-cannot be read, is not UTF-8, or cannot be parsed (JSON nested too deeply, or an integer too long
-to read, included), a field has the wrong JSON type, a timing is not a positive finite number or
-is too large for a float, a limit, the change between medians or a threshold derived from it is
-not a finite number, a command failed, a scenario is on one side only or lacks a limit, a side's
-reps are not 0 to n-1 once each, or the two ran on machines with different core counts.
+The gate tests one statistic, the median per-rep ratio head[i] / base[i], pairing the reps of the
+two sides by their `rep` number. run.py interleaves base and head within each rep, so a pair
+shares the machine's state, and a change of speed during the job moves both sides of a pair. The
+change between the two sides' medians does not pair the reps: in a job whose times fall in two
+groups, each median can sit at the edge of a group, where a difference of two reps can move it by
+2% or more.
+
+With --threshold-file, a scenario's metric is a REGRESSION only when both hold: the median per-rep
+ratio is above 1 by more than that scenario's `wall_pct` or `cpu_pct` (the minimum effect), and a
+paired bootstrap 95% interval of that same median lies entirely above 1 (the change is not the
+job's own noise). It exits 0 when nothing regressed, 1 when something did, and 2 when the files
+cannot be compared: a file is missing or cannot be read, is not UTF-8, or cannot be parsed (JSON
+nested too deeply, or an integer too long to read, included), a field has the wrong JSON type, a
+timing is not a positive finite number or is too large for a float, a limit, the median per-rep
+ratio or a threshold derived from it is not a finite number, a command failed, a scenario is on
+one side only or lacks a limit, a side's reps are not 0 to n-1 once each, or the two ran on
+machines with different core counts.
 
 An A/A run measures the same build on both sides. With --derive-threshold, it prints a threshold
-file: for each scenario and metric, three times the largest absolute change between the two
-medians of any A/A run that measured it, rounded up to a whole percent and at least 2. The A/A
-runs are either result-file pairs or samples from a calibration file. Its `samples` must be a
-non-empty list that names at least one scenario; otherwise it derives no limits and exits 2.
+file: for each scenario and metric, three times the largest absolute change of the median per-rep
+ratio (its percent from 1) of any A/A run that measured it, rounded up to a whole percent and at
+least 2, so each limit is a limit on the statistic the gate tests. The A/A runs are either
+result-file pairs or samples from a calibration file. Its `samples` must be a non-empty list that
+names at least one scenario; otherwise it derives no limits and exits 2.
 
---write-calibration records each A/A run's per-scenario changes, with the GitHub Actions run,
-attempt and job that produced it, so the thresholds can be rebuilt after the artifacts expire.
+--write-calibration records each A/A run's changes of the median per-rep ratio, with the GitHub
+Actions run, attempt and job that produced it, so the thresholds can be rebuilt after the
+artifacts expire. A sample may also carry other keys, such as `source`, which says where its
+result files came from; only `changes` is read.
 """
 
 from __future__ import annotations
@@ -50,7 +60,7 @@ _FLOOR_PCT = 2
 _BOOTSTRAP_RESAMPLES = 10_000
 _BOOTSTRAP_SEED = 0
 
-# scenario -> limit key ("wall_pct" or "cpu_pct") -> percent change from base to head median
+# scenario -> limit key ("wall_pct" or "cpu_pct") -> percent change of median per-rep ratio from 1
 type _Changes = dict[str, dict[str, float]]
 
 
@@ -64,13 +74,25 @@ class _Row(TypedDict):
 
 
 class _Sample(TypedDict):
-    """One A/A run's entry in calibration.json: the job that measured it, and its changes."""
+    """One A/A run's entry in calibration.json: the job that measured it, and its changes.
+
+    Its changes are changes of the median per-rep ratio, the statistic the gate tests.
+    """
 
     sample: int
     run: int
     attempt: int
     job: int
     changes: _Changes
+
+
+class Verdict(TypedDict):
+    """The gate's decision on one scenario's metric, and the numbers it rests on."""
+
+    regressed: bool
+    ratio: float  # the median per-rep ratio head[i] / base[i]
+    low: float  # the paired bootstrap 95% interval of that median
+    high: float
 
 
 class _CannotCompareError(Exception):
@@ -200,15 +222,27 @@ def _paired(
     return paired
 
 
+def _ratios(base: list[float], head: list[float]) -> list[float]:
+    """The per-rep ratios head[i] / base[i] of two sides in rep order."""
+    return [h / b for b, h in zip(base, head, strict=True)]
+
+
+def median_ratio(base: list[float], head: list[float]) -> float:
+    """The median per-rep ratio head[i] / base[i]: the one statistic of the gate."""
+    return statistics.median(_ratios(base, head))
+
+
 def ratio_interval(base: list[float], head: list[float]) -> tuple[float, float]:
     """Paired bootstrap 95% interval of the median per-rep ratio head[i] / base[i].
+
+    It is the interval of the same statistic that `judge` tests.
 
     run.py interleaves base and head within each rep, so rep i of each side shares the
     machine's state at that moment. Each resample draws reps with replacement and takes the
     median of their ratios, so a few fast or slow head reps move one ratio each rather than
     moving the head's median from one cluster of a bimodal job to another.
     """
-    ratios = [h / b for b, h in zip(base, head, strict=True)]
+    ratios = _ratios(base, head)
     rng = random.Random(_BOOTSTRAP_SEED)
     n = len(ratios)
     medians = sorted(
@@ -220,18 +254,34 @@ def ratio_interval(base: list[float], head: list[float]) -> tuple[float, float]:
     ]
 
 
+def judge(base: list[float], head: list[float], limit_pct: float) -> Verdict:
+    """The gate's verdict on one scenario's metric, whose limit is `limit_pct` percent.
+
+    A REGRESSION needs both: the median per-rep ratio is above 1 + limit_pct / 100 (the minimum
+    effect), and its paired bootstrap 95% interval lies entirely above 1 (not the job's noise).
+    """
+    ratio = median_ratio(base, head)
+    low, high = ratio_interval(base, head)
+    return Verdict(
+        regressed=ratio > 1 + limit_pct / 100 and low > 1, ratio=ratio, low=low, high=high
+    )
+
+
 def _changes(paired: dict[str, dict[_Metric, tuple[list[float], list[float]]]]) -> _Changes:
-    """Each scenario's change between medians; a change that is not finite cannot be compared."""
+    """Each scenario's change of the median per-rep ratio from 1, in percent.
+
+    A change that is not finite cannot be compared.
+    """
     changes = dict[str, dict[str, float]]()
     for scenario, by_metric in paired.items():
         changes[scenario] = {}
         for metric, key in _METRICS:
             base_values, head_values = by_metric[metric]
-            base, head = statistics.median(base_values), statistics.median(head_values)
-            change = (head - base) / base * 100
+            ratio = median_ratio(base_values, head_values)
+            change = (ratio - 1) * 100
             if not math.isfinite(change):
                 raise _CannotCompareError(
-                    f"{scenario} {metric}: the change from {base!r} to {head!r} is not finite"
+                    f"{scenario} {metric}: the median per-rep ratio {ratio!r} is not finite"
                 )
             changes[scenario][key] = change
     return changes
@@ -396,15 +446,15 @@ def main(argv: list[str] | None = None) -> int:
             base_values, head_values = by_metric[metric]
             base, head = statistics.median(base_values), statistics.median(head_values)
             change, limit = changes[scenario][key], limits[scenario][key]
-            low, high = ratio_interval(base_values, head_values)
-            verdict = "ok"
-            if head > base * (1 + limit / 100) and low > 1:
-                verdict = "REGRESSION"
+            verdict = judge(base_values, head_values, limit)
+            outcome = "ok"
+            if verdict["regressed"]:
+                outcome = "REGRESSION"
                 regressed = True
             print(
-                f"{verdict:10} {scenario} {metric}: base {base:.3f} head {head:.3f} "
-                + f"({change:+.1f}%, limit +{limit}%; "
-                + f"95% CI {(low - 1) * 100:+.1f}% to {(high - 1) * 100:+.1f}%)"
+                f"{outcome:10} {scenario} {metric}: base {base:.3f} head {head:.3f} "
+                + f"(median per-rep ratio {change:+.1f}%, limit +{limit}%; 95% CI "
+                + f"{(verdict['low'] - 1) * 100:+.1f}% to {(verdict['high'] - 1) * 100:+.1f}%)"
             )
     return 1 if regressed else 0
 

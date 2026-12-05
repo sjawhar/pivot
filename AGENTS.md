@@ -90,14 +90,17 @@ Follow `docs/contributing/style.md` (imports, Python 3.13 types, TypedDict, simp
   the `benchmark` label before its final review (`gh pr edit <n> --add-label benchmark`), so the gate runs on the
   final head. Without the label Benchmark skips every job. The run costs about 130 job-minutes of a cap all of the
   account's repositories share, so add it when the change is ready for that review, not earlier.
-- The gate's rule and the threshold commands are in the `benchmarks/compare.py` docstring. A change under
-  `benchmarks/` changes the gate itself, because the job runs `compare.py` and `threshold.json` from the merge
-  commit: review it as such.
+- The gate compares each scenario's median per-rep ratio head/base with its limit, and each limit is three times the
+  largest such change of the A/A samples, at least 2%. The rule and the threshold commands are in the
+  `benchmarks/compare.py` docstring. A change under `benchmarks/` changes the gate itself, because the job runs
+  `compare.py` and `threshold.json` from the merge commit: review it as such.
 - To recalibrate, take four or more A/A samples, each from its own `workflow_dispatch` run of Benchmark with `base`
-  and `head` set to the same ref (not a re-run: GitHub keeps artifacts only for a run's last attempt), write a new
-  `benchmarks/calibration.json` with `compare.py --write-calibration`, then derive `benchmarks/threshold.json`
-  from it. To give new scenarios limits, run those samples with the `projects` input naming only the projects
-  that have them, write their samples with `--write-calibration` to a separate file, add them to the `samples` of
-  `benchmarks/calibration.json` under new sample numbers, and derive `threshold.json` from the whole file.
+  and `head` set to the same ref (not a re-run: a run whose next attempt ran every job again kept only the artifacts of
+  its last attempt, as run 39422515292 did, and a run whose next attempt ran only its failed job kept both, as runs
+  40398791765 and 40454958651 did), write a new `benchmarks/calibration.json` with `compare.py --write-calibration`,
+  then derive `benchmarks/threshold.json` from it. To give new scenarios limits, run those samples with the `projects`
+  input naming only the projects that have them, write their samples with `--write-calibration` to a separate file,
+  add them to the `samples` of `benchmarks/calibration.json` under new sample numbers, and derive `threshold.json`
+  from the whole file.
 - Never pin `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS` or `MKL_NUM_THREADS` for a measurement: the benchmark runs
   pivot with a user's environment.
