@@ -504,22 +504,22 @@ def test_add_remote_keeps_the_mode_of_the_project_file(config_project: Path, mod
 
 
 @pytest.mark.parametrize(
-    ("umask", "expected_mode"),
+    "umask",
     [
-        pytest.param(0o022, 0o644, id="umask-022"),
-        pytest.param(0o027, 0o640, id="umask-027"),
+        pytest.param(0o002, id="umask-002"),
+        pytest.param(0o022, id="umask-022"),
+        pytest.param(0o077, id="umask-077"),
     ],
 )
-def test_add_remote_creates_the_project_file_with_the_umask_mode(
-    config_project: Path, umask: int, expected_mode: int
-) -> None:
-    """A project file the edit creates gets the mode a new file gets under the umask."""
+def test_add_remote_creates_the_project_file_private(config_project: Path, umask: int) -> None:
+    """A project file the edit creates is readable by its owner alone (0o600), whatever the
+    umask: a remote URL can hold credentials."""
     config_path = config_project / ".pivot" / "config.yaml"
 
     with helpers.umask(umask):
         remote_config.add_remote("origin", "s3://b/p")
 
-    assert stat.S_IMODE(config_path.stat().st_mode) == expected_mode
+    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize(
@@ -533,7 +533,7 @@ def test_add_remote_writes_through_a_link_to_a_missing_project_file(
     config_project: Path, relative: str | None
 ) -> None:
     """A project file that is a link to a file not yet made stays that link; the edit makes the
-    file it names, with the umask's mode."""
+    file it names, readable by its owner alone (0o600)."""
     target = config_project / "elsewhere" / "config.yaml"
     target.parent.mkdir()
     config_path = config_project / ".pivot" / "config.yaml"
@@ -546,4 +546,4 @@ def test_add_remote_writes_through_a_link_to_a_missing_project_file(
     assert config_path.is_symlink(), "the project file is no longer a link"
     assert os.readlink(config_path) == link
     assert target.read_text() == "remotes:\n  origin: s3://b/p\n"
-    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
