@@ -37,6 +37,8 @@ Example response:
 
 **Artifact identities:** every artifact identity in a response is sent as an object `{"producer": "<stage>", "key": "<output key or null>"}`. That covers `stage_info`, `explain`, and the events returned by `events_since`, including each `stage_completed.output_summary[].identity`.
 
+**URL credentials:** the events `events_since` returns, an `explain` result's `reason`, and every error message show `***` in place of a URL's user-info (`https://user:token@host/repo.git` → `https://***@host/repo.git`). A stage's own output lines (`log_line`) are sent as the stage printed them, as on the console.
+
 ## Available Methods
 
 | Method | Type | Params | Description |

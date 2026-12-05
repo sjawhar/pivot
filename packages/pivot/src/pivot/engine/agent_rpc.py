@@ -211,11 +211,14 @@ def _json_rpc_response(result: object, request_id: JsonRpcId) -> JsonRpcSuccessR
 
 
 def _json_rpc_error(code: int, message: str, request_id: JsonRpcId) -> JsonRpcErrorResponse | None:
-    """Build a JSON-RPC error response, or None for notifications."""
+    """Build a JSON-RPC error response, the URL user-info in its message hidden, or None for
+    notifications."""
     if request_id is None:
         return None
     return JsonRpcErrorResponse(
-        jsonrpc="2.0", error=JsonRpcErrorDetail(code=code, message=message), id=request_id
+        jsonrpc="2.0",
+        error=JsonRpcErrorDetail(code=code, message=display.redact_url_credentials(message)),
+        id=request_id,
     )
 
 
@@ -344,7 +347,11 @@ class AgentRpcHandler:
                 # first, and it explains the pipeline loaded once they have.
                 await self._engine.wait_for_fingerprints()
                 stage, pipeline = self._stage_param(params)
-                return await stage_queries.explain(self._engine, pipeline, stage)
+                explanation = await stage_queries.explain(self._engine, pipeline, stage)
+                return {
+                    **explanation,
+                    "reason": display.redact_url_credentials(explanation["reason"]),
+                }
             case "commit":
                 # Commit fingerprints every stage, so it never runs alongside the startup
                 # snapshot or a reload. Over the socket it is refused while either runs instead.
@@ -829,15 +836,48 @@ class EventBuffer:
     def handle_sync(self, event: OutputEvent) -> None:
         """Store event with version number (sync, thread-safe).
 
+        Each reason and error text of the event is stored with its URL user-info hidden
+        (``display.redact_url_credentials``), in a copy: the other sinks get the same event and
+        keep it as it is. A stage's own output line (``log_line``) is stored as the stage
+        printed it, as the console prints it.
+
         Version wraps at _MAX_VERSION to prevent overflow. Clients polling
         with a version from before wrap will receive all buffered events.
         """
+        stored: OutputEvent
+        match event["type"]:
+            case "stage_completed":
+                stored = {**event, "reason": display.redact_url_credentials(event["reason"])}
+                if "display_reason" in event:
+                    stored["display_reason"] = display.redact_url_credentials(
+                        event["display_reason"]
+                    )
+            case "pipeline_reloaded":
+                error = event["error"]
+                stored = {
+                    **event,
+                    "error": None if error is None else display.redact_url_credentials(error),
+                }
+            case "engine_diagnostic":
+                stored = {
+                    **event,
+                    "message": display.redact_url_credentials(event["message"]),
+                    "detail": display.redact_url_credentials(event["detail"]),
+                }
+            case "sink_state_changed":
+                stored = {**event, "reason": display.redact_url_credentials(event["reason"])}
+            case "stage_started" if "explanation" in event and event["explanation"] is not None:
+                explanation = event["explanation"]
+                reason = display.redact_url_credentials(explanation["reason"])
+                stored = {**event, "explanation": {**explanation, "reason": reason}}
+            case _:
+                stored = event
         with self._lock:
             self._version += 1
             # Wrap version to prevent overflow - clients will get all events on wrap
             if self._version > _MAX_VERSION:
                 self._version = 1
-            self._events.append((self._version, event))
+            self._events.append((self._version, stored))
 
     async def handle(self, event: OutputEvent) -> None:
         """Async wrapper for sink interface compatibility."""
