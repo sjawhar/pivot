@@ -118,13 +118,14 @@ def record_lock_written(stage_name: str, state_dir: pathlib.Path) -> None:
     """Record that the run under way wrote ``stage_name``'s lock in ``state_dir``.
 
     Within one run, a stage whose lock the run wrote takes that lock as current, whatever the
-    run records say: the run writes its own record only when it ends. The entry lasts until
+    run records say: the run writes its own record only when it ends. The entry is ``state_dir``
+    as the engine named it; the order compares its real path (``_order_with``). It lasts until
     the current record's entries are cleared (``clear_locks_written``), which the engine does
     when a run starts and when it ends. Outside a record this does nothing.
     """
     ordering = state_dir_mod.lock_ordering()
     if ordering is not None:
-        ordering["written"][stage_name] = os.path.realpath(state_dir)
+        ordering["written"][stage_name] = os.fspath(state_dir)
 
 
 def clear_locks_written() -> None:
@@ -305,9 +306,10 @@ def _order_with(
 ) -> bool:
     """Order two lock files, retaining an answer while their inputs stay unchanged.
 
-    A lock the run under way wrote for the stage (its ``written`` entry, the real path of the
-    state directory that holds it) is current. Without an entry, or with one naming neither
-    directory, the run records decide (``_answer``).
+    A lock the run under way wrote for the stage (its ``written`` entry, the state directory
+    that holds it as the engine named it) is current: the entry's real path is compared with
+    each directory's. Without an entry, or with one naming neither directory, the run records
+    decide (``_answer``).
     """
     ordering = state_dir_mod.lock_ordering()
     primary_key = os.fspath(primary.path)
@@ -318,9 +320,10 @@ def _order_with(
         kept = ordering["decisions"].get(primary_key)
         if kept is not None and kept[0] == key:
             return kept[1]
-    if written is not None and written == os.path.realpath(other_state_dir):
+    real_written = None if written is None else os.path.realpath(written)
+    if real_written is not None and real_written == os.path.realpath(other_state_dir):
         answer = True
-    elif written is not None and written == os.path.realpath(primary_state_dir):
+    elif real_written is not None and real_written == os.path.realpath(primary_state_dir):
         answer = False
     else:
         answer = _answer(stage_name, primary, other, databases, view, os.fspath(other_state_dir))

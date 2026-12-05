@@ -2096,8 +2096,7 @@ class Engine:
                                     writes, file_hash_entries = _deferred_writes_to_apply(
                                         result, no_commit=no_commit
                                     )
-                                    lock_written = result.get("lock_written", False)
-                                    if writes is not None or file_hash_entries or lock_written:
+                                    if writes is not None or file_hash_entries:
                                         stage_info = self._get_stage(stage_name)
                                         stage_state_dir = registry.get_stage_state_dir(
                                             stage_info, default_state_dir
@@ -2123,7 +2122,7 @@ class Engine:
                                             state_mod.save_file_hashes(
                                                 stage_state_dir, file_hash_entries, create=False
                                             )
-                                        if lock_written:
+                                        if "lock_written" in result and result["lock_written"]:
                                             # The expansion of a mapped stage and every other
                                             # read later in this run take the lock this stage
                                             # just wrote, before any run record names it.

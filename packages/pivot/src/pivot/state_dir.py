@@ -102,10 +102,10 @@ class LockOrdering(typing.TypedDict):
     # whether the other directory's lock is the current one. A changed file, any write or a
     # changed entry reads the answer again.
     decisions: dict[str, tuple[object, bool]]
-    # Per stage name, the real path of the state directory whose lock the run under way wrote
-    # for it (``lock.record_lock_written``): the lock there is current for the rest of the run.
-    # Set after a result's writes are applied, cleared when a run starts and when it ends, so
-    # empty outside a run.
+    # Per stage name, the state directory whose lock the run under way wrote for it, as the
+    # engine named it (``lock.record_lock_written``): the lock there is current for the rest of
+    # the run, the order comparing real paths. Set after a result's writes are applied, cleared
+    # when a run starts and when it ends, so empty outside a run.
     written: dict[str, str]
     # Configured state directories with a stage whose ``.pivot`` lock is not the current one; the
     # notice naming every such lock is printed once, when the record ends.
