@@ -13,7 +13,7 @@ from tests import helpers
 if TYPE_CHECKING:
     import pathlib
     import subprocess
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 
 PIPELINE = """\
@@ -109,6 +109,15 @@ def snapshot(root: pathlib.Path) -> dict[str, bytes]:
         str(path.relative_to(root)): path.read_bytes()
         for top in ("data", ".pivot/stages", ".pivot/cache/files")
         for path in (root / top).rglob("*")
+        if path.is_file()
+    }
+
+
+def files_under(directory: pathlib.Path) -> dict[str, bytes]:
+    """Each file under ``directory`` with its bytes, by its path there; none when it is absent."""
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes()
+        for path in sorted(directory.rglob("*"))
         if path.is_file()
     }
 
@@ -340,6 +349,19 @@ the directory hash its lock records (`<path>: its bytes hash to <h>, not to the 
 the error when the cache holds none."""
 
 
+def run_while_state_dir_unwritable(root: pathlib.Path, run: Callable[[], object]) -> None:
+    """Make `.state/locks`, then call ``run`` while `.state` itself cannot be written (the mode of
+    `.state` alone set to 0o555), so a run falls back to `.pivot`; `.state` is set back to 0o755
+    after, whether or not ``run`` raised."""
+    state_dir = root / ".state"
+    (state_dir / "locks").mkdir(exist_ok=True)
+    state_dir.chmod(0o555)
+    try:
+        run()
+    finally:
+        state_dir.chmod(0o755)
+
+
 def fallen_back_project(
     tmp_path: pathlib.Path, pipeline: str = ONE_FILE_MAPPED
 ) -> tuple[pathlib.Path, pathlib.Path]:
@@ -358,12 +380,25 @@ def fallen_back_project(
     move_state_dir(root, home)
     write_plan(root, {"a": 10, "b": 2, "c": 3})
     ok(helpers.run_pivot(root, home, "repro"))
-    (root / ".state" / "locks").mkdir(exist_ok=True)
-    (root / ".state").chmod(0o555)
     write_plan(root, {"a": 10, "c": 3})
-    ok(helpers.run_pivot(root, home, "repro"))
-    (root / ".state").chmod(0o755)
+    run_while_state_dir_unwritable(root, lambda: ok(helpers.run_pivot(root, home, "repro")))
     return root, home
+
+
+def recorded_listing(lock_file: pathlib.Path) -> str:
+    """The hash of the listing ``lock_file``, a lock of `p/plan` or of another stage whose first
+    output is a directory, records for that directory."""
+    document = yaml.safe_load(lock_file.read_text())
+    return document["records"]["outs"][0]["listing"]
+
+
+def drop_cached(root: pathlib.Path, hashes: set[str]) -> None:
+    """Delete the objects at ``hashes`` from the cache of each state directory, `.pivot` and
+    `.state`."""
+    for object_hash in hashes:
+        for state_dir in (".pivot", ".state"):
+            cache_files = root / state_dir / "cache" / "files"
+            (cache_files / object_hash[:2] / object_hash[2:]).unlink(missing_ok=True)
 
 
 def drop_cached_listing(root: pathlib.Path, stage: str = "p/plan") -> str:
@@ -373,9 +408,6 @@ def drop_cached_listing(root: pathlib.Path, stage: str = "p/plan") -> str:
     A reader then finds that listing only in the file committed beside the lock: no copy in the
     cache makes up for a read of another stages directory's listing. The objects of the
     directory's files stay in the cache."""
-    document = yaml.safe_load((root / ".pivot" / "stages" / f"{stage}.lock").read_text())
-    listing_hash: str = document["records"]["outs"][0]["listing"]
-    for state_dir in (".pivot", ".state"):
-        cache_files = root / state_dir / "cache" / "files"
-        (cache_files / listing_hash[:2] / listing_hash[2:]).unlink(missing_ok=True)
+    listing_hash = recorded_listing(root / ".pivot" / "stages" / f"{stage}.lock")
+    drop_cached(root, {listing_hash})
     return listing_hash

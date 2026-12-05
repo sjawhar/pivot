@@ -518,15 +518,6 @@ def test_get_file_in_subdirectory(
 # =============================================================================
 
 
-def _files(directory: pathlib.Path) -> dict[str, bytes]:
-    """Each file under ``directory`` with its bytes, by its path there; none when it is absent."""
-    return {
-        path.relative_to(directory).as_posix(): path.read_bytes()
-        for path in sorted(directory.rglob("*"))
-        if path.is_file()
-    }
-
-
 def test_get_rev_restores_a_directory_from_the_listing_beside_the_lock_it_read_there(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -546,7 +537,7 @@ def test_get_rev_restores_a_directory_from_the_listing_beside_the_lock_it_read_t
         helpers.run_cli(root, home, "git", "rev-parse", "HEAD")
     ).strip()
     plan = root / "data" / "p" / "plan"
-    at_revision = _files(plan)
+    at_revision = map_removal_project.files_under(plan)
     map_removal_project.move_state_dir(root, home)
     map_removal_project.write_plan(root, {"a": 10, "b": 2, "c": 3})
     helpers.ok(helpers.run_pivot(root, home, "repro"))
@@ -559,6 +550,6 @@ def test_get_rev_restores_a_directory_from_the_listing_beside_the_lock_it_read_t
 
     assert {
         "exit": proc.returncode,
-        "plan": _files(plan),
+        "plan": map_removal_project.files_under(plan),
         "stale_listing": map_removal_project.STALE_LISTING in out,
     } == {"exit": 0, "plan": at_revision, "stale_listing": False}, out

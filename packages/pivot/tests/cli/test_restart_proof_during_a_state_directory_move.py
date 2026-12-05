@@ -18,6 +18,7 @@ import yaml
 
 from pivot.storage import lock
 from tests import helpers
+from tests.cli import map_removal_project
 
 _PIPELINE = """\
 from typing import Annotated
@@ -60,10 +61,7 @@ def _fallen_back_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.
     _run_over(root, home, "a")
     helpers.ok(helpers.run_pivot(root, home, "config", "set", "core.state_dir", ".state"))
     _run_over(root, home, "b")
-    (root / ".state" / "locks").mkdir(exist_ok=True)
-    (root / ".state").chmod(0o555)
-    _run_over(root, home, "c")
-    (root / ".state").chmod(0o755)
+    map_removal_project.run_while_state_dir_unwritable(root, lambda: _run_over(root, home, "c"))
     return root, home
 
 

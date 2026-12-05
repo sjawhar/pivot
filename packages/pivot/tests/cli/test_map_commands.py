@@ -1308,29 +1308,6 @@ def _cached_hashes(root: pathlib.Path) -> set[str]:
     }
 
 
-def _files(directory: pathlib.Path) -> dict[str, bytes]:
-    """Each file under ``directory`` with its bytes, by its path there; none when it is absent."""
-    return {
-        path.relative_to(directory).as_posix(): path.read_bytes()
-        for path in sorted(directory.rglob("*"))
-        if path.is_file()
-    }
-
-
-def _recorded_listing(lock_file: pathlib.Path) -> str:
-    """The hash of the listing ``lock_file``, a lock of `p/plan`, records for its directory."""
-    document = yaml.safe_load(lock_file.read_text())
-    return document["records"]["outs"][0]["listing"]
-
-
-def _drop_cached(root: pathlib.Path, hashes: set[str]) -> None:
-    """Delete the objects at ``hashes`` from the cache of each state directory."""
-    for object_hash in hashes:
-        for state_dir in (".pivot", ".state"):
-            cache_files = root / state_dir / "cache" / "files"
-            (cache_files / object_hash[:2] / object_hash[2:]).unlink(missing_ok=True)
-
-
 def _rerun_after_the_move(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     """The mapped project (`map_removal_project.ONE_FILE_MAPPED`) run under `.pivot` over keys
     a, b and c; then `core.state_dir` set to `.state` and a run over keys a (now 10), b and c,
@@ -1394,11 +1371,11 @@ def test_pull_and_fetch_read_the_listing_beside_the_producers_current_lock(
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "push", extra_env=env))
     plan = root / "data" / "p" / "plan"
-    committed = _files(plan)
+    committed = map_removal_project.files_under(plan)
     listing_hash = map_removal_project.drop_cached_listing(root)
     members = listing_mod.decode((root / ".pivot" / "stages" / "p" / "plan=.listing").read_bytes())
     member_hashes = {entry["hash"] for entry in members["files"]}
-    _drop_cached(root, member_hashes)
+    map_removal_project.drop_cached(root, member_hashes)
     shutil.rmtree(plan)
     before = _cached_hashes(root)
 
@@ -1408,7 +1385,7 @@ def test_pull_and_fetch_read_the_listing_beside_the_producers_current_lock(
     assert {
         "exit": proc.returncode,
         "fetched": _cached_hashes(root) - before,
-        "workspace": _files(plan),
+        "workspace": map_removal_project.files_under(plan),
         "stale_listing": map_removal_project.STALE_LISTING in out,
         "cache_copy_only": _CACHE_COPY_ONLY in out,
     } == {
@@ -1433,7 +1410,7 @@ def test_push_reads_no_older_listing_when_the_current_locks_listing_is_gone(
     and nothing says that a committed listing does not hash to its lock's record."""
     root, home = _rerun_after_the_move(tmp_path)
     stages = root / ".state" / "stages" / "p"
-    listing_hash = _recorded_listing(stages / "plan.lock")
+    listing_hash = map_removal_project.recorded_listing(stages / "plan.lock")
     (stages / "plan=.listing").unlink()
     env = _s3_remote(root, home, moto_services["s3"])
 
@@ -1468,13 +1445,13 @@ def test_pull_and_fetch_read_no_older_listing_when_the_current_locks_listing_is_
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "push", extra_env=env))
     plan = root / "data" / "p" / "plan"
-    committed = _files(plan)
+    committed = map_removal_project.files_under(plan)
     stages = root / ".state" / "stages" / "p"
-    listing_hash = _recorded_listing(stages / "plan.lock")
+    listing_hash = map_removal_project.recorded_listing(stages / "plan.lock")
     members = listing_mod.decode((stages / "plan=.listing").read_bytes())
     member_hashes = {entry["hash"] for entry in members["files"]}
     (stages / "plan=.listing").unlink()
-    _drop_cached(root, {listing_hash, *member_hashes})
+    map_removal_project.drop_cached(root, {listing_hash, *member_hashes})
     shutil.rmtree(plan)
     before = _cached_hashes(root)
 
@@ -1484,7 +1461,7 @@ def test_pull_and_fetch_read_no_older_listing_when_the_current_locks_listing_is_
     assert {
         "exit": proc.returncode,
         "fetched": _cached_hashes(root) - before,
-        "workspace": _files(plan),
+        "workspace": map_removal_project.files_under(plan),
         "stale_listing": map_removal_project.STALE_LISTING in out,
         "cache_copy_only": _CACHE_COPY_ONLY in out,
     } == {
@@ -1514,11 +1491,11 @@ def test_push_takes_a_matching_listing_beside_the_older_lock_when_the_current_on
     plan_file.write_text(plan_file.read_text() + "# the same entries\n")
     _ok(helpers.run_pivot(root, home, "repro"))
     stages = root / ".state" / "stages" / "p"
-    listing_hash = _recorded_listing(stages / "plan.lock")
-    older = _recorded_listing(root / ".pivot" / "stages" / "p" / "plan.lock")
+    listing_hash = map_removal_project.recorded_listing(stages / "plan.lock")
+    older = map_removal_project.recorded_listing(root / ".pivot" / "stages" / "p" / "plan.lock")
     assert older == listing_hash, "both locks of p/plan must record the same listing"
     (stages / "plan=.listing").unlink()
-    _drop_cached(root, {listing_hash})
+    map_removal_project.drop_cached(root, {listing_hash})
     env = _s3_remote(root, home, moto_services["s3"])
 
     proc = helpers.run_pivot(root, home, "push", "p/plan", extra_env=env)

@@ -810,11 +810,10 @@ def test_verify_reads_a_directory_input_listing_beside_the_stages_current_lock(
     map_removal_project.move_state_dir(root, home)
     (corpus / "b.txt").write_text("b")
     helpers.ok(helpers.run_pivot(root, home, "repro"))
-    (root / ".state" / "locks").mkdir(exist_ok=True)
-    (root / ".state").chmod(0o555)
     (corpus / "c.txt").write_text("c")
-    helpers.ok(helpers.run_pivot(root, home, "repro"))
-    (root / ".state").chmod(0o755)
+    map_removal_project.run_while_state_dir_unwritable(
+        root, lambda: helpers.ok(helpers.run_pivot(root, home, "repro"))
+    )
 
     proc = helpers.run_pivot(root, home, "verify", "--json")
     out = proc.stdout + proc.stderr
