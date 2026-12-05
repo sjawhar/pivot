@@ -589,7 +589,7 @@ def _run_outcome(ran: subprocess.CompletedProcess[str]) -> dict[str, object]:
                 functools.partial(_move_then_plan, plan={"a": 1, "b": -2, "c": 3}),
                 args=(),
                 expansions={},
-                completed={"p/plan": "failed"},
+                completed={"p/plan": "failed", "p/pack": "blocked"},
                 status={"p/plan": "stale", "p/pack": "not_expanded"},
                 exit_code=1,
                 pipeline=_FAILING,
