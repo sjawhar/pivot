@@ -114,6 +114,20 @@ def resolve_stage_lock_path(stages_dir: pathlib.Path, stage_name: str) -> pathli
     return _resolve_stage_lock(stages_dir, stage_name)[0]
 
 
+def current_stages_dir(stages_dir: pathlib.Path, stage_name: str) -> pathlib.Path:
+    """Return the stages directory that holds the stage's current lock: ``stages_dir`` or the
+    project's other one, the choice ``resolve_stage_lock_path`` makes, saying nothing (the read
+    that took the lock gave the notices).
+
+    The lock's directory outputs' committed listings and its restart proof are beside it, so a
+    reader that holds a lock's data takes their paths from here, not from the stage's configured
+    stages directory.
+    """
+    return _choose_stage_lock(
+        stages_dir, stage_name, state_dir_mod.other_stages_dir_for(stages_dir)
+    ).stages_dir
+
+
 def record_lock_written(stage_name: str, state_dir: pathlib.Path) -> None:
     """Record that the run under way wrote ``stage_name``'s lock in ``state_dir``, so that lock is
     current for the stage (``state_dir.LockOrdering.written``). Outside a record this does
