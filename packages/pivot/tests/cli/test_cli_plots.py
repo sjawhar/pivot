@@ -10,7 +10,6 @@ from pivot import cli
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
 
     import click.testing
 
@@ -136,19 +135,16 @@ def test_plots_diff_no_plots(
 
 
 @pytest.mark.parametrize(
-    ("options", "read_stdout", "expected"),
+    ("options", "stdout"),
     [
-        pytest.param(("--json",), json.loads, [], id="json"),
-        pytest.param((), str, "No plots found in registered stages.\n", id="plain"),
-        pytest.param(("--md",), str, "No plots found in registered stages.\n", id="md"),
+        pytest.param(("--json",), "[]\n", id="json"),
+        pytest.param((), "No plots found in registered stages.\n", id="plain"),
+        pytest.param(("--md",), "No plots found in registered stages.\n", id="md"),
     ],
 )
 @pytest.mark.usefixtures("mock_discovery")
 def test_plots_diff_json_with_no_plots_writes_an_empty_list(
-    runner: click.testing.CliRunner,
-    options: tuple[str, ...],
-    read_stdout: Callable[[str], object],
-    expected: object,
+    runner: click.testing.CliRunner, options: tuple[str, ...], stdout: str
 ) -> None:
     """With no Plot output to compare, `plots diff --json` writes the empty list of changes it
     writes when none changed, so stdout holds one JSON document. The plain and --md forms say no
@@ -156,7 +152,7 @@ def test_plots_diff_json_with_no_plots_writes_an_empty_list(
     result = runner.invoke(cli.cli, ["plots", "diff", *options])
 
     assert result.exit_code == 0, result.output
-    assert read_stdout(result.stdout) == expected, result.stdout
+    assert result.stdout == stdout
 
 
 def test_plots_diff_explicit_file_no_stages(
