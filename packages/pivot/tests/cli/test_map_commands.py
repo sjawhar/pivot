@@ -441,8 +441,9 @@ def test_params_without_targets_name_the_mapped_stages_not_yet_expanded(
     tmp_path: pathlib.Path,
 ) -> None:
     """Before the producer has run, the parameters of `p/cut`'s instances cannot be read: `params
-    show` and `params diff` say so in place of finding no parameters, beside `--json` on stderr.
-    `p/build` takes no parameters, so it hides none."""
+    show` and `params diff` say so in place of finding no parameters, beside `--json` on stderr,
+    where `params diff --json` writes the empty list of changes. `p/build` takes no parameters,
+    so it hides none."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     (root / "pipeline.py").write_text(_PARAMS_PIPELINE)
     note = "Mapped stages, not yet expanded (1):\n  p/cut\n    waits for 'p/plan'"
@@ -450,6 +451,7 @@ def test_params_without_targets_name_the_mapped_stages_not_yet_expanded(
     shown = _ok(helpers.run_pivot(root, home, "params", "show"))
     as_json = helpers.run_pivot(root, home, "params", "show", "--json")
     diffed = _ok(helpers.run_pivot(root, home, "params", "diff"))
+    diffed_json = helpers.run_pivot(root, home, "params", "diff", "--json")
     _ok(helpers.run_pivot(root, home, "repro"))
     expanded = _ok(helpers.run_pivot(root, home, "params", "show"))
 
@@ -459,6 +461,8 @@ def test_params_without_targets_name_the_mapped_stages_not_yet_expanded(
         assert "p/build" not in output, output
     assert json.loads(_stdout(as_json)) == {}, as_json.stdout
     assert note in as_json.stderr, as_json.stderr
+    assert json.loads(_stdout(diffed_json)) == [], diffed_json.stdout
+    assert note in diffed_json.stderr, diffed_json.stderr
     assert "p/cut@a" in expanded and "p/cut@b" in expanded, expanded
     assert "not yet expanded" not in expanded, expanded
 
