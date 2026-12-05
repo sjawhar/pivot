@@ -235,9 +235,8 @@ def _check_git_repository(project_root: pathlib.Path | None) -> DoctorCheckEvent
 
 
 def _check_remote_connectivity(project_root: pathlib.Path | None) -> list[DoctorCheckEvent]:
-    """Report the remotes of the merged config, whose validation has already checked every
-    URL: one OK row per remote, or one row saying none is configured, or one ERROR row when the
-    config fails to load; with no project root, one skipped row."""
+    """Report the remotes of the merged config. Its validation has already checked every URL, so
+    no remote is checked again here."""
     if project_root is None:
         return [_skipped_check("remote")]
 

@@ -447,8 +447,7 @@ _RULED_EXIT_CODES: dict[tuple[str, str], int] = {
     ("empty", "show"): 0,
     ("unwritable-empty-database", "show"): 0,
     # Ruling: `status` reads the hash cache read-only and best-effort, so a configured path whose
-    # parent is read-only, or that runs through a regular file, no longer fails it. The main
-    # branch exits 0 there too; 0.5.2 exits 1.
+    # parent is read-only, or that runs through a regular file, does not fail it; 0.5.2 exits 1.
     ("regular-file", "status"): 0,
     ("read-only-parent", "status"): 0,
     # Ruling: `remote list` reads the merged configuration, as `config list` and `push` do, so a
