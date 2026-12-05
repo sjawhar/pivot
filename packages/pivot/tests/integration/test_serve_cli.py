@@ -14,7 +14,7 @@ import sys
 import sysconfig
 import tempfile
 import time
-from typing import TYPE_CHECKING, NoReturn, cast
+from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
@@ -313,9 +313,7 @@ def test_serve_json_stdout_is_jsonl(
         + _helper_serve_logs(stdout_path, stderr_path)
     )
     stdout_text = stdout_path.read_text(encoding="utf-8")
-    lines = [line for line in stdout_text.splitlines() if line.strip()]
-    records = list[dict[str, object]]()
-    for line in lines:
+    for line in stdout_text.splitlines():
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
@@ -327,9 +325,8 @@ def test_serve_json_stdout_is_jsonl(
             f"serve --json wrote a line that is not a JSON object: {line!r}\n"
             + _helper_serve_logs(stdout_path, stderr_path)
         )
-        records.append(cast("dict[str, object]", record))
 
-    assert records[:1] == [
+    assert helpers.jsonl_events(stdout_text)[:1] == [
         {"type": "schema_version", "version": _run_common.JSONL_SCHEMA_VERSION}
     ], f"the first line should be the schema version:\n{stdout_text}"
     completed = helpers.completed_stages(stdout_text)
