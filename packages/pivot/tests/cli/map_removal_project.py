@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -13,7 +14,7 @@ from tests import helpers
 if TYPE_CHECKING:
     import pathlib
     import subprocess
-    from collections.abc import Callable, Mapping
+    from collections.abc import Iterator, Mapping
 
 
 PIPELINE = """\
@@ -349,15 +350,16 @@ the directory hash its lock records (`<path>: its bytes hash to <h>, not to the 
 the error when the cache holds none."""
 
 
-def run_while_state_dir_unwritable(root: pathlib.Path, run: Callable[[], object]) -> None:
-    """Make `.state/locks`, then call ``run`` while `.state` itself cannot be written (the mode of
-    `.state` alone set to 0o555), so a run falls back to `.pivot`; `.state` is set back to 0o755
-    after, whether or not ``run`` raised."""
+@contextlib.contextmanager
+def state_dir_unwritable(root: pathlib.Path) -> Iterator[None]:
+    """Make `.state/locks`, then make `.state` itself unwritable (the mode of `.state` alone set
+    to 0o555), so a run inside falls back to `.pivot`; `.state` is set back to 0o755 on exit,
+    whether or not the block raised."""
     state_dir = root / ".state"
     (state_dir / "locks").mkdir(exist_ok=True)
     state_dir.chmod(0o555)
     try:
-        run()
+        yield
     finally:
         state_dir.chmod(0o755)
 
@@ -380,8 +382,9 @@ def fallen_back_project(
     move_state_dir(root, home)
     write_plan(root, {"a": 10, "b": 2, "c": 3})
     ok(helpers.run_pivot(root, home, "repro"))
-    write_plan(root, {"a": 10, "c": 3})
-    run_while_state_dir_unwritable(root, lambda: ok(helpers.run_pivot(root, home, "repro")))
+    with state_dir_unwritable(root):
+        write_plan(root, {"a": 10, "c": 3})
+        ok(helpers.run_pivot(root, home, "repro"))
     return root, home
 
 
@@ -397,8 +400,9 @@ def drop_cached(root: pathlib.Path, hashes: set[str]) -> None:
     `.state`."""
     for object_hash in hashes:
         for state_dir in (".pivot", ".state"):
-            cache_files = root / state_dir / "cache" / "files"
-            (cache_files / object_hash[:2] / object_hash[2:]).unlink(missing_ok=True)
+            cache.get_cache_path(root / state_dir / "cache" / "files", object_hash).unlink(
+                missing_ok=True
+            )
 
 
 def drop_cached_listing(root: pathlib.Path, stage: str = "p/plan") -> str:

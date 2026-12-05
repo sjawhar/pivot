@@ -22,6 +22,7 @@ from pivot.types import (
     OutEntry,
     StorageLockData,
 )
+from tests import xxh64_forge
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -1435,6 +1436,35 @@ def _helper_plan_lock_data(hashed: listing.HashedDirectory) -> LockData:
     )
 
 
+def _helper_plan_locks_in_both_stages_dirs(
+    root: Path,
+) -> tuple[listing.HashedDirectory, listing.HashedDirectory]:
+    """`p/plan`'s lock in project ``root``'s `.pivot/stages`, recording directory ``current``
+    (a.yaml and c.yaml) with its listing beside it, and an older lock in `.state/stages`,
+    recording directory ``older`` (a.yaml, b.yaml and c.yaml) with its listing beside it;
+    returns ``(current, older)``."""
+    current = _hashed_directory(
+        [
+            DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
+            DirManifestEntry(relpath="c.yaml", hash="3333333333333333", size=9, isexec=False),
+        ]
+    )
+    older = _hashed_directory(
+        [
+            DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
+            DirManifestEntry(relpath="b.yaml", hash="2222222222222222", size=9, isexec=False),
+            DirManifestEntry(relpath="c.yaml", hash="3333333333333333", size=9, isexec=False),
+        ]
+    )
+    lock.StageLock("p/plan", root / ".pivot" / "stages").write(
+        _helper_plan_lock_data(current), hashed_dirs={current["record"]["hash"]: current}
+    )
+    lock.StageLock("p/plan", root / ".state" / "stages").write(
+        _helper_plan_lock_data(older), hashed_dirs={older["record"]["hash"]: older}
+    )
+    return current, older
+
+
 @pytest.fixture
 def moving_state_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A project, which this process works in, whose `core.state_dir` moves the state from
@@ -1481,26 +1511,8 @@ def test_a_lock_write_takes_a_listing_it_did_not_hash_from_beside_the_current_lo
     writes it in the configured stages directory, beside the lock it writes there, and warns
     nothing, though the cache holds no copy of that listing."""
     root = moving_state_root
-    current = _hashed_directory(
-        [
-            DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
-            DirManifestEntry(relpath="c.yaml", hash="3333333333333333", size=9, isexec=False),
-        ]
-    )
-    older = _hashed_directory(
-        [
-            DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
-            DirManifestEntry(relpath="b.yaml", hash="2222222222222222", size=9, isexec=False),
-            DirManifestEntry(relpath="c.yaml", hash="3333333333333333", size=9, isexec=False),
-        ]
-    )
+    current, _ = _helper_plan_locks_in_both_stages_dirs(root)
     configured = root / ".state" / "stages"
-    lock.StageLock("p/plan", root / ".pivot" / "stages").write(
-        _helper_plan_lock_data(current), hashed_dirs={current["record"]["hash"]: current}
-    )
-    lock.StageLock("p/plan", configured).write(
-        _helper_plan_lock_data(older), hashed_dirs={older["record"]["hash"]: older}
-    )
 
     with _helper_run_that_wrote_the_plan_lock_in_pivot(root):
         lock.StageLock("p/plan", configured).write(
@@ -1523,33 +1535,16 @@ def test_a_lock_write_passes_over_the_listing_of_another_record_beside_the_curre
     moving_state_root: Path, caplog: pytest.LogCaptureFixture, in_the_cache: bool
 ) -> None:
     """A run-cache restore of an older run's record writes a stage's lock for a directory the
-    run did not list. While `core.state_dir` moves the state from `.pivot` to `.state`, the
-    listing beside the stage's current `.pivot` lock can belong to another record: the write is
-    not for that record and replaces the file, so it passes over it and warns nothing. The
-    write's own target in `.state/stages` holds the listing that hashes to the record, and the
-    write takes it, whether or not the cache holds a copy."""
+    run did not list; the worker reads the stage's lock before that restore, as this test does.
+    While `core.state_dir` moves the state from `.pivot` to `.state`, the listing beside the
+    stage's current `.pivot` lock can belong to another record: it belongs to the lock this
+    write supersedes, so the write passes over it and warns nothing. The write's own target in
+    `.state/stages` holds the listing that hashes to the record, and the write takes it, whether
+    or not the cache holds a copy."""
     root = moving_state_root
-    current = _hashed_directory(
-        [
-            DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
-            DirManifestEntry(relpath="c.yaml", hash="3333333333333333", size=9, isexec=False),
-        ]
-    )
-    older = _hashed_directory(
-        [
-            DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
-            DirManifestEntry(relpath="b.yaml", hash="2222222222222222", size=9, isexec=False),
-            DirManifestEntry(relpath="c.yaml", hash="3333333333333333", size=9, isexec=False),
-        ]
-    )
+    _, older = _helper_plan_locks_in_both_stages_dirs(root)
     configured = root / ".state" / "stages"
     cache_dir = root / ".state" / "cache" / "files"
-    lock.StageLock("p/plan", root / ".pivot" / "stages").write(
-        _helper_plan_lock_data(current), hashed_dirs={current["record"]["hash"]: current}
-    )
-    lock.StageLock("p/plan", configured).write(
-        _helper_plan_lock_data(older), hashed_dirs={older["record"]["hash"]: older}
-    )
     if in_the_cache:
         listing.store_object(cache_dir, older["record"]["hash"], older["data"])
 
@@ -1562,6 +1557,61 @@ def test_a_lock_write_passes_over_the_listing_of_another_record_beside_the_curre
         "listing": older["data"],
         "warnings": [],
     }
+
+
+def test_a_lock_write_refuses_a_listing_beside_the_current_lock_that_collides_with_the_cache(
+    moving_state_root: Path,
+) -> None:
+    """While `core.state_dir` moves the state from `.pivot` to `.state`, a lock write passes over
+    the listing beside the stage's current `.pivot` lock without a word when its bytes do not
+    hash to the record; bytes that hash to it but differ from the cache's object at that hash are
+    an XXH64 collision, which the write refuses as every listing read does. It refuses while it
+    reads its listings, so it writes nothing in `.state/stages`, not even the listing of another
+    output that the run did list."""
+    root = moving_state_root
+    _, older = _helper_plan_locks_in_both_stages_dirs(root)
+    configured = root / ".state" / "stages"
+    cache_dir = root / ".state" / "cache" / "files"
+    # The forgery lists 3 files of 28 bytes, as `older` does, so only the collision check
+    # tells it from `older`'s listing.
+    (root / ".pivot" / "stages" / "p" / "plan=.listing").write_bytes(
+        xxh64_forge.forge_listing(
+            older["record"]["hash"],
+            files=[
+                {"relpath": "a.yaml", "hash": "1111111111111111", "size": 10, "isexec": False},
+                {"relpath": "b.yaml", "hash": "2222222222222222", "size": 9, "isexec": False},
+            ],
+            extra={"hash": "3333333333333333", "size": 9, "isexec": False},
+        )
+    )
+    listing.store_object(cache_dir, older["record"]["hash"], older["data"])
+    older_lock = (configured / "p" / "plan.lock").read_bytes()
+    # An output this run listed, written before `p/plan`'s directory in the write's loop.
+    listed = _hashed_directory(
+        [DirManifestEntry(relpath="d.yaml", hash="4444444444444444", size=8, isexec=False)]
+    )
+    first, plan = _id("p/plan", "listed"), _id("p/plan")
+    data = LockData(
+        code_manifest={"self:plan": "h"},
+        params={},
+        dep_hashes={},
+        output_hashes={first: listed["record"], plan: older["record"]},
+        output_paths={first: "data/p/listed", plan: "data/p/plan"},
+    )
+
+    with (
+        _helper_run_that_wrote_the_plan_lock_in_pivot(root),
+        pytest.raises(exceptions.CorruptListingError, match="XXH64 collision"),
+    ):
+        lock.StageLock("p/plan", configured).write(
+            data, hashed_dirs={listed["record"]["hash"]: listed}, cache_dir=cache_dir
+        )
+
+    assert {
+        "listed": listing.output_listing_path(configured, first).exists(),
+        "plan": (configured / "p" / "plan=.listing").read_bytes() == older["data"],
+        "lock": (configured / "p" / "plan.lock").read_bytes() == older_lock,
+    } == {"listed": False, "plan": True, "lock": True}
 
 
 def test_a_second_lock_write_takes_a_listing_from_beside_the_lock_the_first_wrote(

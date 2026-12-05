@@ -12,13 +12,13 @@ import os
 import pathlib
 import subprocess
 import sys
-from typing import cast
 
 import pytest
 import xxhash
 
 from pivot.storage import cache, listing
 from pivot.types import DirHash, DirManifestEntry
+from tests import xxh64_forge
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
 
@@ -57,22 +57,6 @@ def _helper_project(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, Dir
     )
 
 
-def _forge_listing(target_hex: str) -> bytes:
-    """Build listing bytes whose XXH64 equals ``target_hex`` but whose content differs."""
-    from xxh64_forge import steer_with_relpath
-
-    base_entries: list[dict[str, object]] = [
-        {"relpath": "a.txt", "hash": "0123456789abcdef", "size": 5, "isexec": False},
-    ]
-    extra: dict[str, object] = {"hash": "fedcba9876543210", "size": 4, "isexec": False}
-    forged_entries = steer_with_relpath(base_entries, extra, target_hex)
-    members = listing.DirListing(
-        files=cast("list[DirManifestEntry]", forged_entries),
-        empty_dirs=[],
-    )
-    return listing.encode(members)
-
-
 def test_committed_listing_collision_is_refused(tmp_path: pathlib.Path) -> None:
     """A committed listing with the right XXH64 but wrong bytes is refused by listing._resolve."""
     from pivot import exceptions
@@ -82,7 +66,7 @@ def test_committed_listing_collision_is_refused(tmp_path: pathlib.Path) -> None:
     real_bytes = pvt_listing.read_bytes()
 
     # Forge bytes that hash to the same XXH64
-    forged = _forge_listing(record["hash"])
+    forged = xxh64_forge.forge_listing(record["hash"])
     assert xxhash.xxh64(forged).hexdigest() == record["hash"]
     assert forged != real_bytes
 
@@ -107,7 +91,7 @@ def test_cached_listing_collision_is_refused(tmp_path: pathlib.Path) -> None:
     listing.store_object(cache_dir, record["hash"], real_bytes)
 
     # Forge bytes with the same XXH64
-    forged = _forge_listing(record["hash"])
+    forged = xxh64_forge.forge_listing(record["hash"])
     assert xxhash.xxh64(forged).hexdigest() == record["hash"]
     assert forged != real_bytes
 
@@ -126,7 +110,7 @@ def test_tree_marker_collision_is_refused(tmp_path: pathlib.Path) -> None:
     real_members = listing.decode(real_bytes)
 
     # Forge bytes with the same XXH64
-    forged = _forge_listing(record["hash"])
+    forged = xxh64_forge.forge_listing(record["hash"])
     assert xxhash.xxh64(forged).hexdigest() == record["hash"]
 
     # Create a tree and mark it with the real canonical bytes
@@ -154,7 +138,7 @@ def test_track_force_refuses_a_forged_listing_that_shares_the_directory_xxh64(
     listing.store_object(cache_dir, record["hash"], real_bytes)
 
     # Forge bytes with the same XXH64 and put them at the listing path
-    forged = _forge_listing(record["hash"])
+    forged = xxh64_forge.forge_listing(record["hash"])
     assert xxhash.xxh64(forged).hexdigest() == record["hash"]
     assert forged != real_bytes
     pvt_listing.write_bytes(forged)
@@ -201,7 +185,7 @@ def test_track_force_refuses_a_listing_that_differs_from_the_legacy_cached_copy(
     legacy cache's copy is not pivot's: `track --force` refuses and leaves it."""
     root, _, record = _tracked_before_state_dir(tmp_path / "proj")
     pvt_listing = root / "data" / "corpus.pvt.listing"
-    forged = _forge_listing(record["hash"])
+    forged = xxh64_forge.forge_listing(record["hash"])
     assert xxhash.xxh64(forged).hexdigest() == record["hash"]
     assert forged != pvt_listing.read_bytes()
     pvt_listing.write_bytes(forged)
@@ -235,7 +219,7 @@ def test_store_object_refuses_bytes_that_collide_with_the_legacy_cached_listing(
     legacy = cache.get_cache_path(set_project_root / ".pivot" / "cache" / "files", directory_hash)
     legacy.parent.mkdir(parents=True)
     legacy.write_bytes(canonical)
-    forged = _forge_listing(directory_hash)
+    forged = xxh64_forge.forge_listing(directory_hash)
     assert listing.digest(forged) == directory_hash
     assert forged != canonical
     configured_files = set_project_root / "altstate" / "cache" / "files"

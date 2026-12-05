@@ -61,7 +61,8 @@ def _fallen_back_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.
     _run_over(root, home, "a")
     helpers.ok(helpers.run_pivot(root, home, "config", "set", "core.state_dir", ".state"))
     _run_over(root, home, "b")
-    map_removal_project.run_while_state_dir_unwritable(root, lambda: _run_over(root, home, "c"))
+    with map_removal_project.state_dir_unwritable(root):
+        _run_over(root, home, "c")
     return root, home
 
 
