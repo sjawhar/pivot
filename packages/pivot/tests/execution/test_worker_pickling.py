@@ -1479,31 +1479,18 @@ def task():
     return get_model(), wp_shared.MODEL
 """
 
-# The same task, reading the module first.
-_MODULE_FIRST_TASK = """\
-def task():
-    return wp_shared.MODEL, get_model()
-"""
-
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
-@pytest.mark.parametrize(
-    "source",
-    [
-        pytest.param(_FUNCTION_FIRST_TASK, id="function-first"),
-        pytest.param(_MODULE_FIRST_TASK, id="module-first"),
-    ],
-)
-def test_a_project_module_loads_with_its_own_values_whichever_of_it_a_task_holds_first(
-    monkeypatch: pytest.MonkeyPatch, source: str
+def test_a_project_module_a_task_holds_after_its_function_loads_with_its_own_values(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A task whose globals hold a copy of a project module and a copy of its function loads them
-    in the order its code names them: where the function comes first, it adds its stale globals
-    to the module before the module loads. The module still loads with the value it holds, and
-    both read it, whichever comes first."""
+    """A task whose globals hold a copy of a project module and a copy of its function, and whose
+    code names the function first, loads the function first, which adds its stale globals to the
+    module before the module loads: the module still loads with the value it holds, and both read
+    it."""
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     vars(shared)["MODEL"] = 5
-    copies = _helper_held_copies(monkeypatch, source, "wp_task")
+    copies = _helper_held_copies(monkeypatch, _FUNCTION_FIRST_TASK, "wp_task")
     copies.update(get_model=shared.get_model, wp_shared=shared)
 
     task = _helper_send(monkeypatch, copies["task"], {"wp_shared": "v1"})

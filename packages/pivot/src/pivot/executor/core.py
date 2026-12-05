@@ -652,8 +652,8 @@ _MODULES: Final = dict[_ModuleVersion, _stdlib_types.ModuleType]()
 # (``_set_module_contents``), whichever comes first, and a name it held before, such as one a
 # pool's initializer set, keeps its value. Each version has its own entry, so a module that loads
 # inside another's load leaves the other's alone.
-_HELD_BEFORE_MESSAGE: Final = contextvars.ContextVar[dict[_ModuleVersion, frozenset[str]] | None](
-    "pivot_held_before_message", default=None
+_HELD_BEFORE_MESSAGE: Final = contextvars.ContextVar[dict[_ModuleVersion, frozenset[str]]](
+    "pivot_held_before_message"
 )
 
 
@@ -692,7 +692,7 @@ def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
         # Another thread of this process may have made one since the lookup.
         module = _MODULES.setdefault(version, made)
     held_before = _HELD_BEFORE_MESSAGE.get()
-    if held_before is not None and version not in held_before:
+    if version not in held_before:
         # ``frozenset`` copies the names in C under the GIL: another thread may set a global
         # meanwhile.
         held_before[version] = frozenset(module.__dict__)
@@ -795,12 +795,10 @@ def _set_module_contents(
     """The state setter of a module ``_reduce_module`` loads as its version's module: ``state``
     is that version and the module's contents. Set on ``module`` each name of the contents that it
     did not hold before the message being loaded touched the version (``_HELD_BEFORE_MESSAGE``),
-    or, for a ``_JobPickler`` pickle loaded without ``_load_by_value``, each it lacks
-    (``_names_not_held``), and ``__builtins__`` as ``dynamic_subimport`` sets it."""
+    and ``__builtins__`` as ``dynamic_subimport`` sets it."""
     version, contents = state
     namespace = module.__dict__
-    held_before = _HELD_BEFORE_MESSAGE.get()
-    held = namespace if held_before is None else held_before[version]
+    held = _HELD_BEFORE_MESSAGE.get()[version]
     namespace.update(_names_not_held(contents, held))
     namespace["__builtins__"] = builtins.__dict__
 
@@ -821,13 +819,15 @@ def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
     alone."""
     _refuse_file_open_for_update(file)
     reduced = Pickler.dispatch_table[io.TextIOWrapper](file)
-    arguments = reduced[1] if isinstance(reduced, tuple) else ()
-    if arguments and isinstance(arguments[0], io.StringIO):
-        # cloudpickle read the whole text and sought the file back to ``cookie``.
-        cookie = file.tell()
-        rest = file.read()
-        file.seek(cookie)
-        arguments[0].seek(len(arguments[0].getvalue()) - len(rest))
+    match reduced:
+        case (_, (io.StringIO() as copy,)):
+            # cloudpickle read the whole text and sought the file back to ``cookie``.
+            cookie = file.tell()
+            rest = file.read()
+            file.seek(cookie)
+            copy.seek(len(copy.getvalue()) - len(rest))
+        case _:
+            pass
     return reduced
 
 

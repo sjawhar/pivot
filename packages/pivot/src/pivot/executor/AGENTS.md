@@ -110,8 +110,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     `core._reduce_text_file` seeks it again, in cloudpickle's reduce value, leaving any other form
     alone. A `memoryview` arrives as `bytes`, and a `weakref.WeakSet` with only the members the
     loading process holds by other references, such as a class it imports: the override pickles
-    the set in a pickle of its own, so a member sent beside it in the same message loads as another
-    copy and does not keep it. A text file whose mode holds `+` raises `TypeError`
+    the set in a pickle of its own, so a function or an instance sent beside it in the same message
+    loads as another copy and does not keep it. A text file whose mode holds `+` raises `TypeError`
     (`core._reduce_text_file`), since writes to that copy would be lost, both where the override
     meets it and where `core._JobPickler` meets it inside what it sends by value (a function's
     global, a class attribute, a module's dictionary); the override's `PicklingError` naming what
