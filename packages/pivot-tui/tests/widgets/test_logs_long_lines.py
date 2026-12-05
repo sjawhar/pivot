@@ -2,9 +2,12 @@
 
 Rich's default highlighter takes time in the square of a run of word characters, so one long word
 in a stage's output stopped the TUI for minutes; the log writes with no highlighter. Its log-level
-pattern took time in the square of a long run of spaces; its timestamp run is possessive. The
-search highlight, the log-level colours and the timestamps come from the log's own markup and
-stay.
+pattern took time in the square of a long run of spaces; its timestamp run is possessive. Rich's
+markup escape and markup parse take time in the square of a run of backslashes, and its line wrap
+in the square of a run of whitespace that does not end the line: ``display.escape_markup``, which
+every stage line passes before the log writes it, escapes in linear time and puts linear forms of
+Rich's two patterns in their place. The search highlight, the log-level colours and the
+timestamps come from the log's own markup and stay.
 
 Each test runs ``StageLogPanel`` in a headless Textual app, through the calls the app makes: a
 line that arrives (``add_log``), a stage the person selects (``set_stage``) and a search
@@ -25,11 +28,20 @@ from pivot_tui.widgets.logs import StageLogPanel
 if TYPE_CHECKING:
     from textual.pilot import Pilot
 
-# One word of 200,000 characters, and a run of 200,000 spaces with no log level: the 0.12.8 log
-# took minutes to write the first and about twenty minutes to write the second.
+# One word of 200,000 characters, a run of 200,000 spaces with no log level and a run of 200,000
+# backslashes: the 0.12.8 log took minutes to write the first and about twenty minutes to write
+# the second, and Rich's markup escape and parse took time in the square of the third.
 _LONG = "a" * 200_000
 _SPACES = " " * 200_000 + "x"
-_LONG_RUNS = [pytest.param("a" * 100_000, id="word"), pytest.param(" " * 100_000, id="spaces")]
+_BACKSLASHES = "\\" * 200_000 + "x"
+# The halves of a searched line. A run of spaces or backslashes ends with a letter: Rich cuts the
+# whitespace that ends a line past the log's width, and a run that does not end the line is the
+# one whose search took Rich time in the square of its length.
+_LONG_RUNS = [
+    pytest.param("a" * 100_000, id="word"),
+    pytest.param(" " * 100_000 + "x", id="spaces"),
+    pytest.param("\\" * 100_000 + "x", id="backslashes"),
+]
 _SECONDS = 1.0
 _TIMESTAMP = 1_700_000_000.0
 # The timestamp the log shows before a line, in local time.
@@ -71,6 +83,12 @@ async def _helper_seconds_until_shown(pilot: Pilot[None], panel: StageLogPanel, 
             _LONG, True, [(_STAMP, "dim"), (" ", "none"), (_LONG, "red")], id="word-stderr"
         ),
         pytest.param(_SPACES, False, [(_STAMP, "dim"), (f" {_SPACES}", "none")], id="spaces"),
+        pytest.param(
+            _BACKSLASHES,
+            False,
+            [(_STAMP, "dim"), (f" {_BACKSLASHES}", "none")],
+            id="backslashes",
+        ),
     ],
 )
 async def test_a_long_line_that_arrives_shows_whole_in_under_a_second(
@@ -93,7 +111,12 @@ async def test_a_long_line_that_arrives_shows_whole_in_under_a_second(
 
 
 @pytest.mark.parametrize(
-    "line", [pytest.param(_LONG, id="word"), pytest.param(_SPACES, id="spaces")]
+    "line",
+    [
+        pytest.param(_LONG, id="word"),
+        pytest.param(_SPACES, id="spaces"),
+        pytest.param(_BACKSLASHES, id="backslashes"),
+    ],
 )
 async def test_a_selected_stage_with_a_long_line_shows_in_under_a_second(line: str) -> None:
     stage = StageInfo("demo/s1", 1, 1)

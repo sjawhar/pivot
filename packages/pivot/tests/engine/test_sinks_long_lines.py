@@ -1,8 +1,12 @@
-"""The console sinks print a stage's or a user's text with no Rich highlighter.
+"""The console sinks print a stage's or a user's text whole, in time linear in its length.
 
 Rich's default highlighter takes time in the square of a run of word characters, so one long word
-in a failed stage's reason or in its output took minutes to print. Every line keeps the colours
-its markup sets, and Pivot's own lines keep the highlighter.
+in a failed stage's reason or in its output took minutes to print: that text prints with no
+highlighter. Rich's markup escape and markup parse take time in the square of a run of
+backslashes, and its line wrap in the square of a run of whitespace that does not end the line:
+``display.escape_markup``, which every such text passes before it prints, escapes in linear time
+and puts linear forms of Rich's two patterns in their place. Every line keeps the colours its
+markup sets, and Pivot's own lines keep the highlighter.
 
 Each test runs on both console sinks, on a console 80 columns wide with Rich's colours and its
 default highlighter on, as the CLI makes it (``cli/_run_common.py``).
@@ -39,6 +43,11 @@ _SINK_TYPES = [
 
 # One word of 200,000 characters: the 0.12.8 console took minutes to print it.
 _LONG = "a" * 200_000
+# A run of 200,000 backslashes and one of 200,000 spaces, each before a letter: Rich's markup
+# parse took time in the square of the first, its line wrap in the square of the second.
+_BACKSLASHES = "\\" * 200_000 + "x"
+_SPACES = " " * 200_000 + "x"
+_LONG_TEXTS = [pytest.param(_LONG, id="word"), pytest.param(_BACKSLASHES, id="backslashes")]
 _SECONDS = 1.0
 # A number, a path and a URL: each is a word the default highlighter colours.
 _SHORT = "step 3 of /data/x.csv at https://example.com/y"
@@ -154,11 +163,14 @@ async def test_a_short_reason_keeps_its_text_and_colours_and_gets_no_others(
         assert expected in lines, f"{expected!r} not printed whole in dim red alone: {printed!r}"
 
 
+@pytest.mark.parametrize("message", [*_LONG_TEXTS, pytest.param(_SPACES, id="spaces")])
 @pytest.mark.parametrize("sink_type", _SINK_TYPES)
-async def test_a_long_reason_prints_whole_in_under_a_second(sink_type: _SinkType) -> None:
-    printed, seconds = await _helper_print(sink_type, _helper_failed(_helper_reason(_LONG)))
+async def test_a_long_reason_prints_whole_in_under_a_second(
+    sink_type: _SinkType, message: str
+) -> None:
+    printed, seconds = await _helper_print(sink_type, _helper_failed(_helper_reason(message)))
 
-    assert f"RuntimeError: {_LONG}" in _helper_plain(printed), "the reason prints whole"
+    assert f"RuntimeError: {message}" in _helper_plain(printed), "the reason prints whole"
     assert seconds < _SECONDS, f"the report took {seconds:.2f} s"
 
 
@@ -195,30 +207,32 @@ async def test_a_reason_or_diagnostic_hides_url_credentials(
     assert _TOKEN not in printed, printed
 
 
+@pytest.mark.parametrize("line", _LONG_TEXTS)
 @pytest.mark.parametrize(
     "is_stderr", [pytest.param(False, id="stdout"), pytest.param(True, id="stderr")]
 )
 @pytest.mark.parametrize("sink_type", _SINK_TYPES)
 async def test_a_long_streamed_line_prints_whole_in_under_a_second(
-    sink_type: _SinkType, is_stderr: bool
+    sink_type: _SinkType, is_stderr: bool, line: str
 ) -> None:
     printed, seconds = await _helper_print(
-        sink_type, _helper_streamed(_LONG, is_stderr=is_stderr), show_output=True
+        sink_type, _helper_streamed(line, is_stderr=is_stderr), show_output=True
     )
 
-    assert f"[{_STAGE}] {_LONG}" in _helper_plain(printed), "the line prints whole"
+    assert f"[{_STAGE}] {line}" in _helper_plain(printed), "the line prints whole"
     assert seconds < _SECONDS, f"the line took {seconds:.2f} s"
 
 
+@pytest.mark.parametrize("line", _LONG_TEXTS)
 @pytest.mark.parametrize("sink_type", _SINK_TYPES)
 async def test_a_failed_stages_long_output_line_prints_whole_in_under_a_second(
-    sink_type: _SinkType,
+    sink_type: _SinkType, line: str
 ) -> None:
-    events = _helper_failed(_helper_reason("boom"), _LONG)
+    events = _helper_failed(_helper_reason("boom"), line)
 
     printed, seconds = await _helper_print(sink_type, events)
 
-    assert f"{_INDENT}{_LONG}" in _helper_plain(printed), "the output line prints whole"
+    assert f"{_INDENT}{line}" in _helper_plain(printed), "the output line prints whole"
     assert seconds < _SECONDS, f"the report took {seconds:.2f} s"
 
 
