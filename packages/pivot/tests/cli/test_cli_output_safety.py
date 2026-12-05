@@ -19,19 +19,23 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 from typing import TYPE_CHECKING, Annotated, NamedTuple, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
+import hypothesis
 import pytest
 import rich.console
 import yaml
+from hypothesis import strategies as st
 
 from conftest import init_git_repo, isolated_pivot_dir
 from pivot import (
     cli,
     compose,
     config,
+    display,
     exceptions,
     explain,
     hooks,
@@ -719,7 +723,18 @@ class _Absent(NamedTuple):
 # A password with a carriage return in it: escaping or redacting must not leave part of it shown
 _CR_SECRET = "se\rcret"
 
-_ROWS = [
+# A run of scheme characters as long as a large message, alone and before a URL: a search that
+# tries a scheme at each letter of the run takes time in the square of the run's length
+_LONG_RUN = "a" * 200_000
+_LONG_ROWS = [
+    pytest.param(_Row(_LONG_RUN, _LONG_RUN, ()), id="long-scheme-run"),
+    pytest.param(
+        _Row(f"{_LONG_RUN} https://u:p@h/x", f"{_LONG_RUN} https://***@h/x", ("u:p@",)),
+        id="long-scheme-run-before-url",
+    ),
+]
+
+_SHORT_ROWS = [
     pytest.param(
         _Row(
             "cannot reach s3://key:secret@bucket/p",
@@ -776,8 +791,19 @@ _ROWS = [
     ),
     pytest.param(_Row("://user:pw@host", "://user:pw@host", ()), id="no-scheme"),
     pytest.param(_Row("s3://key:se cret@b", "s3://key:se cret@b", ()), id="space-in-password"),
+    # The authority keeps a line feed, as it keeps a carriage return, so a token read from a file
+    # with its line feed stays hidden; a writer that escapes the line feed first hides the same
+    pytest.param(
+        _Row(
+            "cannot reach https://api.example.com\nuser@corp denied",
+            "cannot reach https://***@corp denied",
+            (),
+        ),
+        id="url-at-line-end-then-at",
+    ),
     pytest.param(_Row("", "", ()), id="empty"),
 ]
+_ROWS = [*_SHORT_ROWS, *_LONG_ROWS]
 
 
 def _multi_line(text: str) -> str:
@@ -1812,7 +1838,10 @@ def test_reason_without_url_credentials_is_unchanged(
     assert _shows(shown, unchanged) or _shows(shown, hidden), (shown, unchanged, hidden)
 
 
-@pytest.mark.parametrize("row", _ROWS)
+# Every row but the two long ones: Rich's highlighting of the console's detail lines takes time
+# that grows with the square of the line's length (minutes for 200,000 characters), before and
+# after this change; the helper is not the cause
+@pytest.mark.parametrize("row", _SHORT_ROWS)
 async def test_console_reason_still_hides_url_credentials(row: _Row) -> None:
     """The console report of a failed stage prints its reason with each URL user-info hidden."""
     output = io.StringIO()
@@ -1839,3 +1868,53 @@ async def test_console_reason_still_hides_url_credentials(row: _Row) -> None:
         assert f"{line}\n" in printed, printed
     for secret in row.secrets:
         assert secret not in printed, printed
+
+
+# =============================================================================
+# The redaction pattern
+# =============================================================================
+
+
+# The pattern Pivot 0.12.8 redacted with, copied here on purpose as the reference: the helper
+# must hide exactly what it hid
+_OLD_URL_USER_INFO = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)[^/?# ]*@")
+
+# The reference takes time in the square of a run of scheme characters, so a long text is
+# compared on its last characters: they keep its URL and a run long enough to matter
+_COMPARED_LENGTH = 1_000
+
+# Runs of the characters that start, continue or end a scheme, or end an authority, and now and
+# then any character at all
+_AFFIX = st.lists(
+    st.text(alphabet="aZ1+.-:/@?# \r\ns3", min_size=1, max_size=4) | st.characters(), max_size=5
+).map("".join)
+
+
+def _compared(text: str) -> str:
+    """``text`` short enough for ``_OLD_URL_USER_INFO``: at most its last ``_COMPARED_LENGTH``
+    characters."""
+    return text[-_COMPARED_LENGTH:]
+
+
+@pytest.mark.parametrize("row", _ROWS)
+@hypothesis.settings(max_examples=100, deadline=None, derandomize=True, database=None)
+@hypothesis.given(prefix=_AFFIX, suffix=_AFFIX)
+@hypothesis.example(prefix="", suffix="")
+def test_redaction_matches_the_0_12_8_pattern(row: _Row, prefix: str, suffix: str) -> None:
+    """Whatever text comes before and after a row's text, the helper hides exactly what the
+    0.12.8 pattern hid, and keeps every other character."""
+    text = prefix + _compared(row.text) + suffix
+
+    assert display.redact_url_credentials(text) == _OLD_URL_USER_INFO.sub(r"\1***@", text)
+
+
+@pytest.mark.parametrize("row", _LONG_ROWS)
+def test_redaction_time_is_linear(row: _Row) -> None:
+    """A run of 200,000 scheme characters is redacted in under a second: the time grows with the
+    run's length, not with its square."""
+    start = time.perf_counter()
+    redacted = display.redact_url_credentials(row.text)
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 1.0, f"took {elapsed:.1f} s"
+    assert redacted == row.expected
