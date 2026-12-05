@@ -163,8 +163,6 @@ _WARNING = "Ignoring core.state_dir"
 # name -> (config text, symlink to create in the source or None).
 # {E} is the decoy directory beside the source.
 _CASES: dict[str, tuple[str, tuple[str, str] | None]] = {
-    "dup-key": ("core:\n  max_workers: 1\n  max_workers: 2\n" + _REMOTES, None),
-    "dup-state-dir": ("core:\n  state_dir: {E}\n  state_dir: elsewhere\n" + _REMOTES, None),
     "non-string": ("core:\n  state_dir: 5\n" + _REMOTES, None),
     "empty": ("core:\n  state_dir: ''\n" + _REMOTES, None),
     "absolute": ("core:\n  state_dir: {E}\n" + _REMOTES, None),
@@ -175,14 +173,30 @@ _CASES: dict[str, tuple[str, tuple[str, str] | None]] = {
     "symlink-parent": ("core:\n  state_dir: lnk/sub\n" + _REMOTES, ("lnk", "real")),
 }
 
+# Sources whose config the YAML 1.2 config parser refuses (a duplicate key), which 0.5.2's
+# PyYAML read with the last duplicate winning: name -> config text. {E} as in `_CASES`.
+_REFUSED_CASES: dict[str, str] = {
+    "dup-key": "core:\n  max_workers: 1\n  max_workers: 2\n" + _REMOTES,
+    "dup-state-dir": "core:\n  state_dir: {E}\n  state_dir: elsewhere\n" + _REMOTES,
+}
+
 
 def _git_in(cwd: pathlib.Path, home: pathlib.Path, *args: str) -> None:
     result = helpers.run_cli(cwd, home, "git", *args)
     assert result.returncode == 0, (args, result.stderr)
 
 
-@pytest.mark.parametrize("case", list(_CASES))
-def test_import_reads_the_052_lock_location(tmp_path: pathlib.Path, case: str) -> None:
+def _helper_import(
+    tmp_path: pathlib.Path,
+    text: str,
+    link: tuple[str, str] | None = None,
+    *,
+    real_copy: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], pathlib.Path]:
+    """Commit a local git source whose `.pivot/config.yaml` is ``text``, with the symlink
+    ``link`` (name, target) when given and, when ``real_copy``, a decoy lock in ``real/sub``;
+    then run `pivot import --no-download` of its test/writes_state into a fresh consumer
+    project. Returns the import's result and the consumer's path."""
     home = tmp_path / "home"
     home.mkdir()
     source = tmp_path / "source"
@@ -197,11 +211,10 @@ def test_import_reads_the_052_lock_location(tmp_path: pathlib.Path, case: str) -
     source_lock = source / ".pivot" / "stages" / "test" / "writes_state.lock"
     source_lock.parent.mkdir(parents=True)
     source_lock.write_text(yaml.safe_dump(_LOCK))
-    text, link = _CASES[case]
     (source / ".pivot" / "config.yaml").write_text(text.replace("{E}", str(decoy)))
     if link is not None:
         (source / link[0]).symlink_to(link[1])
-    if case == "symlink-parent":
+    if real_copy:
         # The configured directory's real copy, with a lock that 0.5.2 never reads.
         real_lock = source / "real" / "sub" / "stages" / "test" / "writes_state.lock"
         real_lock.parent.mkdir(parents=True)
@@ -225,6 +238,13 @@ def test_import_reads_the_052_lock_location(tmp_path: pathlib.Path, case: str) -
         "got.txt",
         "--no-download",
     )
+    return result, consumer
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_import_reads_the_052_lock_location(tmp_path: pathlib.Path, case: str) -> None:
+    text, link = _CASES[case]
+    result, consumer = _helper_import(tmp_path, text, link, real_copy=case == "symlink-parent")
 
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
@@ -234,3 +254,21 @@ def test_import_reads_the_052_lock_location(tmp_path: pathlib.Path, case: str) -
     assert _DECOY_HASH not in pvt, pvt
     expected_warnings = 0 if case == "control-none" else 1
     assert result.stderr.count(_WARNING) == expected_warnings, result.stderr
+
+
+@pytest.mark.parametrize("case", list(_REFUSED_CASES))
+def test_import_refuses_a_source_config_with_a_duplicate_key(
+    tmp_path: pathlib.Path, case: str
+) -> None:
+    """A source config the YAML 1.2 config parser refuses fails the import with one error naming
+    the remote config, and reads no lock (neither the source's nor the decoy's)."""
+    result, consumer = _helper_import(tmp_path, _REFUSED_CASES[case])
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    errors = [line for line in result.stderr.splitlines() if line.startswith("Error:")]
+    assert len(errors) == 1, result.stderr
+    assert "Invalid YAML in remote config: " in errors[0], result.stderr
+    assert not (consumer / "got.txt.pvt").exists()
+    assert "Traceback" not in output, output
+    assert result.stderr.count(_WARNING) == 0, result.stderr

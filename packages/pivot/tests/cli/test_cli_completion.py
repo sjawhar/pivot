@@ -881,7 +881,7 @@ def test_get_config_keys_skips_empty_yaml_file(
 ) -> None:
     """Skips config files with empty/non-dict YAML content (e.g. just a comment)."""
     config_path = tmp_path / "config.yaml"
-    # yaml.safe_load("# just a comment") returns None, not a dict
+    # A file of only a comment parses as an empty document: it holds no remotes
     config_path.write_text("# just a comment\n")
     mocker.patch.object(
         completion,

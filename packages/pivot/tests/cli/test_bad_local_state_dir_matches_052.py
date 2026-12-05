@@ -522,9 +522,21 @@ def test_command_exits_as_on_052(
     # best-effort, so a configured path whose parent is read-only, or that runs through a regular
     # file, no longer fails it. Main 27488ddc exits 0 there too; 0.5.2 exits 1.
     status_reads_no_state = command == "status" and case in {"regular-file", "read-only-parent"}
-    expected = (
-        0 if show_reads_pivot_runs or status_reads_no_state else _052_EXIT_CODES[case][command]
-    )
+    # Ruling: `remote list` reads the merged configuration, as `config list` and `push` do, so a
+    # config file that does not parse, or whose `core.state_dir` is not a string, fails it in one
+    # `Error:` line. 0.5.2 read the remotes alone and exited 0.
+    remote_reads_merged_config = command == "remote" and case in {
+        "invalid-yaml",
+        "integer",
+        "boolean",
+        "hex",
+    }
+    if show_reads_pivot_runs or status_reads_no_state:
+        expected = 0
+    elif remote_reads_merged_config:
+        expected = 1
+    else:
+        expected = _052_EXIT_CODES[case][command]
     assert result.returncode == expected, output
     if result.returncode != 0:
         errors = [line for line in result.stderr.splitlines() if line.startswith("Error")]

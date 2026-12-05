@@ -351,7 +351,8 @@ def test_status_text_escapes_a_control_character_in_a_tracked_file_path(
 def test_remote_list_escapes_a_control_character_in_a_remote_name(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """A remote name read from `.pivot/config.yaml` is escaped before it is printed."""
+    """A remote name with a control character is not a valid name, so `remote list` fails as
+    `config list` does; the error names it escaped, never raw."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / ".pivot" / "config.yaml").write_text(
             yaml.safe_dump({"remotes": {"ori\x1b[31mgin": "s3://bucket/prefix"}})
@@ -359,9 +360,9 @@ def test_remote_list_escapes_a_control_character_in_a_remote_name(
 
         result = runner.invoke(cli.cli, ["remote", "list"])
 
-    assert result.exit_code == 0, result.output
-    assert _CONTROL.search(result.stdout) is None, repr(result.stdout)
-    assert "ori\\x1b[31mgin" in result.stdout, result.stdout
+    assert result.exit_code == 1, result.output
+    assert _CONTROL.search(result.output) is None, repr(result.output)
+    assert "ori\\x1b[31mgin" in result.output, result.output
 
 
 def test_config_list_escapes_a_control_character_in_a_remote_url(

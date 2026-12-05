@@ -127,9 +127,9 @@ async def read_remote_config(
         raise exceptions.RemoteError("Remote repo is missing .pivot/config.yaml")
 
     try:
-        data = cast("object", yaml.safe_load(raw))
-    except yaml.YAMLError as e:
-        raise exceptions.RemoteError(f"Invalid YAML in remote config: {e}") from e
+        data = config_io.parse_config_yaml(raw, "remote config")
+    except exceptions.ConfigError as e:
+        raise exceptions.RemoteError(str(e)) from e
 
     if not isinstance(data, dict):
         raise exceptions.RemoteError("Remote config is not a mapping")
@@ -163,13 +163,7 @@ async def read_remote_config(
     url = str(remotes[default_remote])
     _ = remote_config.validate_remote_url(url)
     logger.info("Using source remote: %s", url)
-
-    try:
-        source_config = config_io.parse_config_yaml(raw, "remote config")
-    except exceptions.ConfigError as e:
-        _warn_source_state_dir_ignored(repo_url, str(e))
-        return url, {}
-    return url, source_config
+    return url, config_data
 
 
 def _warn_source_state_dir_ignored(repo_url: str, problem: str) -> None:

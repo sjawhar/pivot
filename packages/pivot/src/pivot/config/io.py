@@ -57,14 +57,19 @@ def _load_config_raw(path: pathlib.Path) -> dict[str, Any]:
     return config_files.load_yaml(path, as_dict=True)
 
 
-def _load_config_preserving_structure(path: pathlib.Path) -> Any:
-    """Load YAML config preserving ruamel structure for comments."""
-    return config_files.load_yaml(path, as_dict=False)
+def _load_config_preserving_structure(path: pathlib.Path) -> dict[str, Any] | None:
+    """Load YAML config preserving ruamel structure for comments; None for an absent or empty
+    file. A file whose top level is not a mapping is refused, so no edit rewrites it."""
+    data: object = config_files.load_yaml(path, as_dict=False)
+    return None if data is None else config_files.require_mapping(data, path)
 
 
-def parse_config_yaml(raw: bytes, source: str) -> dict[str, Any]:
-    """Parse config file contents exactly as ``load_config_file`` parses a file."""
-    return config_files.parse_yaml(raw, source, as_dict=True)
+def parse_config_yaml(raw: bytes, source: str) -> object:
+    """Parse config file contents with the YAML 1.2 parser that reads config files.
+
+    Returns the document as parsed, which may be a mapping or not.
+    """
+    return config_files.parse_yaml(raw, source, as_dict=False)
 
 
 def _save_config(path: pathlib.Path, data: dict[str, Any]) -> None:

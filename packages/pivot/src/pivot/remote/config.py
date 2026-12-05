@@ -3,15 +3,10 @@ from __future__ import annotations
 import enum
 import logging
 import re
-from typing import TYPE_CHECKING, Any, cast
 
-import yaml
-
-from pivot import exceptions, project, yaml_config
-from pivot.types import RawPivotConfig
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from pivot import exceptions
+from pivot.config import io as config_io
+from pivot.config import models as config_models
 
 logger = logging.getLogger(__name__)
 
@@ -39,45 +34,6 @@ _GCS_BUCKET_RULE = (
 )
 
 
-def _get_config_path() -> Path:
-    """Get path to .pivot/config.yaml."""
-    return project.get_project_root() / ".pivot" / "config.yaml"
-
-
-def _load_raw_config() -> RawPivotConfig:
-    """Load raw config data without caching (for write operations)."""
-    path = _get_config_path()
-    if not path.exists():
-        return RawPivotConfig()
-
-    try:
-        with path.open() as f:
-            data = yaml.load(f, Loader=yaml_config.Loader)
-    except yaml.YAMLError as e:
-        logger.warning(f"Invalid YAML in config file {path}: {e}")
-        return RawPivotConfig()
-
-    if data is None or not isinstance(data, dict):
-        return RawPivotConfig()
-
-    # Runtime validation: ensure remotes and default_remote have correct types
-    result = RawPivotConfig()
-    if "remotes" in data and isinstance(data["remotes"], dict):
-        remotes_data = cast("dict[Any, Any]", data["remotes"])
-        result["remotes"] = {str(k): str(v) for k, v in remotes_data.items()}
-    if "default_remote" in data and isinstance(data["default_remote"], str):
-        result["default_remote"] = data["default_remote"]
-    return result
-
-
-def _save_raw_config(data: RawPivotConfig) -> None:
-    """Save config data to .pivot/config.yaml."""
-    path = _get_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as f:
-        yaml.dump(dict(data), f, default_flow_style=False, sort_keys=False)
-
-
 def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     """Validate and parse an s3:// or gs:// remote URL. Returns (scheme, bucket, prefix).
 
@@ -100,54 +56,53 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     return scheme, bucket, prefix
 
 
-def add_remote(name: str, url: str) -> None:
-    """Add or update a remote in config."""
-    validate_remote_url(url)
+def _load_remotes() -> tuple[dict[str, str], str | None]:
+    """The remotes and the default remote of the merged configuration (defaults < global <
+    project), as `pivot config list` shows it: a copy of the remotes, and None for no default.
 
-    data = _load_raw_config()
-    if "remotes" not in data:
-        data["remotes"] = {}
-    data["remotes"][name] = url
-    _save_raw_config(data)
+    The model's default ``default_remote`` is empty, and an empty default means no default.
+    """
+    merged = config_io.get_merged_config()
+    return dict(merged.remotes), merged.default_remote or None
+
+
+def add_remote(name: str, url: str) -> None:
+    """Add or update a remote in the project config.
+
+    The name is checked as `pivot config set remotes.<name>` checks it, before anything is
+    written.
+    """
+    validate_remote_url(url)
+    key = f"remotes.{name}"
+    config_io.set_config_value(key, config_models.validate_config_value(key, url))
     logger.info(f"Added remote '{name}': {url}")
 
 
 def remove_remote(name: str) -> None:
-    """Remove a remote from config."""
-    data = _load_raw_config()
-    remotes = data["remotes"] if "remotes" in data else {}
+    """Remove a remote from the project config, and the project's default remote when it
+    names that remote, in one locked edit of the project file. A name the project file does
+    not hold is refused, and the file is left as it is."""
+    with config_io.edit_config() as data:
+        if not config_io.unset_nested(data, ["remotes", name]):
+            raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
+        cleared = data.get("default_remote") == name
+        if cleared:
+            del data["default_remote"]
+    config_io.clear_config_cache()
 
-    if name not in remotes:
-        raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
-
-    del remotes[name]
-
-    if "default_remote" in data and data["default_remote"] == name:
-        del data["default_remote"]
+    if cleared:
         logger.info(f"Cleared default remote (was '{name}')")
-
-    if not remotes:
-        if "remotes" in data:
-            del data["remotes"]
-    else:
-        data["remotes"] = remotes
-
-    _save_raw_config(data)
     logger.info(f"Removed remote '{name}'")
 
 
 def list_remotes() -> dict[str, str]:
     """Return all configured remotes {name: url}."""
-    data = _load_raw_config()
-    if "remotes" not in data:
-        return {}
-    return data["remotes"]
+    return _load_remotes()[0]
 
 
 def get_remote_url(name: str | None = None) -> str:
     """Get URL for named remote or default remote."""
-    data = _load_raw_config()
-    remotes = data["remotes"] if "remotes" in data else {}
+    remotes, default = _load_remotes()
 
     if not remotes:
         raise exceptions.RemoteNotFoundError(
@@ -155,7 +110,7 @@ def get_remote_url(name: str | None = None) -> str:
         )
 
     if name is None:
-        name = data["default_remote"] if "default_remote" in data else None
+        name = default
         if name is None:
             if len(remotes) == 1:
                 name = next(iter(remotes.keys()))
@@ -173,21 +128,15 @@ def get_remote_url(name: str | None = None) -> str:
 
 
 def set_default_remote(name: str) -> None:
-    """Set the default remote."""
-    data = _load_raw_config()
-    remotes = data["remotes"] if "remotes" in data else {}
-
-    if name not in remotes:
+    """Set the default remote in the project config; a name no remote has is refused before
+    anything is written."""
+    if name not in list_remotes():
         raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
 
-    data["default_remote"] = name
-    _save_raw_config(data)
+    config_io.set_config_value("default_remote", name)
     logger.info(f"Set default remote to '{name}'")
 
 
 def get_default_remote() -> str | None:
     """Get the name of the default remote, or None if not set."""
-    data = _load_raw_config()
-    if "default_remote" not in data:
-        return None
-    return data["default_remote"]
+    return _load_remotes()[1]
