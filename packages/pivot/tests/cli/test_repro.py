@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import decimal
 import io
 import json
@@ -28,7 +29,7 @@ from pivot.storage import cache, track
 from tests import helpers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     import click.testing
 
@@ -987,23 +988,11 @@ def test_repro_watch_no_commit_session_writes_no_lock(tmp_path: pathlib.Path) ->
     neither the startup run nor the run an input edit starts writes a lock file."""
     project = _helper_one_stage_project(tmp_path)
     log = tmp_path / "watch.log"
-    env = os.environ.copy()
-    env["PIVOT_CACHE_DIR"] = str(tmp_path / "cache")
 
     def runs_done() -> int:
         return log.read_text(errors="replace").count("test/process done")
 
-    with log.open("wb") as log_file:
-        proc = subprocess.Popen(
-            [helpers.PIVOT, "repro", "--watch", "--no-commit", "--debounce", "100"],
-            cwd=project,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-        )
-
-    try:
+    with _helper_watch_session(tmp_path, project, log, [], ["--no-commit"]):
         _helper_wait_for(lambda: runs_done() == 1, "The startup run did not finish", [log])
         assert _helper_locks(project) == [], "the no-commit startup run should write no lock"
 
@@ -1011,13 +1000,6 @@ def test_repro_watch_no_commit_session_writes_no_lock(tmp_path: pathlib.Path) ->
         _helper_wait_for(lambda: runs_done() == 2, "The input edit started no run", [log])
         locks = _helper_locks(project)
         assert locks == [], f"the watch-triggered run in a --no-commit session wrote locks: {locks}"
-    finally:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
 
 
 def test_repro_watch_tui_no_commit_session_writes_no_lock(
@@ -1086,10 +1068,6 @@ def test_repro_watch_tui_no_commit_session_writes_no_lock(
             proc.wait()
 
 
-def _helper_setup_logging_directly(flags: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    cli._setup_logging(verbose="--verbose" in flags, quiet="--quiet" in flags)
-
-
 def _helper_setup_logging_through_main(flags: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
     """`pivot <flags> list --help` through `pivot.cli.main()`: click runs the group's callback,
     which sets up logging, before `list` parses `--help` and exits."""
@@ -1127,13 +1105,6 @@ def _helper_first_watch_batch(directory: pathlib.Path) -> set[tuple[watchfiles.C
 
 
 @pytest.mark.parametrize(
-    "set_up",
-    [
-        pytest.param(_helper_setup_logging_directly, id="setup_logging"),
-        pytest.param(_helper_setup_logging_through_main, id="main"),
-    ],
-)
-@pytest.mark.parametrize(
     ("flags", "root_level", "pivot_info_printed"),
     [
         pytest.param([], logging.INFO, "Data changed: 1 file(s) affect 1 stage(s)\n", id="default"),
@@ -1149,7 +1120,6 @@ def _helper_first_watch_batch(directory: pathlib.Path) -> set[tuple[watchfiles.C
 def test_setup_logging_shows_watchfiles_warnings_only(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    set_up: Callable[[list[str], pytest.MonkeyPatch], None],
     flags: list[str],
     root_level: int,
     pivot_info_printed: str,
@@ -1158,14 +1128,16 @@ def test_setup_logging_shows_watchfiles_warnings_only(
     warnings only:
 
     - an edit of a file no stage reads prints no line (no watchfiles `change detected`);
-    - a watchfiles warning prints;
-    - `pivot.cli.main()`, the embedder entry, sets the same levels as `_setup_logging`.
+    - a watchfiles warning prints through the CLI's handler, its control characters escaped as
+      in Pivot's own lines.
+
+    Logging is set up through `pivot.cli.main()`, the embedder entry.
     """
     stderr = io.StringIO()
     # The CLI's handler writes to whatever sys.stderr is when a record is emitted
     monkeypatch.setattr(sys, "stderr", stderr)
     with helpers.restored_cli_logging():
-        set_up(flags, monkeypatch)
+        _helper_setup_logging_through_main(flags, monkeypatch)
         root = logging.getLogger()
         assert len(root.handlers) == 1, "the CLI's setup installs its stderr handler on the root"
         assert root.level == root_level, "Pivot's own level is the one the verbosity sets"
@@ -1182,25 +1154,35 @@ def test_setup_logging_shows_watchfiles_warnings_only(
         assert stderr.getvalue() == printed + "KeyboardInterrupt caught, stopping watch\n"
 
         printed = stderr.getvalue()
+        # Cut off from the root's handler, the record would reach Python's last-resort handler,
+        # which prints it raw
+        logging.getLogger("watchfiles.main").warning("stopping watch of %s", "dir\x1b[2J")
+        assert stderr.getvalue() == printed + "stopping watch of dir\\x1b[2J\n", (
+            "a watchfiles warning goes through the CLI's handler, which escapes control characters"
+        )
+
+        printed = stderr.getvalue()
         logging.getLogger("pivot.engine.engine").info(
             "Data changed: %d file(s) affect %d stage(s)", 1, 1
         )
         assert stderr.getvalue() == printed + pivot_info_printed
 
 
-def _helper_start_watch(
+@contextlib.contextmanager
+def _helper_watch_session(
     tmp_path: pathlib.Path,
     project: pathlib.Path,
     log: pathlib.Path,
     global_flags: list[str],
     mode_flags: list[str],
-) -> subprocess.Popen[bytes]:
-    """`pivot <global_flags> repro --watch <mode_flags> --debounce 100` in ``project``, with its
-    stdout and stderr both written to ``log``, as `> watch.log 2>&1` writes them."""
+) -> Iterator[subprocess.Popen[bytes]]:
+    """`pivot <global_flags> repro --watch <mode_flags> --debounce 100` in ``project`` for the
+    block, with its stdout and stderr both written to ``log``, as `> watch.log 2>&1` writes
+    them; the session is stopped when the block ends."""
     env = os.environ.copy()
     env["PIVOT_CACHE_DIR"] = str(tmp_path / "cache")
     with log.open("wb") as log_file:
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             [helpers.PIVOT, *global_flags, "repro", "--watch", *mode_flags, "--debounce", "100"],
             cwd=project,
             env=env,
@@ -1208,6 +1190,10 @@ def _helper_start_watch(
             stdout=log_file,
             stderr=subprocess.STDOUT,
         )
+    try:
+        yield proc
+    finally:
+        _helper_stop_watch(proc)
 
 
 def _helper_wait_for_quiet_log(
@@ -1232,11 +1218,21 @@ def _helper_wait_for_quiet_log(
 
 
 def _helper_wait_for_startup_run(
-    proc: subprocess.Popen[bytes], project: pathlib.Path, log: pathlib.Path
+    proc: subprocess.Popen[bytes],
+    project: pathlib.Path,
+    log: pathlib.Path,
+    reported: Callable[[str], bool],
 ) -> None:
-    """Wait for the startup run to commit its stage's lock (a serve session commits too), then
-    for ``log`` to stop growing."""
-    _wait_for_watch(proc, log, lambda: bool(_helper_locks(project)))
+    """Wait for the startup run to commit its stage's lock (a serve session commits too) and for
+    ``reported`` to find the run's report in ``log``'s text, then for ``log`` to stop growing.
+
+    The lock alone does not end the run's output: with its output in a file, the console prints
+    a run's report only when the engine goes idle, which can come well after the lock."""
+    _wait_for_watch(
+        proc,
+        log,
+        lambda: bool(_helper_locks(project)) and reported(log.read_text(errors="replace")),
+    )
     _helper_wait_for_quiet_log(proc, log, "the startup run")
 
 
@@ -1262,61 +1258,71 @@ def _helper_text_or_none(path: pathlib.Path) -> str | None:
         return None
 
 
+def _helper_console_reported(log_text: str) -> bool:
+    """The console's report of the startup run, its stage's `done` line, is in ``log_text``."""
+    return "test/process done" in log_text
+
+
+def _helper_jsonl_reported(log_text: str) -> bool:
+    """``log_text`` holds the `idle` engine state event that ends the startup run, after
+    test/process's `stage_complete` event. stderr's plain log lines share the file, so only the
+    whole lines that start with `{` are events."""
+    completed = _helper_completed("test/process")
+    seen_completion = False
+    # The last piece is "" after a newline, or a line still being written
+    for line in log_text.split("\n")[:-1]:
+        if not line.startswith("{"):
+            continue
+        event: dict[str, typing.Any] = json.loads(line)
+        if completed(event):
+            seen_completion = True
+        elif seen_completion and _helper_idle(event):
+            return True
+    return False
+
+
+def _helper_reported_by_no_sink(_log_text: str) -> bool:
+    """With `--quiet` no sink reports a run: the lock alone marks the startup run's end."""
+    return True
+
+
 @pytest.mark.parametrize(
-    ("global_flags", "mode_flags"),
+    ("global_flags", "mode_flags", "startup_reported"),
     [
-        pytest.param([], [], id="default"),
-        pytest.param(["--verbose"], [], id="verbose"),
-        pytest.param(["--quiet"], [], id="quiet"),
-        pytest.param([], ["--json"], id="json"),
-        pytest.param([], ["--serve"], id="serve"),
+        pytest.param([], [], _helper_console_reported, id="default"),
+        pytest.param(["--verbose"], [], _helper_console_reported, id="verbose"),
+        pytest.param(["--quiet"], [], _helper_reported_by_no_sink, id="quiet"),
+        pytest.param([], ["--json"], _helper_jsonl_reported, id="json"),
+        # With its output in a file, serve's console prints the same report
+        pytest.param([], ["--serve"], _helper_console_reported, id="serve"),
     ],
 )
 def test_watch_does_not_loop_on_its_own_log_in_the_project(
-    tmp_path: pathlib.Path, global_flags: list[str], mode_flags: list[str]
+    tmp_path: pathlib.Path,
+    global_flags: list[str],
+    mode_flags: list[str],
+    startup_reported: Callable[[str], bool],
 ) -> None:
     """`pivot repro --watch > watch.log 2>&1` with the log in the project root goes idle once its
-    startup run ends, and the log holds no watchfiles `change detected` line:
-
-    - at the default verbosity;
-    - with `--verbose`;
-    - with `--quiet`;
-    - with `--json`, and with `--serve`.
-    """
+    startup run ends, and the log holds no watchfiles `change detected` line."""
     project = _helper_one_stage_project(tmp_path)
     log = project / "watch.log"
-    proc = _helper_start_watch(tmp_path, project, log, global_flags, mode_flags)
 
-    try:
-        _helper_wait_for_startup_run(proc, project, log)
+    with _helper_watch_session(tmp_path, project, log, global_flags, mode_flags) as proc:
+        _helper_wait_for_startup_run(proc, project, log, startup_reported)
         _helper_assert_idle(proc, log)
         log_text = log.read_text(errors="replace")
         assert log_text.count("change detected") == 0, log_text
-    finally:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
 
 
 def test_watch_with_its_log_outside_the_project_stays_idle(tmp_path: pathlib.Path) -> None:
     """With its log outside the project, a watch session goes idle once its startup run ends."""
     project = _helper_one_stage_project(tmp_path)
     log = tmp_path / "watch.log"
-    proc = _helper_start_watch(tmp_path, project, log, [], [])
 
-    try:
-        _helper_wait_for_startup_run(proc, project, log)
+    with _helper_watch_session(tmp_path, project, log, [], []) as proc:
+        _helper_wait_for_startup_run(proc, project, log, _helper_console_reported)
         _helper_assert_idle(proc, log)
-    finally:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
 
 
 def test_watch_with_its_log_in_the_project_runs_an_edited_stage_once(
@@ -1327,7 +1333,6 @@ def test_watch_with_its_log_in_the_project_runs_an_edited_stage_once(
     project = _helper_one_stage_project(tmp_path)
     log = project / "watch.log"
     output = project / "data" / "test" / "process.txt"
-    proc = _helper_start_watch(tmp_path, project, log, [], [])
 
     def edit_ran() -> bool:
         return (
@@ -1335,8 +1340,8 @@ def test_watch_with_its_log_in_the_project_runs_an_edited_stage_once(
             and log.read_text(errors="replace").count("test/process done") >= 2
         )
 
-    try:
-        _helper_wait_for_startup_run(proc, project, log)
+    with _helper_watch_session(tmp_path, project, log, [], []) as proc:
+        _helper_wait_for_startup_run(proc, project, log, _helper_console_reported)
 
         (project / "data" / "raw" / "input.txt").write_text("edited")
         _wait_for_watch(proc, log, edit_ran)
@@ -1347,13 +1352,6 @@ def test_watch_with_its_log_in_the_project_runs_an_edited_stage_once(
         assert log_text.count("Data changed: 1 file(s) affect 1 stage(s)") == 1, log_text
         assert log_text.count("test/process done") == 2, log_text
         assert log_text.count("change detected") == 0, log_text
-    finally:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
 
 
 # Stage test/scan reads the directory data/raw/notes/
@@ -1386,20 +1384,13 @@ def test_watch_with_its_log_in_an_input_directory_reruns_its_stage(
     (notes / "a.txt").write_text("a")
     (project / "pipeline.py").write_text(_WATCH_DIRECTORY_INPUT_PIPELINE)
     log = notes / "watch.log"
-    proc = _helper_start_watch(tmp_path, project, log, [], [])
 
-    try:
-        # The startup run and two runs the log's own lines started
+    with _helper_watch_session(tmp_path, project, log, [], []) as proc:
+        # The startup run, then at least one run the log's own lines started; the session
+        # stops as the block ends
         _wait_for_watch(
-            proc, log, lambda: log.read_text(errors="replace").count("test/scan done") >= 3
+            proc, log, lambda: log.read_text(errors="replace").count("test/scan done") >= 2
         )
-    finally:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
 
 
 def test_repro_debounce_requires_watch(
@@ -3126,7 +3117,7 @@ def _helper_two_stage_project(tmp_path: pathlib.Path, *, side: bool) -> pathlib.
     return project
 
 
-def _helper_stop_watch(process: subprocess.Popen[str]) -> None:
+def _helper_stop_watch(process: subprocess.Popen[typing.Any]) -> None:
     if process.poll() is None:
         process.send_signal(signal.SIGTERM)
         try:

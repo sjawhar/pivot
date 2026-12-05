@@ -69,10 +69,9 @@ Changes that trigger re-runs:
 Changes that do **not** trigger re-runs:
 
 - Files written by stages (output filtering)
-- A data file that no stage reads, such as a log of the watch session's own output
-  (`pivot repro --watch > watch.log 2>&1` in the project root): it starts nothing and prints
-  nothing. A `.py` file, `params.yaml` or `.pivotignore` is not data: a change to one reloads
-  the pipeline
+- A file that no stage reads and that watch mode does not treat as code or configuration,
+  such as a log of the watch session's own output (`pivot repro --watch > watch.log 2>&1` in
+  the project root): it starts nothing, and without `--verbose` it prints nothing
 - Files inside a directory declared with `pipeline.input()` that `.pivotignore` names, since
   the directory's hash leaves them out (see
   [Directory inputs and `.pivotignore`](../concepts/dependencies.md#directory-inputs-and-pivotignore))
