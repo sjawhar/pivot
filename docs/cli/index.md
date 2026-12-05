@@ -1288,9 +1288,21 @@ registered it, every recorded mount below it must also be mounted. Otherwise the
 names the entry, and removes nothing. A symlinked directory in a project that leads outside it
 (`data -> /mnt/big/data`, or a plain `.venv -> /opt/venvs/x`), a symlink whose target is
 missing, or a link Pivot cannot classify as a cache object hides records. `pivot gc` keeps every
-object, removes nothing, and names the link. A link into the cache's own `files/` is a checkout;
-a link elsewhere under a broad cache root (such as `PIVOT_CACHE_DIR=/scratch`) is outside the
-project and keeps everything.
+object, removes nothing, and names the link. A link into the cache's own `files/` or `trees/` is
+a checkout; a link elsewhere under a broad cache root (such as `PIVOT_CACHE_DIR=/scratch`) is
+outside the project and keeps everything.
+
+A workspace link to a directory's tree under `trees/` keeps the tree, its listing and each file
+object its listing names. A tree's files are hard links of their objects where a link can be
+made, and a tree member's link keeps no object: `still hardlinked elsewhere` counts only objects
+that a directory entry outside the cache links. A link or an unlink of a second name of an
+object moves its change time, so it restarts the object's grace. Each inode's bytes count once
+in every total the run reports, however many names it has. Before it removes an object, the run
+compares the object's change time and link count with the plan's, and keeps the object when
+either has moved, with `--remove-linked` too. On a filesystem with whole-second change times,
+one link added and another removed in the same second as the plan leave both unchanged, so a
+run with `--grace-hours 0` (or a grace shorter than its wait at the prompt) can miss them and
+remove that object.
 
 When it collects, the run also prunes this project's run history to
 `core.run_history_retention`, as every pipeline run does, and counts the run-cache rows that

@@ -10,12 +10,18 @@ fast as possible.
 Every output file is hashed with `xxhash64` and stored under
 `<state dir>/cache/files/<hash[:2]>/<hash[2:]>` (a two-level directory structure
 using the first two hex characters as a prefix). A directory has one cache
-object at its directory hash too: its text listing. The directory's whole-tree
-symlink checkout, when configured, is separate under
-`<state dir>/cache/trees/<hash[:2]>/<hash[2:]>`; it cannot collide with a file or
-listing object. The per-stage lock records a file's hash, or a directory's
-listing hash, total size and file count. `<state dir>` is `core.state_dir`,
-which defaults to `.pivot`.
+object at its directory hash too: its text listing. When `symlink` is the first
+checkout mode, a commit also writes the directory's tree under
+`<state dir>/cache/trees/<hash[:2]>/<hash[2:]>`, apart from the objects, so it cannot
+collide with a file or listing object. A tree is a complete directory for symlink
+checkout. Each of its files is a hard link of its cache object where a link can be
+made, and a private copy otherwise: when the object's executable bit is not the one the
+listing records for the file, when the filesystem refuses the link or the tree is on
+another filesystem than the object, when the object already has as many links as the
+filesystem allows, or when a collection removed the object meanwhile (then the output's
+file is copied). The per-stage lock records a file's hash, or a directory's listing
+hash, total size and file count. `<state dir>` is `core.state_dir`, which defaults to
+`.pivot`.
 
 ```
 <state dir>/
@@ -27,7 +33,7 @@ which defaults to `.pivot`.
       ...
     trees/
       a1/
-        b2c3d4e5f6g7h8     # a complete directory for symlink checkout
+        b2c3d4e5f6g7h8     # a complete directory for symlink checkout: each file a hard link of its object, or a copy
     projects/
       3f2a1c0d9e8b7a65.json  # one view of a project that uses this cache (see below)
     mounts/
@@ -82,12 +88,14 @@ git records, and keeps every object that any of these names:
 | `.pvt` file | anywhere under the project root | a tracked file's hash, or a tracked directory's listing hash and every file its listing names |
 | Run-cache row | `.pivot/state.lmdb/` | the output hashes a previous run can restore without executing, a directory's members included, and the objects that run read by hash |
 | `--no-commit` record | `.pivot/state.lmdb/` | the objects an uncommitted run read by hash, which `pivot commit` writes into the lock |
-| Workspace link | `data/**` and any tracked path | the object a `symlink` checkout points at: a file, or a whole directory's tree under `trees/` |
+| Workspace link | `data/**` and any tracked path | the object a `symlink` checkout points at: a file, or a whole directory's tree under `trees/`, which keeps the tree, its listing and each file object its listing names |
 
 A directory's members are read from its listing: the cache's object at the directory's hash,
 or, when the cache has lost it (a fresh clone), the listing file committed beside the lock or
 `.pvt`. A recorded directory whose listing is in neither place refuses the collection, naming
-the record: its files are unknown, so none of them may be removed. A `.pvt` that a stage
+the record: its files are unknown, so none of them may be removed. A tree a workspace link
+names is read by its key the same way, and one whose listing is in neither place refuses the
+collection, naming the link. A `.pvt` that a stage
 wrote into its own directory output is the stage's data, not a record; its objects are kept,
 but a listing it lacks does not refuse. A lock an older pivot wrote lists each directory's
 files inline, and those, with the directory hash it recorded, are kept as they are. An entry a
@@ -115,9 +123,19 @@ Two more rules cover objects no record names yet:
   object's `st_ctime`: a cached file carries its source file's mtime, which says nothing
   about when it was cached. The grace covers objects a run newly publishes; an object a run
   re-uses is protected by the naming lock below, not by its age.
-- **Hard links.** An object with more than one link is kept, because some directory entry
-  outside the cache holds that inode. `--remove-linked` overrides this, for a worktree that
-  was deleted without unlinking its outputs; the plan then says how many objects that is.
+- **Hard links.** An object that a directory entry outside the cache also links is kept.
+  `--remove-linked` removes it anyway, for a worktree that was deleted without unlinking its
+  outputs; the plan then says how many objects that is. A tree member's link keeps no object:
+  the collection subtracts, from each object's link count, the links that members of the
+  trees it lists hold (a member it cannot read counts as a link outside the cache). A link or
+  an unlink of a second name moves an object's change time, so it restarts the object's
+  grace; so does a collection's own removal of a dead tree that links an object that stays.
+  A link added or removed between the plan and the removal keeps the object, with
+  `--remove-linked` too: the removal compares each object's change time and link count with
+  the plan's. On a filesystem with whole-second change times, one link added and another
+  removed in the same second as the plan's read leave both unchanged. Then only the grace,
+  which that change restarted, keeps the object, so a run with `--grace-hours 0` (or a grace
+  shorter than the wait between its plan and its removal) can remove it.
 
 A collection is safe to run while pipelines use the same cache, by mutual exclusion rather
 than timing. Every pivot command that names a cache object — a stage committing its outputs
@@ -246,13 +264,13 @@ cache root, or, when the cache root's `files/` is a link, in the directory that 
 directory it links to. So every cache root that uses one object store (several roots whose
 `files/` link one directory, or a root whose `files/` links another root's `files/`) shares one
 register and one lock, and a collection through any of them reads every project that names
-objects in the store. Whole-directory trees (`trees/`) live in two places in a linked layout:
-a stage's commit through any root writes its tree beside the object store (`trees/` next to the
-register), which every root of the store shares, and `pivot track` or a restore through a root
-writes it under that root's own `trees/`. A collection through a root lists both of its tree
-stores, removes a dead tree from either, and keeps a tree under another root of the store when
-a project links it. The directory that holds the store must be writable by every user who names
-objects in the store.
+objects in the store. In a linked layout a commit through any root writes its whole-directory
+tree beside the object store (`trees/` next to the register), which every root of the store
+shares. A collection through a root lists two tree stores, that one and the root's own
+`trees/`, and removes a dead tree from either. It never lists a tree under another root of the
+store: when a project links such a tree, the tree's listing and member objects stay, and its
+members' links to an object count as links outside the cache. The directory that holds the
+store must be writable by every user who names objects in the store.
 When the object store is the root of a mount of its own (a mount point or a bind mount), the
 directory that holds it is on another filesystem, which other hosts and mount namespaces that
 mount the store need not reach, so the register cannot follow the store: it stays at the cache
@@ -497,8 +515,16 @@ its cache entry after the stage runs, and when a skipped stage restores it:
 | Mode | How it works | Trade-off |
 |------|-------------|-----------|
 | `hardlink` | Hard link to cache file | Zero copy, but editing the file modifies the cache |
-| `symlink` | Symbolic link to cache file | Zero copy, visibly a link |
+| `symlink` | Symbolic link to cache file; a directory output links to its tree | Zero copy, visibly a link, but editing a file through it modifies the cache |
 | `copy` | Full file copy | Safe but uses disk space |
+
+When `symlink` is first in the order, a directory output is one symbolic link to its tree
+under `trees/`. The tree's files are the cache objects themselves (hard links of them), so a
+file made writable and edited in place through the link changes the cache, as in `hardlink`
+mode. A file that cannot be a link is a private copy in the tree (see
+[Content-Addressable Cache](#content-addressable-cache)). A marked tree is used without a
+check, so an object changed outside Pivot shows through each tree that links it: a published
+object must never change, its mode included.
 
 The default order is `hardlink → symlink → copy`. A hard link refused because
 the cache object already has as many links as the filesystem allows (65,000 on
@@ -516,6 +542,25 @@ Or override per-command:
 ```
 $ pivot checkout --checkout-mode copy
 ```
+
+### Deleting a project
+
+A tree's root directory is read-only (mode 0o555), so `rm -rf <project>` on a project whose
+cache is inside it and holds a tree exits 1 and leaves the trees. Give the owner write on every
+directory of the project, then remove it:
+
+```sh
+find <project> -type d -exec chmod u+w {} +
+rm -rf <project>
+```
+
+`find` changes the mode of directories only, never of a file. So a `cp -al` copy of the
+project, whose files are hard links of the same inodes, keeps its read-only objects. Neither
+command follows a symbolic link, so a cache outside the project (a `cache.dir` or
+`PIVOT_CACHE_DIR` elsewhere) stays, with the trees and objects the project used. A collection
+of that cache refuses while its register holds the deleted project's entry, and names the
+entry. Delete it (see [A Cache Several Projects Share](#a-cache-several-projects-share)), and
+`pivot gc` then collects what no other project names.
 
 ## CLI Commands
 

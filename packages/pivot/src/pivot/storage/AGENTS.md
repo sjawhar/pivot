@@ -54,6 +54,8 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 ## Cache objects and restores
 - Publish file objects with `cache.publish_cache_object`. A published object never changes, mode
   included.
+- A tree member may be a hard link of its cache object (`cache._place_tree_member`): never chmod
+  or write one in place; replace it (`cache._replace_tree_member`).
 - Make each temporary entry in a prefix directory with `cache.staged_cache_file` or `_staging_in`
   (`.pivot_tmp_*`, under a shared flock on `.pivot_cache.lock`). Never judge one abandoned by
   host and pid: a process in another PID namespace or on another host looks dead.
@@ -77,7 +79,10 @@ writer: naming.turnstile SH → naming.lock SH → turnstile UN → prefix .pivo
   stage inside one. Get the lock paths from `naming.naming_lock_paths(<cache root as configured>)`.
 - Every unit registers its project; a restore that links objects outside a unit registers first.
 - Between publish and record, gc keeps every object whose `st_ctime` is inside the grace period
-  (`--grace-hours`) and every object another directory entry hardlinks.
+  (`--grace-hours`) and every object a directory entry outside the cache hardlinks. A tree
+  member's link keeps no object: `gc.build_plan` subtracts the links that members of the listed
+  trees hold. A link or an unlink restarts the grace (`st_ctime`), and `gc.execute_plan` keeps an
+  object whose `st_ctime_ns` or `st_nlink` moved since the plan.
 - gc refuses, writers proceed. Where flock is refused, `gc.collection_lock` refuses the collection,
   so writers run unlocked. Change both sides together.
 - Writers refuse when they cannot open `naming.turnstile` or `naming.lock`, except on `EROFS`.
