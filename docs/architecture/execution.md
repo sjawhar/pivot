@@ -94,10 +94,11 @@ During watch mode, the Engine filters filesystem events based on stage state:
 
 ## Worker Pool
 
-Pivot uses `loky.get_reusable_executor()` with `spawn` context. `WorkerPool` owns workers and
-the manager process for the Engine lifetime. Each run gets its own manager-backed output queue
-and drain shutdown event, so logs cannot cross run boundaries. A manager that cannot be reached
-when a run starts (it died, or its socket was removed) is replaced then.
+Pivot uses `loky.get_reusable_executor()`, which starts each worker with loky's own `loky` start
+method, a fresh interpreter as with `spawn`. `WorkerPool` owns workers and the manager process
+for the Engine lifetime. Each run gets its own manager-backed output queue and drain shutdown
+event, so logs cannot cross run boundaries. A manager that cannot be reached when a run starts
+(it died, or its socket was removed) is replaced then.
 
 ### Why ProcessPoolExecutor?
 
@@ -110,6 +111,15 @@ when a run starts (it died, or its socket was removed) is replaced then.
 - **Safety** - Avoids fork() issues with threads (Python 3.13+ deprecates fork in multithreaded contexts)
 - **Compatibility** - Works on macOS and Linux
 - **Clean state** - Each worker starts fresh without inherited state
+- **Stage pools** - Inside a worker, the default start method is `spawn` (`core._init_worker`
+  sets it), so a process pool a stage starts without naming a start method starts fresh
+  interpreters too, and a stage's `spawn` and `forkserver` pools work: a loky worker starts with
+  `loky` as its default, which their children, never having imported loky, cannot set. A project
+  function or class that a stage's pool sends (a task, an argument or a result) goes by value
+  (`core._forking_reducer_override`, which `core._init_worker` installs): the worker holds the
+  project's code as copies cloudpickle sent by value, which the standard library's
+  `ForkingPickler` cannot send by reference, so the pool's children run the code the stage's
+  fingerprint describes
 
 ### Pool Size
 

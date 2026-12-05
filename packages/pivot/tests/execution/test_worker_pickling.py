@@ -11,16 +11,24 @@ override with the class it rebuilt. A library classmethod the stage calls still 
 worker by name. A base whose dictionary reaches its subclasses, a subclass of a subclass among
 them (a registry, a classmethod, a class variable), reaches the worker whole, with the validators
 its subclasses inherit (``executor.core.Pickler``).
+
+In a worker, ``ForkingPickler``, with which a stage's own process pools pickle, sends what
+cloudpickle sends by value as the coordinator does, and pickles everything else as it would alone
+(``executor.core._forking_reducer_override``); those tests run in this process and start no other.
 """
 
 from __future__ import annotations
 
+import fractions
 import io
+import math
+import os
 import pickle
 import subprocess
 import sys
 import types
-from typing import TYPE_CHECKING, ClassVar, override
+from multiprocessing import reduction
+from typing import TYPE_CHECKING, Any, ClassVar, override
 
 import cloudpickle
 import pandas as pd
@@ -870,9 +878,11 @@ def _helper_library_class() -> type:
     return pydantic.BaseModel
 
 
-def _sent_by_value_by_cloudpickle(cls: type) -> bool:
-    """Whether cloudpickle's own pickle of ``cls`` rebuilds it from its dictionary."""
-    return b"_make_skeleton_class" in cloudpickle.dumps(cls)
+def _sent_by_value_by_cloudpickle(obj: type | types.FunctionType) -> bool:
+    """Whether cloudpickle's own pickle of ``obj`` rebuilds it: a class from its dictionary, a
+    function from its code."""
+    marker = b"_make_skeleton_class" if isinstance(obj, type) else b"_make_function"
+    return marker in cloudpickle.dumps(obj)
 
 
 @pytest.mark.parametrize(
@@ -894,20 +904,234 @@ def test_sent_by_value_agrees_with_what_cloudpickle_sends(make: Callable[[], typ
     assert executor_core._sent_by_value(cls) is _sent_by_value_by_cloudpickle(cls), cls
 
 
-def test_sent_by_value_agrees_with_cloudpickle_for_a_registered_module(
-    monkeypatch: pytest.MonkeyPatch,
+# Functions `executor.core._sent_by_value` judges, each made as a stage's code could make it.
+def _module_level_function(value: int) -> int:
+    return 2 * value
+
+
+def _helper_module_level_function() -> Callable[..., object]:
+    return _module_level_function
+
+
+def _helper_library_function() -> Callable[..., object]:
+    return os.path.join
+
+
+def _helper_lambda() -> Callable[[int], int]:
+    return lambda value: 2 * value
+
+
+def _helper_nested_function() -> Callable[..., object]:
+    def nested(value: int) -> int:
+        return 2 * value
+
+    return nested
+
+
+def _helper_main_function() -> Callable[..., object]:
+    """A function of ``__main__``, as a program's own functions are."""
+    return types.FunctionType(_module_level_function.__code__, {"__name__": "__main__"})
+
+
+def _helper_function_without_module() -> Callable[..., object]:
+    """A function made with globals that lack ``__name__``, so its ``__module__`` is None, which no
+    module holds."""
+    return types.FunctionType(_module_level_function.__code__, {})
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(_helper_module_level_function, id="module-level"),
+        pytest.param(_helper_library_function, id="library-function"),
+        pytest.param(_helper_lambda, id="lambda"),
+        pytest.param(_helper_nested_function, id="nested"),
+        pytest.param(_helper_main_function, id="main"),
+        pytest.param(_helper_function_without_module, id="no-module"),
+    ],
+)
+def test_sent_by_value_agrees_with_what_cloudpickle_sends_for_a_function(
+    make: Callable[[], Callable[..., object]],
 ) -> None:
-    """A class of a module registered by value goes by value, though the module holds it."""
+    """The by-value test gives cloudpickle's verdict on a function too, read from cloudpickle's
+    own pickle, so a cloudpickle release that changes its rule fails here."""
+    function = make()
+    assert isinstance(function, types.FunctionType), function
+
+    assert executor_core._sent_by_value(function) is _sent_by_value_by_cloudpickle(function), (
+        function
+    )
+
+
+@pytest.mark.parametrize(
+    "name", [pytest.param("Registered", id="class"), pytest.param("registered", id="function")]
+)
+def test_sent_by_value_agrees_with_cloudpickle_for_a_registered_module(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A class or a function of a module registered by value goes by value, though the module
+    holds it."""
     module = types.ModuleType("wp_registered")
-    exec("class Registered:\n    pass\n", module.__dict__)  # noqa: S102 - a module made in the test
+    source = "class Registered:\n    pass\n\n\ndef registered():\n    pass\n"
+    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
     monkeypatch.setitem(sys.modules, "wp_registered", module)
     cloudpickle.register_pickle_by_value(module)
     try:
-        cls = module.Registered
-        assert _sent_by_value_by_cloudpickle(cls), "cloudpickle should send it by value"
-        assert executor_core._sent_by_value(cls), "the reducer should agree"
+        obj = getattr(module, name)
+        assert _sent_by_value_by_cloudpickle(obj), "cloudpickle should send it by value"
+        assert executor_core._sent_by_value(obj), "the reducer should agree"
     finally:
         cloudpickle.unregister_pickle_by_value(module)
+
+
+def test_sent_by_value_agrees_with_cloudpickle_for_a_copy_its_module_does_not_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy of a function that cloudpickle sent by value, as a worker holds the stage's code,
+    goes by value once its module is no longer registered: the module holds the function it
+    copies, not the copy."""
+    module = types.ModuleType("wp_copied")
+    exec("def copied():\n    pass\n", module.__dict__)  # noqa: S102 - a module made in the test
+    monkeypatch.setitem(sys.modules, "wp_copied", module)
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        copy = pickle.loads(cloudpickle.dumps(module.copied))
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+
+    assert copy is not module.copied, "cloudpickle should have built a new function"
+    assert _sent_by_value_by_cloudpickle(copy), "cloudpickle should send the copy by value"
+    assert executor_core._sent_by_value(copy), "the reducer should agree"
+
+
+def test_sent_by_value_finds_the_module_of_a_function_without_one_as_cloudpickle_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cloudpickle looks a function whose ``__module__`` is None up in each imported module: one
+    that holds it sends it by reference, unless it is registered by value."""
+    module = types.ModuleType("wp_moduleless")
+    source = "def moduleless():\n    pass\n\n\nmoduleless.__module__ = None\n"
+    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
+    monkeypatch.setitem(sys.modules, "wp_moduleless", module)
+    function = module.moduleless
+
+    assert not _sent_by_value_by_cloudpickle(function), "cloudpickle should find its module"
+    assert not executor_core._sent_by_value(function), "the reducer should find it too"
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        assert _sent_by_value_by_cloudpickle(function), "cloudpickle should send it by value"
+        assert executor_core._sent_by_value(function), "the reducer should agree"
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+
+
+# A project module, which a worker holds as copies: a dataclass whose method reads a function.
+_PROJECT_MODULE = """\
+import dataclasses
+
+
+@dataclasses.dataclass
+class Point:
+    x: int
+    y: int
+
+    def doubled(self):
+        return Point(double(self.x), double(self.y))
+
+
+def double(value):
+    return 2 * value
+"""
+
+
+def _helper_held_copies(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """The namespace of a second run of ``_PROJECT_MODULE`` as module ``wp_project``, while that
+    module is imported: as in a worker, its function and class are copies that no module holds by
+    their qualified names."""
+    module = types.ModuleType("wp_project")
+    monkeypatch.setitem(sys.modules, "wp_project", module)
+    exec(_PROJECT_MODULE, module.__dict__)  # noqa: S102 - a module made in the test
+    copies: dict[str, Any] = {"__name__": "wp_project"}
+    exec(_PROJECT_MODULE, copies)  # noqa: S102 - a copy of that module's code
+    return copies
+
+
+def test_a_stage_pool_sends_the_project_code_the_worker_holds_by_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the override, ``ForkingPickler``, with which a stage's pools pickle, sends a copy of a
+    project function, and an instance of a copy of a project dataclass, which it cannot send by
+    reference: each loads to working code, and the class loads as the class this process holds,
+    through cloudpickle's class tracker."""
+    copies = _helper_held_copies(monkeypatch)
+    double, point_class = copies["double"], copies["Point"]
+    monkeypatch.setattr(
+        reduction.ForkingPickler,
+        "reducer_override",
+        executor_core._forking_reducer_override,
+        raising=False,
+    )
+
+    loaded_double = pickle.loads(reduction.ForkingPickler.dumps(double))
+    loaded_point = pickle.loads(reduction.ForkingPickler.dumps(point_class(1, 2)))
+
+    assert loaded_double(21) == 42, "the function should load and run"
+    assert type(loaded_point) is point_class, "the instance should load with the class held here"
+    assert loaded_point.doubled() == point_class(2, 4), "its method should run"
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        pytest.param(7, id="int"),
+        pytest.param("seven", id="str"),
+        pytest.param([7, "seven"], id="list"),
+        pytest.param({"seven": 7}, id="dict"),
+        pytest.param(fractions.Fraction, id="library-class"),
+        pytest.param(fractions.Fraction(1, 7), id="library-instance"),
+        pytest.param(os.path.join, id="library-function"),
+        pytest.param(math.factorial, id="builtin-function"),
+    ],
+)
+def test_a_stage_pool_pickles_everything_else_as_the_standard_library_does(
+    monkeypatch: pytest.MonkeyPatch, obj: object
+) -> None:
+    """The override leaves to ``ForkingPickler`` all but what cloudpickle sends by value, so a
+    library class or function still goes by reference: the bytes are those it makes without the
+    override."""
+    monkeypatch.delattr(reduction.ForkingPickler, "reducer_override", raising=False)
+    without = bytes(reduction.ForkingPickler.dumps(obj))
+    monkeypatch.setattr(
+        reduction.ForkingPickler,
+        "reducer_override",
+        executor_core._forking_reducer_override,
+        raising=False,
+    )
+
+    assert bytes(reduction.ForkingPickler.dumps(obj)) == without, "the bytes should not change"
+
+
+def test_loading_project_code_a_pool_sent_installs_the_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pool's child, which has not run ``_init_worker``, installs the override as it loads the
+    copies a stage's pool sent it, so a pool the child starts sends them by value too."""
+    copies = _helper_held_copies(monkeypatch)
+    monkeypatch.setattr(
+        reduction.ForkingPickler,
+        "reducer_override",
+        executor_core._forking_reducer_override,
+        raising=False,
+    )
+    sent = reduction.ForkingPickler.dumps(copies["double"])
+    monkeypatch.delattr(reduction.ForkingPickler, "reducer_override")
+
+    loaded = pickle.loads(sent)
+
+    installed = getattr(reduction.ForkingPickler, "reducer_override", None)
+    assert installed is executor_core._forking_reducer_override, "loading should install it"
+    resent = pickle.loads(reduction.ForkingPickler.dumps(loaded))
+    assert resent(21) == 42, "the loaded copy should go by value again and run"
 
 
 def test_the_pickler_leaves_a_subclass_the_pickle_never_reaches_alone(

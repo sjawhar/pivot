@@ -17,10 +17,11 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   pydantic model's classmethod validator, held in its own schema, is not there yet. The
   executor's `job_reducers` (`core._reduce_bound_method`), which loky also uses for results,
   pickle a bound method as cloudpickle does when cloudpickle sends its class by value
-  (`core._sent_by_value`: `__main__`, a registered module, or a class no module holds by its
-  qualified name), unless the first class of its MRO that defines the name is sent by reference
-  and gives this method by that name: while the worker rebuilds a subclass that the dictionary
-  of a base sent by value reaches, the base still lacks the attributes that reach it (next item).
+  (`core._sent_by_value`, which judges a function as well as a class: `__main__`, a registered
+  module, or a class or function no module holds by its qualified name), unless the first class
+  of its MRO that defines the name is sent by reference and gives this method by that name: while
+  the worker rebuilds a subclass that the dictionary of a base sent by value reaches, the base
+  still lacks the attributes that reach it (next item).
   Every other bound method keeps loky's form, since a Cython classmethod such as
   `pd.Timestamp.now` pickles no other way.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
@@ -69,6 +70,14 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   cloudpickle below 3.2 for them (keep that message in step); check both before widening it.
   `test_worker_pickling.py` fails on a cloudpickle release that changes either, and its control
   fails on one that builds such a class by itself.
+- `core._init_worker` sets the worker's default start method to `spawn` and installs
+  `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
+  stage's `concurrent.futures` and `multiprocessing` pools pickle: a class or a function that
+  `core._sent_by_value` accepts goes by value, pickled with `core.Pickler` and the job reducers.
+  A pool's child unpickles it through `core._load_by_value`, which installs the override there
+  too, so a pool the child starts sends its copies by value as well. Everything else pickles as
+  the standard library pickles it, byte for byte. loky's own traffic does not use
+  `ForkingPickler`: its queues and its process start use loky's pickler.
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker

@@ -3,8 +3,10 @@ from __future__ import annotations
 import atexit
 import contextlib
 import functools
+import io
 import logging
 import multiprocessing as mp
+import multiprocessing.reduction
 import multiprocessing.resource_tracker
 import os
 import pathlib
@@ -148,23 +150,53 @@ def is_executor_usable(
     )
 
 
-def _sent_by_value(cls: type) -> bool:
-    """Whether ``cls`` is a class cloudpickle's ``_should_pickle_by_reference`` would pickle by
-    value, decided through public interfaces only: no module in ``sys.modules`` holds the class by
-    its qualified name (one defined in ``__main__``, or built at run time by a class statement in
-    a function or by ``pydantic.create_model``), or its module is registered by value (discovery
-    registers the project's modules, ``discovery._track_root_modules``). cloudpickle still sends a
-    few builtin types this answers ``True`` for (``types.FunctionType``, ``types.ModuleType``,
-    ``NoneType``) by name; nothing binds a method to ``None``, and a method bound to a function
-    or a module loads from the form ``_reduce_bound_method`` gives it."""
-    module_name = cls.__module__
+def _sent_by_value(obj: type | _stdlib_types.FunctionType) -> bool:
+    """Whether ``obj``, a class or a function, is one cloudpickle's ``_should_pickle_by_reference``
+    would pickle by value, decided through public interfaces only: no module in ``sys.modules``
+    holds it by its qualified name (one defined in ``__main__``, a lambda, one defined in a
+    function or built at run time by ``pydantic.create_model``, or a copy unpickled by value, whose
+    module is not imported or holds another object by that name), or its module is registered by
+    value (discovery registers the project's modules, ``discovery._track_root_modules``). Where
+    ``obj.__module__`` is None, its module is the one ``_module_holding`` finds, as cloudpickle's
+    ``_whichmodule`` finds it. cloudpickle still sends a few builtin types this answers ``True``
+    for (``types.FunctionType``, ``types.ModuleType``, ``NoneType``) by name; nothing binds a
+    method to ``None``, and a method bound to a function or a module loads from the form
+    ``_reduce_bound_method`` gives it."""
+    # Typeshed declares ``str``, but a function made with globals that lack ``__name__`` has None.
+    module_name = cast("str | None", obj.__module__)
+    if module_name is None:
+        module_name = _module_holding(obj)
+        if module_name is None:
+            return True
     module = None if module_name == "__main__" else sys.modules.get(module_name)
     found: object = module
-    for part in cls.__qualname__.split("."):
+    for part in obj.__qualname__.split("."):
         found = getattr(found, part, None)
-    return found is not cls or loaded_source.pickled_by_value(
+    return found is not obj or loaded_source.pickled_by_value(
         module_name, cloudpickle.list_registry_pickle_by_value()
     )
+
+
+def _module_holding(obj: type | _stdlib_types.FunctionType) -> str | None:
+    """The name of the first module in ``sys.modules``, other than ``__main__`` and
+    ``__mp_main__``, that holds ``obj`` by its qualified name, or None: the module cloudpickle's
+    ``_whichmodule`` gives an object whose ``__module__`` is None. A module whose attributes raise
+    while it is searched is skipped, as cloudpickle skips it."""
+    # A copy, since a module's attribute can import. Typed ``dict[str, ModuleType]``, but a
+    # program can put any object in ``sys.modules``.
+    modules = cast("dict[str, object]", sys.modules.copy())
+    for name, module in modules.items():
+        if name in {"__main__", "__mp_main__"} or not isinstance(module, _stdlib_types.ModuleType):
+            continue
+        found: object = module
+        try:
+            for part in obj.__qualname__.split("."):
+                found = getattr(found, part)
+        except Exception:  # noqa: BLE001 - a module's own attributes can raise; cloudpickle skips it
+            continue
+        if found is obj:
+            return name
+    return None
 
 
 def _reduce_bound_method(
@@ -400,6 +432,63 @@ def _keep_class(cls: type, _steps: object) -> type:
     return cls
 
 
+def _install_forking_override() -> None:
+    """Have each ``ForkingPickler`` of this process send by value what ``_sent_by_value`` accepts
+    (``_forking_reducer_override``). The C pickler looks ``reducer_override`` up on the pickler
+    each time it dumps, so this class attribute reaches every ``ForkingPickler`` dump in the
+    process from then on, and setting it again changes nothing."""
+    multiprocessing.reduction.ForkingPickler.reducer_override = _forking_reducer_override  # pyright: ignore[reportAttributeAccessIssue] - typeshed declares the bound form; pickle binds this class attribute to each pickler
+
+
+def _forking_reducer_override(
+    _pickler: multiprocessing.reduction.ForkingPickler, obj: object
+) -> object:
+    """``ForkingPickler``'s reducer override in a worker and in each process that loads what it
+    sends (``_load_by_value``): a class or a function that cloudpickle sends by value
+    (``_sent_by_value``) goes as the bytes ``_dumps_by_value`` makes of it, which
+    ``_load_by_value`` loads; anything else gets ``NotImplemented``, so ``ForkingPickler`` pickles
+    it as it does without the override. The worker holds the project's functions and classes as
+    copies cloudpickle sent by value, which no module holds by their qualified names, and
+    ``ForkingPickler``, with which a stage's ``concurrent.futures`` and ``multiprocessing`` pools
+    pickle tasks, arguments and results, pickles a function or a class only by reference. The C
+    pickler sends a function to ``save_global`` before it reads any dispatch table, so a reducer
+    override is the only hook."""
+    if isinstance(obj, type | _stdlib_types.FunctionType) and _sent_by_value(obj):
+        return _load_by_value, (_dumps_by_value(obj),)
+    return NotImplemented
+
+
+@final
+class _JobPickler(Pickler):
+    """``Pickler`` with ``_JOB_REDUCERS`` over its dispatch table, at the highest protocol, as loky
+    pickles each call for a worker (``_get_executor``), built here rather than read from loky's
+    process-wide pickler, and without loky's own reducers."""
+
+    def __init__(self, file: io.BytesIO) -> None:
+        # The C pickler reads its dispatch table as it is initialized, not later.
+        self.dispatch_table = {**Pickler.dispatch_table, **_JOB_REDUCERS}
+        super().__init__(file, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _dumps_by_value(obj: type | _stdlib_types.FunctionType) -> bytes:
+    """``obj``, which cloudpickle sends by value, pickled with ``_JobPickler``, as the coordinator
+    pickles the stage's code for the worker: the process that loads it runs this copy of the code,
+    never the module's file, and builds a class only where it does not hold it yet
+    (``_make_class_once``), so a class a pool's child sends back loads as the class the worker
+    holds."""
+    buffer = io.BytesIO()
+    _JobPickler(buffer).dump(obj)
+    return buffer.getvalue()
+
+
+def _load_by_value(data: bytes) -> object:
+    """Load what ``_dumps_by_value`` made, after installing ``_forking_reducer_override`` in this
+    process (``_install_forking_override``): a pool's child then holds copies of the project's
+    code as the worker does, and a pool the child starts sends them by value in turn."""
+    _install_forking_override()
+    return pickle.loads(data)
+
+
 def _requested_reusable_executor_kwargs(
     idle_timeout_s: float | None, user_code_root: pathlib.Path | None
 ) -> dict[str, object]:
@@ -525,13 +614,31 @@ def idle_worker_count(pool: loky.ProcessPoolExecutor) -> int:
 def _init_worker(
     parent_pid: int, user_code_root: str | None, coordinator_sources: dict[str, str]
 ) -> None:
-    """Loky worker initializer: stop the worker when it is told to or ``parent_pid`` dies
+    """Loky worker initializer: set the worker's default start method to ``spawn``, have its
+    ``ForkingPickler`` send the project's functions and classes by value
+    (``_install_forking_override``), stop the worker when it is told to or ``parent_pid`` dies
     (``worker.unwind_when_stopped``), record the user modules each stage imports
     (``worker.install_import_hooks``), keep the digests of the user code the coordinator loaded
     (``loaded_source.set_coordinator``), record the user modules the worker imported before this
     ran, as ``sitecustomize`` or a ``.pth`` file does (``loaded_source.record_unseen_modules``),
     and import user code through discovery's checked loader when a discovery's import session for
-    ``user_code_root`` lasts."""
+    ``user_code_root`` lasts.
+
+    multiprocessing's bootstrap of a loky worker sets its default start method to ``"loky"``
+    (``LokyProcess._start_method``), the method each ``spawn`` or ``forkserver`` child of the
+    worker is told to set, and such a child has not imported loky, so it fails. With ``spawn``, a
+    stage's default-context pool also starts fresh interpreters rather than forking the worker,
+    whose parent-watch thread a fork would not carry.
+
+    The worker holds the project's functions and classes as copies cloudpickle sent by value,
+    which ``ForkingPickler``, the pickler of a stage's ``concurrent.futures`` and
+    ``multiprocessing`` pools, cannot send by reference: no module holds them by their qualified
+    names. With the override, a stage's pool sends them by value, so its children run the code
+    the stage's fingerprint describes rather than import the module's file, which may have
+    changed since the coordinator loaded it.
+    """
+    mp.set_start_method("spawn", force=True)
+    _install_forking_override()
     worker.unwind_when_stopped(parent_pid)
     worker.install_import_hooks()
     loaded_source.set_coordinator(coordinator_sources)
