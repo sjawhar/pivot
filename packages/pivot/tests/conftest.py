@@ -28,11 +28,26 @@ import click.testing
 import pytest
 from moto import server as moto_server
 
-from pivot import discovery, installed_distributions, project
-from pivot.compose import Pipeline
-from pivot.config import io as config_io
-from pivot.executor import core as executor_core
-from pivot.registry import PipelineLike, StageRegistry
+# The shell's PIVOT* variables and VIRTUAL_ENV leave this process before the first `from pivot`
+# below: pivot.metrics reads PIVOT_METRICS when it is imported. shell_isolation.py holds the rule;
+# pivot-tui's conftest loads the same file under the same name, so a run of both suites in one
+# process shares one module.
+_SHELL_ISOLATION = "pivot_tests_shell_isolation"
+if _SHELL_ISOLATION not in sys.modules:
+    _spec = importlib.util.spec_from_file_location(
+        _SHELL_ISOLATION, pathlib.Path(__file__).with_name("shell_isolation.py")
+    )
+    assert _spec is not None and _spec.loader is not None
+    sys.modules[_SHELL_ISOLATION] = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(sys.modules[_SHELL_ISOLATION])
+sys.modules[_SHELL_ISOLATION].isolate_from_shell(os.environ)
+isolate_home = sys.modules[_SHELL_ISOLATION].isolate_home
+
+from pivot import discovery, installed_distributions, project  # noqa: E402
+from pivot.compose import Pipeline  # noqa: E402
+from pivot.config import io as config_io  # noqa: E402
+from pivot.executor import core as executor_core  # noqa: E402
+from pivot.registry import PipelineLike, StageRegistry  # noqa: E402
 
 _tests_dir = pathlib.Path(__file__).parent
 if str(_tests_dir) not in sys.path:

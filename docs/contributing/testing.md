@@ -49,6 +49,8 @@ def test_it():
 
 **Never** manually reset these in individual tests or create duplicate fixtures. For a project of your own, use `set_project_root`, `pipeline_dir`, `mock_discovery`, or `isolated_pivot_dir(runner, tmp_path)` in place of `runner.isolated_filesystem()`.
 
+The test process reads none of your shell's Pivot settings. At its top, before its first `from pivot import`, each suite's `conftest.py` (`packages/pivot/tests/` and `packages/pivot-tui/tests/`) loads `packages/pivot/tests/shell_isolation.py` and runs its `isolate_from_shell` on the process environment: every `PIVOT*` variable but the suite's own inputs `PIVOT_TEST_UV`, `PIVOT_DIFFERENTIAL_SEEDS` and `PIVOT_IGNORE_GIT_CASES` leaves it, and so do `VIRTUAL_ENV`, `AWS_PROFILE` and `AWS_DEFAULT_PROFILE`, and a `maintenance.auto=false` entry added through `GIT_CONFIG_COUNT` keeps every git command run with that environment from starting background maintenance. That file's autouse `isolate_home` gives each test a fresh `HOME` beside its `tmp_path`, so `~/.config/pivot/config.yaml` is the test's own. `PIVOT_CACHE_DIR` stays unset, so a project's cache is its own `<state dir>/cache`. A test that needs one of these set sets it with `monkeypatch`.
+
 ### usefixtures
 
 When a test needs a fixture's side effect but not its return value:
