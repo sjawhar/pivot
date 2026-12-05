@@ -211,8 +211,8 @@ def test_read_remote_config_success(mocker: MockerFixture) -> None:
             b"remotes:\n  origin: s3://b/p\n", {"origin": "s3://b/p"}, {}, id="one-remote"
         ),
         pytest.param(
-            b"remotes:\n  no: s3://b/p\ndefault_remote: no\n",
-            {"no": "s3://b/p"},
+            b"remotes:\n  no: s3://b/p\n  other: s3://o/p\ndefault_remote: no\n",
+            {"no": "s3://b/p", "other": "s3://o/p"},
             {},
             id="yaml-1-1-default",
         ),
