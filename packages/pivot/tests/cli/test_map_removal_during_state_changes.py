@@ -11,6 +11,7 @@ import time
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
+import yaml
 
 from pivot.storage import artifact_lock
 from tests import helpers
@@ -724,3 +725,40 @@ def test_a_producer_that_writes_no_file_after_a_move_runs_as_without_the_move(
     assert moved_outcome == not_moved_outcome, (
         f"moved:\n{moved_output}\nnot moved:\n{not_moved_output}"
     )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
+@pytest.mark.parametrize("cached", [True, False], ids=["listing-in-the-cache", "no-cache-copy"])
+def test_a_kept_producer_expands_from_the_listing_beside_its_current_lock(
+    tmp_path: pathlib.Path, cached: bool
+) -> None:
+    """After a run that fell back to `.pivot` while `.state` could not be written, `p/plan`'s
+    current lock is its `.pivot` one, and `.state/stages` keeps the older lock and listing of the
+    run before. Once `.state` can be written again, a run that keeps `p/plan`, and the
+    `pivot status` after it, read `p/plan`'s listing beside that current lock, the one committed
+    in `.pivot/stages`, never the older lock's listing in `.state/stages`: neither warns that a
+    committed listing does not hash to its lock's record, and `p/pack` expands into `a` and `c`
+    whether or not the cache holds a copy of that listing."""
+    root, home = map_removal_project.project(tmp_path, map_removal_project.ONE_FILE_MAPPED)
+    _fall_back_to_pivot_then_drop_a_key(root, home)
+    map_removal_project.ok(helpers.run_pivot(root, home, "repro"))
+    (root / ".state").chmod(0o755)
+    current = yaml.safe_load((root / ".pivot" / "stages" / "p" / "plan.lock").read_text())
+    listing_hash = current["records"]["outs"][0]["listing"]
+    assert (root / ".pivot" / "stages" / "p" / "plan=.listing").is_file()
+    if not cached:
+        for state_dir in (".pivot", ".state"):
+            cache_files = root / state_dir / "cache" / "files"
+            (cache_files / listing_hash[:2] / listing_hash[2:]).unlink(missing_ok=True)
+
+    outcome, output = _run_then_status(root, home)
+
+    assert {**outcome, "stale_listing": "its bytes hash to" in output} == {
+        "exit": 0,
+        "templates": ["p/pack"],
+        "expansions": {"p/pack": (["p/pack@a", "p/pack@c"], [])},
+        "completed": dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+        "status_exit": 0,
+        "status": dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+        "stale_listing": False,
+    }, output
