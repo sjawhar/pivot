@@ -38,32 +38,10 @@ from tests import helpers
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-_PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
 
-
-def _env(**extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-    env.update(extra)
-    return env
-
-
-def _pivot(
-    cwd: pathlib.Path, *args: str, env: dict[str, str] | None = None, executable: str = _PIVOT
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [executable, *args],
-        cwd=cwd,
-        env=env or _env(),
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
-
-
-def _project(tmp_path: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
+def _project(tmp_path: pathlib.Path, home: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    init = _pivot(tmp_path, "init")
+    init = helpers.run_pivot(tmp_path, home, "init")
     assert init.returncode == 0, init.stdout + init.stderr
     for rel, text in files.items():
         path = tmp_path / rel
@@ -124,21 +102,26 @@ with Pipeline("v") as pipeline:
 
 
 def test_verify_allow_missing_passes_when_everything_is_local(tmp_path: pathlib.Path) -> None:
-    root = _project(tmp_path, {"pipeline.py": _VERIFY_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "repro"))
-    _ok(_pivot(root, "config", "set", "remotes.origin", "s3://unused-bucket/cache"))
-    _ok(_pivot(root, "config", "set", "default_remote", "origin"))
-    _ok(_pivot(root, "config", "set", "remote.retries", "0"))
-    _ok(_pivot(root, "config", "set", "remote.connect_timeout", "1"))
-    _ok(_pivot(root, "verify"))
-
-    env = _env(
-        AWS_ENDPOINT_URL="http://127.0.0.1:9",
-        AWS_ACCESS_KEY_ID="x",
-        AWS_SECRET_ACCESS_KEY="x",
-        AWS_DEFAULT_REGION="us-east-1",
+    home = tmp_path / "home"
+    root = _project(
+        tmp_path, home, {"pipeline.py": _VERIFY_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"}
     )
-    proc = _pivot(root, "verify", "--allow-missing", env=env)
+    _ok(helpers.run_pivot(root, home, "repro"))
+    _ok(
+        helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://unused-bucket/cache")
+    )
+    _ok(helpers.run_pivot(root, home, "config", "set", "default_remote", "origin"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "remote.retries", "0"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "remote.connect_timeout", "1"))
+    _ok(helpers.run_pivot(root, home, "verify"))
+
+    env = {
+        "AWS_ENDPOINT_URL": "http://127.0.0.1:9",
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
+    proc = helpers.run_pivot(root, home, "verify", "--allow-missing", extra_env=env)
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 0, out
@@ -185,10 +168,11 @@ def test_repro_warns_about_a_symlink_left_out_of_a_directory_artifact(
     tmp_path: pathlib.Path,
 ) -> None:
     """A user symlink is left out of a directory output, with a warning under the stage."""
-    root = _project(tmp_path, {"pipeline.py": _DIRECTORY_ARTIFACT_SYMLINK_PIPELINE})
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _DIRECTORY_ARTIFACT_SYMLINK_PIPELINE})
     output = root / "data" / "directory" / "assemble.dat"
 
-    out = _ok(_pivot(root, "repro"))
+    out = _ok(helpers.run_pivot(root, home, "repro"))
 
     warning = (
         "WARNING: Directory artifact data/directory/assemble.dat leaves out symlink link.txt "
@@ -200,7 +184,7 @@ def test_repro_warns_about_a_symlink_left_out_of_a_directory_artifact(
     assert [entry["relpath"] for entry in members["files"]] == ["target.txt"]
 
     shutil.rmtree(output)
-    assert "0 ran, 1 cached" in _ok(_pivot(root, "repro"))
+    assert "0 ran, 1 cached" in _ok(helpers.run_pivot(root, home, "repro"))
     assert (output / "target.txt").read_text() == "target"
     assert not (output / "link.txt").exists() and not (output / "link.txt").is_symlink()
 
@@ -209,10 +193,11 @@ def test_track_warns_about_a_symlink_left_out_of_a_tracked_directory(
     tmp_path: pathlib.Path,
 ) -> None:
     """Tracking a directory with a user symlink records the regular files and warns."""
-    root = _project(tmp_path, {"data/tracked/keep.txt": "keep"})
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"data/tracked/keep.txt": "keep"})
     (root / "data" / "tracked" / "link.txt").symlink_to(root / "data" / "tracked" / "keep.txt")
 
-    out = _ok(_pivot(root, "track", "data/tracked"))
+    out = _ok(helpers.run_pivot(root, home, "track", "data/tracked"))
 
     assert (
         "Directory artifact data/tracked leaves out symlink link.txt "
@@ -227,20 +212,22 @@ def test_quiet_track_and_commit_do_not_print_the_left_out_symlink_warning(
     tmp_path: pathlib.Path,
 ) -> None:
     """-q silences the record-time warning for track and commit, as it does for repro."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {"pipeline.py": _DIRECTORY_ARTIFACT_SYMLINK_PIPELINE, "data/tracked/keep.txt": "keep"},
     )
     (root / "data" / "tracked" / "link.txt").symlink_to(root / "data" / "tracked" / "keep.txt")
-    _ok(_pivot(root, "track", "data/tracked"))
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "track", "data/tracked"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
     for args in (("track", "--force", "data/tracked"), ("commit", "directory/assemble")):
-        quiet = _pivot(root, "-q", *args)
+        quiet = helpers.run_pivot(root, home, "-q", *args)
         assert quiet.returncode == 0, quiet.stdout + quiet.stderr
         assert quiet.stderr == "", args
 
-        loud = _ok(_pivot(root, *args))
+        loud = _ok(helpers.run_pivot(root, home, *args))
         assert "leaves out symlink link.txt" in " ".join(loud.split()), args
 
 
@@ -262,9 +249,10 @@ def test_checkout_force_preserves_existing_output_when_its_cache_object_is_missi
     tmp_path: pathlib.Path,
 ) -> None:
     """A cache miss is reported before --force can delete the workspace output."""
-    root = _project(tmp_path, {"pipeline.py": _FORCE_CHECKOUT_PIPELINE})
-    _ok(_pivot(root, "config", "set", "cache.checkout_mode", "copy"))
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _FORCE_CHECKOUT_PIPELINE})
+    _ok(helpers.run_pivot(root, home, "config", "set", "cache.checkout_mode", "copy"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
     output = root / "data" / "checkout" / "produce.txt"
     output.write_text("workspace edit")
@@ -274,7 +262,7 @@ def test_checkout_force_preserves_existing_output_when_its_cache_object_is_missi
     output_hash = lock_data["outs"][0]["hash"]
     (root / ".pivot" / "cache" / "files" / output_hash[:2] / output_hash[2:]).unlink()
 
-    proc = _pivot(root, "checkout", "--force", "checkout/produce")
+    proc = helpers.run_pivot(root, home, "checkout", "--force", "checkout/produce")
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -287,7 +275,8 @@ def test_get_killed_before_fallback_replacement_preserves_existing_file(
     tmp_path: pathlib.Path,
 ) -> None:
     """A killed cache-miss get leaves the prior target intact until atomic replacement."""
-    root = _project(tmp_path, {"source.txt": "revision content"})
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"source.txt": "revision content"})
     subprocess.run(["git", "add", "source.txt"], cwd=root, check=True)
     subprocess.run(
         ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "initial"],
@@ -327,13 +316,10 @@ def replace(self: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
 pathlib.Path.write_bytes = write_bytes
 pathlib.Path.replace = replace
 """)
-    env = _env(
-        PIVOT_TEST_BLOCK_TARGET=str(target),
-        PIVOT_TEST_READY=str(ready),
-    )
+    env = helpers.cli_env(home, PIVOT_TEST_BLOCK_TARGET=str(target), PIVOT_TEST_READY=str(ready))
     env["PYTHONPATH"] = str(hook_dir) + os.pathsep + env.get("PYTHONPATH", "")
     process = subprocess.Popen(
-        [_PIVOT, "get", "--force", "--rev", "HEAD", "source.txt"],
+        [helpers.PIVOT, "get", "--force", "--rev", "HEAD", "source.txt"],
         cwd=root,
         env=env,
         stdout=subprocess.PIPE,
@@ -351,7 +337,7 @@ pathlib.Path.replace = replace
     process.communicate(timeout=30)
 
     assert target.read_text() == "workspace content"
-    _ok(_pivot(root, "get", "--force", "--rev", "HEAD", "source.txt"))
+    _ok(helpers.run_pivot(root, home, "get", "--force", "--rev", "HEAD", "source.txt"))
 
     assert target.read_text() == "revision content"
     assert list(root.glob("*.tmp")) == []
@@ -359,12 +345,13 @@ pathlib.Path.replace = replace
 
 
 def test_status_in_clone_missing_outputs_suggests_pull_then_repro(tmp_path: pathlib.Path) -> None:
+    home = tmp_path / "home"
     src = tmp_path / "src"
     src.mkdir()
-    _project(src, {"pipeline.py": _CLONE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(src, "repro"))
-    _ok(_pivot(src, "config", "set", "remotes.origin", "s3://unused-bucket/cache"))
-    _ok(_pivot(src, "config", "set", "default_remote", "origin"))
+    _project(src, home, {"pipeline.py": _CLONE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(src, home, "repro"))
+    _ok(helpers.run_pivot(src, home, "config", "set", "remotes.origin", "s3://unused-bucket/cache"))
+    _ok(helpers.run_pivot(src, home, "config", "set", "default_remote", "origin"))
     (src / ".gitignore").write_text("data/c/\n")
     subprocess.run(["git", "add", "-A"], cwd=src, check=True)
     subprocess.run(
@@ -375,7 +362,7 @@ def test_status_in_clone_missing_outputs_suggests_pull_then_repro(tmp_path: path
     clone = tmp_path / "clone"
     subprocess.run(["git", "clone", "-q", str(src), str(clone)], check=True)
 
-    out = _ok(_pivot(clone, "status"))
+    out = _ok(helpers.run_pivot(clone, home, "status"))
 
     assert "Run `pivot pull` to restore outputs of 1 stage from the remote" in out
     assert "Run `pivot repro` to execute 1 stale stage" in out
@@ -408,8 +395,10 @@ with Pipeline("demo") as pipeline:
 
 def test_repro_uses_a_directly_imported_inputs_declared_path(tmp_path: pathlib.Path) -> None:
     """A direct imported input handle keeps its path instead of falling back to data/raw/name."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "shared.py": _IMPORTED_INPUT_SHARED,
             "pipeline.py": _IMPORTED_INPUT_PIPELINE,
@@ -418,7 +407,7 @@ def test_repro_uses_a_directly_imported_inputs_declared_path(tmp_path: pathlib.P
         },
     )
 
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
     assert (root / "data" / "demo" / "result.txt").read_text() == "ACTUAL"
 
@@ -426,6 +415,7 @@ def test_repro_uses_a_directly_imported_inputs_declared_path(tmp_path: pathlib.P
 def test_repro_refuses_an_absolute_output_key_before_writing_outside_project(
     tmp_path: pathlib.Path,
 ) -> None:
+    home = tmp_path / "home"
     root = tmp_path / "project"
     root.mkdir()
     sentinel = tmp_path / "sentinel.txt"
@@ -441,9 +431,9 @@ def test_repro_refuses_an_absolute_output_key_before_writing_outside_project(
         + "with Pipeline('demo') as pipeline:\n"
         + "    result()\n"
     )
-    _project(root, {"pipeline.py": pipeline})
+    _project(root, home, {"pipeline.py": pipeline})
 
-    proc = _pivot(root, "repro")
+    proc = helpers.run_pivot(root, home, "repro")
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -467,6 +457,7 @@ with Pipeline("symlinked-data") as pipeline:
 
 
 def test_repro_allows_data_symlinked_outside_the_project(tmp_path: pathlib.Path) -> None:
+    home = tmp_path / "home"
     root = tmp_path / "project"
     root.mkdir()
     external_data = tmp_path / "big-data"
@@ -474,13 +465,14 @@ def test_repro_allows_data_symlinked_outside_the_project(tmp_path: pathlib.Path)
     (root / "data").symlink_to(external_data, target_is_directory=True)
     _project(
         root,
+        home,
         {
             "pipeline.py": _SYMLINKED_DATA_PIPELINE,
             "data/raw/value.txt": "VALUE",
         },
     )
 
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
     assert (external_data / "symlinked-data" / "copy.txt").read_text() == "VALUE"
 
@@ -489,6 +481,7 @@ def test_checkout_restores_a_stage_output_in_data_symlinked_outside_the_project(
     tmp_path: pathlib.Path,
 ) -> None:
     """A stage output is placed by the pipeline, not by a .pvt, so the outward link is kept."""
+    home = tmp_path / "home"
     root = tmp_path / "project"
     root.mkdir()
     external_data = tmp_path / "big-data"
@@ -496,25 +489,29 @@ def test_checkout_restores_a_stage_output_in_data_symlinked_outside_the_project(
     (root / "data").symlink_to(external_data, target_is_directory=True)
     _project(
         root,
+        home,
         {
             "pipeline.py": _SYMLINKED_DATA_PIPELINE,
             "data/raw/value.txt": "VALUE",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     output = external_data / "symlinked-data" / "copy.txt"
     output.unlink()
 
-    _ok(_pivot(root, "checkout"))
+    _ok(helpers.run_pivot(root, home, "checkout"))
 
     assert output.read_text() == "VALUE"
 
 
 def test_runtime_files_pivot_creates_are_git_ignored(tmp_path: pathlib.Path) -> None:
     """Config lock, artifact locks and the agent socket must not show up as untracked files."""
-    root = _project(tmp_path, {"pipeline.py": _CLONE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "config", "set", "remotes.origin", "s3://unused-bucket/cache"))
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _CLONE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(
+        helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://unused-bucket/cache")
+    )
+    _ok(helpers.run_pivot(root, home, "repro"))
     (root / ".pivot" / "agent.sock").touch()
 
     created = sorted(
@@ -546,7 +543,8 @@ def test_stage_locks_of_pipelines_named_like_runtime_dirs_stay_committable(
 ) -> None:
     """`.pivot/.gitignore` entries are anchored: a pipeline named `cache` or `locks` keeps its
     lock and listing files."""
-    root = _project(tmp_path, {})
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {})
     committed = [
         ".pivot/stages/cache/train.lock",
         ".pivot/stages/cache/train=.listing",
@@ -591,14 +589,19 @@ with Pipeline("m") as pipeline:
 
 def test_status_does_not_suggest_pull_for_an_edited_metric(tmp_path: pathlib.Path) -> None:
     """Pull never restores metrics (they are git-tracked), so it must not be suggested for one."""
-    root = _project(tmp_path, {"pipeline.py": _METRIC_ONLY_PIPELINE, "data/raw/t.csv": "a\n1\n"})
-    _ok(_pivot(root, "repro"))
-    _ok(_pivot(root, "config", "set", "remotes.origin", "s3://unused-bucket/cache"))
+    home = tmp_path / "home"
+    root = _project(
+        tmp_path, home, {"pipeline.py": _METRIC_ONLY_PIPELINE, "data/raw/t.csv": "a\n1\n"}
+    )
+    _ok(helpers.run_pivot(root, home, "repro"))
+    _ok(
+        helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://unused-bucket/cache")
+    )
     metric_file = root / "metrics" / "m" / "summarize.yaml"
     assert metric_file.is_file()
     metric_file.write_text("rows: 999\n")
 
-    out = _ok(_pivot(root, "status"))
+    out = _ok(helpers.run_pivot(root, home, "status"))
 
     assert "pivot pull" not in out, out
 
@@ -624,13 +627,13 @@ with Pipeline("k") as pipeline:
 """
 
 
-def _chain_clone(tmp_path: pathlib.Path) -> pathlib.Path:
+def _chain_clone(tmp_path: pathlib.Path, home: pathlib.Path) -> pathlib.Path:
     """Run the two-stage chain, commit locks with outputs ignored, and return a fresh clone."""
     src = tmp_path / "src"
     src.mkdir()
-    _project(src, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(src, "repro"))
-    _ok(_pivot(src, "config", "set", "remotes.origin", "s3://unused-bucket/cache"))
+    _project(src, home, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(src, home, "repro"))
+    _ok(helpers.run_pivot(src, home, "config", "set", "remotes.origin", "s3://unused-bucket/cache"))
     (src / ".gitignore").write_text("data/k/\n")
     subprocess.run(["git", "add", "-A"], cwd=src, check=True)
     subprocess.run(
@@ -647,11 +650,12 @@ def test_status_does_not_suggest_pull_for_stage_whose_upstream_is_stale(
     tmp_path: pathlib.Path,
 ) -> None:
     """repro recomputes a stage downstream of a stale one, so pulling its outputs is wasted."""
-    clone = _chain_clone(tmp_path)
+    home = tmp_path / "home"
+    clone = _chain_clone(tmp_path, home)
     pipeline_py = clone / "pipeline.py"
     pipeline_py.write_text(pipeline_py.read_text().replace("raw * 2", "raw * 3"))
 
-    out = _ok(_pivot(clone, "status"))
+    out = _ok(helpers.run_pivot(clone, home, "status"))
 
     assert "Run `pivot repro` to execute 2 stale stages" in out, out
     assert "pivot pull" not in out, out
@@ -659,18 +663,20 @@ def test_status_does_not_suggest_pull_for_stage_whose_upstream_is_stale(
 
 def test_status_in_plain_clone_counts_every_stage_pull_restores(tmp_path: pathlib.Path) -> None:
     """A downstream stage stale only because its upstream's outputs are also missing is pullable."""
-    clone = _chain_clone(tmp_path)
+    home = tmp_path / "home"
+    clone = _chain_clone(tmp_path, home)
 
-    out = _ok(_pivot(clone, "status"))
+    out = _ok(helpers.run_pivot(clone, home, "status"))
 
     assert "Run `pivot pull` to restore outputs of 2 stages from the remote" in out, out
 
 
 def test_status_quiet_json_keeps_pull_suggestion(tmp_path: pathlib.Path) -> None:
     """`-q` drops chatter, but `--json` still prints suggestions, including the pull line."""
-    clone = _chain_clone(tmp_path)
+    home = tmp_path / "home"
+    clone = _chain_clone(tmp_path, home)
 
-    out = _ok(_pivot(clone, "-q", "status", "--json"))
+    out = _ok(helpers.run_pivot(clone, home, "-q", "status", "--json"))
 
     suggestions = json.loads(out)["suggestions"]
     assert "Run `pivot pull` to restore outputs of 2 stages from the remote" in suggestions, out
@@ -706,11 +712,12 @@ with Pipeline("r") as pipeline:
 
 def test_status_pull_count_passes_through_committed_metric_stage(tmp_path: pathlib.Path) -> None:
     """A committed metric between two data stages must not hide the downstream data stage."""
+    home = tmp_path / "home"
     src = tmp_path / "src"
     src.mkdir()
-    _project(src, {"pipeline.py": _METRIC_MIDDLE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(src, "repro"))
-    _ok(_pivot(src, "config", "set", "remotes.origin", "s3://unused-bucket/cache"))
+    _project(src, home, {"pipeline.py": _METRIC_MIDDLE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(src, home, "repro"))
+    _ok(helpers.run_pivot(src, home, "config", "set", "remotes.origin", "s3://unused-bucket/cache"))
     (src / ".gitignore").write_text("data/r/\n")
     subprocess.run(["git", "add", "-A"], cwd=src, check=True)
     subprocess.run(
@@ -722,7 +729,7 @@ def test_status_pull_count_passes_through_committed_metric_stage(tmp_path: pathl
     subprocess.run(["git", "clone", "-q", str(src), str(clone)], check=True)
     assert (clone / "metrics" / "r" / "summarize.yaml").is_file()
 
-    out = _ok(_pivot(clone, "status"))
+    out = _ok(helpers.run_pivot(clone, home, "status"))
 
     assert "Run `pivot pull` to restore outputs of 2 stages from the remote" in out, out
 
@@ -753,15 +760,18 @@ def test_commit_run_cache_entry_is_hit_for_stage_reading_one_artifact_twice(
     tmp_path: pathlib.Path,
 ) -> None:
     """`pivot commit` and the worker must file a stage's run-cache entry under one key."""
-    root = _project(tmp_path, {"pipeline.py": _SHARED_DEP_PIPELINE, "data/raw/x.csv": "a\n1\n"})
-    _ok(_pivot(root, "repro", "--no-commit"))
-    _ok(_pivot(root, "commit"))
+    home = tmp_path / "home"
+    root = _project(
+        tmp_path, home, {"pipeline.py": _SHARED_DEP_PIPELINE, "data/raw/x.csv": "a\n1\n"}
+    )
+    _ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
+    _ok(helpers.run_pivot(root, home, "commit"))
     raw = root / "data" / "raw" / "x.csv"
     raw.write_text("a\n5\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     raw.write_text("a\n1\n")
 
-    out = _ok(_pivot(root, "repro"))
+    out = _ok(helpers.run_pivot(root, home, "repro"))
 
     assert "0 ran, 2 cached" in out, out
     assert (root / "data" / "dup" / "both.yaml").read_text() == "sum: 4\n"
@@ -769,8 +779,9 @@ def test_commit_run_cache_entry_is_hit_for_stage_reading_one_artifact_twice(
 
 def test_repro_hardlinks_stage_outputs_into_cache_by_default(tmp_path: pathlib.Path) -> None:
     """The default checkout order starts with hardlink, so an output is not stored twice."""
-    root = _project(tmp_path, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(root, home, "repro"))
 
     output = root / "data" / "k" / "scale.jsonl"
     cached = [p for p in (root / ".pivot" / "cache" / "files").rglob("*") if p.is_file()]
@@ -783,15 +794,16 @@ def test_symlink_checkout_mode_applies_when_repro_writes_and_restores_outputs(
     tmp_path: pathlib.Path,
 ) -> None:
     """`cache.checkout_mode` governs stage outputs on run and on skip-restore, as for checkout."""
-    root = _project(tmp_path, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "config", "set", "cache.checkout_mode", "symlink"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(root, home, "config", "set", "cache.checkout_mode", "symlink"))
     output = root / "data" / "k" / "scale.jsonl"
 
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     assert output.is_symlink()
 
     output.unlink()
-    out = _ok(_pivot(root, "repro"))
+    out = _ok(helpers.run_pivot(root, home, "repro"))
 
     assert "0 ran, 2 cached" in out, out
     assert output.is_symlink()
@@ -803,10 +815,11 @@ def test_symlink_checkout_mode_applies_when_repro_writes_and_restores_outputs(
 
 def test_noop_status_reads_no_output_bytes_after_repro(tmp_path: pathlib.Path) -> None:
     """Committed outputs are in the StateDB file-hash cache, so status hashes nothing."""
-    root = _project(tmp_path, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(root, home, "repro"))
 
-    out = _ok(_pivot(root, "status", env=_env(PIVOT_METRICS="1")))
+    out = _ok(helpers.run_pivot(root, home, "status", extra_env={"PIVOT_METRICS": "1"}))
 
     assert "2 cached" in out, out
     assert "cache.hash_file" not in out, out
@@ -814,11 +827,12 @@ def test_noop_status_reads_no_output_bytes_after_repro(tmp_path: pathlib.Path) -
 
 def test_noop_status_reads_no_output_bytes_after_pivot_commit(tmp_path: pathlib.Path) -> None:
     """`pivot commit` records the output hashes it computes, as a run does."""
-    root = _project(tmp_path, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "repro", "--no-commit"))
-    _ok(_pivot(root, "commit"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
+    _ok(helpers.run_pivot(root, home, "commit"))
 
-    out = _ok(_pivot(root, "status", env=_env(PIVOT_METRICS="1")))
+    out = _ok(helpers.run_pivot(root, home, "status", extra_env={"PIVOT_METRICS": "1"}))
 
     assert "2 cached" in out, out
     assert "cache.hash_file" not in out, out
@@ -888,34 +902,47 @@ def test_gcs_remote_push_pull_import_round_trip(
     tmp_path: pathlib.Path, fake_gcs_server: str, gcs_bucket: str
 ) -> None:
     """A gs:// remote serves push, pull, status --remote and import like an s3:// one."""
-    env = _env(STORAGE_EMULATOR_HOST=fake_gcs_server)
+    home = tmp_path / "home"
+    env = {"STORAGE_EMULATOR_HOST": fake_gcs_server}
     src = tmp_path / "src"
     src.mkdir()
-    _project(src, {"pipeline.py": _GCS_PIPELINE, ".gitignore": "/data/g/\n__pycache__/\n"})
+    _project(src, home, {"pipeline.py": _GCS_PIPELINE, ".gitignore": "/data/g/\n__pycache__/\n"})
     # `pivot import` defaults to --rev main; a bare `git init` names its branch after init.defaultBranch
     subprocess.run(["git", "checkout", "-q", "-b", "main"], cwd=src, check=True)
     # `git archive --remote` by commit SHA (pivot import) requires this for local repos
     subprocess.run(["git", "config", "uploadArchive.allowUnreachable", "true"], cwd=src, check=True)
-    _ok(_pivot(src, "config", "set", "remotes.origin", f"gs://{gcs_bucket}/cache"))
-    _ok(_pivot(src, "repro", env=env))
+    _ok(helpers.run_pivot(src, home, "config", "set", "remotes.origin", f"gs://{gcs_bucket}/cache"))
+    _ok(helpers.run_pivot(src, home, "repro", extra_env=env))
     outputs = [src / "data" / "g" / "generate.txt", src / "data" / "g" / "measure.yaml"]
     originals = [path.read_bytes() for path in outputs]
 
-    assert "2 transferred, 0 skipped, 0 failed" in _ok(_pivot(src, "push", env=env))
+    assert "2 transferred, 0 skipped, 0 failed" in _ok(
+        helpers.run_pivot(src, home, "push", extra_env=env)
+    )
     shutil.rmtree(src / ".pivot" / "cache")
     shutil.rmtree(src / "data" / "g")
-    _ok(_pivot(src, "pull", env=env))
+    _ok(helpers.run_pivot(src, home, "pull", extra_env=env))
 
     assert [path.read_bytes() for path in outputs] == originals
-    status = json.loads(_ok(_pivot(src, "--quiet", "status", "--remote-only", "--json", env=env)))
+    status = json.loads(
+        _ok(
+            helpers.run_pivot(
+                src, home, "--quiet", "status", "--remote-only", "--json", extra_env=env
+            )
+        )
+    )
     assert status["remote"]["url"] == f"gs://{gcs_bucket}/cache"
     assert (status["remote"]["push_count"], status["remote"]["pull_count"]) == (0, 0)
 
     _commit(src, "v1")
     consumer = tmp_path / "consumer"
     consumer.mkdir()
-    _project(consumer, {})
-    _ok(_pivot(consumer, "import", str(src), "g/generate", "--out", "generate.txt", env=env))
+    _project(consumer, home, {})
+    _ok(
+        helpers.run_pivot(
+            consumer, home, "import", str(src), "g/generate", "--out", "generate.txt", extra_env=env
+        )
+    )
 
     assert (consumer / "generate.txt").read_bytes() == originals[0]
 
@@ -930,7 +957,8 @@ def test_status_remote_rechecks_after_the_remote_url_changes(
     repointed at an empty bucket, `status --remote` reports both outputs to push, rather than
     the old bucket's "0 to push" answered from the stale index.
     """
-    env = _env(STORAGE_EMULATOR_HOST=fake_gcs_server)
+    home = tmp_path / "home"
+    env = {"STORAGE_EMULATOR_HOST": fake_gcs_server}
     empty_bucket = f"pivot-test-{uuid.uuid4().hex[:12]}"
     request = urllib.request.Request(
         f"{fake_gcs_server}/storage/v1/b?project=pivot-test",
@@ -943,14 +971,20 @@ def test_status_remote_rechecks_after_the_remote_url_changes(
 
     src = tmp_path / "src"
     src.mkdir()
-    _project(src, {"pipeline.py": _GCS_PIPELINE, ".gitignore": "/data/g/\n__pycache__/\n"})
-    _ok(_pivot(src, "config", "set", "remotes.origin", f"gs://{gcs_bucket}/cache"))
-    _ok(_pivot(src, "repro", env=env))
-    assert "2 transferred" in _ok(_pivot(src, "push", env=env))
+    _project(src, home, {"pipeline.py": _GCS_PIPELINE, ".gitignore": "/data/g/\n__pycache__/\n"})
+    _ok(helpers.run_pivot(src, home, "config", "set", "remotes.origin", f"gs://{gcs_bucket}/cache"))
+    _ok(helpers.run_pivot(src, home, "repro", extra_env=env))
+    assert "2 transferred" in _ok(helpers.run_pivot(src, home, "push", extra_env=env))
 
-    _ok(_pivot(src, "config", "set", "remotes.origin", f"gs://{empty_bucket}/cache"))
+    _ok(
+        helpers.run_pivot(
+            src, home, "config", "set", "remotes.origin", f"gs://{empty_bucket}/cache"
+        )
+    )
     # stdout only: clearing a stale index logs a warning to stderr, which is not JSON
-    proc = _pivot(src, "--quiet", "status", "--remote-only", "--json", env=env)
+    proc = helpers.run_pivot(
+        src, home, "--quiet", "status", "--remote-only", "--json", extra_env=env
+    )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     status = json.loads(proc.stdout)
 
@@ -959,19 +993,22 @@ def test_status_remote_rechecks_after_the_remote_url_changes(
 
 
 def _dirout_clone_after_teammate_rerun(
-    tmp_path: pathlib.Path, s3_endpoint: str, pipeline_py: str = _DIROUT_PIPELINE
+    tmp_path: pathlib.Path,
+    home: pathlib.Path,
+    s3_endpoint: str,
+    pipeline_py: str = _DIROUT_PIPELINE,
 ) -> tuple[pathlib.Path, dict[str, str]]:
     """A dev ran a directory-output stage at v1; a teammate re-ran it at v2, pushed and committed.
 
-    Returns the dev's clone after `git pull` (lock at v2, workspace still v1) and the env
-    that points pivot at the S3 remote.
+    Returns the dev's clone after `git pull` (lock at v2, workspace still v1) and the
+    variables that point pivot at the S3 remote.
     """
-    env = _env(
-        AWS_ENDPOINT_URL=s3_endpoint,
-        AWS_ACCESS_KEY_ID="x",
-        AWS_SECRET_ACCESS_KEY="x",
-        AWS_DEFAULT_REGION="us-east-1",
-    )
+    env = {
+        "AWS_ENDPOINT_URL": s3_endpoint,
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
     bucket = f"dirout-{uuid.uuid4().hex[:8]}"
     s3 = boto3.client(
         "s3",
@@ -986,25 +1023,26 @@ def _dirout_clone_after_teammate_rerun(
     src.mkdir()
     _project(
         src,
+        home,
         {
             "pipeline.py": pipeline_py,
             "data/raw/t.csv": "a,b\n1,2\n3,4\n",
             ".gitignore": "/data/d/\n__pycache__/\n",
         },
     )
-    _ok(_pivot(src, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
-    _ok(_pivot(src, "config", "set", "default_remote", "origin"))
-    _ok(_pivot(src, "repro", env=env))
-    _ok(_pivot(src, "push", env=env))
+    _ok(helpers.run_pivot(src, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(src, home, "config", "set", "default_remote", "origin"))
+    _ok(helpers.run_pivot(src, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(src, home, "push", extra_env=env))
     _commit(src, "v1")
 
     clone = tmp_path / "clone"
     subprocess.run(["git", "clone", "-q", str(src), str(clone)], check=True)
-    _ok(_pivot(clone, "repro", env=env))
+    _ok(helpers.run_pivot(clone, home, "repro", extra_env=env))
 
     (src / "data" / "raw" / "t.csv").write_text("a,b\n5,6\n7,8\n")
-    _ok(_pivot(src, "repro", env=env))
-    _ok(_pivot(src, "push", env=env))
+    _ok(helpers.run_pivot(src, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(src, home, "push", extra_env=env))
     _commit(src, "v2")
 
     subprocess.run(["git", "pull", "-q", "--ff-only"], cwd=clone, check=True)
@@ -1020,14 +1058,14 @@ class _MotoS3Client(Protocol):
 
 
 def _moto_bucket(endpoint: str, prefix: str) -> tuple[dict[str, str], str, _MotoS3Client]:
-    """Make a bucket on the moto S3 server at ``endpoint``. Returns the env that points pivot at
-    that server, the bucket's name, and a client that plants objects in the bucket."""
-    env = _env(
-        AWS_ENDPOINT_URL=endpoint,
-        AWS_ACCESS_KEY_ID="x",
-        AWS_SECRET_ACCESS_KEY="x",
-        AWS_DEFAULT_REGION="us-east-1",
-    )
+    """Make a bucket on the moto S3 server at ``endpoint``. Returns the variables that point pivot
+    at that server, the bucket's name, and a client that plants objects in the bucket."""
+    env = {
+        "AWS_ENDPOINT_URL": endpoint,
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
     bucket = f"{prefix}-{uuid.uuid4().hex[:8]}"
     s3 = cast(
         "_MotoS3Client",
@@ -1058,22 +1096,29 @@ def test_get_restores_tracked_file_from_configured_remote(
 ) -> None:
     """get retrieves an uncached tracked file from the default or the named remote, not from the
     remote configured first."""
+    home = tmp_path / "home"
     env, bucket, _ = _moto_bucket(moto_services["s3"], "get")
-    root = _project(tmp_path, {".gitignore": "artifact.txt\n", "artifact.txt": "from remote\n"})
+    root = _project(
+        tmp_path, home, {".gitignore": "artifact.txt\n", "artifact.txt": "from remote\n"}
+    )
     # backup comes first and has no bucket, so only default_remote or --remote can pick origin
-    _ok(_pivot(root, "config", "set", "remotes.backup", "s3://unused-bucket/cache"))
-    _ok(_pivot(root, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(
+        helpers.run_pivot(root, home, "config", "set", "remotes.backup", "s3://unused-bucket/cache")
+    )
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
     for key, value in extra_config:
-        _ok(_pivot(root, "config", "set", key, value))
-    _ok(_pivot(root, "track", "artifact.txt"))
+        _ok(helpers.run_pivot(root, home, "config", "set", key, value))
+    _ok(helpers.run_pivot(root, home, "track", "artifact.txt"))
     file_hash, _ = cache.hash_file(root / "artifact.txt")
-    _ok(_pivot(root, "push", "--remote", "origin", env=env))
+    _ok(helpers.run_pivot(root, home, "push", "--remote", "origin", extra_env=env))
     _commit(root, "track artifact")
 
     (root / "artifact.txt").unlink()
     cache.get_cache_path(root / ".pivot" / "cache" / "files", file_hash).unlink()
 
-    proc = _pivot(root, "get", *remote_args, "--rev", "HEAD", "artifact.txt", env=env)
+    proc = helpers.run_pivot(
+        root, home, "get", *remote_args, "--rev", "HEAD", "artifact.txt", extra_env=env
+    )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "from remote" in proc.stdout
@@ -1089,14 +1134,14 @@ def test_get_restores_tracked_file_from_configured_remote(
         )
 
     (root / "artifact.txt").unlink()
-    unreachable_env = _env(
-        AWS_ENDPOINT_URL="http://127.0.0.1:9",
-        AWS_ACCESS_KEY_ID="x",
-        AWS_SECRET_ACCESS_KEY="x",
-        AWS_DEFAULT_REGION="us-east-1",
-    )
-    cached_proc = _pivot(
-        root, "get", *remote_args, "--rev", "HEAD", "artifact.txt", env=unreachable_env
+    unreachable_env = {
+        "AWS_ENDPOINT_URL": "http://127.0.0.1:9",
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
+    cached_proc = helpers.run_pivot(
+        root, home, "get", *remote_args, "--rev", "HEAD", "artifact.txt", extra_env=unreachable_env
     )
     assert cached_proc.returncode == 0, cached_proc.stdout + cached_proc.stderr
     assert "from cache" in cached_proc.stdout
@@ -1107,11 +1152,12 @@ def test_get_restores_directory_output_from_configured_remote(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """get retrieves every uncached file of a directory output from the configured remote."""
-    clone, env = _dirout_clone_after_teammate_rerun(tmp_path, moto_services["s3"])
+    home = tmp_path / "home"
+    clone, env = _dirout_clone_after_teammate_rerun(tmp_path, home, moto_services["s3"])
     shards = clone / "data" / "d" / "shards.dat"
     shutil.rmtree(shards)
 
-    proc = _pivot(clone, "get", "--rev", "HEAD", "d/shards", env=env)
+    proc = helpers.run_pivot(clone, home, "get", "--rev", "HEAD", "d/shards", extra_env=env)
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "from remote" in proc.stdout
@@ -1130,8 +1176,9 @@ def test_get_repairs_partial_directory_cache_tree_from_remote(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """get downloads a missing blob when a stale symlink cache tree exists."""
-    clone, env = _dirout_clone_after_teammate_rerun(tmp_path, moto_services["s3"])
-    _ok(_pivot(clone, "pull", "d/shards", env=env))
+    home = tmp_path / "home"
+    clone, env = _dirout_clone_after_teammate_rerun(tmp_path, home, moto_services["s3"])
+    _ok(helpers.run_pivot(clone, home, "pull", "d/shards", extra_env=env))
     shards = clone / "data" / "d" / "shards.dat"
     shutil.rmtree(shards)
 
@@ -1143,15 +1190,16 @@ def test_get_repairs_partial_directory_cache_tree_from_remote(
     partial_tree.mkdir(parents=True)
     (partial_tree / "0.txt").write_text("xx")
 
-    proc = _pivot(
+    proc = helpers.run_pivot(
         clone,
+        home,
         "get",
         "--checkout-mode",
         "symlink",
         "--rev",
         "HEAD",
         "d/shards",
-        env=env,
+        extra_env=env,
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1161,15 +1209,18 @@ def test_get_repairs_partial_directory_cache_tree_from_remote(
 
 def test_get_names_missing_remote_configuration(tmp_path: pathlib.Path) -> None:
     """get explains how to configure its remote fallback."""
-    root = _project(tmp_path, {".gitignore": "artifact.txt\n", "artifact.txt": "from remote\n"})
-    _ok(_pivot(root, "track", "artifact.txt"))
+    home = tmp_path / "home"
+    root = _project(
+        tmp_path, home, {".gitignore": "artifact.txt\n", "artifact.txt": "from remote\n"}
+    )
+    _ok(helpers.run_pivot(root, home, "track", "artifact.txt"))
     file_hash, _ = cache.hash_file(root / "artifact.txt")
     _commit(root, "track artifact")
 
     (root / "artifact.txt").unlink()
     cache.get_cache_path(root / ".pivot" / "cache" / "files", file_hash).unlink()
 
-    proc = _pivot(root, "get", "--rev", "HEAD", "artifact.txt")
+    proc = helpers.run_pivot(root, home, "get", "--rev", "HEAD", "artifact.txt")
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -1189,14 +1240,17 @@ def test_get_leaves_no_output_or_cache_after_failed_remote_download(
 ) -> None:
     """get rejects a missing or corrupt remote object, naming the backend's reason, without
     leaving local state."""
+    home = tmp_path / "home"
     env, bucket, s3 = _moto_bucket(moto_services["s3"], "get-failed")
-    root = _project(tmp_path, {".gitignore": "artifact.txt\n", "artifact.txt": "expected bytes\n"})
-    _ok(_pivot(root, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
-    _ok(_pivot(root, "config", "set", "default_remote", "origin"))
-    _ok(_pivot(root, "track", "artifact.txt"))
+    root = _project(
+        tmp_path, home, {".gitignore": "artifact.txt\n", "artifact.txt": "expected bytes\n"}
+    )
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "default_remote", "origin"))
+    _ok(helpers.run_pivot(root, home, "track", "artifact.txt"))
     file_hash, _ = cache.hash_file(root / "artifact.txt")
     if remote_body is not None:
-        _ok(_pivot(root, "push", env=env))
+        _ok(helpers.run_pivot(root, home, "push", extra_env=env))
         s3.put_object(
             Bucket=bucket,
             Key=keys.hash_to_key("cache/", file_hash),
@@ -1208,7 +1262,7 @@ def test_get_leaves_no_output_or_cache_after_failed_remote_download(
     cached_path = cache.get_cache_path(root / ".pivot" / "cache" / "files", file_hash)
     cached_path.unlink()
 
-    proc = _pivot(root, "get", "--rev", "HEAD", "artifact.txt", env=env)
+    proc = helpers.run_pivot(root, home, "get", "--rev", "HEAD", "artifact.txt", extra_env=env)
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -1218,15 +1272,16 @@ def test_get_leaves_no_output_or_cache_after_failed_remote_download(
 
 
 def _tracked_pair_with_second_uncached(
-    tmp_path: pathlib.Path, second: str = "second.txt"
+    tmp_path: pathlib.Path, home: pathlib.Path, second: str = "second.txt"
 ) -> pathlib.Path:
     """A project tracking first.txt and ``second`` (a path from the root), both deleted from the
     workspace and ``second`` also deleted from the cache."""
     root = _project(
         tmp_path,
+        home,
         {".gitignore": f"first.txt\n{second}\n", "first.txt": "first\n", second: "second\n"},
     )
-    _ok(_pivot(root, "track", "first.txt", second))
+    _ok(helpers.run_pivot(root, home, "track", "first.txt", second))
     second_hash, _ = cache.hash_file(root / second)
     _commit(root, "track files")
     (root / "first.txt").unlink()
@@ -1239,9 +1294,10 @@ def test_get_reports_prior_cache_restore_when_remote_is_unconfigured(
     tmp_path: pathlib.Path,
 ) -> None:
     """get reports both a cache hit and a later remote configuration error."""
-    root = _tracked_pair_with_second_uncached(tmp_path)
+    home = tmp_path / "home"
+    root = _tracked_pair_with_second_uncached(tmp_path, home)
 
-    proc = _pivot(root, "get", "--rev", "HEAD", "first.txt", "second.txt")
+    proc = helpers.run_pivot(root, home, "get", "--rev", "HEAD", "first.txt", "second.txt")
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -1259,19 +1315,19 @@ _BAD_S3_ENVS = [
 ]
 
 
-def _bad_s3_env(tmp_path: pathlib.Path, extra: dict[str, str]) -> dict[str, str]:
-    """An environment in which pivot cannot set up S3 access for the reason ``extra`` gives, with
-    no AWS config or profile from the host to fall back to."""
+def _bad_s3_env(tmp_path: pathlib.Path, extra: dict[str, str]) -> dict[str, str | None]:
+    """The variables that, over ``helpers.cli_env``, make an environment where pivot cannot set up
+    S3 access for the reason ``extra`` gives, with no AWS config or profile from the host."""
     empty = tmp_path / "empty-aws-config"
     empty.write_text("")
-    env = {k: v for k, v in _env().items() if k not in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE")}
-    env.update(
-        AWS_CONFIG_FILE=str(empty),
-        AWS_SHARED_CREDENTIALS_FILE=str(empty),
-        AWS_DEFAULT_REGION="us-east-1",
+    return {
+        "AWS_PROFILE": None,
+        "AWS_DEFAULT_PROFILE": None,
+        "AWS_CONFIG_FILE": str(empty),
+        "AWS_SHARED_CREDENTIALS_FILE": str(empty),
+        "AWS_DEFAULT_REGION": "us-east-1",
         **extra,
-    )
-    return env
+    }
 
 
 @pytest.mark.parametrize("bad_env", _BAD_S3_ENVS)
@@ -1280,11 +1336,19 @@ def test_get_reports_prior_cache_restore_when_the_remote_backend_cannot_start(
 ) -> None:
     """A remote whose S3 client cannot start fails only the target that needs it: the earlier
     cache restore is still reported."""
-    root = _tracked_pair_with_second_uncached(tmp_path)
-    _ok(_pivot(root, "config", "set", "remotes.origin", "s3://bucket-a/cache"))
+    home = tmp_path / "home"
+    root = _tracked_pair_with_second_uncached(tmp_path, home)
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://bucket-a/cache"))
 
-    proc = _pivot(
-        root, "get", "--rev", "HEAD", "first.txt", "second.txt", env=_bad_s3_env(tmp_path, bad_env)
+    proc = helpers.run_pivot(
+        root,
+        home,
+        "get",
+        "--rev",
+        "HEAD",
+        "first.txt",
+        "second.txt",
+        extra_env=_bad_s3_env(tmp_path, bad_env),
     )
     out = proc.stdout + proc.stderr
 
@@ -1302,10 +1366,13 @@ def test_pull_reports_a_remote_backend_that_cannot_start_as_a_remote_error(
 ) -> None:
     """pull shows an S3 client that cannot start as a pivot remote error with its tip, not as
     the raw botocore exception."""
-    root = _tracked_pair_with_second_uncached(tmp_path)
-    _ok(_pivot(root, "config", "set", "remotes.origin", "s3://bucket-a/cache"))
+    home = tmp_path / "home"
+    root = _tracked_pair_with_second_uncached(tmp_path, home)
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://bucket-a/cache"))
 
-    proc = _pivot(root, "pull", "second.txt", env=_bad_s3_env(tmp_path, bad_env))
+    proc = helpers.run_pivot(
+        root, home, "pull", "second.txt", extra_env=_bad_s3_env(tmp_path, bad_env)
+    )
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -1384,14 +1451,15 @@ def test_get_tries_an_unreachable_remote_once(
     target that needs it with that reason; each later target that needs it fails naming the
     remote, without trying it again, so an unreachable remote costs one connection timeout per
     get, not one per target."""
+    home = tmp_path / "home"
     names = ("a.txt", "b.txt", "c.txt")
     root = _project(
-        tmp_path, {".gitignore": "a.txt\nb.txt\nc.txt\n", **{name: name for name in names}}
+        tmp_path, home, {".gitignore": "a.txt\nb.txt\nc.txt\n", **{name: name for name in names}}
     )
-    _ok(_pivot(root, "config", "set", "remotes.origin", url))
-    _ok(_pivot(root, "config", "set", "remote.retries", "0"))
-    _ok(_pivot(root, "config", "set", "remote.connect_timeout", "1"))
-    _ok(_pivot(root, "track", *names))
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", url))
+    _ok(helpers.run_pivot(root, home, "config", "set", "remote.retries", "0"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "remote.connect_timeout", "1"))
+    _ok(helpers.run_pivot(root, home, "track", *names))
     _commit(root, "track files")
     for name in names:
         file_hash, _ = cache.hash_file(root / name)
@@ -1399,14 +1467,14 @@ def test_get_tries_an_unreachable_remote_once(
         (root / name).unlink()
 
     with endpoint() as address:
-        env = _env(
-            AWS_ENDPOINT_URL=address,
-            AWS_ACCESS_KEY_ID="x",
-            AWS_SECRET_ACCESS_KEY="x",
-            AWS_DEFAULT_REGION="us-east-1",
-            STORAGE_EMULATOR_HOST=address,
-        )
-        proc = _pivot(root, "get", "--rev", "HEAD", *names, env=env)
+        env = {
+            "AWS_ENDPOINT_URL": address,
+            "AWS_ACCESS_KEY_ID": "x",
+            "AWS_SECRET_ACCESS_KEY": "x",
+            "AWS_DEFAULT_REGION": "us-east-1",
+            "STORAGE_EMULATOR_HOST": address,
+        }
+        proc = helpers.run_pivot(root, home, "get", "--rev", "HEAD", *names, extra_env=env)
     out = proc.stdout + proc.stderr
 
     not_tried = f"{url} could not be reached for an earlier target, so it is not tried again"
@@ -1472,24 +1540,25 @@ def _plant_unmarked_tree(
 
 
 def _executable_tools_only_on_remote(
-    tmp_path: pathlib.Path, s3_endpoint: str
+    tmp_path: pathlib.Path, home: pathlib.Path, s3_endpoint: str
 ) -> tuple[pathlib.Path, dict[str, str]]:
     """A project with a tracked first.txt and the x/tools directory output, whose run.sh is
     executable, pushed and committed, then removed from the workspace, x/tools' files also
-    removed from the cache. Returns the root and the env that points pivot at the remote."""
+    removed from the cache. Returns the root and the variables that point pivot at the remote."""
     env, bucket, _ = _moto_bucket(s3_endpoint, "exec")
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _EXEC_DIR_PIPELINE,
             ".gitignore": "/data/\n__pycache__/\nfirst.txt\n",
             "first.txt": "first\n",
         },
     )
-    _ok(_pivot(root, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
-    _ok(_pivot(root, "repro", env=env))
-    _ok(_pivot(root, "track", "first.txt"))
-    _ok(_pivot(root, "push", env=env))
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(root, home, "track", "first.txt"))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
     _commit(root, "v1")
     files_dir = root / ".pivot" / "cache" / "files"
     _, members = _dir_output_record_and_members(root, "x/tools")
@@ -1501,13 +1570,22 @@ def _executable_tools_only_on_remote(
 
 
 def _get_restores_first_and_refuses_executable_tools(
-    root: pathlib.Path, env: dict[str, str], source: str
+    root: pathlib.Path, home: pathlib.Path, env: dict[str, str], source: str
 ) -> None:
     """Run get for first.txt and x/tools with --checkout-mode hardlink, and check that first.txt
     is restored from the cache and that x/tools, restored from ``source`` ("remote" or "cache"),
     fails because its executable member cannot be linked, with that reason and its tip."""
-    proc = _pivot(
-        root, "get", "--rev", "HEAD", "--checkout-mode", "hardlink", "first.txt", "x/tools", env=env
+    proc = helpers.run_pivot(
+        root,
+        home,
+        "get",
+        "--rev",
+        "HEAD",
+        "--checkout-mode",
+        "hardlink",
+        "first.txt",
+        "x/tools",
+        extra_env=env,
     )
     out = proc.stdout + proc.stderr
 
@@ -1526,9 +1604,10 @@ def test_get_reports_earlier_targets_when_the_downloaded_output_cannot_be_linked
     """An object get downloads has no executable bit, so with --checkout-mode hardlink an
     executable member cannot be linked: that output fails with the reason, and the target
     restored before it is still reported."""
-    root, env = _executable_tools_only_on_remote(tmp_path, moto_services["s3"])
+    home = tmp_path / "home"
+    root, env = _executable_tools_only_on_remote(tmp_path, home, moto_services["s3"])
 
-    _get_restores_first_and_refuses_executable_tools(root, env, "remote")
+    _get_restores_first_and_refuses_executable_tools(root, home, env, "remote")
 
 
 def test_get_reports_earlier_targets_when_a_pulled_output_cannot_be_linked(
@@ -1536,11 +1615,12 @@ def test_get_reports_earlier_targets_when_a_pulled_output_cannot_be_linked(
 ) -> None:
     """The same refusal when `pivot pull` downloaded the objects: get restores from the cache,
     fails that output with the reason, and still reports the target restored before it."""
-    root, env = _executable_tools_only_on_remote(tmp_path, moto_services["s3"])
-    _ok(_pivot(root, "pull", "x/tools", env=env))
+    home = tmp_path / "home"
+    root, env = _executable_tools_only_on_remote(tmp_path, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "pull", "x/tools", extra_env=env))
     shutil.rmtree(root / "data" / "x")
 
-    _get_restores_first_and_refuses_executable_tools(root, env, "cache")
+    _get_restores_first_and_refuses_executable_tools(root, home, env, "cache")
 
 
 def test_get_reports_earlier_targets_when_an_unmarked_tree_member_is_unreadable(
@@ -1549,16 +1629,18 @@ def test_get_reports_earlier_targets_when_an_unmarked_tree_member_is_unreadable(
     """An unmarked SYMLINK cache tree with a member this user cannot read cannot be checked, so
     it is not used: the output is restored file by file from its cache objects, and every
     target is reported."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _PLAIN_DIR_PIPELINE,
             ".gitignore": "/data/\n__pycache__/\nfirst.txt\n",
             "first.txt": "first\n",
         },
     )
-    _ok(_pivot(root, "repro"))
-    _ok(_pivot(root, "track", "first.txt"))
+    _ok(helpers.run_pivot(root, home, "repro"))
+    _ok(helpers.run_pivot(root, home, "track", "first.txt"))
     _commit(root, "v1")
     tree_hash, members = _dir_output_record_and_members(root, "x/tools")
     tree = _plant_unmarked_tree(root / ".pivot" / "cache" / "files", tree_hash, members)
@@ -1569,8 +1651,8 @@ def test_get_reports_earlier_targets_when_an_unmarked_tree_member_is_unreadable(
     tools = root / "data" / "x" / "tools.dat"
 
     try:
-        proc = _pivot(
-            root, "get", "--rev", "HEAD", "--checkout-mode", "symlink", "first.txt", "x/tools"
+        proc = helpers.run_pivot(
+            root, home, "get", "--rev", "HEAD", "--checkout-mode", "symlink", "first.txt", "x/tools"
         )
         linked_the_tree = tools.is_symlink()
     finally:
@@ -1590,19 +1672,21 @@ def test_get_reports_earlier_targets_when_a_downloaded_output_cannot_be_written(
 ) -> None:
     """A target whose objects download but whose directory this user cannot write fails with the
     reason, and the target restored before it is still reported."""
+    home = tmp_path / "home"
     env, bucket, _ = _moto_bucket(moto_services["s3"], "readonly")
     root = _project(
         tmp_path,
+        home,
         {
             ".gitignore": "first.txt\nout/second.txt\n",
             "first.txt": "first\n",
             "out/second.txt": "second\n",
         },
     )
-    _ok(_pivot(root, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
-    _ok(_pivot(root, "track", "first.txt", "out/second.txt"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(root, home, "track", "first.txt", "out/second.txt"))
     second_hash, _ = cache.hash_file(root / "out" / "second.txt")
-    _ok(_pivot(root, "push", env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
     _commit(root, "track files")
     (root / "first.txt").unlink()
     (root / "out" / "second.txt").unlink()
@@ -1611,7 +1695,9 @@ def test_get_reports_earlier_targets_when_a_downloaded_output_cannot_be_written(
     out_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
 
     try:
-        proc = _pivot(root, "get", "--rev", "HEAD", "first.txt", "out/second.txt", env=env)
+        proc = helpers.run_pivot(
+            root, home, "get", "--rev", "HEAD", "first.txt", "out/second.txt", extra_env=env
+        )
     finally:
         out_dir.chmod(stat.S_IRWXU)
     out = proc.stdout + proc.stderr
@@ -1628,11 +1714,12 @@ def test_get_reports_earlier_targets_when_a_target_directory_cannot_be_created(
 ) -> None:
     """A target whose directory cannot be made, because a file holds its name, fails with the
     reason, and the target restored before it is still reported."""
-    root = _tracked_pair_with_second_uncached(tmp_path, "sub/second.txt")
+    home = tmp_path / "home"
+    root = _tracked_pair_with_second_uncached(tmp_path, home, "sub/second.txt")
     shutil.rmtree(root / "sub")
     (root / "sub").write_text("a file where the directory was\n")
 
-    proc = _pivot(root, "get", "--rev", "HEAD", "first.txt", "sub/second.txt")
+    proc = helpers.run_pivot(root, home, "get", "--rev", "HEAD", "first.txt", "sub/second.txt")
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -1684,13 +1771,14 @@ def test_get_reports_earlier_targets_when_a_tracked_file_has_an_invalid_pvt(
     hash YAML reads as an integer, a manifest entry with no hash, a NUL byte in a relpath or an
     empty directory) fails that target with the reason, naming the file and the field where the
     .pvt itself is invalid, and the target restored before it is still reported."""
-    root = _project(tmp_path, {".gitignore": "first.txt\n", "first.txt": "first\n"})
-    _ok(_pivot(root, "track", "first.txt"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {".gitignore": "first.txt\n", "first.txt": "first\n"})
+    _ok(helpers.run_pivot(root, home, "track", "first.txt"))
     (root / "bad.txt.pvt").write_text(pvt)
     _commit(root, "track files")
     (root / "first.txt").unlink()
 
-    proc = _pivot(root, "get", "--rev", "HEAD", "first.txt", "bad.txt")
+    proc = helpers.run_pivot(root, home, "get", "--rev", "HEAD", "first.txt", "bad.txt")
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -1718,11 +1806,14 @@ def test_get_skips_a_workspace_file_whose_pvt_is_invalid_before_checking_it(
     """A target already in the workspace is skipped without --force, as for a valid .pvt, so the
     .pvt field check refuses nothing get skipped before it; with --force the target fails naming
     the field and the workspace file is left as it was."""
-    root = _project(tmp_path, {".gitignore": "bad.txt\n", "bad.txt": "here\n"})
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {".gitignore": "bad.txt\n", "bad.txt": "here\n"})
     (root / "bad.txt.pvt").write_text("path: bad.txt\nhash: 1234567890123456\nsize: 1\n")
     _commit(root, "bad pvt")
 
-    proc = _pivot(root, "get", "--rev", "HEAD", *(["--force"] if force else []), "bad.txt")
+    proc = helpers.run_pivot(
+        root, home, "get", "--rev", "HEAD", *(["--force"] if force else []), "bad.txt"
+    )
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == returncode, out
@@ -1735,13 +1826,16 @@ def test_get_refuses_an_unknown_remote_name_before_restoring_anything(
 ) -> None:
     """An explicit --remote that names no configured remote fails at once, even when every
     target is in the cache and the remote would never be opened."""
-    root = _project(tmp_path, {".gitignore": "artifact.txt\n", "artifact.txt": "cached\n"})
-    _ok(_pivot(root, "config", "set", "remotes.origin", "s3://bucket-a/cache"))
-    _ok(_pivot(root, "track", "artifact.txt"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {".gitignore": "artifact.txt\n", "artifact.txt": "cached\n"})
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://bucket-a/cache"))
+    _ok(helpers.run_pivot(root, home, "track", "artifact.txt"))
     _commit(root, "track artifact")
     (root / "artifact.txt").unlink()
 
-    proc = _pivot(root, "get", "--remote", "orign", "--rev", "HEAD", "artifact.txt")
+    proc = helpers.run_pivot(
+        root, home, "get", "--remote", "orign", "--rev", "HEAD", "artifact.txt"
+    )
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -1751,19 +1845,21 @@ def test_get_refuses_an_unknown_remote_name_before_restoring_anything(
 
 def _unmarked_shards_tree_with_stale_member(
     tmp_path: pathlib.Path,
+    home: pathlib.Path,
 ) -> tuple[pathlib.Path, pathlib.Path, str]:
     """A project whose d/shards output is gone from the workspace and whose unmarked SYMLINK
     cache tree holds every recorded file at its recorded size, 0.txt with stale bytes. Returns
     the root, the tree and 0.txt's recorded hash."""
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _DIROUT_PIPELINE,
             "data/raw/t.csv": "a,b\n5,6\n7,8\n",
             ".gitignore": "/data/d/\n__pycache__/\n",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     tree_hash, members = _dir_output_record_and_members(root, "d/shards")
     cache_dir = root / ".pivot" / "cache" / "files"
     tree = _plant_unmarked_tree(cache_dir, tree_hash, members)
@@ -1778,10 +1874,11 @@ def test_symlink_checkout_restores_file_by_file_past_stale_bytes_in_a_complete_u
 ) -> None:
     """An unmarked SYMLINK cache tree with stale bytes is not trusted. Checkout restores each
     file from its object and leaves the unmarked tree unchanged."""
-    root, tree, _ = _unmarked_shards_tree_with_stale_member(tmp_path)
+    home = tmp_path / "home"
+    root, tree, _ = _unmarked_shards_tree_with_stale_member(tmp_path, home)
     shards = root / "data" / "d" / "shards.dat"
 
-    proc = _pivot(root, "checkout", "--checkout-mode", "symlink", "d/shards")
+    proc = helpers.run_pivot(root, home, "checkout", "--checkout-mode", "symlink", "d/shards")
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert (shards / "0.txt").read_text() == "11"
@@ -1814,15 +1911,16 @@ def test_symlink_restore_does_not_trust_a_stale_tree_an_older_pivot_marked_after
     """A checkout or get never repairs from the supplied listing: an old size-only marker leaves
     the tree untrusted and restores file by file. A forced repro hashes real output bytes, so its
     commit may repair and mark the tree."""
-    root, tree, _ = _unmarked_shards_tree_with_stale_member(tmp_path)
+    home = tmp_path / "home"
+    root, tree, _ = _unmarked_shards_tree_with_stale_member(tmp_path, home)
     old_mark = tree.with_name(tree.name + _SIZE_CHECKED_MARK)
     old_mark.touch()
     for args in setup:
-        _ok(_pivot(root, *args))
+        _ok(helpers.run_pivot(root, home, *args))
     _commit(root, "v1")
     shards = root / "data" / "d" / "shards.dat"
 
-    proc = _pivot(root, *command)
+    proc = helpers.run_pivot(root, home, *command)
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert (shards / "0.txt").read_text() == "11"
@@ -1845,16 +1943,17 @@ def test_symlink_checkout_restores_file_by_file_past_a_stale_tree_pivot_0_5_11_b
     The other order fails loudly: pivot 0.5.11 cannot read the lock this build writes for a
     directory, so on a project this build made its checkout refuses the stage and writes
     nothing."""
+    home = tmp_path / "home"
     released = helpers.venv_pivot(tmp_path / "venv", "pivot==0.5.11")
     root = tmp_path / "project"
     root.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    _ok(_pivot(root, "init", executable=released))
+    _ok(helpers.run_cli(root, home, released, "init"))
     (root / "pipeline.py").write_text(_DIROUT_PIPELINE)
     (root / "data" / "raw").mkdir(parents=True)
     (root / "data" / "raw" / "t.csv").write_text("a,b\n5,6\n7,8\n")
     (root / ".gitignore").write_text("/data/d/\n__pycache__/\n")
-    _ok(_pivot(root, "repro", executable=released))
+    _ok(helpers.run_cli(root, home, released, "repro"))
 
     out = yaml.safe_load((root / ".pivot" / "stages" / "d" / "shards.lock").read_text())["outs"][0]
     assert "manifest" in out, "precondition: pivot 0.5.11 lists the directory inline"
@@ -1869,14 +1968,16 @@ def test_symlink_checkout_restores_file_by_file_past_a_stale_tree_pivot_0_5_11_b
     (tree / "0.txt").write_text("xx")  # stale, the size of "11"
     shards = root / "data" / "d" / "shards.dat"
     shutil.rmtree(shards)
-    old = _pivot(root, "checkout", "--checkout-mode", "symlink", "d/shards", executable=released)
+    old = helpers.run_cli(
+        root, home, released, "checkout", "--checkout-mode", "symlink", "d/shards"
+    )
     assert old.returncode == 0, old.stdout + old.stderr
     assert (shards / "0.txt").read_text() == "xx", "precondition: pivot 0.5.11 links stale bytes"
     assert tree.with_name(tree.name + _SIZE_CHECKED_MARK).exists(), "precondition: and marks them"
     assert shards.is_symlink(), "precondition: as a link to the tree"
     shards.unlink()
 
-    proc = _pivot(root, "checkout", "--checkout-mode", "symlink", "d/shards")
+    proc = helpers.run_pivot(root, home, "checkout", "--checkout-mode", "symlink", "d/shards")
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert (shards / "0.txt").read_text() == "11"
@@ -1888,18 +1989,19 @@ def test_symlink_checkout_restores_file_by_file_past_a_stale_tree_pivot_0_5_11_b
     built.mkdir()
     built = _project(
         built,
+        home,
         {
             "pipeline.py": _DIROUT_PIPELINE,
             "data/raw/t.csv": "a,b\n5,6\n7,8\n",
             ".gitignore": "/data/d/\n__pycache__/\n",
         },
     )
-    _ok(_pivot(built, "repro"))
+    _ok(helpers.run_pivot(built, home, "repro"))
     built_shards = built / "data" / "d" / "shards.dat"
     shutil.rmtree(built_shards)
 
-    refused = _pivot(
-        built, "checkout", "--checkout-mode", "symlink", "d/shards", executable=released
+    refused = helpers.run_cli(
+        built, home, released, "checkout", "--checkout-mode", "symlink", "d/shards"
     )
 
     refusal = refused.stdout + refused.stderr
@@ -1917,13 +2019,14 @@ def test_symlink_checkout_with_stale_tree_and_missing_object_writes_nothing(
 ) -> None:
     """A stale tree is not trusted. When the stale member's cache object is missing, checkout
     cannot restore file by file. It fails and leaves the workspace without the output."""
-    root, tree, stale_hash = _unmarked_shards_tree_with_stale_member(tmp_path)
+    home = tmp_path / "home"
+    root, tree, stale_hash = _unmarked_shards_tree_with_stale_member(tmp_path, home)
     for suffix in marks:
         tree.with_name(tree.name + suffix).touch()
     cache.get_cache_path(root / ".pivot" / "cache" / "files", stale_hash).unlink()
     shards = root / "data" / "d" / "shards.dat"
 
-    proc = _pivot(root, "checkout", "--checkout-mode", "symlink", "d/shards")
+    proc = helpers.run_pivot(root, home, "checkout", "--checkout-mode", "symlink", "d/shards")
 
     assert proc.returncode != 0, proc.stdout + proc.stderr
     assert not shards.exists() and not shards.is_symlink()
@@ -1957,17 +2060,18 @@ def test_multi_remote_advice_names_an_option_the_command_takes(
 ) -> None:
     """With two remotes and no default, every command that reports it tells the user how to
     pick a remote, and each command the advice names takes the option it names."""
-    root = _project(tmp_path, {"pipeline.py": _ALIVE_PIPELINE, ".gitignore": "/data/\n"})
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _ALIVE_PIPELINE, ".gitignore": "/data/\n"})
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "alive")
     (root / "data" / "a" / "alive.txt").unlink()
     for obj in list((root / ".pivot" / "cache" / "files").rglob("*")):
         if obj.is_file() and not obj.name.startswith("."):
             obj.unlink()  # `get` must reach its remote fallback
-    _ok(_pivot(root, "config", "set", "remotes.origin", "s3://bucket-a/cache"))
-    _ok(_pivot(root, "config", "set", "remotes.backup", "s3://bucket-b/cache"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://bucket-a/cache"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.backup", "s3://bucket-b/cache"))
 
-    proc = _pivot(root, *args)
+    proc = helpers.run_pivot(root, home, *args)
     out = " ".join((proc.stdout + proc.stderr).split())
 
     assert proc.returncode != 0, out
@@ -1977,7 +2081,7 @@ def test_multi_remote_advice_names_an_option_the_command_takes(
     assert advice is not None, out
     option = advice.group(1)
     for command in re.split(r", | or ", advice.group(2)):
-        help_text = " ".join(_ok(_pivot(root, command, "--help")).split())
+        help_text = " ".join(_ok(helpers.run_pivot(root, home, command, "--help")).split())
         assert f"{option} TEXT" in help_text, (
             f"the advice names `pivot {command} {option} <name>`, which it does not take:\n{out}"
         )
@@ -2004,19 +2108,20 @@ def test_documented_get_from_a_specific_remote_example_runs(
 ) -> None:
     """docs/cli/index.md's `pivot get` example "Get from a specific remote" works as written in
     a project where demo/train writes data/demo/train.jsonl, the path Pivot gives it."""
+    home = tmp_path / "home"
     docs = (pathlib.Path(__file__).parents[4] / "docs" / "cli" / "index.md").read_text()
     example = re.search(r"# Get from a specific remote\n(pivot get [^\n]+)\n", docs)
     assert example is not None, "the example is gone from docs/cli/index.md"
     argv = shlex.split(example.group(1))[1:]
 
     env, bucket, _ = _moto_bucket(moto_services["s3"], "docs")
-    root = _project(tmp_path, {"pipeline.py": _DEMO_TRAIN_PIPELINE, ".gitignore": "/data/\n"})
-    _ok(_pivot(root, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
-    _ok(_pivot(root, "repro", env=env))
+    root = _project(tmp_path, home, {"pipeline.py": _DEMO_TRAIN_PIPELINE, ".gitignore": "/data/\n"})
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
     output = root / "data" / "demo" / "train.jsonl"
     assert output.exists(), "demo/train's output path changed; update this test's premise"
     expected = output.read_bytes()
-    _ok(_pivot(root, "push", env=env))
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
     _commit(root, "train")
     rev = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
@@ -2027,7 +2132,7 @@ def test_documented_get_from_a_specific_remote_example_runs(
             obj.unlink()
 
     argv = [rev if arg == "abc123" else arg for arg in argv]
-    proc = _pivot(root, *argv, env=env)
+    proc = helpers.run_pivot(root, home, *argv, extra_env=env)
 
     assert proc.returncode == 0, f"pivot {' '.join(argv)}\n{proc.stdout}{proc.stderr}"
     assert output.read_bytes() == expected
@@ -2037,11 +2142,12 @@ def test_pull_replaces_directory_output_after_teammate_rerun(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """Files pivot wrote earlier are in the local cache, so pull replaces them with the new version."""
-    clone, env = _dirout_clone_after_teammate_rerun(tmp_path, moto_services["s3"])
+    home = tmp_path / "home"
+    clone, env = _dirout_clone_after_teammate_rerun(tmp_path, home, moto_services["s3"])
     shards = clone / "data" / "d" / "shards.dat"
     assert (shards / "0.txt").read_text() == "3", "the dev's workspace should still hold v1"
 
-    _ok(_pivot(clone, "pull", "d/shards", env=env))
+    _ok(helpers.run_pivot(clone, home, "pull", "d/shards", extra_env=env))
 
     assert sorted(p.name for p in shards.iterdir()) == ["0.txt", "1.txt"]
     assert (shards / "0.txt").read_text() == "11"
@@ -2052,12 +2158,13 @@ def test_pull_refuses_directory_output_with_hand_edited_file(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """A hand edit is not in the cache, so pull refuses, names only that file and keeps it."""
-    clone, env = _dirout_clone_after_teammate_rerun(tmp_path, moto_services["s3"])
+    home = tmp_path / "home"
+    clone, env = _dirout_clone_after_teammate_rerun(tmp_path, home, moto_services["s3"])
     shards = clone / "data" / "d" / "shards.dat"
     (shards / "0.txt").unlink()
     (shards / "0.txt").write_text("mine")
 
-    proc = _pivot(clone, "pull", "d/shards", env=env)
+    proc = helpers.run_pivot(clone, home, "pull", "d/shards", extra_env=env)
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -2072,13 +2179,14 @@ def test_pull_restores_build_dir_inside_directory_output(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """A build directory is cached and restored with the rest of its artifact."""
+    home = tmp_path / "home"
     clone, env = _dirout_clone_after_teammate_rerun(
-        tmp_path, moto_services["s3"], _DIROUT_BUILD_PIPELINE
+        tmp_path, home, moto_services["s3"], _DIROUT_BUILD_PIPELINE
     )
     shards = clone / "data" / "d" / "shards.dat"
     assert (shards / "build" / "log.txt").read_text() == "built 10"
 
-    _ok(_pivot(clone, "pull", "d/shards", env=env))
+    _ok(helpers.run_pivot(clone, home, "pull", "d/shards", extra_env=env))
 
     assert sorted(p.name for p in shards.iterdir()) == ["0.txt", "1.txt", "build"]
     assert (shards / "0.txt").read_text() == "11"
@@ -2119,12 +2227,13 @@ def test_pull_keeps_cache_derived_directory_file_symlinks_as_artifact_members(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """A pull that restores a directory file-by-file leaves a usable directory artifact."""
-    env = _env(
-        AWS_ENDPOINT_URL=moto_services["s3"],
-        AWS_ACCESS_KEY_ID="x",
-        AWS_SECRET_ACCESS_KEY="x",
-        AWS_DEFAULT_REGION="us-east-1",
-    )
+    home = tmp_path / "home"
+    env = {
+        "AWS_ENDPOINT_URL": moto_services["s3"],
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
     bucket = f"artifact-links-{uuid.uuid4().hex[:8]}"
     s3 = boto3.client(
         "s3",
@@ -2139,23 +2248,24 @@ def test_pull_keeps_cache_derived_directory_file_symlinks_as_artifact_members(
     src.mkdir()
     _project(
         src,
+        home,
         {
             "pipeline.py": _ARTIFACT_SYMLINK_RESTORE_PIPELINE,
             ".gitignore": "/data/dir/\n__pycache__/\n",
         },
     )
-    _ok(_pivot(src, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
-    _ok(_pivot(src, "config", "set", "default_remote", "origin"))
-    _ok(_pivot(src, "config", "set", "cache.checkout_mode", "copy"))
-    _ok(_pivot(src, "repro", env=env))
-    _ok(_pivot(src, "push", env=env))
+    _ok(helpers.run_pivot(src, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(src, home, "config", "set", "default_remote", "origin"))
+    _ok(helpers.run_pivot(src, home, "config", "set", "cache.checkout_mode", "copy"))
+    _ok(helpers.run_pivot(src, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(src, home, "push", extra_env=env))
     _commit(src, "source")
 
     clone = tmp_path / "clone"
     subprocess.run(["git", "clone", "-q", str(src), str(clone)], check=True)
-    _ok(_pivot(clone, "config", "set", "cache.checkout_mode", "symlink"))
+    _ok(helpers.run_pivot(clone, home, "config", "set", "cache.checkout_mode", "symlink"))
 
-    _ok(_pivot(clone, "pull", "dir/assemble", env=env))
+    _ok(helpers.run_pivot(clone, home, "pull", "dir/assemble", extra_env=env))
 
     output = clone / "data" / "dir" / "assemble.dat"
     expected = {
@@ -2172,13 +2282,15 @@ def test_pull_keeps_cache_derived_directory_file_symlinks_as_artifact_members(
     members = _helper_output_listing(clone, "dir/assemble")
     assert sorted(entry["relpath"] for entry in members["files"]) == sorted(expected)
 
-    assert "1 cached" in _ok(_pivot(clone, "status", env=env))
-    assert "0 ran, 1 cached" in _ok(_pivot(clone, "repro", env=env))
-    assert "Verification passed" in _ok(_pivot(clone, "verify", env=env))
-    assert "leaves out symlink" not in _ok(_pivot(clone, "commit", "dir/assemble", env=env))
+    assert "1 cached" in _ok(helpers.run_pivot(clone, home, "status", extra_env=env))
+    assert "0 ran, 1 cached" in _ok(helpers.run_pivot(clone, home, "repro", extra_env=env))
+    assert "Verification passed" in _ok(helpers.run_pivot(clone, home, "verify", extra_env=env))
+    assert "leaves out symlink" not in _ok(
+        helpers.run_pivot(clone, home, "commit", "dir/assemble", extra_env=env)
+    )
 
     assert _helper_output_listing(clone, "dir/assemble") == members
-    assert "1 cached" in _ok(_pivot(clone, "status", env=env))
+    assert "1 cached" in _ok(helpers.run_pivot(clone, home, "status", extra_env=env))
 
 
 _EMPTY_DIRS_PIPELINE = """\
@@ -2223,12 +2335,13 @@ def test_pull_restores_empty_dirs_of_directory_output(
 ) -> None:
     """A directory output pulled into a fresh clone is the tree its stage built, empty
     directories included: the clone is up to date, and its consumer packs the same bytes."""
-    env = _env(
-        AWS_ENDPOINT_URL=moto_services["s3"],
-        AWS_ACCESS_KEY_ID="x",
-        AWS_SECRET_ACCESS_KEY="x",
-        AWS_DEFAULT_REGION="us-east-1",
-    )
+    home = tmp_path / "home"
+    env = {
+        "AWS_ENDPOINT_URL": moto_services["s3"],
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
     bucket = f"empty-dirs-{uuid.uuid4().hex[:8]}"
     s3 = boto3.client(
         "s3",
@@ -2242,12 +2355,14 @@ def test_pull_restores_empty_dirs_of_directory_output(
     src = tmp_path / "src"
     src.mkdir()
     _project(
-        src, {"pipeline.py": _EMPTY_DIRS_PIPELINE, ".gitignore": "/data/empty/\n__pycache__/\n"}
+        src,
+        home,
+        {"pipeline.py": _EMPTY_DIRS_PIPELINE, ".gitignore": "/data/empty/\n__pycache__/\n"},
     )
-    _ok(_pivot(src, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
-    _ok(_pivot(src, "config", "set", "default_remote", "origin"))
-    _ok(_pivot(src, "repro", env=env))
-    _ok(_pivot(src, "push", env=env))
+    _ok(helpers.run_pivot(src, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(src, home, "config", "set", "default_remote", "origin"))
+    _ok(helpers.run_pivot(src, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(src, home, "push", extra_env=env))
     _commit(src, "source")
     tree = pathlib.Path("data", "empty", "make", "tree.dat")
     packed = pathlib.Path("data", "empty", "pack.json")
@@ -2258,14 +2373,14 @@ def test_pull_restores_empty_dirs_of_directory_output(
 
     clone = tmp_path / "clone"
     subprocess.run(["git", "clone", "-q", str(src), str(clone)], check=True)
-    _ok(_pivot(clone, "config", "set", "cache.checkout_mode", mode))
-    _ok(_pivot(clone, "pull", "empty/make", "empty/pack", env=env))
+    _ok(helpers.run_pivot(clone, home, "config", "set", "cache.checkout_mode", mode))
+    _ok(helpers.run_pivot(clone, home, "pull", "empty/make", "empty/pack", extra_env=env))
 
     assert (clone / tree / "bundle" / "classifier_source").is_dir()
     assert (clone / tree / "logs").is_dir()
-    assert "0 ran, 2 cached" in _ok(_pivot(clone, "repro", env=env))
-    assert "2 cached" in _ok(_pivot(clone, "status", env=env))
-    _ok(_pivot(clone, "run", "--force", "empty/pack", env=env))
+    assert "0 ran, 2 cached" in _ok(helpers.run_pivot(clone, home, "repro", extra_env=env))
+    assert "2 cached" in _ok(helpers.run_pivot(clone, home, "status", extra_env=env))
+    _ok(helpers.run_pivot(clone, home, "run", "--force", "empty/pack", extra_env=env))
     assert (clone / packed).read_text() == (src / packed).read_text()
 
 
@@ -2305,9 +2420,10 @@ def test_repro_rebuilds_a_pivot_033_lock_and_keeps_the_empty_dirs_it_did_not_rec
     run-cache entry that records the directories), both locks and the committed listing come
     back byte for byte as a fresh build writes them, and the consumer reads the tree a fresh
     build makes."""
+    home = tmp_path / "home"
     (tmp_path / "project").mkdir()
-    root = _project(tmp_path / "project", {"pipeline.py": _EMPTY_DIRS_PIPELINE})
-    _ok(_pivot(root, "repro"))
+    root = _project(tmp_path / "project", home, {"pipeline.py": _EMPTY_DIRS_PIPELINE})
+    _ok(helpers.run_pivot(root, home, "repro"))
     tree = root / "data" / "empty" / "make" / "tree.dat"
     packed = (root / "data" / "empty" / "pack.json").read_text()
     stages = root / ".pivot" / "stages" / "empty"
@@ -2321,7 +2437,7 @@ def test_repro_rebuilds_a_pivot_033_lock_and_keeps_the_empty_dirs_it_did_not_rec
     if state == "state-cleared":
         shutil.rmtree(root / ".pivot" / "state.lmdb")
 
-    status_proc = _pivot(root, "status", "--explain", "--json")
+    status_proc = helpers.run_pivot(root, home, "status", "--explain", "--json")
     _ok(status_proc)
     status = {s["name"]: s for s in json.loads(status_proc.stdout)["stages"]}
     assert {name: s["status"] for name, s in status.items()} == {
@@ -2334,25 +2450,30 @@ def test_repro_rebuilds_a_pivot_033_lock_and_keeps_the_empty_dirs_it_did_not_rec
     warning = "was written by an older pivot; pivot reads it as it is"
     assert " ".join(status_proc.stderr.split()).count(warning) == 2, status_proc.stderr
 
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
     assert (tree / "bundle" / "classifier_source").is_dir()
     assert (tree / "logs").is_dir()
     assert (root / "data" / "empty" / "pack.json").read_text() == packed
     assert {name: (stages / name).read_bytes() for name in committed} == fresh
-    assert "0 ran, 2 cached" in _ok(_pivot(root, "repro"))
+    assert "0 ran, 2 cached" in _ok(helpers.run_pivot(root, home, "repro"))
 
 
 def test_tracked_directory_checked_out_as_symlinks_stays_clean(tmp_path: pathlib.Path) -> None:
     """A symlink checkout of a tracked directory is the tracked content, not a modification."""
-    root = _project(tmp_path, {"data/tracked/keep.txt": "keep", "data/tracked/nested/f.txt": "f"})
-    _ok(_pivot(root, "track", "data/tracked"))
+    home = tmp_path / "home"
+    root = _project(
+        tmp_path, home, {"data/tracked/keep.txt": "keep", "data/tracked/nested/f.txt": "f"}
+    )
+    _ok(helpers.run_pivot(root, home, "track", "data/tracked"))
     shutil.rmtree(root / "data" / "tracked")
-    _ok(_pivot(root, "checkout", "--checkout-mode", "symlink", "data/tracked"))
+    _ok(helpers.run_pivot(root, home, "checkout", "--checkout-mode", "symlink", "data/tracked"))
     assert (root / "data" / "tracked" / "keep.txt").is_symlink()
 
-    assert "1 clean" in _ok(_pivot(root, "status", "--tracked-only"))
-    assert "leaves out symlink" not in _ok(_pivot(root, "track", "--force", "data/tracked"))
+    assert "1 clean" in _ok(helpers.run_pivot(root, home, "status", "--tracked-only"))
+    assert "leaves out symlink" not in _ok(
+        helpers.run_pivot(root, home, "track", "--force", "data/tracked")
+    )
 
     members = _helper_tracked_listing(root, "data/tracked")
     assert sorted(entry["relpath"] for entry in members["files"]) == ["keep.txt", "nested/f.txt"]
@@ -2362,6 +2483,7 @@ def test_only_links_into_the_configured_cache_count_as_directory_content(
     tmp_path: pathlib.Path,
 ) -> None:
     """A link to a content-addressed file outside the cache is a user symlink, not content."""
+    home = tmp_path / "home"
     foreign_content = b"seed bytes"
     digest = xxhash.xxh64(foreign_content).hexdigest()
     foreign_object = tmp_path / "foreign-content-store" / digest[:2] / digest[2:]
@@ -2373,12 +2495,12 @@ def test_only_links_into_the_configured_cache_count_as_directory_content(
     cache_link.symlink_to(real_cache)
     root = tmp_path / "project"
     root.mkdir()
-    _project(root, {"data/tracked/keep.txt": "keep", "data/tracked/nested/f.txt": "f"})
-    _ok(_pivot(root, "config", "set", "cache.dir", str(cache_link)))
+    _project(root, home, {"data/tracked/keep.txt": "keep", "data/tracked/nested/f.txt": "f"})
+    _ok(helpers.run_pivot(root, home, "config", "set", "cache.dir", str(cache_link)))
     tracked = root / "data" / "tracked"
     (tracked / "foreign.txt").symlink_to(foreign_object)
 
-    out = _ok(_pivot(root, "track", "data/tracked"))
+    out = _ok(helpers.run_pivot(root, home, "track", "data/tracked"))
 
     assert "Directory artifact data/tracked leaves out symlink foreign.txt" in " ".join(
         out.split()
@@ -2390,11 +2512,15 @@ def test_only_links_into_the_configured_cache_count_as_directory_content(
 
     # A real symlink checkout through the symlinked custom cache root is still content.
     shutil.rmtree(tracked)
-    _ok(_pivot(root, "checkout", "--checkout-mode", "symlink", "data/tracked"))
+    _ok(helpers.run_pivot(root, home, "checkout", "--checkout-mode", "symlink", "data/tracked"))
     assert (tracked / "keep.txt").resolve().is_relative_to((real_cache / "files").resolve())
-    assert "1 clean" in _ok(_pivot(root, "status", "--tracked-only"))
-    _ok(_pivot(root, "checkout", "data/tracked"))  # existing links match: skipped, not an error
-    assert "leaves out symlink" not in _ok(_pivot(root, "track", "--force", "data/tracked"))
+    assert "1 clean" in _ok(helpers.run_pivot(root, home, "status", "--tracked-only"))
+    _ok(
+        helpers.run_pivot(root, home, "checkout", "data/tracked")
+    )  # existing links match: skipped, not an error
+    assert "leaves out symlink" not in _ok(
+        helpers.run_pivot(root, home, "track", "--force", "data/tracked")
+    )
     assert pvt_path.read_text() == pvt
     assert _helper_tracked_listing(root, "data/tracked") == members
 
@@ -2423,15 +2549,16 @@ def test_noop_status_reads_no_output_bytes_after_run_cache_restore(
     tmp_path: pathlib.Path,
 ) -> None:
     """A run-cache restore records the restored outputs' hashes."""
-    root = _project(tmp_path, {"pipeline.py": _PARAM_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _PARAM_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(root, home, "repro"))
     (root / "params.yaml").write_text("p/scale:\n  factor: 20\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     (root / "params.yaml").unlink()
-    restored = _ok(_pivot(root, "repro"))
+    restored = _ok(helpers.run_pivot(root, home, "repro"))
     assert "0 ran, 1 cached" in restored, restored
 
-    out = _ok(_pivot(root, "status", env=_env(PIVOT_METRICS="1")))
+    out = _ok(helpers.run_pivot(root, home, "status", extra_env={"PIVOT_METRICS": "1"}))
 
     assert "1 cached" in out, out
     assert "cache.hash_file" not in out, out
@@ -2439,14 +2566,15 @@ def test_noop_status_reads_no_output_bytes_after_run_cache_restore(
 
 def test_noop_status_reads_no_output_bytes_after_skip_restore(tmp_path: pathlib.Path) -> None:
     """A skipped stage that copies a deleted output back records the copy's hash."""
-    root = _project(tmp_path, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "config", "set", "cache.checkout_mode", "copy"))
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(root, home, "config", "set", "cache.checkout_mode", "copy"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     (root / "data" / "k" / "scale.jsonl").unlink()
-    restored = _ok(_pivot(root, "repro"))
+    restored = _ok(helpers.run_pivot(root, home, "repro"))
     assert "0 ran, 2 cached" in restored, restored
 
-    out = _ok(_pivot(root, "status", env=_env(PIVOT_METRICS="1")))
+    out = _ok(helpers.run_pivot(root, home, "status", extra_env={"PIVOT_METRICS": "1"}))
 
     assert "2 cached" in out, out
     assert "cache.hash_file" not in out, out
@@ -2476,8 +2604,10 @@ with Pipeline("rep") as pipeline:
 
 def test_input_named_like_a_stage_is_refused(tmp_path: pathlib.Path) -> None:
     """An input and a stage share one identity namespace, so one name cannot be both."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _INPUT_NAMED_LIKE_STAGE_PIPELINE,
             "data/raw/numbers.csv": "a\n1\n2\n",
@@ -2485,7 +2615,7 @@ def test_input_named_like_a_stage_is_refused(tmp_path: pathlib.Path) -> None:
         },
     )
 
-    proc = _pivot(root, "list")
+    proc = helpers.run_pivot(root, home, "list")
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -2512,8 +2642,10 @@ def test_input_reads_its_own_file_when_another_pipelines_output_has_its_name(
     tmp_path: pathlib.Path,
 ) -> None:
     """Whether a dependency is an input is decided by the pipeline, never by what is on disk."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _CHAIN_PIPELINE,
             "data/raw/t.csv": "a\n1\n2\n",
@@ -2522,12 +2654,12 @@ def test_input_reads_its_own_file_when_another_pipelines_output_has_its_name(
         },
     )
     other = root / "other"
-    _ok(_pivot(other, "repro"))
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(other, home, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     assert (root / "data" / "k" / "scale.jsonl").is_file()
 
-    status = _ok(_pivot(other, "status"))
-    rerun = _ok(_pivot(other, "repro"))
+    status = _ok(helpers.run_pivot(other, home, "status"))
+    rerun = _ok(helpers.run_pivot(other, home, "repro"))
 
     assert "1 cached, 0 stale" in status, status
     assert "0 ran, 1 cached" in rerun, rerun
@@ -2552,12 +2684,15 @@ with Pipeline("sym") as pipeline:
 
 def test_two_inputs_symlinked_to_one_file_run(tmp_path: pathlib.Path) -> None:
     """Inputs are told apart by their declared paths, not by the files the paths point to."""
-    root = _project(tmp_path, {"pipeline.py": _TWO_INPUTS_PIPELINE, "shared/base.csv": "a\n1\n2\n"})
+    home = tmp_path / "home"
+    root = _project(
+        tmp_path, home, {"pipeline.py": _TWO_INPUTS_PIPELINE, "shared/base.csv": "a\n1\n2\n"}
+    )
     (root / "data" / "raw").mkdir(parents=True)
     (root / "data" / "raw" / "train.csv").symlink_to("../../shared/base.csv")
     (root / "data" / "raw" / "test.csv").symlink_to("../../shared/base.csv")
 
-    out = _ok(_pivot(root, "repro"))
+    out = _ok(helpers.run_pivot(root, home, "repro"))
 
     assert "1 ran" in out, out
     assert (root / "data" / "sym" / "rows.yaml").read_text() == "rows: 4\n"
@@ -2592,15 +2727,16 @@ with Pipeline("sym") as pipeline:
 
 def test_outputs_symlinked_to_one_cache_object_feed_one_stage(tmp_path: pathlib.Path) -> None:
     """Two equal outputs checked out as symlinks share a cache object; their consumer still runs."""
+    home = tmp_path / "home"
     root = _project(
-        tmp_path, {"pipeline.py": _SAME_CONTENT_PIPELINE, "data/raw/numbers.csv": "a\n1\n2\n"}
+        tmp_path, home, {"pipeline.py": _SAME_CONTENT_PIPELINE, "data/raw/numbers.csv": "a\n1\n2\n"}
     )
-    _ok(_pivot(root, "config", "set", "cache.checkout_mode", "symlink"))
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "cache.checkout_mode", "symlink"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     left, right = root / "data" / "sym" / "left.yaml", root / "data" / "sym" / "right.yaml"
     assert left.resolve() == right.resolve()
 
-    out = _ok(_pivot(root, "run", "sym/both", "--force"))
+    out = _ok(helpers.run_pivot(root, home, "run", "sym/both", "--force"))
 
     assert "1 ran" in out, out
     assert (root / "data" / "sym" / "both.yaml").read_text() == "total: 4\n"
@@ -2649,9 +2785,10 @@ def test_outputs_whose_cache_object_is_at_the_hard_link_limit_are_copied(
     """Two empty outputs share one cache object, which already has as many hard links as the
     filesystem allows. Checkout, a repro that restores them and a repro that rewrites them each
     leave both as regular files, never symlinks into the cache, and both stages stay cached."""
+    home = tmp_path / "home"
     (tmp_path / "project").mkdir()
-    root = _project(tmp_path / "project", {"pipeline.py": _LINK_LIMIT_PIPELINE})
-    _ok(_pivot(root, "repro"))
+    root = _project(tmp_path / "project", home, {"pipeline.py": _LINK_LIMIT_PIPELINE})
+    _ok(helpers.run_pivot(root, home, "repro"))
     outputs = [root / "data" / "lim" / "left.txt", root / "data" / "lim" / "right.txt"]
     empty_object = cache.get_cache_path(
         root / ".pivot" / "cache" / "files", xxhash.xxh64(b"").hexdigest()
@@ -2661,23 +2798,23 @@ def test_outputs_whose_cache_object_is_at_the_hard_link_limit_are_copied(
         output.unlink()
     _helper_fill_hard_links(empty_object, tmp_path / "links")
 
-    restored = _ok(_pivot(root, "checkout"))
+    restored = _ok(helpers.run_pivot(root, home, "checkout"))
     assert "Restored 2 file(s)" in restored, restored
     assert [stat.S_ISREG(os.lstat(o).st_mode) for o in outputs] == [True, True], "checkout"
 
     for output in outputs:
         output.unlink()
-    out = _ok(_pivot(root, "repro"))
+    out = _ok(helpers.run_pivot(root, home, "repro"))
     assert "0 ran, 2 cached" in out, out
     assert [stat.S_ISREG(os.lstat(o).st_mode) for o in outputs] == [True, True], "restore"
 
-    out = _ok(_pivot(root, "repro", "--force"))
+    out = _ok(helpers.run_pivot(root, home, "repro", "--force"))
     assert "2 ran" in out, out
     assert [stat.S_ISREG(os.lstat(o).st_mode) for o in outputs] == [True, True], "rewrite"
     assert [o.read_text() for o in outputs] == ["", ""]
 
-    assert "2 cached" in _ok(_pivot(root, "status"))
-    _ok(_pivot(root, "verify"))
+    assert "2 cached" in _ok(helpers.run_pivot(root, home, "status"))
+    _ok(helpers.run_pivot(root, home, "verify"))
 
 
 _CPU_PIPELINE = """\
@@ -2705,11 +2842,12 @@ def test_cpu_request_runs_when_fewer_stages_than_it_requests_are_scheduled(
     tmp_path: pathlib.Path,
 ) -> None:
     """The cpu capacity is the worker count, not the number of stages in this run."""
-    root = _project(tmp_path, {"pipeline.py": _CPU_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "config", "set", "core.max_workers", "4"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _CPU_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(root, home, "config", "set", "core.max_workers", "4"))
 
-    repro = _ok(_pivot(root, "repro", "res/scale", "--force"))
-    run = _ok(_pivot(root, "run", "res/scale", "--force"))
+    repro = _ok(helpers.run_pivot(root, home, "repro", "res/scale", "--force"))
+    run = _ok(helpers.run_pivot(root, home, "run", "res/scale", "--force"))
 
     assert "1 ran" in repro, repro
     assert "1 ran" in run, run
@@ -2717,11 +2855,12 @@ def test_cpu_request_runs_when_fewer_stages_than_it_requests_are_scheduled(
 
 def test_resources_cpu_option_sets_the_cpu_capacity(tmp_path: pathlib.Path) -> None:
     """`--resources cpu=N` is the cpu capacity for the run; it is not replaced by the worker count."""
-    root = _project(tmp_path, {"pipeline.py": _CPU_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "config", "set", "core.max_workers", "1"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _CPU_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(root, home, "config", "set", "core.max_workers", "1"))
 
-    refused = _pivot(root, "repro", "res/scale")
-    out = _ok(_pivot(root, "repro", "res/scale", "--resources", "cpu=2"))
+    refused = helpers.run_pivot(root, home, "repro", "res/scale")
+    out = _ok(helpers.run_pivot(root, home, "repro", "res/scale", "--resources", "cpu=2"))
 
     assert refused.returncode == 1, refused.stdout + refused.stderr
     assert "requests 2 units of resource 'cpu', but its capacity is 1" in (
@@ -2732,11 +2871,12 @@ def test_resources_cpu_option_sets_the_cpu_capacity(tmp_path: pathlib.Path) -> N
 
 def test_status_explain_json_writes_dep_identity_as_an_object(tmp_path: pathlib.Path) -> None:
     """`dep_changes[].identity` is `{producer, key}`, the same shape the RPC sends."""
-    root = _project(tmp_path, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _CHAIN_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
+    _ok(helpers.run_pivot(root, home, "repro"))
     (root / "data" / "raw" / "t.csv").write_text("a\n5\n")
 
-    out = _ok(_pivot(root, "--quiet", "status", "--explain", "--json"))
+    out = _ok(helpers.run_pivot(root, home, "--quiet", "status", "--explain", "--json"))
 
     stages = {stage["name"]: stage for stage in json.loads(out)["stages"]}
     assert stages["k/scale"]["dep_changes"][0]["identity"] == {"producer": "t.csv", "key": None}
@@ -2744,10 +2884,11 @@ def test_status_explain_json_writes_dep_identity_as_an_object(tmp_path: pathlib.
 
 def test_list_refuses_a_fractional_resource_request(tmp_path: pathlib.Path) -> None:
     """The decorator refuses what the scheduler cannot run, so the error comes at load."""
+    home = tmp_path / "home"
     pipeline = _CPU_PIPELINE.replace('"cpu": 2', '"gpu": 0.5')
-    root = _project(tmp_path, {"pipeline.py": pipeline, "data/raw/t.csv": "a\n1\n2\n"})
+    root = _project(tmp_path, home, {"pipeline.py": pipeline, "data/raw/t.csv": "a\n1\n2\n"})
 
-    proc = _pivot(root, "list")
+    proc = helpers.run_pivot(root, home, "list")
     out = proc.stdout + proc.stderr
 
     assert proc.returncode == 1, out
@@ -2756,6 +2897,7 @@ def test_list_refuses_a_fractional_resource_request(tmp_path: pathlib.Path) -> N
 
 def test_repro_reruns_for_distinct_equal_union_params(tmp_path: pathlib.Path) -> None:
     """A bool override must not reuse an int run just because Python equates their values."""
+    home = tmp_path / "home"
     pipeline = """\
 from pivot import Pipeline, StageParams, stage
 
@@ -2772,12 +2914,12 @@ def show(params: Params) -> str:
 with Pipeline("p") as pipeline:
     show(params=Params())
 """
-    root = _project(tmp_path, {"pipeline.py": pipeline})
-    _ok(_pivot(root, "repro"))
+    root = _project(tmp_path, home, {"pipeline.py": pipeline})
+    _ok(helpers.run_pivot(root, home, "repro"))
     (root / "params.yaml").write_text("p/show:\n  value: true\n")
 
-    explanation = _ok(_pivot(root, "status", "--explain"))
-    repro = _ok(_pivot(root, "repro"))
+    explanation = _ok(helpers.run_pivot(root, home, "status", "--explain"))
+    repro = _ok(helpers.run_pivot(root, home, "repro"))
 
     assert "Param Changes:" in explanation, explanation
     assert "value" in explanation, explanation
@@ -2789,6 +2931,7 @@ def test_cached_run_uses_lock_committed_by_concurrent_incremental_run(
     tmp_path: pathlib.Path,
 ) -> None:
     """A queued restore must use the lock written by the run that held the artifact lock."""
+    home = tmp_path / "home"
     gate = tmp_path / "entered"
     pipeline = f"""\
 import pathlib
@@ -2812,14 +2955,14 @@ def grow(previous: str, params: Params) -> Annotated[str, incremental]:
 with Pipeline("p") as pipeline:
     grow(pipeline.previous(), params=Params())
 """
-    root = _project(tmp_path, {"pipeline.py": pipeline})
-    _ok(_pivot(root, "repro"))
+    root = _project(tmp_path, home, {"pipeline.py": pipeline})
+    _ok(helpers.run_pivot(root, home, "repro"))
     gate.unlink()
 
     first = subprocess.Popen(
-        [_PIVOT, "repro", "--json", "--force"],
+        [helpers.PIVOT, "repro", "--json", "--force"],
         cwd=root,
-        env=_env(),
+        env=helpers.cli_env(home),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -2831,9 +2974,9 @@ with Pipeline("p") as pipeline:
             time.sleep(0.01)
 
         second = subprocess.Popen(
-            [_PIVOT, "repro", "--json"],
+            [helpers.PIVOT, "repro", "--json"],
             cwd=root,
-            env=_env(),
+            env=helpers.cli_env(home),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -2852,6 +2995,7 @@ with Pipeline("p") as pipeline:
 
 def test_status_explain_displays_falsy_new_param_values(tmp_path: pathlib.Path) -> None:
     """A changed parameter value of zero is displayed instead of an unavailable marker."""
+    home = tmp_path / "home"
     pipeline = """\
 from pivot import Pipeline, StageParams, stage
 
@@ -2868,11 +3012,11 @@ def scale(params: Params) -> str:
 with Pipeline("p") as pipeline:
     scale(params=Params())
 """
-    root = _project(tmp_path, {"pipeline.py": pipeline})
-    _ok(_pivot(root, "repro"))
+    root = _project(tmp_path, home, {"pipeline.py": pipeline})
+    _ok(helpers.run_pivot(root, home, "repro"))
     (root / "params.yaml").write_text("p/scale:\n  factor: 0\n")
 
-    explanation = _ok(_pivot(root, "status", "--explain"))
+    explanation = _ok(helpers.run_pivot(root, home, "status", "--explain"))
 
     assert "Old: 10" in explanation, explanation
     assert "New: 0" in explanation, explanation
@@ -2880,10 +3024,11 @@ with Pipeline("p") as pipeline:
 
 def test_doctor_reports_invalid_remote_with_one_actionable_line(tmp_path: pathlib.Path) -> None:
     """An invalid remote is a concise doctor diagnostic rather than a Pydantic traceback."""
-    root = _project(tmp_path, {})
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {})
     (root / ".pivot/config.yaml").write_text("remotes:\n  broken: not-a-remote\n")
 
-    result = _pivot(root, "doctor", "--remote")
+    result = helpers.run_pivot(root, home, "doctor", "--remote")
     output = result.stdout + result.stderr
 
     assert result.returncode == 1, output
@@ -2896,12 +3041,13 @@ def test_doctor_reports_invalid_remote_with_one_actionable_line(tmp_path: pathli
 
 def test_doctor_identifies_invalid_remote_after_valid_remote(tmp_path: pathlib.Path) -> None:
     """Doctor names the invalid remote rather than the mapping's first entry."""
-    root = _project(tmp_path, {})
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {})
     (root / ".pivot/config.yaml").write_text(
         "remotes:\n  good: s3://valid-bucket/prefix\n  broken: not-a-remote\n"
     )
 
-    result = _pivot(root, "doctor", "--remote")
+    result = helpers.run_pivot(root, home, "doctor", "--remote")
     output = result.stdout + result.stderr
 
     assert result.returncode == 1, output
@@ -2914,10 +3060,11 @@ def test_doctor_identifies_invalid_remote_after_valid_remote(tmp_path: pathlib.P
 
 def test_doctor_reports_remote_name_validation_rule(tmp_path: pathlib.Path) -> None:
     """Doctor preserves the remote-name rule for an invalid remote name."""
-    root = _project(tmp_path, {})
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {})
     (root / ".pivot/config.yaml").write_text("remotes:\n  'bad name': s3://valid-bucket/prefix\n")
 
-    result = _pivot(root, "doctor", "--remote")
+    result = helpers.run_pivot(root, home, "doctor", "--remote")
     output = result.stdout + result.stderr
 
     assert result.returncode == 1, output
@@ -2944,11 +3091,14 @@ with Pipeline("d") as pipeline:
 """
 
 
-def _directory_input_project(tmp_path: pathlib.Path, *, pivotignore: bool) -> pathlib.Path:
+def _directory_input_project(
+    tmp_path: pathlib.Path, home: pathlib.Path, *, pivotignore: bool
+) -> pathlib.Path:
     """A stage listing every file of ``data/raw/tree``; ``pivotignore`` keeps the starter
     ``.pivotignore`` `pivot init` writes (it names ``__pycache__/`` and ``build/``)."""
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _DIRECTORY_INPUT_PIPELINE,
             "data/raw/tree/keep.txt": "keep",
@@ -2958,7 +3108,7 @@ def _directory_input_project(tmp_path: pathlib.Path, *, pivotignore: bool) -> pa
     )
     if not pivotignore:
         (root / ".pivotignore").unlink()
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     output = root / "data" / "d" / "listing.txt"
     assert output.read_text() == "__pycache__/x.pyc=v1;build/y=v1;keep.txt=keep"
     return root
@@ -2976,10 +3126,11 @@ def test_editing_a_file_that_counts_in_a_directory_input_reruns_consumer(
     tmp_path: pathlib.Path, relpath: str, pivotignore: bool
 ) -> None:
     """A directory input's hash covers every file .pivotignore does not name, whatever its name."""
-    root = _directory_input_project(tmp_path, pivotignore=pivotignore)
+    home = tmp_path / "home"
+    root = _directory_input_project(tmp_path, home, pivotignore=pivotignore)
 
     (root / "data" / "raw" / "tree" / relpath).write_text("v2")
-    out = _ok(_pivot(root, "repro"))
+    out = _ok(helpers.run_pivot(root, home, "repro"))
 
     assert f"{relpath}=v2" in (root / "data" / "d" / "listing.txt").read_text(), out
 
@@ -2989,10 +3140,11 @@ def test_editing_a_file_pivotignore_names_in_a_directory_input_reruns_nothing(
     tmp_path: pathlib.Path, relpath: str
 ) -> None:
     """A directory input's hash leaves out what .pivotignore names, so editing it runs nothing."""
-    root = _directory_input_project(tmp_path, pivotignore=True)
+    home = tmp_path / "home"
+    root = _directory_input_project(tmp_path, home, pivotignore=True)
 
     (root / "data" / "raw" / "tree" / relpath).write_text("v2")
-    out = _ok(_pivot(root, "repro"))
+    out = _ok(helpers.run_pivot(root, home, "repro"))
 
     assert "0 ran, 1 cached" in out, out
     assert (root / "data" / "d" / "listing.txt").read_text() == (
@@ -3031,17 +3183,18 @@ def _tree_contents(root: pathlib.Path) -> dict[str, str]:
 
 def test_directory_output_keeps_every_file_through_checkout(tmp_path: pathlib.Path) -> None:
     """A directory output is cached and restored whole, whatever its files are named."""
-    root = _project(tmp_path, {"pipeline.py": _DIRECTORY_OUTPUT_PIPELINE})
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _DIRECTORY_OUTPUT_PIPELINE})
     bundle = root / "data" / "o" / "bundle.dat"
     expected = {name: name for name in ("keep.txt", "__pycache__/x.pyc", "build/y")}
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     assert _tree_contents(bundle) == expected
 
     if bundle.is_symlink():
         bundle.unlink()
     else:
         shutil.rmtree(bundle)
-    out = _ok(_pivot(root, "checkout"))
+    out = _ok(helpers.run_pivot(root, home, "checkout"))
 
     assert _tree_contents(bundle) == expected, out
 
@@ -3060,13 +3213,13 @@ def _helper_cache_stale_bytecode(path: pathlib.Path, old: str, new: str) -> None
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
 
-def _helper_env_with_path(*entries: pathlib.Path) -> dict[str, str]:
-    env = _env()
-    env.pop("PYTHONDONTWRITEBYTECODE", None)
-    env["PYTHONPATH"] = os.pathsep.join(
-        filter(None, [*(str(entry) for entry in entries), env.get("PYTHONPATH")])
-    )
-    return env
+def _helper_env_with_path(*entries: pathlib.Path) -> dict[str, str | None]:
+    return {
+        "PYTHONDONTWRITEBYTECODE": None,
+        "PYTHONPATH": os.pathsep.join(
+            filter(None, [*(str(entry) for entry in entries), os.environ.get("PYTHONPATH")])
+        ),
+    }
 
 
 _BY_NAME_PIPELINE = """\
@@ -3095,6 +3248,7 @@ def test_worker_runs_the_edited_code_of_a_module_it_imports_by_name(
     bytecode cached for the previous version: when ``__pycache__`` is read-only so the bytecode
     cannot be replaced, and when pivot runs under ``--check-hash-based-pycs never``, which the
     workers do not inherit."""
+    home = tmp_path / "home"
     root = tmp_path / "project"
     root.mkdir()
     if layout == "outside-root":
@@ -3107,24 +3261,16 @@ def test_worker_runs_the_edited_code_of_a_module_it_imports_by_name(
         import_helper = "from edited_pkg import helper"
         helper.parent.mkdir(parents=True)
         (helper.parent / "__init__.py").write_text("")
-    _project(root, {"pipeline.py": _BY_NAME_PIPELINE.format(import_helper=import_helper)})
+    _project(root, home, {"pipeline.py": _BY_NAME_PIPELINE.format(import_helper=import_helper)})
     _helper_cache_stale_bytecode(helper, 'VALUE = "alpha"\n', 'VALUE = "bravo"\n')
     pycache = helper.parent / "__pycache__"
-    command = [_PIVOT, "repro"]
+    command = [helpers.PIVOT, "repro"]
     if bytecode == "never-checked":
         command = [sys.executable, "--check-hash-based-pycs", "never", *command]
     else:
         pycache.chmod(0o555)
     try:
-        proc = subprocess.run(
-            command,
-            cwd=root,
-            env=_helper_env_with_path(import_root),
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
+        proc = helpers.run_cli(root, home, *command, extra_env=_helper_env_with_path(import_root))
     finally:
         pycache.chmod(0o755)
     out = _ok(proc)
@@ -3186,15 +3332,16 @@ def test_worker_runs_the_edited_code_of_a_module_a_stage_body_imports(
     (the stage warns that its fingerprint does not cover it) and caches bytecode for it checked by
     content, so an edit that keeps the file's size, made in the second the previous version was
     written and cached, is run when the stage next runs."""
+    home = tmp_path / "home"
     root = tmp_path / "project"
     root.mkdir()
-    _project(root, {"pipeline.py": pipeline, "data/raw/in.txt": "x"})
+    _project(root, home, {"pipeline.py": pipeline, "data/raw/in.txt": "x"})
     for rel, text in files.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text(text)
     env = _helper_env_with_path(*(tmp_path / entry for entry in pythonpath))
     output = root / "data" / "w" / "build.txt"
-    first = _ok(_pivot(root, "repro", env=env))
+    first = _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
     assert output.read_text() == "x-alpha"
     assert "its fingerprint does not cover" in " ".join(first.split()), first
     before = (tmp_path / helper).stat()
@@ -3202,7 +3349,7 @@ def test_worker_runs_the_edited_code_of_a_module_a_stage_body_imports(
     os.utime(tmp_path / helper, ns=(before.st_atime_ns, before.st_mtime_ns))
     (root / "data" / "raw" / "in.txt").write_text("y")
 
-    out = _ok(_pivot(root, "repro", env=env))
+    out = _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
 
     assert output.read_text() == "y-bravo", out
 
@@ -3232,6 +3379,7 @@ def test_static_body_import_of_a_user_module_discovery_did_not_load_is_refused(
 ) -> None:
     """The same modules imported by a static statement in the stage body are user code that
     discovery never loaded, so the stage is refused at definition and names the module."""
+    home = tmp_path / "home"
     root = tmp_path / "project"
     root.mkdir()
     pipeline = (
@@ -3241,13 +3389,13 @@ def test_static_body_import_of_a_user_module_discovery_did_not_load_is_refused(
         f"    return raw.strip() + '-' + {module}.VALUE\n\n\n"
         'with Pipeline("w") as pipeline:\n    build(pipeline.input("in.txt"))\n'
     )
-    _project(root, {"pipeline.py": pipeline, "data/raw/in.txt": "x"})
+    _project(root, home, {"pipeline.py": pipeline, "data/raw/in.txt": "x"})
     for rel, text in files.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text(text)
     env = _helper_env_with_path(*(tmp_path / entry for entry in pythonpath))
 
-    proc = _pivot(root, "repro", env=env)
+    proc = helpers.run_pivot(root, home, "repro", extra_env=env)
 
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0, out
@@ -3275,9 +3423,10 @@ def test_repro_runs_a_stage_whose_edit_keeps_the_files_mtime_size_and_inode(
     """An edit can keep a file's mtime to the nanosecond, its size and its inode (two writes
     inside one kernel timestamp tick, or a tool that restores the mtime). Pivot's caches of
     function hashes and stage manifests check the file's content, so the edited stage runs."""
-    root = _project(tmp_path, {"pipeline.py": _STAGE_BODY_PIPELINE})
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _STAGE_BODY_PIPELINE})
     output = root / "data" / "w" / "build.txt"
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     assert output.read_text() == "alpha"
     pipeline_py = root / "pipeline.py"
     before = pipeline_py.stat()
@@ -3290,7 +3439,7 @@ def test_repro_runs_a_stage_whose_edit_keeps_the_files_mtime_size_and_inode(
         before.st_ino,
     )
 
-    out = _ok(_pivot(root, "repro"))
+    out = _ok(helpers.run_pivot(root, home, "repro"))
 
     assert output.read_text() == "bravo", out
 
@@ -3320,16 +3469,19 @@ with Pipeline("s") as pipeline:
 
 def test_one_file_consumer_reruns_only_when_its_own_file_changes(tmp_path: pathlib.Path) -> None:
     """A stage that reads one file of a directory output skips when only a sibling changes."""
-    root = _project(tmp_path, {"pipeline.py": _ONE_FILE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n3\n"})
+    home = tmp_path / "home"
+    root = _project(
+        tmp_path, home, {"pipeline.py": _ONE_FILE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n3\n"}
+    )
     raw = root / "data" / "raw" / "t.csv"
     counted = root / "data" / "s" / "count.yaml"
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     assert yaml.safe_load(counted.read_text()) == {"rows": 2, "total": 3}
 
     raw.write_text("a\n1\n2\n9\n")
-    sibling_changed = _ok(_pivot(root, "repro"))
+    sibling_changed = _ok(helpers.run_pivot(root, home, "repro"))
     raw.write_text("a\n5\n2\n9\n")
-    own_changed = _ok(_pivot(root, "repro"))
+    own_changed = _ok(helpers.run_pivot(root, home, "repro"))
 
     assert "1 ran, 1 cached" in sibling_changed, sibling_changed
     assert "2 ran, 0 cached" in own_changed, own_changed
@@ -3340,17 +3492,20 @@ def test_status_takes_a_one_file_dependency_from_the_producers_lock_when_it_is_d
     tmp_path: pathlib.Path,
 ) -> None:
     """With the directory deleted, status reads the file's hash from the producer's lock."""
-    root = _project(tmp_path, {"pipeline.py": _ONE_FILE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n3\n"})
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(
+        tmp_path, home, {"pipeline.py": _ONE_FILE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n3\n"}
+    )
+    _ok(helpers.run_pivot(root, home, "repro"))
     shutil.rmtree(root / "data" / "s" / "split")
 
-    status = _ok(_pivot(root, "status"))
-    restored = _ok(_pivot(root, "repro"))
+    status = _ok(helpers.run_pivot(root, home, "status"))
+    restored = _ok(helpers.run_pivot(root, home, "repro"))
 
     assert "2 cached, 0 stale" in status, status
     assert "0 ran, 2 cached" in restored, restored
     assert (root / "data" / "s" / "split" / "train.jsonl").is_file()
-    assert "Verification passed" in _ok(_pivot(root, "verify"))
+    assert "Verification passed" in _ok(helpers.run_pivot(root, home, "verify"))
 
 
 _RENAMED_FILE_PIPELINE = """\
@@ -3398,13 +3553,14 @@ def test_refused_directory_key_on_a_rerun_keeps_the_last_good_output(
     tmp_path: pathlib.Path,
 ) -> None:
     """A refused key fails the stage in one line and changes no output, cache file or lock."""
-    root = _project(tmp_path, {"pipeline.py": _RENAMED_FILE_PIPELINE})
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _RENAMED_FILE_PIPELINE})
+    _ok(helpers.run_pivot(root, home, "repro"))
     (root / "params.yaml").write_text("r/split:\n  name: ../b.yaml\n")
     before = _helper_snapshot(root)
-    status_before = _ok(_pivot(root, "status"))
+    status_before = _ok(helpers.run_pivot(root, home, "status"))
 
-    refused = _pivot(root, "repro")
+    refused = helpers.run_pivot(root, home, "repro")
 
     out = refused.stdout + refused.stderr
     assert refused.returncode != 0, out
@@ -3412,7 +3568,7 @@ def test_refused_directory_key_on_a_rerun_keeps_the_last_good_output(
     assert "Traceback" not in out, out
     assert _helper_snapshot(root) == before
     assert (root / "data" / "r" / "split" / "a.yaml").is_file()
-    assert _ok(_pivot(root, "status")) == status_before
+    assert _ok(helpers.run_pivot(root, home, "status")) == status_before
 
 
 _BUNDLE_PIPELINE = """\
@@ -3469,19 +3625,20 @@ def test_failed_output_writer_on_a_rerun_keeps_the_last_good_outputs(
     """A writer that fails on a rerun fails the stage and changes no output (text, JSON, metric
     and path outputs alike), cache file or lock, and leaves nothing staged beside the outputs. A
     valid rerun then replaces every output and the lock."""
+    home = tmp_path / "home"
     root = tmp_path / "project"
     root.mkdir()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
-    env = _env(TMPDIR=str(scratch))
-    _project(root, {"pipeline.py": _BUNDLE_PIPELINE})
-    _ok(_pivot(root, "repro", env=env))
+    env = {"TMPDIR": str(scratch)}
+    _project(root, home, {"pipeline.py": _BUNDLE_PIPELINE})
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
     lock_path = root / ".pivot" / "stages" / "demo" / "bundle.lock"
     lock_before = lock_path.read_bytes()
     before = _helper_snapshot(root)
     (root / "params.yaml").write_text(f"demo/bundle:\n  version: after\n  broken: {broken}\n")
 
-    failed = _pivot(root, "repro", env=env)
+    failed = helpers.run_pivot(root, home, "repro", extra_env=env)
 
     out = failed.stdout + failed.stderr
     assert failed.returncode == 1, out
@@ -3491,7 +3648,7 @@ def test_failed_output_writer_on_a_rerun_keeps_the_last_good_outputs(
     assert [path for path in root.rglob("*") if "pivot-staged" in path.name] == []
 
     (root / "params.yaml").write_text("demo/bundle:\n  version: after\n")
-    _ok(_pivot(root, "repro", env=env))
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
 
     outputs = root / "data" / "demo" / "bundle"
     assert (outputs / "first.txt").read_text() == "after"
@@ -3521,14 +3678,15 @@ with Pipeline("n") as pipeline:
 
 def test_checkout_counts_the_files_it_restores(tmp_path: pathlib.Path) -> None:
     """A directory output counts one per file it holds, as a tracked file counts one."""
-    root = _project(tmp_path, {"pipeline.py": _THREE_FILES_PIPELINE, "notes.txt": "n"})
-    _ok(_pivot(root, "repro"))
-    _ok(_pivot(root, "track", "notes.txt"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _THREE_FILES_PIPELINE, "notes.txt": "n"})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    _ok(helpers.run_pivot(root, home, "track", "notes.txt"))
     shutil.rmtree(root / "data" / "n" / "split")
     (root / "notes.txt").unlink()
 
-    restored = _ok(_pivot(root, "checkout"))
-    skipped = _ok(_pivot(root, "checkout"))
+    restored = _ok(helpers.run_pivot(root, home, "checkout"))
+    skipped = _ok(helpers.run_pivot(root, home, "checkout"))
 
     assert "Restored 4 file(s)" in restored, restored
     assert "Skipped 4 file(s) (already exist)" in skipped, skipped
@@ -3543,14 +3701,15 @@ def _helper_drop_cached_file(root: pathlib.Path, stage: str, relpath: str) -> No
 
 def test_checkout_counts_the_files_of_a_missing_directory_output(tmp_path: pathlib.Path) -> None:
     """Missing, like restored and skipped, counts files: a three-file directory is three."""
-    root = _project(tmp_path, {"pipeline.py": _THREE_FILES_PIPELINE, "notes.txt": "n"})
-    _ok(_pivot(root, "repro"))
-    _ok(_pivot(root, "track", "notes.txt"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _THREE_FILES_PIPELINE, "notes.txt": "n"})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    _ok(helpers.run_pivot(root, home, "track", "notes.txt"))
     shutil.rmtree(root / "data" / "n" / "split")
     for relpath in ("a.txt", "b.txt", "sub/c.txt"):
         _helper_drop_cached_file(root, "n/split", relpath)
 
-    proc = _pivot(root, "checkout")
+    proc = helpers.run_pivot(root, home, "checkout")
 
     out = proc.stdout + proc.stderr
     assert proc.returncode == 1, out
@@ -3562,12 +3721,13 @@ def test_checkout_only_missing_counts_present_files_when_a_blob_is_gone(
     tmp_path: pathlib.Path,
 ) -> None:
     """An in-place restore that cannot get one file's blob still counts the files on disk."""
-    root = _project(tmp_path, {"pipeline.py": _THREE_FILES_PIPELINE})
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": _THREE_FILES_PIPELINE})
+    _ok(helpers.run_pivot(root, home, "repro"))
     (root / "data" / "n" / "split" / "a.txt").unlink()
     _helper_drop_cached_file(root, "n/split", "a.txt")
 
-    proc = _pivot(root, "checkout", "--only-missing")
+    proc = helpers.run_pivot(root, home, "checkout", "--only-missing")
 
     out = proc.stdout + proc.stderr
     assert proc.returncode == 1, out
@@ -3619,15 +3779,17 @@ def test_switching_directory_through_a_type_alias_reruns_the_producer(
     tmp_path: pathlib.Path, before: str, after: str, placed: str, kind: str
 ) -> None:
     """The stage's source is unchanged, but its output moves and changes kind."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {"pipeline.py": _ALIAS_PIPELINE, "shapes.py": before, "data/raw/seed.txt": "x\n"},
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     (root / "shapes.py").write_text(after)
 
-    status = _ok(_pivot(root, "status"))
-    rerun = _ok(_pivot(root, "repro"))
+    status = _ok(helpers.run_pivot(root, home, "status"))
+    rerun = _ok(helpers.run_pivot(root, home, "repro"))
 
     assert "0 stale" not in status, status
     assert "2 ran" in rerun, rerun
@@ -3635,27 +3797,29 @@ def test_switching_directory_through_a_type_alias_reruns_the_producer(
     assert output.is_dir() if kind == "dir" else output.is_file(), sorted(
         str(p.relative_to(root)) for p in (root / "data" / "t").rglob("*")
     )
-    _ok(_pivot(root, "verify"))
+    _ok(helpers.run_pivot(root, home, "verify"))
 
 
 def test_verify_fails_when_a_file_sits_at_a_directory_outputs_path(
     tmp_path: pathlib.Path,
 ) -> None:
     """`pivot commit` records whatever is at the path; verify checks the kind matches the stage."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _ALIAS_PIPELINE,
             "shapes.py": _DIRECTORY_SHAPE,
             "data/raw/seed.txt": "x\n",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     shutil.rmtree(root / "data" / "t" / "make")
     (root / "data" / "t" / "make").write_text("v: 1\n")
-    _ok(_pivot(root, "commit", "t/make"))
+    _ok(helpers.run_pivot(root, home, "commit", "t/make"))
 
-    verify = _pivot(root, "verify", "t/make")
+    verify = helpers.run_pivot(root, home, "verify", "t/make")
 
     out = verify.stdout + verify.stderr
     assert verify.returncode == 1, out
@@ -3692,18 +3856,13 @@ def test_membership_test_on_a_directory_handle_fails_the_load_at_once(
     tmp_path: pathlib.Path,
 ) -> None:
     """`in` on a handle must fail pipeline.py's load, not spin: every command loads it first."""
-    root = _project(tmp_path, {"pipeline.py": _MEMBERSHIP_PIPELINE, "data/raw/t.csv": "a\n1\n"})
+    home = tmp_path / "home"
+    root = _project(
+        tmp_path, home, {"pipeline.py": _MEMBERSHIP_PIPELINE, "data/raw/t.csv": "a\n1\n"}
+    )
 
     try:
-        proc = subprocess.run(
-            [_PIVOT, "list"],
-            cwd=root,
-            env=_env(),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        proc = helpers.run_pivot(root, home, "list", timeout=30)
     except subprocess.TimeoutExpired:
         pytest.fail("pivot list was still loading pipeline.py after 30 s")
 
@@ -3746,21 +3905,23 @@ with Pipeline("d") as pipeline:
 def test_diff_on_a_directory_output_compares_each_of_its_files(tmp_path: pathlib.Path) -> None:
     """A directory output diffs file by file: a changed, a new and a removed file, by stage
     name or by path, and an unchanged file is not listed."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\nkeep,5\n",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     (root / "data" / "raw" / "rows.csv").write_text("part,v\ntrain,1\ntrain,3\nval,4\nkeep,5\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
-    by_stage = _ok(_pivot(root, "diff", "--no-tui", "d/split"))
-    by_path = _ok(_pivot(root, "diff", "--no-tui", "data/d/split"))
-    path_output = _ok(_pivot(root, "diff", "--no-tui", "d/bundle"))
+    by_stage = _ok(helpers.run_pivot(root, home, "diff", "--no-tui", "d/split"))
+    by_path = _ok(helpers.run_pivot(root, home, "diff", "--no-tui", "data/d/split"))
+    path_output = _ok(helpers.run_pivot(root, home, "diff", "--no-tui", "d/bundle"))
 
     assert "data/d/split/train.csv:\n  Rows: 1 -> 2 (+1)" in by_stage, by_stage
     assert "data/d/split/val.csv:\n  Rows: 1 (added)" in by_stage, by_stage
@@ -3773,19 +3934,21 @@ def test_diff_on_a_directory_output_compares_each_of_its_files(tmp_path: pathlib
 def test_diff_json_names_each_entry_change_type(tmp_path: pathlib.Path) -> None:
     """Every `--json` entry carries `change_type`, one of `added`, `removed` and `modified`,
     beside its row counts, and no cache-miss warning is logged."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\nkeep,5\n",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     (root / "data" / "raw" / "rows.csv").write_text("part,v\ntrain,1\ntrain,3\nval,4\nkeep,5\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
-    result = _pivot(root, "diff", "--json", "d/split")
+    result = helpers.run_pivot(root, home, "diff", "--json", "d/split")
 
     assert result.returncode == 0, result.stdout + result.stderr
     kinds = {
@@ -3800,12 +3963,12 @@ def test_diff_json_names_each_entry_change_type(tmp_path: pathlib.Path) -> None:
     assert "local cache" not in result.stderr, result.stderr
 
 
-def _fresh_clone(tmp_path: pathlib.Path, pipeline_py: str) -> pathlib.Path:
+def _fresh_clone(tmp_path: pathlib.Path, home: pathlib.Path, pipeline_py: str) -> pathlib.Path:
     """A project committed with its outputs, then cloned: the clone has no `.pivot/cache`."""
     source = tmp_path / "source"
     source.mkdir()
-    _project(source, {"pipeline.py": pipeline_py, "data/raw/rows.csv": "v\n1\n2\n"})
-    _ok(_pivot(source, "repro"))
+    _project(source, home, {"pipeline.py": pipeline_py, "data/raw/rows.csv": "v\n1\n2\n"})
+    _ok(helpers.run_pivot(source, home, "repro"))
     _commit(source, "first run")
     clone = tmp_path / "clone"
     subprocess.run(["git", "clone", "-q", str(source), str(clone)], check=True)
@@ -3845,32 +4008,33 @@ def test_diff_in_a_fresh_clone_reports_a_head_side_missing_from_the_cache(
     """A clone that never pulled has no cache object for git HEAD's side. Each such entry is
     listed at its path with its change type and unknown HEAD counts, stderr names it once with
     the fix, and every other entry is compared, in `--json`, `--no-tui` and the TUI."""
-    clone = _fresh_clone(tmp_path, _MAKE_DIRECTORY_PIPELINE if moved else _MAKE_FILE_PIPELINE)
+    home = tmp_path / "home"
+    clone = _fresh_clone(tmp_path, home, _MAKE_DIRECTORY_PIPELINE if moved else _MAKE_FILE_PIPELINE)
     if moved:
         (clone / "pipeline.py").write_text(_MAKE_FILE_PIPELINE)
     (clone / "data" / "raw" / "rows.csv").write_text("v\n1\n2\n3\n")
     tui_capture = _write_tui_capture_module(clone)
-    _ok(_pivot(clone, "repro"))
+    _ok(helpers.run_pivot(clone, home, "repro"))
     (missing,) = [path for path, (kind, _, _) in expected.items() if kind != "added"]
     line = (
         f"{missing}: its git HEAD content is not in the local cache; run pivot fetch to compare it"
     )
 
     for target in ("d/make", "."):
-        result = _pivot(clone, "diff", "--json", target)
+        result = helpers.run_pivot(clone, home, "diff", "--json", target)
         assert result.returncode == 0, (target, result.stdout + result.stderr)
         entries = json.loads(result.stdout)
         kinds = {e["path"]: (e["change_type"], e["old_rows"], e["new_rows"]) for e in entries}
         assert kinds == expected, (target, kinds)
         assert result.stderr.count(line) == 1, (target, result.stderr)
 
-    text_result = _pivot(clone, "diff", "--no-tui", "d/make")
+    text_result = helpers.run_pivot(clone, home, "diff", "--no-tui", "d/make")
     assert text_result.returncode == 0, text_result.stdout + text_result.stderr
     for block in text:
         assert block in text_result.stdout, text_result.stdout
     assert text_result.stderr.count(line) == 1, text_result.stderr
 
-    tui_result = _pivot(clone, "diff", "d/make")
+    tui_result = helpers.run_pivot(clone, home, "diff", "d/make")
     assert tui_result.returncode == 0, tui_result.stdout + tui_result.stderr
     tui_kinds = {
         e["path"]: (e["change_type"], e["old_rows"], e["new_rows"])
@@ -3942,12 +4106,13 @@ def test_diff_names_a_fix_that_compares_the_entry_without_touching_the_workspace
     """In a fresh clone whose cache lacks git HEAD's objects, the warning names a command.
     Running it makes the same diff compare the entry with git HEAD's counts known, and leaves
     the workspace side as it was: a deleted output stays deleted, a changed one stays changed."""
-    env = _env(
-        AWS_ENDPOINT_URL=moto_services["s3"],
-        AWS_ACCESS_KEY_ID="x",
-        AWS_SECRET_ACCESS_KEY="x",
-        AWS_DEFAULT_REGION="us-east-1",
-    )
+    home = tmp_path / "home"
+    env = {
+        "AWS_ENDPOINT_URL": moto_services["s3"],
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
     bucket = f"fetch-fix-{uuid.uuid4().hex[:8]}"
     boto3.client(
         "s3",
@@ -3961,12 +4126,13 @@ def test_diff_names_a_fix_that_compares_the_entry_without_touching_the_workspace
     source.mkdir()
     _project(
         source,
+        home,
         {"pipeline.py": _FETCH_FIX_PIPELINE, "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\n"},
     )
-    _ok(_pivot(source, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
-    _ok(_pivot(source, "config", "set", "default_remote", "origin"))
-    _ok(_pivot(source, "repro", env=env))
-    _ok(_pivot(source, "push", env=env))
+    _ok(helpers.run_pivot(source, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(source, home, "config", "set", "default_remote", "origin"))
+    _ok(helpers.run_pivot(source, home, "repro", extra_env=env))
+    _ok(helpers.run_pivot(source, home, "push", extra_env=env))
     _commit(source, "first run")
 
     clone = tmp_path / "clone"
@@ -3974,7 +4140,7 @@ def test_diff_names_a_fix_that_compares_the_entry_without_touching_the_workspace
     assert not (clone / ".pivot" / "cache").exists()
     if change == "modified":
         (clone / "data" / "raw" / "rows.csv").write_text("part,v\ntrain,1\ntest,2\ntrain,3\n")
-        _ok(_pivot(clone, "repro", env=env))
+        _ok(helpers.run_pivot(clone, home, "repro", extra_env=env))
     else:
         (clone / target).unlink()
     workspace_before = (clone / target).read_bytes() if (clone / target).exists() else None
@@ -3988,16 +4154,16 @@ def test_diff_names_a_fix_that_compares_the_entry_without_touching_the_workspace
             for e in json.loads(result.stdout)
         }
 
-    first = _pivot(clone, "diff", "--json", target, env=env)
+    first = helpers.run_pivot(clone, home, "diff", "--json", target, extra_env=env)
     assert _entry(first) == {target: before_fix}, first.stdout
     line = (
         f"{target}: its git HEAD content is not in the local cache; run pivot fetch to compare it"
     )
     assert first.stderr.count(line) == 1, first.stderr
 
-    _ok(_pivot(clone, "fetch", env=env))
+    _ok(helpers.run_pivot(clone, home, "fetch", extra_env=env))
 
-    after = _pivot(clone, "diff", "--json", target, env=env)
+    after = helpers.run_pivot(clone, home, "diff", "--json", target, extra_env=env)
     assert _entry(after) == {target: after_fix}, after.stdout
     assert "local cache" not in after.stderr, after.stderr
     workspace_after = (clone / target).read_bytes() if (clone / target).exists() else None
@@ -4025,14 +4191,16 @@ def test_diff_rejects_listing_path_traversal_before_reading_outside_project(
 ) -> None:
     """`pivot diff` refuses a committed directory listing whose path leaves the project, naming
     the listing file and line, and never reads the file that path names."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\n",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
 
     secret = tmp_path.parent / f"{tmp_path.name}-secret.csv"
@@ -4042,7 +4210,7 @@ def test_diff_rejects_listing_path_traversal_before_reading_outside_project(
         line = f"{'a' * 16} {size} - ../../../../{secret.name}\n"
         _helper_commit_output_listing(root, "d/split", line.encode(), size=size, nfiles=1)
 
-        result = _pivot(root, "diff", "--json", "d/split")
+        result = helpers.run_pivot(root, home, "diff", "--json", "d/split")
     finally:
         secret.unlink()
 
@@ -4055,20 +4223,22 @@ def test_diff_rejects_listing_path_traversal_before_reading_outside_project(
 
 def test_diff_refuses_a_listing_path_with_a_null_byte(tmp_path: pathlib.Path) -> None:
     """`pivot diff` names and refuses a committed listing path containing a null byte."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\n",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
 
     line = f'{"a" * 16} 20 - "nul\\000.csv"\n'
     _helper_commit_output_listing(root, "d/split", line.encode(), size=20, nfiles=1)
 
-    result = _pivot(root, "diff", "--json", "d/split")
+    result = helpers.run_pivot(root, home, "diff", "--json", "d/split")
 
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
@@ -4123,41 +4293,44 @@ with Pipeline("d") as pipeline:
 
 
 def _run_recorded_name_project(
-    tmp_path: pathlib.Path, pipeline_py: str, output: str, name: str
+    tmp_path: pathlib.Path, home: pathlib.Path, pipeline_py: str, output: str, name: str
 ) -> tuple[pathlib.Path, str]:
     """Run a stage whose directory output holds ``plain.csv`` and ``name``, commit, grow the
     input by one row and run again. Returns the root and both runs' output."""
     root = _project(
         tmp_path,
+        home,
         {"pipeline.py": pipeline_py.format(name=name), "data/raw/rows.csv": "v\n1\n2\n"},
     )
-    first = _ok(_pivot(root, "repro"))
+    first = _ok(helpers.run_pivot(root, home, "repro"))
     lock_data = yaml.safe_load((root / ".pivot" / "stages" / "d" / "make.lock").read_text())
     assert lock_data["records"]["outs"][0]["path"] == output
     members = _helper_output_listing(root, "d/make")
     assert sorted(entry["relpath"] for entry in members["files"]) == sorted(["plain.csv", name])
-    status = _ok(_pivot(root, "status"))
+    status = _ok(helpers.run_pivot(root, home, "status"))
     assert "1 stages: 1 cached, 0 stale" in status, status
     _commit(root, "first run")
     (root / "data" / "raw" / "rows.csv").write_text("v\n1\n2\n3\n")
-    second = _ok(_pivot(root, "repro"))
+    second = _ok(helpers.run_pivot(root, home, "repro"))
     return root, first + second
 
 
-def _assert_recorded_name_is_read(root: pathlib.Path, output: str, name: str) -> None:
+def _assert_recorded_name_is_read(
+    root: pathlib.Path, home: pathlib.Path, output: str, name: str
+) -> None:
     """status, verify, diff --json, params diff and checkout all read the recorded name."""
-    status = _ok(_pivot(root, "status"))
+    status = _ok(helpers.run_pivot(root, home, "status"))
     assert "1 stages: 1 cached, 0 stale" in status, status
-    assert "Verification passed" in _ok(_pivot(root, "verify"))
+    assert "Verification passed" in _ok(helpers.run_pivot(root, home, "verify"))
     changed = {"plain.csv", name} if name.endswith(".csv") else {"plain.csv"}
     assert {
         (entry["path"], entry["change_type"], entry["old_rows"], entry["new_rows"])
-        for entry in _json_diff(root, "d/make")
+        for entry in _json_diff(root, home, "d/make")
     } == {(f"{output}/{member}", "modified", 2, 3) for member in changed}
-    params = _pivot(root, "params", "diff")
+    params = helpers.run_pivot(root, home, "params", "diff")
     assert params.returncode == 0, params.stdout + params.stderr
     shutil.rmtree(root / output)
-    assert "Restored 2 file(s)" in _ok(_pivot(root, "checkout"))
+    assert "Restored 2 file(s)" in _ok(helpers.run_pivot(root, home, "checkout"))
     assert sorted(path.name for path in (root / output).iterdir()) == sorted(["plain.csv", name])
 
 
@@ -4207,10 +4380,11 @@ def test_a_member_name_with_a_space_or_format_character_is_recorded_and_read(
 ) -> None:
     """A name with a no-break, narrow or ideographic space or a zero-width joiner, as in a
     macOS screenshot, is recorded without a warning, and every command reads the lock."""
-    root, runs = _run_recorded_name_project(tmp_path, pipeline_py, output, name)
+    home = tmp_path / "home"
+    root, runs = _run_recorded_name_project(tmp_path, home, pipeline_py, output, name)
 
     assert "WARNING" not in runs, runs
-    _assert_recorded_name_is_read(root, output, name)
+    _assert_recorded_name_is_read(root, home, output, name)
 
 
 def test_a_member_name_with_a_control_character_is_recorded_with_a_warning(
@@ -4218,9 +4392,10 @@ def test_a_member_name_with_a_control_character_is_recorded_with_a_warning(
 ) -> None:
     """A TAB in a member name is recorded and read back, as on 0.5.2; each run that records it
     warns once, naming the file, that a later release will refuse it."""
+    home = tmp_path / "home"
     name = "a\tb.csv"
     root, runs = _run_recorded_name_project(
-        tmp_path, _RECORDED_NAME_DIRECTORY_PIPELINE, "data/d/make", name
+        tmp_path, home, _RECORDED_NAME_DIRECTORY_PIPELINE, "data/d/make", name
     )
 
     warning = (
@@ -4228,7 +4403,7 @@ def test_a_member_name_with_a_control_character_is_recorded_with_a_warning(
         + "a later release will refuse such names, so rename it"
     )
     assert " ".join(runs.split()).count(warning) == 2, runs
-    _assert_recorded_name_is_read(root, "data/d/make", name)
+    _assert_recorded_name_is_read(root, home, "data/d/make", name)
 
 
 def test_a_member_name_with_a_backslash_fails_the_stage_and_records_nothing(
@@ -4236,8 +4411,10 @@ def test_a_member_name_with_a_backslash_fails_the_stage_and_records_nothing(
 ) -> None:
     """A lock never records a name its read refuses: a backslash fails the run and `pivot
     commit`, naming the file, and writes no lock or listing."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _RECORDED_NAME_PATH_PIPELINE.format(name="b\\s.csv"),
             "data/raw/rows.csv": "v\n1\n2\n",
@@ -4250,14 +4427,14 @@ def test_a_member_name_with_a_backslash_fails_the_stage_and_records_nothing(
         + "rename it"
     )
 
-    run = _pivot(root, "repro")
+    run = helpers.run_pivot(root, home, "repro")
     assert run.returncode == 1, run.stdout + run.stderr
     assert refusal in " ".join((run.stdout + run.stderr).split()), run.stdout + run.stderr
     assert not lock_path.exists()
     assert not listing_path.exists()
 
-    _ok(_pivot(root, "repro", "--no-commit"))
-    commit = _pivot(root, "commit", "d/make")
+    _ok(helpers.run_pivot(root, home, "repro", "--no-commit"))
+    commit = helpers.run_pivot(root, home, "commit", "d/make")
     assert commit.returncode == 1, commit.stdout + commit.stderr
     assert f"{refusal} — skipping" in " ".join(commit.stderr.split()), commit.stderr
     assert not lock_path.exists()
@@ -4280,32 +4457,36 @@ with Pipeline("p") as pipeline:
 """
 
 
-def _configure_external_symlink_cache(root: pathlib.Path, cache_dir: pathlib.Path) -> None:
-    _ok(_pivot(root, "config", "set", "cache.dir", str(cache_dir)))
-    _ok(_pivot(root, "config", "set", "cache.checkout_mode", "symlink"))
+def _configure_external_symlink_cache(
+    root: pathlib.Path, home: pathlib.Path, cache_dir: pathlib.Path
+) -> None:
+    _ok(helpers.run_pivot(root, home, "config", "set", "cache.dir", str(cache_dir)))
+    _ok(helpers.run_pivot(root, home, "config", "set", "cache.checkout_mode", "symlink"))
 
 
 def test_diff_supports_external_cache_symlink_checkout_for_a_single_file_output(
     tmp_path: pathlib.Path,
 ) -> None:
     """`pivot diff` reads a single-file output checked out from an external cache."""
+    home = tmp_path / "home"
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     root = _project(
         project_dir,
+        home,
         {
             "pipeline.py": _EXTERNAL_CACHE_DIFF_PIPELINE,
             "data/raw/numbers.csv": "a\n1\n",
         },
     )
-    _configure_external_symlink_cache(root, tmp_path / "cache")
-    _ok(_pivot(root, "repro"))
+    _configure_external_symlink_cache(root, home, tmp_path / "cache")
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     (root / "data" / "raw" / "numbers.csv").write_text("a\n1\n2\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
-    json_output = _ok(_pivot(root, "diff", "--json", "data/p/double.jsonl"))
-    text_output = _ok(_pivot(root, "diff", "--no-tui", "data/p/double.jsonl"))
+    json_output = _ok(helpers.run_pivot(root, home, "diff", "--json", "data/p/double.jsonl"))
+    text_output = _ok(helpers.run_pivot(root, home, "diff", "--no-tui", "data/p/double.jsonl"))
 
     assert '"path": "data/p/double.jsonl"' in json_output
     assert "Rows: 1 -> 2 (+1)" in text_output
@@ -4315,23 +4496,25 @@ def test_diff_supports_external_cache_symlink_checkout_for_a_directory_output(
     tmp_path: pathlib.Path,
 ) -> None:
     """`pivot diff` reads a directory output checked out from an external cache."""
+    home = tmp_path / "home"
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     root = _project(
         project_dir,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\n",
         },
     )
-    _configure_external_symlink_cache(root, tmp_path / "cache")
-    _ok(_pivot(root, "repro"))
+    _configure_external_symlink_cache(root, home, tmp_path / "cache")
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     (root / "data" / "raw" / "rows.csv").write_text("part,v\ntrain,1\ntrain,2\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
-    json_output = _ok(_pivot(root, "diff", "--json", "d/split"))
-    text_output = _ok(_pivot(root, "diff", "--no-tui", "d/split"))
+    json_output = _ok(helpers.run_pivot(root, home, "diff", "--json", "d/split"))
+    text_output = _ok(helpers.run_pivot(root, home, "diff", "--no-tui", "d/split"))
 
     assert '"path": "data/d/split/train.csv"' in json_output
     assert "Rows: 1 -> 2 (+1)" in text_output
@@ -4398,22 +4581,24 @@ def test_diff_member_map_excludes_descendants_of_a_left_out_directory_symlink(
     tmp_path: pathlib.Path, target: str
 ) -> None:
     """`pivot diff` never reads a recorded file below a left-out directory symlink."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _NESTED_DIFF_PIPELINE,
             "data/raw/rows.csv": "value\n1\n",
         },
     )
     tui_capture = _write_tui_capture_module(root)
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
 
     external = _replace_nested_with_outside_directory(root, tmp_path)
     try:
-        json_output = _ok(_pivot(root, "diff", "--json", target))
-        text_output = _ok(_pivot(root, "diff", "--no-tui", target))
-        tui_output = _ok(_pivot(root, "diff", target))
+        json_output = _ok(helpers.run_pivot(root, home, "diff", "--json", target))
+        text_output = _ok(helpers.run_pivot(root, home, "diff", "--no-tui", target))
+        tui_output = _ok(helpers.run_pivot(root, home, "diff", target))
         tui_results = tui_capture.read_text()
     finally:
         (external / "train.csv").unlink()
@@ -4435,15 +4620,17 @@ def test_diff_member_map_excludes_descendants_of_a_left_out_directory_symlink(
 )
 def test_diff_tui_excludes_an_outside_file_symlink(tmp_path: pathlib.Path, target: str) -> None:
     """The TUI receives no data from a left-out file symlink."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\n",
         },
     )
     tui_capture = _write_tui_capture_module(root)
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
 
     secret = tmp_path.parent / f"{tmp_path.name}-secret.csv"
@@ -4452,7 +4639,7 @@ def test_diff_tui_excludes_an_outside_file_symlink(tmp_path: pathlib.Path, targe
     member.unlink()
     member.symlink_to(secret)
     try:
-        output = _ok(_pivot(root, "diff", target))
+        output = _ok(helpers.run_pivot(root, home, "diff", target))
         tui_results = tui_capture.read_text()
     finally:
         secret.unlink()
@@ -4465,18 +4652,20 @@ def test_diff_tui_excludes_an_outside_file_symlink(tmp_path: pathlib.Path, targe
 
 def test_diff_excludes_a_cache_shaped_symlink_with_wrong_contents(tmp_path: pathlib.Path) -> None:
     """A symlink to a misnamed cache object is left out like record-time hashing leaves it out."""
+    home = tmp_path / "home"
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     root = _project(
         project_dir,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\n",
         },
     )
     cache_dir = tmp_path / "cache"
-    _ok(_pivot(root, "config", "set", "cache.dir", str(cache_dir)))
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "cache.dir", str(cache_dir)))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
 
     member = root / "data" / "d" / "split" / "train.csv"
@@ -4487,14 +4676,16 @@ def test_diff_excludes_a_cache_shaped_symlink_with_wrong_contents(tmp_path: path
     member.unlink()
     member.symlink_to(fake_cache_object)
 
-    output = _ok(_pivot(root, "diff", "--json", "d/split"))
+    output = _ok(helpers.run_pivot(root, home, "diff", "--json", "d/split"))
 
     assert "Directory artifact data/d/split leaves out symlink train.csv" in output
     assert "TOP_SECRET_VALUE" not in output
 
 
-def _row_counts(root: pathlib.Path, target: str) -> dict[str, tuple[object, object]]:
-    result = _pivot(root, "diff", "--json", target)
+def _row_counts(
+    root: pathlib.Path, home: pathlib.Path, target: str
+) -> dict[str, tuple[object, object]]:
+    result = helpers.run_pivot(root, home, "diff", "--json", target)
     assert result.returncode == 0, result.stdout + result.stderr
     return {
         entry["path"]: (entry["old_rows"], entry["new_rows"]) for entry in json.loads(result.stdout)
@@ -4503,21 +4694,23 @@ def _row_counts(root: pathlib.Path, target: str) -> dict[str, tuple[object, obje
 
 def test_diff_compares_a_cache_object_symlink_member(tmp_path: pathlib.Path) -> None:
     """A directory member that is a checkout link to its cache object diffs as that object."""
+    home = tmp_path / "home"
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     root = _project(
         project_dir,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\n",
         },
     )
     cache_dir = tmp_path / "cache"
-    _ok(_pivot(root, "config", "set", "cache.dir", str(cache_dir)))
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "cache.dir", str(cache_dir)))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     (root / "data" / "raw" / "rows.csv").write_text("part,v\ntrain,1\ntrain,2\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
     member = root / "data" / "d" / "split" / "train.csv"
     member_hash, _ = cache.hash_file(member)
@@ -4526,8 +4719,8 @@ def test_diff_compares_a_cache_object_symlink_member(tmp_path: pathlib.Path) -> 
     member.unlink()
     member.symlink_to(cache_object)
 
-    direct = _row_counts(root, "data/d/split/train.csv")
-    whole = _row_counts(root, "d/split")
+    direct = _row_counts(root, home, "data/d/split/train.csv")
+    whole = _row_counts(root, home, "d/split")
 
     assert direct == {"data/d/split/train.csv": (1, 2)}
     assert whole["data/d/split/train.csv"] == (1, 2)
@@ -4549,29 +4742,30 @@ def test_diff_gives_a_member_one_answer_whatever_the_target(
 ) -> None:
     """A directory member diffs the same whether the target names it, its output, or a
     directory above the output, including the project root, in each supported symlinked layout."""
+    home = tmp_path / "home"
     project_dir = tmp_path / "project"
     project_dir.mkdir()
-    root = _project(project_dir, {"pipeline.py": _DIFF_PIPELINE})
+    root = _project(project_dir, home, {"pipeline.py": _DIFF_PIPELINE})
     rows = root / "data" / "raw" / "rows.csv"
     if layout == "data-symlinked-outside":
         external_data = tmp_path / "data"
         external_data.mkdir()
         (root / "data").symlink_to(external_data, target_is_directory=True)
     if layout == "external-cache-symlink-checkout":
-        _configure_external_symlink_cache(root, tmp_path / "cache")
+        _configure_external_symlink_cache(root, home, tmp_path / "cache")
     rows.parent.mkdir(parents=True, exist_ok=True)
     rows.write_text("part,v\ntrain,1\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     rows.write_text("part,v\ntrain,1\ntrain,2\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     if layout == "output-root-symlink":
         _output_root_symlinked_to_an_in_project_copy(root)
     if layout != "data-symlinked-outside":
         assert (root / "data" / "d" / "split").is_symlink()
 
     answers = {
-        target: _row_counts(root, target).get("data/d/split/train.csv")
+        target: _row_counts(root, home, target).get("data/d/split/train.csv")
         for target in (".", "data", "data/d", "data/d/split", "data/d/split/train.csv", "d/split")
     }
 
@@ -4582,15 +4776,17 @@ def test_diff_path_directory_member_never_reads_an_outside_symlink(
     tmp_path: pathlib.Path,
 ) -> None:
     """A direct member of a `pathlib.Path` directory output uses that output's member map."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\n",
         },
     )
     tui_capture = _write_tui_capture_module(root)
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
 
     secret = tmp_path.parent / f"{tmp_path.name}-secret.csv"
@@ -4600,9 +4796,9 @@ def test_diff_path_directory_member_never_reads_an_outside_symlink(
     member.symlink_to(secret)
     target = "data/d/bundle.dat/all.csv"
     try:
-        json_output = _ok(_pivot(root, "diff", "--json", target))
-        text_output = _ok(_pivot(root, "diff", "--no-tui", target))
-        tui_output = _ok(_pivot(root, "diff", target))
+        json_output = _ok(helpers.run_pivot(root, home, "diff", "--json", target))
+        text_output = _ok(helpers.run_pivot(root, home, "diff", "--no-tui", target))
+        tui_output = _ok(helpers.run_pivot(root, home, "diff", target))
         tui_results = tui_capture.read_text()
     finally:
         secret.unlink()
@@ -4614,32 +4810,34 @@ def test_diff_path_directory_member_never_reads_an_outside_symlink(
     assert "TOP_SECRET_VALUE" not in tui_results
 
 
-def _json_diff(root: pathlib.Path, target: str) -> list[dict[str, object]]:
-    result = _pivot(root, "diff", "--json", target)
+def _json_diff(root: pathlib.Path, home: pathlib.Path, target: str) -> list[dict[str, object]]:
+    result = helpers.run_pivot(root, home, "diff", "--json", target)
     assert result.returncode == 0, result.stdout + result.stderr
     return json.loads(result.stdout)
 
 
 def test_diff_of_the_project_root_equals_the_data_directory(tmp_path: pathlib.Path) -> None:
     """`pivot diff .` and the absolute project root select the same outputs as `data`."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\n",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     targets = (".", str(root), "data")
 
-    unchanged = {target: _json_diff(root, target) for target in targets}
+    unchanged = {target: _json_diff(root, home, target) for target in targets}
 
     assert unchanged == {target: [] for target in targets}
 
     (root / "data" / "raw" / "rows.csv").write_text("part,v\ntrain,1\ntrain,3\ntest,2\n")
-    _ok(_pivot(root, "repro"))
-    changed = {target: _json_diff(root, target) for target in targets}
+    _ok(helpers.run_pivot(root, home, "repro"))
+    changed = {target: _json_diff(root, home, target) for target in targets}
 
     assert changed["."] == changed[str(root)] == changed["data"]
     assert {entry["path"] for entry in changed["data"]} == {
@@ -4652,14 +4850,16 @@ def test_diff_warns_only_about_symlinks_inside_the_selected_targets(
     tmp_path: pathlib.Path,
 ) -> None:
     """A left-out sibling of a direct target is not named; the whole output names it."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\n",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
 
     secret = tmp_path.parent / f"{tmp_path.name}-secret.csv"
@@ -4668,8 +4868,8 @@ def test_diff_warns_only_about_symlinks_inside_the_selected_targets(
     sibling.unlink()
     sibling.symlink_to(secret)
     try:
-        direct = _ok(_pivot(root, "diff", "--json", "data/d/split/train.csv"))
-        whole = _ok(_pivot(root, "diff", "--json", "d/split"))
+        direct = _ok(helpers.run_pivot(root, home, "diff", "--json", "data/d/split/train.csv"))
+        whole = _ok(helpers.run_pivot(root, home, "diff", "--json", "d/split"))
     finally:
         secret.unlink()
 
@@ -4679,12 +4879,12 @@ def test_diff_warns_only_about_symlinks_inside_the_selected_targets(
 
 
 def _symlinked_project(
-    tmp_path: pathlib.Path, files: dict[str, str]
+    tmp_path: pathlib.Path, home: pathlib.Path, files: dict[str, str]
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     """A project at ``<tmp>/project``, a symlink ``<tmp>/link`` to it, and a CSV outside it."""
     root = tmp_path / "project"
     root.mkdir()
-    _project(root, files)
+    _project(root, home, files)
     link = tmp_path / "link"
     link.symlink_to(root, target_is_directory=True)
     outside = tmp_path / "outside.csv"
@@ -4697,17 +4897,22 @@ def test_diff_takes_an_absolute_target_typed_through_a_symlink_to_the_project(
 ) -> None:
     """From a cwd reached through a symlink to the project, an absolute target under that
     symlink names the output the relative target names; a path outside stays unmatched."""
+    home = tmp_path / "home"
     root, link, outside = _symlinked_project(
-        tmp_path, {"pipeline.py": _DIFF_PIPELINE, "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\n"}
+        tmp_path,
+        home,
+        {"pipeline.py": _DIFF_PIPELINE, "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\n"},
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     (root / "data" / "raw" / "rows.csv").write_text("part,v\ntrain,1\ntrain,3\ntest,2\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
-    relative = _pivot(link, "diff", "--json", "data/d/split/train.csv")
-    absolute = _pivot(link, "diff", "--json", str(link / "data" / "d" / "split" / "train.csv"))
-    refused = _pivot(link, "diff", "--json", str(outside))
+    relative = helpers.run_pivot(link, home, "diff", "--json", "data/d/split/train.csv")
+    absolute = helpers.run_pivot(
+        link, home, "diff", "--json", str(link / "data" / "d" / "split" / "train.csv")
+    )
+    refused = helpers.run_pivot(link, home, "diff", "--json", str(outside))
 
     assert relative.returncode == 0, relative.stdout + relative.stderr
     assert absolute.returncode == 0, absolute.stdout + absolute.stderr
@@ -4730,45 +4935,64 @@ def test_checkout_takes_an_absolute_target_typed_through_a_symlink_to_the_projec
 ) -> None:
     """An absolute target under a symlink to the project restores what the relative target
     restores; a path outside the project is refused as before."""
+    home = tmp_path / "home"
     root, link, outside = _symlinked_project(
-        tmp_path, {"pipeline.py": _DIFF_PIPELINE, "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\n"}
+        tmp_path,
+        home,
+        {"pipeline.py": _DIFF_PIPELINE, "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\n"},
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     output = root / "data" / "d" / "split"
 
     for target in ("data/d/split", str(link / "data" / "d" / "split")):
         shutil.rmtree(output)
-        assert "Restored 2 file(s)" in _ok(_pivot(link, "checkout", target)), target
+        assert "Restored 2 file(s)" in _ok(helpers.run_pivot(link, home, "checkout", target)), (
+            target
+        )
         assert sorted(path.name for path in output.iterdir()) == ["test.csv", "train.csv"]
-    refused = _pivot(link, "checkout", str(outside))
+    refused = helpers.run_pivot(link, home, "checkout", str(outside))
 
     assert refused.returncode == 1, refused.stdout + refused.stderr
     assert f"Target '{outside}' resolves outside project root" in refused.stderr, refused.stderr
 
 
 def _symlinked_remote_project(
-    tmp_path: pathlib.Path, endpoint: str
+    tmp_path: pathlib.Path, home: pathlib.Path, endpoint: str
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, dict[str, str]]:
     """A run `_symlinked_project` whose default remote is an empty bucket on the moto server at
-    ``endpoint``. Returns the root, the symlink, the outside CSV and the env that reaches it."""
+    ``endpoint``. Returns the root, the symlink, the outside CSV and the variables that point
+    pivot at that bucket."""
     root, link, outside = _symlinked_project(
-        tmp_path, {"pipeline.py": _DIFF_PIPELINE, "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\n"}
+        tmp_path,
+        home,
+        {"pipeline.py": _DIFF_PIPELINE, "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\n"},
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     env, bucket, _ = _moto_bucket(endpoint, "symlinked")
-    _ok(_pivot(root, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
-    _ok(_pivot(root, "config", "set", "default_remote", "origin"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
+    _ok(helpers.run_pivot(root, home, "config", "set", "default_remote", "origin"))
     return root, link, outside, env
 
 
 def _helper_dry_runs_through_symlink(
-    link: pathlib.Path, outside: pathlib.Path, env: dict[str, str], command: str, line: str
+    link: pathlib.Path,
+    home: pathlib.Path,
+    outside: pathlib.Path,
+    env: dict[str, str],
+    command: str,
+    line: str,
 ) -> None:
     """`command --dry-run` reads an absolute target under ``link`` as the relative target, and
     refuses a path outside the project as before."""
-    relative = _ok(_pivot(link, command, "--dry-run", "data/d/split", env=env))
-    absolute = _ok(_pivot(link, command, "--dry-run", str(link / "data" / "d" / "split"), env=env))
-    refused = _pivot(link, command, "--dry-run", str(outside), env=env)
+    relative = _ok(
+        helpers.run_pivot(link, home, command, "--dry-run", "data/d/split", extra_env=env)
+    )
+    absolute = _ok(
+        helpers.run_pivot(
+            link, home, command, "--dry-run", str(link / "data" / "d" / "split"), extra_env=env
+        )
+    )
+    refused = helpers.run_pivot(link, home, command, "--dry-run", str(outside), extra_env=env)
 
     assert line in relative, relative
     assert line in absolute, absolute
@@ -4780,9 +5004,12 @@ def test_push_takes_an_absolute_target_typed_through_a_symlink_to_the_project(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """Push names the directory's listing object and both of its files, none on the remote."""
-    _, link, outside, env = _symlinked_remote_project(tmp_path, moto_services["s3"])
+    home = tmp_path / "home"
+    _, link, outside, env = _symlinked_remote_project(tmp_path, home, moto_services["s3"])
 
-    _helper_dry_runs_through_symlink(link, outside, env, "push", "Would push 3 file(s) to 'origin'")
+    _helper_dry_runs_through_symlink(
+        link, home, outside, env, "push", "Would push 3 file(s) to 'origin'"
+    )
 
 
 @pytest.mark.parametrize(
@@ -4797,11 +5024,12 @@ def test_fetch_and_pull_take_an_absolute_target_typed_through_a_symlink_to_the_p
 ) -> None:
     """With the output pushed and the local cache gone, fetch and pull name both files: the
     listing is stored again from its committed file."""
-    root, link, outside, env = _symlinked_remote_project(tmp_path, moto_services["s3"])
-    _ok(_pivot(root, "push", env=env))
+    home = tmp_path / "home"
+    root, link, outside, env = _symlinked_remote_project(tmp_path, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
     shutil.rmtree(root / ".pivot" / "cache" / "files")
 
-    _helper_dry_runs_through_symlink(link, outside, env, command, line)
+    _helper_dry_runs_through_symlink(link, home, outside, env, command, line)
 
 
 def test_track_takes_an_absolute_path_typed_through_a_symlink_to_the_project(
@@ -4809,15 +5037,16 @@ def test_track_takes_an_absolute_path_typed_through_a_symlink_to_the_project(
 ) -> None:
     """An absolute path under a symlink to the project is tracked as the relative path is;
     a path outside the project is refused as before."""
-    root, link, outside = _symlinked_project(tmp_path, {"notes.txt": "notes\n"})
+    home = tmp_path / "home"
+    root, link, outside = _symlinked_project(tmp_path, home, {"notes.txt": "notes\n"})
     pvt = root / "notes.txt.pvt"
     recorded = dict[str, str]()
 
     for path in ("notes.txt", str(link / "notes.txt")):
         pvt.unlink(missing_ok=True)
-        assert f"Tracked: {path}" in _ok(_pivot(link, "track", path)), path
+        assert f"Tracked: {path}" in _ok(helpers.run_pivot(link, home, "track", path)), path
         recorded[path] = pvt.read_text()
-    refused = _pivot(link, "track", str(outside))
+    refused = helpers.run_pivot(link, home, "track", str(outside))
 
     assert recorded["notes.txt"] == recorded[str(link / "notes.txt")]
     assert refused.returncode == 1, refused.stdout + refused.stderr
@@ -4861,20 +5090,21 @@ with Pipeline("d") as pipeline:
 """
 
 
-def _kind_project(tmp_path: pathlib.Path) -> pathlib.Path:
+def _kind_project(tmp_path: pathlib.Path, home: pathlib.Path) -> pathlib.Path:
     """A committed project with a directory, a `pathlib.Path` directory and a file output,
     whose workspace then gains one row."""
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _KIND_DIFF_PIPELINE,
             "data/raw/rows.csv": "part,v\ntrain,1\ntest,2\n",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     (root / "data" / "raw" / "rows.csv").write_text("part,v\ntrain,1\ntrain,3\ntest,2\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     return root
 
 
@@ -4891,12 +5121,13 @@ def test_diff_warns_about_a_target_inside_an_output_that_selects_no_data_file(
 ) -> None:
     """A target inside a directory output that selects no data file on either side is named
     in the unmatched-target warning, while a data member beside it is compared silently."""
-    root = _kind_project(tmp_path)
+    home = tmp_path / "home"
+    root = _kind_project(tmp_path, home)
     warning = f"No CSV, JSON or JSONL stage output matches {target!r}"
 
-    json_result = _pivot(root, "diff", "--json", target)
-    text_output = _ok(_pivot(root, "diff", "--no-tui", target))
-    control = _ok(_pivot(root, "diff", "--json", "data/d/bundle.dat/all.csv"))
+    json_result = helpers.run_pivot(root, home, "diff", "--json", target)
+    text_output = _ok(helpers.run_pivot(root, home, "diff", "--no-tui", target))
+    control = _ok(helpers.run_pivot(root, home, "diff", "--json", "data/d/bundle.dat/all.csv"))
 
     assert json_result.returncode == 0, json_result.stdout + json_result.stderr
     assert json.loads(json_result.stdout) == []
@@ -4933,13 +5164,14 @@ def test_diff_names_an_output_whose_kind_changed_and_compares_nothing_for_it(
 ) -> None:
     """An output recorded at git HEAD as one kind and found in the workspace as the other is
     named in one line with both kinds, and none of its files is compared."""
-    root = _kind_project(tmp_path)
+    home = tmp_path / "home"
+    root = _kind_project(tmp_path, home)
     output, head_kind, workspace_kind = replace(root)
     line = f"Output {output} is {head_kind} at git HEAD and {workspace_kind} in the workspace"
 
-    json_result = _pivot(root, "diff", "--json", output)
-    text_output = _ok(_pivot(root, "diff", "--no-tui", output))
-    every_output = _pivot(root, "diff", "--json", ".")
+    json_result = helpers.run_pivot(root, home, "diff", "--json", output)
+    text_output = _ok(helpers.run_pivot(root, home, "diff", "--no-tui", output))
+    every_output = helpers.run_pivot(root, home, "diff", "--json", ".")
 
     assert json_result.returncode == 0, json_result.stdout + json_result.stderr
     assert json.loads(json_result.stdout) == []
@@ -5035,12 +5267,13 @@ def test_diff_compares_a_moved_output_by_path(
     """A stage whose output moved to a new path, by a kind or loader switch, lists HEAD's file
     as removed at the path HEAD recorded, and the workspace file as added at the new one, with
     no warning."""
-    root = _project(tmp_path, {"pipeline.py": before, "data/raw/rows.csv": "v\n1\n2\n"})
-    _ok(_pivot(root, "repro"))
+    home = tmp_path / "home"
+    root = _project(tmp_path, home, {"pipeline.py": before, "data/raw/rows.csv": "v\n1\n2\n"})
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     (root / "pipeline.py").write_text(after)
     (root / "data" / "raw" / "rows.csv").write_text("v\n1\n2\n3\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     old_output_on_disk = root / old_output
     assert old_output_on_disk.exists()
     if not keep_old_output:
@@ -5058,14 +5291,14 @@ def test_diff_compares_a_moved_output_by_path(
     }
 
     for target, answer in selections.items():
-        result = _pivot(root, "diff", "--json", target)
+        result = helpers.run_pivot(root, home, "diff", "--json", target)
         assert result.returncode == 0, result.stdout + result.stderr
         rows = {e["path"]: (e["old_rows"], e["new_rows"]) for e in json.loads(result.stdout)}
         assert rows == answer, (target, rows)
         assert "at git HEAD and" not in result.stderr, (target, result.stderr)
         assert "No CSV, JSON or JSONL" not in result.stderr, (target, result.stderr)
 
-    text_output = _ok(_pivot(root, "diff", "--no-tui", "d/make"))
+    text_output = _ok(helpers.run_pivot(root, home, "diff", "--no-tui", "d/make"))
     assert "Rows: 2 (removed)" in text_output, text_output
     assert "Rows: 3 (added)" in text_output, text_output
 
@@ -5137,20 +5370,22 @@ def test_diff_compares_an_output_moved_by_a_type_alias_switch(
     """A type-alias switch that moves an output between `data/k/make` and `data/k/make.jsonl`
     is a move: HEAD's file is removed at the HEAD path and the new file added, with no
     kind-change line naming either path."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _ALIAS_SHAPE_PIPELINE,
             "shapes.py": first,
             "data/raw/rows.csv": "v\n1\n2\n",
         },
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     _commit(root, "first run")
     (root / "shapes.py").write_text(second)
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
-    result = _pivot(root, "diff", "--json", "k/make")
+    result = helpers.run_pivot(root, home, "diff", "--json", "k/make")
 
     assert result.returncode == 0, result.stdout + result.stderr
     rows = {e["path"]: (e["old_rows"], e["new_rows"]) for e in json.loads(result.stdout)}
@@ -5231,10 +5466,11 @@ def test_diff_keeps_one_head_entry_for_a_path_two_locks_record(
     keeps the HEAD entry of the output that lives there, or else the first registered output's;
     the other entry is dropped. A moved entry placed at a current output with no HEAD entry of
     its own stays selectable through its own stage. A None path deletes that stage's lock."""
+    home = tmp_path / "home"
     root = _project(
-        tmp_path, {"pipeline.py": _MAKE_AND_OTHER_PIPELINE, "data/raw/rows.csv": "v\n1\n2\n"}
+        tmp_path, home, {"pipeline.py": _MAKE_AND_OTHER_PIPELINE, "data/raw/rows.csv": "v\n1\n2\n"}
     )
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
     for stage_name, head_path in head_paths.items():
         lock_path = root / ".pivot" / "stages" / "d" / f"{stage_name}.lock"
         if head_path is None:
@@ -5245,10 +5481,10 @@ def test_diff_keeps_one_head_entry_for_a_path_two_locks_record(
         lock_path.write_text(yaml.safe_dump(lock_data, sort_keys=False))
     _commit(root, "hand-edited locks")
     (root / "data" / "raw" / "rows.csv").write_text("v\n1\n2\n3\n")
-    _ok(_pivot(root, "repro"))
+    _ok(helpers.run_pivot(root, home, "repro"))
 
     for target, answer in expected.items():
-        result = _pivot(root, "diff", "--json", target)
+        result = helpers.run_pivot(root, home, "diff", "--json", target)
         assert result.returncode == 0, result.stdout + result.stderr
         rows = {e["path"]: (e["old_rows"], e["new_rows"]) for e in json.loads(result.stdout)}
         assert rows == answer, (target, rows)
@@ -5278,8 +5514,10 @@ def test_repro_runs_with_a_module_named_pivot_tui_in_the_project_root(
     """A user file ``pivot_tui.py`` at the project root is user code, though it shares the name
     of pivot-tui's package. Workers run with the project root on ``sys.path``, and
     ``PYTHONPATH=.`` puts it there for the coordinator too: pivot still imports and runs."""
+    home = tmp_path / "home"
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _SHOUT_PIPELINE,
             "data/raw/input.txt": "hello\n",
@@ -5287,7 +5525,7 @@ def test_repro_runs_with_a_module_named_pivot_tui_in_the_project_root(
         },
     )
 
-    _ok(_pivot(root, "repro", env=_env(**extra_env)))
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=extra_env))
 
     assert (root / "data" / "shadow" / "shout.txt").read_text() == "HELLO\n"
 
@@ -5315,9 +5553,11 @@ def test_editing_a_project_package_named_pivot_tui_reruns_its_stage(
     ``PYTHONPATH=.``, is user code: a stage that calls it is fingerprinted against it, and an
     edit to it reruns the stage. Pivot-tui's installed distribution, not whatever ``pivot_tui``
     names on ``sys.path``, decides what is pivot's code."""
+    home = tmp_path / "home"
     helper_source = 'def tag(text: str) -> str:\n    return text.strip().upper() + " {}"\n'
     root = _project(
         tmp_path,
+        home,
         {
             "pipeline.py": _PIVOT_TUI_PACKAGE_PIPELINE,
             "data/raw/input.txt": "hello\n",
@@ -5325,13 +5565,13 @@ def test_editing_a_project_package_named_pivot_tui_reruns_its_stage(
             "pivot_tui/helpers.py": helper_source.format("u1"),
         },
     )
-    env = _env(PYTHONPATH=".")
+    env = {"PYTHONPATH": "."}
     output = root / "data" / "shpkg" / "shout.txt"
-    _ok(_pivot(root, "repro", env=env))
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
     assert output.read_text() == "HELLO u1"
     (root / "pivot_tui" / "helpers.py").write_text(helper_source.format("u2"))
 
-    out = _ok(_pivot(root, "repro", env=env))
+    out = _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
 
     assert output.read_text() == "HELLO u2", out
 
@@ -5377,7 +5617,7 @@ def pip_checkout_venv(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     install = [python, "-m", "pip", "install", "--isolated", "--disable-pip-version-check", "-q"]
     install += ["--no-build-isolation", "--no-index", "--no-deps"]
     install += ["-e", f"companyvendor @ git+file://{repo}"]
-    _ok(subprocess.run(install, env=_env(), capture_output=True, text=True, timeout=180))
+    _ok(helpers.run_cli(base, base / "home", *install))
     checkout = venv / "src" / "companyvendor" / "src" / "company"
     assert (checkout / "vendor.py").is_file(), "pip checks the package out under <venv>/src"
     (venv / "bin" / "pivot").write_text(
@@ -5443,23 +5683,20 @@ def test_editing_the_user_s_part_of_a_namespace_shared_with_a_pip_checkout_rerun
     interpreter's prefix (``pip install -e git+...``) share the namespace package ``company``.
     The user's part is user code, whether the stage that calls it is at the project root or
     outside it: the stage runs, and an edit to the helper reruns it."""
+    home = tmp_path / "home"
     root = tmp_path / "project"
     root.mkdir()
-    _project(root, {"data/raw/input.txt": "hello\n"})
+    _project(root, home, {"data/raw/input.txt": "hello\n"})
     for rel, text in files.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text(text)
     command = [str(pip_checkout_venv / "bin" / name) for name in ("python", "pivot")] + ["repro"]
     env = _helper_env_with_path(*(tmp_path / entry for entry in pythonpath))
     output = root / "data" / "ns" / "shout.txt"
-    first = _ok(
-        subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=180)
-    )
+    first = _ok(helpers.run_cli(root, home, *command, extra_env=env))
     assert output.read_text() == "HELLO v1", first
     (tmp_path / helper).write_text(_NAMESPACE_HELPER.format("v2"))
 
-    out = _ok(
-        subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=180)
-    )
+    out = _ok(helpers.run_cli(root, home, *command, extra_env=env))
 
     assert output.read_text() == "HELLO v2", out
