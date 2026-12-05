@@ -7,9 +7,10 @@ Discovery registers ``pipeline.py`` and ``helpers.py``, modules at the project r
 cloudpickle by value, so the worker holds each function and class of theirs that a stage reaches
 as a copy cloudpickle sent by value, which ``multiprocessing.reduction.ForkingPickler`` cannot
 pickle by reference. In the worker, Pivot has that pickler send such copies by value, with Pivot's
-cloudpickle-based pickler; a pool's child unpickles them through Pivot, which has the child's own
-pickler do the same, so the child runs the worker's copies without importing ``pipeline.py``, and
-a pool the child starts works too. A standard-library function still goes by reference.
+cloudpickle-based pickler, and with the same pickler an object only cloudpickle pickles, such as a
+module; a pool's child unpickles them through Pivot, which has the child's own pickler do the
+same, so the child runs the worker's copies without importing ``pipeline.py``, and a pool the
+child starts works too. A standard-library function still goes by reference.
 
 So a stage's pool with a ``spawn``, ``forkserver``, ``fork`` or default context runs its tasks,
 whether a task is a function of ``pipeline.py``, a lambda written in the stage, a standard-library
@@ -17,6 +18,11 @@ function or a function of another module of the project, and an instance of a pr
 that a task returns comes back as an instance of the class the worker holds. So do a
 ``multiprocessing.Pool``, a pool a pool child starts, joblib (which Pivot runs on threads inside a
 stage) and loky's reusable executor.
+
+In each child, the copies of one module's functions share one namespace, as the functions of an
+imported module do: a global that a pool's initializer sets is the one its tasks read, and a
+global that a task sets is the one the child's next task reads. A process the stage starts gets a
+module passed to it as an argument.
 
 Each row of ``_PIPELINE`` (numbered in its comments and in the test ids) is one stage of pipeline
 ``pools``. Each test case writes ``_PIPELINE`` as ``pipeline.py`` and ``_HELPERS`` as
@@ -40,16 +46,19 @@ if TYPE_CHECKING:
 # dataclass of pipeline.py, read a function of the project's helpers.py, and belong to pipeline
 # `pools`. Both modules sit at the project root, so the worker holds each function and class of
 # theirs that a stage reaches as a copy cloudpickle sent by value, and a pool sends such a copy by
-# value into its children. Each wait for a process pool's task has a timeout. Leaving a pool's
-# `with` block, and row 10's `executor.shutdown(wait=True)`, wait without one: `helpers.run_cli`
-# stops `pivot` after 300 s, so a hung pool fails the test rather than hanging it.
+# value into its children. Each wait for a process pool's task, and row 19's waits for its process,
+# has a timeout. Leaving a pool's `with` block, and row 10's `executor.shutdown(wait=True)`, wait
+# without one: `helpers.run_cli` stops `pivot` after 300 s, so a hung pool fails the test rather
+# than hanging it.
 _PIPELINE = """\
 import concurrent.futures
 import dataclasses
 import math
 import multiprocessing
+import multiprocessing.queues
 import os
 import sys
+import types
 
 import joblib
 import loky
@@ -92,6 +101,31 @@ def nested_pool(n: int) -> str:
         2, mp_context=multiprocessing.get_context("spawn")
     ) as pool:
         return _summary(list(pool.map(square_and_method, range(n), timeout=60)))
+
+
+_SCALE = 1
+
+
+def set_scale(value: int) -> None:
+    global _SCALE
+    _SCALE = value
+
+
+def scaled(x: int) -> int:
+    return _SCALE * x
+
+
+_CALLS = 0
+
+
+def count_call(_: int) -> int:
+    global _CALLS
+    _CALLS += 1
+    return _CALLS
+
+
+def put_module_name(queue: multiprocessing.queues.Queue[str], module: types.ModuleType) -> None:
+    queue.put(module.__name__)
 
 
 # Row 1
@@ -226,6 +260,38 @@ def spawn_helpers() -> str:
         return _summary(list(pool.map(helpers.helper_square, range(4), timeout=60)))
 
 
+# Row 16: the pool's initializer sets a module global that the tasks in its child read
+@stage
+def spawn_initializer() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn"), initializer=set_scale, initargs=(5,)
+    ) as pool:
+        results = list(pool.map(scaled, range(4), timeout=60))
+    return ",".join(str(v) for v in results)
+
+
+# Row 17: each task counts its call in a module global, which the pool's one child keeps
+@stage
+def spawn_counter() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        1, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        results = list(pool.map(count_call, range(4), timeout=60))
+    return ",".join(str(v) for v in results)
+
+
+# Row 19: a process with the worker's default start method gets a module as an argument
+@stage
+def default_process() -> str:
+    queue = multiprocessing.Queue()
+    process = multiprocessing.Process(target=put_module_name, args=(queue, math))
+    process.start()
+    try:
+        return queue.get(timeout=60)
+    finally:
+        process.join(timeout=60)
+
+
 with Pipeline("pools") as pipeline:
     spawn_pool()
     spawn_mp_pool()
@@ -242,6 +308,9 @@ with Pipeline("pools") as pipeline:
     spawn_no_import()
     spawn_dataclass()
     spawn_helpers()
+    spawn_initializer()
+    spawn_counter()
+    default_process()
 """
 
 # The project's own module helpers.py beside pipeline.py (row 15), not this test package's
@@ -274,6 +343,9 @@ def helper_square(x: int) -> tuple[int, str]:
         pytest.param("spawn_no_import", "False", id="row13-spawn_no_import"),
         pytest.param("spawn_dataclass", "4 equal", id="row14-spawn_dataclass"),
         pytest.param("spawn_helpers", "14 spawn", id="row15-spawn_helpers"),
+        pytest.param("spawn_initializer", "0,5,10,15", id="row16-spawn_initializer"),
+        pytest.param("spawn_counter", "1,2,3,4", id="row17-spawn_counter"),
+        pytest.param("default_process", "math", id="row19-default_process"),
     ],
 )
 def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
@@ -286,8 +358,10 @@ def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
     helpers.py, gives the sum of the squares and `spawn` wherever the pool takes the worker's
     default, the method of its own context otherwise and `loky` under loky's executor. A
     standard-library task runs, the pool's child never imports pipeline.py, and each dataclass
-    instance a task returns equals the stage's own. joblib's tasks run in the stage's own process;
-    a stage that starts no pool runs as before."""
+    instance a task returns equals the stage's own. A global that the pool's initializer sets
+    reaches its tasks, a global that a task sets reaches the next task of the pool's one child,
+    and a process the stage starts gets the module passed to it. joblib's tasks run in the
+    stage's own process; a stage that starts no pool runs as before."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_PIPELINE)
     (root / "helpers.py").write_text(_HELPERS)
