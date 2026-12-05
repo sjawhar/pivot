@@ -838,7 +838,7 @@ def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
             False,
             [_run_common.JsonlSink],
             (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
-            (_STAGE_SECRET, _RELOAD_SECRET),
+            (),
             id="json-pipe",
         ),
         pytest.param(
@@ -847,7 +847,7 @@ def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
             True,
             [_run_common.JsonlSink],
             (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
-            (_STAGE_SECRET, _RELOAD_SECRET),
+            (),
             id="json-terminal",
         ),
         pytest.param(
@@ -856,7 +856,7 @@ def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
             False,
             [_run_common.JsonlSink],
             (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
-            (_STAGE_SECRET, _RELOAD_SECRET),
+            (),
             id="json-quiet-pipe",
         ),
         pytest.param(
@@ -865,7 +865,7 @@ def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
             True,
             [_run_common.JsonlSink],
             (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
-            (_STAGE_SECRET, _RELOAD_SECRET),
+            (),
             id="json-quiet-terminal",
         ),
         pytest.param(
@@ -874,7 +874,7 @@ def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
             False,
             [sinks.StaticConsoleSink],
             _WATCH_STAGES,
-            ("hello from stage_a", _STAGE_SECRET, _RELOAD_SECRET),
+            ("hello from stage_a",),
             id="text-pipe",
         ),
         pytest.param(
@@ -883,7 +883,7 @@ def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
             True,
             [sinks.LiveConsoleSink],
             _WATCH_STAGES,
-            ("hello from stage_a", _STAGE_SECRET, _RELOAD_SECRET),
+            ("hello from stage_a",),
             id="text-terminal",
         ),
         pytest.param(
@@ -892,7 +892,7 @@ def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
             False,
             [],
             (),
-            (*_WATCH_STAGES, "hello from stage_a", _STAGE_SECRET, _RELOAD_SECRET),
+            (*_WATCH_STAGES, "hello from stage_a"),
             id="text-quiet-pipe",
         ),
         pytest.param(
@@ -901,7 +901,7 @@ def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
             True,
             [],
             (),
-            (*_WATCH_STAGES, "hello from stage_a", _STAGE_SECRET, _RELOAD_SECRET),
+            (*_WATCH_STAGES, "hello from stage_a"),
             id="text-quiet-terminal",
         ),
         pytest.param(
@@ -910,7 +910,7 @@ def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
             False,
             [sinks.StaticConsoleSink],
             (*_WATCH_STAGES, "hello from stage_a"),
-            (_STAGE_SECRET, _RELOAD_SECRET),
+            (),
             id="text-show-output-pipe",
         ),
     ],
@@ -959,7 +959,7 @@ def test_watch_output_is_the_same_with_and_without_serve(
         "--serve should not change what watch writes on stdout.\n"
         + f"watch:\n{watch_result.stdout}\nserve:\n{serve_result.stdout}"
     )
-    for text in hidden:
+    for text in (*hidden, _STAGE_SECRET, _RELOAD_SECRET):
         assert text not in serve_result.stdout, (
             f"stdout should not show {text!r}:\n{serve_result.stdout}"
         )

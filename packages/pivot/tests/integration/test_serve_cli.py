@@ -234,10 +234,7 @@ def _helper_reported(stdout: str, stage: str) -> bool:
             record = json.loads(line)
         except json.JSONDecodeError:
             return True
-        if (
-            isinstance(record, dict)
-            and cast("dict[str, object]", record).get("type") == "stage_complete"
-        ):
+        if record["type"] == "stage_complete":
             return True
     return False
 
