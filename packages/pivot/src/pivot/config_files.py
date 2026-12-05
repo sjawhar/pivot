@@ -74,11 +74,11 @@ def comment_lines(path: pathlib.Path) -> str:
     lines and the lines whose first non-blank character is ``#``, in order, the last ending in a
     newline; "" for an absent file or one with no such line.
 
-    A byte order mark (U+FEFF) at the very start of the file is dropped before its first line is
-    judged.
-
     Every other line such a file can hold (``---``, ``...``, a ``%`` directive, a bare null) is
     dropped, so the YAML an edit writes can follow the kept lines.
+
+    A byte order mark (U+FEFF) at the very start of the file is dropped before its first line is
+    judged.
     """
     if not path.exists():
         return ""
