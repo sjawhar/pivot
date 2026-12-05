@@ -986,17 +986,25 @@ def test_every_reader_names_the_damaged_listing_beside_the_current_lock_never_th
     over keys a and c, and `.state/stages` keeps the older lock and listing over a, b and c.
     When the listing committed beside that current lock is damaged (an empty file, bytes that
     are no listing, or another directory's valid listing), a run and the `pivot status` after
-    it take that file, refuse it, and name it, never the listing beside the other lock. With
-    the cache's copy of the listing they use that copy: `p/pack` expands into a and c and every
-    stage is cached. Without it the run fails `p/pack`, which it does not expand, for a reason
-    that names the file, and `pivot status` shows `p/pack` not expanded."""
+    it each take that file, refuse it, and name it, never the listing beside the other lock.
+    With the cache's copy of the listing each uses that copy and warns, naming the file:
+    `p/pack` expands into a and c and every stage is cached. Without it the run fails `p/pack`,
+    which it does not expand, for a reason that names the file, and `pivot status` shows
+    `p/pack` not expanded for that reason."""
     root, home = map_removal_project.fallen_back_project(tmp_path)
     prepare(root)
     (root / ".pivot" / "stages" / "p" / "plan=.listing").write_bytes(damage(root))
 
-    outcome, output = _run_then_status(root, home)
+    ran = helpers.run_pivot(root, home, "repro", "--json")
+    status = helpers.run_pivot(root, home, "status", "--stages-only", "--json")
 
-    assert {**outcome, "named": _named_stale(root, output)} == {
-        **expected,
-        "named": [".pivot/stages/p/plan=.listing"],
-    }, output
+    damaged = [".pivot/stages/p/plan=.listing"]
+    assert {
+        **_run_outcome(ran),
+        "status_exit": status.returncode,
+        "status": _status_rows(root, status),
+        "repro_named": _named_stale(root, ran.stdout + ran.stderr),
+        "status_named": _named_stale(root, status.stdout + status.stderr),
+    } == {**expected, "repro_named": damaged, "status_named": damaged}, (
+        ran.stdout + ran.stderr + status.stdout + status.stderr
+    )
