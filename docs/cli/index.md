@@ -904,7 +904,7 @@ List configured remote storage locations.
 pivot remote list
 ```
 
-Shows the configured remotes, with the default marked. Remotes and `default_remote` merge the global file (`~/.config/pivot/config.yaml`) and the project file (`.pivot/config.yaml`), as `pivot config list` shows them; where both set the same key, the project file wins.
+Shows the configured remotes, with the default marked. Remotes and `default_remote` merge the global file (`~/.config/pivot/config.yaml`) and the project file (`.pivot/config.yaml`), as `pivot config list` shows them; where both set the same key, the project file wins. A config file that cannot be read, parsed or validated fails `remote list` with the one-line error that `pivot config list` gives.
 
 ---
 
@@ -1090,7 +1090,10 @@ pivot config list [OPTIONS]
 Without `--global` or `--local`, `config list` shows the merged configuration after validation.
 It fails in one line when the local `core.state_dir` is not a string. It marks any other
 `core.state_dir` that is not a path, such as an empty value, with
-`invalid: core.state_dir must be a path`.
+`invalid: core.state_dir must be a path`. A config file whose top level is not a mapping (a list
+or a scalar) fails, in one line naming the file, each command that reads its settings, such as
+`config list`, `remote list` and `push`; `config set` and `config unset` refuse it the same way and
+leave it as it is.
 
 `--local` and `--global` show the values stored in that one file, as written, and exit 0 for any
 stored `core.state_dir`: `core.state_dir: 5` shows as `core.state_dir = 5 (local)`. Inside a
