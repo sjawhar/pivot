@@ -734,7 +734,7 @@ _LONG_ROWS = [
     ),
 ]
 
-_SHORT_ROWS = [
+_ROWS = [
     pytest.param(
         _Row(
             "cannot reach s3://key:secret@bucket/p",
@@ -802,8 +802,8 @@ _SHORT_ROWS = [
         id="url-at-line-end-then-at",
     ),
     pytest.param(_Row("", "", ()), id="empty"),
+    *_LONG_ROWS,
 ]
-_ROWS = [*_SHORT_ROWS, *_LONG_ROWS]
 
 
 def _multi_line(text: str) -> str:
@@ -1827,10 +1827,7 @@ def test_reason_without_url_credentials_is_unchanged(
     assert _shows(shown, unchanged) or _shows(shown, hidden), (shown, unchanged, hidden)
 
 
-# Every row but the two long ones: Rich's highlighting of the console's detail lines takes time
-# that grows with the square of the line's length (minutes for 200,000 characters); the helper is
-# not the cause
-@pytest.mark.parametrize("row", _SHORT_ROWS)
+@pytest.mark.parametrize("row", _ROWS)
 async def test_console_reason_still_hides_url_credentials(row: _Row) -> None:
     """The console report of a failed stage prints its reason with each URL user-info hidden."""
     output = io.StringIO()
