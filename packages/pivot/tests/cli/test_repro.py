@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import decimal
+import functools
 import io
 import json
 import logging
@@ -22,17 +23,23 @@ from typing import TYPE_CHECKING, Annotated
 import numpy as np
 import pandas as pd
 import pytest
+import rich.live
 import watchfiles
 
 from conftest import isolated_pivot_dir, send_rpc
-from pivot import cli, compose, executor, loaders
+from pivot import cli, compose, executor, loaders, types
+from pivot.cli import _run_common
+from pivot.engine import agent_rpc, engine, sinks
+from pivot.engine import types as engine_types
 from pivot.storage import cache, track
 from tests import helpers
+from tests.integration import serve_test_support
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     import click.testing
+    from pytest_mock import MockerFixture
 
 
 # =============================================================================
@@ -702,18 +709,277 @@ def test_repro_allow_missing_requires_dry_run_or_explain(
     assert "--dry-run" in result.output or "--explain" in result.output
 
 
-def test_repro_serve_requires_watch(
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        pytest.param(
+            ["repro", "--watch", "--serve", "--json", "--show-output"],
+            "--show-output and --jsonl/--json are mutually exclusive",
+            id="json-show-output",
+        ),
+        pytest.param(
+            ["repro", "--watch", "--serve", "--json", "--tui"],
+            "--tui and --jsonl are mutually exclusive",
+            id="json-tui",
+        ),
+        pytest.param(
+            ["repro", "--serve", "--json"],
+            "--serve requires --watch mode",
+            id="json-without-watch",
+        ),
+        pytest.param(
+            ["repro", "--serve"], "--serve requires --watch mode", id="serve-without-watch"
+        ),
+    ],
+)
+def test_watch_serve_refusals(
     mock_discovery: compose.Pipeline,
     runner: click.testing.CliRunner,
+    mocker: MockerFixture,
+    args: list[str],
+    error: str,
 ) -> None:
-    """repro --serve without --watch errors."""
+    """A refused use of --serve, alone or with --json, exits non-zero, naming why, before any
+    engine runs."""
     _register_a(mock_discovery)
+    run = mocker.patch.object(engine.Engine, "run", autospec=True)
 
-    result = runner.invoke(cli.cli, ["repro", "--serve"])
+    result = runner.invoke(cli.cli, args)
 
-    assert result.exit_code != 0
-    assert "--serve" in result.output
-    assert "--watch" in result.output
+    assert result.exit_code != 0, f"{args} should be refused:\n{result.output}"
+    assert error in result.output, result.output
+    run.assert_not_called()
+
+
+# The passwords in the URLs of _WATCH_EVENTS. Each URL is built at run time, so no source line
+# holds a URL with user-info. Stdout must not show either password.
+_STAGE_SECRET = "SECRET123"
+_STAGE_NETLOC = f"key:{_STAGE_SECRET}@bucket"
+_RELOAD_SECRET = "PASS456"
+_RELOAD_NETLOC = f"user:{_RELOAD_SECRET}@example.com"
+
+# One watch run as the engine reports it: stage_a prints a line and runs, stage_b fails with a URL
+# credential in its reason, stage_c is blocked, then an edit of pipeline.py fails to load with a
+# URL credential in its error.
+_WATCH_EVENTS: tuple[engine_types.OutputEvent, ...] = (
+    engine_types.EngineStateChanged(
+        type="engine_state_changed", state=engine_types.EngineState.ACTIVE
+    ),
+    engine_types.StageStarted(type="stage_started", stage="test/stage_a", index=1, total=3),
+    engine_types.LogLine(
+        type="log_line", stage="test/stage_a", line="hello from stage_a", is_stderr=False
+    ),
+    engine_types.StageCompleted(
+        type="stage_completed",
+        stage="test/stage_a",
+        status=types.StageStatus.RAN,
+        reason="ran",
+        duration_ms=10.0,
+        index=1,
+        total=3,
+        input_hash="abc123",
+    ),
+    engine_types.StageStarted(type="stage_started", stage="test/stage_b", index=2, total=3),
+    engine_types.StageCompleted(
+        type="stage_completed",
+        stage="test/stage_b",
+        status=types.StageStatus.FAILED,
+        reason=f"cannot reach s3://{_STAGE_NETLOC}/p",
+        duration_ms=5.0,
+        index=2,
+        total=3,
+        input_hash=None,
+    ),
+    engine_types.StageCompleted(
+        type="stage_completed",
+        stage="test/stage_c",
+        status=types.StageStatus.BLOCKED,
+        reason="upstream 'test/stage_b' failed",
+        duration_ms=0.0,
+        index=3,
+        total=3,
+        input_hash=None,
+    ),
+    engine_types.EngineStateChanged(
+        type="engine_state_changed", state=engine_types.EngineState.IDLE
+    ),
+    engine_types.PipelineReloaded(
+        type="pipeline_reloaded",
+        stages=["test/stage_a", "test/stage_b", "test/stage_c"],
+        stages_added=[],
+        stages_removed=[],
+        stages_modified=[],
+        error=f"SyntaxError at https://{_RELOAD_NETLOC}/pipeline.py",
+    ),
+)
+
+# The stages of _WATCH_EVENTS
+_WATCH_STAGES = ("test/stage_a", "test/stage_b", "test/stage_c")
+
+# The sinks that write a run's stage lines to stdout
+_OUTPUT_SINK_TYPES = (_run_common.JsonlSink, sinks.LiveConsoleSink, sinks.StaticConsoleSink)
+
+
+async def _helper_run_watch_events(eng: engine.Engine, *, exit_on_completion: bool = True) -> None:
+    """Stands in for ``Engine.run``: each sink of ``eng`` handles every event of
+    ``_WATCH_EVENTS`` in order, each sink its own copy, then the session stops."""
+    for event in _WATCH_EVENTS:
+        for sink in eng.sinks:
+            await sink.handle(event.copy())
+
+
+def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
+    """The type of each sink of ``eng`` that writes stage lines to stdout."""
+    return [type(sink) for sink in eng.sinks if isinstance(sink, _OUTPUT_SINK_TYPES)]
+
+
+@pytest.mark.parametrize(
+    ("prefix_args", "watch_args", "is_terminal", "output_sinks", "shown", "hidden"),
+    [
+        pytest.param(
+            (),
+            ("--json",),
+            False,
+            [_run_common.JsonlSink],
+            (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
+            (),
+            id="json-pipe",
+        ),
+        pytest.param(
+            (),
+            ("--json",),
+            True,
+            [_run_common.JsonlSink],
+            (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
+            (),
+            id="json-terminal",
+        ),
+        pytest.param(
+            ("--quiet",),
+            ("--json",),
+            False,
+            [_run_common.JsonlSink],
+            (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
+            (),
+            id="json-quiet-pipe",
+        ),
+        pytest.param(
+            ("--quiet",),
+            ("--json",),
+            True,
+            [_run_common.JsonlSink],
+            (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
+            (),
+            id="json-quiet-terminal",
+        ),
+        pytest.param(
+            (),
+            (),
+            False,
+            [sinks.StaticConsoleSink],
+            _WATCH_STAGES,
+            ("hello from stage_a",),
+            id="text-pipe",
+        ),
+        pytest.param(
+            (),
+            (),
+            True,
+            [sinks.LiveConsoleSink],
+            _WATCH_STAGES,
+            ("hello from stage_a",),
+            id="text-terminal",
+        ),
+        pytest.param(
+            ("--quiet",),
+            (),
+            False,
+            [],
+            (),
+            (*_WATCH_STAGES, "hello from stage_a"),
+            id="text-quiet-pipe",
+        ),
+        pytest.param(
+            ("--quiet",),
+            (),
+            True,
+            [],
+            (),
+            (*_WATCH_STAGES, "hello from stage_a"),
+            id="text-quiet-terminal",
+        ),
+        pytest.param(
+            (),
+            ("--show-output",),
+            False,
+            [sinks.StaticConsoleSink],
+            (*_WATCH_STAGES, "hello from stage_a"),
+            (),
+            id="text-show-output-pipe",
+        ),
+    ],
+)
+def test_watch_output_is_the_same_with_and_without_serve(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+    mocker: MockerFixture,
+    prefix_args: tuple[str, ...],
+    watch_args: tuple[str, ...],
+    is_terminal: bool,
+    output_sinks: list[type[object]],
+    shown: tuple[str, ...],
+    hidden: tuple[str, ...],
+) -> None:
+    """`repro --watch --serve` writes on stdout what `repro --watch` writes for the same run, in
+    every output mode: with --json through the JSONL sink alone, under --quiet too and with no live
+    display on a terminal, naming each stage and showing each URL with its user-info hidden;
+    without it static or live console lines that name each stage, a stage's output only with
+    --show-output, and no stage line under --quiet. In no mode does stdout show a URL's password.
+    The serve session keeps its RPC source and its result and broadcast sinks."""
+    _register_a_b_c(mock_discovery)
+    mocker.patch(
+        "rich.console.Console.is_terminal",
+        new_callable=mocker.PropertyMock,
+        return_value=is_terminal,
+    )
+    # Live's refresh thread redraws on a timer, so a slow run could draw one more frame
+    mocker.patch.object(
+        rich.live.Live,
+        "__init__",
+        functools.partialmethod(rich.live.Live.__init__, auto_refresh=False),
+    )
+    run = mocker.patch.object(
+        engine.Engine, "run", autospec=True, side_effect=_helper_run_watch_events
+    )
+
+    watch_result = runner.invoke(cli.cli, [*prefix_args, "repro", "--watch", *watch_args])
+    serve_result = runner.invoke(
+        cli.cli, [*prefix_args, "repro", "--watch", "--serve", *watch_args]
+    )
+
+    assert watch_result.exit_code == 0, watch_result.output
+    assert serve_result.exit_code == 0, serve_result.output
+    assert serve_result.stdout == watch_result.stdout, (
+        "--serve should not change what watch writes on stdout.\n"
+        + f"watch:\n{watch_result.stdout}\nserve:\n{serve_result.stdout}"
+    )
+    for text in (*hidden, _STAGE_SECRET, _RELOAD_SECRET):
+        assert text not in serve_result.stdout, (
+            f"stdout should not show {text!r}:\n{serve_result.stdout}"
+        )
+    for text in shown:
+        assert text in serve_result.stdout, f"stdout should show {text!r}:\n{serve_result.stdout}"
+
+    assert run.call_count == 2, "each command should run one engine"
+    watch_engine, serve_engine = (recorded.args[0] for recorded in run.call_args_list)
+    assert _helper_output_sinks(watch_engine) == output_sinks, watch_engine.sinks
+    assert _helper_output_sinks(serve_engine) == output_sinks, serve_engine.sinks
+    serve_sinks = [type(sink) for sink in serve_engine.sinks]
+    assert sinks.ResultCollectorSink in serve_sinks, "serve should still collect stage results"
+    assert agent_rpc.BroadcastEventSink in serve_sinks, "serve should still broadcast events"
+    assert agent_rpc.AgentRpcSource in [type(source) for source in serve_engine.sources], (
+        "serve should still answer RPC on its socket"
+    )
 
 
 def test_repro_serve_with_watch_uses_headless_mode(tmp_path: pathlib.Path) -> None:
@@ -846,16 +1112,6 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
             proc.wait()
 
 
-def _helper_serve_state(socket_path: pathlib.Path) -> str | None:
-    """The serve session's engine state over RPC, or None while its socket is not answering."""
-    try:
-        response = send_rpc(socket_path, "status")
-    except (ConnectionRefusedError, FileNotFoundError):
-        return None
-    result = response.get("result")
-    return typing.cast("dict[str, str]", result)["state"] if isinstance(result, dict) else None
-
-
 def _helper_wait_for(predicate: Callable[[], bool], what: str, logs: list[pathlib.Path]) -> None:
     for _ in range(300):
         if predicate():
@@ -916,7 +1172,9 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
     try:
         _helper_wait_for(output_path.exists, "The startup run wrote no output", logs)
         _helper_wait_for(
-            lambda: _helper_serve_state(socket_path) == "idle", "Serve did not go idle", logs
+            lambda: serve_test_support.serve_state(socket_path) == "idle",
+            "Serve did not go idle",
+            logs,
         )
         assert not stages_dir.exists() or not list(stages_dir.rglob("*.lock")), (
             "the no-commit startup run should write no lock"
@@ -939,7 +1197,9 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
 
         _helper_wait_for(rewritten, "The RPC run did not rewrite the output", logs)
         _helper_wait_for(
-            lambda: _helper_serve_state(socket_path) == "idle", "The RPC run did not end", logs
+            lambda: serve_test_support.serve_state(socket_path) == "idle",
+            "The RPC run did not end",
+            logs,
         )
         locks = sorted(stages_dir.rglob("*.lock")) if stages_dir.exists() else []
         assert locks == [], f"the RPC run in a --no-commit session wrote locks: {locks}"
@@ -1033,7 +1293,7 @@ def test_repro_watch_tui_no_commit_session_writes_no_lock(
     try:
         _helper_wait_for(output_path.exists, "The startup run wrote no output", logs)
         _helper_wait_for(
-            lambda: _helper_serve_state(socket_path) == "idle",
+            lambda: serve_test_support.serve_state(socket_path) == "idle",
             "The TUI session did not go idle",
             logs,
         )
@@ -1056,7 +1316,9 @@ def test_repro_watch_tui_no_commit_session_writes_no_lock(
 
         _helper_wait_for(rewritten, "The RPC run did not rewrite the output", logs)
         _helper_wait_for(
-            lambda: _helper_serve_state(socket_path) == "idle", "The RPC run did not end", logs
+            lambda: serve_test_support.serve_state(socket_path) == "idle",
+            "The RPC run did not end",
+            logs,
         )
         locks = _helper_locks(project)
         assert locks == [], f"the RPC run in a --tui --no-commit session wrote locks: {locks}"

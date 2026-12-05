@@ -134,6 +134,27 @@ def test_plots_diff_no_plots(
     assert "No plots found" in result.output
 
 
+@pytest.mark.parametrize(
+    ("options", "stdout"),
+    [
+        pytest.param(("--json",), "[]\n", id="json"),
+        pytest.param((), "No plots found in registered stages.\n", id="plain"),
+        pytest.param(("--md",), "No plots found in registered stages.\n", id="md"),
+    ],
+)
+@pytest.mark.usefixtures("mock_discovery")
+def test_plots_diff_json_with_no_plots_writes_an_empty_list(
+    runner: click.testing.CliRunner, options: tuple[str, ...], stdout: str
+) -> None:
+    """With no Plot output to compare, `plots diff --json` writes the empty list of changes it
+    writes when none changed, so stdout holds one JSON document. The plain and --md forms say no
+    plots were found."""
+    result = runner.invoke(cli.cli, ["plots", "diff", *options])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == stdout
+
+
 def test_plots_diff_explicit_file_no_stages(
     mock_discovery: PipelineLike,
     runner: click.testing.CliRunner,
