@@ -1,19 +1,28 @@
 """Process pools a stage starts inside a Pivot worker.
 
 A Pivot worker is a loky process, and CPython's process bootstrap makes ``"loky"`` the default
-start method of multiprocessing in it. The children of a ``spawn`` or ``forkserver`` pool a stage
-starts never import loky, yet each child's preparation calls ``set_start_method("loky",
-force=True)`` and raises ``ValueError: cannot find context for 'loky'``. With ``"spawn"`` as the
-worker's default start method, a stage's pool with a ``spawn``, ``forkserver``, ``fork`` or
-default context runs its tasks, and so do a ``multiprocessing.Pool``, a pool a pool child starts,
-joblib (which Pivot runs on threads inside a stage) and loky's reusable executor; a task the pool
-cannot pickle fails the stage with CPython's refusal.
+start method of multiprocessing in it, a method no ``spawn`` or ``forkserver`` child can set, since
+such a child never imports loky; Pivot sets the worker's default start method to ``"spawn"``. The
+worker holds the project's functions and classes (those of ``pipeline.py`` and of the other modules
+under the project root) as copies cloudpickle sent by value, which
+``multiprocessing.reduction.ForkingPickler`` cannot pickle by reference. In the worker, Pivot has
+that pickler send such copies by value, with Pivot's cloudpickle-based pickler; a pool's child
+unpickles them through Pivot, which has the child's own pickler do the same, so the child runs the
+worker's copies without importing ``pipeline.py``, and a pool the child starts works too. A
+standard-library function still goes by reference.
+
+So a stage's pool with a ``spawn``, ``forkserver``, ``fork`` or default context runs its tasks,
+whether a task is a function of ``pipeline.py``, a lambda written in the stage, a standard-library
+function or a function of another module of the project, and an instance of a project dataclass
+that a task returns comes back as an instance of the class the worker holds. So do a
+``multiprocessing.Pool``, a pool a pool child starts, joblib (which Pivot runs on threads inside a
+stage) and loky's reusable executor.
 
 Each row of ``_PIPELINE`` (numbered in its comments and in the test ids) is one stage of pipeline
-``pools``. Each test case runs one row's stage alone with the installed ``pivot``
-(``helpers.run_pivot``) in a fresh git project (``helpers.git_project``), once with ``pivot
-repro`` and once with ``pivot run``. Every stage returns ``str``, which Pivot writes as text to
-``data/pools/<stage>.txt``.
+``pools``. Each test case writes ``_PIPELINE`` as ``pipeline.py`` and ``_HELPERS`` as
+``helpers.py`` in a fresh git project (``helpers.git_project``) and runs one row's stage alone with
+the installed ``pivot`` (``helpers.run_pivot``), once with ``pivot repro`` and once with ``pivot
+run``. Every stage returns ``str``, which Pivot writes as text to ``data/pools/<stage>.txt``.
 """
 
 from __future__ import annotations
@@ -27,19 +36,25 @@ from tests import helpers
 if TYPE_CHECKING:
     import pathlib
 
-# A text constant, not helpers.create_pipeline_py: the pool tasks are module-level functions of
-# pipeline.py beside the stages, so a pool pickles them by reference into its children, and the
-# stages belong to pipeline `pools`. Every wait in a stage is bounded, so a broken pool fails the
-# stage rather than hanging the test.
+# A text constant, not helpers.create_pipeline_py: the stages share module-level tasks and a
+# dataclass of pipeline.py, read a function of the project's helpers.py, and belong to pipeline
+# `pools`. The worker holds every function and class of pipeline.py and helpers.py as a copy
+# cloudpickle sent by value, and a pool sends such a copy by value into its children. Every wait in
+# a stage is bounded, so a broken pool fails the stage rather than hanging the test.
 _PIPELINE = """\
 import concurrent.futures
+import dataclasses
+import math
 import multiprocessing
 import os
+import sys
 
 import joblib
 import loky
 
 from pivot import Pipeline, stage
+
+import helpers
 
 
 def square_and_method(x: int) -> tuple[int, str]:
@@ -48,6 +63,20 @@ def square_and_method(x: int) -> tuple[int, str]:
 
 def square_and_pid(x: int) -> tuple[int, int]:
     return x * x, os.getpid()
+
+
+def pipeline_imported(_: int) -> bool:
+    return "pipeline" in sys.modules
+
+
+@dataclasses.dataclass(frozen=True)
+class Point:
+    x: int
+    y: int
+
+
+def make_point(x: int) -> Point:
+    return Point(x, x * x)
 
 
 def _summary(results: list[tuple[int, str]]) -> str:
@@ -104,11 +133,14 @@ def default_pool() -> str:
         return _summary(list(pool.map(square_and_method, range(4), timeout=60)))
 
 
-# Row 6: a lambda is local to the stage, so the pool cannot pickle it
+# Row 6: the task is a lambda written in the stage, on a pool with the worker's default method
 @stage
 def default_lambda() -> str:
     with concurrent.futures.ProcessPoolExecutor(2) as pool:
-        return str(pool.submit(lambda x: x * x, 2).result(timeout=60))
+        results = pool.map(
+            lambda x: (x * x, multiprocessing.get_start_method()), range(4), timeout=60
+        )
+        return _summary(list(results))
 
 
 # Row 7
@@ -152,6 +184,46 @@ def plain() -> str:
     return "1"
 
 
+# Row 12: a standard-library task goes by reference
+@stage
+def spawn_factorial() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        return str(sum(pool.map(math.factorial, range(4), timeout=60)))
+
+
+# Row 13: the pool's child runs the worker's copy of its task and never imports pipeline.py
+@stage
+def spawn_no_import() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        results = list(pool.map(pipeline_imported, range(4), timeout=60))
+    return ",".join(sorted({str(v) for v in results}))
+
+
+# Row 14: a dataclass instance equals only an instance of the very same class, so each result
+# equals the stage's Point only when the worker gets back the class it holds
+@stage
+def spawn_dataclass() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        results = list(pool.map(make_point, range(4), timeout=60))
+    equal = sum(result == Point(x, x * x) for x, result in zip(range(4), results, strict=True))
+    return f"{equal} equal"
+
+
+# Row 15: the task is a function of helpers.py, another module of the project
+@stage
+def spawn_helpers() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        return _summary(list(pool.map(helpers.helper_square, range(4), timeout=60)))
+
+
 with Pipeline("pools") as pipeline:
     spawn_pool()
     spawn_mp_pool()
@@ -164,16 +236,24 @@ with Pipeline("pools") as pipeline:
     joblib_parallel()
     loky_executor()
     plain()
+    spawn_factorial()
+    spawn_no_import()
+    spawn_dataclass()
+    spawn_helpers()
 """
 
-_COMMANDS = ("repro", "run")
+# The project's own module helpers.py beside pipeline.py (row 15), not this test package's
+# `helpers`. Every test case writes it, so every row loads the same project.
+_HELPERS = """\
+import multiprocessing
 
-# CPython 3.13's refusal to pickle a function local to another (the lambda of row 6), raised
-# before the pickler looks up the function's module. The Job run confirms the text as printed.
-_LAMBDA_REFUSAL = "Can't get local object 'default_lambda.<locals>.<lambda>'"
+
+def helper_square(x: int) -> tuple[int, str]:
+    return x * x, multiprocessing.get_start_method()
+"""
 
 
-@pytest.mark.parametrize("command", _COMMANDS)
+@pytest.mark.parametrize("command", ["repro", "run"])
 @pytest.mark.parametrize(
     ("stage", "expected"),
     [
@@ -182,11 +262,16 @@ _LAMBDA_REFUSAL = "Can't get local object 'default_lambda.<locals>.<lambda>'"
         pytest.param("forkserver_pool", "14 forkserver", id="row3-forkserver_pool"),
         pytest.param("fork_pool", "14 fork", id="row4-fork_pool"),
         pytest.param("default_pool", "14 spawn", id="row5-default_pool"),
+        pytest.param("default_lambda", "14 spawn", id="row6-default_lambda"),
         pytest.param("start_method", "spawn", id="row7-start_method"),
         pytest.param("nested_spawn", "14 spawn", id="row8-nested_spawn"),
         pytest.param("joblib_parallel", "14 same-process", id="row9-joblib_parallel"),
         pytest.param("loky_executor", "14 loky", id="row10-loky_executor"),
         pytest.param("plain", "1", id="row11-plain"),
+        pytest.param("spawn_factorial", "10", id="row12-spawn_factorial"),
+        pytest.param("spawn_no_import", "False", id="row13-spawn_no_import"),
+        pytest.param("spawn_dataclass", "4 equal", id="row14-spawn_dataclass"),
+        pytest.param("spawn_helpers", "14 spawn", id="row15-spawn_helpers"),
     ],
 )
 def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
@@ -194,35 +279,17 @@ def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
 ) -> None:
     """A stage run by itself in a Pivot worker, by `pivot repro` or `pivot run`, starts its
     process pool and gets its tasks' results: the command exits 0 and the stage's output holds
-    exactly the sum of the tasks' squares and the start method their processes report, `spawn`
-    wherever the pool takes the worker's default, the method of its own context otherwise and
-    `loky` under loky's executor. joblib's tasks run in the stage's own process; a stage that
-    starts no pool runs as before."""
+    exactly what its tasks returned. A task that reports its square and its process's start
+    method, whether a function of pipeline.py, a lambda written in the stage or a function of
+    helpers.py, gives the sum of the squares and `spawn` wherever the pool takes the worker's
+    default, the method of its own context otherwise and `loky` under loky's executor. A
+    standard-library task runs, the pool's child never imports pipeline.py, and each dataclass
+    instance a task returns equals the stage's own. joblib's tasks run in the stage's own process;
+    a stage that starts no pool runs as before."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_PIPELINE)
+    (root / "helpers.py").write_text(_HELPERS)
 
     out = helpers.ok(helpers.run_pivot(root, home, command, f"pools/{stage}"))
 
     assert (root / "data" / "pools" / f"{stage}.txt").read_text() == expected, out
-
-
-@pytest.mark.parametrize(
-    "command",
-    [pytest.param(command, id=f"row6-default_lambda-{command}") for command in _COMMANDS],
-)
-def test_stage_that_submits_a_lambda_to_a_default_pool_fails_with_the_pickle_refusal(
-    tmp_path: pathlib.Path, command: str
-) -> None:
-    """A stage that submits a lambda to a pool with the worker's default context fails with
-    CPython's refusal to pickle the lambda, not with a pool whose children cannot start: `pivot
-    repro` or `pivot run` of it exits 1, prints the refusal and writes no output."""
-    root, home = helpers.git_project(tmp_path)
-    (root / "pipeline.py").write_text(_PIPELINE)
-
-    proc = helpers.run_pivot(root, home, command, "pools/default_lambda")
-
-    out = proc.stdout + proc.stderr
-    assert proc.returncode == 1, out
-    # Without whitespace, so a line wrapped by the console still matches
-    assert "".join(_LAMBDA_REFUSAL.split()) in "".join(out.split()), out
-    assert not (root / "data" / "pools" / "default_lambda.txt").exists(), out
