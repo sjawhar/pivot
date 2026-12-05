@@ -5,8 +5,10 @@ file by path at their top, before their first ``from pivot import`` (``pivot.met
 ``PIVOT_METRICS`` when it is imported), call ``isolate_from_shell(os.environ)``, and bind
 ``isolate_session_home`` and ``isolate_home`` into their own namespace so pytest applies them to
 their suite. Both load it under one name in ``sys.modules``, so in a run of both suites in one
-process the fixtures they bind share one ``_home_ids`` counter (a module that imports
-``tests.shell_isolation`` for its constants gets a second copy, whose fixtures nothing binds).
+process the fixtures they bind share one ``_home_ids`` counter (a module that imports or loads this
+file for its constants gets another copy, whose fixtures nothing binds: ``tests.helpers`` and
+pivot's ``test_shell_isolation.py`` import it as ``tests.shell_isolation``, and pivot-tui's
+``test_shell_isolation.py`` loads it by path).
 No conftest above both suites would do: CI runs pivot-tui's suite with ``packages/pivot-tui`` as
 its rootdir, which loads no conftest above it. This file imports nothing from Pivot or from either
 suite, and importing it changes nothing.
@@ -45,7 +47,7 @@ _MAINTENANCE_OFF_PARAMETER = "'maintenance.auto=false'"
 
 def isolate_from_shell(environ: MutableMapping[str, str]) -> None:
     """Take the shell's Pivot settings out of ``environ`` and turn off git's background
-    maintenance for every git command run with it.
+    maintenance for the git commands run with it, but for a local push's ``receive-pack``.
 
     Every ``PIVOT*`` variable but ``SHELL_VARIABLES_KEPT`` leaves, and every name in
     ``SHELL_VARIABLES_REMOVED``.
@@ -59,6 +61,14 @@ def isolate_from_shell(environ: MutableMapping[str, str]) -> None:
     shell set ``GIT_CONFIG_PARAMETERS`` (empty or not), is appended to it as ``git -c`` appends,
     after the shell's own settings there. Neither is added where it is already last, as a child
     pytest inherits it.
+
+    The setting reaches every git command run with ``environ`` except the ``receive-pack`` a
+    local ``git push`` starts, for which git clears ``GIT_CONFIG_COUNT`` and
+    ``GIT_CONFIG_PARAMETERS`` (on git 2.47.3 a ``--receive-pack`` wrapper saw
+    ``GIT_CONFIG_GLOBAL`` but neither of these), and receive-pack runs auto maintenance after it
+    receives. Of the two suites only ``tests/test_release_workflow.py`` pushes, and it sets
+    ``maintenance.auto = false`` in the gitconfig its ``GIT_CONFIG_GLOBAL`` names, which
+    receive-pack still reads.
 
     A ``GIT_CONFIG_COUNT`` that is not empty and not ASCII digits raises ``ValueError`` before
     anything changes: where the shell's entries end is then unknown.

@@ -6,11 +6,11 @@ shell, as CI runs this suite (``packages/pivot-tui`` its rootdir), and checks th
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import pathlib
 import subprocess
-import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -21,9 +21,18 @@ from pivot.config import io as config_io
 if TYPE_CHECKING:
     import click.testing
 
-# pivot-tui's conftest loads pivot's tests/shell_isolation.py under this name before any test
-# module is imported.
-_shell_isolation = sys.modules["pivot_tests_shell_isolation"]
+# pivot's tests/shell_isolation.py, loaded by path so the test reads the same constants whether or
+# not this suite's conftest loaded that file and ran its isolate_from_shell; this suite keeps
+# pivot's tests directory off sys.path. This copy, under a name of its own, stays out of
+# sys.modules, so no other module gets it by import. Importing the file changes nothing, and the
+# test reads only its constants.
+_spec = importlib.util.spec_from_file_location(
+    "pivot_tui_test_shell_isolation_constants",
+    pathlib.Path(__file__).resolve().parents[2] / "pivot" / "tests" / "shell_isolation.py",
+)
+assert _spec is not None and _spec.loader is not None
+_shell_isolation = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_shell_isolation)
 
 
 @pytest.fixture(scope="module")
