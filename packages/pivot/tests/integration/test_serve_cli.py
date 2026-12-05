@@ -187,7 +187,7 @@ def test_serve_mode_serves_a_project_whose_socket_path_exceeds_the_unix_socket_l
 
 
 # The password in demo/leak's URL. The URL is built at run time, so no source line holds a URL with
-# user-info. No output may show the password.
+# user-info. Stdout must not show the password.
 _LEAK_SECRET = "SECRET123"
 _LEAK_NETLOC = f"key:{_LEAK_SECRET}@bucket"
 
@@ -224,13 +224,22 @@ def _helper_serve_logs(stdout_path: pathlib.Path, stderr_path: pathlib.Path) -> 
 
 
 def _helper_reported(stdout: str, stage: str) -> bool:
-    """Whether a line of ``stdout`` reports ``stage``'s result: its ``stage_complete`` record in
-    JSONL, or a console line. Other JSONL records, such as ``stage_start``, name a stage before it
-    ends."""
-    return any(
-        stage in line and (not line.startswith("{") or line.startswith('{"type": "stage_complete"'))
-        for line in stdout.splitlines()
-    )
+    """Whether a line of ``stdout`` names ``stage`` and reports its result: a console line, which
+    is not JSON, or a JSONL record whose ``type`` is ``stage_complete``. Other JSONL records, such
+    as ``stage_start``, name a stage before it ends."""
+    for line in stdout.splitlines():
+        if stage not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            return True
+        if (
+            isinstance(record, dict)
+            and cast("dict[str, object]", record).get("type") == "stage_complete"
+        ):
+            return True
+    return False
 
 
 def _helper_startup_run_reported(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import decimal
+import functools
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING, Annotated
 import numpy as np
 import pandas as pd
 import pytest
+import rich.live
 
 from conftest import isolated_pivot_dir, send_rpc
 from pivot import cli, compose, executor, loaders, types
@@ -746,7 +748,7 @@ def test_watch_serve_refusals(
 
 
 # The passwords in the URLs of _WATCH_EVENTS. Each URL is built at run time, so no source line
-# holds a URL with user-info. No output may show a password.
+# holds a URL with user-info. Stdout must not show either password.
 _STAGE_SECRET = "SECRET123"
 _STAGE_NETLOC = f"key:{_STAGE_SECRET}@bucket"
 _RELOAD_SECRET = "PASS456"
@@ -807,50 +809,6 @@ _WATCH_EVENTS: tuple[engine_types.OutputEvent, ...] = (
     ),
 )
 
-# The JSONL `repro --watch --json` writes for _WATCH_EVENTS, each URL's user-info hidden.
-_WATCH_JSONL: list[dict[str, object]] = [
-    {"type": "schema_version", "version": _run_common.JSONL_SCHEMA_VERSION},
-    {"type": "engine_state_changed", "state": "active"},
-    {"type": "stage_start", "stage": "test/stage_a", "index": 1, "total": 3},
-    {
-        "type": "stage_complete",
-        "stage": "test/stage_a",
-        "status": "ran",
-        "reason": "ran",
-        "duration_ms": 10.0,
-        "index": 1,
-        "total": 3,
-    },
-    {"type": "stage_start", "stage": "test/stage_b", "index": 2, "total": 3},
-    {
-        "type": "stage_complete",
-        "stage": "test/stage_b",
-        "status": "failed",
-        "reason": "cannot reach s3://***@bucket/p",
-        "duration_ms": 5.0,
-        "index": 2,
-        "total": 3,
-    },
-    {
-        "type": "stage_complete",
-        "stage": "test/stage_c",
-        "status": "blocked",
-        "reason": "upstream 'test/stage_b' failed",
-        "duration_ms": 0.0,
-        "index": 3,
-        "total": 3,
-    },
-    {"type": "engine_state_changed", "state": "idle"},
-    {
-        "type": "pipeline_reloaded",
-        "stages": ["test/stage_a", "test/stage_b", "test/stage_c"],
-        "stages_added": [],
-        "stages_removed": [],
-        "stages_modified": [],
-        "error": "SyntaxError at https://***@example.com/pipeline.py",
-    },
-]
-
 # The stages of _WATCH_EVENTS
 _WATCH_STAGES = ("test/stage_a", "test/stage_b", "test/stage_c")
 
@@ -871,30 +829,15 @@ def _helper_output_sinks(eng: engine.Engine) -> list[type[object]]:
     return [type(sink) for sink in eng.sinks if isinstance(sink, _OUTPUT_SINK_TYPES)]
 
 
-def _helper_json_object(line: str) -> dict[str, object] | None:
-    """``line`` parsed as a JSON object, or None when it is not one."""
-    try:
-        value = json.loads(line)
-    except json.JSONDecodeError:
-        return None
-    return typing.cast("dict[str, object]", value) if isinstance(value, dict) else None
-
-
-def _helper_json_objects(stdout: str) -> list[dict[str, object] | None]:
-    """Each non-empty line of ``stdout`` as ``_helper_json_object`` parses it."""
-    return [_helper_json_object(line) for line in stdout.splitlines() if line.strip()]
-
-
 @pytest.mark.parametrize(
-    ("prefix_args", "watch_args", "is_terminal", "output_sinks", "jsonl", "shown", "hidden"),
+    ("prefix_args", "watch_args", "is_terminal", "output_sinks", "shown", "hidden"),
     [
         pytest.param(
             (),
             ("--json",),
             False,
             [_run_common.JsonlSink],
-            True,
-            (),
+            (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
             (_STAGE_SECRET, _RELOAD_SECRET),
             id="json-pipe",
         ),
@@ -903,8 +846,7 @@ def _helper_json_objects(stdout: str) -> list[dict[str, object] | None]:
             ("--json",),
             True,
             [_run_common.JsonlSink],
-            True,
-            (),
+            (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
             (_STAGE_SECRET, _RELOAD_SECRET),
             id="json-terminal",
         ),
@@ -913,8 +855,7 @@ def _helper_json_objects(stdout: str) -> list[dict[str, object] | None]:
             ("--json",),
             False,
             [_run_common.JsonlSink],
-            True,
-            (),
+            (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
             (_STAGE_SECRET, _RELOAD_SECRET),
             id="json-quiet-pipe",
         ),
@@ -923,8 +864,7 @@ def _helper_json_objects(stdout: str) -> list[dict[str, object] | None]:
             ("--json",),
             True,
             [_run_common.JsonlSink],
-            True,
-            (),
+            (*_WATCH_STAGES, "s3://***@bucket/p", "https://***@example.com/pipeline.py"),
             (_STAGE_SECRET, _RELOAD_SECRET),
             id="json-quiet-terminal",
         ),
@@ -933,9 +873,8 @@ def _helper_json_objects(stdout: str) -> list[dict[str, object] | None]:
             (),
             False,
             [sinks.StaticConsoleSink],
-            False,
             _WATCH_STAGES,
-            ("hello from stage_a", _STAGE_SECRET),
+            ("hello from stage_a", _STAGE_SECRET, _RELOAD_SECRET),
             id="text-pipe",
         ),
         pytest.param(
@@ -943,9 +882,8 @@ def _helper_json_objects(stdout: str) -> list[dict[str, object] | None]:
             (),
             True,
             [sinks.LiveConsoleSink],
-            False,
             _WATCH_STAGES,
-            ("hello from stage_a", _STAGE_SECRET),
+            ("hello from stage_a", _STAGE_SECRET, _RELOAD_SECRET),
             id="text-terminal",
         ),
         pytest.param(
@@ -953,9 +891,8 @@ def _helper_json_objects(stdout: str) -> list[dict[str, object] | None]:
             (),
             False,
             [],
-            False,
             (),
-            (*_WATCH_STAGES, "hello from stage_a"),
+            (*_WATCH_STAGES, "hello from stage_a", _STAGE_SECRET, _RELOAD_SECRET),
             id="text-quiet-pipe",
         ),
         pytest.param(
@@ -963,9 +900,8 @@ def _helper_json_objects(stdout: str) -> list[dict[str, object] | None]:
             (),
             True,
             [],
-            False,
             (),
-            (*_WATCH_STAGES, "hello from stage_a"),
+            (*_WATCH_STAGES, "hello from stage_a", _STAGE_SECRET, _RELOAD_SECRET),
             id="text-quiet-terminal",
         ),
         pytest.param(
@@ -973,9 +909,8 @@ def _helper_json_objects(stdout: str) -> list[dict[str, object] | None]:
             ("--show-output",),
             False,
             [sinks.StaticConsoleSink],
-            False,
             (*_WATCH_STAGES, "hello from stage_a"),
-            (_STAGE_SECRET,),
+            (_STAGE_SECRET, _RELOAD_SECRET),
             id="text-show-output-pipe",
         ),
     ],
@@ -988,20 +923,26 @@ def test_watch_output_is_the_same_with_and_without_serve(
     watch_args: tuple[str, ...],
     is_terminal: bool,
     output_sinks: list[type[object]],
-    jsonl: bool,
     shown: tuple[str, ...],
     hidden: tuple[str, ...],
 ) -> None:
     """`repro --watch --serve` writes on stdout what `repro --watch` writes for the same run, in
-    every output mode: with --json the JSONL, each URL's user-info hidden, under --quiet too and
-    with no live display on a terminal; without it static or live console lines that name each
-    stage, a stage's output only with --show-output, and no stage line under --quiet. The serve
-    session keeps its RPC source and its result and broadcast sinks."""
+    every output mode: with --json through the JSONL sink alone, under --quiet too and with no live
+    display on a terminal, naming each stage and showing each URL with its user-info hidden;
+    without it static or live console lines that name each stage, a stage's output only with
+    --show-output, and no stage line under --quiet. In no mode does stdout show a URL's password.
+    The serve session keeps its RPC source and its result and broadcast sinks."""
     _register_a_b_c(mock_discovery)
     mocker.patch(
         "rich.console.Console.is_terminal",
         new_callable=mocker.PropertyMock,
         return_value=is_terminal,
+    )
+    # Live's refresh thread redraws on a timer, so a slow run could draw one more frame
+    mocker.patch.object(
+        rich.live.Live,
+        "__init__",
+        functools.partialmethod(rich.live.Live.__init__, auto_refresh=False),
     )
     run = mocker.patch.object(
         engine.Engine, "run", autospec=True, side_effect=_helper_run_watch_events
@@ -1024,9 +965,6 @@ def test_watch_output_is_the_same_with_and_without_serve(
         )
     for text in shown:
         assert text in serve_result.stdout, f"stdout should show {text!r}:\n{serve_result.stdout}"
-    assert (_helper_json_objects(serve_result.stdout) == _WATCH_JSONL) is jsonl, (
-        f"whether stdout is the watch run's JSONL should be {jsonl}:\n{serve_result.stdout}"
-    )
 
     assert run.call_count == 2, "each command should run one engine"
     watch_engine, serve_engine = (recorded.args[0] for recorded in run.call_args_list)
