@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import re
@@ -187,13 +188,12 @@ def config_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-@pytest.fixture
-def umask(request: pytest.FixtureRequest) -> Generator[int]:
-    """The process umask set to the test's parameter, and the previous umask back after it."""
-    value = int(request.param)
+@contextlib.contextmanager
+def _helper_umask(value: int) -> Generator[None]:
+    """The process umask set to ``value`` inside the block, and the previous umask back after it."""
     previous = os.umask(value)
     try:
-        yield value
+        yield
     finally:
         os.umask(previous)
 
@@ -437,6 +437,8 @@ def test_add_remote_refuses_a_config_that_is_not_a_mapping(config_project: Path)
     [
         pytest.param("# keep me\n", id="final-newline"),
         pytest.param("# keep me", id="no-final-newline"),
+        pytest.param("%YAML 1.2\n---\n# keep me\n...\n", id="directive-and-markers"),
+        pytest.param("~\n# keep me\n", id="bare-null"),
     ],
 )
 def test_add_remote_keeps_a_file_of_only_comments(config_project: Path, before: str) -> None:
@@ -475,19 +477,17 @@ def test_remove_remote_held_by_the_global_file_names_it_and_changes_no_file(
 # -----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("umask", [pytest.param(0o022, id="umask-022")], indirect=True)
 @pytest.mark.parametrize(
     "mode", [pytest.param(0o644, id="mode-644"), pytest.param(0o664, id="mode-664")]
 )
-def test_add_remote_keeps_the_mode_of_the_project_file(
-    config_project: Path, umask: int, mode: int
-) -> None:
+def test_add_remote_keeps_the_mode_of_the_project_file(config_project: Path, mode: int) -> None:
     """An edited project file keeps its own mode, not the umask's (0o664 under umask 0o022)."""
     config_path = config_project / ".pivot" / "config.yaml"
     config_path.write_text("core:\n  max_workers: 4\n")
     config_path.chmod(mode)
 
-    remote_config.add_remote("origin", "s3://b/p")
+    with _helper_umask(0o022):
+        remote_config.add_remote("origin", "s3://b/p")
 
     assert stat.S_IMODE(config_path.stat().st_mode) == mode
 
@@ -498,7 +498,6 @@ def test_add_remote_keeps_the_mode_of_the_project_file(
         pytest.param(0o022, 0o644, id="umask-022"),
         pytest.param(0o027, 0o640, id="umask-027"),
     ],
-    indirect=["umask"],
 )
 def test_add_remote_creates_the_project_file_with_the_umask_mode(
     config_project: Path, umask: int, expected_mode: int
@@ -506,39 +505,32 @@ def test_add_remote_creates_the_project_file_with_the_umask_mode(
     """A project file the edit creates gets the mode a new file gets under the umask."""
     config_path = config_project / ".pivot" / "config.yaml"
 
-    remote_config.add_remote("origin", "s3://b/p")
+    with _helper_umask(umask):
+        remote_config.add_remote("origin", "s3://b/p")
 
     assert stat.S_IMODE(config_path.stat().st_mode) == expected_mode
 
 
-def _helper_absolute_link(root: Path) -> str:
-    return str(root / "elsewhere" / "config.yaml")
-
-
-def _helper_relative_link(root: Path) -> str:
-    return "../elsewhere/config.yaml"
-
-
-@pytest.mark.parametrize("umask", [pytest.param(0o022, id="umask-022")], indirect=True)
 @pytest.mark.parametrize(
-    "link_text",
+    "relative",
     [
-        pytest.param(_helper_absolute_link, id="absolute"),
-        pytest.param(_helper_relative_link, id="relative"),
+        pytest.param(None, id="absolute"),
+        pytest.param("../elsewhere/config.yaml", id="relative"),
     ],
 )
 def test_add_remote_writes_through_a_link_to_a_missing_project_file(
-    config_project: Path, umask: int, link_text: Callable[[Path], str]
+    config_project: Path, relative: str | None
 ) -> None:
     """A project file that is a link to a file not yet made stays that link; the edit makes the
     file it names, with the umask's mode."""
     target = config_project / "elsewhere" / "config.yaml"
     target.parent.mkdir()
     config_path = config_project / ".pivot" / "config.yaml"
-    link = link_text(config_project)
+    link = relative or str(target)
     config_path.symlink_to(link)
 
-    remote_config.add_remote("origin", "s3://b/p")
+    with _helper_umask(0o022):
+        remote_config.add_remote("origin", "s3://b/p")
 
     assert config_path.is_symlink(), "the project file is no longer a link"
     assert os.readlink(config_path) == link

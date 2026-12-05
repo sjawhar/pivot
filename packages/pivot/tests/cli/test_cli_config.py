@@ -406,16 +406,20 @@ def test_config_set_keeps_a_file_of_only_comments(tmp_path: pathlib.Path) -> Non
     assert config_path.read_text() == "# keep me\nremotes:\n  origin: s3://b/p\n"
 
 
-def test_config_set_keeps_the_mode_of_the_project_file(tmp_path: pathlib.Path) -> None:
-    """`config set` leaves the project file's mode as it was."""
+@pytest.mark.parametrize(
+    "mode", [pytest.param(0o644, id="mode-644"), pytest.param(0o604, id="mode-604")]
+)
+def test_config_set_keeps_the_mode_of_the_project_file(tmp_path: pathlib.Path, mode: int) -> None:
+    """`config set` leaves the project file's mode as it was, one no common umask gives a new
+    file (0o604) included."""
     root, home = helpers.git_project(tmp_path)
     config_path = root / ".pivot" / "config.yaml"
     config_path.write_text("core:\n  max_workers: 4\n")
-    config_path.chmod(0o644)
+    config_path.chmod(mode)
 
     helpers.ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://b/p"))
 
-    assert stat.S_IMODE(config_path.stat().st_mode) == 0o644
+    assert stat.S_IMODE(config_path.stat().st_mode) == mode
 
 
 def test_config_set_global_writes_through_a_linked_global_file(tmp_path: pathlib.Path) -> None:
