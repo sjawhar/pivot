@@ -119,6 +119,13 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     file with no `mode` (over an in-memory buffer or a `subprocess` pipe) is left to cloudpickle,
     which refuses it. A `typing.TypeVar` that no module holds by its name, such as a worker's
     copy, goes by value as a class does (`core._sent_by_value`).
+    Inside what goes by value, `core._JobPickler` keeps the reducers of the `ForkingPickler` dump
+    it serves, so a `Queue` or a `Pipe` that a nested process target captures still passes its
+    descriptors to the child as the standard library does; a module copy that has a version goes
+    by value even where `sys.modules` holds another module of its name (one a stage body
+    imported); a read-only file's copy keeps the sender's `newline` mode
+    (`core._copy_splitting_as`); and `sys.stdin`, `sys.stdout` and `sys.stderr` keep cloudpickle's
+    handling whatever their mode, before the `+` refusal can reach them.
     Under loky's start method a stage's default-context `Queue`, `SimpleQueue` and `Process`
     pickled with loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`
@@ -127,13 +134,12 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     `Pickler._dynamic_function_reduce` gives a function (`core._FunctionReduce`), which
     `core._JobPickler` overrides and, for a function that has a version, refuses with a
     `PicklingError` in any other form; its private `_make_function` and `_function_setstate`; and
-    the reduce value its private `_module_reduce` gives a module it sends by value
-    (`core._ModuleReduce`, naming `dynamic_subimport`), any other form of which keeps
-    cloudpickle's reduce. `core.py` reads `_make_function`, `_function_setstate`, `_module_reduce`
-    and `dynamic_subimport` at import with the same refusal as the class tracker.
-    `test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads` and
-    `test_cloudpickle_reduces_a_module_it_sends_by_value_in_the_form_pivot_reads` fail on a
-    release that changes them.
+    its private `_module_reduce`, which a module without a version keeps (`core._reduce_module`
+    builds a versioned module's contents itself, as `_module_reduce` does for a module it sends by
+    value). `core.py` reads `_make_function`, `_function_setstate` and `_module_reduce` at import
+    with the same refusal as the class tracker.
+    `test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads` fails on a
+    release that changes the reduce value of a function.
 
   Everything else pickles as the standard library pickles it, byte for byte. loky's own traffic
   does not use `ForkingPickler`: its queues and its process start use loky's pickler. Tests:

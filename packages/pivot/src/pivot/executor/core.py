@@ -274,13 +274,6 @@ type _FunctionReduce = tuple[
     object, tuple[object, dict[str, object], object, object, object], object, object, object, object
 ]
 
-# The reduce value cloudpickle's pickler gives a module it sends by value, one ``sys.modules`` does
-# not hold (its private ``_module_reduce``): ``(dynamic_subimport, (name, contents))``, where
-# ``contents`` is the module's dictionary less ``__builtins__``, which ``dynamic_subimport`` sets.
-type _ModuleReduce = tuple[
-    typing.Callable[..., _stdlib_types.ModuleType], tuple[object, dict[str, object]]
-]
-
 # The cloudpickle releases whose internals this module reads; ``packages/pivot/pyproject.toml``
 # caps cloudpickle to the same range.
 _SUPPORTED_CLOUDPICKLE: Final = "cloudpickle>=3.0,<3.2"
@@ -291,15 +284,13 @@ _SUPPORTED_CLOUDPICKLE: Final = "cloudpickle>=3.0,<3.2"
 # the worker would load registries of empty classes silently, the builder and the state setter
 # its reduce of a function names (``_make_function``, ``_function_setstate``), which
 # ``_JobPickler`` checks for before it loads a function into its module's namespace, and its
-# reduce of a module (``_module_reduce``) with the loader that reduce names for a module it sends
-# by value (``dynamic_subimport``), which ``_JobPickler`` checks for before it loads a module as
-# its version's module.
+# reduce of a module (``_module_reduce``), which ``_JobPickler`` keeps for a module that has no
+# module version (``_reduce_module``).
 try:
     _TRACKED_CLASSES: Final[Mapping[str, type]] = cloudpickle_module._DYNAMIC_CLASS_TRACKER_BY_ID  # pyright: ignore[reportPrivateUsage] - cloudpickle keeps no public class tracker
     _MAKE_FUNCTION: Final = cloudpickle_module._make_function  # pyright: ignore[reportPrivateUsage] - cloudpickle's reduce of a function names it
     _FUNCTION_SETSTATE: Final = cloudpickle_module._function_setstate  # pyright: ignore[reportPrivateUsage] - cloudpickle's reduce of a function names it
     _MODULE_REDUCE: Final = cloudpickle_module._module_reduce  # pyright: ignore[reportPrivateUsage] - cloudpickle's dispatch table names it for a module
-    _DYNAMIC_SUBIMPORT: Final = cloudpickle_module.dynamic_subimport
 except AttributeError as error:
     raise ImportError(
         f"Pivot supports {_SUPPORTED_CLOUDPICKLE}, and cloudpickle {cloudpickle.__version__} is "
@@ -529,10 +520,10 @@ def _forking_reducer_override(
     type only cloudpickle pickles (``_TYPES_ONLY_CLOUDPICKLE_PICKLES``), such as a module, go as
     the bytes ``_dumps_by_value`` makes of them, which ``_load_by_value`` loads, and a failure to
     make them raises ``pickle.PicklingError`` naming the object, though a text file whose mode
-    holds ``+`` raises ``TypeError`` (``_reduce_text_file``). Anything else gets
-    ``NotImplemented``, so ``ForkingPickler`` pickles it as it does without the override: a
-    builtin type among them, which cloudpickle sends by name though ``_sent_by_value`` accepts
-    some (``NoneType``).
+    holds ``+``, other than a standard stream, raises ``TypeError``
+    (``_refuse_file_open_for_update``). Anything else gets ``NotImplemented``, so
+    ``ForkingPickler`` pickles it as it does without the override: a builtin type among them,
+    which cloudpickle sends by name though ``_sent_by_value`` accepts some (``NoneType``).
 
     The worker holds as copies what the coordinator sent it by value, among them the functions
     and classes of the root's modules whose dotted names map to their files
@@ -562,7 +553,7 @@ def _forking_reducer_override(
     elif isinstance(obj, io.TextIOWrapper):
         _refuse_file_open_for_update(obj)
     try:
-        data = _dumps_by_value(obj)
+        data = _dumps_by_value(obj, pickler.dispatch_table)
     except Exception as error:
         # A ``concurrent.futures`` pool's feeder replaces ``__cause__`` with the formatted
         # traceback as text, so the message names the error to keep it readable as ``str(error)``
@@ -576,19 +567,31 @@ def _forking_reducer_override(
     return _load_by_value, (held_before, data)
 
 
+# A dispatch table, as typeshed declares ``pickle.Pickler.dispatch_table``: ``Any`` for the object
+# a reducer takes, whose type is its key, which no static type ties to the reducer.
+type _DispatchTable = Mapping[type, typing.Callable[[Any], str | tuple[Any, ...]]]
+
+
 @final
 class _JobPickler(Pickler):
     """``Pickler`` with ``_JOB_REDUCERS`` over its dispatch table, at the highest protocol, as loky
     pickles each call for a worker (``_get_executor``), built here rather than read from loky's
-    process-wide pickler, and without loky's own reducers. A function it sends by value that has
-    a module version loads into the namespace the loading process keeps for that version
-    (``_dynamic_function_reduce``), a module it sends by value that has one loads as the module
-    whose dictionary that namespace is (``_reduce_module``), and a text file whose mode holds
-    ``+`` raises ``TypeError`` (``_reduce_text_file``)."""
+    process-wide pickler, and without loky's own reducers. It keeps the reducers of the
+    ``ForkingPickler`` dump it serves (``forking_table``), which ``multiprocessing.reduction``
+    registers for a ``Connection`` and a socket, so a ``Queue`` or a ``Pipe`` that what it sends
+    by value captures still passes its descriptors to the process being started. A function it
+    sends by value that has a module version loads into the namespace the loading process keeps
+    for that version (``_dynamic_function_reduce``), a module that has one goes by value and loads
+    as the module whose dictionary that namespace is (``_reduce_module``), and a text file whose
+    mode holds ``+``, other than a standard stream, raises ``TypeError``
+    (``_refuse_file_open_for_update``)."""
 
-    def __init__(self, file: io.BytesIO) -> None:
-        # The C pickler reads its dispatch table as it is initialized, not later.
+    def __init__(self, file: io.BytesIO, forking_table: _DispatchTable) -> None:
+        # The C pickler reads its dispatch table as it is initialized, not later. cloudpickle's
+        # own entries win over copyreg's, as in its ``ChainMap``, and the ``ForkingPickler``
+        # dump's other reducers fill the rest.
         self.dispatch_table = {
+            **forking_table,
             **Pickler.dispatch_table,
             **_JOB_REDUCERS,
             _stdlib_types.ModuleType: _reduce_module,
@@ -754,21 +757,22 @@ def _set_function_state(func: _stdlib_types.FunctionType, state: _FunctionState)
 # ``tuple[Any, ...]``, as for ``_reduce_text_file``: typeshed declares no dispatch table's reduce
 # value with a state setter.
 def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
-    """``_JobPickler``'s reduce of ``module``: cloudpickle's (``_module_reduce``), which sends a
-    module ``sys.modules`` holds by its name and makes any other a new module at each load, except
-    where cloudpickle sends ``module`` by value in the form ``_ModuleReduce`` and ``module`` has a
-    module version (``_module_version``). Then it loads as the module the loading process keeps for
-    that version (``_module_of_version``), the one whose dictionary the version's functions load
-    into, so an initializer and a task sent apart whose globals hold a project module read and set
-    one module, as in an imported program. Its contents go in the state, with the version, for
-    ``_set_module_contents`` to set once they have unpickled (``_HELD_BEFORE_MESSAGE`` says why)."""
-    reduced = _MODULE_REDUCE(module)
-    if not _is_module_reduce(reduced):
-        return reduced
+    """``_JobPickler``'s reduce of ``module``: cloudpickle's (``_module_reduce``), which sends by
+    name a module whose name ``sys.modules`` holds and makes any other a new module at each load,
+    except where ``module`` has a module version (``_module_version``). Then it goes by value even
+    where ``sys.modules`` holds another module of its name (one a stage body imported), and loads
+    as the module the loading process keeps for that version (``_module_of_version``), the one
+    whose dictionary the version's functions load into, so an initializer and a task sent apart
+    whose globals hold a project module read and set one module, as in an imported program. Its
+    contents go in the state, with the version, for ``_set_module_contents`` to set once they have
+    unpickled (``_HELD_BEFORE_MESSAGE`` says why)."""
     version = _module_version(module.__dict__)
     if version is None:
-        return reduced
-    _, (_, contents) = reduced
+        return _MODULE_REDUCE(module)
+    # The contents cloudpickle sends of a module it sends by value, as its ``_module_reduce``
+    # (3.1.2) makes them: ``state = obj.__dict__.copy(); state.pop("__builtins__", None)``.
+    contents = module.__dict__.copy()
+    contents.pop("__builtins__", None)
     return (
         _module_of_version,
         (version,),
@@ -779,23 +783,13 @@ def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
     )
 
 
-def _is_module_reduce(reduced: tuple[object, ...]) -> typing.TypeGuard[_ModuleReduce]:
-    """Whether ``reduced`` has the form of ``_ModuleReduce``, with cloudpickle's own loader, whose
-    arguments ``_reduce_module`` reads."""
-    if len(reduced) != 2 or reduced[0] is not _DYNAMIC_SUBIMPORT:
-        return False
-    args = reduced[1]
-    arguments = cast("tuple[object, ...]", args) if isinstance(args, tuple) else ()
-    return len(arguments) == 2 and isinstance(arguments[1], dict)
-
-
 def _set_module_contents(
     module: _stdlib_types.ModuleType, state: tuple[_ModuleVersion, dict[str, object]]
 ) -> None:
     """The state setter of a module ``_reduce_module`` loads as its version's module: ``state``
     is that version and the module's contents. Set on ``module`` each name of the contents that it
     did not hold before the message being loaded touched the version (``_HELD_BEFORE_MESSAGE``),
-    and ``__builtins__`` as ``dynamic_subimport`` sets it."""
+    and ``__builtins__`` as cloudpickle's ``dynamic_subimport`` sets it."""
     version, contents = state
     namespace = module.__dict__
     held = _HELD_BEFORE_MESSAGE.get()[version]
@@ -807,23 +801,25 @@ def _set_module_contents(
 # table's reduce value (``pickle.Pickler.dispatch_table``), the form cloudpickle's reduce takes.
 def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
     """``_JobPickler``'s reduce of ``file``: cloudpickle's, from its ``Pickler.dispatch_table``,
-    but for a mode holding ``+``, which raises ``TypeError`` (``_refuse_file_open_for_update``),
-    since writes to the copy would be lost without an error. A file held in what this pickler
-    sends by value (a function's global, a class attribute, a module's dictionary) reaches this
-    table, never ``_forking_reducer_override``, whose ``PicklingError`` naming what it sent then
-    holds that ``TypeError`` in its message, and as its cause where it is raised. The override
-    refuses a file that ``ForkingPickler`` meets itself before it pickles it, so that
-    ``TypeError`` comes alone.
+    with the copy made here, but for a mode holding ``+``, which raises ``TypeError``
+    (``_refuse_file_open_for_update``), since writes to the copy would be lost without an error. A
+    file held in what this pickler sends by value (a function's global, a class attribute, a
+    module's dictionary) reaches this table, never ``_forking_reducer_override``, whose
+    ``PicklingError`` naming what it sent then holds that ``TypeError`` in its message, and as its
+    cause where it is raised. The override refuses a file that ``ForkingPickler`` meets itself
+    before it pickles it, so that ``TypeError`` comes alone.
 
     The copy, an ``io.StringIO``, is the file's whole decoded text at the character the sender
     had read to, since a ``StringIO`` is sought by character and the file's ``tell()`` is an
-    opaque number that need not count characters. cloudpickle seeks its copy to that number,
-    which can be too large for ``StringIO.seek``, so cloudpickle copies the file here from its
-    start, where ``tell()`` is 0. A closed file, a standard stream, a file not open for reading
-    and a tty go to cloudpickle as they are: it sends ``sys.stdout`` and ``sys.stderr`` by
-    reference and refuses the rest, so no copy comes of them, and seeking an open one would only
-    flush its buffer, move a descriptor's offset that another process can share, or drop the
-    input a tty has buffered."""
+    opaque number that need not count characters, and it splits lines as the file does
+    (``_copy_splitting_as``). cloudpickle seeks its copy to that number, which can be too large
+    for ``StringIO.seek``, and gives it the default ``newline``, so the copy is made here from the
+    lines the file's own ``readline()`` gives from its start, where ``tell()`` is 0, in
+    cloudpickle's form. A closed file, a standard stream, a file not open for reading and a tty go
+    to cloudpickle as they are: it sends ``sys.stdout`` and ``sys.stderr`` by reference and
+    refuses the rest, so no copy comes of them, and seeking an open one would only flush its
+    buffer, move a descriptor's offset that another process can share, or drop the input a tty
+    has buffered."""
     _refuse_file_open_for_update(file)
     cloudpickle_reduce = Pickler.dispatch_table[io.TextIOWrapper]
     if (
@@ -842,27 +838,60 @@ def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
     try:
         file.seek(0)
         reduced = cloudpickle_reduce(file)
+        file.seek(0)
+        lines = list(iter(file.readline, ""))
         file.seek(cookie)
         rest = file.read()
     finally:
         file.seek(cookie)
     match reduced:
-        case (_, (io.StringIO() as copy,)):
-            # Not before the copy's start where the file changed between the two reads.
-            copy.seek(max(0, len(copy.getvalue()) - len(rest)))
+        case (rebuild, (io.StringIO(),)):
+            text = "".join(lines)
+            copy = _copy_splitting_as(text, lines)
+            if copy is None:
+                raise pickle.PicklingError(
+                    f"Pivot cannot copy {file!r}: no newline mode it knows splits the file's text "
+                    + "into the lines its readline() gives."
+                )
+            # Not before the copy's start where the file changed between the reads.
+            copy.seek(max(0, len(text) - len(rest)))
+            copy.name = file.name
+            return rebuild, (copy,)
         case _:
             raise pickle.PicklingError(
                 f"cloudpickle {cloudpickle.__version__} reduces {file!r} in a form Pivot does not "
                 + "read, so Pivot cannot seek its copy to where the file was read to. Pivot "
                 + f"supports {_SUPPORTED_CLOUDPICKLE}."
             )
-    return reduced
+
+
+# The ``newline`` modes ``_copy_splitting_as`` tries, in order. A file opened with ``newline=None``
+# translates each line ending to ``"\n"`` as it reads, so ``"\n"`` serves it.
+_COPY_NEWLINES: Final = ("\n", "", "\r", "\r\n")
+
+
+def _copy_splitting_as(text: str, lines: list[str]) -> io.StringIO | None:
+    """An ``io.StringIO`` of ``text``, the joined ``lines`` a text file's ``readline()`` gave,
+    whose ``readline()`` gives those ``lines``: with the first ``newline`` of ``_COPY_NEWLINES``
+    that splits ``text`` so, since ``TextIOWrapper`` keeps its own private. Where several do, the
+    copy reads ``text`` alike under each. None where none does."""
+    for newline in _COPY_NEWLINES:
+        copy = io.StringIO(newline=newline)
+        # ``__setstate__``, with which pickle restores a ``StringIO``, keeps ``text`` as it is,
+        # where the constructor and ``write`` turn its ``"\n"`` into ``"\r"`` or ``"\r\n"``.
+        copy.__setstate__((text, newline, 0, None))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType] - typeshed declares no StringIO.__setstate__
+        if all(copy.readline() == line for line in lines):
+            return copy
+    return None
 
 
 def _refuse_file_open_for_update(file: io.TextIOWrapper) -> None:
-    """Raise ``TypeError`` where ``file``'s mode holds ``+`` (``_reduce_text_file``). A text file
-    with no ``mode`` (over an in-memory buffer or a ``subprocess`` pipe) is left to cloudpickle,
-    which refuses it."""
+    """Raise ``TypeError`` where ``file``'s mode holds ``+`` (``_reduce_text_file``), unless
+    ``file`` is ``sys.stdin``, ``sys.stdout`` or ``sys.stderr``, which keep cloudpickle's handling:
+    it sends the last two by name and refuses the first. A text file with no ``mode`` (over an
+    in-memory buffer or a ``subprocess`` pipe) is left to cloudpickle, which refuses it."""
+    if file in (sys.stdin, sys.stdout, sys.stderr):
+        return
     mode = getattr(file, "mode", "")
     if "+" in mode:
         raise TypeError(
@@ -871,11 +900,12 @@ def _refuse_file_open_for_update(file: io.TextIOWrapper) -> None:
         )
 
 
-def _dumps_by_value(obj: object) -> bytes:
+def _dumps_by_value(obj: object, forking_table: _DispatchTable) -> bytes:
     """``obj`` pickled with ``_JobPickler``, as the coordinator pickles the stage's code for the
-    worker, for ``_load_by_value`` to load (``_forking_reducer_override``)."""
+    worker, with ``forking_table``, the dispatch table of the ``ForkingPickler`` dump it serves,
+    for ``_load_by_value`` to load (``_forking_reducer_override``)."""
     buffer = io.BytesIO()
-    _JobPickler(buffer).dump(obj)
+    _JobPickler(buffer, forking_table).dump(obj)
     return buffer.getvalue()
 
 

@@ -35,6 +35,8 @@ import fractions
 import io
 import logging
 import math
+import multiprocessing
+import multiprocessing.context
 import os
 import pickle
 import subprocess
@@ -42,7 +44,7 @@ import sys
 import types
 import weakref
 from multiprocessing import reduction
-from typing import TYPE_CHECKING, Any, AnyStr, ClassVar, TypeVar, cast, override
+from typing import TYPE_CHECKING, Any, AnyStr, ClassVar, TypeVar, cast, final, override
 
 import cloudpickle
 import pandas as pd
@@ -1124,6 +1126,72 @@ def test_a_stage_pool_names_a_copy_it_cannot_send_by_value(
     assert "_thread.lock" in str(cause), "cloudpickle's error should name the lock"
 
 
+# A project module whose function makes one that sends on a connection it captures, as a nested
+# process target captures the connections of a stage's queue.
+_SENDS_ON_A_CONNECTION = """\
+def make(connection):
+    def send(value):
+        connection.send(value)
+
+    return send
+"""
+
+
+@final
+class _DupFdStub:
+    """What ``_SpawningPopenStub`` gives for a descriptor it duplicates for the child."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+
+
+@final
+class _SpawningPopenStub:
+    """The process ``multiprocessing`` is starting, which it sets while ``ForkingPickler`` pickles
+    what goes to that process (``multiprocessing.context.set_spawning_popen``): it records each
+    descriptor a connection pickled meanwhile duplicates for the child."""
+
+    DupFd = _DupFdStub
+
+    def __init__(self) -> None:
+        self.duplicated = list[int]()
+
+    def duplicate_for_child(self, fd: int) -> int:
+        self.duplicated.append(fd)
+        return fd
+
+
+def _helper_duplicated_while_spawning(obj: object) -> list[int]:
+    """The descriptors duplicated for the child while ``ForkingPickler`` pickles ``obj`` as
+    ``multiprocessing`` pickles what goes to a process it starts."""
+    spawning = _SpawningPopenStub()
+    multiprocessing.context.set_spawning_popen(spawning)
+    try:
+        reduction.ForkingPickler.dumps(obj)
+    finally:
+        multiprocessing.context.set_spawning_popen(None)
+    return spawning.duplicated
+
+
+def test_a_stage_pool_sends_a_connection_a_copy_captures_as_the_standard_library_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 27: a connection that a copy of a project function captures, as a nested process
+    target captures a stage's ``Queue``, goes inside the copy as ``ForkingPickler`` sends it
+    alone, its descriptor duplicated for the process being started, not as a number that process
+    does not hold."""
+    make = _helper_held_copies(monkeypatch, _SENDS_ON_A_CONNECTION, "wp_connection")["make"]
+    _helper_install_override(monkeypatch)
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    with reader, writer:
+        alone = _helper_duplicated_while_spawning(writer)
+        inside_a_copy = _helper_duplicated_while_spawning(make(writer))
+        fd = writer.fileno()
+
+    assert alone == [fd], "ForkingPickler should duplicate the descriptor for the child"
+    assert inside_a_copy == alone, "inside a copy the connection should go as it goes alone"
+
+
 # Each value reaches the override, whole or in part: the C pickler pickles an exact `int`, `str`,
 # `list` or `dict` itself before it asks the override, but not what such a list or dict holds.
 @pytest.mark.parametrize(
@@ -1633,25 +1701,6 @@ def test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_read
     assert isinstance(slot_state, dict) and slot_state["__globals__"] == {"VALUE": 0}, state
     assert listitems is None and dictitems is None, reduced
     assert set_state is cloudpickle_module._function_setstate, set_state
-
-
-def test_cloudpickle_reduces_a_module_it_sends_by_value_in_the_form_pivot_reads() -> None:
-    """Loading a module as the module of its version reads the reduce value that cloudpickle
-    gives a module it sends by value, one ``sys.modules`` does not hold (its private
-    ``_module_reduce``): ``(dynamic_subimport, (name, contents))``, where ``contents`` is the
-    module's dictionary less ``__builtins__``, so a cloudpickle release that changes that form
-    fails here."""
-    module = types.ModuleType("wp_unimported")
-    exec("MODEL = 0\n", module.__dict__)  # noqa: S102 - a module made in the test
-
-    reduced = cast("object", cloudpickle_module._module_reduce(module))
-
-    parts = _tuple_items(reduced)
-    assert len(parts) == 2, reduced
-    make, args = parts
-    assert make is cloudpickle_module.dynamic_subimport, make
-    expected = {name: value for name, value in vars(module).items() if name != "__builtins__"}
-    assert _tuple_items(args) == ("wp_unimported", expected), args
 
 
 def _tuple_items(value: object) -> tuple[object, ...]:

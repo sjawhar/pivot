@@ -120,6 +120,13 @@ event, so logs cannot cross run boundaries. A manager that cannot be reached whe
   a module the worker imported holds by its qualified name goes by name, and the child imports it
   from its file
 
+Inside what goes by value, `ForkingPickler`'s own reducers still apply, so a `Queue` or a `Pipe`
+that a nested process target captures passes its descriptors to the child; a module copy that has
+a version goes by value even where `sys.modules` holds another module of its name; a text file
+open for reading arrives as a copy that keeps the sender's newline mode; and `sys.stdin`,
+`sys.stdout` and `sys.stderr` keep cloudpickle's handling, while any other file open for update
+is refused.
+
 ### Module globals in a stage's pool
 
 Each process keeps one namespace per version of a module whose copies the worker holds with the
