@@ -111,15 +111,12 @@ event, so logs cannot cross run boundaries. A manager that cannot be reached whe
 - **Safety** - Avoids fork() issues with threads (Python 3.13+ deprecates fork in multithreaded contexts)
 - **Compatibility** - Works on macOS and Linux
 - **Clean state** - Each worker starts fresh without inherited state
-- **Stage pools** - Inside a worker, the default start method is `spawn` (`core._init_worker`
-  sets it), so a process pool a stage starts without naming a start method starts fresh
-  interpreters too, and a stage's `spawn` and `forkserver` pools work: a loky worker starts with
-  `loky` as its default, which their children, never having imported loky, cannot set. A project
-  function or class that a stage's pool sends (a task, an argument or a result) goes by value
-  (`core._forking_reducer_override`, which `core._init_worker` installs): the worker holds the
-  project's code as copies cloudpickle sent by value, which the standard library's
-  `ForkingPickler` cannot send by reference, so the pool's children run the code the stage's
-  fingerprint describes
+- **Stage pools** - Inside a worker the default start method is `spawn` (`core._init_worker`),
+  so a stage's default-context pool starts fresh interpreters, and the children of its `spawn`
+  and `forkserver` pools start
+- **Stage code by value** - A project function or class a stage's pool sends goes by value
+  (`core._forking_reducer_override`), so its children run the code the stage's fingerprint
+  describes
 
 ### Pool Size
 

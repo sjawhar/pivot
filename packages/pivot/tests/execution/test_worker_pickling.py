@@ -36,6 +36,7 @@ import pydantic
 import pytest
 
 from pivot import stage_def
+from pivot import types as pivot_types
 from pivot.executor import core as executor_core
 from tests import helpers
 
@@ -846,7 +847,8 @@ def test_a_base_whose_dictionary_reaches_a_subclass_runs_in_the_worker(
     )
 
 
-# Classes `executor.core._sent_by_value` judges, each made as a stage's code could make it.
+# Classes and functions `executor.core._sent_by_value` judges, each made as a stage's code could
+# make it.
 class _ModuleLevel:
     pass
 
@@ -878,33 +880,6 @@ def _helper_library_class() -> type:
     return pydantic.BaseModel
 
 
-def _sent_by_value_by_cloudpickle(obj: type | types.FunctionType) -> bool:
-    """Whether cloudpickle's own pickle of ``obj`` rebuilds it: a class from its dictionary, a
-    function from its code."""
-    marker = b"_make_skeleton_class" if isinstance(obj, type) else b"_make_function"
-    return marker in cloudpickle.dumps(obj)
-
-
-@pytest.mark.parametrize(
-    "make",
-    [
-        pytest.param(_helper_module_level, id="module-level"),
-        pytest.param(_helper_cython_library_class, id="cython-library-class"),
-        pytest.param(_helper_library_class, id="library-class"),
-        pytest.param(_helper_local_class, id="local-class"),
-        pytest.param(_helper_created_model, id="create-model"),
-        pytest.param(_helper_main_class, id="main"),
-    ],
-)
-def test_sent_by_value_agrees_with_what_cloudpickle_sends(make: Callable[[], type]) -> None:
-    """The reducer's by-value test gives cloudpickle's verdict, read from cloudpickle's own
-    pickle, so a cloudpickle release that changes its rule fails here."""
-    cls = make()
-
-    assert executor_core._sent_by_value(cls) is _sent_by_value_by_cloudpickle(cls), cls
-
-
-# Functions `executor.core._sent_by_value` judges, each made as a stage's code could make it.
 def _module_level_function(value: int) -> int:
     return 2 * value
 
@@ -939,28 +914,38 @@ def _helper_function_without_module() -> Callable[..., object]:
     return types.FunctionType(_module_level_function.__code__, {})
 
 
+def _sent_by_value_by_cloudpickle(obj: type | types.FunctionType) -> bool:
+    """Whether cloudpickle's own pickle of ``obj`` rebuilds it: a class from its dictionary, a
+    function from its code."""
+    marker = b"_make_skeleton_class" if isinstance(obj, type) else b"_make_function"
+    return marker in cloudpickle.dumps(obj)
+
+
 @pytest.mark.parametrize(
     "make",
     [
-        pytest.param(_helper_module_level_function, id="module-level"),
+        pytest.param(_helper_module_level, id="module-level"),
+        pytest.param(_helper_cython_library_class, id="cython-library-class"),
+        pytest.param(_helper_library_class, id="library-class"),
+        pytest.param(_helper_local_class, id="local-class"),
+        pytest.param(_helper_created_model, id="create-model"),
+        pytest.param(_helper_main_class, id="main"),
+        pytest.param(_helper_module_level_function, id="function-module-level"),
         pytest.param(_helper_library_function, id="library-function"),
         pytest.param(_helper_lambda, id="lambda"),
         pytest.param(_helper_nested_function, id="nested"),
-        pytest.param(_helper_main_function, id="main"),
+        pytest.param(_helper_main_function, id="function-main"),
         pytest.param(_helper_function_without_module, id="no-module"),
     ],
 )
-def test_sent_by_value_agrees_with_what_cloudpickle_sends_for_a_function(
-    make: Callable[[], Callable[..., object]],
+def test_sent_by_value_agrees_with_what_cloudpickle_sends(
+    make: Callable[[], type | types.FunctionType],
 ) -> None:
-    """The by-value test gives cloudpickle's verdict on a function too, read from cloudpickle's
-    own pickle, so a cloudpickle release that changes its rule fails here."""
-    function = make()
-    assert isinstance(function, types.FunctionType), function
+    """The reducer's by-value test gives cloudpickle's verdict on a class or a function, read from
+    cloudpickle's own pickle, so a cloudpickle release that changes its rule fails here."""
+    obj = make()
 
-    assert executor_core._sent_by_value(function) is _sent_by_value_by_cloudpickle(function), (
-        function
-    )
+    assert executor_core._sent_by_value(obj) is _sent_by_value_by_cloudpickle(obj), obj
 
 
 @pytest.mark.parametrize(
@@ -1056,6 +1041,17 @@ def _helper_held_copies(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     return copies
 
 
+def _helper_install_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install ``_forking_reducer_override`` on ``ForkingPickler``, as ``_init_worker`` does in a
+    worker, until the test ends."""
+    monkeypatch.setattr(
+        reduction.ForkingPickler,
+        "reducer_override",
+        executor_core._forking_reducer_override,
+        raising=False,
+    )
+
+
 def test_a_stage_pool_sends_the_project_code_the_worker_holds_by_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1065,12 +1061,7 @@ def test_a_stage_pool_sends_the_project_code_the_worker_holds_by_value(
     through cloudpickle's class tracker."""
     copies = _helper_held_copies(monkeypatch)
     double, point_class = copies["double"], copies["Point"]
-    monkeypatch.setattr(
-        reduction.ForkingPickler,
-        "reducer_override",
-        executor_core._forking_reducer_override,
-        raising=False,
-    )
+    _helper_install_override(monkeypatch)
 
     loaded_double = pickle.loads(reduction.ForkingPickler.dumps(double))
     loaded_point = pickle.loads(reduction.ForkingPickler.dumps(point_class(1, 2)))
@@ -1080,13 +1071,21 @@ def test_a_stage_pool_sends_the_project_code_the_worker_holds_by_value(
     assert loaded_point.doubled() == point_class(2, 4), "its method should run"
 
 
+# Each value reaches the override, whole or in part: the C pickler pickles an exact `int`, `str`,
+# `list` or `dict` itself before it asks the override, but not what such a list or dict holds.
 @pytest.mark.parametrize(
     "obj",
     [
-        pytest.param(7, id="int"),
-        pytest.param("seven", id="str"),
-        pytest.param([7, "seven"], id="list"),
-        pytest.param({"seven": 7}, id="dict"),
+        pytest.param(range(7), id="range"),
+        pytest.param([fractions.Fraction(1, 7), "seven"], id="list-of-library-instance"),
+        pytest.param({"seven": os.path.join}, id="dict-of-library-function"),
+        pytest.param(_ModuleLevel(), id="module-level-instance"),
+        pytest.param(
+            pivot_types.LogMessage(
+                kind=pivot_types.OutputMessageKind.LOG, stage="s", line="x", is_stderr=True
+            ),
+            id="output-queue-log-message",
+        ),
         pytest.param(fractions.Fraction, id="library-class"),
         pytest.param(fractions.Fraction(1, 7), id="library-instance"),
         pytest.param(os.path.join, id="library-function"),
@@ -1097,16 +1096,12 @@ def test_a_stage_pool_pickles_everything_else_as_the_standard_library_does(
     monkeypatch: pytest.MonkeyPatch, obj: object
 ) -> None:
     """The override leaves to ``ForkingPickler`` all but what cloudpickle sends by value, so a
-    library class or function still goes by reference: the bytes are those it makes without the
-    override."""
+    class or a function that its module holds by its qualified name (the standard library's, a
+    library's, Pivot's or this module's) still goes by reference, alone or inside a value such as
+    the worker's output-queue message: the bytes are those it makes without the override."""
     monkeypatch.delattr(reduction.ForkingPickler, "reducer_override", raising=False)
     without = bytes(reduction.ForkingPickler.dumps(obj))
-    monkeypatch.setattr(
-        reduction.ForkingPickler,
-        "reducer_override",
-        executor_core._forking_reducer_override,
-        raising=False,
-    )
+    _helper_install_override(monkeypatch)
 
     assert bytes(reduction.ForkingPickler.dumps(obj)) == without, "the bytes should not change"
 
@@ -1117,12 +1112,7 @@ def test_loading_project_code_a_pool_sent_installs_the_override(
     """A pool's child, which has not run ``_init_worker``, installs the override as it loads the
     copies a stage's pool sent it, so a pool the child starts sends them by value too."""
     copies = _helper_held_copies(monkeypatch)
-    monkeypatch.setattr(
-        reduction.ForkingPickler,
-        "reducer_override",
-        executor_core._forking_reducer_override,
-        raising=False,
-    )
+    _helper_install_override(monkeypatch)
     sent = reduction.ForkingPickler.dumps(copies["double"])
     monkeypatch.delattr(reduction.ForkingPickler, "reducer_override")
 

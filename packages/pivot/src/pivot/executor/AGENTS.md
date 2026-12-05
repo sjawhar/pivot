@@ -73,11 +73,16 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 - `core._init_worker` sets the worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
   stage's `concurrent.futures` and `multiprocessing` pools pickle: a class or a function that
-  `core._sent_by_value` accepts goes by value, pickled with `core.Pickler` and the job reducers.
-  A pool's child unpickles it through `core._load_by_value`, which installs the override there
-  too, so a pool the child starts sends its copies by value as well. Everything else pickles as
-  the standard library pickles it, byte for byte. loky's own traffic does not use
-  `ForkingPickler`: its queues and its process start use loky's pickler.
+  `core._sent_by_value` accepts goes as a pickle `core.Pickler` makes of it with the job
+  reducers, which holds it by value, except the builtin types `_sent_by_value` accepts (such as
+  `NoneType`, `types.FunctionType` and `types.ModuleType`): cloudpickle pickles those by name
+  inside it. A pool's child unpickles it through `core._load_by_value`, which installs the
+  override there too, so a pool the child starts sends its copies by value as well. Everything
+  else pickles as the standard library pickles it, byte for byte. loky's own traffic does not use
+  `ForkingPickler`: its queues and its process start use loky's pickler. Tests:
+  `tests/execution/test_worker_pickling.py` (the override's unit tests) and
+  `tests/integration/test_stage_process_pools.py` (each kind of pool a stage can start, under
+  `pivot repro` and `pivot run`).
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker

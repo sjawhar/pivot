@@ -159,22 +159,24 @@ def _sent_by_value(obj: type | _stdlib_types.FunctionType) -> bool:
     value (discovery registers the project's modules, ``discovery._track_root_modules``). Where
     ``obj.__module__`` is None, its module is the one ``_module_holding`` finds, as cloudpickle's
     ``_whichmodule`` finds it. cloudpickle still sends a few builtin types this answers ``True``
-    for (``types.FunctionType``, ``types.ModuleType``, ``NoneType``) by name; nothing binds a
-    method to ``None``, and a method bound to a function or a module loads from the form
-    ``_reduce_bound_method`` gives it."""
+    for (``types.FunctionType``, ``types.ModuleType``, ``NoneType``) by name. For
+    ``_reduce_bound_method``, nothing binds a method to ``None``, and a method bound to a function
+    or a module loads from the form it gives; ``_forking_reducer_override`` sends such a type in
+    its wrapper, inside which cloudpickle pickles it by name, so it loads as the same type."""
     # Typeshed declares ``str``, but a function made with globals that lack ``__name__`` has None.
     module_name = cast("str | None", obj.__module__)
     if module_name is None:
+        # A module ``_module_holding`` names holds ``obj`` by its qualified name.
         module_name = _module_holding(obj)
         if module_name is None:
             return True
-    module = None if module_name == "__main__" else sys.modules.get(module_name)
-    found: object = module
-    for part in obj.__qualname__.split("."):
-        found = getattr(found, part, None)
-    return found is not obj or loaded_source.pickled_by_value(
-        module_name, cloudpickle.list_registry_pickle_by_value()
-    )
+    else:
+        found: object = None if module_name == "__main__" else sys.modules.get(module_name)
+        for part in obj.__qualname__.split("."):
+            found = getattr(found, part, None)
+        if found is not obj:
+            return True
+    return loaded_source.pickled_by_value(module_name, cloudpickle.list_registry_pickle_by_value())
 
 
 def _module_holding(obj: type | _stdlib_types.FunctionType) -> str | None:
@@ -182,6 +184,7 @@ def _module_holding(obj: type | _stdlib_types.FunctionType) -> str | None:
     ``__mp_main__``, that holds ``obj`` by its qualified name, or None: the module cloudpickle's
     ``_whichmodule`` gives an object whose ``__module__`` is None. A module whose attributes raise
     while it is searched is skipped, as cloudpickle skips it."""
+    parts = obj.__qualname__.split(".")
     # A copy, since a module's attribute can import. Typed ``dict[str, ModuleType]``, but a
     # program can put any object in ``sys.modules``.
     modules = cast("dict[str, object]", sys.modules.copy())
@@ -190,7 +193,7 @@ def _module_holding(obj: type | _stdlib_types.FunctionType) -> str | None:
             continue
         found: object = module
         try:
-            for part in obj.__qualname__.split("."):
+            for part in parts:
                 found = getattr(found, part)
         except Exception:  # noqa: BLE001 - a module's own attributes can raise; cloudpickle skips it
             continue
@@ -440,6 +443,12 @@ def _install_forking_override() -> None:
     multiprocessing.reduction.ForkingPickler.reducer_override = _forking_reducer_override  # pyright: ignore[reportAttributeAccessIssue] - typeshed declares the bound form; pickle binds this class attribute to each pickler
 
 
+# What ``_forking_reducer_override`` asks ``_sent_by_value`` about. A tuple, since
+# ``type | FunctionType`` builds a new ``types.UnionType`` each time it runs, and the override runs
+# for each non-atomic object of each ``ForkingPickler`` dump in a worker.
+_CLASS_OR_FUNCTION: Final = (type, _stdlib_types.FunctionType)
+
+
 def _forking_reducer_override(
     _pickler: multiprocessing.reduction.ForkingPickler, obj: object
 ) -> object:
@@ -453,7 +462,7 @@ def _forking_reducer_override(
     pickle tasks, arguments and results, pickles a function or a class only by reference. The C
     pickler sends a function to ``save_global`` before it reads any dispatch table, so a reducer
     override is the only hook."""
-    if isinstance(obj, type | _stdlib_types.FunctionType) and _sent_by_value(obj):
+    if isinstance(obj, _CLASS_OR_FUNCTION) and _sent_by_value(obj):
         return _load_by_value, (_dumps_by_value(obj),)
     return NotImplemented
 
@@ -631,11 +640,9 @@ def _init_worker(
     whose parent-watch thread a fork would not carry.
 
     The worker holds the project's functions and classes as copies cloudpickle sent by value,
-    which ``ForkingPickler``, the pickler of a stage's ``concurrent.futures`` and
-    ``multiprocessing`` pools, cannot send by reference: no module holds them by their qualified
-    names. With the override, a stage's pool sends them by value, so its children run the code
-    the stage's fingerprint describes rather than import the module's file, which may have
-    changed since the coordinator loaded it.
+    which ``ForkingPickler`` cannot send by reference, so a stage's pool sends them by value
+    (``_forking_reducer_override``) and its children run the code the stage's fingerprint
+    describes.
     """
     mp.set_start_method("spawn", force=True)
     _install_forking_override()

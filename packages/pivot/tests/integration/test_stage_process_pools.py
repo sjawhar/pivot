@@ -39,8 +39,10 @@ if TYPE_CHECKING:
 # A text constant, not helpers.create_pipeline_py: the stages share module-level tasks and a
 # dataclass of pipeline.py, read a function of the project's helpers.py, and belong to pipeline
 # `pools`. The worker holds every function and class of pipeline.py and helpers.py as a copy
-# cloudpickle sent by value, and a pool sends such a copy by value into its children. Every wait in
-# a stage is bounded, so a broken pool fails the stage rather than hanging the test.
+# cloudpickle sent by value, and a pool sends such a copy by value into its children. Each wait
+# for a process pool's task has a timeout. Leaving a pool's `with` block, and row 10's
+# `executor.shutdown(wait=True)`, wait without one: `helpers.run_cli` stops `pivot` after 300 s,
+# so a hung pool fails the test rather than hanging it.
 _PIPELINE = """\
 import concurrent.futures
 import dataclasses
