@@ -522,12 +522,18 @@ def _output_text(passed: bool, results: list[StageVerifyInfo], quiet: bool) -> N
         status_icon = "✓" if stage["status"] == "passed" else "✗"
         click.echo(f"  {status_icon} {stage['name']}: {stage['status']}")
         if stage["reason"]:
-            click.echo(f"      {display.escape_control(stage['reason'], keep_newlines=True)}")
+            click.echo(f"      {display.safe_message(stage['reason'])}")
 
 
 def _output_json(passed: bool, results: list[StageVerifyInfo]) -> None:
     """Output verification results as JSON."""
-    output = VerifyOutput(passed=passed, stages=results)
+    output = VerifyOutput(
+        passed=passed,
+        stages=[
+            {**stage, "reason": display.redact_url_credentials(stage["reason"])}
+            for stage in results
+        ],
+    )
     click.echo(display.to_json(output, indent=2))
 
 

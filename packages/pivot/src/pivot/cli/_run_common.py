@@ -413,7 +413,8 @@ def planned_run(
                 f"The before_run hook refused {needed}, which a target it kept depends on"
             )
     for target, reason in refused.items():
-        click.echo(display.escape_control(f"{target}: refused: {reason}"), err=True)
+        shown = display.escape_control(f"{target}: refused: {reason}")
+        click.echo(display.redact_url_credentials(shown), err=True)
     return PlannedRun(targets, refused, hook_planned=True)
 
 
@@ -426,7 +427,7 @@ def emit_refused(refused: Mapping[str, str]) -> None:
                 type=RunEventType.STAGE_COMPLETE,
                 stage=target,
                 status=StageStatus.FAILED,
-                reason=reason,
+                reason=display.redact_url_credentials(reason),
                 duration_ms=0.0,
                 timestamp=now,
             )
@@ -501,15 +502,18 @@ class JsonlSink:
                         "type": "stage_complete",  # Matches RunEventType.STAGE_COMPLETE
                         "stage": event["stage"],
                         "status": event["status"].value,
-                        "reason": event["reason"],
+                        "reason": display.redact_url_credentials(event["reason"]),
                         "duration_ms": event["duration_ms"],
                         "index": event["index"],
                         "total": event["total"],
                     }
                 )
             case "pipeline_reloaded":
-                # All fields are JSON-serializable (strings and lists of strings)
-                self._callback(dict(event))
+                # All fields are JSON-serializable (strings and lists of strings). A new record:
+                # the event other sinks get keeps its error as it is
+                error = event["error"]
+                shown = None if error is None else display.redact_url_credentials(error)
+                self._callback({**event, "error": shown})
             case "stages_expanded":
                 expanded = StagesExpandedEvent(
                     type=RunEventType.STAGES_EXPANDED,

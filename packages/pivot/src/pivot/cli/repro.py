@@ -302,7 +302,7 @@ def _dry_run(
         stages = {
             exp["stage_name"]: _run_common.DryRunJsonStageOutput(
                 would_run=exp["will_run"],
-                reason=exp["reason"] or "unchanged",
+                reason=display.redact_url_credentials(exp["reason"] or "unchanged"),
             )
             for exp in explained.explanations
         }
@@ -310,7 +310,8 @@ def _dry_run(
             (
                 row.name,
                 _run_common.DryRunJsonStageOutput(
-                    would_run=status_cli.DRY_RUN_SHOWN[row.kind].would_run, reason=row.reason
+                    would_run=status_cli.DRY_RUN_SHOWN[row.kind].would_run,
+                    reason=display.redact_url_credentials(row.reason),
                 ),
             )
             for row in explained.rows
@@ -323,10 +324,10 @@ def _dry_run(
         click.echo("Would run:")
         for exp in explained.explanations:
             status = "would run" if exp["will_run"] else "would skip"
-            reason = display.escape_control(exp["reason"] or "unchanged", keep_newlines=True)
+            reason = display.safe_message(exp["reason"] or "unchanged")
             click.echo(f"  {exp['stage_name']}: {status} ({reason})")
         for row in explained.rows:
-            reason = display.escape_control(row.reason, keep_newlines=True)
+            reason = display.safe_message(row.reason)
             click.echo(f"  {row.name}: {status_cli.DRY_RUN_SHOWN[row.kind].words} ({reason})")
         if removals:
             click.echo("Would remove:")
