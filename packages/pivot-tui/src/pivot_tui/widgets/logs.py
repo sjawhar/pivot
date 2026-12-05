@@ -74,7 +74,10 @@ class StageLogPanel(textual.widgets.RichLog):
     _current_match_idx: int  # Index into match list (not raw_logs)
 
     def __init__(self, *, id: str | None = None, classes: str | None = None) -> None:
-        super().__init__(highlight=True, markup=True, id=id, classes=classes)
+        # No highlighter: it takes time in the square of a run of word characters, so one long
+        # word in a stage's line stopped the TUI for minutes. The search highlight, the level
+        # colours and the timestamps are the log's own markup.
+        super().__init__(highlight=False, markup=True, id=id, classes=classes)
         self._pending_stage = None
         self._raw_logs = collections.deque[LogEntry](maxlen=1000)
         self._search_query = ""
