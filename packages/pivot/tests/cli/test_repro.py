@@ -10,6 +10,7 @@ import logging
 import os
 import pathlib
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -1127,7 +1128,8 @@ def test_setup_logging_shows_watchfiles_warnings_only(
     """At each verbosity the CLI's logging keeps Pivot's own level and prints watchfiles'
     warnings only:
 
-    - an edit of a file no stage reads prints no line (no watchfiles `change detected`);
+    - an edit of a file no stage reads prints no line (no watchfiles `1 change detected` or
+      `N changes detected`);
     - a watchfiles warning prints through the CLI's handler, its control characters escaped as
       in Pivot's own lines.
 
@@ -1162,6 +1164,10 @@ def test_setup_logging_shows_watchfiles_warnings_only(
             "Data changed: %d file(s) affect %d stage(s)", 1, 1
         )
         assert stderr.getvalue() == printed + pivot_info_printed
+
+
+# Matches both forms of watchfiles' line for each batch: `1 change detected`, `N changes detected`
+_WATCHFILES_CHANGE_LINE = re.compile(r"\d+ changes? detected")
 
 
 @contextlib.contextmanager
@@ -1304,7 +1310,8 @@ def test_watch_does_not_loop_on_its_own_log_in_the_project(
     startup_reported: Callable[[str], bool],
 ) -> None:
     """`pivot repro --watch > watch.log 2>&1` with the log in the project root goes idle once its
-    startup run ends, and the log holds no watchfiles `change detected` line."""
+    startup run ends, and the log holds no watchfiles `1 change detected` or `N changes detected`
+    line."""
     project = _helper_one_stage_project(tmp_path)
     log = project / "watch.log"
 
@@ -1314,7 +1321,7 @@ def test_watch_does_not_loop_on_its_own_log_in_the_project(
         _helper_wait_for_startup_run(proc, project, log, startup_reported)
         _helper_assert_idle(proc, log)
         log_text = log.read_text(errors="replace")
-        assert log_text.count("change detected") == 0, log_text
+        assert _WATCHFILES_CHANGE_LINE.search(log_text) is None, log_text
 
 
 def test_watch_with_its_log_outside_the_project_stays_idle(tmp_path: pathlib.Path) -> None:
@@ -1353,7 +1360,7 @@ def test_watch_with_its_log_in_the_project_runs_an_edited_stage_once(
         log_text = log.read_text(errors="replace")
         assert log_text.count("Data changed: 1 file(s) affect 1 stage(s)") == 1, log_text
         assert log_text.count("test/process done") == 2, log_text
-        assert log_text.count("change detected") == 0, log_text
+        assert _WATCHFILES_CHANGE_LINE.search(log_text) is None, log_text
 
 
 # Stage test/scan reads the directory data/raw/notes/
