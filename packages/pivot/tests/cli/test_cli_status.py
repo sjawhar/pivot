@@ -1483,8 +1483,9 @@ def test_status_json_writes_one_document_to_stdout(
 ) -> None:
     """With --json, stdout is exactly one JSON document, and every note goes to stderr.
 
-    The whole of stdout is parsed as one document, so a line written before or after it fails
-    the row, and stderr must hold the row's lines: exactly those, or in order among others.
+    stdout must be exactly the document and its newline, so any line before or after it,
+    blank lines included, fails the row; stderr must hold the row's lines: exactly those, or in
+    order among others.
     """
     made = _installed(tmp_path) if "--all" in row.argv else _in_process(runner, tmp_path, mocker)
     with made as project:
@@ -1492,6 +1493,8 @@ def test_status_json_writes_one_document_to_stdout(
         ran = project.pivot(*row.argv)
 
     assert ran.exit_code == row.exit_code, ran.stdout + ran.stderr
+    # json.loads skips whitespace, so a blank line around the document would pass it alone
+    assert ran.stdout == ran.stdout.strip() + "\n", ran.stdout
     document = json.loads(ran.stdout)
     assert [key for key in row.keys if key not in document] == [], ran.stdout
     assert [key for key in row.absent_keys if key in document] == [], ran.stdout
@@ -1536,6 +1539,7 @@ def test_status_json_keeps_a_pipeline_modules_own_print_on_stdout(
     assert result.exit_code == 0, result.output
     printed, _, document = result.stdout.partition("\n")
     assert printed == _MODULE_PRINT, result.stdout
+    assert document == document.strip() + "\n", result.stdout
     names = [stage["name"] for stage in json.loads(document)["stages"]]
     assert names == ["test/made"], result.stdout
 
