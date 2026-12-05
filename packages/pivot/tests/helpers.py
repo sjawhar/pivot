@@ -5,8 +5,8 @@ the output of `pivot repro --jsonl` and its restore warnings, the dry run and th
 repro --all --keep-going`, sockets, a call that must not wait on a FIFO or a lock, an entry of
 each kind where a path belongs, a cache object swapped once its lookup found it, a copy that must
 not go through userspace, hard links to one cache object refused, failed or filled to the
-filesystem's limit, a directory made writable for a block, a tree member made a private copy, and
-venvs that CI-only tests install with uv."""
+filesystem's limit, a directory made writable for a block, a tree member or every member of a
+tree made a private copy, and venvs that CI-only tests install with uv."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -552,6 +552,14 @@ def copy_tree_member(member: pathlib.Path, mode: int) -> None:
         shutil.copyfile(member, staged)
         os.chmod(staged, mode)
         os.replace(staged, member)
+
+
+def copy_tree_members(tree: pathlib.Path, hashed: listing.HashedDirectory) -> None:
+    """Give the whole-directory cache tree ``tree`` of ``hashed`` the form pivot 0.12.8
+    published: each member a private copy with the mode of its listed bit
+    (``copy_tree_member``)."""
+    for entry in hashed["listing"]["files"]:
+        copy_tree_member(tree / entry["relpath"], 0o555 if entry["isexec"] else 0o444)
 
 
 def completed_stages(stdout: str) -> dict[str, dict[str, object]]:

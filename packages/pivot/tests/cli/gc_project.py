@@ -1,0 +1,172 @@
+"""The projects, caches and records the `pivot gc` tests build, and the collections they run.
+
+A test publishes objects and whole-directory trees as a stage does (``publish``,
+``publish_tree``), writes the records that name them (``write_lock``), runs `pivot gc` through
+the CLI (``run``, ``run_json``) and reads what the cache still holds (``keys``, ``trees``).
+"""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, TypedDict
+
+from pivot import cli, project, types
+from pivot.storage import cache, gc, listing, lock, naming
+
+if TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Mapping
+
+    import click.testing
+    import pytest
+
+# The stage whose lock a test writes
+STAGE = "demo/train"
+
+
+class Workspace(TypedDict):
+    """A project, its cache and the directories a test writes records into."""
+
+    root: pathlib.Path
+    cache_dir: pathlib.Path
+    object_root: pathlib.Path
+    state_dir: pathlib.Path
+    stages_dir: pathlib.Path
+    scratch: pathlib.Path
+
+
+def workspace(root: pathlib.Path, cache_dir: pathlib.Path) -> Workspace:
+    """Create a project at ``root`` that caches into ``cache_dir``."""
+    state_dir = root / ".pivot"
+    stages_dir = state_dir / "stages"
+    stages_dir.mkdir(parents=True, exist_ok=True)
+    object_root = cache_dir / naming.OBJECTS_DIR
+    object_root.mkdir(parents=True, exist_ok=True)
+    scratch = root.parent / f"scratch-{root.name}"
+    scratch.mkdir(exist_ok=True)
+    return Workspace(
+        root=root,
+        cache_dir=cache_dir,
+        object_root=object_root,
+        state_dir=state_dir,
+        stages_dir=stages_dir,
+        scratch=scratch,
+    )
+
+
+def internal_workspace(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
+    """A project at ``tmp_path / "project"`` whose cache lives inside it, so no register is
+    needed, made the project the CLI runs in."""
+    root = tmp_path / "project"
+    root.mkdir()
+    space = workspace(root, root / ".pivot" / "cache")
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(project, "_project_root_cache", None)
+    return space
+
+
+def publish(space: Workspace, content: str) -> str:
+    """Publish one file object the way a stage does, and return its cache key."""
+    source = space["scratch"] / f"source-{content}"
+    source.write_text(content)
+    key, _ = cache.hash_file(source)
+    cache.copy_to_cache(source, cache.get_cache_path(space["object_root"], key))
+    source.unlink()
+    return key
+
+
+def publish_tree(
+    space: Workspace, name: str, files: Mapping[str, str] | None = None
+) -> listing.HashedDirectory:
+    """Publish one directory object — its listing, its member blobs and its whole-directory
+    tree — naming nothing. Its files are ``files``, each relpath with its text; by default
+    ``a.txt`` and ``b.txt``, whose texts hold ``name``."""
+    if files is None:
+        files = {"a.txt": f"{name}-a", "b.txt": f"{name}-b"}
+    source = space["scratch"] / name
+    source.mkdir()
+    for relpath, text in files.items():
+        member = source / relpath
+        member.parent.mkdir(parents=True, exist_ok=True)
+        member.write_text(text)
+    hashed_dirs = dict[str, listing.HashedDirectory]()
+    output_hash = cache.save_to_cache(
+        source,
+        space["object_root"],
+        checkout_mode=cache.CheckoutMode.SYMLINK,
+        hashed_dirs=hashed_dirs,
+    )
+    assert types.is_dir_hash(output_hash), "a directory hashes to a listing"
+    cache.remove_output(source)
+    return hashed_dirs[output_hash["hash"]]
+
+
+def write_lock(
+    space: Workspace,
+    stage_name: str = STAGE,
+    outs: dict[str | None, types.HashInfo] | None = None,
+    deps: dict[str, types.HashInfo] | None = None,
+    hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
+) -> list[pathlib.Path]:
+    """Write the lock file a stage writes after it runs, with the listing of each directory it
+    records (from ``hashed_dirs``, else the cache's object)."""
+    return lock.StageLock(stage_name, space["stages_dir"]).write(
+        types.LockData(
+            code_manifest={"self:test": "abc123"},
+            params={},
+            dep_hashes={
+                types.ArtifactIdentity(producer, None): hash_info
+                for producer, hash_info in (deps or {}).items()
+            },
+            output_hashes={
+                types.ArtifactIdentity(stage_name, key): hash_info
+                for key, hash_info in (outs or {}).items()
+            },
+        ),
+        hashed_dirs=hashed_dirs,
+        cache_dir=space["object_root"],
+    )
+
+
+def run(runner: click.testing.CliRunner, *args: str) -> click.testing.Result:
+    """Run `pivot gc` with ``args``."""
+    return runner.invoke(cli.cli, ["gc", *args])
+
+
+def run_json(runner: click.testing.CliRunner, *args: str) -> gc.GcResult:
+    """Run a collection with ``--json``, which must exit 0, and parse the one document it
+    writes to stdout."""
+    result = run(runner, "--json", *args)
+    assert result.exit_code == 0, result.output
+    return json.loads(result.output[result.output.index("{") :])
+
+
+def keys(space: Workspace) -> set[str]:
+    """Every cache key still in the object store."""
+    found = set[str]()
+    for prefix in space["object_root"].iterdir():
+        if len(prefix.name) != 2:
+            continue
+        found.update(
+            prefix.name + entry.name
+            for entry in prefix.iterdir()
+            if cache.is_valid_hash(prefix.name + entry.name)
+        )
+    return found
+
+
+def trees(space: Workspace) -> set[str]:
+    """Every whole-directory tree still in the cache."""
+    found = set[str]()
+    tree_store = space["cache_dir"] / gc.TREES_DIR
+    if not tree_store.is_dir():
+        return found
+    for prefix in tree_store.iterdir():
+        if len(prefix.name) != 2:
+            continue
+        found.update(
+            prefix.name + entry.name
+            for entry in prefix.iterdir()
+            if cache.is_valid_hash(prefix.name + entry.name)
+        )
+    return found

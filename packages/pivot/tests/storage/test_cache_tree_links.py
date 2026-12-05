@@ -197,13 +197,6 @@ def _helper_link_member(member: pathlib.Path, cache_object: pathlib.Path) -> Non
         os.replace(staged, member)
 
 
-def _helper_copy_members(tree: pathlib.Path, hashed: listing.HashedDirectory) -> None:
-    """Give ``tree`` the form pivot 0.12.8 published: each member a private copy with the mode
-    of its listed bit."""
-    for entry in hashed["listing"]["files"]:
-        helpers.copy_tree_member(tree / entry["relpath"], 0o555 if entry["isexec"] else 0o444)
-
-
 def _helper_mkdir_mode(scratch: pathlib.Path) -> int:
     """The mode ``mkdir`` gives a new directory here (``0o777 & ~umask``), read from one made
     under ``scratch``."""
@@ -1012,7 +1005,7 @@ def test_row15_a_marked_copied_tree_is_restored_whole_and_kept_by_a_commit(
     hashed = cache.hash_directory(first, cache_dir=cache_dir)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
-    _helper_copy_members(tree, hashed)
+    helpers.copy_tree_members(tree, hashed)
     assert cache._tree_layout_marker(tree).read_bytes() == listing.encode(hashed["listing"])
     copies = {
         relpath: _helper_inode(tree / relpath) for relpath in _helper_objects(cache_dir, hashed)
@@ -1045,7 +1038,7 @@ def test_row16_a_commit_links_the_member_missing_from_a_copied_tree(
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     objects = _helper_objects(cache_dir, hashed)
-    _helper_copy_members(tree, hashed)
+    helpers.copy_tree_members(tree, hashed)
     cache._tree_layout_marker(tree).unlink()
     _helper_remove_member(tree, "sub/f.txt")
     copy = _helper_inode(tree / "run.sh")
@@ -1121,7 +1114,7 @@ def test_a_copied_member_with_the_wrong_mode_and_no_object_becomes_a_private_cop
     hashed = cache.hash_directory(first, cache_dir=cache_dir)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
-    _helper_copy_members(tree, hashed)
+    helpers.copy_tree_members(tree, hashed)
     member = tree / "run.sh"
     member.chmod(0o444)
     cache._tree_layout_marker(tree).unlink()
@@ -1151,7 +1144,7 @@ def test_a_link_error_in_a_repair_fails_the_commit_and_leaves_the_tree_unmarked(
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     objects = _helper_objects(cache_dir, hashed)
-    _helper_copy_members(tree, hashed)
+    helpers.copy_tree_members(tree, hashed)
     (tree / "run.sh").chmod(0o444)
     cache._tree_layout_marker(tree).unlink()
     second = _helper_output(tmp_path, "second")
