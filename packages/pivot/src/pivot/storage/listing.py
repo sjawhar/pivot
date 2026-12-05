@@ -572,8 +572,11 @@ def read_bytes(
 def read_bytes_if_matching(
     committed: pathlib.Path, record: DirHash, cache_dir: pathlib.Path | None
 ) -> CheckedBytes | None:
-    """The bytes of the listing file at ``committed`` if they hash to ``record`` (and pass the
-    cache-object collision check of ``_resolve``), else None, with no warning."""
+    """The bytes of the listing file at ``committed`` when they hash to ``record``, else None;
+    a file that cannot be read, or bytes that do not hash, is logged at debug level only.
+    Matching bytes still go through ``_resolve``: bytes that differ from the cache's object at
+    the same hash raise ``CorruptListingError`` (an XXH64 collision), and its cache lookup may
+    report the legacy state directory."""
     try:
         found = committed.read_bytes()
     except OSError as e:

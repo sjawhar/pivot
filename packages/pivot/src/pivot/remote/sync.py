@@ -132,14 +132,10 @@ def _output_blobs(
             )
             if other_stages_dir is not None:
                 other = listing.output_listing_path(other_stages_dir, identity)
-                try:
-                    data = other.read_bytes()
-                    _ = listing.check(data, record, other)
-                except (OSError, exceptions.CorruptListingError):
-                    pass
-                else:
+                data = listing.read_bytes_if_matching(other, record, files_dir)
+                if data is not None:
                     state_dir_mod.report_legacy_state_dir(stage_lock.stages_dir.parent)
-                    return listing.read_found(data, str(other), record, files_dir)
+                    return listing.parse(data, record, other)
         return listing.read(committed, record, files_dir)
 
     return _blob_hashes(
