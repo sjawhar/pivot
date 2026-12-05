@@ -1173,17 +1173,19 @@ def _ensure_identity_keys(
 def _hashed_directory(
     record: DirHash,
     hashed_dirs: Mapping[str, listing.HashedDirectory],
-    committed: pathlib.Path,
+    source: pathlib.Path,
     cache_dir: pathlib.Path | None,
 ) -> tuple[bytes, listing.DirListing]:
     """The listing bytes and members of directory ``record``: the caller's, else the committed
-    file or the cache's object (``listing.read_bytes``), checked against ``record``. A run-cache
-    hit or an output already on disk records a directory this run did not list."""
+    listing file at ``source`` or the cache's object (``listing.read_bytes``), checked against
+    ``record``. A run-cache hit or an output already on disk records a directory this run did
+    not list. ``source`` is the file beside the stage's current lock, which need not be where
+    the caller writes the listing (``StageLock.write``)."""
     if record["hash"] in hashed_dirs:
         hashed = hashed_dirs[record["hash"]]
         return hashed["data"], hashed["listing"]
-    data = listing.read_bytes(committed, record, cache_dir)
-    return data, listing.parse(data, record, committed)
+    data = listing.read_bytes(source, record, cache_dir)
+    return data, listing.parse(data, record, source)
 
 
 def _recorded_paths(
@@ -1224,6 +1226,9 @@ class StageLock:
     path: pathlib.Path
     _read_stages_dir: pathlib.Path
     _read_path: pathlib.Path
+    _was_read: bool
+    """A ``read`` chose the stage's current lock: ``_read_stages_dir`` holds its directory, or
+    the configured one once a ``write`` wrote the lock there."""
 
     def __init__(self, stage_name: str, stages_dir: pathlib.Path) -> None:
         """Initialize a stage lock for the given stage in stages_dir."""
@@ -1235,6 +1240,7 @@ class StageLock:
         self.path = stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
         self._read_stages_dir = stages_dir
         self._read_path = self.path
+        self._was_read = False
 
     def _load(self) -> object | None:
         """The current lock's parsed YAML, or None when it is absent or unparseable."""
@@ -1242,6 +1248,7 @@ class StageLock:
             self.stages_dir, self.stage_name
         )
         self._read_path = read_path
+        self._was_read = True
         if ordered is not None:
             return ordered
         try:
@@ -1322,13 +1329,28 @@ class StageLock:
         _warn_format_once(str(self._read_path), mtime_ns, older)
 
     def output_listing_path(self, identity: ArtifactIdentity) -> pathlib.Path:
-        """Where the listing of this stage's directory output is committed."""
+        """Where the listing of this stage's directory output is committed, beside the lock the
+        last ``read`` took (the configured stages directory before any read, and after a
+        ``write``)."""
         return listing.output_listing_path(self._read_stages_dir, identity)
+
+    def input_listing_path(self, input_path: str) -> pathlib.Path:
+        """Where the listing of directory input ``input_path`` (a pipeline input, by its
+        project-relative path) is committed, beside the lock the last ``read`` took (the
+        configured stages directory before any read, and after a ``write``)."""
+        return listing.input_listing_path(self._read_stages_dir, input_path)
 
     @property
     def restart_proof_path(self) -> pathlib.Path:
         """Where the active lock's restart proof belongs."""
         return restart_proof_path(self._read_stages_dir, self.stage_name)
+
+    @property
+    def read_path(self) -> pathlib.Path:
+        """The lock file the last ``read`` took: ``path``, in the configured stages directory, or
+        the stage's lock in the project's other one (``read_elsewhere``); ``path`` before any
+        read."""
+        return self._read_path
 
     @property
     def read_elsewhere(self) -> bool:
@@ -1352,10 +1374,15 @@ class StageLock:
 
         A directory output's listing goes to ``listing.output_listing_path``; a directory
         dependency named in ``input_paths`` (a pipeline input, by its project-relative path)
-        has its listing at ``listing.input_listing_path``. A listing comes from ``hashed_dirs``
-        (by directory hash), else from the cache object in ``cache_dir``. Each listing, and the
-        restart proof, is written before the lock, so no lock names a listing not yet written
-        and none stands without its proof; a file already holding the bytes is left as it is.
+        has its listing at ``listing.input_listing_path``; both in the configured stages
+        directory, beside the lock this writes. A listing comes from ``hashed_dirs`` (by
+        directory hash), else from the committed file beside the stage's current lock or the
+        cache object in ``cache_dir``. After a ``read``, that lock is the one the read took (the
+        configured directory's once a ``write`` wrote there); before any, the one
+        ``current_stages_dir`` names, resolved only when ``hashed_dirs`` lacks some listing.
+        Each listing, and the restart proof, is written before the lock, so no lock names a
+        listing not yet written and none stands without its proof; a file already holding the
+        bytes is left as it is.
 
         ``outs`` are the stage's registered outputs. A stage with an incremental one commits the
         restart proof beside its lock (``_RESTART_PROOF_SUFFIX``), so that an older pivot's
@@ -1366,17 +1393,37 @@ class StageLock:
         fails raises InvalidPathError naming it. A recorded name that holds a control character
         is written, and one warning names every such name.
         """
-        self._read_stages_dir = self.stages_dir
         incremental = any(ref.tag is ArtifactTag.INCREMENTAL for ref in outs)
         hashed_dirs = hashed_dirs or {}
         input_paths = input_paths or {}
-        normalized_outs = _ensure_identity_keys(data["output_hashes"])
+        output_dirs = {
+            identity: hash_info
+            for identity, hash_info in _ensure_identity_keys(data["output_hashes"]).items()
+            if is_dir_hash(hash_info)
+        }
+        input_dirs = {
+            identity: hash_info
+            for identity, hash_info in _ensure_identity_keys(data["dep_hashes"]).items()
+            if is_dir_hash(hash_info) and identity in input_paths
+        }
+        # Where a listing ``hashed_dirs`` lacks is read, taken before this write makes the
+        # configured directory the one this lock's listings are beside.
+        source_dir = self._read_stages_dir
+        if not self._was_read and any(
+            record["hash"] not in hashed_dirs
+            for record in (*output_dirs.values(), *input_dirs.values())
+        ):
+            source_dir = current_stages_dir(self.stages_dir, self.stage_name)
+        self._read_stages_dir = self.stages_dir
         to_write = list[_ListingWrite]()
-        for identity, hash_info in normalized_outs.items():
-            if not is_dir_hash(hash_info):
-                continue
+        for identity, hash_info in output_dirs.items():
             target = self.output_listing_path(identity)
-            data_bytes, members = _hashed_directory(hash_info, hashed_dirs, target, cache_dir)
+            data_bytes, members = _hashed_directory(
+                hash_info,
+                hashed_dirs,
+                listing.output_listing_path(source_dir, identity),
+                cache_dir,
+            )
             to_write.append(
                 _ListingWrite(
                     target=target,
@@ -1391,11 +1438,15 @@ class StageLock:
                     dependency=None,
                 )
             )
-        for identity, hash_info in _ensure_identity_keys(data["dep_hashes"]).items():
-            if not is_dir_hash(hash_info) or identity not in input_paths:
-                continue
-            target = listing.input_listing_path(self.stages_dir, input_paths[identity])
-            data_bytes, members = _hashed_directory(hash_info, hashed_dirs, target, cache_dir)
+        for identity, hash_info in input_dirs.items():
+            input_path = input_paths[identity]
+            target = listing.input_listing_path(self.stages_dir, input_path)
+            data_bytes, members = _hashed_directory(
+                hash_info,
+                hashed_dirs,
+                listing.input_listing_path(source_dir, input_path),
+                cache_dir,
+            )
             to_write.append(
                 _ListingWrite(
                     target=target,
@@ -1557,12 +1608,24 @@ def committed_listing(lock_data: LockData, path: pathlib.Path) -> pathlib.Path |
     return None if "older_format" in lock_data else path
 
 
+def may_hold_restart_proofs(lock_data: LockData | None, outs: Iterable[ArtifactRef]) -> bool:
+    """Whether ``lock_data`` is an older pivot's lock (``older_format``) of a stage that keeps
+    an incremental output (``outs``, its registered outputs): the only lock beside which
+    ``restart_proofs`` looks. A caller that must resolve the stage's current lock to ask
+    ``restart_proofs`` asks this first."""
+    return (
+        lock_data is not None
+        and "older_format" in lock_data
+        and any(ref.tag is ArtifactTag.INCREMENTAL for ref in outs)
+    )
+
+
 def restart_proofs(
     stage_lock: StageLock, lock_data: LockData | None, outs: Iterable[ArtifactRef]
 ) -> list[pathlib.Path]:
     """The files this pivot wrote that still stand beside ``lock_data``, a lock an older pivot
     rewrote (``older_format``), for a stage with an incremental output; empty for any other
-    stage or lock.
+    stage or lock (``may_hold_restart_proofs``).
 
     Each proves this pivot wrote the stage's lock before the older pivot rewrote it: the
     restart proof, which every such lock is written with, and the listing of each directory
@@ -1571,10 +1634,8 @@ def restart_proofs(
     rewrites that lock only after a person removed it, which starts the output from empty: the
     lock it leaves is not to be taken as the stage's history (``restarted_reason``).
     """
-    if lock_data is None or "older_format" not in lock_data:
-        return []
     refs = list(outs)
-    if not any(ref.tag is ArtifactTag.INCREMENTAL for ref in refs):
+    if not may_hold_restart_proofs(lock_data, refs):
         return []
     candidates = [stage_lock.restart_proof_path]
     candidates.extend(stage_lock.output_listing_path(ref.identity) for ref in refs)
@@ -1582,8 +1643,9 @@ def restart_proofs(
 
 
 def restarted_reason(stage_lock: StageLock, proofs: list[pathlib.Path]) -> str:
-    """Why pivot refuses a stage ``restart_proofs`` names, and the two ways to settle it."""
-    lock_shown = shlex.quote(os.path.relpath(stage_lock.path))
+    """Why pivot refuses a stage ``restart_proofs`` names, and the two ways to settle it, naming
+    the lock ``stage_lock`` read (``StageLock.read_path``)."""
+    lock_shown = shlex.quote(os.path.relpath(stage_lock.read_path))
     proofs_shown = " ".join(shlex.quote(os.path.relpath(path)) for path in proofs)
     stage = shlex.quote(stage_lock.stage_name)
     one = len(proofs) == 1
