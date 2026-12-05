@@ -1489,24 +1489,33 @@ def _place_from_object(
     """Place tree member ``target`` from ``cache_object`` (``_place_tree_member``): a hard link
     of it where its executable bit is ``executable``, else a private copy of it, as where the
     link fails with an errno of ``_TREE_MEMBER_COPY_ERRNO``. Return True once ``target`` is
-    placed, and False, placing nothing, where nothing is at the object's path, or where
-    ``expected_hash`` is given and the object's bytes do not hash to it. Any other error of the
-    read, the link or the copy is raised, ``FileNotFoundError`` included: the caller decides
-    what an object gone since its lstat makes."""
-    object_mode = _tree_object_mode(cache_object)
-    if object_mode is None:
+    placed, and False where the object is absent, or gone at its read, its link or its copy (a
+    missing name while ``target``'s directory stands), or where ``expected_hash`` is given and
+    the object's bytes do not hash to it. ``FileNotFoundError`` is raised where ``target``'s
+    directory is missing, and so is any other error of the read, the link or the copy."""
+    try:
+        object_mode = _tree_object_mode(cache_object)
+        if object_mode is None:
+            return False
+        if expected_hash is not None and hash_file(cache_object)[0] != expected_hash:
+            return False
+        if bool(object_mode & stat.S_IXUSR) == executable:
+            try:
+                os.link(cache_object, target, follow_symlinks=False)
+                return True
+            except OSError as e:
+                if e.errno not in _TREE_MEMBER_COPY_ERRNO:
+                    raise
+        _copy_tree_member(cache_object, target, executable=executable)
+        return True
+    except FileNotFoundError:
+        # A missing name while target's directory stands is the object, gone since its lstat
+        # (a collection). The directory is checked, not the object: a concurrent commit or pull
+        # of the same key may have stored the object again by now. Only the tree builder makes
+        # target's directory, and nothing makes it again once it is gone
+        if not os.path.lexists(target.parent):
+            raise
         return False
-    if expected_hash is not None and hash_file(cache_object)[0] != expected_hash:
-        return False
-    if bool(object_mode & stat.S_IXUSR) == executable:
-        try:
-            os.link(cache_object, target, follow_symlinks=False)
-            return True
-        except OSError as e:
-            if e.errno not in _TREE_MEMBER_COPY_ERRNO:
-                raise
-    _copy_tree_member(cache_object, target, executable=executable)
-    return True
 
 
 def _place_tree_member(
@@ -1523,26 +1532,20 @@ def _place_tree_member(
     ``cache_object`` is the member's object, or None where the caller found none. ``target`` is
     a hard link of the object where the object carries that bit, and a private copy of it where
     its bit differs or the link cannot be made (``_TREE_MEMBER_COPY_ERRNO``). It is a private
-    copy of ``source`` where the object is absent, or gone at its read, its link or its copy (a
-    collection removed it), or where its bytes do not hash to ``expected_hash`` (a publish
-    passes the member's listed hash; a repair passes none, and the tree's hash check after it
-    finds bytes that changed outside Pivot). ``FileNotFoundError`` is raised where that copy has
-    no ``source``, or where a name other than the object is missing (``target``'s directory,
-    say); ``exceptions.CacheError`` where anything but a regular file is at the object's path
-    (``_tree_object_mode``); and any other error of the read, the link or a copy. The object is
-    never changed, nor is the mode of a name it links: that name is the object.
+    copy of ``source`` where ``_place_from_object`` returns False: the object is absent, or
+    gone at its read, its link or its copy (a collection removed it) while ``target``'s
+    directory stands, or its bytes do not hash to ``expected_hash`` (a publish passes the
+    member's listed hash; a repair passes none, and the tree's hash check after it finds bytes
+    that changed outside Pivot). ``FileNotFoundError`` is raised where that copy has no
+    ``source``, or where ``target``'s directory is missing; ``exceptions.CacheError`` where
+    anything but a regular file is at the object's path (``_tree_object_mode``); and any other
+    error of the read, the link or a copy. The object is never changed, nor is the mode of a
+    name it links: that name is the object.
     """
-    if cache_object is not None:
-        try:
-            if _place_from_object(
-                target, cache_object, executable=executable, expected_hash=expected_hash
-            ):
-                return
-        except FileNotFoundError:
-            # The object gone since its lstat (a collection) is copied from source; a missing
-            # name that is not the object, such as target's directory, is raised
-            if os.path.lexists(cache_object):
-                raise
+    if cache_object is not None and _place_from_object(
+        target, cache_object, executable=executable, expected_hash=expected_hash
+    ):
+        return
     if source is None:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cache_object)
     _copy_tree_member(source, target, executable=executable)
@@ -2405,8 +2408,9 @@ def _store_directory(
                 raise exceptions.CacheRestoreError(
                     f"Cache tree {cache_dir_path} differs from what its listing records, or "
                     + "cannot be read, and cannot be repaired (a file's cache object is missing, "
-                    + "or another user owns it); remove the tree, or have its owner remove it, "
-                    + f"to let this commit publish it again: run `find {quoted} -type d -exec "
+                    + "holds other bytes than its key (changed outside Pivot), or another user "
+                    + "owns it); remove the tree, or have its owner remove it, to let this commit "
+                    + f"publish it again: run `find {quoted} -type d -exec "
                     + f"chmod u+w {{}} +`, then `rm -rf {quoted}`. Its root is read-only, so "
                     + "`rm -rf` alone fails, and `find` gives write to its directories alone: "
                     + "its files may be hard links of cache objects, which a chmod would change"

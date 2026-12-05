@@ -18,12 +18,11 @@ checkout. Each of its files is a hard link of its cache object where a link can 
 made, and a private copy otherwise: when the object's executable bit is not the one the
 listing records for the file, when the filesystem refuses the link or the tree is on
 another filesystem than the object, when the object already has as many links as the
-filesystem allows, when a collection removed the object meanwhile (then the output's
-file is copied), or when the object's bytes no longer match its key (changed outside
-Pivot, for example through a `hardlink` checkout edited in place): then the output's
-file is copied. The per-stage lock records a file's hash, or a directory's listing
-hash, total size and file count. `<state dir>` is `core.state_dir`, which defaults to
-`.pivot`.
+filesystem allows, when a collection removed the object meanwhile, or when the object's
+bytes no longer match its key (changed outside Pivot, for example through a `hardlink`
+checkout edited in place): in those last two cases the output's file is copied. The
+per-stage lock records a file's hash, or a directory's listing hash, total size and file
+count. `<state dir>` is `core.state_dir`, which defaults to `.pivot`.
 
 ```
 <state dir>/
@@ -62,10 +61,10 @@ tree with `find <tree> -type d -exec chmod u+w {} +`, then `rm -rf <tree>` (the 
 tree afresh. Pivot keeps lock files and removes stale `.pivot_tmp_*` entries at most once each
 hour per prefix directory. Do not delete these files while Pivot runs. A tree that Pivot 0.5.11
 or older marked `<hash>.verified` is checked by content again. A user who cannot write the cache
-cannot mark or repair a tree. Pivot
-then checks the tree on each of their symlink restores and commits, and their symlink commit
-through a stale tree fails. A `pivot checkout --checkout-mode symlink` by a user who can write the
-cache marks a tree that matches. Only a symlink commit by such a user repairs a stale tree.
+cannot mark or repair a tree. Pivot then checks the tree on each of their symlink restores and
+commits, and their symlink commit through a stale tree fails. A `pivot checkout --checkout-mode
+symlink` by a user who can write the cache marks a tree that matches. Only a symlink commit by
+such a user repairs a stale tree.
 
 A cache several machines share (a `cache.dir` on a network filesystem) needs
 file locks that work across those machines: NFSv4, or NFSv3 with its lock

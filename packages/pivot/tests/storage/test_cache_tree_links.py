@@ -78,6 +78,34 @@ def _helper_remove_before(
     return removed
 
 
+def _helper_store_again_at_link(
+    monkeypatch: pytest.MonkeyPatch, cache_object: pathlib.Path, source: pathlib.Path
+) -> list[pathlib.Path]:
+    """Wrap ``os.link`` so that its first call from the cache object at ``cache_object`` records
+    the object and removes it, then makes the real call, which fails with ``FileNotFoundError``,
+    then stores the object again from ``source`` with the executable bit it had, as a concurrent
+    commit or pull of the same key does, and raises that error: the object stands again when
+    the caller looks. Every other call is the real ``os.link``'s alone. Return the record."""
+    real = os.link
+    executable = bool(os.lstat(cache_object).st_mode & stat.S_IXUSR)
+    removed = list[pathlib.Path]()
+
+    def _remove_link_store(first: str | os.PathLike[str], *args: Any, **kwargs: Any) -> None:
+        if removed or pathlib.Path(first) != cache_object:
+            real(first, *args, **kwargs)
+            return
+        removed.append(cache_object)
+        cache_object.unlink()
+        try:
+            real(first, *args, **kwargs)
+        except FileNotFoundError:
+            cache.copy_to_cache(source, cache_object, executable=executable)
+            raise
+
+    monkeypatch.setattr(os, "link", _remove_link_store)
+    return removed
+
+
 def _helper_store_pulled_run(scratch: pathlib.Path, cache_object: pathlib.Path) -> None:
     """Store ``run.sh``'s bytes at its object ``cache_object`` with mode 0o444, as ``pivot
     pull`` stores an object it downloads by its hash, using a file under ``scratch``."""
@@ -445,6 +473,60 @@ def test_row09_an_object_removed_before_it_is_copied_is_copied_from_the_output(
     assert out.resolve() == tree.resolve()
     _helper_assert_copy(tree / "run.sh", objects["run.sh"], executable=True, content=_RUN)
     assert removed == [objects["run.sh"]]
+
+
+def test_row09_an_object_removed_at_its_link_and_stored_again_is_copied_from_the_output(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An object removed between its lookup and its link (a collection), so the link fails with
+    ENOENT, and stored again with the same bytes and mode before the failure is judged (a
+    concurrent commit or pull of the same key): the member is a private copy of the output's
+    file, the commit completes, and the object stored again is left as it is."""
+    cache_dir, state_dir = _helper_cache(tmp_path)
+    out = _helper_output(tmp_path)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    objects = _helper_objects(cache_dir, hashed)
+    _helper_store_objects(out, hashed, cache_dir, state_dir)
+    before = _helper_states(objects.values())
+    removed = _helper_store_again_at_link(monkeypatch, objects["sub/f.txt"], out / "sub" / "f.txt")
+
+    _helper_commit(out, hashed, cache_dir, state_dir)
+
+    tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
+    assert out.resolve() == tree.resolve()
+    _helper_assert_copy(
+        tree / "sub" / "f.txt", objects["sub/f.txt"], executable=False, content=_DATA
+    )
+    assert removed == [objects["sub/f.txt"]]
+    assert _helper_states(objects.values()) == before
+
+
+@pytest.mark.parametrize("object_stands", [True, False], ids=["object", "no-object"])
+def test_place_tree_member_raises_where_the_targets_directory_is_gone(
+    tmp_path: pathlib.Path, object_stands: bool
+) -> None:
+    """``target``'s directory is missing (its tree's build removed under it), and the member's
+    object is a 0o444 regular file holding its key's bytes, or is removed too:
+    ``FileNotFoundError`` is raised, the link's own, naming the object and ``target``, where
+    the object stands, and the copy's from the source, naming ``target``, where it does not;
+    nothing is made or changed, ``target``'s directory included."""
+    cache_dir, _ = _helper_cache(tmp_path)
+    source = tmp_path / "f.txt"
+    source.write_bytes(_DATA)
+    cache_object = cache.get_cache_path(cache_dir, cache.hash_file(source)[0])
+    cache.copy_to_cache(source, cache_object, executable=False)
+    assert _helper_mode(cache_object) == 0o444
+    if not object_stands:
+        cache_object.unlink()
+    target = tmp_path / "tree" / "sub" / "f.txt"
+    before = _helper_states(tmp_path.rglob("*"))
+
+    with pytest.raises(FileNotFoundError) as raised:
+        cache._place_tree_member(target, cache_object, executable=False, source=source)
+
+    named = (str(cache_object), str(target)) if object_stands else (str(target), None)
+    assert (raised.value.filename, raised.value.filename2) == named
+    assert _helper_states(tmp_path.rglob("*")) == before
 
 
 @pytest.mark.parametrize(
@@ -1226,9 +1308,11 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     """An unmarked tree missing ``sub/f.txt``, whose object's bytes then changed outside Pivot:
     the commit's repair places the changed object, the tree's hash check fails, and the commit
     raises ``exceptions.CacheRestoreError`` saying to remove the tree, which stays unmarked,
-    and leaves the output as the stage wrote it. Once the tree is removed, the next commit
-    publishes it with ``sub/f.txt`` a private copy of the output's file, and the object keeps
-    its bytes and its mode."""
+    and leaves the output as the stage wrote it. The two commands the message gives, those of
+    "Deleting a project" in ``docs/concepts/caching.md`` given the tree, each exit 0 and remove
+    the tree, and the object keeps its bytes and its mode. The next commit then publishes the
+    tree with ``sub/f.txt`` a private copy of the output's file, and the object still keeps its
+    bytes and its mode."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
     hashed = cache.hash_directory(first, cache_dir=cache_dir)
@@ -1245,12 +1329,21 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     with pytest.raises(exceptions.CacheRestoreError) as refused:
         _helper_commit(second, second_hashed, cache_dir, state_dir)
 
-    assert "remove the tree" in str(refused.value)
-    assert str(tree) in str(refused.value)
+    message = str(refused.value)
+    assert "remove the tree" in message
+    assert str(tree) in message
     assert not cache._tree_layout_marker(tree).exists()
     assert _helper_written(second) == written, "a refusal leaves the output as the stage wrote it"
+    commands = re.findall(r"`([^`]+)`", message)[:2]
+    quoted = shlex.quote(str(tree))
+    assert commands == [line.replace("<project>", quoted) for line in _helper_delete_commands()]
 
-    cache.clear_path(tree)
+    for command in commands:
+        subprocess.run(["sh", "-c", command], check=True)
+
+    assert not os.path.lexists(tree)
+    assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
+
     _helper_commit(second, second_hashed, cache_dir, state_dir)
 
     assert second.resolve() == tree.resolve()
