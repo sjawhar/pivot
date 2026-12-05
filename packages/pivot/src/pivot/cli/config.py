@@ -72,7 +72,7 @@ def refuse_non_string_state_dir() -> None:
             null.
     """
     data = config.load_config_file(config.get_local_config_path())
-    value = config_files.get_nested(data, ["core", "state_dir"])
+    value = config_files.get_nested(data, list(_STATE_DIR_PATH))
     if value is not config_files.NOT_FOUND and not isinstance(value, str | None):
         raise click.ClickException("core.state_dir must be a string")
 
