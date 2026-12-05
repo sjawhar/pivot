@@ -1,0 +1,162 @@
+"""The stage log writes a stage's lines with no Rich highlighter.
+
+Rich's default highlighter takes time in the square of a run of word characters, so one long word
+in a stage's output stopped the TUI for minutes. The search highlight, the log-level colours and
+the timestamps come from the log's own markup and stay.
+
+Each test runs ``StageLogPanel`` in a headless Textual app, through the calls the app makes: a
+line that arrives (``add_log``), a stage the person selects (``set_stage``) and a search
+(``apply_search``).
+"""
+
+from __future__ import annotations
+
+import time
+from typing import TYPE_CHECKING, override
+
+import pytest
+import textual.app
+
+from pivot_tui.types import LogEntry, StageInfo
+from pivot_tui.widgets.logs import StageLogPanel
+
+if TYPE_CHECKING:
+    from textual.pilot import Pilot
+
+# One word of 200,000 characters: the 0.12.8 log took minutes to write it.
+_LONG = "a" * 200_000
+_HALF = "a" * 100_000
+_SECONDS = 1.0
+_TIMESTAMP = 1_700_000_000.0
+
+
+class _LogApp(textual.app.App[None]):
+    """A headless app that holds the stage log alone."""
+
+    @override
+    def compose(self) -> textual.app.ComposeResult:
+        yield StageLogPanel()
+
+
+def _helper_time(timestamp: float) -> str:
+    """The timestamp the log shows before a line, in local time."""
+    return time.strftime("[%H:%M:%S]", time.localtime(timestamp))
+
+
+_STAMP = _helper_time(_TIMESTAMP)
+
+
+def _helper_segments(panel: StageLogPanel, text: str) -> list[tuple[str, str]] | None:
+    """The text and style of each segment of the line the log shows as ``text``, or None."""
+    for strip in panel.lines:
+        if strip.text == text:
+            return [(segment.text, str(segment.style)) for segment in strip]
+    return None
+
+
+async def _helper_seconds_until_shown(pilot: Pilot[None], panel: StageLogPanel, text: str) -> float:
+    """Seconds from now until the log shows a line whose text is ``text``.
+
+    A write that holds the event loop delays the next check until it ends, so the time counts it.
+    """
+    start = time.perf_counter()
+    while _helper_segments(panel, text) is None and time.perf_counter() - start < 30:
+        await pilot.pause(0.01)
+    return time.perf_counter() - start
+
+
+@pytest.mark.parametrize(
+    ("is_stderr", "expected"),
+    [
+        pytest.param(False, [(_STAMP, "dim"), (f" {_LONG}", "none")], id="stdout"),
+        pytest.param(True, [(_STAMP, "dim"), (" ", "none"), (_LONG, "red")], id="stderr"),
+    ],
+)
+async def test_a_long_line_that_arrives_shows_whole_in_under_a_second(
+    is_stderr: bool, expected: list[tuple[str, str]]
+) -> None:
+    """The line shows whole with its timestamp, and in red when the stage wrote it to stderr."""
+    app = _LogApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        panel = app.query_one(StageLogPanel)
+
+        start = time.perf_counter()
+        panel.add_log(_LONG, is_stderr, _TIMESTAMP)
+        await pilot.pause()
+        seconds = time.perf_counter() - start
+
+        shown = _helper_segments(panel, f"{_STAMP} {_LONG}")
+    assert shown == expected, "the line shows whole, in its stream's style"
+    assert seconds < _SECONDS, f"the line took {seconds:.2f} s"
+
+
+async def test_a_selected_stage_with_a_long_line_shows_in_under_a_second() -> None:
+    stage = StageInfo("demo/s1", 1, 1)
+    stage.logs.append(LogEntry(_LONG, False, _TIMESTAMP))
+    app = _LogApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        panel = app.query_one(StageLogPanel)
+
+        panel.set_stage(stage)
+        seconds = await _helper_seconds_until_shown(pilot, panel, f"{_STAMP} {_LONG}")
+
+        shown = _helper_segments(panel, f"{_STAMP} {_LONG}")
+    assert shown == [(_STAMP, "dim"), (f" {_LONG}", "none")], "the stage's line shows whole"
+    assert seconds < _SECONDS, f"the stage's log took {seconds:.2f} s"
+
+
+async def test_a_search_over_a_long_line_draws_in_under_a_second_and_keeps_its_highlight() -> None:
+    long_line = f"{_HALF}error{_HALF}"
+    app = _LogApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        panel = app.query_one(StageLogPanel)
+        panel.add_log("x error y", False, _TIMESTAMP)
+        panel.add_log("no match here", False, _TIMESTAMP)
+        panel.add_log(long_line, False, _TIMESTAMP)
+        await pilot.pause()
+
+        start = time.perf_counter()
+        panel.apply_search("error")
+        await pilot.pause()
+        seconds = time.perf_counter() - start
+
+        current = _helper_segments(panel, f"{_STAMP} x error y")
+        other = _helper_segments(panel, f"{_STAMP} {long_line}")
+        match_count = panel.match_count
+
+    assert seconds < _SECONDS, f"the search took {seconds:.2f} s"
+    assert match_count == "1/2", match_count
+    assert current == [
+        (_STAMP, "dim"),
+        (" ", "none"),
+        ("x ", "on dark_blue"),
+        ("error", "bold yellow on dark_blue"),
+        (" y", "on dark_blue"),
+    ], current
+    expected = [(_STAMP, "dim"), (f" {_HALF}", "none"), ("error", "bold yellow"), (_HALF, "none")]
+    assert other == expected, "the long line shows whole, its match in the search highlight"
+
+
+@pytest.mark.parametrize(
+    ("line", "colour"),
+    [
+        pytest.param("ERROR: step 3 failed at /data/x.csv", "red", id="error"),
+        pytest.param("WARNING: step 3 slow at /data/x.csv", "yellow", id="warning"),
+    ],
+)
+async def test_a_short_line_keeps_its_timestamp_and_level_colour(line: str, colour: str) -> None:
+    """The timestamp is dim and the line takes its level's colour, with no colour of its own on
+    the number or the path."""
+    app = _LogApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        panel = app.query_one(StageLogPanel)
+
+        panel.add_log(line, False, _TIMESTAMP)
+        await pilot.pause()
+
+        shown = _helper_segments(panel, f"{_STAMP} {line}")
+    assert shown == [(_STAMP, "dim"), (" ", "none"), (line, colour)], shown
