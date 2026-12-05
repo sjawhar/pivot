@@ -27,13 +27,10 @@ def _flat(result: subprocess.CompletedProcess[str]) -> str:
 def _project(
     tmp_path: pathlib.Path, files: dict[str, str], lines: str = "a\nb\nc\n"
 ) -> tuple[pathlib.Path, pathlib.Path]:
-    project = tmp_path / "project"
-    home = tmp_path / "home"
+    project, home = helpers.git_project(tmp_path)
     for rel, text in {**files, "data/raw/lines.txt": lines}.items():
         (project / rel).parent.mkdir(parents=True, exist_ok=True)
         (project / rel).write_text(text)
-    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
-    helpers.ok(helpers.run_pivot(project, home, "init"))
     return project, home
 
 

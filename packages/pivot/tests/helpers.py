@@ -546,8 +546,7 @@ def run_pivot(
     stdin: int | None = None,
     timeout: float = 300,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the installed ``pivot`` with ``args`` in ``cwd``, as ``run_cli`` runs a command, with
-    ``extra_env``, ``stdin`` and ``timeout`` passed on to it."""
+    """Run the installed ``pivot`` with ``args`` in ``cwd``, as ``run_cli`` runs a command."""
     return run_cli(cwd, home, PIVOT, *args, extra_env=extra_env, stdin=stdin, timeout=timeout)
 
 

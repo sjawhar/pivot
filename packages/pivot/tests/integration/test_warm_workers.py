@@ -1135,14 +1135,9 @@ elif (
 """
 
 
-def _helper_logging_env(tmp_path: pathlib.Path) -> tuple[dict[str, str], pathlib.Path]:
+def _helper_logging_vars(tmp_path: pathlib.Path) -> tuple[dict[str, str], pathlib.Path]:
     """The variables to add to ``helpers.cli_env`` that run the worker-log hook in every process
-    the command starts, and the path of the log the hook writes (``tmp_path``/workers.log).
-
-    The variables are ``PIVOT_CACHE_DIR`` (``tmp_path``/cache), ``TERM`` (``xterm-256color``),
-    ``PYTHONPATH`` with the hook's directory (``tmp_path``/hook) first, and
-    ``PIVOT_TEST_WORKER_LOG``, the log's path.
-    """
+    the command starts, and the path of the log the hook writes (``tmp_path``/workers.log)."""
     hook = tmp_path / "hook"
     hook.mkdir()
     (hook / "sitecustomize.py").write_text(_WORKER_LOG_HOOK)
@@ -1230,10 +1225,10 @@ def test_resource_capacity_bounds_workers_started(
     config_path = root / ".pivot" / "config.yaml"
     config_path.write_text(config_path.read_text() + "resources:\n  local_grade: 2\n")
     home = tmp_path / "home"
-    env, worker_log = _helper_logging_env(tmp_path)
+    extra, worker_log = _helper_logging_vars(tmp_path)
 
     _helper_succeeded(
-        helpers.run_pivot(root, home, "repro", extra_env=env, stdin=subprocess.DEVNULL)
+        helpers.run_pivot(root, home, "repro", extra_env=extra, stdin=subprocess.DEVNULL)
     )
 
     assert _helper_started_workers(worker_log) == 2
@@ -1311,10 +1306,10 @@ def test_fan_after_parent_longer_than_idle_timeout_starts_each_worker_once(
     _helper_project(root, monkeypatch, _LONG_PARENT_FAN_PIPELINE.format(parent_s=parent_s))
     _helper_configure_workers(root, 8)
     home = tmp_path / "home"
-    env, worker_log = _helper_logging_env(tmp_path)
+    extra, worker_log = _helper_logging_vars(tmp_path)
 
     _helper_succeeded(
-        helpers.run_pivot(root, home, "repro", extra_env=env, stdin=subprocess.DEVNULL)
+        helpers.run_pivot(root, home, "repro", extra_env=extra, stdin=subprocess.DEVNULL)
     )
 
     started = _helper_started_workers(worker_log)
@@ -1345,10 +1340,10 @@ def test_workers_reserved_for_a_failed_parent_exit_within_the_idle_timeout(
     )
     _helper_configure_workers(root, 8)
     home = tmp_path / "home"
-    env, _ = _helper_logging_env(tmp_path)
+    extra, _ = _helper_logging_vars(tmp_path)
 
     proc = helpers.run_pivot(
-        root, home, "repro", "--keep-going", extra_env=env, stdin=subprocess.DEVNULL
+        root, home, "repro", "--keep-going", extra_env=extra, stdin=subprocess.DEVNULL
     )
 
     assert proc.returncode != 0, proc.stdout + proc.stderr
@@ -1381,10 +1376,10 @@ def test_command_starts_no_more_workers_than_stages_that_can_run(
     _helper_project(root, monkeypatch, _WIDTH_PIPELINE)
     _helper_configure_workers(root, max_workers)
     home = tmp_path / "home"
-    env, worker_log = _helper_logging_env(tmp_path)
+    extra, worker_log = _helper_logging_vars(tmp_path)
 
     _helper_succeeded(
-        helpers.run_pivot(root, home, *command, extra_env=env, stdin=subprocess.DEVNULL)
+        helpers.run_pivot(root, home, *command, extra_env=extra, stdin=subprocess.DEVNULL)
     )
 
     started = _helper_started_workers(worker_log)
@@ -1415,19 +1410,19 @@ def test_tui_restores_tracked_input_when_missing(
     _helper_project(root, monkeypatch, _TRACKED_WIDTH_PIPELINE)
     _helper_configure_workers(root, 8)
     home = tmp_path / "home"
-    env, _ = _helper_logging_env(tmp_path)
+    extra, _ = _helper_logging_vars(tmp_path)
     tracked = root / "data" / "raw" / "x.txt"
     tracked.parent.mkdir(parents=True)
     tracked.write_text("tracked")
     _helper_succeeded(
         helpers.run_pivot(
-            root, home, "track", "data/raw/x.txt", extra_env=env, stdin=subprocess.DEVNULL
+            root, home, "track", "data/raw/x.txt", extra_env=extra, stdin=subprocess.DEVNULL
         )
     )
     tracked.unlink()
 
     _helper_succeeded(
-        helpers.run_pivot(root, home, *command, extra_env=env, stdin=subprocess.DEVNULL)
+        helpers.run_pivot(root, home, *command, extra_env=extra, stdin=subprocess.DEVNULL)
     )
 
     assert (root / "data" / "width" / "lone.txt").read_text() == "tracked"
@@ -1459,19 +1454,19 @@ def test_tui_warns_once_about_a_changed_tracked_file_whenever_the_engine_checks_
     root = tmp_path.resolve() / "project"
     _helper_project(root, monkeypatch, _TRACKED_WIDTH_PIPELINE)
     home = tmp_path / "home"
-    env, worker_log = _helper_logging_env(tmp_path)
+    extra, worker_log = _helper_logging_vars(tmp_path)
     tracked = root / "data" / "raw" / "x.txt"
     tracked.parent.mkdir(parents=True)
     tracked.write_text("tracked")
     _helper_succeeded(
         helpers.run_pivot(
-            root, home, "track", "data/raw/x.txt", extra_env=env, stdin=subprocess.DEVNULL
+            root, home, "track", "data/raw/x.txt", extra_env=extra, stdin=subprocess.DEVNULL
         )
     )
     tracked.write_text("edited")
 
     output = _helper_succeeded(
-        helpers.run_pivot(root, home, *command, extra_env=env | order, stdin=subprocess.DEVNULL)
+        helpers.run_pivot(root, home, *command, extra_env=extra | order, stdin=subprocess.DEVNULL)
     )
 
     held = [line for line in worker_log.read_text().splitlines() if line.startswith("held ")]
@@ -1537,17 +1532,17 @@ def test_watch_tui_warns_once_about_a_changed_tracked_file_across_its_runs(
     root = tmp_path.resolve() / "project"
     _helper_project(root, monkeypatch, _TRACKED_WIDTH_PIPELINE)
     home = tmp_path / "home"
-    env, _ = _helper_logging_env(tmp_path)
+    extra, _ = _helper_logging_vars(tmp_path)
     hook = tmp_path / "hook" / "sitecustomize.py"
     hook.write_text(hook.read_text() + _CHECK_LOG_HOOK)
     checks = tmp_path / "checks.log"
-    env["PIVOT_TEST_CHECK_LOG"] = str(checks)
+    extra["PIVOT_TEST_CHECK_LOG"] = str(checks)
     tracked = root / "data" / "raw" / "x.txt"
     tracked.parent.mkdir(parents=True)
     tracked.write_text("tracked")
     _helper_succeeded(
         helpers.run_pivot(
-            root, home, "track", "data/raw/x.txt", extra_env=env, stdin=subprocess.DEVNULL
+            root, home, "track", "data/raw/x.txt", extra_env=extra, stdin=subprocess.DEVNULL
         )
     )
     tracked.write_text("edited")
@@ -1557,7 +1552,7 @@ def test_watch_tui_warns_once_about_a_changed_tracked_file_across_its_runs(
         proc = subprocess.Popen(
             [helpers.PIVOT, "repro", "--watch", "--tui"],
             cwd=root,
-            env=helpers.cli_env(home, **(env | order)),
+            env=helpers.cli_env(home, **(extra | order)),
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=subprocess.STDOUT,
@@ -1700,10 +1695,10 @@ def test_watch_tui_prints_a_pipeline_error_by_the_engines_state_not_the_tuis(
     root = tmp_path.resolve() / "project"
     _helper_project(root, monkeypatch, _TRACKED_WIDTH_PIPELINE)
     home = tmp_path / "home"
-    env, _ = _helper_logging_env(tmp_path)
+    extra, _ = _helper_logging_vars(tmp_path)
     hook = tmp_path / "hook" / "sitecustomize.py"
     hook.write_text(hook.read_text() + _RELOAD_LAG_HOOK)
-    env["PIVOT_TEST_LAG_RELOADS"] = lagged
+    extra["PIVOT_TEST_LAG_RELOADS"] = lagged
     (root / "data" / "raw").mkdir(parents=True)
     (root / "data" / "raw" / "x.txt").write_text("tracked")
     pipeline_file = root / "pipeline.py"
@@ -1721,7 +1716,7 @@ def test_watch_tui_prints_a_pipeline_error_by_the_engines_state_not_the_tuis(
                 str(tui_log),
             ],
             cwd=root,
-            env=helpers.cli_env(home, **env),
+            env=helpers.cli_env(home, **extra),
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=subprocess.STDOUT,
@@ -1837,11 +1832,11 @@ def test_repro_tui_runs_stages_available_with_keep_going(
     (root / ".git").mkdir()
     _helper_configure_workers(root, 8)
     home = tmp_path / "home"
-    env, worker_log = _helper_logging_env(tmp_path)
+    extra, worker_log = _helper_logging_vars(tmp_path)
     command = ["repro", "--all", "--keep-going", "--tui"]
 
     _helper_succeeded(
-        helpers.run_pivot(root, home, *command, extra_env=env, stdin=subprocess.DEVNULL)
+        helpers.run_pivot(root, home, *command, extra_env=extra, stdin=subprocess.DEVNULL)
     )
 
     assert (root / "data" / "width" / "left.txt").read_text() == "source left"
