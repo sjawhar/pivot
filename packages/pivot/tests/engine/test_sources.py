@@ -10,6 +10,7 @@ import pytest
 import watchfiles
 
 from pivot.engine import sources, types
+from pivot.types import OnError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -55,6 +56,48 @@ def test_async_oneshot_source_conforms_to_protocol() -> None:
     # Protocol conformance: has async run(send)
     _source: types.EventSource = source
     assert _source is source
+
+
+async def _helper_emitted(source: sources.OneShotSource) -> types.InputEvent:
+    """The one event ``source`` sends."""
+    send, receive = anyio.create_memory_object_stream[types.InputEvent](1)
+    with send, receive:
+        await source.run(send)
+        return receive.receive_nowait()
+
+
+async def test_one_shot_source_request_carries_no_id_and_no_reply() -> None:
+    """A one-shot run (``pivot run``, a watch session's startup run) carries no run id and no
+    reply stream, whether built from its options or copied from a request: the engine makes its
+    id when it starts the run."""
+    request = types.RunRequested(
+        type="run_requested",
+        stages=["train"],
+        force=False,
+        reason="cli",
+        single_stage=False,
+        parallel=True,
+        max_workers=None,
+        resource_capacity={},
+        no_commit=False,
+        on_error=OnError.FAIL,
+        cache_dir=None,
+        allow_uncached_incremental=False,
+        checkout_missing=False,
+        run_id=None,
+        reply=None,
+    )
+
+    copied = await _helper_emitted(sources.OneShotSource.from_request(request))
+    built = await _helper_emitted(
+        sources.OneShotSource(stages=["train"], force=False, reason="cli")
+    )
+
+    assert [
+        {key: event.get(key, "absent") for key in ("run_id", "reply")} for event in (copied, built)
+    ] == [{"run_id": None, "reply": None}] * 2, "neither request carries a run id or a reply"
+    assert copied == request, "from_request sends the request as it is"
+    assert built == request, "the source sends its options with no run id and no reply"
 
 
 # =============================================================================
