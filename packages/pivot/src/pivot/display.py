@@ -22,7 +22,16 @@ if TYPE_CHECKING:
 # along a message, is not user-info. Every other character, a control character included,
 # stays inside the authority, so a carriage return in a credential cannot end it early and
 # leave the rest of the secret shown. Text without URL user-info comes back unchanged.
-_URL_USER_INFO = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)[^/?# ]*@")
+#
+# A scheme is a letter, then letters, digits, "+", "." and "-": without the lookbehind, a search
+# tries a scheme at each letter of a run of those characters, and each try reads to the end of
+# the run, so the time grows with the square of the run's length. "://" can stand only at the
+# end of a run, so the run's first letter is the only start that can match. The lookbehind
+# tries a scheme only where a run starts, and the first group keeps the run's leading digits,
+# "+", "." and "-", which cannot start a scheme.
+_URL_USER_INFO = re.compile(
+    r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-9+.\-]*://)[^/?# ]*@"
+)
 
 # Unicode category Cc is exactly these code points: C0 controls, DEL and C1 controls.
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -37,7 +46,7 @@ def redact_url_credentials(text: str) -> str:
     ``git@host:repo`` is not a URL and is left as is: it has no password field, and its user is
     the SSH login, not a secret.
     """
-    return _URL_USER_INFO.sub(r"\1***@", text)
+    return _URL_USER_INFO.sub(r"\1\2***@", text)
 
 
 def escape_control(text: str, *, keep_newlines: bool = False) -> str:
