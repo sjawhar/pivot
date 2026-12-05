@@ -3,7 +3,8 @@
 Each linear form finds exactly what Rich's pattern finds, on lines built from the pieces that
 decide a match, and ``display.escape_markup`` gives Rich's escape. Rich searches with the linear
 forms once the module is imported, which the first escape does; a Rich with another tag pattern
-escapes with its own escape; and a run of 200,000 characters takes under a second.
+escapes with its own escape; pivot admits no Rich whose own escape differs from Pivot's; and a run
+of 200,000 characters takes under a second.
 """
 
 from __future__ import annotations
@@ -199,21 +200,45 @@ def test_a_rich_with_another_tag_pattern_escapes_with_its_own_escape() -> None:
 # =============================================================================
 
 
+# Each rich release that holds rich 14.2.0's tag pattern and whose escape adds no backslash after a
+# single trailing backslash, the rule ``rich.markup.escape`` has from rich 13.5.0 on
+_RICH_WITHOUT_THE_TRAILING_RULE = [
+    "13.0.0",
+    "13.0.1",
+    "13.1.0",
+    "13.2.0",
+    "13.3.0",
+    "13.3.1",
+    "13.3.2",
+    "13.3.3",
+    "13.3.4",
+    "13.3.5",
+    "13.4.0",
+    "13.4.1",
+    "13.4.2",
+]
+
+
 def test_pivot_admits_no_rich_whose_escape_lacks_the_rule_for_a_trailing_backslash() -> None:
-    r"""rich 13.0.0 to 13.4.2 hold rich 14.2.0's tag pattern, so Pivot puts its linear form in
-    their place and escapes with its own escape, which adds a backslash to a text that ends with
-    one, as ``rich.markup.escape`` does from rich 13.5.0 on. Their own escape does not: there
-    ``display.escape_markup("C:\\")`` gives ``C:\\\\`` and ``rich.markup.escape`` gives ``C:\\``,
-    so a stage line would print another text than 0.12.8 printed. The requirement on rich that
-    pivot publishes admits no such release."""
+    r"""Each release from rich 13.0.0 to 13.4.2 holds rich 14.2.0's tag pattern, so Pivot puts
+    its linear form in that release's place and escapes with its own escape, which adds a
+    backslash after a single trailing backslash as rich 13.5.0 and later do. The release's own
+    ``rich.markup.escape`` does not: the text C:\path\ escapes to C:\path\\ in Pivot and stays
+    C:\path\ in that release, so a stage line would print another text than 0.12.8 printed with
+    it. The requirement on rich that pivot publishes admits none of these releases."""
     rich_requirements = [
         requirement
         for requirement in map(requirements.Requirement, importlib.metadata.requires("pivot") or [])
         if requirement.name == "rich" and requirement.marker is None
     ]
     assert rich_requirements, "pivot publishes no requirement on rich"
-    admits = [str(r) for r in rich_requirements if r.specifier.contains("13.4.2")]
-    assert not admits, f"pivot admits rich 13.4.2: {admits}"
+    admitted = [
+        f"{requirement} admits rich {release}"
+        for requirement in rich_requirements
+        for release in _RICH_WITHOUT_THE_TRAILING_RULE
+        if requirement.specifier.contains(release)
+    ]
+    assert not admitted, admitted
 
 
 # =============================================================================
