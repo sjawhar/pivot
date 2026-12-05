@@ -1270,7 +1270,7 @@ pivot gc [OPTIONS]
 | `--yes` / `-y` | Remove without asking. Required when stdin is not a terminal |
 | `--projects PATH` | Another project that shares this cache. Repeatable, and recorded in the cache's register |
 | `--grace-hours FLOAT` | Keep every object published in the last N hours (default 24) |
-| `--remove-linked` | Also remove objects a directory entry outside the cache still hardlinks |
+| `--remove-linked` | Also remove objects a directory entry outside the cache, or a tree this run keeps, still hardlinks |
 | `--json` | Write one JSON document to stdout; notes go to stderr |
 
 Pivot keeps every object named by a stage lock (`outs`, `deps` and `reads`, the objects its run
@@ -1292,18 +1292,11 @@ object, removes nothing, and names the link. A link into the cache's own `files/
 a checkout; a link elsewhere under a broad cache root (such as `PIVOT_CACHE_DIR=/scratch`) is
 outside the project and keeps everything.
 
-A workspace link to a directory's tree under `trees/` keeps the tree, its listing and each file
-object its listing names. A tree's files are hard links of their objects where a link can be
-made, and a link held by a tree the run would remove keeps no object: `still hardlinked
-elsewhere` counts objects that a directory entry outside the cache (or a tree the run keeps)
-links. A link or an unlink of a second name of an object moves its change time, so it restarts
-the object's grace. Each inode's bytes count once
-in every total the run reports, however many names it has. Before it removes an object, the run
-compares the object's change time and link count with the plan's, and keeps the object when
-either has moved, with `--remove-linked` too. On a filesystem with whole-second change times,
-one link added and another removed in the same second as the plan leave both unchanged, so a
-run with `--grace-hours 0` (or a grace shorter than its wait at the prompt) can miss them and
-remove that object.
+In the summary, `still hardlinked elsewhere` counts the objects kept only because a directory
+entry outside the cache, or a file of a tree the run keeps, still links them. Each inode's bytes
+count once in every total the run reports, however many names it has. See
+[Caching](../concepts/caching.md#what-keeps-a-cache-object-alive) for how a tree's files link
+their objects, and for a link made or removed while the run collects.
 
 When it collects, the run also prunes this project's run history to
 `core.run_history_retention`, as every pipeline run does, and counts the run-cache rows that

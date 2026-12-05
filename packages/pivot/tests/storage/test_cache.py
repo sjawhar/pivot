@@ -3013,7 +3013,8 @@ def test_symlink_save_of_a_directory_holding_a_fifo_fails_naming_its_kind(
 ) -> None:
     """A SYMLINK save of a directory holding a FIFO, which its listing leaves out, fails with
     ``exceptions.NotAFileError``, whose message names its kind ("Is a FIFO, not a regular file",
-    where ``shutil.copy2``'s says "is a named pipe"), and the FIFO stays where it is."""
+    where ``shutil.copy2``'s says "is a named pipe"), before any tree is published, and the FIFO
+    stays where it is."""
     out = tmp_path / "out"
     out.mkdir()
     (out / "a.txt").write_text("a")
@@ -3031,6 +3032,10 @@ def test_symlink_save_of_a_directory_holding_a_fifo_fails_naming_its_kind(
 
     assert f"Is a FIFO, not a regular file: {fifo}" in str(raised.value)
     assert stat.S_ISFIFO(os.lstat(fifo).st_mode), "the FIFO stays"
+    trees = cache.tree_root(tmp_path / "cache")
+    assert not [
+        tree for tree in trees.glob("*/*") if cache.is_valid_hash(tree.parent.name + tree.name)
+    ]
 
 
 @pytest.mark.parametrize("link_errno", [errno.EPERM, errno.ENOTSUP, errno.ENOSYS])

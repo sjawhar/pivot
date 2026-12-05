@@ -84,7 +84,8 @@ def _linked_disclosure(plan: Plan) -> str:
     return (
         f"--remove-linked: {linked['objects']:,} of the {len(plan['doomed']):,} objects to "
         + f"remove ({gc.format_bytes(linked['bytes'])}) are still hardlinked outside this "
-        + "cache; removing them frees nothing until that other entry goes."
+        + "cache or in a tree this run keeps; removing them frees nothing until that other "
+        + "entry goes."
     )
 
 
@@ -141,7 +142,10 @@ def _confirm(plan: Plan, object_root: pathlib.Path, *, assume_yes: bool) -> None
 @click.option(
     "--remove-linked",
     is_flag=True,
-    help="Also remove objects a directory entry outside the cache still hardlinks.",
+    help=(
+        "Also remove objects a directory entry outside the cache, or a tree this run keeps, "
+        "still hardlinks."
+    ),
 )
 @click.option(
     "--json",

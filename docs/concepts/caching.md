@@ -95,17 +95,17 @@ or, when the cache has lost it (a fresh clone), the listing file committed besid
 `.pvt`. A recorded directory whose listing is in neither place refuses the collection, naming
 the record: its files are unknown, so none of them may be removed. A tree a workspace link
 names is read by its key the same way, and one whose listing is in neither place refuses the
-collection, naming the link. A `.pvt` that a stage
-wrote into its own directory output is the stage's data, not a record; its objects are kept,
-but a listing it lacks does not refuse. A lock an older pivot wrote lists each directory's
-files inline, and those, with the directory hash it recorded, are kept as they are. An entry a
-killed run left beside an output (`.pivot_backup_<token>.*`) is walked like any other, so the
-links it still holds keep their objects until a later restore of that path removes it. Each
-instance of a mapped stage (`<stage>@<key>`, from `pipeline.map`) records its
-outputs in a lock of its own, and a collection reads every lock on disk, of an instance a run
-expanded or not. The run that expands a mapped stage removes the lock of each instance whose key
-left its producer's listing, so once no other record names that instance's objects (a run-cache
-row, a `nocommit:` record), a collection may remove them.
+collection, naming the link. A `.pvt` that a stage wrote into its own directory output is the
+stage's data, not a record; its objects are kept, but a listing it lacks does not refuse. A
+lock an older pivot wrote lists each directory's files inline, and those, with the directory
+hash it recorded, are kept as they are. An entry a killed run left beside an output
+(`.pivot_backup_<token>.*`) is walked like any other, so the links it still holds keep their
+objects until a later restore of that path removes it. Each instance of a mapped stage
+(`<stage>@<key>`, from `pipeline.map`) records its outputs in a lock of its own, and a
+collection reads every lock on disk, of an instance a run expanded or not. The run that expands
+a mapped stage removes the lock of each instance whose key left its producer's listing, so once
+no other record names that instance's objects (a run-cache row, a `nocommit:` record), a
+collection may remove them.
 
 A record the collection cannot fully read refuses it, naming the record: a stage lock, `.pvt`
 or run-cache row whose text does not parse (a git merge left conflict markers in it, a
@@ -128,15 +128,15 @@ Two more rules cover objects no record names yet:
   outputs; the plan then says how many objects that is. A link held by a tree the collection
   would remove keeps no object: the collection subtracts, from each object's link count, the
   links that members of the trees it would remove hold (a member it cannot read, or a tree it
-  keeps, counts as a link outside the cache). A link or
-  an unlink of a second name moves an object's change time, so it restarts the object's
-  grace; so does a collection's own removal of a dead tree that links an object that stays.
-  A link added or removed between the plan and the removal keeps the object, with
-  `--remove-linked` too: the removal compares each object's change time and link count with
-  the plan's. On a filesystem with whole-second change times, one link added and another
-  removed in the same second as the plan's read leave both unchanged. Then only the grace,
-  which that change restarted, keeps the object, so a run with `--grace-hours 0` (or a grace
-  shorter than the wait between its plan and its removal) can remove it.
+  keeps, counts as a link outside the cache). A link or an unlink of a second name moves an
+  object's change time, so it restarts the object's grace; so does a collection's own removal
+  of a dead tree that links an object that stays. A link added or removed between the plan and
+  the removal keeps the object, with `--remove-linked` too: the removal compares each object's
+  change time and link count with the plan's. On a filesystem with whole-second change times,
+  one link added and another removed in the same second as the plan's read leave both
+  unchanged. Then only the grace, which that change restarted, keeps the object, so a run with
+  `--grace-hours 0` (or a grace shorter than the wait between its plan and its removal) can
+  remove it.
 
 A collection is safe to run while pipelines use the same cache, by mutual exclusion rather
 than timing. Every pivot command that names a cache object — a stage committing its outputs
