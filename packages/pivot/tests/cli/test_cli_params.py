@@ -366,7 +366,7 @@ def test_params_diff_json_with_no_parameters_writes_an_empty_list(
         result = runner.invoke(cli.cli, ["params", "diff", "--json"])
 
     assert result.exit_code == 0, (result.output, result.exception)
-    assert json.loads(result.stdout) == [], result.stdout
+    assert result.stdout == "[]\n", result.stdout
     discovered = f"Discovered {cwd / 'pipeline.py'}\nLoaded pipeline: p\n"
     assert result.stderr == discovered + stderr, result.stderr
 
