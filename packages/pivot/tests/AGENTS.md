@@ -19,7 +19,9 @@ Run one file with `uv run pytest packages/pivot/tests/<dir>/test_<module>.py`, o
 - `helpers.register_test_stage` adds a stage under `mock_discovery`; `helpers.create_pipeline_py`
   writes a `pipeline.py` from stage functions for real discovery.
 - `helpers.run_pivot(cwd, home, *args)` runs the installed `pivot` beside `sys.executable`
-  (CI has no `uv` on `PATH`), without `PIVOT*` variables and with `HOME` set to `home`.
+  (CI has no `uv` on `PATH`), without `PIVOT*` variables, `VIRTUAL_ENV` or the host's AWS
+  profile (`AWS_PROFILE`, `AWS_DEFAULT_PROFILE`) and with `HOME` set to `home`; `extra_env`
+  adds variables, and a `None` value in it removes one.
 - `worker_env` and `output_queue` set up a worker. `moto_s3_bucket` (moto) and `gcs_bucket`
   (fake-gcs-server, needs Docker) give remote buckets.
 - `tmp_path` gives owner access back to every directory at teardown, so a read-only tree left

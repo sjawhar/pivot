@@ -2,9 +2,10 @@
 pipeline.py text, tracked files with no data or removed once tracked, a cache's whole-directory
 trees and a cache register on a read-only mount, git projects that the installed `pivot` runs in,
 the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
-repro --all --keep-going`, sockets, a call that must not wait on a FIFO or a lock, an entry of
-each kind where a path belongs, a cache object swapped once its lookup found it, a copy that must
-not go through userspace, and venvs that CI-only tests install with uv."""
+repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
+that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
+swapped once its lookup found it, a copy that must not go through userspace, and venvs that
+CI-only tests install with uv."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -16,6 +17,7 @@ import functools
 import importlib.util
 import inspect
 import json
+import logging
 import os
 import pathlib
 import re
@@ -38,7 +40,7 @@ from pivot.storage import mounts as mounts_module
 
 if TYPE_CHECKING:
     import types as stdlib_types
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from multiprocessing.synchronize import Event
 
     import click.testing
@@ -484,48 +486,97 @@ def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
     return {event["stage"]: event for event in events if event["type"] == "stage_complete"}
 
 
-def cli_env(home: pathlib.Path, **extra: str) -> dict[str, str]:
+def cli_env(home: pathlib.Path, **extra: str | None) -> dict[str, str]:
     """The environment an installed-CLI test starts a command in.
 
     This process's environment without any ``PIVOT*`` variable (a developer's
-    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command) and
-    without ``VIRTUAL_ENV``, with ``HOME`` set to ``home`` so the developer's global config
-    does not apply, then ``extra``.
+    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command), without
+    ``VIRTUAL_ENV``, and with ``HOME`` set to ``home`` so the developer's global config does not
+    apply; ``AWS_PROFILE`` and ``AWS_DEFAULT_PROFILE`` are dropped too, so their AWS profile does
+    not apply either. Then ``extra``: a string value sets its variable, and ``None`` removes it (a
+    variable already absent stays absent).
     """
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("PIVOT") and key != "VIRTUAL_ENV"
+        if not key.startswith("PIVOT")
+        and key not in ("VIRTUAL_ENV", "AWS_PROFILE", "AWS_DEFAULT_PROFILE")
     }
     env["HOME"] = str(home)
-    env.update(extra)
+    for key, value in extra.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
     return env
 
 
 def run_cli(
-    cwd: pathlib.Path, home: pathlib.Path, *argv: str, extra_env: Mapping[str, str] | None = None
+    cwd: pathlib.Path,
+    home: pathlib.Path,
+    *argv: str,
+    extra_env: Mapping[str, str | None] | None = None,
+    stdin: int | None = None,
+    timeout: float = 300,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``argv`` (``pivot`` or a setup command such as ``git``) in ``cli_env(home)``.
 
-    Output is captured as text, with undecodable bytes replaced; the exit code is not checked.
+    ``extra_env`` goes to ``cli_env``: a string value sets its variable, ``None`` removes it.
+    ``stdin`` is the command's standard input (``None`` inherits this process's, or pass
+    ``subprocess.DEVNULL``); a command still running after ``timeout`` seconds is killed and
+    ``subprocess.TimeoutExpired`` raised. Output is captured as text, with undecodable bytes
+    replaced; the exit code is not checked.
     """
     return subprocess.run(
         argv,
         cwd=cwd,
         env=cli_env(home, **(extra_env or {})),
+        stdin=stdin,
         capture_output=True,
         text=True,
         errors="replace",
-        timeout=300,
+        timeout=timeout,
         check=False,
     )
 
 
 def run_pivot(
-    cwd: pathlib.Path, home: pathlib.Path, *args: str, extra_env: Mapping[str, str] | None = None
+    cwd: pathlib.Path,
+    home: pathlib.Path,
+    *args: str,
+    extra_env: Mapping[str, str | None] | None = None,
+    stdin: int | None = None,
+    timeout: float = 300,
 ) -> subprocess.CompletedProcess[str]:
     """Run the installed ``pivot`` with ``args`` in ``cwd``, as ``run_cli`` runs a command."""
-    return run_cli(cwd, home, PIVOT, *args, extra_env=extra_env)
+    return run_cli(cwd, home, PIVOT, *args, extra_env=extra_env, stdin=stdin, timeout=timeout)
+
+
+@contextlib.contextmanager
+def restored_cli_logging() -> Iterator[None]:
+    """Lend the root logger to the CLI's logging setup (``cli._setup_logging``) for the block,
+    then give back the root's handlers and level and the ``watchfiles`` logger's level.
+
+    The root's handlers (pytest's capture among them) leave it first, so the setup's
+    ``logging.basicConfig(force=True)`` does not close them; the handlers the block installed
+    leave it at the end.
+    """
+    root = logging.getLogger()
+    watchfiles_logger = logging.getLogger("watchfiles")
+    saved_handlers = root.handlers[:]
+    saved_level = root.level
+    saved_watchfiles_level = watchfiles_logger.level
+    for handler in saved_handlers:
+        root.removeHandler(handler)
+    try:
+        yield
+    finally:
+        for handler in root.handlers[:]:
+            root.removeHandler(handler)
+        for handler in saved_handlers:
+            root.addHandler(handler)
+        root.setLevel(saved_level)
+        watchfiles_logger.setLevel(saved_watchfiles_level)
 
 
 async def wait_for_socket(socket_path: pathlib.Path, timeout: float = 5.0) -> None:

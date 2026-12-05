@@ -69,6 +69,9 @@ Changes that trigger re-runs:
 Changes that do **not** trigger re-runs:
 
 - Files written by stages (output filtering)
+- A file that no stage reads and that watch mode does not treat as code or configuration,
+  such as a log of the watch session's own output (`pivot repro --watch > watch.log 2>&1` in
+  the project root): it starts nothing, and without `--verbose` it prints nothing
 - Files inside a directory declared with `pipeline.input()` that `.pivotignore` names, since
   the directory's hash leaves them out (see
   [Directory inputs and `.pivotignore`](../concepts/dependencies.md#directory-inputs-and-pivotignore))
@@ -142,6 +145,7 @@ If a stage reads an input file that does not exist yet, for example because you 
 - **Keep stages small.** Smaller stages mean faster feedback loops — only the changed part re-runs.
 - **Split data loading from processing.** Expensive data reads cached separately from the logic you're iterating on.
 - **Use `--no-commit` during exploration.** Skip writing lock files while you're experimenting, then `pivot commit` when you're satisfied.
+- **Keep a watch log out of input directories.** A file inside a directory declared with `pipeline.input()` is an input of that directory's consumer, so the lines the session writes to a log there rerun the consumer.
 
 ## Related
 
