@@ -8,29 +8,16 @@ upgrade; after that its current manifest reuses normally. `runpy` loads that nev
 module are not seen. The docs list each case with its remedy.
 """
 
-import os
 import pathlib
 import subprocess
-import sys
 
 import pytest
 import yaml
+from tests import helpers
 
-_PIVOT = pathlib.Path(sys.executable).parent / "pivot"
 _REPO = pathlib.Path(__file__).resolve().parents[4]
 _UNCOVERED = "imported user modules its fingerprint does not cover"
 _LIB = {"helpers/__init__.py": "", "helpers/lib.py": "VALUE = 1\n", "toplib.py": "VALUE = 1\n"}
-
-
-def _run(project: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in ("VIRTUAL_ENV", "PIVOT_UNSAFE_FINGERPRINTING")
-    }
-    return subprocess.run(
-        [str(_PIVOT), *args], cwd=project, env=env, capture_output=True, text=True, timeout=300
-    )
 
 
 def _flat(result: subprocess.CompletedProcess[str]) -> str:
@@ -39,15 +26,16 @@ def _flat(result: subprocess.CompletedProcess[str]) -> str:
 
 def _project(
     tmp_path: pathlib.Path, files: dict[str, str], lines: str = "a\nb\nc\n"
-) -> pathlib.Path:
+) -> tuple[pathlib.Path, pathlib.Path]:
     project = tmp_path / "project"
+    home = tmp_path / "home"
     for rel, text in {**files, "data/raw/lines.txt": lines}.items():
         (project / rel).parent.mkdir(parents=True, exist_ok=True)
         (project / rel).write_text(text)
     subprocess.run(["git", "init", "-q"], cwd=project, check=True)
-    init = _run(project, "init")
+    init = helpers.run_pivot(project, home, "init")
     assert init.returncode == 0, init.stdout + init.stderr
-    return project
+    return project, home
 
 
 def _value(project: pathlib.Path) -> object:
@@ -115,8 +103,8 @@ def test_result_cached_by_0_5_2_reruns_once_and_its_run_marks_the_stage(
     run and marks the lock. A marked result is never reused, so the next `pivot repro` reruns it
     with the uncovered-import reason, and an edit to the module it imports is picked up. Both
     docs state the upgrade rerun."""
-    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT}, lines=_LINES_0_5_2)
-    flagged = _run(project, "repro")
+    project, home = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT}, lines=_LINES_0_5_2)
+    flagged = helpers.run_pivot(project, home, "repro")
     assert flagged.returncode == 0, flagged.stdout + flagged.stderr
     assert _value(project) == 4
     lock = project / ".pivot" / "stages" / "t" / "count.lock"
@@ -126,7 +114,7 @@ def test_result_cached_by_0_5_2_reruns_once_and_its_run_marks_the_stage(
     assert head_lock["outs"] == fixture["outs"], "output bytes differ from the 0.5.2 fixture"
     lock.write_text(_LOCK_0_5_2)
 
-    upgraded = _run(project, "repro", "--json")
+    upgraded = helpers.run_pivot(project, home, "repro", "--json")
 
     assert upgraded.returncode == 0, upgraded.stdout + upgraded.stderr
     assert "count.lock was written by an older pivot; pivot reads it as it is" in upgraded.stderr, (
@@ -137,14 +125,14 @@ def test_result_cached_by_0_5_2_reruns_once_and_its_run_marks_the_stage(
     )
     manifest = yaml.safe_load(lock.read_text())["code_manifest"]
     assert any(key.startswith("uncovered-import:") for key in manifest), manifest
-    again = _run(project, "repro", "--json")
+    again = helpers.run_pivot(project, home, "repro", "--json")
     assert again.returncode == 0, again.stdout + again.stderr
     assert (
         '"stage": "t/count", "status": "ran", "reason": "Previous run imported modules its '
         + 'fingerprint does not cover: helpers, helpers.lib"'
     ) in again.stdout, again.stdout
     (project / "helpers" / "lib.py").write_text("VALUE = 100\n")
-    edited = _run(project, "repro")
+    edited = helpers.run_pivot(project, home, "repro")
     assert edited.returncode == 0, edited.stdout + edited.stderr
     assert _value(project) == 103
     for doc in ("concepts", "architecture"):
@@ -164,8 +152,8 @@ def test_result_cached_with_the_same_static_fingerprint_is_reused_until_a_forced
     `pivot repro --force <stage>` runs a dynamically importing stage once under this version: the
     check marks it, and the next edit to the module it imports reruns it. Both docs list the
     boundary."""
-    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT}, lines=_LINES_0_5_2)
-    first = _run(project, "repro")
+    project, home = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT}, lines=_LINES_0_5_2)
+    first = helpers.run_pivot(project, home, "repro")
     assert first.returncode == 0, first.stdout + first.stderr
     lock = project / ".pivot" / "stages" / "t" / "count.lock"
     earlier = yaml.safe_load(lock.read_text())
@@ -176,17 +164,17 @@ def test_result_cached_with_the_same_static_fingerprint_is_reused_until_a_forced
     lock.write_text(yaml.safe_dump(earlier, sort_keys=False))
 
     for _ in range(2):
-        reused = _run(project, "repro", "--json")
+        reused = helpers.run_pivot(project, home, "repro", "--json")
         assert reused.returncode == 0, reused.stdout + reused.stderr
         assert '"stage": "t/count", "status": "cached"' in reused.stdout, reused.stdout
         assert _UNCOVERED not in _flat(reused)
-    forced = _run(project, "repro", "--force", "t/count")
+    forced = helpers.run_pivot(project, home, "repro", "--force", "t/count")
     assert forced.returncode == 0, forced.stdout + forced.stderr
     assert _flat(forced).count(_UNCOVERED) == 1, _flat(forced)
     manifest = yaml.safe_load(lock.read_text())["code_manifest"]
     assert any(key.startswith("uncovered-import:") for key in manifest), manifest
     (project / "helpers" / "lib.py").write_text("VALUE = 100\n")
-    edited = _run(project, "repro")
+    edited = helpers.run_pivot(project, home, "repro")
     assert edited.returncode == 0, edited.stdout + edited.stderr
     assert _value(project) == 103
     concepts = _section("concepts", "That check does not see every way")
@@ -231,11 +219,11 @@ def test_d2_runpy_load_of_a_user_file_is_caught_or_listed_as_a_limit(
 ) -> None:
     """A `runpy` load without a lasting module registration must either be detected or remain
     documented as a fingerprinting limitation."""
-    project = _project(tmp_path, {**_LIB, "pipeline.py": _RUNPY.format(call=call)})
-    first = _run(project, "repro")
+    project, home = _project(tmp_path, {**_LIB, "pipeline.py": _RUNPY.format(call=call)})
+    first = helpers.run_pivot(project, home, "repro")
     assert first.returncode == 0, first.stdout + first.stderr
     (project / edited_file).write_text("VALUE = 100\n")
-    edited = _run(project, "repro", "--json")
+    edited = helpers.run_pivot(project, home, "repro", "--json")
     assert edited.returncode == 0, edited.stdout + edited.stderr
 
     if _UNCOVERED in _flat(first):
