@@ -23,9 +23,9 @@ def _parse_lock_contents(
     stage_names: Sequence[str],
     lock_contents: dict[str, bytes],
     stages_dir: str,
-) -> dict[str, tuple[lock.CommittedLock, str] | None]:
+) -> dict[str, lock.LocatedLock | None]:
     """Parse committed lock file contents and keep the ``stages_dir`` each was read from."""
-    result = dict[str, tuple[lock.CommittedLock, str] | None]()
+    result = dict[str, lock.LocatedLock | None]()
     for stage_name in stage_names:
         lock_path = f"{stages_dir}/{stage_name}.lock"
         content = lock_contents.get(lock_path)
@@ -43,14 +43,14 @@ def _parse_lock_contents(
         parsed = lock.parse_committed(data)
         if isinstance(parsed, lock.UnsafeLockPath):
             raise exceptions.SecurityValidationError(f"Refusing lock file {lock_path}: {parsed}")
-        result[stage_name] = None if parsed is None else (parsed, stages_dir)
+        result[stage_name] = None if parsed is None else lock.LocatedLock(parsed, stages_dir)
 
     return result
 
 
 def read_lock_files_from_head(
     stage_names: Sequence[str],
-) -> dict[str, tuple[lock.CommittedLock, str] | None]:
+) -> dict[str, lock.LocatedLock | None]:
     """Read HEAD locks from the configured layout, then the legacy one, with the
     repository-relative stages directory each lock was read from."""
     if not stage_names:
@@ -62,7 +62,7 @@ def read_lock_files_from_head(
     except ValueError:
         stages_dir = None
 
-    result = dict[str, tuple[lock.CommittedLock, str] | None]((name, None) for name in stage_names)
+    result = dict[str, lock.LocatedLock | None]((name, None) for name in stage_names)
     if stages_dir is not None:
         lock_paths = [f"{stages_dir}/{name}.lock" for name in stage_names]
         result = _parse_lock_contents(stage_names, git.read_files_from_head(lock_paths), stages_dir)
@@ -109,7 +109,9 @@ def output_hashes_from_head(
     for stage_name, outs in outs_by_stage.items():
         at_head = lock_data_map[stage_name]
         hashes = (
-            {} if at_head is None else extract_output_hashes_from_lock(at_head[0].data, stage_name)
+            {}
+            if at_head is None
+            else extract_output_hashes_from_lock(at_head.committed.data, stage_name)
         )
         for out in outs:
             rel_path = project.to_relative_path(store.resolve_display_path(out), proj_root)

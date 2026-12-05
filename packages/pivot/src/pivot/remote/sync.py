@@ -898,7 +898,7 @@ def _head_output_blobs(
     for at_head in committed_locks.values():
         if at_head is None:
             continue
-        committed, _ = at_head
+        committed = at_head.committed
         for entry in committed.data["outs"]:
             inline = committed.listings.get(entry["key"])
             blobs |= _blob_hashes(

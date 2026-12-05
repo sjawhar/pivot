@@ -866,6 +866,15 @@ class CommittedLock(NamedTuple):
     listings: dict[str | None, listing.DirListing]
 
 
+class LocatedLock(NamedTuple):
+    """A stage's lock read from a git revision (``committed``) and the repository-relative
+    stages directory it was read from (``stages_rel``, as ``stages_rel_path`` gives it), beside
+    which the listings of its directory outputs are committed."""
+
+    committed: CommittedLock
+    stages_rel: str
+
+
 class _ConvertedLock(NamedTuple):
     """An older pivot's lock as this format's document, with the listings it held inline."""
 
@@ -1226,9 +1235,11 @@ class StageLock:
     path: pathlib.Path
     _read_stages_dir: pathlib.Path
     _read_path: pathlib.Path
-    _was_read: bool
-    """A ``read`` chose the stage's current lock: ``_read_stages_dir`` holds its directory, or
-    the configured one once a ``write`` wrote the lock there."""
+    _source_known: bool
+    """``_read_stages_dir`` holds the directory of the stage's current lock, beside which its
+    listings are: the one the last ``read`` took, or the configured one once a ``write`` has
+    written this lock and its listings there. Before either, ``write`` asks
+    ``current_stages_dir``."""
 
     def __init__(self, stage_name: str, stages_dir: pathlib.Path) -> None:
         """Initialize a stage lock for the given stage in stages_dir."""
@@ -1240,7 +1251,7 @@ class StageLock:
         self.path = stages_dir / f"{stage_name}{_LOCK_SUFFIX}"
         self._read_stages_dir = stages_dir
         self._read_path = self.path
-        self._was_read = False
+        self._source_known = False
 
     def _load(self) -> object | None:
         """The current lock's parsed YAML, or None when it is absent or unparseable."""
@@ -1248,7 +1259,7 @@ class StageLock:
             self.stages_dir, self.stage_name
         )
         self._read_path = read_path
-        self._was_read = True
+        self._source_known = True
         if ordered is not None:
             return ordered
         try:
@@ -1377,9 +1388,9 @@ class StageLock:
         has its listing at ``listing.input_listing_path``; both in the configured stages
         directory, beside the lock this writes. A listing comes from ``hashed_dirs`` (by
         directory hash), else from the committed file beside the stage's current lock or the
-        cache object in ``cache_dir``. After a ``read``, that lock is the one the read took (the
-        configured directory's once a ``write`` wrote there); before any, the one
-        ``current_stages_dir`` names, resolved only when ``hashed_dirs`` lacks some listing.
+        cache object in ``cache_dir``. That lock is the one the last ``read`` took, or this lock
+        in the configured directory once a ``write`` has written it there; before either, the
+        one ``current_stages_dir`` names, resolved only when ``hashed_dirs`` lacks some listing.
         Each listing, and the restart proof, is written before the lock, so no lock names a
         listing not yet written and none stands without its proof; a file already holding the
         bytes is left as it is.
@@ -1406,18 +1417,17 @@ class StageLock:
             for identity, hash_info in _ensure_identity_keys(data["dep_hashes"]).items()
             if is_dir_hash(hash_info) and identity in input_paths
         }
-        # Where a listing ``hashed_dirs`` lacks is read, taken before this write makes the
-        # configured directory the one this lock's listings are beside.
+        # Where a listing ``hashed_dirs`` lacks is read: beside the stage's current lock
+        # (``_source_known``).
         source_dir = self._read_stages_dir
-        if not self._was_read and any(
+        if not self._source_known and any(
             record["hash"] not in hashed_dirs
             for record in (*output_dirs.values(), *input_dirs.values())
         ):
             source_dir = current_stages_dir(self.stages_dir, self.stage_name)
-        self._read_stages_dir = self.stages_dir
         to_write = list[_ListingWrite]()
         for identity, hash_info in output_dirs.items():
-            target = self.output_listing_path(identity)
+            target = listing.output_listing_path(self.stages_dir, identity)
             data_bytes, members = _hashed_directory(
                 hash_info,
                 hashed_dirs,
@@ -1517,11 +1527,17 @@ class StageLock:
             listing.write(item.target, item.data)
             written.append(item.target)
         if incremental:
-            _write_restart_proof(self.restart_proof_path)
-            written.append(self.restart_proof_path)
+            proof = restart_proof_path(self.stages_dir, self.stage_name)
+            _write_restart_proof(proof)
+            written.append(proof)
 
         _write_serialized(self.path, serialized)
         written.append(self.path)
+        # The configured directory now holds this lock and its listings: a later write of it
+        # takes a listing ``hashed_dirs`` lacks from there. A write that failed before this
+        # point leaves the source as it was.
+        self._read_stages_dir = self.stages_dir
+        self._source_known = True
         if "@" in self.stage_name and "instance_of" not in data:
             self._clear_other_instance_of()
         return written

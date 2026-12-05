@@ -81,7 +81,7 @@ def get_params_from_head(
         at_head = lock_data_map.get(stage_name)
         if at_head is None:
             continue
-        lock_data = at_head[0].data
+        lock_data = at_head.committed.data
 
         if "params" not in lock_data:
             continue

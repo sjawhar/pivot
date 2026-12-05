@@ -97,7 +97,7 @@ def _parse_pvt_data_from_bytes(
 
 def get_lock_data_from_revision(
     stage_name: str, rev: str, state_dir: pathlib.Path
-) -> tuple[lock.CommittedLock, str] | None:
+) -> lock.LocatedLock | None:
     """Read a lock at a revision, with its repository-relative stages directory, falling back
     to the other state directory when needed. A state directory outside the project is not
     read from git."""
@@ -116,7 +116,7 @@ def get_lock_data_from_revision(
             if candidate != state_dir:
                 state_dir_mod.report_legacy_state_dir(state_dir)
             committed = _parse_lock_data_from_bytes(content)
-            return None if committed is None else (committed, stages_rel)
+            return None if committed is None else lock.LocatedLock(committed, stages_rel)
     return None
 
 
@@ -184,7 +184,7 @@ def resolve_targets(
                 raise exceptions.TargetNotFoundError(
                     f"Stage '{stage_name}' has no lock file at revision '{rev}'"
                 )
-            committed, stages_rel = at_revision
+            committed = at_revision.committed
             paths_by_key = stage_target["paths_by_key"]
             selected_key = types.identity_from_key(target).key
             hashes = dict[str, HashInfo | None]()
@@ -208,7 +208,8 @@ def resolve_targets(
                         members[path] = committed.listings[key]
                         continue
                     listing_rel = listing.output_listing_path(
-                        pathlib.Path(stages_rel), types.ArtifactIdentity(stage_name, key)
+                        pathlib.Path(at_revision.stages_rel),
+                        types.ArtifactIdentity(stage_name, key),
                     ).as_posix()
                     found = _listing_from_revision(listing_rel, rev, hash_info, cache_dir)
                     if found is not None:

@@ -1486,3 +1486,56 @@ def test_a_lock_write_takes_a_listing_it_did_not_hash_from_beside_the_current_lo
             record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
         ],
     } == {"listing": current["data"], "warnings": []}
+
+
+def test_a_second_lock_write_takes_a_listing_from_beside_the_lock_the_first_wrote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A `StageLock` that no read chose a lock for, written twice, takes the listing its second
+    write did not hash from beside the lock its first write wrote in the configured stages
+    directory, keeps it there and warns nothing, though the cache holds no copy of it. While
+    `core.state_dir` moves the state from `.pivot` to `.state`, the run under way can still take
+    the stage's `.pivot` lock, beside the listing of another directory, as current."""
+    root = tmp_path.resolve()
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    (root / ".pivot").mkdir()
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .state\n")
+    in_pivot = _hashed_directory(
+        [
+            DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
+            DirManifestEntry(relpath="b.yaml", hash="2222222222222222", size=9, isexec=False),
+        ]
+    )
+    written = _hashed_directory(
+        [
+            DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
+            DirManifestEntry(relpath="c.yaml", hash="3333333333333333", size=9, isexec=False),
+        ]
+    )
+    configured = root / ".state" / "stages"
+    lock.StageLock("p/plan", root / ".pivot" / "stages").write(
+        _helper_plan_lock_data(in_pivot), hashed_dirs={in_pivot["record"]["hash"]: in_pivot}
+    )
+
+    token = state_dir_mod.begin_invocation(report=False)
+    try:
+        # The run under way wrote `p/plan`'s lock in `.pivot`: that lock stays current
+        lock.record_lock_written("p/plan", root / ".pivot")
+        stage_lock = lock.StageLock("p/plan", configured)
+        stage_lock.write(
+            _helper_plan_lock_data(written), hashed_dirs={written["record"]["hash"]: written}
+        )
+        stage_lock.write(
+            _helper_plan_lock_data(written),
+            hashed_dirs={},
+            cache_dir=root / ".state" / "cache" / "files",
+        )
+    finally:
+        state_dir_mod.end_invocation(token)
+
+    assert {
+        "listing": (configured / "p" / "plan=.listing").read_bytes(),
+        "warnings": [
+            record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
+        ],
+    } == {"listing": written["data"], "warnings": []}
