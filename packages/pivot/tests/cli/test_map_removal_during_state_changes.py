@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 import time
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
 
@@ -402,18 +402,18 @@ class _Row(NamedTuple):
     exit_code: int = 0
     pipeline: str = map_removal_project.ONE_FILE_MAPPED
     kept: Mapping[str, str] = {}
-    """Each instance of a key that left the plan whose lock stays in `.pivot/stages`, with its
-    output's path in the project, which stays too: a lock read from the project's other stages
-    directory during a `core.state_dir` move is no evidence of membership
-    (`expansion.recorded_instance_of`, `lock_elsewhere`), so the run plans no instance of the
-    dropped key and removes nothing."""
+    """Each instance of a key that left the plan, with its output's path in the project: the run
+    keeps the instance's lock in `.pivot/stages` and that output. A run that commits nothing
+    removes nothing, and a lock read from the project's other stages directory during a
+    `core.state_dir` move is no evidence of membership (`expansion.recorded_instance_of`,
+    `lock_elsewhere`), so the run plans no instance of the dropped key and removes nothing."""
 
 
 def _run_outcome(ran: subprocess.CompletedProcess[str]) -> dict[str, object]:
     """What a `pivot repro --json` run did: its exit code, the template of each expansion event
     (a template expanded twice is named twice), each template's expanded instances (sorted) and
     removed ones, and the status of each stage it completed."""
-    events: list[dict[str, Any]] = map_removal_project.json_events(ran.stdout)
+    events = map_removal_project.json_events(ran.stdout)
     expansions = [event for event in events if event["type"] == "stages_expanded"]
     return {
         "exit": ran.returncode,
@@ -518,6 +518,7 @@ def _run_outcome(ran: subprocess.CompletedProcess[str]) -> dict[str, object]:
                 # A --no-commit run commits no lock: `pivot status` reads the committed state,
                 # where `p/plan`'s input changed and `p/pack` is not expanded
                 status={"p/plan": "stale", "p/pack": "not_expanded"},
+                kept={"p/pack@b": "data/p/pack@b.yaml"},
             ),
             id="no-commit",
         ),
@@ -543,6 +544,7 @@ def _run_outcome(ran: subprocess.CompletedProcess[str]) -> dict[str, object]:
                     "p/pack@d": "ran",
                 },
                 status=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c", "p/pack@d"], "cached"),
+                kept={"p/pack@b": "data/p/pack@b.yaml"},
             ),
             id="the-producer-changes-again",
         ),
@@ -565,7 +567,7 @@ def _run_outcome(ran: subprocess.CompletedProcess[str]) -> dict[str, object]:
                 expansions={"p/pack": (["p/pack@a", "p/pack@c"], ["p/pack@b"])},
                 # `p/pack@a`'s locks in `.pivot` (a=1) and `.state` (a=10) record the same
                 # output, so the run records name the `.pivot` lock the fallback reads first,
-                # whose input differs: it runs again, as before this change
+                # whose input differs: it runs again
                 completed={"p/plan": "ran", "p/pack@a": "ran", "p/pack@c": "cached"},
                 status=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
             ),

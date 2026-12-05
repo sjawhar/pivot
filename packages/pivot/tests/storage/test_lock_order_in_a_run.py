@@ -42,6 +42,7 @@ def upgraded_root(upgraded_project: pathlib.Path, monkeypatch: pytest.MonkeyPatc
     ("written", "current"),
     [
         pytest.param({"test/a": ".pivot"}, ".pivot", id="entry-names-pivot"),
+        # The run records name `s1` too; the CLI row `drops-a-key` tells the entry from the records
         pytest.param({"test/a": "s1"}, "s1", id="entry-names-s1"),
         pytest.param({}, "s1", id="no-entry"),
         pytest.param({"test/b": ".pivot"}, "s1", id="entry-for-another-stage"),

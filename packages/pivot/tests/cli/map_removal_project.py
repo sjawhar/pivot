@@ -248,7 +248,7 @@ def assert_old_count_kept(root: pathlib.Path, instance: str) -> None:
     assert yaml.safe_load(count_output(root, instance).read_text()) == {"count": 1}, instance
 
 
-def json_events(stdout: str) -> list[dict[str, object]]:
+def json_events(stdout: str) -> list[dict[str, Any]]:
     """Each JSON line of a `--json` run's output."""
     return [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
 
