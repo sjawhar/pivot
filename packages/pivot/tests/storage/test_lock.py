@@ -1572,16 +1572,12 @@ def test_a_lock_write_refuses_a_listing_beside_the_current_lock_that_collides_wi
     _, older = _helper_plan_locks_in_both_stages_dirs(root)
     configured = root / ".state" / "stages"
     cache_dir = root / ".state" / "cache" / "files"
-    # The forgery lists 3 files of 28 bytes, as `older` does, so only the collision check
-    # tells it from `older`'s listing.
+    # The forgery lists `older`'s files, the last renamed, so only the collision check tells it
+    # from `older`'s listing.
+    *kept, last = older["listing"]["files"]
     (root / ".pivot" / "stages" / "p" / "plan=.listing").write_bytes(
         xxh64_forge.forge_listing(
-            older["record"]["hash"],
-            files=[
-                {"relpath": "a.yaml", "hash": "1111111111111111", "size": 10, "isexec": False},
-                {"relpath": "b.yaml", "hash": "2222222222222222", "size": 9, "isexec": False},
-            ],
-            extra={"hash": "3333333333333333", "size": 9, "isexec": False},
+            older["record"]["hash"], files=[dict(entry) for entry in kept], extra=dict(last)
         )
     )
     listing.store_object(cache_dir, older["record"]["hash"], older["data"])

@@ -1189,9 +1189,11 @@ def _hashed_directory(
     """The listing bytes and members of directory ``record``: the caller's, else the committed
     listing, checked against ``record``, for a directory this run did not list (a run-cache hit
     or an output already on disk), read in this order: ``source``, the file beside the stage's
-    current lock, when it is not ``target`` and its bytes hash to ``record`` (any other bytes
-    there belong to the lock this write supersedes, so they draw no warning); then ``target``,
-    the file ``StageLock.write`` writes, or the cache's object (``listing.read_bytes``)."""
+    current lock, when it is not ``target`` and its bytes hash to ``record`` (bytes that also
+    differ from the cache's object at that hash are an XXH64 collision, refused before anything
+    is written, ``listing.read_bytes_if_matching``; a file that cannot be read, and any other
+    bytes, belong to the lock this write supersedes and draw no warning); then ``target``, the
+    file ``StageLock.write`` writes, or the cache's object (``listing.read_bytes``)."""
     if record["hash"] in hashed_dirs:
         hashed = hashed_dirs[record["hash"]]
         return hashed["data"], hashed["listing"]
@@ -1394,12 +1396,11 @@ class StageLock:
         has its listing at ``listing.input_listing_path``; both in the configured stages
         directory, beside the lock this writes. A listing comes from ``hashed_dirs`` (by
         directory hash), else from the committed file beside the stage's current lock when its
-        bytes hash to the directory (any other bytes there belong to the lock this write
-        supersedes, so they draw no warning), else from the file this writes or the cache object
-        in ``cache_dir`` (``_hashed_directory``). The current lock is the one the last ``read``
-        took, or this lock in the configured directory once a ``write`` has written it there;
-        before either, the one ``current_stages_dir`` names, resolved only when ``hashed_dirs``
-        lacks some listing.
+        bytes hash to the directory (``_hashed_directory`` says what draws no warning there and
+        what is refused), else from the file this writes or the cache object in ``cache_dir``.
+        The current lock is the one the last ``read`` took, or this lock in the configured
+        directory once a ``write`` has written it there; before either, the one
+        ``current_stages_dir`` names, resolved only when ``hashed_dirs`` lacks some listing.
         Each listing, and the restart proof, is written before the lock, so no lock names a
         listing not yet written and none stands without its proof; a file already holding the
         bytes is left as it is.
