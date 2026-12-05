@@ -6,7 +6,8 @@ Each row writes the global file (`~/.config/pivot/config.yaml`) and the project 
 (`remote_config.get_remote_url`) in this process with the same home and project. The remotes are
 the merged ones: global names first, then project names, a project URL or default over a global
 one. Names and values read as YAML 1.2, as `pivot config set` writes them, so `on` and `no` are
-names. A file that cannot be read, parsed or validated fails all three with the same error.
+names. A file that cannot be read, parsed or validated fails all three, both commands with the
+same error.
 """
 
 from __future__ import annotations
@@ -266,6 +267,30 @@ def test_remote_list_and_config_list_show_the_same_remotes(
             exceptions.ConfigError,
             r"^Invalid config in {global_file}: .*not a mapping",
             id="global-top-level-a-list",
+        ),
+        pytest.param(
+            {_PROJECT: "core:\n  state_dir: 5\n"},
+            0o644,
+            r"\AError: core\.state_dir must be a string$",
+            pydantic.ValidationError,
+            r"core\.state_dir\n  Input should be a valid string",
+            id="non-string-state-dir-integer",
+        ),
+        pytest.param(
+            {_PROJECT: "core:\n  state_dir: True\n"},
+            0o644,
+            r"\AError: core\.state_dir must be a string$",
+            pydantic.ValidationError,
+            r"core\.state_dir\n  Input should be a valid string",
+            id="non-string-state-dir-boolean",
+        ),
+        pytest.param(
+            {_PROJECT: "core:\n  state_dir: 0x10\n"},
+            0o644,
+            r"\AError: core\.state_dir must be a string$",
+            pydantic.ValidationError,
+            r"core\.state_dir\n  Input should be a valid string",
+            id="non-string-state-dir-hex",
         ),
     ],
 )
