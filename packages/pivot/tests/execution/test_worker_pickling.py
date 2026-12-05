@@ -15,8 +15,8 @@ its subclasses inherit (``executor.core.Pickler``).
 In a worker, ``ForkingPickler``, with which a stage's own process pools pickle, sends what
 cloudpickle sends by value as the coordinator does, a copy of a ``TypeVar`` among it, sends as
 cloudpickle does each object of a type only cloudpickle pickles (a module, a mapping proxy, a code
-object, ...) but a text file open for reading and writing, which it refuses, alone or inside what
-it sends by value, and pickles everything else as it would alone
+object, ...) but a text file open for update, which it refuses, alone or inside what it sends by
+value, and pickles everything else as it would alone
 (``executor.core._forking_reducer_override``). A function it sends with one version of its
 module's code loads, in each process, into the one namespace that process keeps for that version,
 and a module it sends with that version loads as that namespace's module, with its own values
@@ -1419,14 +1419,16 @@ def test_a_module_global_an_initializer_sets_is_the_one_its_tasks_read(
 ) -> None:
     """An initializer and a task, sent apart, whose globals hold a copy of a project module read
     one module in the loading process, the one that module's version has: a global the
-    initializer sets on it is the one the task reads, even where the two functions have no
-    version, as a program's ``__main__`` has none, and so load into two namespaces."""
+    initializer sets on it before the task loads, as a pool's child runs its initializer before it
+    loads its first task, is the one the task reads, though the task carries the module again with
+    the sender's value of that global, and even where the two functions have no version, as a
+    program's ``__main__`` has none, and so load into two namespaces."""
     pipe = _helper_held_copies(monkeypatch, _PIPE_MODULE, "wp_pipe")
     pipe["wp_shared"] = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
 
     init = _helper_send(monkeypatch, pipe["init"], records)
-    read = _helper_send(monkeypatch, pipe["read"], records)
     init(5)
+    read = _helper_send(monkeypatch, pipe["read"], records)
 
     assert read() == 5, "the task should read the module global the initializer set"
 
@@ -1464,6 +1466,29 @@ def test_a_project_module_loads_with_its_own_values_over_its_functions_stale_glo
 
     assert loaded.MODEL == 5, "the module should load with its own value"
     assert loaded.get_model() == 5, "its function should read the module's value"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_that_holds_another_loads_as_the_one_module_of_its_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy of a project module that holds a copy of another, sent twice, loads as the one
+    module of its version both times, though the inner module loads inside each load: a global
+    set on the outer module since the first load keeps its value, and the module it holds is the
+    one module of the inner module's version."""
+    inner = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_inner")
+    outer = _helper_held_module(monkeypatch, "STATE = 0\n", "wp_outer")
+    vars(outer)["wp_inner"] = inner
+    records = {"wp_inner": "v1", "wp_outer": "v1"}
+
+    first = _helper_send(monkeypatch, outer, records)
+    first.STATE = 5
+    second = _helper_send(monkeypatch, outer, records)
+
+    assert second is first, "both loads should give the one module of the version"
+    assert second.STATE == 5, "a global set on the module since the first load should stay"
+    kept_inner = _helper_send(monkeypatch, inner, records)
+    assert second.wp_inner is kept_inner, "it should hold the one module of the inner version"
 
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
@@ -1743,7 +1768,7 @@ def test_a_stage_pool_sends_each_type_only_cloudpickle_pickles(
 
 
 @pytest.mark.parametrize("mode", ["a+", "r+"])
-def test_a_stage_pool_refuses_a_text_file_open_for_reading_and_writing(
+def test_a_stage_pool_refuses_a_text_file_open_for_update(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, mode: str
 ) -> None:
     """A text file whose mode holds ``+`` would arrive as an in-memory copy of its text, so what a
@@ -1772,7 +1797,7 @@ def append_entry(entry):
 """
 
 
-def test_a_stage_pool_refuses_a_text_file_open_for_reading_and_writing_that_a_copy_holds_as_a_global(
+def test_a_stage_pool_refuses_a_text_file_open_for_update_that_a_copy_holds_as_a_global(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
     """A text file whose mode holds ``+`` that a copy of a project function holds as a global

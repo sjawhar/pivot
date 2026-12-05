@@ -109,10 +109,12 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     since a child's writes would go to that copy, both where the override meets it and where
     `core._JobPickler` meets it inside what it sends by value (a function's global, a class
     attribute, a module's dictionary); the override's `PicklingError` naming what it sent then
-    holds that `TypeError` in its message, and as its cause where it is raised. A text file
-    `open` did not make has no mode and gets cloudpickle's own refusal. A `typing.TypeVar` that no
-    module holds by its name, such as a worker's copy, goes by value as a class does
-    (`core._sent_by_value`).
+    holds that `TypeError` in its message, and as its cause where it is raised: `concurrent.futures`
+    replaces the cause with a `_RemoteTraceback` when its feeder thread fails to pickle a call item
+    (CPython's `concurrent/futures/process.py`, `_on_queue_feeder_error`), so the message is what
+    carries it to `future.result()`. A text file `open` did not make has no mode and gets
+    cloudpickle's own refusal. A `typing.TypeVar` that no module holds by its name, such as a
+    worker's copy, goes by value as a class does (`core._sent_by_value`).
     Under loky's start method a stage's default-context `Queue`, `SimpleQueue` and `Process`
     pickled with loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`
