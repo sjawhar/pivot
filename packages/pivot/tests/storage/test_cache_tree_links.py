@@ -1125,6 +1125,40 @@ def test_row18_a_linked_member_whose_object_changed_mode_becomes_a_private_copy(
     assert _helper_states(objects.values()) == before
 
 
+def test_an_object_whose_bytes_changed_outside_pivot_never_leaves_a_symlink_commit_stuck(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The object of ``sub/f.txt`` holds other bytes than its key says, changed outside Pivot
+    (a hardlink checkout's file edited in place, which "Checkout Modes" says changes the cache),
+    and a symlink-first commit then stores an output whose ``sub/f.txt`` holds the real bytes.
+    pivot 0.12.8 copied the output into the tree, so that commit linked a tree holding the
+    output's bytes. The commit may do the same, or refuse naming the changed object, so that the
+    user removes it and the next commit goes through. It may not refuse with a remedy that the
+    next commit refuses again: removing the tree, which the next publish links to the changed
+    object again."""
+    cache_dir, state_dir = _helper_cache(tmp_path)
+    out = _helper_output(tmp_path)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    changed = _helper_objects(cache_dir, hashed)["sub/f.txt"]
+    _helper_store_objects(out, hashed, cache_dir, state_dir)
+    changed.chmod(0o644)
+    changed.write_bytes(b"DATA\n")
+    changed.chmod(0o444)
+
+    try:
+        _helper_commit(out, hashed, cache_dir, state_dir)
+    except exceptions.CacheError as refusal:
+        assert str(changed) in str(refusal), f"the refusal names no changed object: {refusal}"
+        assert (out / "sub" / "f.txt").read_bytes() == _DATA, "a refusal leaves the output"
+        changed.unlink()
+        _helper_commit(out, hashed, cache_dir, state_dir)
+
+    tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
+    assert out.resolve() == tree.resolve()
+    assert (tree / "sub" / "f.txt").read_bytes() == _DATA
+    assert (tree / "run.sh").read_bytes() == _RUN
+
+
 def test_a_copied_member_with_the_wrong_mode_and_no_object_becomes_a_private_copy(
     tmp_path: pathlib.Path,
 ) -> None:
