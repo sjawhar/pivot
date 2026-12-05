@@ -424,7 +424,9 @@ class _Row(NamedTuple):
                 expanded=["p/pack@a", "p/pack@c"],
                 removed=[],
                 completed={"p/plan": "ran", "p/pack@a": "cached", "p/pack@c": "cached"},
-                status=dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+                # A --no-commit run commits no lock: `pivot status` reads the committed state,
+                # where `p/plan`'s input changed and `p/pack` is not expanded
+                status={"p/plan": "stale", "p/pack": "not_expanded"},
             ),
             id="row-7-no-commit",
         ),
@@ -449,8 +451,9 @@ def test_a_run_after_a_state_directory_move_expands_from_the_listing_its_produce
     from the run cache, writes its lock in `.state/stages`, and must expand `p/pack` from the
     listing it left in that run, not from the old lock's: a key that left the plan is removed
     and never runs, a new key runs, and `pivot status` then finds every stage current. The same
-    holds without a move, with the stages directory moved by hand, and under `--no-commit`,
-    which removes nothing."""
+    holds without a move and with the stages directory moved by hand. Under `--no-commit` the
+    run expands from the workspace and removes nothing, and `pivot status` still reads the
+    committed state."""
     mapped = map_removal_project.ONE_FILE_OR_ALL.replace("CALLS", "pack(pipeline.map(planned))")
     root, home = map_removal_project.project(tmp_path, mapped)
     row.setup(root, home)
