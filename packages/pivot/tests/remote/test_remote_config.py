@@ -442,6 +442,28 @@ def test_add_remote_keeps_a_file_of_only_comments(config_project: Path, before: 
     assert config_path.read_text() == "# keep me\nremotes:\n  origin: s3://b/p\n"
 
 
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param("\ufeff# keep me\n", id="one-comment"),
+        pytest.param("\ufeff# keep me\n# and me\n", id="two-comments"),
+    ],
+)
+def test_add_remote_keeps_the_comments_of_a_file_that_starts_with_a_byte_order_mark(
+    config_project: Path, before: str
+) -> None:
+    """A file of only comments that an editor saved with a UTF-8 byte order mark keeps every
+    comment, its first line included; the mark itself need not stay."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(before, encoding="utf-8")
+
+    remote_config.add_remote("origin", "s3://b/p")
+
+    expected = before.removeprefix("\ufeff") + "remotes:\n  origin: s3://b/p\n"
+    assert config_path.read_text(encoding="utf-8-sig") == expected
+
+
+
 def test_remove_remote_held_by_the_global_file_names_it_and_changes_no_file(
     config_project: Path,
 ) -> None:
