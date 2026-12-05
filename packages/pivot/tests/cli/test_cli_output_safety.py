@@ -809,9 +809,15 @@ def _traceback_tail(message: str) -> str:
     return f"\nRuntimeError: {message}\n" if message else "\nRuntimeError\n"
 
 
-# The frame of the stage function in the traceback a failed stage reports: Pivot compiles stage
-# code dynamically, so no source line follows it.
-_STAGE_FRAME = re.compile(r'^  File "<dynamic-code>", line \d+, in leak$', re.MULTILINE)
+# The frame of the stage function in the traceback a failed stage reports, then its source line:
+# the stage raises its message as a literal, so the message is in the source line too.
+_STAGE_FRAME = re.compile(r'^  File "[^"\n]*pipeline\.py", line \d+, in leak$', re.MULTILINE)
+
+
+def _source_line(message: str) -> str:
+    """The source line of the stage that raises ``RuntimeError(message)``, with its line breaks."""
+    return f"\n    raise RuntimeError({message!r})\n"
+
 
 _LEAK_PIPELINE = """\
 from __future__ import annotations
@@ -1164,7 +1170,9 @@ def _helper_events_reply(wire: list[dict[str, object]]) -> dict[str, object]:
 
 
 def _drive_rpc_events(events: list[engine_types.OutputEvent], env: _Env) -> _Shown:
-    """Buffer ``events`` and read them back as a client polls: the reply, then the events given."""
+    """Buffer ``events`` and read them back as a client polls: the reply, then the events given.
+    A stage's own output line is sent as the stage printed it, as on the console, so no secret is
+    looked for in it."""
     buffer = agent_rpc.EventBuffer()
     for event in events:
         buffer.handle_sync(event)
@@ -1176,7 +1184,9 @@ def _drive_rpc_events(events: list[engine_types.OutputEvent], env: _Env) -> _Sho
         "id": 1,
     }
     reply = _drive_rpc(handler, request, env)
-    return reply._replace(fields=[*reply.fields, events])
+    polled = cast("list[dict[str, dict[str, object]]]", _dig(reply.fields[0], "result", "events"))
+    reasons = [item for item in polled if item["event"]["type"] != "log_line"]
+    return reply._replace(fields=[*reply.fields, events], output=repr(reasons))
 
 
 def _drive_rpc_events_of(text: str, env: _Env) -> _Shown:
@@ -1481,7 +1491,7 @@ def test_jsonl_stage_reason_hides_url_credentials(
     argv: list[str],
 ) -> None:
     """The traceback of a stage that failed reads, in the JSONL stream, with each URL user-info
-    in its error hidden; the frame of the stage function is kept as it is."""
+    hidden in the stage's source line and in its error; the stage's frame is kept as it is."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         init_git_repo(cwd, monkeypatch)
         (cwd / "pipeline.py").write_text(
@@ -1497,6 +1507,7 @@ def test_jsonl_stage_reason_hides_url_credentials(
     assert isinstance(reason, str), result.stdout
     assert reason.endswith(_traceback_tail(row.expected)), reason
     assert _STAGE_FRAME.search(reason) is not None, reason
+    assert _source_line(row.expected) in reason, reason
     for secret in row.secrets:
         assert secret not in result.output, result.output
 
