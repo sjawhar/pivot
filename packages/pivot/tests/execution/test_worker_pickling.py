@@ -1961,7 +1961,7 @@ def _helper_iterated_file(stack: contextlib.ExitStack[bool | None]) -> io.TextIO
 # cloudpickle's refusal (`_file_reduce`): its name, a function that makes it (a file it opens
 # closes with the test's `ExitStack`), and a part of cloudpickle's message. On Linux, where a tty
 # is not seekable, a tty meets the same refusal without the `isatty()` check, so its row would
-# test cloudpickle alone.
+# test cloudpickle alone; `test_a_stage_pool_refuses_a_tty_without_seeking_it` tests that check.
 _FILES_CLOUDPICKLE_REFUSES: list[
     tuple[str, Callable[[contextlib.ExitStack[bool | None]], io.TextIOWrapper], str]
 ] = [
@@ -1998,6 +1998,30 @@ def test_a_stage_pool_leaves_each_text_file_cloudpickle_refuses_to_it(
             reduction.ForkingPickler.dumps(file)
 
     assert isinstance(raised.value.__cause__, pickle.PicklingError), "cloudpickle's should cause it"
+
+
+def test_a_stage_pool_refuses_a_tty_without_seeking_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A tty meets cloudpickle's refusal without Pivot seeking it, which, where the system can
+    seek a tty, would drop the input the file has buffered and move its descriptor's offset. A
+    tty on Linux cannot be sought, so a file whose ``isatty()`` says it is a tty stands in for
+    one: it reads in chunks of 8192 bytes, so after its first line its descriptor is at 8192, and
+    it stays there."""
+    path = tmp_path / "data.txt"
+    path.write_text("first\n" + "x" * 18432 + "\n", encoding="utf-8")
+    _helper_install_override(monkeypatch)
+
+    with open(path, encoding="utf-8") as file:
+        file.readline()
+        monkeypatch.setattr(file, "isatty", lambda: True)
+        offset = os.lseek(file.fileno(), 0, os.SEEK_CUR)
+        with pytest.raises(pickle.PicklingError, match="map to tty objects") as raised:
+            reduction.ForkingPickler.dumps(file)
+        sender_offset = os.lseek(file.fileno(), 0, os.SEEK_CUR)
+
+    assert isinstance(raised.value.__cause__, pickle.PicklingError), "cloudpickle's should cause it"
+    assert sender_offset == offset, "the descriptor should stay where the sender's reads left it"
 
 
 def test_the_pickler_leaves_a_subclass_the_pickle_never_reaches_alone(

@@ -819,11 +819,11 @@ def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
     had read to, since a ``StringIO`` is sought by character and the file's ``tell()`` is an
     opaque number that need not count characters. cloudpickle seeks its copy to that number,
     which can be too large for ``StringIO.seek``, so cloudpickle copies the file here from its
-    start, where ``tell()`` is 0. A closed file cannot be sought, seeking a standard stream or a
-    file open for writing flushes it and moves its descriptor's offset, which another process can
-    share, and seeking a tty, where the system allows it, drops the input it has buffered, so
-    these go to cloudpickle as they are. It sends ``sys.stdout`` and ``sys.stderr`` by reference
-    and refuses the rest."""
+    start, where ``tell()`` is 0. A closed file, a standard stream, a file not open for reading
+    and a tty go to cloudpickle as they are: it sends ``sys.stdout`` and ``sys.stderr`` by
+    reference and refuses the rest, so no copy comes of them, and seeking an open one would only
+    flush its buffer, move a descriptor's offset that another process can share, or drop the
+    input a tty has buffered."""
     _refuse_file_open_for_update(file)
     cloudpickle_reduce = Pickler.dispatch_table[io.TextIOWrapper]
     if (
