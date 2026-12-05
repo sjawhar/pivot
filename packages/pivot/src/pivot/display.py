@@ -73,17 +73,17 @@ def escape_markup(text: str) -> str:
     """``text`` ready for a Rich or Textual renderable: controls escaped, then markup escaped.
 
     Rich strips only five C0 codes (BEL, BS, VT, FF, CR) from a renderable, so ESC, DEL and
-    the C1 controls would otherwise reach the terminal; ``rich.markup.escape`` covers only
+    the C1 controls would otherwise reach the terminal; Rich's markup escape covers only
     markup. One value stays on one line, as in plain text output.
 
-    Rich is imported here, not at module scope: ``path_policy`` imports this module for one
-    regex and every worker process imports ``path_policy`` through ``storage.lock``, so an
-    eager import loads Rich's 28 modules (about 14 ms) in every worker and 22 ms on
-    ``pivot --help``. Only a console or a TUI renderable needs Rich.
+    The markup escape is ``rich_patterns.escape``. Importing ``rich_patterns`` first puts its
+    linear patterns in Rich's place (see that module). It imports Rich, so it is imported here
+    and not with this module: ``path_policy`` and every worker import this module, and need no
+    Rich.
     """
-    import rich.markup
+    from pivot import rich_patterns
 
-    return rich.markup.escape(escape_control(text))
+    return rich_patterns.escape(escape_control(text))
 
 
 def to_json(
