@@ -151,6 +151,10 @@ available. Before a later run reuses workers, Pivot replaces them if a user-code
 imported changed. A watch-mode code reload starts the reloaded run's width of fresh workers
 together, so that run starts its stages at once.
 
+Before it starts workers, Pivot refuses a project whose top-level module or package hides a module
+Pivot uses (`yaml/`, `random.py`, `pandas/`), naming each one, because a worker starts with the
+project root first on its import path.
+
 ## Stage resources
 
 Stages can reserve scheduler-held resources while they execute:
