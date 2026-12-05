@@ -509,6 +509,7 @@ def test_add_remote_keeps_the_mode_of_the_project_file(config_project: Path, mod
         pytest.param(0o002, id="umask-002"),
         pytest.param(0o022, id="umask-022"),
         pytest.param(0o077, id="umask-077"),
+        pytest.param(0o277, id="umask-277-takes-the-owner-write-bit"),
     ],
 )
 def test_add_remote_creates_the_project_file_private(config_project: Path, umask: int) -> None:
