@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import re
 from typing import TYPE_CHECKING
 
@@ -10,8 +11,10 @@ from hypothesis import strategies as st
 
 from pivot import exceptions, project
 from pivot.remote import config as remote_config
+from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 # -----------------------------------------------------------------------------
@@ -180,6 +183,8 @@ def config_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     pivot_dir = tmp_path / ".pivot"
     pivot_dir.mkdir()
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    # The tests never read the developer's global config.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     return tmp_path
 
 
@@ -324,3 +329,113 @@ def test_get_remote_url_not_found(config_project: Path) -> None:
 def test_get_remote_url_no_remotes(config_project: Path) -> None:
     with pytest.raises(exceptions.RemoteNotFoundError, match="No remotes configured"):
         remote_config.get_remote_url()
+
+
+# -----------------------------------------------------------------------------
+# Edits Keep the Rest of the File
+# -----------------------------------------------------------------------------
+
+_COMMENTED_CONFIG = "# keep this comment\ncore:\n  max_workers: 4\n"
+_COMMENTED_CONFIG_WITH_ORIGIN = (
+    "# keep this comment\ncore:\n  max_workers: 4\nremotes:\n  origin: s3://b/p\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("before", "edit", "after"),
+    [
+        pytest.param(
+            _COMMENTED_CONFIG,
+            functools.partial(remote_config.add_remote, "origin", "s3://b/p"),
+            _COMMENTED_CONFIG_WITH_ORIGIN,
+            id="add-remote",
+        ),
+        pytest.param(
+            _COMMENTED_CONFIG_WITH_ORIGIN + "default_remote: origin\n",
+            functools.partial(remote_config.remove_remote, "origin"),
+            _COMMENTED_CONFIG,
+            id="remove-remote",
+        ),
+    ],
+)
+def test_remote_edit_keeps_comments_and_other_keys(
+    config_project: Path, before: str, edit: Callable[[], None], after: str
+) -> None:
+    """Adding or removing a remote rewrites only the remote entries, as `config set` and
+    `config unset` do: the comment and the other keys stay."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(before)
+
+    edit()
+
+    assert config_path.read_text() == after
+
+
+def test_set_default_remote_to_a_missing_remote_creates_no_file(config_project: Path) -> None:
+    config_path = config_project / ".pivot" / "config.yaml"
+
+    with pytest.raises(exceptions.RemoteNotFoundError, match=r"^Remote 'x' not found$"):
+        remote_config.set_default_remote("x")
+
+    assert not config_path.exists()
+
+
+def test_add_remote_refuses_a_dotted_name_and_leaves_the_file_unchanged(
+    config_project: Path,
+) -> None:
+    """A dotted name is the key `config set remotes.a.b` refuses, with the same error."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(_COMMENTED_CONFIG)
+
+    with pytest.raises(
+        exceptions.ConfigValidationError, match=r"^Unknown config key: 'remotes\.a\.b'$"
+    ):
+        remote_config.add_remote("a.b", "s3://b/p")
+
+    assert config_path.read_bytes() == _COMMENTED_CONFIG.encode()
+
+
+def test_add_remote_refuses_a_config_that_is_not_a_mapping(config_project: Path) -> None:
+    """A file whose top level is a list holds no remotes to add to; it is left as it is."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text("- ab\n")
+
+    with pytest.raises(
+        exceptions.ConfigError,
+        match=rf"^Invalid config in {re.escape(str(config_path))}: .*not a mapping",
+    ):
+        remote_config.add_remote("origin", "s3://b/p")
+
+    assert config_path.read_text() == "- ab\n"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("set", "remotes.origin", "s3://b/p"), id="set"),
+        pytest.param(("unset", "remotes.origin"), id="unset"),
+    ],
+)
+def test_config_edit_refuses_a_config_that_is_not_a_mapping(
+    tmp_path: Path, args: tuple[str, ...]
+) -> None:
+    """`config set` and `config unset` on a file whose top level is a list fail with one error
+    that names the file, and leave the file as it is."""
+    home = tmp_path / "home"
+    root = tmp_path / "project"
+    home.mkdir()
+    root.mkdir()
+    assert helpers.run_cli(root, home, "git", "init", "-q").returncode == 0
+    initialized = helpers.run_pivot(root, home, "init")
+    assert initialized.returncode == 0, initialized.stdout + initialized.stderr
+    config_path = root / ".pivot" / "config.yaml"
+    config_path.write_text("- ab\n")
+
+    result = helpers.run_pivot(root, home, "config", *args)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    errors = [line for line in result.stderr.splitlines() if line.startswith("Error:")]
+    assert len(errors) == 1, result.stderr
+    assert str(config_path) in errors[0], result.stderr
+    assert "not a mapping" in errors[0], result.stderr
+    assert config_path.read_text() == "- ab\n"

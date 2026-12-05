@@ -10,6 +10,7 @@ import pytest
 
 from pivot import compose, discovery
 from pivot.cli import completion
+from pivot.config import models
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -443,6 +444,56 @@ def test_complete_config_keys_handles_remotes_not_dict(
     # Should not crash, returns static keys
     values = [item.value for item in result]
     assert "cache.dir" in values
+
+
+@pytest.mark.parametrize(
+    ("files", "remote_keys"),
+    [
+        pytest.param(
+            {"project.yaml": "remotes:\n  origin: s3://b/p\n"},
+            {"remotes.origin"},
+            id="project-remote",
+        ),
+        pytest.param(
+            {"project.yaml": "remotes:\n  on: s3://b/p\n"},
+            {"remotes.on"},
+            id="yaml-1-1-name",
+        ),
+        pytest.param(
+            {"global.yaml": "remotes:\n  g: s3://g/p\n", "project.yaml": "remotes: [\n"},
+            {"remotes.g"},
+            id="invalid-project-yaml",
+        ),
+        pytest.param({}, set[str](), id="no-files"),
+        pytest.param(
+            {"global.yaml": "remotes:\n  g: s3://g/p\n", "project.yaml": "- ab\n"},
+            {"remotes.g"},
+            id="project-top-level-a-list",
+        ),
+    ],
+)
+def test_complete_config_keys_offers_the_remote_names_each_file_holds(
+    tmp_path: Path,
+    mock_ctx: mock.MagicMock,
+    mock_param: mock.MagicMock,
+    mocker: MockerFixture,
+    files: dict[str, str],
+    remote_keys: set[str],
+) -> None:
+    """Remote names complete as `config set` writes them (YAML 1.2, so `on` is a name), and a
+    file that cannot be used drops only its own remotes."""
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    mocker.patch.object(
+        completion,
+        "_get_config_paths",
+        autospec=True,
+        return_value=[tmp_path / "global.yaml", tmp_path / "project.yaml"],
+    )
+
+    result = completion.complete_config_keys(mock_ctx, mock_param, "")
+
+    assert {item.value for item in result} == set(models.CONFIG_KEY_DESCRIPTIONS) | remote_keys
 
 
 # =============================================================================

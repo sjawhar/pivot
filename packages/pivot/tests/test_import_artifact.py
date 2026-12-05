@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import pathlib
 from typing import TYPE_CHECKING
 
@@ -201,6 +202,77 @@ def test_read_remote_config_success(mocker: MockerFixture) -> None:
 
     assert remote_url_result == remote_url
     assert config_data["remotes"] == {"origin": remote_url}
+
+
+@pytest.mark.parametrize(
+    ("raw", "remotes", "state_dir"),
+    [
+        pytest.param(
+            b"remotes:\n  origin: s3://b/p\n", {"origin": "s3://b/p"}, ".pivot", id="one-remote"
+        ),
+        pytest.param(
+            b"remotes:\n  no: s3://b/p\ndefault_remote: no\n",
+            {"no": "s3://b/p"},
+            ".pivot",
+            id="yaml-1-1-default",
+        ),
+        pytest.param(
+            b"core:\n  state_dir: on\nremotes:\n  origin: s3://b/p\n",
+            {"origin": "s3://b/p"},
+            "on",
+            id="yaml-1-1-state-dir",
+        ),
+    ],
+)
+def test_read_remote_config_reads_the_source_config_as_yaml_1_2(
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    raw: bytes,
+    remotes: dict[str, str],
+    state_dir: str,
+) -> None:
+    """The source's remotes, default and state directory read as `config set` writes them
+    (YAML 1.2): `no` and `on` are names, not booleans, and nothing is ignored with a warning."""
+    mocker.patch.object(import_artifact, "_read_remote_file", autospec=True, return_value=raw)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
+        url, source_config = asyncio.run(
+            import_artifact.read_remote_config("/source", "main", None)
+        )
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == []
+    assert url == "s3://b/p"
+    assert source_config["remotes"] == remotes
+    assert import_artifact._remote_state_dir("/source", source_config) == state_dir
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        pytest.param(
+            b"remotes:\n  origin: s3://b/p\n  origin: s3://c/p\n",
+            r"^Invalid YAML in remote config: ",
+            id="duplicate-key",
+        ),
+        pytest.param(
+            b"core:\n  max_workers: 2\n", r"^Remote config has no remotes$", id="no-remotes"
+        ),
+        pytest.param(b"- just\n- a list\n", r"^Remote config is not a mapping$", id="list"),
+        pytest.param(
+            b"- ab\n", r"^Remote config is not a mapping$", id="list-of-two-character-strings"
+        ),
+    ],
+)
+def test_read_remote_config_refuses_a_source_config_it_cannot_use(
+    mocker: MockerFixture, raw: bytes, message: str
+) -> None:
+    """A source config with a duplicate key, no remotes, or a top level that is not a mapping is
+    refused; a list of two-character strings does not read as a mapping of their characters."""
+    mocker.patch.object(import_artifact, "_read_remote_file", autospec=True, return_value=raw)
+
+    with pytest.raises(exceptions.RemoteError, match=message):
+        asyncio.run(import_artifact.read_remote_config("/source", "main", None))
 
 
 async def test_import_artifact_creates_pvt(
