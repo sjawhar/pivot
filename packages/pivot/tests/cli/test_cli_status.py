@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+import functools
 import itertools
 import json
 import pathlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 from unittest.mock import AsyncMock
 
 import boto3
@@ -15,8 +17,11 @@ from pivot import cli, compose, import_artifact
 from pivot import status as status_mod
 from pivot.storage import cache, track
 from pivot.types import RemoteSyncInfo
+from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     import click.testing
     from pytest_mock import MockerFixture
 
@@ -963,13 +968,8 @@ def _option_set_id(options: list[str]) -> str:
     return "+".join(o.removeprefix("--") for o in options) or "plain"
 
 
-def _setup_project_with_import_update(
-    mock_discovery: compose.Pipeline, mocker: MockerFixture
-) -> None:
-    """A stale stage, a tracked file and an import whose source has a newer commit."""
-    _register_process(mock_discovery)
-    _write_tracked_file("content")
-    _write_import_pvt()
+def _patch_import_update(mocker: MockerFixture) -> None:
+    """Make the source of every import report a newer commit than the one its .pvt records."""
     mocker.patch.object(
         import_artifact,
         "check_for_update",
@@ -979,6 +979,16 @@ def _setup_project_with_import_update(
             )
         ),
     )
+
+
+def _setup_project_with_import_update(
+    mock_discovery: compose.Pipeline, mocker: MockerFixture
+) -> None:
+    """A stale stage, a tracked file and an import whose source has a newer commit."""
+    _register_process(mock_discovery)
+    _write_tracked_file("content")
+    _write_import_pvt()
+    _patch_import_update(mocker)
 
 
 @pytest.mark.parametrize(
@@ -1046,6 +1056,179 @@ def test_status_remote_only_json_without_remotes_writes_nothing_to_stdout(
 
     assert result.exit_code == 1, result.output
     assert result.stdout == "", "a failed run writes nothing to standard output"
+
+
+# =============================================================================
+# One JSON Document on stdout for Every --json Form
+# =============================================================================
+
+_PREP_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def shout(words: str) -> str:
+    return words.upper()
+
+
+with Pipeline("prep") as pipeline:
+    shouted = shout(pipeline.input("input.txt", t=str))
+"""
+
+# work/exclaim reads prep/shout's output through the handle it imports, so pipeline work holds
+# prep/shout as well as its own stage
+_WORK_PIPELINE = """\
+from pivot import Pipeline, stage
+
+from prep.pipeline import shouted
+
+
+@stage
+def exclaim(text: str) -> str:
+    return text + "!"
+
+
+with Pipeline("work") as pipeline:
+    exclaim(shouted)
+"""
+
+
+class _Ran(NamedTuple):
+    """What one pivot command wrote to each stream and how it exited, whichever runner ran it."""
+
+    stdout: str
+    stderr: str
+    exit_code: int
+
+
+class _Pivot(Protocol):
+    """Runs pivot with ``argv`` in a row's project, as the row's runner runs it."""
+
+    def __call__(self, *argv: str) -> _Ran: ...
+
+
+class _Project(NamedTuple):
+    """The project a row's runner made, holding nothing but `.pivot` at first, and how pivot runs
+    in it."""
+
+    root: pathlib.Path
+    """Resolved, as discovery names the files it loads."""
+    pivot: _Pivot
+
+
+# How a row runs: the project the runner makes lasts while its context is open
+type _Runner = Callable[
+    [click.testing.CliRunner, pathlib.Path, MockerFixture],
+    contextlib.AbstractContextManager[_Project],
+]
+
+
+class _JsonStatusRow(NamedTuple):
+    """One form of `pivot status --json`, the project it runs in, and what it must write."""
+
+    argv: tuple[str, ...]
+    """The command after `pivot`."""
+    runs: _Runner
+    """``_installed`` for a form with --all, ``_in_process`` for the others."""
+    build: Callable[[_Project], None]
+    """Fills the project before the command runs."""
+    exit_code: int
+    keys: tuple[str, ...]
+    """The top-level keys the document holds."""
+    absent_keys: tuple[str, ...]
+    """The top-level keys the document must not hold."""
+    stage_names: tuple[str, ...]
+    """The names of the document's `stages` rows; empty when it holds none."""
+    stderr: tuple[str, ...]
+    """Each line stderr holds, in order; ``str.format`` fills ``{root}`` with the project root."""
+
+
+def _run_installed(root: pathlib.Path, home: pathlib.Path, *argv: str) -> _Ran:
+    proc = helpers.run_pivot(root, home, *argv)
+    return _Ran(proc.stdout, proc.stderr, proc.returncode)
+
+
+@contextlib.contextmanager
+def _installed(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, mocker: MockerFixture
+) -> Iterator[_Project]:
+    """A git project at tmp_path/project where `pivot init` ran (``helpers.git_project``), where
+    the installed pivot runs with HOME at tmp_path/home (``helpers.run_pivot``)."""
+    root, home = helpers.git_project(tmp_path)
+    yield _Project(root.resolve(), functools.partial(_run_installed, root, home))
+
+
+def _invoke(runner: click.testing.CliRunner, *argv: str) -> _Ran:
+    result = runner.invoke(cli.cli, argv)
+    return _Ran(result.stdout, result.stderr, result.exit_code)
+
+
+@contextlib.contextmanager
+def _in_process(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, mocker: MockerFixture
+) -> Iterator[_Project]:
+    """An ``isolated_pivot_dir`` project, where pivot runs in this process (``runner.invoke``)
+    and the source of every import reports a newer commit (``_patch_import_update``)."""
+    _patch_import_update(mocker)
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        yield _Project(root.resolve(), functools.partial(_invoke, runner))
+
+
+def _build_prep_and_work(project: _Project) -> None:
+    """Pipelines prep/ and work/, where work's stage reads prep's output, both run."""
+    _write_input(project.root, "words\n")
+    helpers.write_pipeline(project.root, "prep", _PREP_PIPELINE)
+    helpers.write_pipeline(project.root, "work", _WORK_PIPELINE)
+    ran = project.pivot("repro", "--all")
+    assert ran.exit_code == 0, ran.stdout + ran.stderr
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--all", "--stages-only", "--json"),
+                runs=_installed,
+                build=_build_prep_and_work,
+                exit_code=0,
+                keys=("stages",),
+                absent_keys=("tracked_files",),
+                stage_names=("prep/shout", "work/exclaim"),
+                # --all discovery logs each pipeline it loads, in path order, with the stages
+                # the pipeline holds (work holds prep/shout, which it reads)
+                stderr=(
+                    "  prep: {root}/prep/pipeline.py (1 stages)",
+                    "  work: {root}/work/pipeline.py (2 stages)",
+                ),
+            ),
+            id="all-stages-only",
+        ),
+    ],
+)
+def test_status_json_writes_one_document_to_stdout(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    row: _JsonStatusRow,
+) -> None:
+    """With --json, stdout is exactly one JSON document, and every note goes to stderr.
+
+    The whole of stdout is parsed as one document, so a line written before or after it fails
+    the row, and stderr must hold exactly the row's lines.
+    """
+    with row.runs(runner, tmp_path, mocker) as project:
+        row.build(project)
+        ran = project.pivot(*row.argv)
+
+    assert ran.exit_code == row.exit_code, ran.stdout + ran.stderr
+    document = json.loads(ran.stdout)
+    assert [key for key in row.keys if key not in document] == [], ran.stdout
+    assert [key for key in row.absent_keys if key in document] == [], ran.stdout
+    names = sorted(stage["name"] for stage in document.get("stages", []))
+    assert names == sorted(row.stage_names), ran.stdout
+    expected_stderr = [line.format(root=project.root) for line in row.stderr]
+    assert ran.stderr.splitlines() == expected_stderr, ran.stderr
 
 
 # =============================================================================
