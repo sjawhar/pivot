@@ -1,13 +1,17 @@
 """CLI output never leaks a URL credential, a raw control character or a bare ``Infinity``.
 
-Each test drives a real command through ``cli.cli`` with a value that an attacker controls:
-a credential in a repository or remote URL, an ESC byte in a ``.pvt`` revision, and a
+Each test drives a real command through ``cli.cli``, or the writer behind one (the JSONL sink,
+the agent RPC, the console report), with a value that an attacker controls: a credential in a
+repository or remote URL or in a reason or error text, an ESC byte in a ``.pvt`` revision, and a
 non-finite ``StageParams`` float.
 """
 
 from __future__ import annotations
 
 import ast
+import contextlib
+import functools
+import io
 import json
 import logging
 import math
@@ -15,21 +19,41 @@ import pathlib
 import re
 import subprocess
 import sys
-from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from typing import TYPE_CHECKING, Annotated, NamedTuple, cast
+from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import pytest
+import rich.console
 import yaml
 
 from conftest import init_git_repo, isolated_pivot_dir
-from pivot import cli, import_artifact, project
+from pivot import (
+    cli,
+    compose,
+    config,
+    exceptions,
+    explain,
+    hooks,
+    import_artifact,
+    loaders,
+    project,
+    run_history,
+)
 from pivot import status as status_mod
-from pivot.engine import agent_rpc
+from pivot.cli import _run_common, console
+from pivot.cli import status as status_cli
+from pivot.engine import agent_rpc, sinks
+from pivot.engine import types as engine_types
+from pivot.executor import commit as commit_mod
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import track
+from pivot.storage import state, track
+from pivot.types import StageExplanation, StageStatus
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable, Mapping
+
     import click.testing
     from pytest_mock import MockerFixture
 
@@ -668,3 +692,982 @@ def test_the_log_formatter_hides_a_credential_and_escapes_a_control_character() 
     formatted = cli._SafeFormatter("%(message)s").format(record)
 
     assert formatted == f"cloning {_REDACTED_URL} at main\\x1b[31m"
+
+
+# =============================================================================
+# URL credentials in reasons and error texts
+# =============================================================================
+
+
+class _Row(NamedTuple):
+    """A reason or error text a writer is given, what every JSON writer prints for it (its URL
+    user-info hidden, every other byte kept), and the substrings no writer may print anywhere."""
+
+    text: str
+    expected: str
+    secrets: tuple[str, ...]
+
+
+class _Absent(NamedTuple):
+    """No reason or error text at all where a writer takes one (``error: null``)."""
+
+    text: None = None
+    expected: None = None
+    secrets: tuple[str, ...] = ()
+
+
+# A password with a carriage return in it: escaping or redacting must not leave part of it shown
+_CR_SECRET = "se\rcret"
+
+_ROWS = [
+    pytest.param(
+        _Row(
+            "cannot reach s3://key:secret@bucket/p",
+            "cannot reach s3://***@bucket/p",
+            ("key:secret",),
+        ),
+        id="user-and-password",
+    ),
+    pytest.param(
+        _Row(
+            "clone https://tok@host/r.git failed",
+            "clone https://***@host/r.git failed",
+            ("tok@",),
+        ),
+        id="user-only",
+    ),
+    pytest.param(_Row("https://:tok@host/r", "https://***@host/r", (":tok@",)), id="password-only"),
+    pytest.param(_Row("https://@host/r", "https://***@host/r", ()), id="empty-user-info"),
+    pytest.param(
+        _Row(
+            "a https://u:p@h1/x b s3://k:s@h2/y",
+            "a https://***@h1/x b s3://***@h2/y",
+            ("u:p@", "k:s@"),
+        ),
+        id="two-urls",
+    ),
+    pytest.param(
+        _Row(
+            "  raise RuntimeError('s3://k:s@h/p')\nRuntimeError: s3://k:s@h/p",
+            "  raise RuntimeError('s3://***@h/p')\nRuntimeError: s3://***@h/p",
+            ("k:s@",),
+        ),
+        id="source-line-and-last-line",
+    ),
+    pytest.param(
+        _Row(f"https://user:{_CR_SECRET}@host/x", "https://***@host/x", ("cret", "user:")),
+        id="control-character-in-credential",
+    ),
+    pytest.param(
+        _Row("https://host/p?token=abc", "https://host/p?token=abc", ()), id="token-in-query"
+    ),
+    pytest.param(_Row("s3://bucket/p", "s3://bucket/p", ()), id="s3-url-without-user-info"),
+    pytest.param(
+        _Row("https://host/r.git", "https://host/r.git", ()), id="https-url-without-user-info"
+    ),
+    pytest.param(
+        _Row("RuntimeError: plain failure", "RuntimeError: plain failure", ()), id="no-url"
+    ),
+    pytest.param(_Row("git@github.com:org/r.git", "git@github.com:org/r.git", ()), id="scp-like"),
+    pytest.param(_Row("mail a@b.example", "mail a@b.example", ()), id="mail-address"),
+    pytest.param(_Row("https://host/a@b", "https://host/a@b", ()), id="at-in-path"),
+    pytest.param(
+        _Row("s3://key:secret@", "s3://***@", ("key:secret",)), id="no-host-after-user-info"
+    ),
+    pytest.param(_Row("://user:pw@host", "://user:pw@host", ()), id="no-scheme"),
+    pytest.param(_Row("s3://key:se cret@b", "s3://key:se cret@b", ()), id="space-in-password"),
+    pytest.param(_Row("", "", ()), id="empty"),
+]
+
+
+def _row_items() -> list[tuple[str, _Row]]:
+    """Each row of ``_ROWS`` with its id."""
+    return [(str(param.id), cast("_Row", param.values[0])) for param in _ROWS]
+
+
+def _multi_line(text: str) -> str:
+    """``text`` as a writer that escapes control characters but keeps line breaks prints it."""
+    return text.replace("\r", "\\x0d")
+
+
+def _one_line(text: str) -> str:
+    """``text`` as a writer that escapes every control character, line breaks too, prints it."""
+    return text.replace("\r", "\\x0d").replace("\n", "\\x0a")
+
+
+def _explanation_error(message: str) -> str:
+    """The reason status gives a stage whose explanation raised ``RuntimeError(message)``."""
+    return (
+        f"Error: Unexpected RuntimeError: {message}"
+        if message
+        else "Error: Unexpected RuntimeError"
+    )
+
+
+def _traceback_tail(message: str) -> str:
+    """The last line of the traceback of ``RuntimeError(message)``, from the line break before it."""
+    return f"\nRuntimeError: {message}\n" if message else "\nRuntimeError\n"
+
+
+# The frame of the stage function in the traceback a failed stage reports: Pivot compiles stage
+# code dynamically, so no source line follows it.
+_STAGE_FRAME = re.compile(r'^  File "<dynamic-code>", line \d+, in leak$', re.MULTILINE)
+
+_LEAK_PIPELINE = """\
+from __future__ import annotations
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def leak() -> str:
+    BODY
+
+
+with Pipeline("demo") as pipeline:
+    leak()
+"""
+
+_RUN_ID = "20260101_120000_leak0001"
+
+
+def _jsonl_leak_reasons(stdout: str) -> list[object]:
+    """The ``reason`` of each ``stage_complete`` event of demo/leak in a JSONL stream."""
+    records = [
+        cast("dict[str, object]", _strict_loads(line)) for line in stdout.split("\n") if line
+    ]
+    return _leak_reasons([r for r in records if r["type"] == "stage_complete"], "stage")
+
+
+def _leak_reasons(records: object, name_key: str) -> list[object]:
+    """The ``reason`` of each parsed JSON record in ``records`` whose ``name_key`` is demo/leak."""
+    return [
+        record["reason"]
+        for record in cast("list[dict[str, object]]", records)
+        if record.get(name_key) == "demo/leak"
+    ]
+
+
+def _dig(document: object, *path: str | int) -> object:
+    """The value at ``path`` in a parsed JSON ``document``."""
+    for key in path:
+        document = cast("Mapping[object, object]", document)[key]
+    return document
+
+
+class _Env(NamedTuple):
+    """The fixtures a writer's driver may use."""
+
+    runner: click.testing.CliRunner
+    tmp_path: pathlib.Path
+    mocker: MockerFixture
+
+
+class _Shown(NamedTuple):
+    """What one writer printed for one text."""
+
+    fields: list[object]  # the parsed values that carry it, then what the writer must not change
+    stream: str  # the text output a line is looked for in
+    output: str  # everything the writer wrote, where no secret may appear
+
+
+class _Wanted(NamedTuple):
+    """What a writer prints when it shows a reason as some text."""
+
+    fields: list[object]
+    lines: list[str]
+
+
+class _Writer(NamedTuple):
+    """A writer of reason or error text: ``drive(text, env)`` hands it ``text`` and returns what
+    it printed; ``wanted(shown, text)`` is what it prints for ``text`` when it shows it as
+    ``shown``."""
+
+    drive: Callable[[str, _Env], _Shown]
+    wanted: Callable[[str, str], _Wanted]
+
+
+def _shows(shown: _Shown, wanted: _Wanted) -> bool:
+    return shown.fields == wanted.fields and all(line in shown.stream for line in wanted.lines)
+
+
+def _assert_hidden(shown: _Shown, wanted: _Wanted, secrets: tuple[str, ...]) -> None:
+    """The writer printed ``wanted``, and no secret anywhere."""
+    assert shown.fields == wanted.fields, shown.output
+    for line in wanted.lines:
+        assert line in shown.stream, shown.stream
+    for secret in secrets:
+        assert secret not in shown.output, shown.output
+
+
+def _invoke(env: _Env, argv: list[str], exit_code: int) -> click.testing.Result:
+    result = env.runner.invoke(cli.cli, argv)
+    assert result.exit_code == exit_code, (result.output, result.exception)
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    return result
+
+
+def _stdout_of(result: click.testing.Result) -> str:
+    return result.stdout
+
+
+def _stderr_of(result: click.testing.Result) -> str:
+    return result.stderr
+
+
+# --- A target the before_run hook refuses ------------------------------------
+
+
+def _helper_refuse_leak(reason: str, _request: hooks.RunRequest) -> hooks.RunPlan:
+    """A ``before_run`` plan that runs nothing and refuses demo/leak for ``reason``."""
+    return hooks.RunPlan(targets=[], refused={"demo/leak": reason})
+
+
+def _drive_refusal(argv: list[str], text: str, env: _Env) -> _Shown:
+    """Run ``argv``, a JSONL run, under a hook that refuses demo/leak with ``text``; no stage runs."""
+    with isolated_pivot_dir(env.runner, env.tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_LEAK_PIPELINE.replace("BODY", 'return "ok"'))
+        with hooks.installed(hooks.Hooks(before_run=functools.partial(_helper_refuse_leak, text))):
+            result = _invoke(env, argv, 1)
+    return _Shown([_jsonl_leak_reasons(result.stdout)], result.stderr, result.output)
+
+
+def _want_refusal(shown: str, text: str) -> _Wanted:
+    return _Wanted([[shown]], [f"demo/leak: refused: {_one_line(shown)}\n"])
+
+
+# --- The JSONL stream of a reload ----------------------------------------------
+
+
+def _helper_reload_event(error: str | None) -> engine_types.PipelineReloaded:
+    return engine_types.PipelineReloaded(
+        type="pipeline_reloaded",
+        seq=4,
+        run_id="run-1",
+        stages=["demo/leak"],
+        stages_added=[],
+        stages_removed=[],
+        stages_modified=["demo/leak"],
+        error=error,
+    )
+
+
+def _drive_jsonl_reload(text: str | None, env: _Env) -> _Shown:
+    """Hand ``JsonlSink`` a reload whose error is ``text``: the records it writes, then the event."""
+    event = _helper_reload_event(text)
+    records = list[dict[str, object]]()
+    anyio.run(_run_common.JsonlSink(callback=records.append).handle, event)
+    return _Shown([records, event], "", repr(records))
+
+
+def _want_jsonl_reload(shown: str | None, text: str | None) -> _Wanted:
+    return _Wanted([[dict(_helper_reload_event(shown))], _helper_reload_event(text)], [])
+
+
+# --- The agent RPC ---------------------------------------------------------------
+
+
+@compose.stage
+def _helper_plan(
+    raw: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], compose.directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in raw.items()}
+
+
+@compose.stage
+def _helper_cut(entry: dict[str, int]) -> dict[str, int]:
+    return entry
+
+
+def _helper_mapped_pipeline(root: pathlib.Path) -> compose.Pipeline:
+    """A pipeline whose stage p/_helper_cut is mapped over p/_helper_plan's directory output."""
+    with compose.Pipeline("p", root=root) as pipeline:
+        plan = _helper_plan(pipeline.input("plan.yaml", t=dict[str, int]))
+        _helper_cut(pipeline.map(plan))
+    return pipeline
+
+
+@contextlib.asynccontextmanager
+async def _helper_reading_registry() -> AsyncIterator[None]:
+    yield
+
+
+def _helper_rpc_engine(root: pathlib.Path) -> MagicMock:
+    """An engine ready to run the mapped pipeline, whose mapped stage is not expanded and whose
+    latest run failed nothing."""
+    engine = MagicMock()
+    engine._pipeline = _helper_mapped_pipeline(root)
+    engine.is_starting = False
+    engine.is_reloading = False
+    engine.pipeline_error = None
+    engine.wait_for_fingerprints = AsyncMock()
+    engine.reading_registry = _helper_reading_registry
+    engine.expansion_keys = MagicMock(return_value=None)
+    engine.expansion_failure = MagicMock(return_value=None)
+    return engine
+
+
+def _helper_explanation(stage: str, reason: str) -> StageExplanation:
+    return StageExplanation(
+        stage_name=stage,
+        will_run=True,
+        is_forced=False,
+        reason=reason,
+        code_changes=[],
+        param_changes=[],
+        dep_changes=[],
+        upstream_stale=[],
+    )
+
+
+async def _helper_reply(
+    handler: agent_rpc.AgentRpcHandler, request: dict[str, object], socket_path: pathlib.Path
+) -> str:
+    source = agent_rpc.AgentRpcSource(socket_path=socket_path, handler=handler)
+    send, receive = anyio.create_memory_object_stream[engine_types.InputEvent](1)
+    with send, receive:
+        response = await source._handle_request(request, send)
+    return agent_rpc._encode_wire(response).decode()
+
+
+def _drive_rpc(handler: agent_rpc.AgentRpcHandler, request: dict[str, object], env: _Env) -> _Shown:
+    """Hand ``request`` to ``handler`` as the socket does; its reply as a client decodes it."""
+    wire = anyio.run(_helper_reply, handler, request, env.tmp_path / "agent.sock")
+    return _Shown([_strict_loads(wire)], "", wire)
+
+
+def _helper_error_reply(code: int, message: str) -> dict[str, object]:
+    return {"jsonrpc": "2.0", "error": {"code": code, "message": message}, "id": 1}
+
+
+def _helper_rpc_events(text: str) -> list[engine_types.OutputEvent]:
+    """An event of each kind that carries a reason or an error text, each holding ``text`` in
+    every such field, and a stage's own output line that is ``text``."""
+    return [
+        engine_types.StageCompleted(
+            type="stage_completed",
+            stage="demo/leak",
+            status=StageStatus.FAILED,
+            reason=text,
+            display_reason=text,
+            duration_ms=12.5,
+            index=1,
+            total=1,
+            input_hash=None,
+        ),
+        _helper_reload_event(text),
+        engine_types.EngineDiagnostic(type="engine_diagnostic", message=text, detail=text),
+        engine_types.SinkStateChanged(
+            type="sink_state_changed",
+            sink_id="console",
+            state=engine_types.SinkState.DISABLED,
+            reason=text,
+            failure_count=3,
+            backoff_s=None,
+        ),
+        engine_types.StageStarted(
+            type="stage_started",
+            stage="demo/leak",
+            index=1,
+            total=1,
+            explanation=_helper_explanation("demo/leak", text),
+        ),
+        engine_types.LogLine(type="log_line", stage="demo/leak", line=text, is_stderr=True),
+    ]
+
+
+def _helper_rpc_wire(shown: str, line: str) -> list[dict[str, object]]:
+    """``_helper_rpc_events`` as a client reads them, each reason or error shown as ``shown``,
+    the output line as ``line``."""
+    return [
+        {
+            "type": "stage_completed",
+            "stage": "demo/leak",
+            "status": "failed",
+            "reason": shown,
+            "display_reason": shown,
+            "duration_ms": 12.5,
+            "index": 1,
+            "total": 1,
+            "input_hash": None,
+        },
+        dict(_helper_reload_event(shown)),
+        {"type": "engine_diagnostic", "message": shown, "detail": shown},
+        {
+            "type": "sink_state_changed",
+            "sink_id": "console",
+            "state": "disabled",
+            "reason": shown,
+            "failure_count": 3,
+            "backoff_s": None,
+        },
+        {
+            "type": "stage_started",
+            "stage": "demo/leak",
+            "index": 1,
+            "total": 1,
+            "explanation": dict(_helper_explanation("demo/leak", shown)),
+        },
+        {"type": "log_line", "stage": "demo/leak", "line": line, "is_stderr": True},
+    ]
+
+
+def _helper_absent_rpc_events() -> list[engine_types.OutputEvent]:
+    """Events whose optional reason, error and explanation are absent or None."""
+    return [
+        engine_types.StageCompleted(
+            type="stage_completed",
+            stage="demo/leak",
+            status=StageStatus.FAILED,
+            reason="RuntimeError: plain failure",
+            duration_ms=12.5,
+            index=1,
+            total=1,
+            input_hash=None,
+        ),
+        _helper_reload_event(None),
+        engine_types.StageStarted(
+            type="stage_started", stage="demo/leak", index=1, total=1, explanation=None
+        ),
+        engine_types.StageStarted(type="stage_started", stage="demo/leak", index=1, total=1),
+    ]
+
+
+def _helper_absent_rpc_wire() -> list[dict[str, object]]:
+    return [
+        {
+            "type": "stage_completed",
+            "stage": "demo/leak",
+            "status": "failed",
+            "reason": "RuntimeError: plain failure",
+            "duration_ms": 12.5,
+            "index": 1,
+            "total": 1,
+            "input_hash": None,
+        },
+        dict(_helper_reload_event(None)),
+        {
+            "type": "stage_started",
+            "stage": "demo/leak",
+            "index": 1,
+            "total": 1,
+            "explanation": None,
+        },
+        {"type": "stage_started", "stage": "demo/leak", "index": 1, "total": 1},
+    ]
+
+
+def _helper_events_reply(wire: list[dict[str, object]]) -> dict[str, object]:
+    """The reply to ``events_since`` from version 0 of a buffer that holds ``wire``'s events."""
+    events = [{"version": version, "event": event} for version, event in enumerate(wire, start=1)]
+    return {"jsonrpc": "2.0", "result": {"version": len(wire), "events": events}, "id": 1}
+
+
+def _drive_rpc_events(events: list[engine_types.OutputEvent], env: _Env) -> _Shown:
+    """Buffer ``events`` and read them back as a client polls: the reply, then the events given."""
+    buffer = agent_rpc.EventBuffer()
+    for event in events:
+        buffer.handle_sync(event)
+    handler = agent_rpc.AgentRpcHandler(engine=MagicMock(), event_buffer=buffer)
+    request: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "method": "events_since",
+        "params": {"version": 0},
+        "id": 1,
+    }
+    reply = _drive_rpc(handler, request, env)
+    return reply._replace(fields=[*reply.fields, events])
+
+
+def _drive_rpc_events_of(text: str, env: _Env) -> _Shown:
+    return _drive_rpc_events(_helper_rpc_events(text), env)
+
+
+def _want_rpc_events(shown: str, text: str) -> _Wanted:
+    return _Wanted(
+        [_helper_events_reply(_helper_rpc_wire(shown, text)), _helper_rpc_events(text)], []
+    )
+
+
+class _RpcEventsCase(NamedTuple):
+    """Events to buffer, how a client reads them back, and what no reply may hold."""
+
+    events: Callable[[], list[engine_types.OutputEvent]]
+    wire: Callable[[], list[dict[str, object]]]
+    secrets: tuple[str, ...]
+
+
+_RPC_EVENTS_CASES = [
+    *(
+        pytest.param(
+            _RpcEventsCase(
+                functools.partial(_helper_rpc_events, row.text),
+                functools.partial(_helper_rpc_wire, row.expected, row.text),
+                row.secrets,
+            ),
+            id=ident,
+        )
+        for ident, row in _row_items()
+    ),
+    pytest.param(
+        _RpcEventsCase(_helper_absent_rpc_events, _helper_absent_rpc_wire, ()), id="absent"
+    ),
+]
+
+
+def _drive_rpc_pipeline_invalid(text: str, env: _Env) -> _Shown:
+    """A ``run`` request while the pipeline is invalid for ``text``."""
+    engine = _helper_rpc_engine(env.tmp_path)
+    engine.pipeline_error = text
+    request: dict[str, object] = {"jsonrpc": "2.0", "method": "run", "id": 1}
+    return _drive_rpc(agent_rpc.AgentRpcHandler(engine=engine), request, env)
+
+
+def _want_rpc_pipeline_invalid(shown: str, text: str) -> _Wanted:
+    return _Wanted(
+        [_helper_error_reply(-32003, f"Pipeline invalid - waiting for fix: {shown}")], []
+    )
+
+
+def _drive_rpc_pivot_error(text: str, env: _Env) -> _Shown:
+    """A ``commit`` request whose commit fails with a Pivot error of ``text``."""
+    env.mocker.patch.object(
+        commit_mod, "commit_stages", autospec=True, side_effect=exceptions.PivotError(text)
+    )
+    request: dict[str, object] = {"jsonrpc": "2.0", "method": "commit", "id": 1}
+    return _drive_rpc(
+        agent_rpc.AgentRpcHandler(engine=_helper_rpc_engine(env.tmp_path)), request, env
+    )
+
+
+def _want_rpc_pivot_error(shown: str, text: str) -> _Wanted:
+    return _Wanted([_helper_error_reply(-32603, shown)], [])
+
+
+def _drive_rpc_unknown_stage(text: str, env: _Env) -> _Shown:
+    """An ``explain`` request for a stage named ``text``, which the pipeline does not hold."""
+    request: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "method": "explain",
+        "params": {"stage": text},
+        "id": 1,
+    }
+    return _drive_rpc(
+        agent_rpc.AgentRpcHandler(engine=_helper_rpc_engine(env.tmp_path)), request, env
+    )
+
+
+def _want_rpc_unknown_stage(shown: str, text: str) -> _Wanted:
+    return _Wanted([_helper_error_reply(-32602, f"Invalid params: Unknown stage: {shown}")], [])
+
+
+def _drive_rpc_explain(text: str, env: _Env) -> _Shown:
+    """An ``explain`` request for the mapped stage, which the latest run failed with ``text``."""
+    engine = _helper_rpc_engine(env.tmp_path)
+    engine.expansion_failure = MagicMock(return_value=text)
+    request: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "method": "explain",
+        "params": {"stage": "p/_helper_cut"},
+        "id": 1,
+    }
+    return _drive_rpc(agent_rpc.AgentRpcHandler(engine=engine), request, env)
+
+
+def _want_rpc_explain(shown: str, text: str) -> _Wanted:
+    reason = f"Not yet expanded: 'p/_helper_cut' failed in the latest run: {shown}"
+    explanation = dict(_helper_explanation("p/_helper_cut", reason))
+    return _Wanted([{"jsonrpc": "2.0", "result": explanation, "id": 1}], [])
+
+
+# --- A run record ------------------------------------------------------------------
+
+
+def _helper_run_manifest(reason: str) -> run_history.RunManifest:
+    """A run whose one stage, demo/leak, failed for ``reason``, the reason stored as given."""
+    return run_history.RunManifest(
+        run_id=_RUN_ID,
+        started_at="2026-01-01T12:00:00+00:00",
+        ended_at="2026-01-01T12:00:02+00:00",
+        targeted_stages=["demo/leak"],
+        execution_order=["demo/leak"],
+        stages={
+            "demo/leak": run_history.StageRunRecord(
+                input_hash=None, status=StageStatus.FAILED, reason=reason, duration_ms=1500
+            )
+        },
+    )
+
+
+def _drive_run_record(
+    argv: list[str], text: str, env: _Env
+) -> tuple[click.testing.Result, run_history.RunManifest | None]:
+    """Store a run whose stage failed for ``text``, run ``argv``, then read the stored run again."""
+    with isolated_pivot_dir(env.runner, env.tmp_path):
+        with state.StateDB(config.locate_state_dir()) as db:
+            db.write_run(_helper_run_manifest(text))
+        result = _invoke(env, argv, 0)
+        with state.StateDB(config.locate_state_dir()) as db:
+            stored = db.read_run(_RUN_ID)
+    return result, stored
+
+
+def _drive_history_json(text: str, env: _Env) -> _Shown:
+    result, stored = _drive_run_record(["history", "--json"], text, env)
+    reason = _dig(_strict_loads(result.stdout), 0, "stages", "demo/leak", "reason")
+    return _Shown([reason, stored], result.stdout, result.output)
+
+
+def _drive_show_json(text: str, env: _Env) -> _Shown:
+    result, stored = _drive_run_record(["show", "--json"], text, env)
+    reason = _dig(_strict_loads(result.stdout), "stages", "demo/leak", "reason")
+    return _Shown([reason, stored], result.stdout, result.output)
+
+
+def _want_record_json(shown: str, text: str) -> _Wanted:
+    return _Wanted([shown, _helper_run_manifest(text)], [])
+
+
+def _drive_show_text(text: str, env: _Env) -> _Shown:
+    result, stored = _drive_run_record(["show"], text, env)
+    return _Shown([stored], result.stdout, result.output)
+
+
+def _want_show_text(shown: str, text: str) -> _Wanted:
+    line = f"  \u2717 {'demo/leak':<24} {'failed':<8} {'1.5s':>8}  {_one_line(shown)}\n"
+    return _Wanted([_helper_run_manifest(text)], [line])
+
+
+# --- A stage's explanation -------------------------------------------------------
+
+
+def _drive_explained(argv: list[str], exit_code: int, text: str, env: _Env) -> click.testing.Result:
+    """Run ``argv`` in a project whose one stage, demo/leak, cannot be explained: explaining it
+    raises ``RuntimeError(text)``. No stage runs."""
+    env.mocker.patch.object(
+        explain, "get_stage_explanation", autospec=True, side_effect=RuntimeError(text)
+    )
+    with isolated_pivot_dir(env.runner, env.tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_LEAK_PIPELINE.replace("BODY", 'return "ok"'))
+        return _invoke(env, argv, exit_code)
+
+
+def _drive_explained_stages(argv: list[str], exit_code: int, text: str, env: _Env) -> _Shown:
+    """The reason of demo/leak in the ``stages`` list of the JSON document ``argv`` prints."""
+    result = _drive_explained(argv, exit_code, text, env)
+    stages = _dig(_strict_loads(result.stdout), "stages")
+    return _Shown([_leak_reasons(stages, "name")], result.stdout, result.output)
+
+
+def _want_explained_stages(shown: str, text: str) -> _Wanted:
+    return _Wanted([[_explanation_error(shown)]], [])
+
+
+def _drive_dry_run_json(text: str, env: _Env) -> _Shown:
+    result = _drive_explained(["repro", "--dry-run", "--json"], 0, text, env)
+    reason = _dig(_strict_loads(result.stdout), "stages", "demo/leak", "reason")
+    return _Shown([reason], result.stdout, result.output)
+
+
+def _want_dry_run_json(shown: str, text: str) -> _Wanted:
+    return _Wanted([_explanation_error(shown)], [])
+
+
+def _drive_explained_text(
+    argv: list[str],
+    exit_code: int,
+    stream_of: Callable[[click.testing.Result], str],
+    text: str,
+    env: _Env,
+) -> _Shown:
+    result = _drive_explained(argv, exit_code, text, env)
+    return _Shown([], stream_of(result), result.output)
+
+
+def _want_status_text(shown: str, text: str) -> _Wanted:
+    return _Wanted([], [f"  \u26a0 {'demo/leak':<20} {_multi_line(_explanation_error(shown))}\n"])
+
+
+def _want_explain_text(shown: str, text: str) -> _Wanted:
+    return _Wanted([], [f"  Reason: {_multi_line(_explanation_error(shown))}\n"])
+
+
+def _want_dry_run_text(shown: str, text: str) -> _Wanted:
+    return _Wanted([], [f"  demo/leak: would run ({_multi_line(_explanation_error(shown))})\n"])
+
+
+def _want_verify_text(shown: str, text: str) -> _Wanted:
+    return _Wanted([], [f"      {_multi_line(_explanation_error(shown))}\n"])
+
+
+def _drive_explain_row(text: str, env: _Env) -> _Shown:
+    """The ``--explain`` row of a mapped stage not yet expanded, whose reason is ``text``."""
+    stream = io.StringIO()
+    console.Console(stream=stream, color=False).explain_row(
+        console.ExplainRow(status_cli.NOT_EXPANDED_ROW, "demo/cut", text)
+    )
+    return _Shown([], stream.getvalue(), stream.getvalue())
+
+
+def _want_explain_row(shown: str, text: str) -> _Wanted:
+    return _Wanted([], [f"  Reason: {_multi_line(shown)}\n"])
+
+
+_WRITERS = {
+    "refusal-repro": _Writer(
+        functools.partial(_drive_refusal, ["repro", "--jsonl"]), _want_refusal
+    ),
+    "refusal-run": _Writer(
+        functools.partial(_drive_refusal, ["run", "demo/leak", "--jsonl"]), _want_refusal
+    ),
+    "jsonl-reload": _Writer(_drive_jsonl_reload, _want_jsonl_reload),
+    "rpc-events": _Writer(_drive_rpc_events_of, _want_rpc_events),
+    "rpc-pipeline-invalid": _Writer(_drive_rpc_pipeline_invalid, _want_rpc_pipeline_invalid),
+    "rpc-pivot-error": _Writer(_drive_rpc_pivot_error, _want_rpc_pivot_error),
+    "rpc-value-error": _Writer(_drive_rpc_unknown_stage, _want_rpc_unknown_stage),
+    "rpc-explain-reason": _Writer(_drive_rpc_explain, _want_rpc_explain),
+    "history-json": _Writer(_drive_history_json, _want_record_json),
+    "show-json": _Writer(_drive_show_json, _want_record_json),
+    "show-text": _Writer(_drive_show_text, _want_show_text),
+    "status-json": _Writer(
+        functools.partial(_drive_explained_stages, ["status", "--json"], 0),
+        _want_explained_stages,
+    ),
+    "status-text": _Writer(
+        functools.partial(_drive_explained_text, ["status"], 0, _stdout_of), _want_status_text
+    ),
+    "status-explain-json": _Writer(
+        functools.partial(_drive_explained_stages, ["status", "--explain", "--json"], 0),
+        _want_explained_stages,
+    ),
+    "status-explain-text": _Writer(
+        functools.partial(_drive_explained_text, ["status", "--explain"], 0, _stderr_of),
+        _want_explain_text,
+    ),
+    "dry-run-json": _Writer(_drive_dry_run_json, _want_dry_run_json),
+    "dry-run-text": _Writer(
+        functools.partial(_drive_explained_text, ["repro", "--dry-run"], 0, _stdout_of),
+        _want_dry_run_text,
+    ),
+    # A stale stage fails verification, so verify exits 1
+    "verify-json": _Writer(
+        functools.partial(_drive_explained_stages, ["verify", "--json"], 1),
+        _want_explained_stages,
+    ),
+    "verify-text": _Writer(
+        functools.partial(_drive_explained_text, ["verify"], 1, _stdout_of), _want_verify_text
+    ),
+    "explain-row": _Writer(_drive_explain_row, _want_explain_row),
+}
+
+
+def _writer_params(*names: str) -> list[object]:
+    return [pytest.param(_WRITERS[name], id=name) for name in names]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(["repro", "--keep-going", "--jsonl"], id="repro"),
+        pytest.param(["run", "demo/leak", "--jsonl"], id="run"),
+    ],
+)
+@pytest.mark.parametrize("row", _ROWS)
+def test_jsonl_stage_reason_hides_url_credentials(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    row: _Row,
+    argv: list[str],
+) -> None:
+    """The traceback of a stage that failed reads, in the JSONL stream, with each URL user-info
+    in its error hidden; the frame of the stage function is kept as it is."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        init_git_repo(cwd, monkeypatch)
+        (cwd / "pipeline.py").write_text(
+            _LEAK_PIPELINE.replace("BODY", f"raise RuntimeError({row.text!r})")
+        )
+
+        result = runner.invoke(cli.cli, argv)
+
+    assert result.exit_code == 1, result.output
+    reasons = _jsonl_leak_reasons(result.stdout)
+    assert len(reasons) == 1, result.stdout
+    reason = reasons[0]
+    assert isinstance(reason, str), result.stdout
+    assert reason.endswith(_traceback_tail(row.expected)), reason
+    assert _STAGE_FRAME.search(reason) is not None, reason
+    for secret in row.secrets:
+        assert secret not in result.output, result.output
+
+
+@pytest.mark.parametrize("writer", _writer_params("refusal-repro", "refusal-run"))
+@pytest.mark.parametrize("row", _ROWS)
+def test_hook_refusal_hides_url_credentials(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    row: _Row,
+    writer: _Writer,
+) -> None:
+    """The reason a ``before_run`` hook refuses a target for reads, in the JSONL stream and on
+    stderr, with each URL user-info hidden."""
+    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+
+    _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
+
+
+@pytest.mark.parametrize("row", [*_ROWS, pytest.param(_Absent(), id="absent")])
+def test_jsonl_reload_error_hides_url_credentials(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    row: _Row | _Absent,
+) -> None:
+    """A reload's error reads, in the JSONL stream, with each URL user-info hidden; every other
+    field, a null error and the event the sink was given stay as they are."""
+    shown = _drive_jsonl_reload(row.text, _Env(runner, tmp_path, mocker))
+
+    _assert_hidden(shown, _want_jsonl_reload(row.expected, row.text), row.secrets)
+
+
+@pytest.mark.parametrize("case", _RPC_EVENTS_CASES)
+def test_rpc_events_hide_url_credentials(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    case: _RpcEventsCase,
+) -> None:
+    """Every reason and error text of an event a client polls reads with each URL user-info
+    hidden; a stage's own output line, every other field, an absent or null value and the events
+    the buffer was given stay as they are."""
+    shown = _drive_rpc_events(case.events(), _Env(runner, tmp_path, mocker))
+
+    _assert_hidden(
+        shown, _Wanted([_helper_events_reply(case.wire()), case.events()], []), case.secrets
+    )
+
+
+@pytest.mark.parametrize(
+    "writer", _writer_params("rpc-pipeline-invalid", "rpc-pivot-error", "rpc-value-error")
+)
+@pytest.mark.parametrize("row", _ROWS)
+def test_rpc_error_reply_hides_url_credentials(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    row: _Row,
+    writer: _Writer,
+) -> None:
+    """The message of an RPC error reply reads with each URL user-info hidden."""
+    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+
+    _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
+
+
+@pytest.mark.parametrize("writer", _writer_params("rpc-explain-reason"))
+@pytest.mark.parametrize("row", _ROWS)
+def test_rpc_explain_reason_hides_url_credentials(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    row: _Row,
+    writer: _Writer,
+) -> None:
+    """An RPC explanation of a mapped stage the latest run failed reads with each URL user-info
+    in the failure hidden."""
+    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+
+    _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
+
+
+@pytest.mark.parametrize("writer", _writer_params("history-json", "show-json", "show-text"))
+@pytest.mark.parametrize("row", _ROWS)
+def test_run_record_reason_hides_url_credentials(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    row: _Row,
+    writer: _Writer,
+) -> None:
+    """A stored run's stage reason reads, in `history` and `show`, with each URL user-info
+    hidden; the stored run keeps the reason as it was written."""
+    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+
+    _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
+
+
+@pytest.mark.parametrize(
+    "writer",
+    _writer_params(
+        "status-json",
+        "status-text",
+        "status-explain-json",
+        "status-explain-text",
+        "dry-run-json",
+        "dry-run-text",
+        "verify-json",
+        "verify-text",
+        "explain-row",
+    ),
+)
+@pytest.mark.parametrize("row", _ROWS)
+def test_explanation_reason_hides_url_credentials(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    row: _Row,
+    writer: _Writer,
+) -> None:
+    """The reason a stage's explanation gives reads, in every view of it, with each URL user-info
+    hidden."""
+    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+
+    _assert_hidden(shown, writer.wanted(row.expected, row.text), row.secrets)
+
+
+@pytest.mark.parametrize("writer", _writer_params(*_WRITERS))
+@pytest.mark.parametrize("row", _ROWS)
+def test_reason_without_url_credentials_is_unchanged(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    row: _Row,
+    writer: _Writer,
+) -> None:
+    """Each writer prints a reason either as it printed it before or with only its URL user-info
+    hidden: a reason without user-info reads byte for byte as before."""
+    shown = writer.drive(row.text, _Env(runner, tmp_path, mocker))
+
+    unchanged = writer.wanted(row.text, row.text)
+    hidden = writer.wanted(row.expected, row.text)
+    assert _shows(shown, unchanged) or _shows(shown, hidden), (shown, unchanged, hidden)
+
+
+@pytest.mark.parametrize("row", _ROWS)
+async def test_console_reason_still_hides_url_credentials(row: _Row) -> None:
+    """The console report of a failed stage prints its reason with each URL user-info hidden."""
+    output = io.StringIO()
+    sink = sinks.StaticConsoleSink(
+        console=rich.console.Console(file=output, width=1000, color_system=None)
+    )
+
+    await sink.handle(
+        engine_types.StageCompleted(
+            type="stage_completed",
+            stage="demo/leak",
+            status=StageStatus.FAILED,
+            reason=row.text,
+            duration_ms=12.5,
+            index=1,
+            total=1,
+            input_hash=None,
+        )
+    )
+    await sink.close()
+
+    printed = output.getvalue()
+    for line in row.expected.split("\n"):
+        assert f"{line}\n" in printed, printed
+    for secret in row.secrets:
+        assert secret not in printed, printed
