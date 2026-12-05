@@ -212,3 +212,5 @@ uv run ruff format . && uv run ruff check . && uv run basedpyright   # Quality
 ## License
 
 TBD
+
+<!-- bet-2424-scratch-2: row 10 of BET-2424, never merges -->
