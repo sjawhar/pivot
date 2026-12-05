@@ -417,6 +417,25 @@ def spawn_threshold_helpers_first() -> str:
     return ",".join(str(v) for v in results)
 
 
+# Row 27: a process with the worker's default start method runs a function nested in the stage,
+# which goes by value, and that function puts a value on a default-context queue it captures: the
+# queue's connections reach the process inside the function only where they go as the standard
+# library sends a connection to a process it starts
+@stage
+def default_nested_target_queue() -> str:
+    queue = multiprocessing.Queue()
+
+    def put_value() -> None:
+        queue.put("from-child")
+
+    process = multiprocessing.Process(target=put_value)
+    process.start()
+    try:
+        return queue.get(timeout=60)
+    finally:
+        process.join(timeout=60)
+
+
 with Pipeline("pools") as pipeline:
     spawn_pool()
     spawn_mp_pool()
@@ -442,6 +461,7 @@ with Pipeline("pools") as pipeline:
     default_process_read_file()
     spawn_threshold_predict_first()
     spawn_threshold_helpers_first()
+    default_nested_target_queue()
 """
 
 # The project's own module helpers.py beside pipeline.py (rows 15, 22 and 26), not this test
@@ -509,6 +529,11 @@ def predict(x: int) -> int:
             "False,False,False,True,True",
             id="row26-spawn_threshold_helpers_first",
         ),
+        pytest.param(
+            "default_nested_target_queue",
+            "from-child",
+            id="row27-default_nested_target_queue",
+        ),
     ],
 )
 def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
@@ -536,3 +561,75 @@ def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
     out = helpers.ok(helpers.run_pivot(root, home, command, f"pools/{stage}"))
 
     assert (root / "data" / "pools" / f"{stage}.txt").read_text() == expected, out
+
+
+# Two runs of one stage, its variants, on one warm worker (`core.max_workers` 1). Each run sets a
+# module global of pipeline.py from its params, then its pool returns instances of a pipeline.py
+# dataclass whose method reads that global, and the stage reads the method on each instance and on
+# one it builds itself after the pool. Each run's output holds what it holds when the run is the
+# worker's first.
+_WARM_PIPELINE = """\
+import concurrent.futures
+import dataclasses
+import multiprocessing
+
+from pivot import Pipeline, StageParams, stage
+
+LIMIT = 10
+
+
+@dataclasses.dataclass(frozen=True)
+class Box:
+    v: int
+
+    def ok(self) -> bool:
+        return self.v < LIMIT
+
+
+def make_box(x: int) -> Box:
+    return Box(x)
+
+
+class LimitParams(StageParams):
+    limit: int = 10
+
+
+@stage
+def warm(params: LimitParams) -> str:
+    global LIMIT
+    LIMIT = params.limit
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        boxes = list(pool.map(make_box, range(4), timeout=60))
+    flags = ",".join("T" if box.ok() else "F" for box in boxes)
+    return f"{flags} {Box(2).ok()}"
+
+
+with Pipeline("warm") as pipeline:
+    with pipeline.variant("two"):
+        warm(params=LimitParams(limit=2))
+    with pipeline.variant("three"):
+        warm(params=LimitParams(limit=3))
+"""
+
+
+def test_a_stage_run_again_on_a_warm_worker_reads_the_module_values_it_set(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A stage's output depends on its own inputs, never on what ran before it on its worker. Two
+    runs of one stage on one warm worker each set a module global, `LIMIT`, before their pools
+    return instances of a pipeline.py dataclass whose method reads it: each run's instances, and
+    an instance it builds after the pool, read the value that run set, 2 for variant `two` and 3
+    for variant `three`, whichever runs first, as each does when it runs alone."""
+    root, home = helpers.git_project(tmp_path)
+    (root / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 1\n")
+    (root / "pipeline.py").write_text(_WARM_PIPELINE)
+
+    out = helpers.ok(helpers.run_pivot(root, home, "repro"))
+
+    outputs = {
+        variant: (root / "data" / "warm" / f"warm@{variant}.txt").read_text()
+        for variant in ("two", "three")
+    }
+    assert outputs == {"two": "T,T,F,F False", "three": "T,T,T,F True"}, out
