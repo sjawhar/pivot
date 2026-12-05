@@ -1569,6 +1569,41 @@ def test_a_module_the_sender_has_no_record_of_loads_as_a_new_module(
     assert first is not second, "each load should give its own module"
 
 
+# Another module of `wp_shared`'s name, whose code and value differ from the copy's: the module a
+# worker's `sys.modules` holds where something in the worker imported `wp_shared` by name, as a
+# stage body's `import` does, beside the copy the worker holds.
+_OTHER_SHARED_MODULE = """\
+MODEL = -1
+
+
+def get_model():
+    return -1
+"""
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_goes_by_value_while_sys_modules_holds_another_of_its_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 28: where ``sys.modules`` holds a module of a project module's name that is not the
+    worker's copy, the copy, then a function of the copy, sent to a loading process, load with the
+    copy's code and values, never as the other module, and the function loads into the module's
+    dictionary: an initializer that sets a global through the module and a task of the module that
+    reads it share it, and the loading process never imports the module from its file."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    vars(shared)["MODEL"] = 5
+    other = _helper_imported_module(monkeypatch, _OTHER_SHARED_MODULE, "wp_shared")
+    records = {"wp_shared": "v1"}
+
+    loaded = _helper_send(monkeypatch, shared, records)
+    get_model = _helper_send(monkeypatch, shared.get_model, records)
+
+    assert loaded is not other, "the copy should not load as the module sys.modules holds"
+    assert loaded.MODEL == 5, "the module should load with the copy's value"
+    assert get_model.__globals__ is loaded.__dict__, "its function should load into the module"
+    assert get_model() == 5, "its function should run the copy's code over the copy's value"
+
+
 def test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1868,6 +1903,37 @@ def test_a_stage_pool_refuses_a_text_file_open_for_update_that_a_copy_holds_as_a
     assert isinstance(raised.value.__cause__, TypeError), "the refusal should be its cause"
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_a_stage_pool_sends_a_standard_stream_open_for_update_as_cloudpickle_does(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, stream: str
+) -> None:
+    """Row 20: a text file opened ``"a+"`` that is ``sys.stdout`` (or ``sys.stderr``) keeps
+    cloudpickle's handling of the standard streams, which sends it by name, so it loads as the
+    loading process's own stream; the refusal of a file whose mode holds ``+`` does not reach
+    it."""
+    _helper_install_override(monkeypatch)
+
+    with open(tmp_path / "out.txt", "a+", encoding="utf-8") as file, monkeypatch.context() as patch:
+        patch.setattr(sys, stream, file)
+        loaded = pickle.loads(reduction.ForkingPickler.dumps(file))
+
+        assert loaded is file, "the stream should load as this process's own stream"
+
+
+def test_a_stage_pool_leaves_standard_input_open_for_update_to_cloudpickle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A text file opened ``"a+"`` that is ``sys.stdin`` keeps cloudpickle's handling too, which
+    refuses standard input: sending it fails with ``pickle.PicklingError``, not with the
+    ``TypeError`` of a file whose mode holds ``+``."""
+    _helper_install_override(monkeypatch)
+
+    with open(tmp_path / "in.txt", "a+", encoding="utf-8") as file, monkeypatch.context() as patch:
+        patch.setattr(sys, "stdin", file)
+        with pytest.raises(pickle.PicklingError, match="standard input"):
+            reduction.ForkingPickler.dumps(file)
+
+
 @pytest.mark.parametrize(
     ("text", "encoding"),
     [
@@ -1898,6 +1964,34 @@ def test_a_stage_pool_sends_a_text_file_open_for_reading_as_a_copy_where_it_was_
     assert type(loaded) is io.StringIO, "the file should arrive as a copy of its text"
     assert sender_next == "second\n", "the sender's file should stay where it was"
     assert loaded.readline() == "second\n", "the copy should be where the sender had read to"
+
+
+@pytest.mark.parametrize(
+    "newline",
+    [
+        pytest.param(None, id="universal"),
+        pytest.param("", id="untranslated"),
+        pytest.param("\n", id="lf"),
+        pytest.param("\r", id="cr"),
+        pytest.param("\r\n", id="crlf"),
+    ],
+)
+def test_a_stage_pool_sends_a_text_file_open_for_reading_with_its_newline_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, newline: str | None
+) -> None:
+    """Row 25: a text file open for reading with a ``newline`` mode, over text that mixes
+    ``\\n``, ``\\r`` and ``\\r\\n``, arrives as a copy whose next two ``readline()`` calls return
+    what the sender's return, as the file's ``newline`` mode splits and translates its lines."""
+    path = tmp_path / "mixed.txt"
+    path.write_bytes(b"first\nsecond\rthird\r\nfourth\nfifth\r")
+    _helper_install_override(monkeypatch)
+
+    with open(path, encoding="utf-8", newline=newline) as file:
+        file.readline()
+        loaded = pickle.loads(reduction.ForkingPickler.dumps(file))
+        sender_next = [file.readline(), file.readline()]
+
+    assert [loaded.readline(), loaded.readline()] == sender_next, "the copy should read as the file"
 
 
 def test_a_stage_pool_leaves_a_text_file_where_it_was_when_its_rest_does_not_decode(
