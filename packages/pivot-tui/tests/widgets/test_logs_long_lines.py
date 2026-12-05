@@ -1,14 +1,10 @@
 """The stage log writes a long stage line in linear time.
 
-Rich's default highlighter takes time in the square of a run of word characters, so one long word
-in a stage's output stopped the TUI for minutes; the log writes with no highlighter. Its log-level
-pattern took time in the square of a long run of spaces; its timestamp run is possessive. Rich's
-markup escape and markup parse take time in the square of a run of backslashes, and its line wrap
-in the square of a run of whitespace that does not end the line: ``display.escape_markup``, which
-every stage line passes before the log writes it, escapes in linear time and puts linear forms of
-Rich's two patterns in their place. The search highlight, the log-level colours and the
-timestamps come from the log's own markup and stay. A stdout line that ends with a run of
-backslashes shows as at 0.12.8.
+Each long line shows whole in under a second, and the search highlight, the log-level colours and
+the dim timestamp, which come from the log's own markup, stay. The log writes with no Rich
+highlighter, whose time grows with the square of a run of word characters, and its log-level
+pattern reads a run of spaces once; ``pivot.rich_patterns`` says why the markup escape, parse and
+line wrap are linear. A stdout line that ends with a run of backslashes shows as at 0.12.8.
 
 Each test runs ``StageLogPanel`` in a headless Textual app, through the calls the app makes: a
 line that arrives (``add_log``), a stage the person selects (``set_stage``) and a search
@@ -30,14 +26,14 @@ if TYPE_CHECKING:
     from textual.pilot import Pilot
 
 # One word of 200,000 characters, a run of 200,000 spaces with no log level and a run of 200,000
-# backslashes: the 0.12.8 log took minutes to write the first and about twenty minutes to write
-# the second, and Rich's markup escape and parse took time in the square of the third.
+# backslashes: runs that the highlighter, a log-level pattern that gives characters back, and Rich's
+# own markup parse read in time in their square.
 _LONG = "a" * 200_000
 _SPACES = " " * 200_000 + "x"
 _BACKSLASHES = "\\" * 200_000 + "x"
 # The halves of a searched line. A run of spaces or backslashes ends with a letter: Rich cuts the
 # whitespace that ends a line past the log's width, and a run that does not end the line is the
-# one whose search took Rich time in the square of its length.
+# one Rich's own patterns read in time in its square.
 _LONG_RUNS = [
     pytest.param("a" * 100_000, id="word"),
     pytest.param(" " * 100_000 + "x", id="spaces"),

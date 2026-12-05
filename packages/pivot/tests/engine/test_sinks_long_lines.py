@@ -1,12 +1,9 @@
 """The console sinks print a stage's or a user's text in time linear in its length.
 
-Rich's default highlighter takes time in the square of a run of word characters, so one long word
-in a failed stage's reason or in its output took minutes to print: that text prints with no
-highlighter. Rich's markup escape and markup parse take time in the square of a run of
-backslashes, and its line wrap in the square of a run of whitespace that does not end the line:
-``display.escape_markup``, which every such text passes before it prints, escapes in linear time
-and puts linear forms of Rich's two patterns in their place. Every line keeps the colours its
-markup sets, and Pivot's own lines keep the highlighter.
+Each long text prints in under a second, in the colours its markup sets alone, and Pivot's own
+lines keep Rich's highlighter. Rich's default highlighter takes time in the square of a run of
+word characters, so a stage's or a user's text prints with no highlighter; ``pivot.rich_patterns``
+says why the markup escape, parse and line wrap are linear.
 
 These tests print each text whole but in two cases. Rich drops the whitespace that runs past the
 console's width where it wraps a line, so a streamed line of 200,000 spaces before a letter cannot
@@ -47,10 +44,10 @@ _SINK_TYPES = [
     pytest.param(sinks.LiveConsoleSink, id="live"),
 ]
 
-# One word of 200,000 characters: the 0.12.8 console took minutes to print it.
+# One word of 200,000 characters: a run that the default highlighter reads in time in its square.
 _LONG = "a" * 200_000
-# A run of 200,000 backslashes and one of 200,000 spaces, each before a letter: Rich's markup
-# parse took time in the square of the first, its line wrap in the square of the second.
+# A run of 200,000 backslashes and one of 200,000 spaces, each before a letter: the runs Rich's own
+# markup parse and line-end pattern read in time in their square.
 _BACKSLASHES = "\\" * 200_000 + "x"
 _SPACES = " " * 200_000 + "x"
 _LONG_TEXTS = [pytest.param(_LONG, id="word"), pytest.param(_BACKSLASHES, id="backslashes")]
