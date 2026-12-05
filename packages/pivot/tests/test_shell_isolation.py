@@ -229,6 +229,42 @@ def test_git_reads_maintenance_off_over_the_shells_git_config_parameters(
     assert settings == ["false\n", "retained\n"]
 
 
+_DOCKER = ("DOCKER_CONFIG", "/home/developer/.docker")
+_UV_CACHE = ("UV_CACHE_DIR", "/home/developer/.cache/uv")
+_UV_PYTHON = ("UV_PYTHON_INSTALL_DIR", "/home/developer/.local/share/uv/python")
+
+
+@pytest.mark.parametrize(
+    ("shell", "shell_home", "expected"),
+    [
+        pytest.param({}, "/home/developer", [_DOCKER, _UV_CACHE, _UV_PYTHON], id="none-set"),
+        pytest.param(
+            {"DOCKER_CONFIG": "/d"}, "/home/developer", [_UV_CACHE, _UV_PYTHON], id="docker-set"
+        ),
+        pytest.param(
+            {"UV_CACHE_DIR": "/c"}, "/home/developer", [_DOCKER, _UV_PYTHON], id="uv-cache-set"
+        ),
+        pytest.param(
+            {"XDG_CACHE_HOME": "/x"}, "/home/developer", [_DOCKER, _UV_PYTHON], id="xdg-cache-set"
+        ),
+        pytest.param(
+            {"UV_PYTHON_INSTALL_DIR": "/p"},
+            "/home/developer",
+            [_DOCKER, _UV_CACHE],
+            id="uv-python-set",
+        ),
+        pytest.param(
+            {"XDG_DATA_HOME": "/x"}, "/home/developer", [_DOCKER, _UV_CACHE], id="xdg-data-set"
+        ),
+        pytest.param({}, "~", [], id="no-home-to-point-at"),
+    ],
+)
+def test_pointed_back_names_what_the_shell_leaves_to_its_home(
+    shell: dict[str, str], shell_home: str, expected: list[tuple[str, str]]
+) -> None:
+    assert shell_isolation.pointed_back(shell, shell_home) == dict(expected)
+
+
 # =============================================================================
 # The suite in a configured shell
 # =============================================================================

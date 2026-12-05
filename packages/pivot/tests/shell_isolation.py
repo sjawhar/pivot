@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, MutableMapping
+    from collections.abc import Generator, Mapping, MutableMapping
 
 # The suite's own inputs, which Pivot's source reads nowhere: CI names its uv in PIVOT_TEST_UV
 # after taking uv off PATH (.github/workflows/pr-and-main.yaml), and the other two widen two
@@ -113,6 +113,20 @@ _POINTED_BACK = (
 )
 
 
+def pointed_back(environ: Mapping[str, str], shell_home: str) -> dict[str, str]:
+    """The variables of ``_POINTED_BACK`` to set, each to its path under ``shell_home``: those
+    that ``environ`` sets neither directly nor through their ``XDG_*`` variable. A ``shell_home``
+    that is not an absolute path (``os.path.expanduser("~")`` with no ``HOME`` and no user
+    database entry) gives none."""
+    if not pathlib.Path(shell_home).is_absolute():
+        return {}
+    return {
+        variable: str(pathlib.Path(shell_home) / default)
+        for variable, moved_by, default in _POINTED_BACK
+        if variable not in environ and (moved_by is None or moved_by not in environ)
+    }
+
+
 @pytest.fixture(scope="session", autouse=True)
 def isolate_session_home(tmp_path_factory: pytest.TempPathFactory) -> Generator[None]:
     """Give the session a ``HOME`` of its own: the one a module-scoped fixture, or a
@@ -120,20 +134,17 @@ def isolate_session_home(tmp_path_factory: pytest.TempPathFactory) -> Generator[
     session fixtures and before the function-scoped ``isolate_home``.
 
     Every program that reads ``~`` sees this empty ``HOME``: git, boto3 and uv's own config lose
-    the shell's files there as Pivot does. Each variable of ``_POINTED_BACK`` that neither it nor
-    its ``XDG_*`` variable already sets is first set to the path under the shell's home (``~`` as
-    ``os.path.expanduser`` reads it, which falls back to the user database without ``HOME``) where
-    its program looks by default. None of them is Pivot's configuration.
+    the shell's files there as Pivot does. The ``pointed_back`` variables are first set to their
+    paths under the shell's home (``~`` as ``os.path.expanduser`` reads it, which falls back to
+    the user database without ``HOME``), where their programs look by default. None of them is
+    Pivot's configuration.
 
     All are set through a ``pytest.MonkeyPatch`` of this fixture's own and put back when the
     session ends.
     """
     with pytest.MonkeyPatch.context() as patch:
-        shell_home = pathlib.Path(os.path.expanduser("~"))
-        if shell_home.is_absolute():
-            for variable, moved_by, default in _POINTED_BACK:
-                if variable not in os.environ and (moved_by is None or moved_by not in os.environ):
-                    patch.setenv(variable, str(shell_home / default))
+        for variable, path in pointed_back(os.environ, os.path.expanduser("~")).items():
+            patch.setenv(variable, path)
         patch.setenv("HOME", _new_home(tmp_path_factory))
         yield
 
