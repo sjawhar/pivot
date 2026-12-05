@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import click
 
-from pivot import config, display
+from pivot import config
 from pivot.cli import completion
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
@@ -52,11 +52,7 @@ def _echo_table(
     if not waiting:
         click.echo(table)
         return
-    lines = [f"Mapped stages, not yet expanded ({len(waiting)}):"]
-    for name, why in waiting.items():
-        shown = display.redact_url_credentials(display.escape_control(why))
-        lines.extend((f"  {name}", f"    {shown}"))
-    note = "\n".join(lines)
+    note = cli_helpers.not_expanded_note(waiting)
     if output_format == OutputFormat.JSON:
         click.echo(table)
         click.echo(note, err=True)

@@ -145,7 +145,4 @@ def list_cmd(ctx: click.Context, as_json: bool, show_deps: bool) -> None:
 
     if result["not_expanded"]:
         click.echo()
-        click.echo(f"Mapped stages, not yet expanded ({len(result['not_expanded'])}):")
-        for name, reason in result["not_expanded"].items():
-            click.echo(f"  {name}")
-            click.echo(f"    {display.redact_url_credentials(display.escape_control(reason))}")
+        click.echo(cli_helpers.not_expanded_note(result["not_expanded"]))

@@ -960,11 +960,6 @@ def _stderr_of(result: click.testing.Result) -> str:
     return result.stderr
 
 
-def _drive_without_env(drive: Callable[[str], _Shown], text: str, _env: _Env) -> _Shown:
-    """``drive``, a driver that reads no fixture, called as ``_WRITERS`` calls a driver."""
-    return drive(text)
-
-
 # --- A target the before_run hook refuses ------------------------------------
 
 
@@ -1008,7 +1003,7 @@ def _helper_reload_event(error: str | None) -> engine_types.PipelineReloaded:
     )
 
 
-def _drive_jsonl_reload(text: str | None) -> _Shown:
+def _drive_jsonl_reload(text: str | None, _env: _Env) -> _Shown:
     """Hand ``JsonlSink`` a reload whose error is ``text``: the records it writes."""
     event = _helper_reload_event(text)
     records = list[dict[str, object]]()
@@ -1223,9 +1218,12 @@ def _helper_events_reply(wire: list[dict[str, object]]) -> dict[str, object]:
     return {"jsonrpc": "2.0", "result": {"version": len(wire), "events": events}, "id": 1}
 
 
-def _drive_rpc_events(events: list[engine_types.OutputEvent], env: _Env) -> _Shown:
-    """Buffer ``events`` and read them back as a client polls. A stage's own output line is sent
-    as the stage printed it, as on the console, so no secret is looked for in it."""
+def _drive_rpc_events(text: str | None, env: _Env) -> _Shown:
+    """Buffer an event of each kind that holds ``text`` (with no text, events that leave out each
+    optional reason, error and explanation) and read them back as a client polls. A stage's own
+    output line is sent as the stage printed it, as on the console, so no secret is looked for in
+    it."""
+    events = _helper_absent_rpc_events() if text is None else _helper_rpc_events(text)
     buffer = agent_rpc.EventBuffer()
     for event in events:
         buffer.handle_sync(event)
@@ -1242,13 +1240,6 @@ def _drive_rpc_events(events: list[engine_types.OutputEvent], env: _Env) -> _Sho
     return reply._replace(inputs=[events], output=repr(reasons))
 
 
-def _drive_rpc_events_of(text: str | None, env: _Env) -> _Shown:
-    """``_drive_rpc_events`` of an event of each kind that holds ``text``; with no text, of events
-    that leave out each optional reason, error and explanation."""
-    events = _helper_absent_rpc_events() if text is None else _helper_rpc_events(text)
-    return _drive_rpc_events(events, env)
-
-
 def _want_rpc_events(shown: str | None, text: str | None) -> _Wanted:
     if shown is None or text is None:
         wire, events = _helper_absent_rpc_wire(), _helper_absent_rpc_events()
@@ -1258,7 +1249,7 @@ def _want_rpc_events(shown: str | None, text: str | None) -> _Wanted:
 
 
 # The events a client polls, of a text or of no text at all (``_Absent``)
-_RPC_EVENTS: _Writer[str | None] = _Writer(_drive_rpc_events_of, _want_rpc_events)
+_RPC_EVENTS: _Writer[str | None] = _Writer(_drive_rpc_events, _want_rpc_events)
 
 
 def _drive_rpc_pipeline_invalid(text: str, env: _Env) -> _Shown:
@@ -1461,7 +1452,7 @@ def _want_verify_text(shown: str, text: str) -> _Wanted:
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
-def _drive_explain_row(text: str) -> _Shown:
+def _drive_explain_row(text: str, _env: _Env) -> _Shown:
     """The ``--explain`` row of a mapped stage not yet expanded, whose reason is ``text``."""
     stream = io.StringIO()
     console.Console(stream=stream, color=False).explain_row(
@@ -1591,9 +1582,7 @@ _WRITERS = {
     "refusal-run": _Writer(
         functools.partial(_drive_refusal, ["run", "demo/leak", "--jsonl"]), _want_refusal
     ),
-    "jsonl-reload": _Writer(
-        functools.partial(_drive_without_env, _drive_jsonl_reload), _want_jsonl_reload
-    ),
+    "jsonl-reload": _Writer(_drive_jsonl_reload, _want_jsonl_reload),
     "rpc-events": _RPC_EVENTS,
     "rpc-pipeline-invalid": _Writer(_drive_rpc_pipeline_invalid, _want_rpc_pipeline_invalid),
     "rpc-pivot-error": _Writer(_drive_rpc_pivot_error, _want_rpc_pivot_error),
@@ -1630,9 +1619,7 @@ _WRITERS = {
     "verify-text": _Writer(
         functools.partial(_drive_explained_text, ["verify"], 1, _stdout_of), _want_verify_text
     ),
-    "explain-row": _Writer(
-        functools.partial(_drive_without_env, _drive_explain_row), _want_explain_row
-    ),
+    "explain-row": _Writer(_drive_explain_row, _want_explain_row),
     "row-status-explain-json": _Writer(_drive_not_expanded_rows, _want_not_expanded_rows),
     "row-dry-run-json": _Writer(_drive_row_dry_run_json, _want_row_dry_run_json),
     "row-dry-run-text": _Writer(
@@ -1717,10 +1704,12 @@ def test_hook_refusal_hides_url_credentials(
 
 
 @pytest.mark.parametrize("row", [*_ROWS, pytest.param(_Absent(), id="absent")])
-def test_jsonl_reload_error_hides_url_credentials(row: _Row | _Absent) -> None:
+def test_jsonl_reload_error_hides_url_credentials(
+    request: pytest.FixtureRequest, row: _Row | _Absent
+) -> None:
     """A reload's error reads, in the JSONL stream, with each URL user-info hidden; every other
     field, a null error and the event the sink was given stay as they are."""
-    shown = _drive_jsonl_reload(row.text)
+    shown = _drive_jsonl_reload(row.text, _Env(request))
 
     _assert_hidden(shown, _want_jsonl_reload(row.expected, row.text), row.secrets)
 
@@ -1839,8 +1828,8 @@ def test_reason_without_url_credentials_is_unchanged(
 
 
 # Every row but the two long ones: Rich's highlighting of the console's detail lines takes time
-# that grows with the square of the line's length (minutes for 200,000 characters), before and
-# after this change; the helper is not the cause
+# that grows with the square of the line's length (minutes for 200,000 characters); the helper is
+# not the cause
 @pytest.mark.parametrize("row", _SHORT_ROWS)
 async def test_console_reason_still_hides_url_credentials(row: _Row) -> None:
     """The console report of a failed stage prints its reason with each URL user-info hidden."""
@@ -1890,12 +1879,6 @@ _AFFIX = st.lists(
 ).map("".join)
 
 
-def _compared(text: str) -> str:
-    """``text`` short enough for ``_OLD_URL_USER_INFO``: at most its last ``_COMPARED_LENGTH``
-    characters."""
-    return text[-_COMPARED_LENGTH:]
-
-
 @pytest.mark.parametrize("row", _ROWS)
 @hypothesis.settings(max_examples=100, deadline=None, derandomize=True, database=None)
 @hypothesis.given(prefix=_AFFIX, suffix=_AFFIX)
@@ -1903,12 +1886,22 @@ def _compared(text: str) -> str:
 def test_redaction_matches_the_0_12_8_pattern(row: _Row, prefix: str, suffix: str) -> None:
     """Whatever text comes before and after a row's text, the helper hides exactly what the
     0.12.8 pattern hid, and keeps every other character."""
-    text = prefix + _compared(row.text) + suffix
+    text = prefix + row.text[-_COMPARED_LENGTH:] + suffix
 
     assert display.redact_url_credentials(text) == _OLD_URL_USER_INFO.sub(r"\1***@", text)
 
 
-@pytest.mark.parametrize("row", _LONG_ROWS)
+# Beside the long rows, runs that mix letters with digits or "+": a lookbehind that checked
+# letters only would still try a scheme at each letter of such a run, in time quadratic in the
+# run's length
+@pytest.mark.parametrize(
+    "row",
+    [
+        *_LONG_ROWS,
+        pytest.param(_Row("a1" * 100_000, "a1" * 100_000, ()), id="mixed-letter-digit-run"),
+        pytest.param(_Row("a+" * 100_000, "a+" * 100_000, ()), id="mixed-letter-plus-run"),
+    ],
+)
 def test_redaction_time_is_linear(row: _Row) -> None:
     """A run of 200,000 scheme characters is redacted in under a second: the time grows with the
     run's length, not with its square."""
