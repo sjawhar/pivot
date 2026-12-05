@@ -445,8 +445,8 @@ with Pipeline("pools") as pipeline:
 
 # The project's own module helpers.py beside pipeline.py (rows 15, 22 and 26), not this test
 # package's `helpers`. Every test case writes it, so every row loads the same project. predict
-# names THRESHOLD, so cloudpickle sends THRESHOLD among predict's globals, but it returns x
-# whatever THRESHOLD holds, so row 26's tasks compare x with the THRESHOLD helpers.py's module
+# names THRESHOLD, so cloudpickle sends THRESHOLD among predict's globals, but it returns x for
+# every non-None THRESHOLD, so row 26's tasks compare x with the THRESHOLD helpers.py's module
 # holds.
 _HELPERS = """\
 import multiprocessing

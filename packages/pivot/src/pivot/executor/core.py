@@ -815,29 +815,29 @@ def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
     refuses a file that ``ForkingPickler`` meets itself before it pickles it, so that
     ``TypeError`` comes alone.
 
-    The copy, an ``io.StringIO``, is the file's whole decoded text at the character the sender had
-    read to. cloudpickle seeks it to the file's ``tell()``, an opaque number (for example with
-    non-ASCII text, a byte-order mark, a multibyte or stateful encoding, or translated line ends)
-    that can be too large to seek a ``StringIO`` to, so cloudpickle copies the file here from its
-    start, where ``tell()`` is 0, the copy is sought again, and the file goes back to where it was
-    whatever raises. A closed file, a standard stream, a file not readable or not seekable (a pipe,
-    a tty, a file open for writing only) and one ``next()`` is iterating, whose ``tell()`` raises,
-    go to cloudpickle as they are: it refuses them, but sends ``sys.stdout`` and ``sys.stderr`` by
-    reference."""
+    The copy, an ``io.StringIO``, is the file's whole decoded text at the character the sender
+    had read to, since a ``StringIO`` is sought by character and the file's ``tell()`` is an
+    opaque number that need not count characters. cloudpickle seeks its copy to that number,
+    which can be too large for ``StringIO.seek``, so cloudpickle copies the file here from its
+    start, where ``tell()`` is 0. A closed file cannot be sought, seeking a standard stream or a
+    file open for writing flushes it and moves its descriptor's offset, which another process can
+    share, and seeking a tty, where the system allows it, drops the input it has buffered, so
+    these go to cloudpickle as they are. It sends ``sys.stdout`` and ``sys.stderr`` by reference
+    and refuses the rest."""
     _refuse_file_open_for_update(file)
     cloudpickle_reduce = Pickler.dispatch_table[io.TextIOWrapper]
     if (
         file.closed
         or file in (sys.stdin, sys.stdout, sys.stderr)
         or not file.readable()
-        or not file.seekable()
+        or file.isatty()
     ):
         return cloudpickle_reduce(file)
     try:
         cookie = file.tell()
     except OSError:
-        # ``next()`` disables ``tell()`` while it iterates the file, which cloudpickle then
-        # refuses as a file it cannot read.
+        # A file that is not seekable (a pipe) or that ``next()`` is iterating has no ``tell()``;
+        # cloudpickle refuses it.
         return cloudpickle_reduce(file)
     try:
         file.seek(0)
@@ -851,7 +851,11 @@ def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
             # Not before the copy's start where the file changed between the two reads.
             copy.seek(max(0, len(copy.getvalue()) - len(rest)))
         case _:
-            pass
+            raise pickle.PicklingError(
+                f"cloudpickle {cloudpickle.__version__} reduces {file!r} in a form Pivot does not "
+                + "read, so Pivot cannot seek its copy to where the file was read to. Pivot "
+                + f"supports {_SUPPORTED_CLOUDPICKLE}."
+            )
     return reduced
 
 

@@ -106,13 +106,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     `core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of cloudpickle's own dispatch table that
     plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). A text file
     open for reading only arrives as an `io.StringIO` of its whole decoded text at the character
-    the sender had read to, since its `tell()` is an opaque number (for example with non-ASCII
-    text, a byte-order mark, a multibyte or stateful encoding, or translated line ends):
-    `core._reduce_text_file` has cloudpickle copy the file from its start, seeks the copy, and
-    seeks the file back to where it was whatever raises. A closed file, a standard stream, a file
-    not readable or not seekable (a pipe, a tty) and one `next()` is iterating go to cloudpickle
-    as they are, which refuses them but sends `sys.stdout` and `sys.stderr` by reference. A
-    `memoryview` arrives as `bytes`, and a `weakref.WeakSet` with only the members the
+    the sender had read to; `core._reduce_text_file` says which files go to cloudpickle as they
+    are. A `memoryview` arrives as `bytes`, and a `weakref.WeakSet` with only the members the
     loading process holds by other references, such as a class it imports: the override pickles
     the set in a pickle of its own, so a function or an instance sent beside it in the same message
     loads as another copy and does not keep it. A text file whose mode holds `+` raises `TypeError`

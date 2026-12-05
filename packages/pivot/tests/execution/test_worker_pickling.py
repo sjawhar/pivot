@@ -1937,13 +1937,6 @@ def _helper_closed_file(_: contextlib.ExitStack[bool | None]) -> io.TextIOWrappe
         return file
 
 
-def _helper_terminal(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
-    """A new pseudo-terminal, open for reading until ``stack`` closes it."""
-    controller, terminal = os.openpty()
-    stack.callback(os.close, controller)
-    return stack.enter_context(open(terminal, encoding="utf-8"))
-
-
 def _helper_write_only(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
     """The null device, open for writing only until ``stack`` closes it."""
     return stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
@@ -1964,9 +1957,11 @@ def _helper_iterated_file(stack: contextlib.ExitStack[bool | None]) -> io.TextIO
     return file
 
 
-# One text file for each of cloudpickle 3.1's refusals of a file (`_file_reduce`): its name, a
-# function that makes it (a file it opens closes with the test's `ExitStack`), and a part of
-# cloudpickle's message.
+# One text file for each case but a tty's in which `_reduce_text_file` hands a file to
+# cloudpickle's refusal (`_file_reduce`): its name, a function that makes it (a file it opens
+# closes with the test's `ExitStack`), and a part of cloudpickle's message. On Linux, where a tty
+# is not seekable, a tty meets the same refusal without the `isatty()` check, so its row would
+# test cloudpickle alone.
 _FILES_CLOUDPICKLE_REFUSES: list[
     tuple[str, Callable[[contextlib.ExitStack[bool | None]], io.TextIOWrapper], str]
 ] = [
@@ -1977,7 +1972,6 @@ _FILES_CLOUDPICKLE_REFUSES: list[
     ),
     ("standard-input", _helper_standard_input, "standard input"),
     ("closed", _helper_closed_file, "closed files"),
-    ("terminal", _helper_terminal, "tty objects"),
     ("write-only", _helper_write_only, "not opened for reading"),
     ("pipe", _helper_pipe, "cannot be read"),
     ("iterated", _helper_iterated_file, "cannot be read"),
