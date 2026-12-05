@@ -58,40 +58,32 @@ def _helper_output(root: pathlib.Path, name: str = "out") -> pathlib.Path:
     return out
 
 
-def _helper_remove_at_first_link(monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path) -> None:
-    """Make the first os.link from the cache object at cache_path remove the object before it
-    links, so that the link itself fails with ENOENT: an object a collection removed after the
-    caller found it. Every other link, a later one from cache_path included, is os.link's own."""
-    real_link = os.link
+def _helper_remove_before(
+    monkeypatch: pytest.MonkeyPatch, owner: object, name: str, cache_path: pathlib.Path
+) -> list[pathlib.Path]:
+    """Wrap ``owner.name`` so that its first call whose first argument is the cache object at
+    ``cache_path`` records the object, removes it, then makes the real call, which finds it
+    gone: an object a collection removed after the caller found it. Every other call, a later
+    one with ``cache_path`` included, is the real function's alone. Return the record."""
+    real = getattr(owner, name)
     removed = list[pathlib.Path]()
 
-    def _link(source: str, dest: str, **kwargs: Any) -> None:
-        if pathlib.Path(source) == cache_path and not removed:
+    def _remove_then_call(first: str | os.PathLike[str], *args: Any, **kwargs: Any) -> Any:
+        if not removed and pathlib.Path(first) == cache_path:
             removed.append(cache_path)
             cache_path.unlink()
-        real_link(source, dest, **kwargs)
+        return real(first, *args, **kwargs)
 
-    monkeypatch.setattr(os, "link", _link)
-
-
-def _helper_remove_at_read(
-    monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path
-) -> list[pathlib.Path]:
-    """Make each ``cache.hash_file`` of the cache object at cache_path remove the object before
-    it reads, so that the read itself raises ``FileNotFoundError``: an object a collection
-    removed after the caller found it. Every other path goes to ``hash_file`` unchanged. Return
-    the record of the paths read that way."""
-    real_hash_file = cache.hash_file
-    removed = list[pathlib.Path]()
-
-    def _hash_file(path: pathlib.Path, *args: Any, **kwargs: Any) -> tuple[str, os.stat_result]:
-        if path == cache_path:
-            removed.append(path)
-            path.unlink()
-        return real_hash_file(path, *args, **kwargs)
-
-    monkeypatch.setattr(cache, "hash_file", _hash_file)
+    monkeypatch.setattr(owner, name, _remove_then_call)
     return removed
+
+
+def _helper_store_pulled_run(scratch: pathlib.Path, cache_object: pathlib.Path) -> None:
+    """Store ``run.sh``'s bytes at its object ``cache_object`` with mode 0o444, as ``pivot
+    pull`` stores an object it downloads by its hash, using a file under ``scratch``."""
+    pulled = scratch / "pulled"
+    pulled.write_bytes(_RUN)
+    cache.copy_to_cache(pulled, cache_object, executable=False)
 
 
 def _helper_store(
@@ -290,9 +282,7 @@ def test_row03_an_executable_member_of_a_0o444_object_is_a_0o555_copy(
     out = _helper_output(tmp_path)
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
     objects = _helper_objects(cache_dir, hashed)
-    pulled = tmp_path / "pulled"
-    pulled.write_bytes(_RUN)
-    cache.copy_to_cache(pulled, objects["run.sh"], executable=False)
+    _helper_store_pulled_run(tmp_path, objects["run.sh"])
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     before = _helper_states(objects.values())
     assert _helper_mode(objects["run.sh"]) == 0o444
@@ -396,7 +386,7 @@ def test_row09_an_object_removed_before_its_link_is_copied_from_the_output(
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     before = _helper_states(objects.values())
-    _helper_remove_at_first_link(monkeypatch, objects["sub/f.txt"])
+    _helper_remove_before(monkeypatch, os, "link", objects["sub/f.txt"])
 
     _helper_commit(out, hashed, cache_dir, state_dir)
 
@@ -419,17 +409,15 @@ def test_row09_an_object_removed_before_it_is_read_is_copied_from_the_output(
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
-    removed = _helper_remove_at_read(monkeypatch, objects["sub/f.txt"])
+    removed = _helper_remove_before(monkeypatch, cache, "hash_file", objects["sub/f.txt"])
 
     _helper_commit(out, hashed, cache_dir, state_dir)
 
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     assert out.resolve() == tree.resolve()
-    member = os.lstat(tree / "sub" / "f.txt")
-    assert stat.S_ISREG(member.st_mode)
-    assert member.st_nlink == 1, "the member is a private copy, a link of nothing"
-    assert stat.S_IMODE(member.st_mode) == 0o444
-    assert (tree / "sub" / "f.txt").read_bytes() == _DATA
+    _helper_assert_copy(
+        tree / "sub" / "f.txt", objects["sub/f.txt"], executable=False, content=_DATA
+    )
     assert removed == [objects["sub/f.txt"]]
 
 
@@ -444,31 +432,18 @@ def test_row09_an_object_removed_before_it_is_copied_is_copied_from_the_output(
     out = _helper_output(tmp_path)
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
     objects = _helper_objects(cache_dir, hashed)
-    pulled = tmp_path / "pulled"
-    pulled.write_bytes(_RUN)
-    cache.copy_to_cache(pulled, objects["run.sh"], executable=False)
+    _helper_store_pulled_run(tmp_path, objects["run.sh"])
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     assert _helper_mode(objects["run.sh"]) == 0o444
-    real_copy = regular_file.copy_regular_file
-    removed = list[pathlib.Path]()
-
-    def _copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
-        if pathlib.Path(src) == objects["run.sh"]:
-            removed.append(pathlib.Path(src))
-            objects["run.sh"].unlink()
-        real_copy(src, dst)
-
-    monkeypatch.setattr(regular_file, "copy_regular_file", _copy)
+    removed = _helper_remove_before(
+        monkeypatch, regular_file, "copy_regular_file", objects["run.sh"]
+    )
 
     _helper_commit(out, hashed, cache_dir, state_dir)
 
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     assert out.resolve() == tree.resolve()
-    member = os.lstat(tree / "run.sh")
-    assert stat.S_ISREG(member.st_mode)
-    assert member.st_nlink == 1, "the member is a private copy, a link of nothing"
-    assert stat.S_IMODE(member.st_mode) == 0o555
-    assert (tree / "run.sh").read_bytes() == _RUN
+    _helper_assert_copy(tree / "run.sh", objects["run.sh"], executable=True, content=_RUN)
     assert removed == [objects["run.sh"]]
 
 
@@ -522,7 +497,7 @@ def test_an_object_gone_between_a_repairs_check_and_its_link_fails_the_commit(
     second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
     kept = [objects["run.sh"]]
     before = _helper_states(kept)
-    _helper_remove_at_first_link(monkeypatch, objects["sub/f.txt"])
+    _helper_remove_before(monkeypatch, os, "link", objects["sub/f.txt"])
 
     with pytest.raises(FileNotFoundError):
         _helper_commit(second, second_hashed, cache_dir, state_dir)

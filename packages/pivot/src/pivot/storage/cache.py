@@ -11,6 +11,7 @@ import os
 import pathlib
 import posixpath
 import secrets
+import shlex
 import shutil
 import stat
 import tempfile
@@ -1471,14 +1472,41 @@ def _tree_object_mode(cache_object: pathlib.Path) -> int | None:
     )
 
 
-def _tree_object_holds(cache_object: pathlib.Path, expected_hash: str) -> bool:
-    """Whether a tree member's cache object, read now, hashes to ``expected_hash``. An object
-    gone by its read (a collection removed it) holds nothing: False. Any other error reading it
-    is raised."""
-    try:
-        return hash_file(cache_object)[0] == expected_hash
-    except FileNotFoundError:
+def _copy_tree_member(source: pathlib.Path, target: pathlib.Path, *, executable: bool) -> None:
+    """Make ``target`` a private copy of ``source`` with a tree member's mode: 0o555 or 0o444
+    by ``executable``."""
+    regular_file.copy_regular_file(source, target)
+    os.chmod(target, 0o555 if executable else 0o444)
+
+
+def _place_from_object(
+    target: pathlib.Path,
+    cache_object: pathlib.Path,
+    *,
+    executable: bool,
+    expected_hash: str | None,
+) -> bool:
+    """Place tree member ``target`` from ``cache_object`` (``_place_tree_member``): a hard link
+    of it where its executable bit is ``executable``, else a private copy of it, as where the
+    link fails with an errno of ``_TREE_MEMBER_COPY_ERRNO``. Return True once ``target`` is
+    placed, and False, placing nothing, where nothing is at the object's path, or where
+    ``expected_hash`` is given and the object's bytes do not hash to it. Any other error of the
+    read, the link or the copy is raised, ``FileNotFoundError`` included: the caller decides
+    what an object gone since its lstat makes."""
+    object_mode = _tree_object_mode(cache_object)
+    if object_mode is None:
         return False
+    if expected_hash is not None and hash_file(cache_object)[0] != expected_hash:
+        return False
+    if bool(object_mode & stat.S_IXUSR) == executable:
+        try:
+            os.link(cache_object, target, follow_symlinks=False)
+            return True
+        except OSError as e:
+            if e.errno not in _TREE_MEMBER_COPY_ERRNO:
+                raise
+    _copy_tree_member(cache_object, target, executable=executable)
+    return True
 
 
 def _place_tree_member(
@@ -1492,48 +1520,32 @@ def _place_tree_member(
     """Make ``target``, a name that does not exist yet, a member of a whole-directory SYMLINK
     cache tree whose mode is 0o555 or 0o444 by ``executable``, the bit its listing records.
 
-    ``cache_object`` is the member's object, or None where the caller found none. Where it
-    carries that bit, ``target`` is a hard link of it. Where its bit differs, or the link cannot
-    be made (``_TREE_MEMBER_COPY_ERRNO``), ``target`` is a private copy of it. Where it is
-    absent, or gone at its read, its link or its copy (a collection removed it), ``target`` is a
-    private copy of ``source``; with no ``source``, ``FileNotFoundError`` is raised. With
-    ``expected_hash`` (a publish passes the member's listed hash), the object is read first
-    (``_tree_object_holds``): one whose bytes do not hash to it, changed outside Pivot, counts
-    as absent too, and any other error reading it is raised. Without it (a repair), the object
-    is used unchecked, and the tree's hash check after the repair finds bytes that changed. Any
-    other link error is raised, and so is a ``FileNotFoundError`` of the copy from the object
-    while a name stands at the object's path (``target``'s directory is gone, say), and anything
-    but a regular file at the object's path (``_tree_object_mode``). The object is never
-    changed, nor is the mode of a name it links: that name is the object, and a published
-    object never changes, mode included.
+    ``cache_object`` is the member's object, or None where the caller found none. ``target`` is
+    a hard link of the object where the object carries that bit, and a private copy of it where
+    its bit differs or the link cannot be made (``_TREE_MEMBER_COPY_ERRNO``). It is a private
+    copy of ``source`` where the object is absent, or gone at its read, its link or its copy (a
+    collection removed it), or where its bytes do not hash to ``expected_hash`` (a publish
+    passes the member's listed hash; a repair passes none, and the tree's hash check after it
+    finds bytes that changed outside Pivot). ``FileNotFoundError`` is raised where that copy has
+    no ``source``, or where a name other than the object is missing (``target``'s directory,
+    say); ``exceptions.CacheError`` where anything but a regular file is at the object's path
+    (``_tree_object_mode``); and any other error of the read, the link or a copy. The object is
+    never changed, nor is the mode of a name it links: that name is the object.
     """
-    copy_from = source
-    if (
-        cache_object is not None
-        and (object_mode := _tree_object_mode(cache_object)) is not None
-        and (expected_hash is None or _tree_object_holds(cache_object, expected_hash))
-    ):
-        copy_from = cache_object
-        if bool(object_mode & stat.S_IXUSR) == executable:
-            try:
-                os.link(cache_object, target, follow_symlinks=False)
+    if cache_object is not None:
+        try:
+            if _place_from_object(
+                target, cache_object, executable=executable, expected_hash=expected_hash
+            ):
                 return
-            except OSError as e:
-                if e.errno == errno.ENOENT:  # removed since its lstat
-                    copy_from = source
-                elif e.errno not in _TREE_MEMBER_COPY_ERRNO:
-                    raise
-    if copy_from is None:
+        except FileNotFoundError:
+            # The object gone since its lstat (a collection) is copied from source; a missing
+            # name that is not the object, such as target's directory, is raised
+            if os.path.lexists(cache_object):
+                raise
+    if source is None:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cache_object)
-    try:
-        regular_file.copy_regular_file(copy_from, target)
-    except FileNotFoundError:
-        # The object removed since its lstat (a collection) sends the copy to source; a missing
-        # name that is not the object, such as target's directory, is raised
-        if copy_from is not cache_object or source is None or os.path.lexists(copy_from):
-            raise
-        regular_file.copy_regular_file(source, target)
-    os.chmod(target, 0o555 if executable else 0o444)
+    _copy_tree_member(source, target, executable=executable)
 
 
 def _replace_tree_member(
@@ -2389,11 +2401,15 @@ def _store_directory(
             # These members came from hash_directory of the real output, so this is the one
             # repair-capable call that may write and mark the canonical listing.
             if not _ensure_tree_complete(cache_dir_path, members, cache_dir, repair=True):
+                quoted = shlex.quote(str(cache_dir_path))
                 raise exceptions.CacheRestoreError(
                     f"Cache tree {cache_dir_path} differs from what its listing records, or "
                     + "cannot be read, and cannot be repaired (a file's cache object is missing, "
                     + "or another user owns it); remove the tree, or have its owner remove it, "
-                    + "to let this commit publish it again"
+                    + f"to let this commit publish it again: run `find {quoted} -type d -exec "
+                    + f"chmod u+w {{}} +`, then `rm -rf {quoted}`. Its root is read-only, so "
+                    + "`rm -rf` alone fails, and `find` gives write to its directories alone: "
+                    + "its files may be hard links of cache objects, which a chmod would change"
                 )
 
             # Before the output is removed: a refusal leaves it as the stage wrote it. The output

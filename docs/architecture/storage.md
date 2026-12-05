@@ -219,9 +219,9 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
   it with mode 0o555 or 0o444. A link error in `cache._TREE_MEMBER_COPY_ERRNO` makes a copy too:
   a filesystem without hard links, or another user's object where the kernel protects hard links
   (`_NO_HARDLINK_ERRNO`), a tree on another filesystem than the object (`EXDEV`), or an object at
-  its filesystem's link limit (`EMLINK`). An object that is absent, before its link or at it (a
-  collection removed it), makes a copy of the source: the output's file in a publish, the member
-  itself in the executable-bit repair. A publish passes the member's listed hash
+  its filesystem's link limit (`EMLINK`). An object that is absent, or gone at its read, its link
+  or its copy (a collection removed it), makes a copy of the source: the output's file in a
+  publish, the member itself in the executable-bit repair. A publish passes the member's listed hash
   (`expected_hash`), and an object whose bytes differ from it (changed outside Pivot) is not used:
   the member is a copy of the output's file. A repair does not check, so a repair over such an
   object fails its tree's hash check, and the commit says to remove the tree. Any other link

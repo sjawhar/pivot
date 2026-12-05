@@ -57,10 +57,12 @@ when the listing bytes match that marker. It checks an unmarked tree by content 
 not use a tree marked for other listing bytes. A restore can mark a matching tree, but it never
 repairs a tree. Only a commit can repair a tree from its file objects. A commit whose repair of
 an existing tree meets an object whose bytes no longer match its key fails and says to remove the
-tree; the next commit then publishes the tree afresh. Pivot keeps lock files and removes stale
-`.pivot_tmp_*` entries at most once each hour per prefix directory. Do not delete
-these files while Pivot runs. A tree that Pivot 0.5.11 or older marked `<hash>.verified` is
-checked by content again. A user who cannot write the cache cannot mark or repair a tree. Pivot
+tree with `find <tree> -type d -exec chmod u+w {} +`, then `rm -rf <tree>` (the commands of
+[Deleting a project](#deleting-a-project), given the tree); the next commit then publishes the
+tree afresh. Pivot keeps lock files and removes stale `.pivot_tmp_*` entries at most once each
+hour per prefix directory. Do not delete these files while Pivot runs. A tree that Pivot 0.5.11
+or older marked `<hash>.verified` is checked by content again. A user who cannot write the cache
+cannot mark or repair a tree. Pivot
 then checks the tree on each of their symlink restores and commits, and their symlink commit
 through a stale tree fails. A `pivot checkout --checkout-mode symlink` by a user who can write the
 cache marks a tree that matches. Only a symlink commit by such a user repairs a stale tree.
