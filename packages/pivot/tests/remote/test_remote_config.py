@@ -242,6 +242,9 @@ def test_remove_remote_not_found(config_project: Path) -> None:
 def test_remove_remote_clears_default(config_project: Path) -> None:
     remote_config.add_remote("origin", "s3://bucket/prefix")
     remote_config.set_default_remote("origin")
+    # Fills the merged-config cache with the default in effect, so a removal that leaves the
+    # cache stale fails the check below.
+    assert remote_config.get_default_remote() == "origin"
     remote_config.remove_remote("origin")
 
     assert remote_config.get_default_remote() is None
@@ -260,6 +263,16 @@ def test_list_remotes(config_project: Path) -> None:
     assert len(remotes) == 2
     assert "a" in remotes
     assert "b" in remotes
+
+
+def test_list_remotes_returns_a_copy_the_caller_may_change(config_project: Path) -> None:
+    remote_config.add_remote("origin", "s3://b/p")
+
+    remotes = remote_config.list_remotes()
+    remotes["other"] = "s3://o/p"
+
+    # The merged config is cached per process: a handed-out cached dict would keep the change.
+    assert remote_config.list_remotes() == {"origin": "s3://b/p"}
 
 
 # -----------------------------------------------------------------------------

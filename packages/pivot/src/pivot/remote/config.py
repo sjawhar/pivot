@@ -3,10 +3,14 @@ from __future__ import annotations
 import enum
 import logging
 import re
+from typing import TYPE_CHECKING
 
 from pivot import exceptions
 from pivot.config import io as config_io
 from pivot.config import models as config_models
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +60,10 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     return scheme, bucket, prefix
 
 
-def _load_remotes() -> tuple[dict[str, str], str | None]:
+def _load_remotes() -> tuple[Mapping[str, str], str | None]:
     """The remotes and the default remote of the merged configuration (defaults < global <
-    project), as `pivot config list` shows it: the cached config's own remotes, which callers
-    inside this module only read, and None for no default.
+    project), as `pivot config list` shows it: the cached config's own remotes, and None for no
+    default.
 
     The model's default ``default_remote`` is empty, and an empty default means no default.
     """
