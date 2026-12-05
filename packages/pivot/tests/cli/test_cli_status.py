@@ -309,12 +309,13 @@ def _register_process(pipeline: compose.Pipeline) -> None:
         process(pipeline.input("input.txt", t=str))
 
 
-def _write_tracked_file(content: str) -> None:
-    data_file = pathlib.Path("data.txt")
+def _write_tracked_file(content: str, path: str = "data.txt") -> None:
+    """Write ``path`` and the .pvt that `pivot track` records for it."""
+    data_file = pathlib.Path(path)
     data_file.write_text(content)
     file_hash, _ = cache.hash_file(data_file)
-    pvt_data = track.PvtData(path="data.txt", hash=file_hash, size=len(content))
-    track.write_pvt_file(pathlib.Path("data.txt.pvt"), pvt_data)
+    pvt_data = track.PvtData(path=data_file.name, hash=file_hash, size=len(content))
+    track.write_pvt_file(track.get_pvt_path(data_file), pvt_data)
 
 
 def _write_import_pvt() -> None:
@@ -1092,6 +1093,31 @@ with Pipeline("work") as pipeline:
     exclaim(shouted)
 """
 
+# --all discovery logs each pipeline it loads, in path order, with the stages the pipeline holds
+# (work holds prep/shout, which it reads)
+_PREP_LOADED = "  prep: {root}/prep/pipeline.py (1 stages)"
+_WORK_LOADED = "  work: {root}/work/pipeline.py (2 stages)"
+
+# Discovery without --all logs the one pipeline.py it loads
+_ROOT_LOADED = "Discovered {root}/pipeline.py"
+
+_DIRECTORY_OUTPUT_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def tree() -> Annotated[dict[str, str], directory]:
+    return {"generated.txt": "generated"}
+
+
+with Pipeline("test") as pipeline:
+    tree()
+"""
+
+_MODULE_PRINT = "made by the pipeline module"
+
 
 class _Ran(NamedTuple):
     """What one pivot command wrote to each stream and how it exited, whichever runner ran it."""
@@ -1123,6 +1149,27 @@ type _Runner = Callable[
 ]
 
 
+class _Stderr(NamedTuple):
+    """The lines a row's stderr holds, in order; ``str.format`` fills ``{root}`` with the project
+    root."""
+
+    lines: tuple[str, ...] = ()
+    among_others: bool = False
+    """Whether stderr may hold other lines too, before, between and after ``lines``."""
+
+    def compared(self, stderr: str, root: pathlib.Path) -> tuple[list[str], list[str]]:
+        """The lines of ``stderr`` to compare, and the ``lines`` they must equal: every line, or
+        with ``among_others`` each line that is one of ``lines``."""
+        expected = [line.format(root=root) for line in self.lines]
+        held = [line for line in stderr.splitlines() if not self.among_others or line in expected]
+        return held, expected
+
+
+_NO_STDERR = _Stderr()
+_BOTH_LOADED = _Stderr((_PREP_LOADED, _WORK_LOADED))
+_ONLY_ROOT_LOADED = _Stderr((_ROOT_LOADED,))
+
+
 class _JsonStatusRow(NamedTuple):
     """One form of `pivot status --json`, the project it runs in, and what it must write."""
 
@@ -1139,8 +1186,8 @@ class _JsonStatusRow(NamedTuple):
     """The top-level keys the document must not hold."""
     stage_names: tuple[str, ...]
     """The names of the document's `stages` rows; empty when it holds none."""
-    stderr: tuple[str, ...]
-    """Each line stderr holds, in order; ``str.format`` fills ``{root}`` with the project root."""
+    stderr: _Stderr
+    """What stderr holds."""
 
 
 def _run_installed(root: pathlib.Path, home: pathlib.Path, *argv: str) -> _Ran:
@@ -1183,6 +1230,43 @@ def _build_prep_and_work(project: _Project) -> None:
     assert ran.exit_code == 0, ran.stdout + ran.stderr
 
 
+def _build_prep_and_broken_work(project: _Project) -> None:
+    """``_build_prep_and_work``, then work/pipeline.py raises when discovery imports it."""
+    _build_prep_and_work(project)
+    (project.root / "work" / "pipeline.py").write_text('raise RuntimeError("work is broken")\n')
+
+
+def _build_stale_stage(project: _Project) -> None:
+    """Pipeline test, whose one stage test/process never ran."""
+    _write_input(project.root)
+    _write_process_pipeline()
+
+
+def _build_two_stages(project: _Project) -> None:
+    """Pipeline test, whose stages test/stage_a and test/stage_b never ran."""
+    _write_input(project.root)
+    (project.root / "pipeline.py").write_text(_STAGES_A_B_PIPELINE)
+
+
+def _build_tracked_file(project: _Project) -> None:
+    """One tracked file, data.txt, and no pipeline."""
+    _write_tracked_file("content")
+
+
+def _build_import(project: _Project) -> None:
+    """One import, total.txt, and no pipeline."""
+    _write_import_pvt()
+
+
+def _build_saved_input_in_output(project: _Project) -> None:
+    """Pipeline test, whose stage test/tree never ran and declares the directory output
+    data/test/tree, and a tracked file saved inside that output. Its .pvt is written by hand, as
+    if saved before the output was declared: `pivot track` refuses a path inside one."""
+    (project.root / "pipeline.py").write_text(_DIRECTORY_OUTPUT_PIPELINE)
+    (project.root / "data" / "test" / "tree").mkdir(parents=True)
+    _write_tracked_file("user input", "data/test/tree/saved.txt")
+
+
 @pytest.mark.parametrize(
     "row",
     [
@@ -1195,14 +1279,204 @@ def _build_prep_and_work(project: _Project) -> None:
                 keys=("stages",),
                 absent_keys=("tracked_files",),
                 stage_names=("prep/shout", "work/exclaim"),
-                # --all discovery logs each pipeline it loads, in path order, with the stages
-                # the pipeline holds (work holds prep/shout, which it reads)
-                stderr=(
-                    "  prep: {root}/prep/pipeline.py (1 stages)",
-                    "  work: {root}/work/pipeline.py (2 stages)",
-                ),
+                stderr=_BOTH_LOADED,
             ),
             id="all-stages-only",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--all", "--json"),
+                runs=_installed,
+                build=_build_prep_and_work,
+                exit_code=0,
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=("prep/shout", "work/exclaim"),
+                stderr=_BOTH_LOADED,
+            ),
+            id="all",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--json"),
+                runs=_in_process,
+                build=_build_stale_stage,
+                exit_code=0,
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=("test/process",),
+                stderr=_ONLY_ROOT_LOADED,
+            ),
+            id="one-pipeline",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "test/stage_a", "--json"),
+                runs=_in_process,
+                build=_build_two_stages,
+                exit_code=0,
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=("test/stage_a",),
+                stderr=_ONLY_ROOT_LOADED,
+            ),
+            id="named-stage",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--explain", "--json"),
+                runs=_in_process,
+                build=_build_stale_stage,
+                exit_code=0,
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=("test/process",),
+                stderr=_ONLY_ROOT_LOADED,
+            ),
+            id="explain",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--all", "--explain", "--json"),
+                runs=_installed,
+                build=_build_prep_and_work,
+                exit_code=0,
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=("prep/shout", "work/exclaim"),
+                stderr=_BOTH_LOADED,
+            ),
+            id="all-explain",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--tracked-only", "--json"),
+                runs=_in_process,
+                build=_build_tracked_file,
+                exit_code=0,
+                keys=("tracked_files",),
+                absent_keys=("stages", "remote", "imports"),
+                stage_names=(),
+                stderr=_NO_STDERR,
+            ),
+            id="tracked-only",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--remote", "--json"),
+                runs=_in_process,
+                build=_build_stale_stage,
+                exit_code=0,
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=("test/process",),
+                # --remote, unlike --remote-only, notes a missing remote and goes on
+                stderr=_Stderr((_ROOT_LOADED, "No remotes configured")),
+            ),
+            id="remote-without-remote",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--check-imports", "--json"),
+                runs=_in_process,
+                build=_build_import,
+                exit_code=0,
+                keys=("stages", "tracked_files", "imports"),
+                absent_keys=("remote",),
+                stage_names=(),
+                stderr=_NO_STDERR,
+            ),
+            id="check-imports",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("--quiet", "status", "--json"),
+                runs=_in_process,
+                build=_build_stale_stage,
+                # --quiet alone exits 1 on a stale stage; with --json the document reports it
+                exit_code=0,
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=("test/process",),
+                # --quiet logs warnings only, so discovery's line is left out too
+                stderr=_NO_STDERR,
+            ),
+            id="quiet",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("--verbose", "status", "--all", "--json"),
+                runs=_installed,
+                build=_build_prep_and_work,
+                exit_code=0,
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=("prep/shout", "work/exclaim"),
+                # --verbose adds DEBUG lines from many modules; the combined pipeline holds
+                # prep/shout once, though both pipelines hold it
+                stderr=_Stderr(
+                    (_PREP_LOADED, _WORK_LOADED, "Discovered 2 pipelines with 2 total stages"),
+                    among_others=True,
+                ),
+            ),
+            id="verbose-all",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--all", "--json"),
+                runs=_installed,
+                build=_build_prep_and_broken_work,
+                # the document covers the pipelines that loaded; the skipped one fails the run
+                exit_code=1,
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=("prep/shout",),
+                stderr=_Stderr(
+                    (
+                        _PREP_LOADED,
+                        "--all: failed to load pipeline from {root}/work/pipeline.py, skipping "
+                        + "(work is broken)",
+                    )
+                ),
+            ),
+            id="all-one-pipeline-fails",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--json"),
+                runs=_in_process,
+                build=_build_tracked_file,
+                exit_code=0,
+                # with no pipeline found, the document still holds stages, empty
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=(),
+                stderr=_NO_STDERR,
+            ),
+            id="no-pipeline-tracked-file",
+        ),
+        pytest.param(
+            _JsonStatusRow(
+                argv=("status", "--json"),
+                runs=_in_process,
+                build=_build_saved_input_in_output,
+                exit_code=0,
+                keys=("stages", "tracked_files"),
+                absent_keys=("remote", "imports"),
+                stage_names=("test/tree",),
+                # status warns of a tracked file inside a declared output, run or not
+                stderr=_Stderr(
+                    (
+                        _ROOT_LOADED,
+                        "Warning: tracked path 'data/test/tree/saved.txt' (sidecar "
+                        + "'data/test/tree/saved.txt.pvt') is inside output 'data/test/tree' of "
+                        + "stage 'test/tree'. Move the tracked path and its sidecar outside every "
+                        + "stage output (for example under data/raw/); until then Pivot refuses "
+                        + "to replace that output.",
+                    )
+                ),
+            ),
+            id="saved-input-warning",
         ),
     ],
 )
@@ -1215,7 +1489,7 @@ def test_status_json_writes_one_document_to_stdout(
     """With --json, stdout is exactly one JSON document, and every note goes to stderr.
 
     The whole of stdout is parsed as one document, so a line written before or after it fails
-    the row, and stderr must hold exactly the row's lines.
+    the row, and stderr must hold the row's lines: exactly those, or in order among others.
     """
     with row.runs(runner, tmp_path, mocker) as project:
         row.build(project)
@@ -1227,8 +1501,40 @@ def test_status_json_writes_one_document_to_stdout(
     assert [key for key in row.absent_keys if key in document] == [], ran.stdout
     names = sorted(stage["name"] for stage in document.get("stages", []))
     assert names == sorted(row.stage_names), ran.stdout
-    expected_stderr = [line.format(root=project.root) for line in row.stderr]
-    assert ran.stderr.splitlines() == expected_stderr, ran.stderr
+    held, expected = row.stderr.compared(ran.stderr, project.root)
+    assert held == expected, ran.stderr
+
+
+def test_status_json_failure_writes_nothing_to_stdout(tmp_path: pathlib.Path) -> None:
+    """A --json form that fails writes nothing to stdout; its error goes to stderr alone."""
+    root, home = helpers.git_project(tmp_path)
+
+    proc = helpers.run_pivot(root, home, "status", "--remote-only", "--json")
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert proc.stdout == "", "a failed run writes nothing to stdout"
+    assert proc.stderr == (
+        "Error: No remotes configured. Use `pivot config set remotes.<name> <url>`.\n"
+    ), proc.stderr
+
+
+def test_status_json_keeps_a_pipeline_modules_own_print_on_stdout(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """Pivot does not redirect a pipeline module's own stdout, and adds nothing of its own: the
+    line the module prints when discovery imports it, then the one JSON document."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(
+            helpers.one_stage_pipeline_code("test", "made") + f"print({_MODULE_PRINT!r})\n"
+        )
+
+        result = runner.invoke(cli.cli, ["status", "--json"])
+
+    assert result.exit_code == 0, result.output
+    printed, _, document = result.stdout.partition("\n")
+    assert printed == _MODULE_PRINT, result.stdout
+    names = [stage["name"] for stage in json.loads(document)["stages"]]
+    assert names == ["test/made"], result.stdout
 
 
 # =============================================================================
