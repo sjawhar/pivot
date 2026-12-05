@@ -30,13 +30,9 @@ from tests import helpers, xxh64_forge
 from tests.cli import gc_project
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     import click.testing
-
-# Looked up by name, so this module imports and type-checks whether or not storage/gc.py
-# defines it: the walk of one tree that counts its members' links to cache objects.
-_WALK_TREE = "_walk_tree"
 
 # Two directory outputs that share one file, so two trees hold one object as a member
 _FIRST = {"shared.txt": "in both trees", "one.txt": "in the first tree only"}
@@ -419,17 +415,17 @@ def test_pg15_a_link_made_between_an_objects_stat_and_the_tree_pass_keeps_the_ob
     cache_object = _helper_object(workspace, entry["hash"])
     tree_dir = _helper_tree(workspace, tree)
     total = _helper_inode_bytes(workspace)
-    walk = getattr(gc, _WALK_TREE)
+    walk = gc._walk_tree
     linked = list[pathlib.Path]()
 
-    def link_then_walk(*args: object, **kwargs: object) -> object:
+    def link_then_walk(prefix_fd: int, name: str) -> Generator[os.stat_result]:
         if not linked:
             with helpers.writable_directory(tree_dir):
                 os.link(cache_object, tree_dir / "late.txt")
             linked.append(tree_dir / "late.txt")
-        return walk(*args, **kwargs)
+        return walk(prefix_fd, name)
 
-    monkeypatch.setattr(gc, _WALK_TREE, link_then_walk)
+    monkeypatch.setattr(gc, "_walk_tree", link_then_walk)
 
     first = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
 
