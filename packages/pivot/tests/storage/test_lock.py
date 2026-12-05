@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
-from pivot import exceptions
+from pivot import exceptions, project
+from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock
 from pivot.types import (
     ArtifactIdentity,
@@ -1413,3 +1414,75 @@ def test_parse_committed_refuses_a_malformed_older_inline_listing() -> None:
     )
 
     assert parsed is None
+
+
+# =============================================================================
+# A lock write while `core.state_dir` moves the state
+# =============================================================================
+
+
+def _helper_plan_lock_data(hashed: listing.HashedDirectory) -> LockData:
+    """`p/plan`'s lock, recording directory ``hashed`` as its output."""
+    identity = _id("p/plan")
+    return LockData(
+        code_manifest={"self:plan": "h"},
+        params={},
+        dep_hashes={},
+        output_hashes={identity: hashed["record"]},
+        output_paths={identity: "data/p/plan"},
+    )
+
+
+def test_a_lock_write_takes_a_listing_it_did_not_hash_from_beside_the_current_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A run-cache restore writes a stage's lock for a directory the run did not list, so the
+    write takes that directory's listing from a committed file or the cache. While
+    `core.state_dir` moves the state from `.pivot` to `.state`, the stage's current lock can be
+    its `.pivot` one, with its listing beside it, while `.state/stages` keeps an older lock and
+    the listing of another directory. The write takes the listing beside the current lock,
+    writes it in the configured stages directory, beside the lock it writes there, and warns
+    nothing, though the cache holds no copy of that listing."""
+    root = tmp_path.resolve()
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    (root / ".pivot").mkdir()
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .state\n")
+    current = _hashed_directory(
+        [
+            DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
+            DirManifestEntry(relpath="c.yaml", hash="3333333333333333", size=9, isexec=False),
+        ]
+    )
+    older = _hashed_directory(
+        [
+            DirManifestEntry(relpath="a.yaml", hash="1111111111111111", size=10, isexec=False),
+            DirManifestEntry(relpath="b.yaml", hash="2222222222222222", size=9, isexec=False),
+            DirManifestEntry(relpath="c.yaml", hash="3333333333333333", size=9, isexec=False),
+        ]
+    )
+    configured = root / ".state" / "stages"
+    lock.StageLock("p/plan", root / ".pivot" / "stages").write(
+        _helper_plan_lock_data(current), hashed_dirs={current["record"]["hash"]: current}
+    )
+    lock.StageLock("p/plan", configured).write(
+        _helper_plan_lock_data(older), hashed_dirs={older["record"]["hash"]: older}
+    )
+
+    token = state_dir_mod.begin_invocation(report=False)
+    try:
+        # The run under way wrote `p/plan`'s lock in `.pivot`: that lock is current
+        lock.record_lock_written("p/plan", root / ".pivot")
+        lock.StageLock("p/plan", configured).write(
+            _helper_plan_lock_data(current),
+            hashed_dirs={},
+            cache_dir=root / ".state" / "cache" / "files",
+        )
+    finally:
+        state_dir_mod.end_invocation(token)
+
+    assert {
+        "listing": (configured / "p" / "plan=.listing").read_bytes(),
+        "warnings": [
+            record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
+        ],
+    } == {"listing": current["data"], "warnings": []}

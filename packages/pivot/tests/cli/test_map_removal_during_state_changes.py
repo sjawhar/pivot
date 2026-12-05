@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -860,4 +861,142 @@ def test_a_changed_output_file_is_restored_from_the_listing_beside_the_current_l
         "status": dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
         "a.yaml": committed,
         "stale_listing": False,
+    }, output
+
+
+def _status_rows(root: pathlib.Path, status: subprocess.CompletedProcess[str]) -> object:
+    """The rows of a `pivot status --stages-only --json`, as `_run_then_status` gives them: each
+    stage's status when it exits 0, else the last line of its error output, the project's path
+    replaced."""
+    if status.returncode != 0:
+        return status.stderr.rstrip("\n").rpartition("\n")[2].replace(str(root), "<project>")
+    return {row["name"]: row["status"] for row in json.loads(status.stdout)["stages"]}
+
+
+def test_right_after_a_move_every_reader_takes_the_listing_beside_the_only_lock(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Right after `core.state_dir` moves the state from `.pivot` to `.state`, before any run,
+    `p/plan`'s only lock is in `.pivot/stages`, with its listing committed beside it. With no
+    copy of that listing in the cache, `pivot status`, a run and the `pivot status` after it
+    read the listing beside that lock: every stage is cached, the run expands `p/pack` into a, b
+    and c and removes nothing, and no command warns that a committed listing does not hash to
+    its lock's record."""
+    root, home = map_removal_project.project(tmp_path, map_removal_project.ONE_FILE_MAPPED)
+    map_removal_project.move_state_dir(root, home)
+    map_removal_project.drop_cached_listing(root)
+
+    before = helpers.run_pivot(root, home, "status", "--stages-only", "--json")
+    outcome, output = _run_then_status(root, home)
+
+    outputs = before.stdout + before.stderr + output
+    stages = ["p/plan", "p/pack@a", "p/pack@b", "p/pack@c"]
+    assert {
+        "status_before": _status_rows(root, before),
+        **outcome,
+        "stale_listing": map_removal_project.STALE_LISTING in outputs,
+    } == {
+        "status_before": dict.fromkeys(stages, "cached"),
+        "exit": 0,
+        "templates": ["p/pack"],
+        "expansions": {"p/pack": (["p/pack@a", "p/pack@b", "p/pack@c"], [])},
+        "completed": dict.fromkeys(stages, "cached"),
+        "status_exit": 0,
+        "status": dict.fromkeys(stages, "cached"),
+        "stale_listing": False,
+    }, outputs
+
+
+def _keep_the_cache(root: pathlib.Path) -> None:
+    """Leave the cache's copy of `p/plan`'s current listing where it is."""
+
+
+def _empty(root: pathlib.Path) -> bytes:
+    """An empty file."""
+    return b""
+
+
+def _not_a_listing(root: pathlib.Path) -> bytes:
+    """Bytes that are no listing."""
+    return b"not a listing\n"
+
+
+def _the_older_listing(root: pathlib.Path) -> bytes:
+    """The bytes of `p/plan`'s older listing, over keys a, b and c, that `.state/stages` keeps
+    beside the older lock: a valid listing of another directory."""
+    return (root / ".state" / "stages" / "p" / "plan=.listing").read_bytes()
+
+
+_NAMED_STALE = re.compile(rf"([^\s\"']+): {re.escape(map_removal_project.STALE_LISTING)}")
+"""A committed listing a command names as one whose bytes do not hash to its lock's record."""
+
+
+def _named_stale(root: pathlib.Path, output: str) -> list[str]:
+    """Each listing ``output`` names as one whose bytes do not hash to its lock's record
+    (`map_removal_project.STALE_LISTING`), relative to the project, once each, sorted."""
+    return sorted(set(_NAMED_STALE.findall(output.replace(f"{root.resolve()}/", ""))))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(_empty, id="empty"),
+        pytest.param(_not_a_listing, id="not-a-listing"),
+        pytest.param(_the_older_listing, id="another-listing"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("prepare", "expected"),
+    [
+        pytest.param(
+            _keep_the_cache,
+            {
+                "exit": 0,
+                "templates": ["p/pack"],
+                "expansions": {"p/pack": (["p/pack@a", "p/pack@c"], list[str]())},
+                "completed": dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+                "status_exit": 0,
+                "status": dict.fromkeys(["p/plan", "p/pack@a", "p/pack@c"], "cached"),
+            },
+            id="listing-in-the-cache",
+        ),
+        pytest.param(
+            map_removal_project.drop_cached_listing,
+            {
+                "exit": 1,
+                "templates": list[str](),
+                "expansions": dict[str, object](),
+                "completed": {"p/plan": "cached", "p/pack": "failed"},
+                "status_exit": 0,
+                "status": {"p/plan": "cached", "p/pack": "not_expanded"},
+            },
+            id="no-cache-copy",
+        ),
+    ],
+)
+def test_every_reader_names_the_damaged_listing_beside_the_current_lock_never_the_other(
+    tmp_path: pathlib.Path,
+    damage: Callable[[pathlib.Path], bytes],
+    prepare: Callable[[pathlib.Path], object],
+    expected: dict[str, object],
+) -> None:
+    """After a run that fell back to `.pivot` while `.state` could not be written
+    (`map_removal_project.fallen_back_project`), `p/plan`'s current lock is its `.pivot` one,
+    over keys a and c, and `.state/stages` keeps the older lock and listing over a, b and c.
+    When the listing committed beside that current lock is damaged (an empty file, bytes that
+    are no listing, or another directory's valid listing), a run and the `pivot status` after
+    it take that file, refuse it, and name it, never the listing beside the other lock. With
+    the cache's copy of the listing they use that copy: `p/pack` expands into a and c and every
+    stage is cached. Without it the run fails `p/pack`, which it does not expand, for a reason
+    that names the file, and `pivot status` shows `p/pack` not expanded."""
+    root, home = map_removal_project.fallen_back_project(tmp_path)
+    prepare(root)
+    (root / ".pivot" / "stages" / "p" / "plan=.listing").write_bytes(damage(root))
+
+    outcome, output = _run_then_status(root, home)
+
+    assert {**outcome, "named": _named_stale(root, output)} == {
+        **expected,
+        "named": [".pivot/stages/p/plan=.listing"],
     }, output
