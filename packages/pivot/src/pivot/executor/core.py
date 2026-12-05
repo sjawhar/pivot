@@ -808,24 +808,48 @@ def _set_module_contents(
 def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
     """``_JobPickler``'s reduce of ``file``: cloudpickle's, from its ``Pickler.dispatch_table``,
     but for a mode holding ``+``, which raises ``TypeError`` (``_refuse_file_open_for_update``),
-    since writes to the copy would be lost without an error. cloudpickle sends an open text file
-    as an ``io.StringIO`` of its text sought to the file's ``tell()``, an opaque number that is no
-    character index where the text is not ASCII or its lines end in CRLF, so the copy is sought
-    here to the character the sender had read to. A file held in what this pickler sends by value
-    (a function's global, a class attribute, a module's dictionary) reaches this table, never
-    ``_forking_reducer_override``, whose ``PicklingError`` naming what it sent then holds that
-    ``TypeError`` in its message, and as its cause where it is raised. The override refuses a file
-    that ``ForkingPickler`` meets itself before it pickles it, so that ``TypeError`` comes
-    alone."""
+    since writes to the copy would be lost without an error. A file held in what this pickler
+    sends by value (a function's global, a class attribute, a module's dictionary) reaches this
+    table, never ``_forking_reducer_override``, whose ``PicklingError`` naming what it sent then
+    holds that ``TypeError`` in its message, and as its cause where it is raised. The override
+    refuses a file that ``ForkingPickler`` meets itself before it pickles it, so that
+    ``TypeError`` comes alone.
+
+    The copy, an ``io.StringIO``, is the file's whole decoded text at the character the sender had
+    read to. cloudpickle seeks it to the file's ``tell()``, an opaque number (for example with
+    non-ASCII text, a byte-order mark, a multibyte or stateful encoding, or translated line ends)
+    that can be too large to seek a ``StringIO`` to, so cloudpickle copies the file here from its
+    start, where ``tell()`` is 0, the copy is sought again, and the file goes back to where it was
+    whatever raises. A closed file, a standard stream, a file not readable or not seekable (a pipe,
+    a tty, a file open for writing only) and one ``next()`` is iterating, whose ``tell()`` raises,
+    go to cloudpickle as they are: it refuses them, but sends ``sys.stdout`` and ``sys.stderr`` by
+    reference."""
     _refuse_file_open_for_update(file)
-    reduced = Pickler.dispatch_table[io.TextIOWrapper](file)
+    cloudpickle_reduce = Pickler.dispatch_table[io.TextIOWrapper]
+    if (
+        file.closed
+        or file in (sys.stdin, sys.stdout, sys.stderr)
+        or not file.readable()
+        or not file.seekable()
+    ):
+        return cloudpickle_reduce(file)
+    try:
+        cookie = file.tell()
+    except OSError:
+        # ``next()`` disables ``tell()`` while it iterates the file, which cloudpickle then
+        # refuses as a file it cannot read.
+        return cloudpickle_reduce(file)
+    try:
+        file.seek(0)
+        reduced = cloudpickle_reduce(file)
+        file.seek(cookie)
+        rest = file.read()
+    finally:
+        file.seek(cookie)
     match reduced:
         case (_, (io.StringIO() as copy,)):
-            # cloudpickle read the whole text and sought the file back to ``cookie``.
-            cookie = file.tell()
-            rest = file.read()
-            file.seek(cookie)
-            copy.seek(len(copy.getvalue()) - len(rest))
+            # Not before the copy's start where the file changed between the two reads.
+            copy.seek(max(0, len(copy.getvalue()) - len(rest)))
         case _:
             pass
     return reduced

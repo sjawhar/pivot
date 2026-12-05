@@ -1869,24 +1869,28 @@ def test_a_stage_pool_refuses_a_text_file_open_for_update_that_a_copy_holds_as_a
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "encoding"),
     [
-        pytest.param("first\nsecond\n", id="ascii"),
-        pytest.param("é\nsecond\n", id="non-ascii"),
-        pytest.param("first\r\nsecond\r\n", id="crlf"),
+        pytest.param("first\nsecond\n", "utf-8", id="ascii"),
+        pytest.param("é\nsecond\n", "utf-8", id="non-ascii"),
+        pytest.param("first\r\nsecond\r\n", "utf-8", id="crlf"),
+        pytest.param("first\rsecond\r", "utf-8", id="cr"),
+        pytest.param("first\nsecond\n", "utf-16", id="utf-16"),
+        pytest.param("あ\nsecond\n", "iso2022_jp", id="iso2022-jp"),
     ],
 )
 def test_a_stage_pool_sends_a_text_file_open_for_reading_as_a_copy_where_it_was_read_to(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, text: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, text: str, encoding: str
 ) -> None:
     """A text file open for reading only arrives as an ``io.StringIO`` of its decoded text at the
-    character the sender had read to, which the file's ``tell()`` does not give where the text is
-    not ASCII or its lines end in CRLF, and the sender's file stays where it was."""
+    character the sender had read to, which the file's ``tell()``, an opaque number, does not give
+    where the text is not ASCII, its lines end in CRLF or CR, or its encoding is multibyte or
+    stateful, and the sender's file stays where it was."""
     path = tmp_path / "data.txt"
-    path.write_text(text, encoding="utf-8", newline="")
+    path.write_text(text, encoding=encoding, newline="")
     _helper_install_override(monkeypatch)
 
-    with open(path, encoding="utf-8") as file:
+    with open(path, encoding=encoding) as file:
         file.readline()
         loaded = pickle.loads(reduction.ForkingPickler.dumps(file))
         sender_next = file.readline()
@@ -1896,17 +1900,108 @@ def test_a_stage_pool_sends_a_text_file_open_for_reading_as_a_copy_where_it_was_
     assert loaded.readline() == "second\n", "the copy should be where the sender had read to"
 
 
-def test_a_stage_pool_leaves_a_text_file_without_a_mode_to_cloudpickle(
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_stage_pool_leaves_a_text_file_where_it_was_when_its_rest_does_not_decode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """A text file with no ``mode``, here one over an in-memory buffer: the override leaves it to
-    cloudpickle, whose own refusal, of a file that maps to none on disk, comes inside the
-    override's ``PicklingError``, not as an ``AttributeError``."""
+    """A text file whose bytes past where the sender had read to do not decode cannot be copied:
+    sending it fails with a ``PicklingError`` caused by the ``UnicodeDecodeError``, and the
+    sender's file stays where it was. The file reads in chunks of 8192 bytes, so the sender's
+    first line decodes alone."""
+    path = tmp_path / "data.txt"
+    path.write_bytes(b"first\n" + b"x" * 65536 + b"\xff\n")
     _helper_install_override(monkeypatch)
-    wrapper = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
 
-    with pytest.raises(pickle.PicklingError, match="do not map to an actual file") as raised:
-        reduction.ForkingPickler.dumps(wrapper)
+    with open(path, encoding="utf-8") as file:
+        file.readline()
+        cookie = file.tell()
+        with pytest.raises(pickle.PicklingError) as raised:
+            reduction.ForkingPickler.dumps(file)
+        sender_at = file.tell()
+
+    assert isinstance(raised.value.__cause__, UnicodeDecodeError), (
+        "the decode error should cause it"
+    )
+    assert sender_at == cookie, "the sender's file should stay where it was"
+
+
+def _helper_standard_input(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """This test module's file, opened for reading as ``sys.stdin`` until ``stack`` closes it."""
+    file = _open_this_file(stack)
+    stack.enter_context(pytest.MonkeyPatch.context()).setattr(sys, "stdin", file)
+    return file
+
+
+def _helper_closed_file(_: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """This test module's file, opened for reading and closed."""
+    with open(__file__, encoding="utf-8") as file:
+        return file
+
+
+def _helper_terminal(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """A new pseudo-terminal, open for reading until ``stack`` closes it."""
+    controller, terminal = os.openpty()
+    stack.callback(os.close, controller)
+    return stack.enter_context(open(terminal, encoding="utf-8"))
+
+
+def _helper_write_only(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """The null device, open for writing only until ``stack`` closes it."""
+    return stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+
+
+def _helper_pipe(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """The reading end of a new pipe, open until ``stack`` closes it."""
+    reader, writer = os.pipe()
+    stack.callback(os.close, writer)
+    return stack.enter_context(open(reader, encoding="utf-8"))
+
+
+def _helper_iterated_file(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """This test module's file, opened for reading until ``stack`` closes it, with ``next()``
+    partway through it, which disables its ``tell()``."""
+    file = _open_this_file(stack)
+    next(file)
+    return file
+
+
+# One text file for each of cloudpickle 3.1's refusals of a file (`_file_reduce`): its name, a
+# function that makes it (a file it opens closes with the test's `ExitStack`), and a part of
+# cloudpickle's message.
+_FILES_CLOUDPICKLE_REFUSES: list[
+    tuple[str, Callable[[contextlib.ExitStack[bool | None]], io.TextIOWrapper], str]
+] = [
+    (
+        "in-memory",
+        lambda _: io.TextIOWrapper(io.BytesIO(), encoding="utf-8"),
+        "do not map to an actual file",
+    ),
+    ("standard-input", _helper_standard_input, "standard input"),
+    ("closed", _helper_closed_file, "closed files"),
+    ("terminal", _helper_terminal, "tty objects"),
+    ("write-only", _helper_write_only, "not opened for reading"),
+    ("pipe", _helper_pipe, "cannot be read"),
+    ("iterated", _helper_iterated_file, "cannot be read"),
+]
+
+
+@pytest.mark.parametrize(
+    ("make", "refusal"),
+    [pytest.param(make, refusal, id=name) for name, make, refusal in _FILES_CLOUDPICKLE_REFUSES],
+)
+def test_a_stage_pool_leaves_each_text_file_cloudpickle_refuses_to_it(
+    monkeypatch: pytest.MonkeyPatch,
+    make: Callable[[contextlib.ExitStack[bool | None]], io.TextIOWrapper],
+    refusal: str,
+) -> None:
+    """Each text file cloudpickle refuses meets its refusal, which comes inside the override's
+    ``PicklingError``, not as an error of Pivot's own reads, nor as an ``AttributeError`` where the
+    file has no ``mode`` (over an in-memory buffer)."""
+    _helper_install_override(monkeypatch)
+
+    with contextlib.ExitStack() as stack:
+        file = make(stack)
+        with pytest.raises(pickle.PicklingError, match=refusal) as raised:
+            reduction.ForkingPickler.dumps(file)
 
     assert isinstance(raised.value.__cause__, pickle.PicklingError), "cloudpickle's should cause it"
 
