@@ -137,6 +137,26 @@ def test_head_within_threshold_of_base_medians_passes(
     assert _helper_compare(tmp_path, base, head) == 0
 
 
+def test_head_exactly_at_its_limit_is_not_a_regression(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The rule is strictly above the limit: 1.25 is exactly 1.0 * (1 + 25 / 100) as a float.
+    base = _helper_rows([1.0] * 6, [2.0] * 6)
+    head = _helper_rows([1.25] * 6, [2.0] * 6)
+    limits = {_SCENARIO: {"wall_pct": 25, "cpu_pct": 25}}
+
+    exit_code = _helper_compare(tmp_path, base, head, limits=limits)
+
+    out = capsys.readouterr().out
+    assert exit_code == 0, f"a head exactly at its limit is not above it:\n{out}"
+    assert "REGRESSION" not in out, out
+    wall_line = (
+        f"ok {_SCENARIO} wall_s: base 1.000 head 1.250 "
+        + "(+25.0%, limit +25%; 95% CI +25.0% to +25.0%)"
+    )
+    assert wall_line in [" ".join(line.split()) for line in out.splitlines()], out
+
+
 def test_median_over_limit_inside_the_noise_is_not_a_regression(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
