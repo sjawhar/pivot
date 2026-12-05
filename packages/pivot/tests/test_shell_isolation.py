@@ -232,37 +232,46 @@ def test_git_reads_maintenance_off_over_the_shells_git_config_parameters(
 _DOCKER = ("DOCKER_CONFIG", "/home/developer/.docker")
 _UV_CACHE = ("UV_CACHE_DIR", "/home/developer/.cache/uv")
 _UV_PYTHON = ("UV_PYTHON_INSTALL_DIR", "/home/developer/.local/share/uv/python")
+_ALL = [_DOCKER, _UV_CACHE, _UV_PYTHON]
+_DEVELOPER = {"HOME": "/home/developer"}
 
 
 @pytest.mark.parametrize(
-    ("shell", "shell_home", "expected"),
+    ("shell", "database_home", "expected"),
     [
-        pytest.param({}, "/home/developer", [_DOCKER, _UV_CACHE, _UV_PYTHON], id="none-set"),
+        pytest.param(_DEVELOPER, None, _ALL, id="none-set"),
         pytest.param(
-            {"DOCKER_CONFIG": "/d"}, "/home/developer", [_UV_CACHE, _UV_PYTHON], id="docker-set"
+            {**_DEVELOPER, "DOCKER_CONFIG": "/d"}, None, [_UV_CACHE, _UV_PYTHON], id="docker-set"
         ),
         pytest.param(
-            {"UV_CACHE_DIR": "/c"}, "/home/developer", [_DOCKER, _UV_PYTHON], id="uv-cache-set"
+            {**_DEVELOPER, "UV_CACHE_DIR": "/c"}, None, [_DOCKER, _UV_PYTHON], id="uv-cache-set"
         ),
         pytest.param(
-            {"XDG_CACHE_HOME": "/x"}, "/home/developer", [_DOCKER, _UV_PYTHON], id="xdg-cache-set"
+            {**_DEVELOPER, "XDG_CACHE_HOME": "/x"}, None, [_DOCKER, _UV_PYTHON], id="xdg-cache-set"
         ),
         pytest.param(
-            {"UV_PYTHON_INSTALL_DIR": "/p"},
-            "/home/developer",
+            {**_DEVELOPER, "UV_PYTHON_INSTALL_DIR": "/p"},
+            None,
             [_DOCKER, _UV_CACHE],
             id="uv-python-set",
         ),
         pytest.param(
-            {"XDG_DATA_HOME": "/x"}, "/home/developer", [_DOCKER, _UV_CACHE], id="xdg-data-set"
+            {**_DEVELOPER, "XDG_DATA_HOME": "/x"}, None, [_DOCKER, _UV_CACHE], id="xdg-data-set"
         ),
-        pytest.param({}, "~", [], id="no-home-to-point-at"),
+        pytest.param(_DEVELOPER, "/elsewhere", _ALL, id="home-wins-over-the-database"),
+        pytest.param({**_DEVELOPER, "DOCKER_CONFIG": ""}, None, _ALL, id="docker-empty"),
+        pytest.param({**_DEVELOPER, "XDG_CACHE_HOME": ""}, None, _ALL, id="xdg-cache-empty"),
+        pytest.param({**_DEVELOPER, "XDG_DATA_HOME": "rel"}, None, _ALL, id="xdg-data-relative"),
+        pytest.param({}, "/home/developer", _ALL, id="home-unset-takes-the-database"),
+        pytest.param({"HOME": ""}, "/home/developer", _ALL, id="home-empty-takes-the-database"),
+        pytest.param({"HOME": ""}, None, [], id="no-home-at-all"),
+        pytest.param({"HOME": "relative/home"}, None, [], id="relative-home"),
     ],
 )
 def test_pointed_back_names_what_the_shell_leaves_to_its_home(
-    shell: dict[str, str], shell_home: str, expected: list[tuple[str, str]]
+    shell: dict[str, str], database_home: str | None, expected: list[tuple[str, str]]
 ) -> None:
-    assert shell_isolation.pointed_back(shell, shell_home) == dict(expected)
+    assert shell_isolation.pointed_back(shell, database_home) == dict(expected)
 
 
 # =============================================================================
@@ -321,8 +330,8 @@ def test_a_pivot_command_in_the_test_process_reads_no_shell_setting(
     ``HOME`` of the suite's, not the shell's, and the test's ``HOME`` outlasts the undo.
 
     With ``SHELL_ISOLATION_REPORT`` set (the outer test below sets it) it first writes what it
-    saw there as JSON, with the rootdir pytest chose and the paths the session points back at the
-    shell's home (``DOCKER_CONFIG``, ``UV_CACHE_DIR``, ``UV_PYTHON_INSTALL_DIR``).
+    saw there as JSON, with the rootdir pytest chose and the value of each ``POINTED_BACK``
+    variable.
     """
     result = runner.invoke(cli.cli, ["checkout"])
     monkeypatch.undo()
@@ -354,9 +363,10 @@ def test_a_pivot_command_in_the_test_process_reads_no_shell_setting(
                 {
                     **observed,
                     "rootdir": str(request.config.rootpath),
-                    "docker_config": os.environ.get("DOCKER_CONFIG"),
-                    "uv_cache_dir": os.environ.get("UV_CACHE_DIR"),
-                    "uv_python_install_dir": os.environ.get("UV_PYTHON_INSTALL_DIR"),
+                    "pointed_back": {
+                        variable: os.environ.get(variable)
+                        for variable, _, _ in shell_isolation.POINTED_BACK
+                    },
                 }
             )
         )
@@ -403,16 +413,12 @@ def test_a_suite_started_from_a_configured_shell_reads_and_writes_none_of_its_se
     # The shell's PYTEST_ADDOPTS (a -k above that selects nothing) would join the child's command
     # line and leave it no test to run; the child gets none, so it runs the one test named below.
     env.pop("PYTEST_ADDOPTS", None)
-    # A shell without DOCKER_CONFIG and uv's directories, whatever this process holds: the child's
-    # isolate_session_home then points each at this shell's home.
-    for variable in (
-        "DOCKER_CONFIG",
-        "UV_CACHE_DIR",
-        "XDG_CACHE_HOME",
-        "UV_PYTHON_INSTALL_DIR",
-        "XDG_DATA_HOME",
-    ):
+    # A shell without the POINTED_BACK variables or their XDG_* variables, whatever this process
+    # holds: the child's isolate_session_home then points each at this shell's home.
+    for variable, moved_by, _ in shell_isolation.POINTED_BACK:
         env.pop(variable, None)
+        if moved_by is not None:
+            env.pop(moved_by, None)
     env.setdefault("PIVOT_TEST_UV", "/pivot-test-shell/bin/uv")
     env.update(
         PIVOT_CACHE_DIR=str(cache),
@@ -454,9 +460,7 @@ def test_a_suite_started_from_a_configured_shell_reads_and_writes_none_of_its_se
     assert json.loads(report.read_text()) == {
         **_isolated_observation(env),
         "rootdir": str(rootdir),
-        "docker_config": str(home / ".docker"),
-        "uv_cache_dir": str(home / ".cache" / "uv"),
-        "uv_python_install_dir": str(home / ".local" / "share" / "uv" / "python"),
+        "pointed_back": shell_isolation.pointed_back({"HOME": str(home)}, None),
     }
     assert sorted(cache.iterdir()) == [], "Should write nothing into the shell's cache"
     assert sorted(global_config.parent.iterdir()) == [global_config]

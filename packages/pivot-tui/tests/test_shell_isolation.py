@@ -57,8 +57,7 @@ def test_a_pivot_command_in_the_test_process_reads_no_shell_setting(
     and the test's ``HOME`` outlasts the undo.
 
     With ``SHELL_ISOLATION_REPORT`` set (pivot's outer test sets it) it first writes what it saw
-    there as JSON, with the rootdir pytest chose and the paths the session points back at the
-    shell's home (``DOCKER_CONFIG``, ``UV_CACHE_DIR``, ``UV_PYTHON_INSTALL_DIR``).
+    there as JSON, with the rootdir pytest chose and the value of each ``POINTED_BACK`` variable.
     """
     result = runner.invoke(cli.cli, ["checkout"])
     monkeypatch.undo()
@@ -90,9 +89,10 @@ def test_a_pivot_command_in_the_test_process_reads_no_shell_setting(
                 {
                     **observed,
                     "rootdir": str(request.config.rootpath),
-                    "docker_config": os.environ.get("DOCKER_CONFIG"),
-                    "uv_cache_dir": os.environ.get("UV_CACHE_DIR"),
-                    "uv_python_install_dir": os.environ.get("UV_PYTHON_INSTALL_DIR"),
+                    "pointed_back": {
+                        variable: os.environ.get(variable)
+                        for variable, _, _ in _shell_isolation.POINTED_BACK
+                    },
                 }
             )
         )

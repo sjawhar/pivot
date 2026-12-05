@@ -17,6 +17,7 @@ from __future__ import annotations
 import itertools
 import os
 import pathlib
+import pwd
 from typing import TYPE_CHECKING
 
 import pytest
@@ -106,25 +107,39 @@ def _new_home(tmp_path_factory: pytest.TempPathFactory) -> str:
 # moves it off ~, the path under the shell's home the program reads by default) row: docker's
 # config, so fake_gcs_server's docker keeps the developer's context and credential helpers, and
 # uv's cache and Python installs, so a test that runs uv reuses what the developer has downloaded.
-_POINTED_BACK = (
+POINTED_BACK = (
     ("DOCKER_CONFIG", None, ".docker"),
     ("UV_CACHE_DIR", "XDG_CACHE_HOME", ".cache/uv"),
     ("UV_PYTHON_INSTALL_DIR", "XDG_DATA_HOME", ".local/share/uv/python"),
 )
 
 
-def pointed_back(environ: Mapping[str, str], shell_home: str) -> dict[str, str]:
-    """The variables of ``_POINTED_BACK`` to set, each to its path under ``shell_home``: those
-    that ``environ`` sets neither directly nor through their ``XDG_*`` variable. A ``shell_home``
-    that is not an absolute path (``os.path.expanduser("~")`` with no ``HOME`` and no user
-    database entry) gives none."""
-    if not pathlib.Path(shell_home).is_absolute():
+def pointed_back(environ: Mapping[str, str], database_home: str | None) -> dict[str, str]:
+    """The variables of ``POINTED_BACK`` to set, each to its path under the shell's home: those
+    that ``environ`` sets neither directly, to a value that is not empty, nor through their
+    ``XDG_*`` variable, to an absolute path (uv ignores an empty or relative one).
+
+    The shell's home is ``environ``'s ``HOME``, or, where that is unset or empty,
+    ``database_home``, the user database's, which docker and uv fall back to there. A home that is
+    missing or not an absolute path gives none.
+    """
+    home = environ.get("HOME") or database_home
+    if home is None or not pathlib.Path(home).is_absolute():
         return {}
     return {
-        variable: str(pathlib.Path(shell_home) / default)
-        for variable, moved_by, default in _POINTED_BACK
-        if variable not in environ and (moved_by is None or moved_by not in environ)
+        variable: str(pathlib.Path(home) / default)
+        for variable, moved_by, default in POINTED_BACK
+        if not environ.get(variable)
+        and (moved_by is None or not pathlib.Path(environ.get(moved_by, "")).is_absolute())
     }
+
+
+def _database_home() -> str | None:
+    """This user's home in the user database, or ``None`` without an entry."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return None
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -135,15 +150,14 @@ def isolate_session_home(tmp_path_factory: pytest.TempPathFactory) -> Generator[
 
     Every program that reads ``~`` sees this empty ``HOME``: git, boto3 and uv's own config lose
     the shell's files there as Pivot does. The ``pointed_back`` variables are first set to their
-    paths under the shell's home (``~`` as ``os.path.expanduser`` reads it, which falls back to
-    the user database without ``HOME``), where their programs look by default. None of them is
-    Pivot's configuration.
+    paths under the shell's home, where their programs look by default. None of them is Pivot's
+    configuration.
 
     All are set through a ``pytest.MonkeyPatch`` of this fixture's own and put back when the
     session ends.
     """
     with pytest.MonkeyPatch.context() as patch:
-        for variable, path in pointed_back(os.environ, os.path.expanduser("~")).items():
+        for variable, path in pointed_back(os.environ, _database_home()).items():
             patch.setenv(variable, path)
         patch.setenv("HOME", _new_home(tmp_path_factory))
         yield
