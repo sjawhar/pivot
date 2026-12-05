@@ -1441,27 +1441,151 @@ def _cache_object_isexec(cache_path: pathlib.Path) -> bool | None:
         return None
 
 
-def _repair_tree_dir_isexec(cache_dir_path: pathlib.Path, files: list[DirManifestEntry]) -> None:
-    """Chmod each file in a whole-directory SYMLINK cache tree whose executable bit is not the
-    one its listing records, to 0o555 or 0o444.
+# A link of a tree member to its cache object that cannot be made, so the member is a private
+# copy: the filesystem makes no hard link there (_NO_HARDLINK_ERRNO), the tree is on another
+# device than the object (EXDEV), or the object has as many links as its filesystem allows
+# (EMLINK). Any other errno fails the publish or the repair, EACCES included, on which
+# FALLBACK_ERRNO lets a checkout copy.
+_TREE_MEMBER_COPY_ERRNO = _NO_HARDLINK_ERRNO | {errno.EXDEV, errno.EMLINK}
 
-    Chmod'ing in place is safe here, unlike the single-file cache: a tree directory is a
-    private ``copytree`` copy with no other hardlinks sharing its files.
+
+def _tree_object_mode(cache_object: pathlib.Path) -> int | None:
+    """The ``os.lstat`` mode of a tree member's cache object, a regular file, or None when
+    nothing is at its path. Anything else there raises ``exceptions.CacheError``: a tree member
+    is never linked to, or copied from, what is not a published object."""
+    try:
+        mode = os.lstat(cache_object).st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISREG(mode):
+        return mode
+    if stat.S_ISLNK(mode):
+        kind = "a symbolic link"
+    elif stat.S_ISDIR(mode):
+        kind = "a directory"
+    else:
+        kind = regular_file.entry_kind(mode)
+    raise exceptions.CacheError(
+        f"Cache object {cache_object} is {kind}, not a regular file; remove it, and the next "
+        + "commit publishes it again"
+    )
+
+
+def _place_tree_member(
+    target: pathlib.Path,
+    cache_object: pathlib.Path | None,
+    *,
+    executable: bool,
+    source: pathlib.Path | None = None,
+) -> None:
+    """Make ``target``, a name that does not exist yet, a member of a whole-directory SYMLINK
+    cache tree whose mode is 0o555 or 0o444 by ``executable``, the bit its listing records.
+
+    ``cache_object`` is the member's object, or None where the caller found none. Where it
+    carries that bit, ``target`` is a hard link of it. Where its bit differs, or the link cannot
+    be made (``_TREE_MEMBER_COPY_ERRNO``), ``target`` is a private copy of it. Where it is absent,
+    before its link or at it (a collection removed it), ``target`` is a private copy of
+    ``source``; with no ``source``, ``FileNotFoundError`` is raised. Any other link error is
+    raised, and so is anything but a regular file at the object's path (``_tree_object_mode``).
+    The mode of a name it links is never changed: that name is the object, and a published
+    object never changes, mode included.
+    """
+    copy_from = source
+    if cache_object is not None and (object_mode := _tree_object_mode(cache_object)) is not None:
+        copy_from = cache_object
+        if bool(object_mode & stat.S_IXUSR) == executable:
+            try:
+                os.link(cache_object, target, follow_symlinks=False)
+                return
+            except OSError as e:
+                if e.errno == errno.ENOENT:  # removed since its lstat
+                    copy_from = source
+                elif e.errno not in _TREE_MEMBER_COPY_ERRNO:
+                    raise
+    if copy_from is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cache_object)
+    regular_file.copy_regular_file(copy_from, target)
+    os.chmod(target, 0o555 if executable else 0o444)
+
+
+def _replace_tree_member(
+    member: pathlib.Path,
+    cache_object: pathlib.Path | None,
+    *,
+    executable: bool,
+    source: pathlib.Path | None = None,
+) -> None:
+    """Put a new tree member in ``member``'s place (``_place_tree_member``): placed under a
+    temporary name beside it, then renamed over it, so a reader of the tree never sees part of
+    one; the temporary name is removed whatever is raised. The caller holds the tree's lock and
+    has made ``member``'s directory writable."""
+    staged = member.with_name(_CACHE_TEMP_PREFIX + secrets.token_hex(8))
+    try:
+        _place_tree_member(staged, cache_object, executable=executable, source=source)
+        os.replace(staged, member)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _writable_directories() -> Generator[dict[pathlib.Path, int]]:
+    """Yield the record of the directories a tree repair gives its owner write on
+    (``_make_writable``), each with its mode, and put each mode back on exit, whatever was
+    raised. A repair that removes one of them drops it from the record first."""
+    modes = dict[pathlib.Path, int]()
+    try:
+        yield modes
+    finally:
+        for directory, mode in modes.items():
+            os.chmod(directory, mode)
+
+
+def _make_writable(directory: pathlib.Path, modes: dict[pathlib.Path, int]) -> None:
+    """Give the owner write on ``directory``, recording its mode in ``modes`` the first time
+    (``_writable_directories``). Never a file: a tree member may be a hard link of its cache
+    object, which a chmod would change too."""
+    if directory not in modes:
+        modes[directory] = directory.stat().st_mode
+        os.chmod(directory, modes[directory] | stat.S_IWUSR)
+
+
+def _repair_tree_dir_isexec(
+    cache_dir_path: pathlib.Path, files: list[DirManifestEntry], cache_dir: pathlib.Path
+) -> None:
+    """Replace each file of a whole-directory SYMLINK cache tree whose executable bit is not the
+    one its listing records by one with that bit (``_replace_tree_member``): a hard link of its
+    cache object where the object carries the bit, else a private copy of the object, or of the
+    file itself where the object is absent.
+
+    No file is chmod'ed in place: a member may be a hard link of its cache object, which the
+    chmod would change too. A member that is missing, or not a regular file, is left to
+    ``_repair_tree_dir_files``. The caller holds the tree's lock (``_ensure_tree_complete``).
 
     ``files`` come from a listing, so each relpath is checked the same way the file-by-file
-    restore branch does: a listing claiming ``../../../outside/file`` must not chmod a file
+    restore branch does: a listing claiming ``../../../outside/file`` must not replace a file
     outside the tree.
     """
     resolved_tree = cache_dir_path.resolve()
-    for entry in files:
-        f = cache_dir_path / entry["relpath"]
-        if not f.resolve().is_relative_to(resolved_tree):
-            raise exceptions.SecurityValidationError(
-                f"Manifest contains path traversal: {entry['relpath']!r}"
+    with _writable_directories() as modes:
+        for entry in files:
+            member = cache_dir_path / entry["relpath"]
+            if not member.resolve().is_relative_to(resolved_tree):
+                raise exceptions.SecurityValidationError(
+                    f"Manifest contains path traversal: {entry['relpath']!r}"
+                )
+            try:
+                member_mode = os.lstat(member).st_mode
+            except FileNotFoundError:  # _repair_tree_dir_files puts it back
+                continue
+            if not stat.S_ISREG(member_mode) or bool(member_mode & stat.S_IXUSR) == entry["isexec"]:
+                continue
+            _make_writable(member.parent, modes)
+            _replace_tree_member(
+                member,
+                resolve_cache_object_path(cache_dir, entry["hash"]),
+                executable=entry["isexec"],
+                source=member,
             )
-        isexec = _cache_object_isexec(f)
-        if isexec is not None and isexec != entry["isexec"]:
-            os.chmod(f, 0o555 if entry["isexec"] else 0o444)
 
 
 # The marker's earlier names, which no pivot trusts: pivot 0.3.4 touched `.layout-checked` after
@@ -1627,7 +1751,7 @@ def _ensure_tree_complete(
             if not _tree_matches(cache_dir_path, members, scanned):
                 if not repair or fd is None:
                     return False
-                _repair_tree_dir_isexec(cache_dir_path, members["files"])
+                _repair_tree_dir_isexec(cache_dir_path, members["files"], cache_dir)
                 _repair_tree_dir_layout(cache_dir_path, members, scanned)
                 if not _repair_tree_dir_files(cache_dir_path, members["files"], cache_dir):
                     return False
@@ -1646,13 +1770,15 @@ def _ensure_tree_complete(
 def _repair_tree_dir_files(
     cache_dir_path: pathlib.Path, files: list[DirManifestEntry], cache_dir: pathlib.Path
 ) -> bool:
-    """Give a whole-directory SYMLINK cache tree every file its listing records, copied from
-    its files' own cache objects. Return False, changing nothing, when a file is missing or
-    holds the wrong content and its own cache object is absent.
+    """Give a whole-directory SYMLINK cache tree every file its listing records, each placed
+    from its own cache object (``_place_tree_member``): a hard link of it, or a private copy of
+    it where no link can be made. Return False, changing nothing, when a file is missing or
+    holds the wrong content and its own cache object is absent; an object removed after that
+    check raises ``FileNotFoundError``.
 
-    Each repaired file is copied beside its name and renamed in, so a reader of the tree never
-    sees part of one. Changing the tree in place is safe for the reason
-    ``_repair_tree_dir_isexec`` gives; the caller holds the tree's lock (``_ensure_tree_complete``).
+    Each repaired file is placed beside its name and renamed in (``_replace_tree_member``), so a
+    reader of the tree never sees part of one. No file is changed in place: a member may be a
+    hard link of its cache object. The caller holds the tree's lock (``_ensure_tree_complete``).
     """
     resolved_tree = cache_dir_path.resolve()
     wrong = list[tuple[DirManifestEntry, pathlib.Path]]()
@@ -1675,34 +1801,15 @@ def _repair_tree_dir_files(
     objects = [resolve_cache_object_path(cache_dir, entry["hash"]) for entry, _ in wrong]
     if not all(obj is not None and obj.is_file() for obj in objects):
         return False
-    modes = dict[pathlib.Path, int]()
-
-    def _make_writable(directory: pathlib.Path) -> None:
-        if directory not in modes:
-            modes[directory] = directory.stat().st_mode
-            os.chmod(directory, modes[directory] | stat.S_IWUSR)
-
-    try:
+    with _writable_directories() as modes:
         for (entry, target), obj in zip(wrong, objects, strict=True):
-            assert obj is not None
             existing = target.parent
             while not existing.exists():
                 existing = existing.parent
-            _make_writable(existing)
+            _make_writable(existing, modes)
             target.parent.mkdir(parents=True, exist_ok=True)
-            _make_writable(target.parent)
-            fd, staged = tempfile.mkstemp(prefix=_CACHE_TEMP_PREFIX, dir=target.parent)
-            os.close(fd)
-            try:
-                shutil.copyfile(obj, staged)
-                os.chmod(staged, 0o555 if entry["isexec"] else 0o444)
-                os.replace(staged, target)
-            finally:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(staged)
-    finally:
-        for directory, mode in modes.items():
-            os.chmod(directory, mode)
+            _make_writable(target.parent, modes)
+            _replace_tree_member(target, obj, executable=entry["isexec"])
     return True
 
 
@@ -1717,9 +1824,9 @@ def _repair_tree_dir_layout(
     A repair killed midway leaves a temporary file in a tree. The tree's name never changes, so
     neither _store_directory's ``not cache_dir_path.exists()`` branch nor a restore that links
     the tree (``_restore_directory_from_cache``) would otherwise revisit it, and an output
-    restored through it would not hash to the hash it was restored for. Changing the tree in
-    place is safe for the reason ``_repair_tree_dir_isexec`` gives; the caller holds the tree's
-    lock.
+    restored through it would not hash to the hash it was restored for. It only removes and
+    makes entries, and never writes or chmods a file, which may be a hard link of its cache
+    object; the caller holds the tree's lock.
     """
     found_files, found = scanned
     found_dirs = set(found)
@@ -1732,22 +1839,15 @@ def _repair_tree_dir_layout(
     ]
     if not unlisted and not extra_dirs and not missing:
         return
-    modes = dict[pathlib.Path, int]()
-
-    def _make_writable(directory: pathlib.Path) -> None:
-        if directory not in modes:
-            modes[directory] = directory.stat().st_mode
-            os.chmod(directory, modes[directory] | stat.S_IWUSR)
-
-    try:
+    with _writable_directories() as modes:
         for relpath in unlisted:
             target = cache_dir_path / relpath
-            _make_writable(target.parent)
+            _make_writable(target.parent, modes)
             target.unlink(missing_ok=True)
         # Reverse order reaches a directory's children before the directory itself.
         for relpath in sorted(extra_dirs, reverse=True):
             target = cache_dir_path / relpath
-            _make_writable(target.parent)
+            _make_writable(target.parent, modes)
             modes.pop(target, None)
             with contextlib.suppress(FileNotFoundError):  # a concurrent repair got there first
                 target.rmdir()
@@ -1755,11 +1855,8 @@ def _repair_tree_dir_layout(
             existing = target.parent
             while not existing.exists():
                 existing = existing.parent
-            _make_writable(existing)
+            _make_writable(existing, modes)
             target.mkdir(parents=True, exist_ok=True)
-    finally:
-        for directory, mode in modes.items():
-            os.chmod(directory, mode)
 
 
 def _checkout_with_fallback(
@@ -2125,62 +2222,90 @@ def _save_directory_to_cache(
     return hashed
 
 
+def _refuse_unstored_special_files(path: pathlib.Path) -> None:
+    """Refuse a FIFO, a socket or a device anywhere in directory output ``path``: its listing
+    leaves each out, so a symlink-first commit, which replaces the output by a link to its
+    whole-directory SYMLINK tree, would lose it. Raise ``exceptions.NotAFileError`` naming the
+    first one met (``regular_file.require_regular_file``).
+
+    A symbolic link at ``path`` is followed, as ``shutil.copytree`` followed it when it built a
+    tree; below it each directory is walked and no symbolic link is followed: removing the
+    output removes a link, never what it leads to. Every OSError the walk meets is raised,
+    ``FileNotFoundError`` for a missing ``path`` included, so it never passes over what it
+    cannot read.
+    """
+    pending = [os.fspath(path)]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif not (entry.is_file(follow_symlinks=False) or entry.is_symlink()):
+                    regular_file.require_regular_file(
+                        entry.path, entry.stat(follow_symlinks=False).st_mode
+                    )
+
+
 def _publish_tree(
     path: pathlib.Path,
     cache_dir_path: pathlib.Path,
     members: listing.DirListing,
     cache_dir: pathlib.Path,
 ) -> None:
-    """Copy directory output ``path`` into the cache as the whole-directory SYMLINK tree
-    ``cache_dir_path`` its listing ``members`` names.
+    """Build the whole-directory SYMLINK tree ``cache_dir_path`` of directory output ``path``
+    from its listing ``members``: each directory the listing implies, and each file placed from
+    its cache object (``_place_tree_member``), a hard link of the object where one can be made,
+    else a private copy, of the output's file where the object is absent. No member's mode is
+    changed once it is placed: a linked member is its cache object. A user symlink is not in
+    the listing, so the tree does not hold it. The output is walked first
+    (``_refuse_unstored_special_files``): a FIFO, a socket or a device in it fails the publish.
+
+    Each directory below the root takes the permission bits of the output's directory at its
+    relpath, as ``shutil.copytree`` gave them, once every member is in place. Where the output
+    no longer has a directory there (it changed after its hash), the tree's keeps the mode
+    ``mkdir`` gives it. The root is 0o555.
 
     A restore symlinks to a tree as soon as its name exists, so the tree is built under a
     temporary name beside it and renamed into place complete. rename() will not replace a
     directory that holds anything, so a tree another writer published first is kept and this
-    copy dropped; an empty output's tree, which holds nothing, can replace another writer's,
-    which is the same empty tree. A later publish into the same prefix directory removes the copy
-    a killed publisher left (``_staging_in``).
+    build dropped; an empty output's tree, which holds nothing, can replace another writer's,
+    which is the same empty tree. A later publish into the same prefix directory removes the
+    build a killed publisher left (``_staging_in``).
 
     The tree is marked only once it is checked to hold what ``members`` records: a sweep on
-    another host whose flock is not coherent with this host's can remove files from the copy
-    while it is built (see storage/AGENTS.md). An unmarked tree is checked by the next restore
+    another host whose flock is not coherent with this host's can remove files from the build
+    while it is made (see storage/AGENTS.md). An unmarked tree is checked by the next restore
     or commit through it. Only the commit can repair it (``_ensure_tree_complete``).
-
-    Each file is copied by ``regular_file.copy_regular_file``: a FIFO or a device in the
-    directory, which its listing leaves out, fails the copy.
     """
-    manifest = members["files"]
-
-    cache_root = resolve_cache_root(cache_dir)
-
-    def _user_symlinks(directory: str, names: list[str]) -> list[str]:
-        # Not stored (see walk_artifact_members); copytree would copy each target.
-        return [
-            name
-            for name in names
-            if (link := pathlib.Path(directory, name)).is_symlink()
-            and _cache_object_key(link, cache_root) is None
-        ]
-
+    _refuse_unstored_special_files(path)
     config.make_dirs(cache_dir_path.parent)
     with _staging_in(cache_dir_path.parent):
         staged = pathlib.Path(
             tempfile.mkdtemp(prefix=_CACHE_TEMP_PREFIX, dir=cache_dir_path.parent)
         )
         try:
-            shutil.copytree(
-                path,
-                staged,
-                ignore=_user_symlinks,
-                copy_function=regular_file.copy_regular_file,
-                dirs_exist_ok=True,
-            )
-            isexec_by_relpath = {entry["relpath"]: entry["isexec"] for entry in manifest}
-            for f in staged.rglob("*"):
-                # Skip symlinks to avoid changing permissions on target files outside cache
-                if f.is_file() and not f.is_symlink():
-                    executable = isexec_by_relpath.get(str(f.relative_to(staged)), False)
-                    os.chmod(f, 0o555 if executable else 0o444)
+            validate_restore_members(staged, members)
+            directories = sorted(_restored_dirs(members))
+            for relpath in directories:
+                (staged / relpath).mkdir()
+            for entry in members["files"]:
+                relpath = entry["relpath"]
+                _place_tree_member(
+                    staged / relpath,
+                    get_cache_path(cache_dir, entry["hash"]),
+                    executable=entry["isexec"],
+                    source=path / relpath,
+                )
+            # Deepest first, as copytree set each directory's mode once its contents were in
+            for relpath in reversed(directories):
+                try:
+                    found = os.lstat(path / relpath)
+                except (FileNotFoundError, NotADirectoryError):
+                    # The output changed after its hash: nothing at the relpath, or a file
+                    # where one of its parents was. Any other error leaves the commit.
+                    continue
+                if stat.S_ISDIR(found.st_mode):
+                    os.chmod(staged / relpath, stat.S_IMODE(found.st_mode))
             os.chmod(staged, 0o555)
             try:
                 staged.rename(cache_dir_path)
@@ -2207,10 +2332,11 @@ def _store_directory(
 ) -> None:
     """Put a directory's files and its listing in the cache, then link it per mode.
 
-    In SYMLINK mode the directory is replaced by a symlink to its cache tree. With
-    ``before_remove`` (a stage output's swap check) the directory is first renamed aside and
-    checked there, and goes back when the check refuses (``_remove_checked``); without it, it is
-    removed unchecked."""
+    In SYMLINK mode the directory is replaced by a symlink to its cache tree; a FIFO, a socket
+    or a device in it, which its listing leaves out, fails the commit before anything is removed
+    (``_refuse_unstored_special_files``). With ``before_remove`` (a stage output's swap check)
+    the directory is first renamed aside and checked there, and goes back when the check refuses
+    (``_remove_checked``); without it, it is removed unchecked."""
     members = hashed["listing"]
     manifest = members["files"]
     # Cache individual files first, then the listing, at the directory's hash
@@ -2224,7 +2350,8 @@ def _store_directory(
         cache_dir_path = tree_path(cache_dir, hashed["record"]["hash"])
         if _links_whole_tree(checkout_modes, cache_dir_path):
             # SYMLINK mode: cache entire directory, symlink to it
-            if not cache_dir_path.exists():
+            published_here = not cache_dir_path.exists()
+            if published_here:
                 _publish_tree(path, cache_dir_path, members, cache_dir)
 
             # A tree missing files from a copy a publisher was killed in stays so forever
@@ -2240,6 +2367,15 @@ def _store_directory(
                 )
 
             # Before the output is removed: a refusal leaves it as the stage wrote it.
+            # _publish_tree walked it if it ran here; a tree published before (by an earlier
+            # commit, or by publish_hashed_output) says nothing of what the output holds now.
+            if not published_here:
+                try:
+                    holds_directory = stat.S_ISDIR(os.lstat(path).st_mode)
+                except FileNotFoundError:  # nothing to remove: the tree is linked in its place
+                    holds_directory = False
+                if holds_directory:
+                    _refuse_unstored_special_files(path)
             refuse_unregistered_link(cache_dir_path, path)
             if before_remove is None:
                 _clear_path(path)

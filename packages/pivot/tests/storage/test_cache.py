@@ -2654,7 +2654,7 @@ def test_repair_tree_dir_isexec_rejects_path_traversal(tmp_path: pathlib.Path) -
     ]
 
     with pytest.raises(exceptions.SecurityValidationError, match="path traversal"):
-        cache._repair_tree_dir_isexec(tree_path, malicious_members)
+        cache._repair_tree_dir_isexec(tree_path, malicious_members, cache_dir)
 
     assert victim.stat().st_mode & 0o777 == 0o644, "victim file must be untouched"
 
@@ -3332,24 +3332,24 @@ def test_symlink_tree_keeps_a_tree_another_writer_published_first(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two outputs with the same directory content, saved in SYMLINK mode at once, both find
-    no cache tree and both copy one. The one that finishes second neither fails on nor
+    no cache tree and both build one. The one that finishes second neither fails on nor
     touches the tree the first published."""
     cache_dir = tmp_path / "cache"
     first, second = _helper_same_tree_twice(tmp_path)
     tree = cache.tree_path(cache_dir, cache.hash_directory(second)["record"]["hash"])
-    real_copytree = shutil.copytree
+    real_rename = pathlib.Path.rename
     published = list[int]()
 
-    def _copytree_while_another_writer_publishes(
-        source: str, dest: str, *args: Any, **kwargs: Any
-    ) -> object:
-        if not published:
+    def _rename_once_another_writer_published(
+        self: pathlib.Path, target: str | os.PathLike[str]
+    ) -> pathlib.Path:
+        if not published and pathlib.Path(target) == tree:
             published.append(-1)
             cache.save_to_cache(first, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
             published[0] = tree.stat().st_ino
-        return real_copytree(source, dest, *args, **kwargs)
+        return real_rename(self, target)
 
-    monkeypatch.setattr(shutil, "copytree", _copytree_while_another_writer_publishes)
+    monkeypatch.setattr(pathlib.Path, "rename", _rename_once_another_writer_published)
 
     cache.save_to_cache(second, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
 
@@ -3376,16 +3376,17 @@ def test_symlink_tree_appears_only_once_complete(
         entry["relpath"]: cache.get_cache_path(cache_dir, entry["hash"])
         for entry in hashed["listing"]["files"]
     }
-    real_copytree = shutil.copytree
+    real_place = cache._place_tree_member
+    placed = list[pathlib.Path]()
     tree_named_after_copy = list[bool]()
 
-    def _copytree_then_look(source: str, dest: str, *args: Any, **kwargs: Any) -> object:
-        result = real_copytree(source, dest, *args, **kwargs)
-        if pathlib.Path(source) == out:  # not copytree's own call for a subdirectory
+    def _place_then_look(target: pathlib.Path, *args: Any, **kwargs: Any) -> None:
+        real_place(target, *args, **kwargs)
+        placed.append(target)
+        if len(placed) == len(objects):  # the last member
             tree_named_after_copy.append(tree.exists())
-        return result
 
-    monkeypatch.setattr(shutil, "copytree", _copytree_then_look)
+    monkeypatch.setattr(cache, "_place_tree_member", _place_then_look)
 
     cache.save_to_cache(out, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
 
@@ -3398,20 +3399,22 @@ def test_symlink_tree_appears_only_once_complete(
 
 
 def _helper_crash_during_tree_copy(out: pathlib.Path, cache_dir: pathlib.Path) -> None:
-    """Simulate a kill while copying a directory output into the cache as a SYMLINK tree."""
-    real_copytree = shutil.copytree
+    """Simulate a kill once a directory output's SYMLINK tree is built in the cache, before it
+    is renamed into place."""
+    real_rename = pathlib.Path.rename
 
-    def _copy_and_crash(source: str, dest: str, *args: Any, **kwargs: Any) -> object:
-        real_copytree(source, dest, *args, **kwargs)
-        os._exit(73)
+    def _crash(self: pathlib.Path, target: str | os.PathLike[str]) -> pathlib.Path:
+        if self.name.startswith(cache._CACHE_TEMP_PREFIX):  # the tree, built but not renamed
+            os._exit(73)
+        return real_rename(self, target)
 
-    shutil.copytree = _copy_and_crash
+    pathlib.Path.rename = _crash
     _ = cache.save_to_cache(out, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
 
 
 def test_symlink_tree_publish_removes_a_killed_publishers_copy(tmp_path: pathlib.Path) -> None:
-    """A process killed while copying a tree into the cache leaves its copy beside the tree's
-    cache name, never under it; the next publish into that directory removes the copy."""
+    """A process killed while building a tree in the cache leaves its build beside the tree's
+    cache name, never under it; the next publish into that directory removes the build."""
     cache_dir = tmp_path / "cache"
     out, _ = _helper_same_tree_twice(tmp_path)
     tree = cache.tree_path(cache_dir, cache.hash_directory(out)["record"]["hash"])
@@ -3444,19 +3447,18 @@ def _helper_publish_tree_unseen(
     release: Event,
 ) -> None:
     """Publish ``tree`` as a process the caller cannot see: one whose PID, from the caller's PID
-    namespace or host, belongs to no running process. It pauses once its copy is complete,
+    namespace or host, belongs to no running process. It pauses once its build is complete,
     before renaming it into place, until ``release`` is set."""
     os.getpid = lambda: unseen_pid
-    real_copytree = shutil.copytree
+    real_rename = pathlib.Path.rename
 
-    def _copy_then_pause(source: str, dest: str, *args: Any, **kwargs: Any) -> object:
-        result = real_copytree(source, dest, *args, **kwargs)
-        if pathlib.Path(source) == src:
+    def _pause_then_rename(self: pathlib.Path, target: str | os.PathLike[str]) -> pathlib.Path:
+        if pathlib.Path(target) == tree:
             copied.set()
             assert release.wait(60)
-        return result
+        return real_rename(self, target)
 
-    shutil.copytree = _copy_then_pause
+    pathlib.Path.rename = _pause_then_rename
     cache._publish_tree(src, tree, hashed["listing"], cache_dir)
 
 
@@ -3763,21 +3765,22 @@ def test_symlink_restore_goes_file_by_file_past_a_damaged_tree_it_cannot_lock(
 def test_symlink_commit_repairs_a_tree_that_lost_a_file_while_it_was_copied(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A tree copy that loses a file before it is renamed into place (a sweep on another host
+    """A tree build that loses a file before it is renamed into place (a sweep on another host
     whose flock is not coherent with this one's) is not marked complete; the commit then checks
     the tree and repairs it from the file objects, linking the lost file back to its object,
     before it symlinks the output to it."""
     out, _ = _helper_same_tree_twice(tmp_path)
     cache_dir = tmp_path / "cache"
-    real_copytree = shutil.copytree
+    real_rename = pathlib.Path.rename
 
-    def _copy_then_lose_a_file(source: str, dest: str, *args: Any, **kwargs: Any) -> object:
-        result = real_copytree(source, dest, *args, **kwargs)
-        if pathlib.Path(source) == out:  # not copytree's own call for a subdirectory
-            (pathlib.Path(dest) / "sub" / "f.txt").unlink()
-        return result
+    def _lose_a_file_then_rename(
+        self: pathlib.Path, target: str | os.PathLike[str]
+    ) -> pathlib.Path:
+        if self.name.startswith(cache._CACHE_TEMP_PREFIX):  # the tree, built but not renamed
+            (self / "sub" / "f.txt").unlink()
+        return real_rename(self, target)
 
-    monkeypatch.setattr(shutil, "copytree", _copy_then_lose_a_file)
+    monkeypatch.setattr(pathlib.Path, "rename", _lose_a_file_then_rename)
 
     output_hash = cache.save_to_cache(out, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
 

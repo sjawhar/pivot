@@ -33,12 +33,6 @@ _SYMLINK = [cache.CheckoutMode.SYMLINK]
 _RUN = b"#!/bin/sh\necho run\n"
 _DATA = b"data\n"
 
-# Looked up by name, so this module imports and type-checks whether or not storage/cache.py
-# defines them: the member placement every tree build and repair calls, and the walk that
-# refuses a special file in an output before its tree is built or the output removed.
-_PLACE_TREE_MEMBER = "_place_tree_member"
-_REFUSE_UNSTORED_SPECIAL_FILES = "_refuse_unstored_special_files"
-
 _CACHING_DOC = pathlib.Path(__file__).parents[4] / "docs" / "concepts" / "caching.md"
 _DELETE_HEADING = re.compile(r"^(#+) Deleting a project\n", re.MULTILINE)
 _SH_BLOCK = re.compile(r"^```sh\n(.*?)^```$", re.MULTILINE | re.DOTALL)
@@ -458,7 +452,7 @@ def test_a_member_copy_that_fails_leaves_no_tree(
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
     objects = _helper_objects(cache_dir, hashed)
     member = out / "sub" / "f.txt"
-    walk = getattr(cache, _REFUSE_UNSTORED_SPECIAL_FILES)
+    walk = cache._refuse_unstored_special_files
 
     def _walk_then_swap(path: pathlib.Path) -> None:
         walk(path)
@@ -466,7 +460,7 @@ def test_a_member_copy_that_fails_leaves_no_tree(
         member.unlink()
         helpers.occupy(member, "fifo")
 
-    monkeypatch.setattr(cache, _REFUSE_UNSTORED_SPECIAL_FILES, _walk_then_swap)
+    monkeypatch.setattr(cache, "_refuse_unstored_special_files", _walk_then_swap)
 
     with pytest.raises(exceptions.NotAFileError) as raised:
         helpers.call_without_waiting(
@@ -487,7 +481,6 @@ def test_place_tree_member_raises_an_object_stat_error_other_than_enoent(
     """The object's prefix is a regular file, so its ``os.lstat`` fails with ENOTDIR, not
     ENOENT: the error is raised, nothing is made at the target, and nothing is copied from the
     source in its place."""
-    place_tree_member = getattr(cache, _PLACE_TREE_MEMBER)
     prefix = tmp_path / "files" / "ab"
     prefix.parent.mkdir()
     prefix.write_bytes(b"a regular file where a prefix directory belongs\n")
@@ -498,7 +491,7 @@ def test_place_tree_member_raises_an_object_stat_error_other_than_enoent(
     before = _helper_state(prefix)
 
     with pytest.raises(NotADirectoryError):
-        place_tree_member(target, prefix / "cdef0123456789", executable=False, source=source)
+        cache._place_tree_member(target, prefix / "cdef0123456789", executable=False, source=source)
 
     assert not os.path.lexists(target)
     assert _helper_state(prefix) == before
@@ -915,13 +908,13 @@ def test_an_output_directory_that_cannot_be_read_fails_the_publish(
     (out / "a" / "b").mkdir(parents=True)
     (out / "a" / "b" / "f.txt").write_bytes(_DATA)
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
-    walk = getattr(cache, _REFUSE_UNSTORED_SPECIAL_FILES)
+    walk = cache._refuse_unstored_special_files
 
     def _walk_then_lock(path: pathlib.Path) -> None:
         walk(path)
         (out / "a").chmod(0o600)
 
-    monkeypatch.setattr(cache, _REFUSE_UNSTORED_SPECIAL_FILES, _walk_then_lock)
+    monkeypatch.setattr(cache, "_refuse_unstored_special_files", _walk_then_lock)
 
     with pytest.raises(PermissionError):
         _helper_commit(out, hashed, cache_dir, state_dir)
@@ -990,6 +983,36 @@ def test_a_tree_directory_where_the_output_holds_a_file_or_a_link_keeps_the_mkdi
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
     assert _helper_mode(tree / "sub") == _helper_mkdir_mode(tmp_path)
     assert _helper_inode(tree / "sub" / "f.txt") == _helper_inode(objects["sub/f.txt"])
+
+
+def test_tree_directories_below_an_output_path_that_became_a_file_keep_the_mkdir_mode(
+    tmp_path: pathlib.Path,
+) -> None:
+    """After the hash, the output's directory ``a``, which holds the directory ``a/b``, becomes
+    a regular file: the output has no directory at either relpath (reading ``a/b`` fails with
+    ``ENOTDIR``), so both tree directories have the mode ``mkdir`` gives, and the member is a
+    link of its object."""
+    cache_dir, state_dir = _helper_cache(tmp_path)
+    out = tmp_path / "out"
+    (out / "a" / "b").mkdir(parents=True)
+    (out / "a" / "b" / "f.txt").write_bytes(_DATA)
+    (out / "a" / "b").chmod(0o750)
+    (out / "a").chmod(0o700)
+    hashed = cache.hash_directory(out, cache_dir=cache_dir)
+    objects = _helper_objects(cache_dir, hashed)
+    _helper_store_objects(out, hashed, cache_dir, state_dir)
+    shutil.rmtree(out / "a")
+    (out / "a").write_bytes(b"now a file\n")
+
+    _helper_commit(out, hashed, cache_dir, state_dir)
+
+    tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
+    mkdir_mode = _helper_mkdir_mode(tmp_path)
+    assert {relpath: _helper_mode(tree / relpath) for relpath in ("a", "a/b")} == {
+        "a": mkdir_mode,
+        "a/b": mkdir_mode,
+    }
+    assert _helper_inode(tree / "a" / "b" / "f.txt") == _helper_inode(objects["a/b/f.txt"])
 
 
 # --- Table R: checking and repairing a tree ---------------------------------------------------
