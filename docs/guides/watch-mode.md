@@ -145,7 +145,7 @@ If a stage reads an input file that does not exist yet, for example because you 
 - **Keep stages small.** Smaller stages mean faster feedback loops — only the changed part re-runs.
 - **Split data loading from processing.** Expensive data reads cached separately from the logic you're iterating on.
 - **Use `--no-commit` during exploration.** Skip writing lock files while you're experimenting, then `pivot commit` when you're satisfied.
-- **Keep a watch log out of input directories.** A file inside a directory declared with `pipeline.input()` is an input of that directory's consumer, so each line the session writes to a log there reruns the consumer, and the lines that rerun prints rerun it again.
+- **Keep a watch log out of input directories.** A file inside a directory declared with `pipeline.input()` is an input of that directory's consumer, so each line the session writes to a log there reruns the consumer.
 
 ## Related
 

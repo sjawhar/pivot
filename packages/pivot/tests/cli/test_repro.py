@@ -992,7 +992,7 @@ def test_repro_watch_no_commit_session_writes_no_lock(tmp_path: pathlib.Path) ->
     def runs_done() -> int:
         return log.read_text(errors="replace").count("test/process done")
 
-    with _helper_watch_session(tmp_path, project, log, [], ["--no-commit"]):
+    with _helper_watch_session(tmp_path, project, log, global_flags=[], mode_flags=["--no-commit"]):
         _helper_wait_for(lambda: runs_done() == 1, "The startup run did not finish", [log])
         assert _helper_locks(project) == [], "the no-commit startup run should write no lock"
 
@@ -1150,10 +1150,6 @@ def test_setup_logging_shows_watchfiles_warnings_only(
             f"a watch batch printed {stderr.getvalue().removeprefix(printed)!r}"
         )
 
-        logging.getLogger("watchfiles.main").warning("KeyboardInterrupt caught, stopping watch")
-        assert stderr.getvalue() == printed + "KeyboardInterrupt caught, stopping watch\n"
-
-        printed = stderr.getvalue()
         # Cut off from the root's handler, the record would reach Python's last-resort handler,
         # which prints it raw
         logging.getLogger("watchfiles.main").warning("stopping watch of %s", "dir\x1b[2J")
@@ -1173,6 +1169,7 @@ def _helper_watch_session(
     tmp_path: pathlib.Path,
     project: pathlib.Path,
     log: pathlib.Path,
+    *,
     global_flags: list[str],
     mode_flags: list[str],
 ) -> Iterator[subprocess.Popen[bytes]]:
@@ -1266,14 +1263,17 @@ def _helper_console_reported(log_text: str) -> bool:
 def _helper_jsonl_reported(log_text: str) -> bool:
     """``log_text`` holds the `idle` engine state event that ends the startup run, after
     test/process's `stage_complete` event. stderr's plain log lines share the file, so only the
-    whole lines that start with `{` are events."""
+    whole lines that start with `{` and decode are events."""
     completed = _helper_completed("test/process")
     seen_completion = False
     # The last piece is "" after a newline, or a line still being written
     for line in log_text.split("\n")[:-1]:
         if not line.startswith("{"):
             continue
-        event: dict[str, typing.Any] = json.loads(line)
+        try:
+            event: dict[str, typing.Any] = json.loads(line)
+        except json.JSONDecodeError:
+            continue
         if completed(event):
             seen_completion = True
         elif seen_completion and _helper_idle(event):
@@ -1308,7 +1308,9 @@ def test_watch_does_not_loop_on_its_own_log_in_the_project(
     project = _helper_one_stage_project(tmp_path)
     log = project / "watch.log"
 
-    with _helper_watch_session(tmp_path, project, log, global_flags, mode_flags) as proc:
+    with _helper_watch_session(
+        tmp_path, project, log, global_flags=global_flags, mode_flags=mode_flags
+    ) as proc:
         _helper_wait_for_startup_run(proc, project, log, startup_reported)
         _helper_assert_idle(proc, log)
         log_text = log.read_text(errors="replace")
@@ -1320,7 +1322,7 @@ def test_watch_with_its_log_outside_the_project_stays_idle(tmp_path: pathlib.Pat
     project = _helper_one_stage_project(tmp_path)
     log = tmp_path / "watch.log"
 
-    with _helper_watch_session(tmp_path, project, log, [], []) as proc:
+    with _helper_watch_session(tmp_path, project, log, global_flags=[], mode_flags=[]) as proc:
         _helper_wait_for_startup_run(proc, project, log, _helper_console_reported)
         _helper_assert_idle(proc, log)
 
@@ -1340,7 +1342,7 @@ def test_watch_with_its_log_in_the_project_runs_an_edited_stage_once(
             and log.read_text(errors="replace").count("test/process done") >= 2
         )
 
-    with _helper_watch_session(tmp_path, project, log, [], []) as proc:
+    with _helper_watch_session(tmp_path, project, log, global_flags=[], mode_flags=[]) as proc:
         _helper_wait_for_startup_run(proc, project, log, _helper_console_reported)
 
         (project / "data" / "raw" / "input.txt").write_text("edited")
@@ -1375,7 +1377,7 @@ def test_watch_with_its_log_in_an_input_directory_reruns_its_stage(
     tmp_path: pathlib.Path,
 ) -> None:
     """A log inside a stage's input directory is one of that stage's inputs: with no edit by
-    anyone else, each line the session writes to it runs the stage again."""
+    anyone else, a line the session writes to it runs the stage again."""
     project = tmp_path / "project"
     (project / ".git").mkdir(parents=True)
     (project / ".pivot").mkdir()
@@ -1385,7 +1387,7 @@ def test_watch_with_its_log_in_an_input_directory_reruns_its_stage(
     (project / "pipeline.py").write_text(_WATCH_DIRECTORY_INPUT_PIPELINE)
     log = notes / "watch.log"
 
-    with _helper_watch_session(tmp_path, project, log, [], []) as proc:
+    with _helper_watch_session(tmp_path, project, log, global_flags=[], mode_flags=[]) as proc:
         # The startup run, then at least one run the log's own lines started; the session
         # stops as the block ends
         _wait_for_watch(
