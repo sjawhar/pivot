@@ -621,3 +621,53 @@ def test_status_warns_then_fails_naming_a_project_file_that_is_not_utf8(
     warning = _helper_unknown_state_dir_warning(root)
     assert lines.count(warning) == 1, proc.stderr
     assert lines.index(warning) < lines.index(error), proc.stderr
+
+
+# A locale whose codec is ASCII: Python's UTF-8 mode is off (PYTHONUTF8=0) and LC_ALL stops the
+# coercion of the C locale, so a file opened with the locale's codec is decoded as ASCII
+_ASCII_LOCALE: dict[str, str | None] = {
+    "LC_ALL": "C",
+    "LANG": "C",
+    "LC_CTYPE": None,
+    "PYTHONUTF8": "0",
+}
+
+# A project file whose bytes are valid UTF-8 and not ASCII: a UTF-8 `é` in a comment
+_UTF8_NOT_ASCII = "core:\n  max_workers: 2\n# café\n".encode()
+
+
+@pytest.mark.parametrize(
+    ("args", "line"),
+    [
+        pytest.param(("config", "get", "core.max_workers"), "core.max_workers = 2 (local)", id="get"),
+        pytest.param(("config", "list"), "core.max_workers = 2 (local)", id="list"),
+        pytest.param(("remote", "list"), "No remotes configured.", id="remote-list"),
+    ],
+)
+def test_a_utf8_config_file_is_read_whatever_the_locale_s_codec(
+    tmp_path: pathlib.Path, args: tuple[str, ...], line: str
+) -> None:
+    """A config file is read as UTF-8 whatever the locale: under a locale whose codec is ASCII,
+    a project file whose bytes are valid UTF-8 is read, never refused as not valid UTF-8."""
+    root, home = _helper_project(tmp_path, _UTF8_NOT_ASCII)
+
+    proc = helpers.run_pivot(root, home, *args, extra_env=_ASCII_LOCALE)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert line in proc.stdout.splitlines(), proc.stdout + proc.stderr
+
+
+def test_a_utf8_config_file_is_written_as_utf8_whatever_the_locale_s_codec(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`config set` under a locale whose codec is ASCII reads a project file whose bytes are
+    valid UTF-8 and writes it back as UTF-8, its comment's `é` kept."""
+    root, home = _helper_project(tmp_path, _UTF8_NOT_ASCII)
+    project_file = _helper_project_file(root)
+
+    proc = helpers.run_pivot(
+        root, home, "config", "set", "core.max_workers", "3", extra_env=_ASCII_LOCALE
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert project_file.read_bytes() == "core:\n  max_workers: 3\n# café\n".encode()
