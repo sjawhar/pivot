@@ -254,6 +254,13 @@ def _helper_raw_config_project(
     return root, home, before
 
 
+def _helper_json_object_without_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A JSON object's members, failing when two share a key (`json.loads` keeps the last)."""
+    keys = [key for key, _ in pairs]
+    assert len(set(keys)) == len(keys), f"Duplicate JSON keys: {keys}"
+    return dict(pairs)
+
+
 @pytest.mark.parametrize(("scope", "options", "source"), _RAW_READ_SCOPES)
 @pytest.mark.parametrize(("raw_config", "name", "shown", "hidden"), _RAW_REMOTE_VALUES)
 def test_raw_config_get_masks_refused_remote_urls(
@@ -427,10 +434,22 @@ def test_raw_config_list_shows_a_whole_remotes_container_by_its_kind(
             id="integer-name",
         ),
         pytest.param(
+            b"remotes:\n  1.5: s3://good/x\n",
+            {"remotes": {"1.5": "s3://good/x"}},
+            "remotes.1.5 = s3://good/x (",
+            id="float-name",
+        ),
+        pytest.param(
             b"remotes:\n  true: s3://good/x\n",
             {"remotes": {"true": "s3://good/x"}},
             "remotes.True = s3://good/x (",
             id="boolean-name",
+        ),
+        pytest.param(
+            b"remotes:\n  null: s3://good/x\n",
+            {"remotes": {"null": "s3://good/x"}},
+            "remotes.None = s3://good/x (",
+            id="null-name",
         ),
         pytest.param(
             b"remotes:\n  2020-01-01: s3://good/x\n",
@@ -460,9 +479,9 @@ def test_raw_config_list_shows_non_string_remote_names(
     listed: dict[str, dict[str, str]],
     row_start: str,
 ) -> None:
-    """Raw listings show integer, boolean, date, datetime and complex YAML remote names: the text
-    form renders the key as text, as other rows render their key segments; JSON keeps a key
-    `json.dumps` takes as it writes it, and gives any other key the text form's text."""
+    """Raw listings show integer, float, boolean, null, date, datetime and complex YAML remote
+    names: the text form renders the key as text, as other rows render their key segments; JSON
+    keeps a key `json.dumps` takes as it writes it, and gives any other key the text form's text."""
     root, home, before = _helper_raw_config_project(tmp_path, raw_config, scope)
 
     text = helpers.run_pivot(root, home, "config", "list", *options)
@@ -472,6 +491,64 @@ def test_raw_config_list_shows_non_string_remote_names(
     assert text.stdout.startswith(row_start), text.stdout
     assert as_json.returncode == 0, as_json.stdout + as_json.stderr
     assert json.loads(as_json.stdout) == listed, as_json.stdout
+    output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
+    assert "Unexpected" not in output, output
+    assert {path: path.read_bytes() for path in before} == before, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize(
+    ("scope", "options"),
+    [
+        pytest.param("local", ("--local",), id="local"),
+        pytest.param("global", ("--global",), id="global"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("raw_config", "listed", "rows"),
+    [
+        pytest.param(
+            b"remotes:\n  2020-01-01: s3://a/x\n  '2020-01-01': s3://b/x\n",
+            {"remotes": {"2020-01-01": "s3://a/x", "***:2": "s3://b/x"}},
+            ["remotes.2020-01-01 = s3://a/x (", "remotes.2020-01-01 = s3://b/x ("],
+            id="date-and-string",
+        ),
+        pytest.param(
+            b"remotes:\n  7: s3://a/x\n  '7': s3://b/x\n",
+            {"remotes": {"7": "s3://a/x", "***:2": "s3://b/x"}},
+            ["remotes.7 = s3://a/x (", "remotes.7 = s3://b/x ("],
+            id="integer-and-string",
+        ),
+        pytest.param(
+            b"remotes:\n  true: s3://a/x\n  'true': s3://b/x\n",
+            {"remotes": {"true": "s3://a/x", "***:2": "s3://b/x"}},
+            ["remotes.True = s3://a/x (", "remotes.true = s3://b/x ("],
+            id="boolean-and-string",
+        ),
+    ],
+)
+def test_raw_config_list_json_keeps_remote_names_that_render_alike(
+    tmp_path: pathlib.Path,
+    scope: str,
+    options: tuple[str, ...],
+    raw_config: bytes,
+    listed: dict[str, dict[str, str]],
+    rows: list[str],
+) -> None:
+    """The JSON form keeps every remote entry, numbering a name whose text an earlier entry
+    holds."""
+    root, home, before = _helper_raw_config_project(tmp_path, raw_config, scope)
+
+    text = helpers.run_pivot(root, home, "config", "list", *options)
+    as_json = helpers.run_pivot(root, home, "config", "list", *options, "--json")
+
+    assert text.returncode == 0, text.stdout + text.stderr
+    lines = text.stdout.splitlines()
+    assert len(lines) == len(rows), text.stdout
+    mismatched = [line for line, row in zip(lines, rows, strict=True) if not line.startswith(row)]
+    assert mismatched == [], text.stdout
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    shown = json.loads(as_json.stdout, object_pairs_hook=_helper_json_object_without_duplicates)
+    assert shown == listed, as_json.stdout
     output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
     assert "Unexpected" not in output, output
     assert {path: path.read_bytes() for path in before} == before, "Inspection rewrote config"
