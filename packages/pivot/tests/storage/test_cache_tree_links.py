@@ -1614,13 +1614,13 @@ def _helper_run_commands(commands: list[str]) -> None:
 
 
 def _helper_run_refusal_commands(message: str, tree: pathlib.Path) -> None:
-    """Run (``_helper_run_commands``) the first three commands ``message`` gives in backticks,
-    which must be those a commit refused at the tree ``tree`` gives: the commands of "Deleting a
-    project" given the tree (``_helper_delete_commands``), then an ``rm -f`` of its marker."""
-    commands = re.findall(r"`([^`]+)`", message)[:3]
+    """Run (``_helper_run_commands``) the commands a commit refused at the tree ``tree`` gives,
+    which must be the first ``message`` gives in backticks: the commands of "Deleting a project"
+    given the tree (``_helper_delete_commands``), then an ``rm -f`` of its marker."""
     marker = shlex.quote(str(cache._tree_layout_marker(tree)))
-    assert commands == [*_helper_delete_commands(tree), f"rm -f {marker}"], message
-    _helper_run_commands(commands)
+    expected = [*_helper_delete_commands(tree), f"rm -f {marker}"]
+    assert re.findall(r"`([^`]+)`", message)[: len(expected)] == expected, message
+    _helper_run_commands(expected)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root removes entries of a read-only directory")

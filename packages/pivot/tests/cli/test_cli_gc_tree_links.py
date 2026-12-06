@@ -611,7 +611,8 @@ def test_pg16_a_linked_tree_whose_listing_cannot_be_read_refuses_the_collection(
 ) -> None:
     """A tree that only a workspace symlink names, whose listing object cannot be read (mode
     0o000): the run refuses, naming the project, the link, the listing object and the error and
-    saying to remove the link or restore the listing, and removes nothing."""
+    saying to remove the link or make the listing readable (give access back to the path named,
+    or restore the listing), and removes nothing."""
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
     out = gc_project.link_tree(workspace, tree)

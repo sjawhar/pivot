@@ -201,9 +201,9 @@ REMEDY_LISTING = (
 REMEDY_TREE_LINK = (
     "That directory's files are unknown until its listing can be read. Remove the workspace "
     + "link\nnamed above (a killed run's backup, .pivot_backup_<token>.*, can leave one), or "
-    + "make the listing\nreadable: give read access back to the file named above, or restore the "
-    + "listing from git and\nremove a corrupt copy of it from the cache, which is read first. "
-    + "Then collect again."
+    + "make the listing\nreadable: give access back to the path named above (the file, or a "
+    + "directory above it), or\nrestore the listing from git and remove a corrupt copy of it "
+    + "from the cache, which is read\nfirst. Then collect again."
 )
 
 
@@ -896,16 +896,15 @@ class _Listings:
 
         Raises:
             exceptions.ListingMissingError: no listing of it is in the cache or committed.
-            exceptions.CorruptListingError: the listing found cannot be read (naming the file
-                the error names), does not hash to ``key``, or does not decode.
+            exceptions.CorruptListingError: the listing cannot be looked up or read (naming
+                the path the error names), does not hash to ``key``, or does not decode.
         """
         recorder = f"the workspace link {link} names the directory tree {key}"
         try:
             data, where = self._find(key, recorder)
         except OSError as e:
-            named = f" ({e.filename})" if e.filename else ""
             raise exceptions.CorruptListingError(
-                f"{recorder}, whose listing cannot be read: {_error_text(e)}{named}"
+                f"{recorder}, whose listing cannot be read: {exceptions.describe_error(e)}"
             ) from e
         checked = listing.check_hash(
             data,
