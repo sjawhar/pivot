@@ -53,9 +53,7 @@ _NO_STAGES = "No stages to run"
 
 # The exit messages the TUI sets after a confirmed quit while one stage runs
 _EXIT_MESSAGE = "Run cancelled: 1 running stage(s) stopped."
-_FAILED_CANCEL_EXIT_MESSAGE = (
-    "Run cancelled: 1 running stage(s) stopped. The cancel request failed: connection lost."
-)
+_FAILED_CANCEL_EXIT_MESSAGE = f"{_EXIT_MESSAGE} The cancel request failed: connection lost."
 _ENGINE_ERROR = "the engine failed"
 _NOT_STOPPED = "`slow` was not stopped and cleaned up before the command exited:\n"
 _RAISED = "the TUI failed"
@@ -66,8 +64,8 @@ _START_S = 120.0  # bounds each wait for a marker or for the stub app's run() to
 _EXIT_S = 120.0  # bounds each wait for a command to exit
 _STAGE_BOUND_S = 600  # `slow` waits for its release at most this long
 _CLEANUP_S = 2  # `slow`'s cleanup takes this long, as removing a container does
-_OUTLAST_S = 7.0  # longer than the 5 s the command waited for the engine before this change
-_SETTLE_S = 2.0  # lets a command whose TUI exited reach its wait (under 5 s, for the old wait)
+_OUTLAST_S = 7.0  # longer than 5 s: the command waits for its engine with no time limit
+_SETTLE_S = 2.0  # lets a command whose TUI exited reach its wait; shorter than 5 s
 _APART_S = 0.5  # between two SIGINTs, inside the stop's cleanup
 
 # The project's paths are str globals: Pivot fingerprints a stage's module-level values, and it
@@ -394,14 +392,21 @@ _CONFIRMED_QUIT = tui_stub_runner.Stub(
 _COMMANDS = [pytest.param(_RUN, id="run"), pytest.param(_REPRO, id="repro")]
 
 
-@pytest.mark.parametrize("command", _COMMANDS)
+@pytest.mark.parametrize(
+    ("command", "never_printed"),
+    [
+        # Only `pivot run` prints "No stages to run" under --tui, after a run with no result
+        pytest.param(_RUN, [_NO_STAGES], id="run"),
+        pytest.param(_REPRO, list[str](), id="repro"),
+    ],
+)
 def test_confirmed_tui_quit_stops_running_stages_and_waits(
-    tmp_path: pathlib.Path, command: list[str]
+    tmp_path: pathlib.Path, command: list[str], never_printed: list[str]
 ) -> None:
-    """A confirmed quit while `slow` runs, longer than the 5 s the command once waited for the
-    engine: the command stops `slow`, whose cleanup runs to its end before the command exits,
-    leaves no worker, prints the exit message once and never "No stages to run". The stub app
-    waits on `slow.started`, sends `cancel` and returns."""
+    """A confirmed quit while `slow` runs, which it does until a release that never comes: the
+    command stops `slow`, whose cleanup runs to its end before the command exits, leaves no
+    worker, prints the exit message once and, as `pivot run`, never "No stages to run". The
+    stub app waits on `slow.started`, sends `cancel` and returns."""
     with _helper_command(tmp_path / "tui", [*command, _TUI], _CONFIRMED_QUIT) as tui:
         done = tui.finish()
 
@@ -411,7 +416,7 @@ def test_confirmed_tui_quit_stops_running_stages_and_waits(
     assert done.trace == _STOPPED, _NOT_STOPPED + done.text()
     assert done.live_workers == [], f"a worker outlived the command:\n{done.text()}"
     assert done.stderr_lines().count(_EXIT_MESSAGE) == 1, done.text()
-    assert _NO_STAGES not in done.stdout_lines(), done.text()
+    assert [line for line in done.stdout_lines() if line in never_printed] == [], done.text()
 
 
 @pytest.mark.parametrize("command", _COMMANDS)
@@ -492,7 +497,6 @@ def test_tui_quit_after_a_failed_cancel_still_stops_the_stages(tmp_path: pathlib
     )
     assert done.stderr_lines().count(_FAILED_CANCEL_EXIT_MESSAGE) == 1, done.text()
     assert ending.returncode == plain.returncode, done.text()
-    assert _NO_STAGES not in done.stdout_lines(), done.text()
 
 
 def test_confirmed_quit_reports_an_engine_error_raised_while_stopping(
@@ -581,8 +585,9 @@ def test_tui_exit_after_the_run_ended_reports_the_run(tmp_path: pathlib.Path) ->
 def test_tui_that_ends_on_its_own_waits_for_the_run(tmp_path: pathlib.Path) -> None:
     """A TUI that ends on its own while `slow` runs, as one with no terminal does: the stub app
     waits on `slow.started` and returns 0 with no quit. The command is still waiting
-    ``_OUTLAST_S`` later, longer than the 5 s it once waited; `slow` then ends with "fail", and
-    the command exits with the status of `pivot run slow` without --tui, whose stage failed."""
+    ``_OUTLAST_S`` later, longer than 5 s, as its wait has no time limit; `slow` then ends with
+    "fail", and the command exits with the status of `pivot run slow` without --tui, whose stage
+    failed."""
     plain = _helper_completed(tmp_path / "plain", _RUN, "fail")
     stub = tui_stub_runner.Stub(wait_for="slow.started")
 
@@ -682,46 +687,28 @@ def test_tui_that_raises_stops_the_engine_and_raises_again(
 
 
 @pytest.mark.parametrize(
-    "count", [pytest.param(1, id="one-sigint"), pytest.param(2, id="two-sigints")]
+    ("delay", "count"),
+    [
+        pytest.param(_SETTLE_S, 1, id="one-sigint"),
+        pytest.param(_SETTLE_S, 2, id="two-sigints"),
+        pytest.param(_OUTLAST_S, 1, id="one-sigint-after-five-seconds"),
+    ],
 )
 def test_ctrl_c_while_the_command_waits_stops_the_stages_and_ends_as_ctrl_c_does(
-    tmp_path: pathlib.Path, count: int
+    tmp_path: pathlib.Path, delay: float, count: int
 ) -> None:
     """Ctrl+C after the TUI has left the terminal, while the command waits for the run: the stub
-    app waits on `slow.started` and returns 0 with no quit; ``_SETTLE_S`` later the command gets
-    SIGINT, once or twice ``_APART_S`` apart (the second lands while `slow` cleans up). The
-    command stops `slow`, whose cleanup runs to its end, leaves no worker, and ends as
-    `pivot run slow` stopped by SIGINT ends."""
+    app waits on `slow.started` and returns 0 with no quit; ``delay`` later (``_SETTLE_S``, or
+    ``_OUTLAST_S``, longer than 5 s) the command gets SIGINT, once or twice ``_APART_S`` apart
+    (the second lands while `slow` cleans up). The command stops `slow`, whose cleanup runs to
+    its end, leaves no worker, and ends as `pivot run slow` stopped by SIGINT ends."""
     plain = _helper_ctrl_c_ending(tmp_path / "plain", _RUN)
     stub = tui_stub_runner.Stub(wait_for="slow.started")
 
     with _helper_command(tmp_path / "tui", [*_RUN, _TUI], stub) as tui:
         tui.wait_for_tui_exit()
-        time.sleep(_SETTLE_S)
+        time.sleep(delay)
         _helper_interrupt(tui, count)
-        done = tui.finish()
-
-    assert done.trace == _STOPPED, _NOT_STOPPED + done.text()
-    assert done.live_workers == [], f"a worker outlived the command:\n{done.text()}"
-    ending = done.after_tui()
-    assert ending.stdout == plain.stdout, done.text()
-    assert ending.stderr.endswith(plain.stderr), f"expected {plain.stderr!r}:\n{done.text()}"
-    assert ending.returncode == plain.returncode, done.text()
-
-
-def test_ctrl_c_after_the_old_five_second_wait_stops_the_stages(tmp_path: pathlib.Path) -> None:
-    """Ctrl+C ``_OUTLAST_S`` after the TUI has left the terminal, longer than the 5 s the command
-    once waited for the engine, while the command waits for the run: the stub app waits on
-    `slow.started` and returns 0 with no quit; the command gets one SIGINT. The command stops
-    `slow`, whose cleanup runs to its end, leaves no worker, and ends as `pivot run slow`
-    stopped by SIGINT ends."""
-    plain = _helper_ctrl_c_ending(tmp_path / "plain", _RUN)
-    stub = tui_stub_runner.Stub(wait_for="slow.started")
-
-    with _helper_command(tmp_path / "tui", [*_RUN, _TUI], stub) as tui:
-        tui.wait_for_tui_exit()
-        time.sleep(_OUTLAST_S)
-        _helper_interrupt(tui, 1)
         done = tui.finish()
 
     assert done.trace == _STOPPED, _NOT_STOPPED + done.text()

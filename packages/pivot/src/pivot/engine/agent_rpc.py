@@ -9,7 +9,7 @@ import pathlib
 import stat
 import threading
 from collections import deque
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict, cast
 
 import anyio
 from pydantic import BaseModel, ValidationError, field_validator
@@ -27,7 +27,7 @@ from pivot.engine.types import (
 from pivot.types import DataDiffResult, OnError, StageExplanation
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable
+    from collections.abc import Callable, Collection
 
     from anyio.abc import SocketListener, SocketStream
     from anyio.streams.memory import MemoryObjectSendStream
@@ -340,8 +340,10 @@ class _LongText(NamedTuple):
 
 
 def _text_size(value: object) -> int:
-    """The bytes of ``value``'s JSON text as ``_encode_wire`` writes it, without the newline."""
-    return len(_encode_wire(value)) - len(b"\n")
+    """The bytes of ``value``'s JSON text as ``_encode_wire`` writes it, without the newline:
+    ``display.to_json`` writes each character outside ASCII as ``\\uXXXX``, so the text's length
+    is its byte count."""
+    return len(display.to_json(_to_wire(value), default=_json_default))
 
 
 def _held_size(version: int, text_size: int) -> int:
@@ -402,22 +404,25 @@ def _add_long_texts(value: object, found: list[_LongText], kept: Collection[str]
     """Add to ``found`` each string value inside ``value``, through its objects and lists, of
     more than ``_CUT_FLOOR`` characters, which a cut can shorten; none of ``value``'s own keys in
     ``kept``."""
-    pairs: Iterable[tuple[Any, object]]
-    set_item: Callable[[Any, str], None]
     if isinstance(value, dict):
         mapping = cast("dict[str, object]", value)
-        pairs = ((key, item) for key, item in mapping.items() if key not in kept)
-        set_item = mapping.__setitem__
+        for key, item in mapping.items():
+            if key not in kept:
+                _add_long_text(item, found, functools.partial(mapping.__setitem__, key))
     elif isinstance(value, list):
         items = cast("list[object]", value)
-        pairs, set_item = enumerate(items), items.__setitem__
+        for index, item in enumerate(items):
+            _add_long_text(item, found, functools.partial(items.__setitem__, index))
+
+
+def _add_long_text(item: object, found: list[_LongText], replace: Callable[[str], None]) -> None:
+    """Add ``item``, a value inside an event that ``replace`` puts a text in place of, to
+    ``found`` when it is a string a cut can shorten (``_add_long_texts``); else each such string
+    inside it."""
+    if isinstance(item, str) and len(item) > _CUT_FLOOR:
+        found.append(_LongText(item, _text_size(item), replace))
     else:
-        return
-    for key, item in pairs:
-        if isinstance(item, str) and len(item) > _CUT_FLOOR:
-            found.append(_LongText(item, _text_size(item), functools.partial(set_item, key)))
-        else:
-            _add_long_texts(item, found)
+        _add_long_texts(item, found)
 
 
 def _fitted_event(event: OutputEvent, text_size: int, room: int) -> OutputEvent:
@@ -793,7 +798,9 @@ class AgentRpcSource:
 
         Refuses to start, with a ``PivotError``, while a server answers on the socket path
         (``claim_socket``). An ``accept`` that fails with an ``OSError`` does not stop it: it
-        logs a warning and accepts again ``_ACCEPT_RETRY_S`` later.
+        accepts again ``_ACCEPT_RETRY_S`` later. The first failure of a run of them logs a
+        warning and the others, until an ``accept`` succeeds, log at debug level, so a lack of
+        file descriptors does not log ten lines a second.
         """
         await claim_socket(self._socket_path)
 
@@ -805,13 +812,20 @@ class AgentRpcSource:
                 if self._ready is not None:
                     self._ready.set()
                 async with anyio.create_task_group() as tg:
+                    failing = False
                     while True:
                         try:
                             conn = await listener.accept()
                         except OSError as err:
-                            _logger.warning("Could not accept an agent connection: %s", err)
+                            _logger.log(
+                                logging.DEBUG if failing else logging.WARNING,
+                                "Could not accept an agent connection: %s",
+                                err,
+                            )
+                            failing = True
                             await anyio.sleep(_ACCEPT_RETRY_S)
                             continue
+                        failing = False
                         tg.start_soon(self._handle_connection, conn, send)
             finally:
                 # A newer serve can take this pathname while this source still accepts clients.
@@ -839,7 +853,8 @@ class AgentRpcSource:
         send: MemoryObjectSendStream[InputEvent],
     ) -> None:
         """Handle a single agent connection until its client closes it, a message breaks the
-        framing, or the server stops. A silent client keeps it: no deadline applies."""
+        framing, handling a request raises an internal error, which is logged, or the server
+        stops. A silent client keeps it: no deadline applies."""
         async with conn:
             try:
                 await self._process_requests(conn, send)
@@ -929,11 +944,7 @@ class AgentRpcSource:
         """
         validated = _validate_json_rpc_request(request)
         if validated is None:
-            return JsonRpcErrorResponse(
-                jsonrpc="2.0",
-                error=JsonRpcErrorDetail(code=-32600, message="Invalid Request"),
-                id=None,
-            )
+            return _json_rpc_error(-32600, "Invalid Request", None)
         method, params, request_id, notification = validated
         response = await self._answer(method, params, request_id, send, notification=notification)
         return None if notification else response

@@ -286,7 +286,7 @@ The TUI (`pivot-tui` package) is **not** an engine sink. It runs in a separate p
 
 The poller thread converts engine output events into typed TUI messages (`TuiStatusMessage`, `TuiLogMessage`, etc.) and feeds them to the Textual app via `post_message()`. UI commands go from the TUI's own RPC client directly to the engine: `stages`, `commit` and `run`, `cancel` when a person confirms the quit prompt in run mode, and `set_on_error` when a person presses `g` in watch mode.
 
-In run mode, `run_tui_with_engine()` waits for the engine thread with no time limit after the TUI exits. After a person's quit, it first stops the engine, which stops the running stages as Ctrl+C does. The command then ends as it ends on Ctrl+C. See [TUI Architecture](tui.md#shutdown).
+In run mode, `run_tui_with_engine()` waits for the engine thread with no time limit after the TUI exits. After a person's quit, it first stops the engine, which stops the running stages as Ctrl+C does. The command then ends as it ends on Ctrl+C, with two exceptions. When the engine failed, the command ends with the engine's error. After `q` while no stage runs, the command reports the run when the run ended before the quit landed. See [TUI Architecture](tui.md#shutdown).
 
 For details, see [TUI Architecture](tui.md).
 

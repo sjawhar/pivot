@@ -4,6 +4,7 @@ import logging
 from typing import TYPE_CHECKING
 
 import anyio
+import anyio.lowlevel
 import watchfiles
 
 from pivot.engine.types import CodeOrConfigChanged, DataArtifactChanged, RunRequested
@@ -141,8 +142,18 @@ class DeferredRequestSource:
         self._make_request = make_request
 
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
-        """Build the request, emit it, then exit."""
-        await send.send(self._make_request())
+        """Build the request and queue it with no scheduler turn between the two, then exit.
+
+        A ``set_on_error`` reply sent before the request is built reaches it. Once queued, a
+        request in the engine's input buffer keeps the mode it was built with, as any queued
+        RPC ``run`` does. Only a full input buffer makes the source wait to queue it.
+        """
+        await anyio.lowlevel.checkpoint()
+        request = self._make_request()
+        try:
+            send.send_nowait(request)
+        except anyio.WouldBlock:
+            await send.send(request)
 
 
 class FilesystemSource:

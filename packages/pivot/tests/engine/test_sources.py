@@ -101,11 +101,9 @@ async def test_one_shot_source_request_carries_no_id_and_no_reply() -> None:
         sources.OneShotSource(stages=["train"], force=False, reason="cli")
     )
 
-    assert [
-        {key: event.get(key, "absent") for key in ("run_id", "reply")}
-        for event in (deferred, built)
-    ] == [{"run_id": None, "reply": None}] * 2, "neither request carries a run id or a reply"
-    assert deferred == request, "the source sends the session's request, built when it runs"
+    assert deferred == request, (
+        "the source sends the session's request, built when it runs, with no run id and no reply"
+    )
     assert built == request, "the source sends its options with no run id and no reply"
 
 

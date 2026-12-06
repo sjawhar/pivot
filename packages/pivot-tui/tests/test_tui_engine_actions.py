@@ -239,16 +239,6 @@ async def _helper_mount_again(app: run_tui.PivotApp) -> None:
     await app.on_mount()
 
 
-def _helper_connected(client: _RecordingClient) -> _RecordingClient | None:
-    """The app talks to ``client``."""
-    return client
-
-
-def _helper_not_connected(client: _RecordingClient) -> _RecordingClient | None:
-    """The app has no client connection, so ``client`` sees no call."""
-    return None
-
-
 async def _helper_wait_until(pilot: Pilot[None], done: Callable[[], bool], what: str) -> None:
     """Let the app run until ``done()`` holds; fail, naming ``what``, if it does not hold
     within ``_WAIT_SECONDS``."""
@@ -434,78 +424,73 @@ async def test_quit_in_run_mode_sets_quit_requested(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("attach", "outcome", "sent", "exit_message"),
+    ("outcome", "exit_message"),
     [
         pytest.param(
-            _helper_connected,
             _Raise(pivot_tui.rpc_client_impl.RpcError(-32601, "Method not found")),
-            [_CANCEL, _DISCONNECT],
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: Method not found.",
             id="error-reply",
         ),
         pytest.param(
-            _helper_connected,
             _Raise(TimeoutError()),
-            [_CANCEL, _DISCONNECT],
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: no reply.",
             id="no-reply",
         ),
         pytest.param(
-            _helper_connected,
             _Raise(anyio.EndOfStream()),
-            [_CANCEL, _DISCONNECT],
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: connection lost.",
             id="end-of-stream",
         ),
         pytest.param(
-            _helper_connected,
             _Raise(anyio.BrokenResourceError()),
-            [_CANCEL, _DISCONNECT],
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: connection lost.",
             id="broken-resource",
         ),
         pytest.param(
-            _helper_connected,
             _Raise(anyio.ClosedResourceError()),
-            [_CANCEL, _DISCONNECT],
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: connection lost.",
             id="closed-resource",
         ),
         pytest.param(
-            _helper_connected,
             _Reply(False),
-            [_CANCEL, _DISCONNECT],
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: the engine did not accept it.",
             id="not-accepted",
-        ),
-        pytest.param(
-            _helper_not_connected,
-            _Reply(True),
-            list[_Call](),
-            "Run cancelled: 1 running stage(s) stopped. The cancel request failed: no client connection.",
-            id="no-client",
         ),
     ],
 )
 async def test_failed_cancel_still_exits_and_names_the_failure(
-    attach: Callable[[_RecordingClient], _RecordingClient | None],
-    outcome: _Outcome,
-    sent: list[_Call],
-    exit_message: str,
+    outcome: _Outcome, exit_message: str
 ) -> None:
     """A confirmed quit whose cancel fails still exits, and the exit message names the failure."""
     client = _RecordingClient()
     client.script("cancel", outcome)
-    app = run_tui.PivotApp(stage_names=_STAGES, client=attach(client))
+    app = run_tui.PivotApp(stage_names=_STAGES, client=client)
 
     async with app.run_test() as pilot:
         await _helper_start_run(app, pilot, ["demo/a"])
         sent_before = len(client.calls)
         await _helper_answer_quit_prompt(app, pilot, "y")
 
-        assert client.calls[sent_before:] == sent, "the TUI tries the cancel once if it can"
+        assert client.calls[sent_before:] == [_CANCEL, _DISCONNECT], "the TUI tries the cancel once"
         assert app.return_code == 0, "the TUI exits although the cancel failed"
         assert app.exit_message == exit_message, "the exit message names the failure"
+
+
+@pytest.mark.asyncio
+async def test_failed_cancel_without_a_client_names_it() -> None:
+    """A confirmed quit with no client connection still exits, and the exit message says that
+    the cancel request failed for want of a client connection."""
+    app = run_tui.PivotApp(stage_names=_STAGES)
+
+    async with app.run_test() as pilot:
+        await _helper_start_run(app, pilot, ["demo/a"])
+        await _helper_answer_quit_prompt(app, pilot, "y")
+
+        assert app.return_code == 0, "the TUI exits without a client connection"
+        assert app.exit_message == (
+            "Run cancelled: 1 running stage(s) stopped. "
+            "The cancel request failed: no client connection."
+        ), "the exit message names the missing client connection"
 
 
 # =============================================================================
@@ -605,20 +590,10 @@ async def test_quick_toggles_send_alternate_modes_in_press_order() -> None:
             "Invalid params: mode must be one of: fail, keep_going",
             id="error-reply",
         ),
-        pytest.param(_Raise(TimeoutError()), "Engine did not answer in time", id="no-reply"),
-        pytest.param(
-            _Raise(anyio.EndOfStream()), "Engine closed the connection", id="end-of-stream"
-        ),
-        pytest.param(
-            _Raise(anyio.BrokenResourceError()),
-            "Engine closed the connection",
-            id="broken-resource",
-        ),
-        pytest.param(
-            _Raise(anyio.ClosedResourceError()),
-            "Engine closed the connection",
-            id="closed-resource",
-        ),
+        pytest.param(_Raise(TimeoutError()), "no reply", id="no-reply"),
+        pytest.param(_Raise(anyio.EndOfStream()), "connection lost", id="end-of-stream"),
+        pytest.param(_Raise(anyio.BrokenResourceError()), "connection lost", id="broken-resource"),
+        pytest.param(_Raise(anyio.ClosedResourceError()), "connection lost", id="closed-resource"),
         pytest.param(_Reply(False), "the engine did not accept it", id="not-accepted"),
     ],
 )
@@ -639,11 +614,9 @@ async def test_failed_toggle_keeps_the_mode_and_shows_the_error(
         await app.workers.wait_for_complete()
 
         notices = _helper_notices(notify)
-        assert [severity for _, severity in notices] == ["error"], (
-            f"one error notification, got {notices}"
+        assert notices == [(f"Keep-going toggle failed: {shown}", "error")], (
+            f"one error notification, naming the error, got {notices}"
         )
-        # The plan fixes the error each notification names, not the words around it
-        assert shown in notices[0][0], f"the notification names the error, got {notices}"
         assert app.title == _WATCHING, "the title keeps the accepted fail"
         assert client.calls[sent_before:] == [_ASK_KEEP_GOING], "the press asked for keep_going"
 

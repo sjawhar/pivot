@@ -14,15 +14,16 @@ When running in watch mode with the TUI, Pivot starts an Agent Server that expos
 
 **Security:** Socket permissions `0o600` (owner-only read/write)
 
-**Connections:** A client can keep a connection open for as long as it needs it. The server never closes a connection because its client is silent. It closes a connection only in these three cases:
+**Connections:** A client can keep a connection open for as long as it needs it. The server never closes a connection because its client is silent. It closes a connection only in these four cases:
 
 1. The client closes its end. A client process that dies closes its end too, because the kernel closes its socket.
 2. A message breaks the framing: 1 MiB (1,048,576 bytes) arrives with no newline. The server sends error `-32600` "Request too large" with `"id": null`, then closes the connection.
-3. The server stops.
+3. An internal error occurs while the server handles a request: any exception but the `ValueError` or `PivotError` of a query, which gets an error reply. The server logs the error and closes that connection. The other connections stay open.
+4. The server stops.
 
 The server reads the lines of one connection one at a time, and it answers each line before it reads the next one. It serves all connections at the same time.
 
-When the server cannot accept a connection (for example, the process has no free file descriptor: `EMFILE` or `ENFILE`), it logs a warning, waits 0.1 s and tries again. The connection waits in the socket's backlog until the server accepts it. The server does not stop.
+When the server cannot accept a connection (for example, the process has no free file descriptor: `EMFILE` or `ENFILE`), it waits 0.1 s and tries again. It logs the first failure as a warning. It logs each next failure at debug level, until an accept succeeds. The connection waits in the socket's backlog until the server accepts it. The server does not stop.
 
 **One server for each socket:** Each command that serves the socket first connects to it, for at most 1 s. When a server answers, or when the connect does not finish in 1 s, the command exits 1 before it starts a worker or the TUI. Its message names the socket path, relative to the project root when the path is inside the project: `A server already listens on .pivot/agent.sock. Stop it, or remove .pivot/agent.sock if no server runs.` The first server keeps its socket and its clients. When no server listens on the socket file (a stale socket, for example after a SIGKILL), the new server removes the file and starts. It also removes a regular file, a FIFO or a symbolic link at the path. A directory at the path, or a socket that refuses the connect for lack of access, also makes the command exit 1.
 

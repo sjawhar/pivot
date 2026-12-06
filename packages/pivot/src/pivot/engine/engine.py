@@ -272,52 +272,10 @@ def _same_options(first: RunRequested, second: RunRequested) -> bool:
     )
 
 
-def _merge_run_requests(
-    earlier: RunRequested, later: RunRequested, *, is_named: Callable[[str | None], bool]
-) -> RunRequested:
-    """One request that runs everything ``earlier`` and ``later`` would run, for two requests
-    with the same options (``_same_options``): requests whose options differ run apart.
-
-    A restart replays this instead of ``later`` alone, so it never narrows what was going to run:
-    the stages are the union (None, all stages, wins), the merged run is forced if either was, and
-    dependencies are resolved unless both ran single stages. The reason and the options come from
-    ``later``, the newest request.
-
-    The id is the one a reply named (``is_named``) when either request has one, so the run it
-    names runs both requests; else ``earlier``'s id, else ``later``'s. Two ids a reply named never
-    meet here: ``Engine._joins`` keeps their requests apart. Each request is answered when the
-    engine first takes it, so the merge carries no reply stream.
-    """
-    stages = (
-        None
-        if earlier["stages"] is None or later["stages"] is None
-        else list(dict.fromkeys([*earlier["stages"], *later["stages"]]))
-    )
-    return RunRequested(
-        type="run_requested",
-        stages=stages,
-        force=earlier["force"] or later["force"],
-        reason=later["reason"],
-        single_stage=earlier["single_stage"] and later["single_stage"],
-        parallel=later["parallel"],
-        max_workers=later["max_workers"],
-        resource_capacity=later["resource_capacity"],
-        no_commit=later["no_commit"],
-        on_error=later["on_error"],
-        cache_dir=later["cache_dir"],
-        allow_uncached_incremental=later["allow_uncached_incremental"],
-        checkout_missing=later["checkout_missing"],
-        run_id=later["run_id"]
-        if is_named(later["run_id"])
-        else earlier["run_id"] or later["run_id"],
-        reply=None,
-    )
-
-
-def _made_in_an_earlier_second(run_id: str, other: str | None) -> bool:
+def _made_in_an_earlier_second(run_id: str | None, other: str | None) -> bool:
     """Whether run id ``run_id`` carries an earlier time than run id ``other``, to the second
-    (``run_history.run_id_time``); False when either carries none."""
-    made = run_history.run_id_time(run_id)
+    (``run_history.run_id_time``); False when either is None or carries no time."""
+    made = None if run_id is None else run_history.run_id_time(run_id)
     other_made = None if other is None else run_history.run_id_time(other)
     return made is not None and other_made is not None and made < other_made
 
@@ -1481,12 +1439,13 @@ class Engine:
         If already running, coalesces into a restart: cancels the current run and queues the new
         event, replayed once that run ends. Queued requests with the same options
         (``_same_options``) merge into one replay, which the cancelled run's request joins;
-        requests whose options differ run one after another, the cancelled run's first (or after
-        each waiting request whose id a reply named earlier, ``_queue_cancelled_request``), then
-        the oldest. When a reload was deferred to that run's end, its re-run runs first, with
-        the queued restart of its options folded in, and the others replay after it. While a
-        run is cancelling, the event joins the queue. An explicit cancel, before or after, keeps
-        the cancelled run's stages out of the replay.
+        requests whose options differ run one after another, the oldest first. The cancelled
+        run's request, merged or alone, goes after each waiting request whose id carries an
+        earlier second than the id it runs under (``_queue_cancelled_request``), else first.
+        When a reload was deferred to that run's end, its re-run runs first, with the queued
+        restart of its options folded in, and the others replay after it. While a run is
+        cancelling, the event joins the queue. An explicit cancel, before or after, keeps the
+        cancelled run's stages out of the replay.
 
         Only a request whose client waits for an id gets its id when it is queued
         (``_name_queued``), as does the request of a run a restart cancels, whose id is made
@@ -1498,7 +1457,7 @@ class Engine:
             if missing is None or not recover_missing:
                 _logger.debug("Pipeline invalid - ignoring run request until it is fixed")
                 return RunReply(run_id=None, error=self._pipeline_error)
-            event = _merge_run_requests(missing.request, event, is_named=self._is_named)
+            event = self._merge_run_requests(missing.request, event)
 
         if self._run_state == _RunState.RUNNING:
             # Coalesce: hold the cancelled run's request apart, queued only at replay, under an
@@ -1529,7 +1488,7 @@ class Engine:
             if kept is None:
                 await self._end_unrun_request(pending)
             else:
-                event = _merge_run_requests(kept, event, is_named=self._is_named)
+                event = self._merge_run_requests(kept, event)
 
         # The run spends its id: the copy kept for a replay (a restart's cancel, a missing
         # input) has none, and of the cancelled runs' ids only those still waiting stay
@@ -1636,9 +1595,7 @@ class Engine:
         id."""
         for index, queued in enumerate(self._restart_pending):
             if self._joins(queued, request):
-                self._restart_pending[index] = _merge_run_requests(
-                    queued, request, is_named=self._is_named
-                )
+                self._restart_pending[index] = self._merge_run_requests(queued, request)
                 return index
         self._restart_pending.append(request)
         return len(self._restart_pending) - 1
@@ -1678,15 +1635,54 @@ class Engine:
             self._is_named(queued["run_id"]) and self._is_named(request["run_id"])
         )
 
+    def _merge_run_requests(self, earlier: RunRequested, later: RunRequested) -> RunRequested:
+        """One request that runs everything ``earlier`` and ``later`` would run, for two requests
+        with the same options (``_same_options``): requests whose options differ run apart.
+
+        A restart replays this instead of ``later`` alone, so it never narrows what was going to
+        run: the stages are the union (None, all stages, wins), the merged run is forced if
+        either was, and dependencies are resolved unless both ran single stages. The reason and
+        the options come from ``later``, the newest request.
+
+        The id is the one a reply named (``_is_named``) when either request has one, so the run
+        it names runs both requests; else ``earlier``'s id, else ``later``'s. Two ids a reply
+        named never meet here: ``_joins`` keeps their requests apart. Each request is answered
+        when the engine first takes it, so the merge carries no reply stream.
+        """
+        stages = (
+            None
+            if earlier["stages"] is None or later["stages"] is None
+            else list(dict.fromkeys([*earlier["stages"], *later["stages"]]))
+        )
+        return RunRequested(
+            type="run_requested",
+            stages=stages,
+            force=earlier["force"] or later["force"],
+            reason=later["reason"],
+            single_stage=earlier["single_stage"] and later["single_stage"],
+            parallel=later["parallel"],
+            max_workers=later["max_workers"],
+            resource_capacity=later["resource_capacity"],
+            no_commit=later["no_commit"],
+            on_error=later["on_error"],
+            cache_dir=later["cache_dir"],
+            allow_uncached_incremental=later["allow_uncached_incremental"],
+            checkout_missing=later["checkout_missing"],
+            run_id=later["run_id"]
+            if self._is_named(later["run_id"])
+            else earlier["run_id"] or later["run_id"],
+            reply=None,
+        )
+
     def _queue_cancelled_request(self) -> None:
-        """Queue the cancelled run's request to replay. Merged with the first queued request it
-        joins (``_joins``), if there is one, it goes first. Alone it goes first too, unless a
-        waiting request's id that a reply named carries an earlier second than its own id (a
-        restart queued while the replay of an earlier cancel ran): then it goes after the last
-        such request, so runs start in the order of their ids. A run is cancelled only for a
-        restart, so its request replays even when a reload removed every stage of the restarts
-        that cancelled it. Its own id, which no reply named, needs no end when a reload empties
-        it.
+        """Queue the cancelled run's request to replay, merged with the first queued request it
+        joins (``_joins``), if there is one. It goes right after the last waiting request whose
+        id, a reply's or another cancelled run's, carries an earlier second than the id it runs
+        under, or first when none does, so runs start in the order of their ids: the requests
+        behind it carry later ids, or no id yet, which they get when their runs start. A run is
+        cancelled only for a restart, so its request replays even when a reload removed every
+        stage of the restarts that cancelled it. Its own id, which no reply named, needs no end
+        when a reload empties it.
 
         The cancelled run's request is held apart until now so an explicit cancel made after the
         restart was queued can still drop it. It loses here the stages the loaded pipeline no
@@ -1701,17 +1697,12 @@ class Engine:
         if cancelled is None:
             return
         queued = self._take_queued(cancelled)
-        if queued is not None:
-            self._restart_pending.insert(
-                0, _merge_run_requests(cancelled, queued, is_named=self._is_named)
-            )
-            return
+        request = cancelled if queued is None else self._merge_run_requests(cancelled, queued)
         position = 0
         for index, waiting in enumerate(self._restart_pending):
-            run_id = waiting["run_id"]
-            if self._is_named(run_id) and _made_in_an_earlier_second(run_id, cancelled["run_id"]):
+            if _made_in_an_earlier_second(waiting["run_id"], request["run_id"]):
                 position = index + 1
-        self._restart_pending.insert(position, cancelled)
+        self._restart_pending.insert(position, request)
 
     async def _replay_restarts(self) -> None:
         """Replay the first request that waits when no run runs, after the cancelled run's

@@ -1,8 +1,8 @@
 """The arguments the command line builds ``pivot_tui.run.PivotApp`` with.
 
-pivot-tui as it was before the TUI sent ``cancel`` itself must keep working under this pivot, so
-each ``PivotApp(`` call passes only arguments that its ``PivotApp.__init__`` accepts, written out
-here, and no longer passes ``cancel_event``, which nothing reads.
+pivot-tui 0.12.8, whose TUI does not send ``cancel`` itself, must keep working under this pivot,
+so each ``PivotApp(`` call passes only arguments that its ``PivotApp.__init__`` accepts, written
+out here, and does not pass ``cancel_event``, which nothing reads.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from tests.cli import tui_stub_runner
 
 _RUNNER = pathlib.Path(tui_stub_runner.__file__)
 
-# PivotApp.__init__ of pivot-tui before this change: (self, stage_names=None, tui_log=None, *,
+# PivotApp.__init__ of pivot-tui 0.12.8: (self, stage_names=None, tui_log=None, *,
 # cancel_event=None, watch_mode=False, no_commit=False, serve=False, socket_path=None,
 # client=None)
 _POSITIONAL_PARAMETERS = ("stage_names", "tui_log")
@@ -73,9 +73,9 @@ def test_cli_passes_pivot_app_only_arguments_pivot_tui_0_12_8_accepts(
 ) -> None:
     """Each command that builds the TUI (`pivot run --tui`, the one-shot `pivot repro --tui`
     and `pivot repro --watch --tui`), with a real engine and worker, passes PivotApp only
-    arguments that pivot-tui's PivotApp accepted before this change, and not ``cancel_event``.
-    The stub app in PivotApp's place records the arguments, waits until the stage `mark` has
-    run, and returns."""
+    arguments that pivot-tui 0.12.8's PivotApp accepts, and not ``cancel_event``. The stub app
+    in PivotApp's place records the arguments, waits until the stage `mark` has run, and
+    returns."""
     root, home = helpers.git_project(tmp_path)
     markers = tmp_path / "markers"
     markers.mkdir()

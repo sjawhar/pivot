@@ -45,7 +45,7 @@ Each thread has its own anyio event loop — socket connections are never shared
 2. **EventPoller** (in its own thread) polls `events_since(version)` every 100ms, converts raw events to typed TUI messages (`TuiStatusMessage`, `TuiLogMessage`, `TuiWatchMessage`, `TuiReloadMessage`, `TuiExpandedMessage`), and posts them to the TUI via `app.post_message()`. Each `events_since` reply holds at most 1 MiB. The poller moves its version to each event that it reads, so its next poll gets the events that did not fit in the last reply. It ignores an `engine_diagnostic` event, so it does not show an event that a reply replaced with one (see [Agent Server](agent-server.md#events_since)).
 
 3. **TUI commands** go directly from the TUI's main thread to the engine via its own RPC client connection:
-    - `stages`, once the client connects and again after each reload
+    - `stages`, once the client connects and again after each reload that loads a good pipeline (a failed reload keeps the stage list and sends nothing)
     - `commit` on `c`, and `run` on `r` and `R`, in watch mode
     - `cancel` once, when the person confirms the quit prompt in run mode
     - `set_on_error` on `g`, in watch mode

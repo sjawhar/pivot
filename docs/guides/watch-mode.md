@@ -131,7 +131,7 @@ whole process group) shuts the `pivot` command's server down, removes the socket
 Run in-process through `pivot.cli.main()`, serve leaves the caller's signal handlers alone, so
 the caller decides what SIGTERM does.
 
-The server keeps each connection open until the client closes it or the server stops. A client can stay silent for any length of time.
+The server keeps each connection open until the client closes it, a message breaks the framing (1 MiB with no newline: the server answers `-32600` "Request too large", then closes the connection), or the server stops. A client can stay silent for any length of time. See the [connection rule](../architecture/agent-server.md#protocol).
 
 One server serves the socket of a project. While a server answers on the socket, a second `pivot repro --watch --serve` in the same project exits 1 before it starts a worker, and its message names the socket. A `pivot repro --tui`, `pivot run --tui` or `pivot repro --watch --tui` in that project does the same. The first server keeps its socket and its clients. When no server listens on the socket, for example after a SIGKILL, the new server removes the old socket file and starts.
 

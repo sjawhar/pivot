@@ -2550,6 +2550,14 @@ _EVERY_TYPE_CASES = [
 ]
 
 
+def test_events_since_bounds_cases_cover_every_event_type() -> None:
+    """``test_events_since_bounds_every_event_type`` has a case for each member of
+    ``OutputEvent``."""
+    assert {case.values[0] for case in _EVERY_TYPE_CASES} == _helper_output_event_type_names(), (
+        "a case for each member of OutputEvent"
+    )
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("event_type", "text_length", "name_count", "expected", "cut"), _EVERY_TYPE_CASES
@@ -2569,9 +2577,6 @@ async def test_events_since_bounds_every_event_type(
 
     line, reply = await _helper_poll(_helper_source(buffer), 0)
 
-    assert {case.values[0] for case in _EVERY_TYPE_CASES} == _helper_output_event_type_names(), (
-        "a case for each member of OutputEvent"
-    )
     assert len(line) <= _REPLY_BOUND, f"the reply is {len(line)} bytes"
     assert _helper_versions(reply) == (1, [1]), "the event goes alone, at its version"
     shown = reply["result"]["events"][0]["event"]

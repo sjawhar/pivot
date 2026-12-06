@@ -664,7 +664,8 @@ def run_tui_with_engine(
     engine_errors = list[BaseException]()
 
     async def run_engine() -> None:
-        """Run ``engine_fn`` until it ends, or until ``stop_engine`` is set, which cancels it."""
+        """Run ``engine_fn`` until it ends, or, in run mode, until ``stop_engine`` is set, which
+        cancels it."""
         ended = False
 
         async def run_engine_fn() -> None:
@@ -677,20 +678,21 @@ def run_tui_with_engine(
             finally:
                 ended = True
 
-        async def cancel_on_stop(scope: anyio.CancelScope) -> None:
+        async def cancel_on_stop() -> None:
             # Started after engine_fn's task, and checks it before each sleep: an engine_fn that
             # ends before this task first runs keeps no sleep waiting.
             while not ended:
                 if stop_engine.is_set():
-                    scope.cancel()
+                    tg.cancel_scope.cancel()
                     return
                 await anyio.sleep(_ENGINE_STOP_CHECK_S)
 
-        with anyio.CancelScope() as scope:
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(run_engine_fn)
-                tg.start_soon(cancel_on_stop, scope)
-        if not (engine_results or engine_errors or scope.cancelled_caught):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_engine_fn)
+            if result_future is not None:
+                # Only run mode sets stop_engine: watch mode keeps no check waking up
+                tg.start_soon(cancel_on_stop)
+        if not (engine_results or engine_errors or tg.cancel_scope.cancelled_caught):
             # A cancel that no stop asked for ended engine_fn, which left no result
             raise RuntimeError("The engine was cancelled before its run ended")
 

@@ -42,6 +42,8 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from pivot_tui.client import PivotClient
     from pivot_tui.event_poller import EventPoller
 from pivot_tui.diff_panels import InputDiffPanel, OutputDiffPanel
@@ -204,6 +206,23 @@ _MIN_TERMINAL_HEIGHT = 24
 # Constants for commit lock acquisition
 _COMMIT_LOCK_POLL_INTERVAL = 5.0  # seconds between lock attempts
 _COMMIT_LOCK_TIMEOUT = 60.0  # total seconds before giving up
+
+
+async def _rpc_failure(call: Awaitable[bool]) -> str | None:
+    """Await ``call``, a request whose reply says whether the engine accepted it. Return None
+    when it did, else why not: ``"no reply"`` (the reply timed out), ``"connection lost"``, the
+    engine's error message, or ``"the engine did not accept it"``."""
+    from pivot_tui.rpc_client_impl import RpcError
+
+    try:
+        accepted = await call
+    except TimeoutError:
+        return "no reply"
+    except _CONNECTION_ERRORS:
+        return "connection lost"
+    except RpcError as exc:
+        return exc.message
+    return None if accepted else "the engine did not accept it"
 
 
 class PivotApp(textual.app.App[None]):
@@ -1303,25 +1322,14 @@ class PivotApp(textual.app.App[None]):
         Each press starts its worker in press order, and the client sends one request at a time,
         so the requests go out and their replies come back in press order.
         """
-        from pivot_tui.rpc_client_impl import RpcError
-
         try:
-            accepted = await client.set_on_error(mode)
-        except TimeoutError:
-            self.notify(f"Keep-going toggle failed: {_NO_REPLY}", severity="error")
-            return
-        except _CONNECTION_ERRORS:
-            self.notify(f"Keep-going toggle failed: {_CONNECTION_LOST}", severity="error")
-            return
-        except RpcError as exc:
-            self.notify(f"Keep-going toggle failed: {exc.message}", severity="error")
-            return
+            failure = await _rpc_failure(client.set_on_error(mode))
         finally:
             self._on_error_waiting -= 1
             if self._on_error_waiting == 0:
                 self._sent_on_error = None
-        if not accepted:
-            self.notify("Keep-going toggle failed: the engine did not accept it", severity="error")
+        if failure is not None:
+            self.notify(f"Keep-going toggle failed: {failure}", severity="error")
             return
         title = self.title.removeprefix(self._get_keep_going_prefix())
         self._accepted_on_error = mode
@@ -1565,20 +1573,11 @@ class PivotApp(textual.app.App[None]):
         self.exit()
 
     async def _cancel_run(self) -> str | None:
-        """Send ``cancel`` once; return why it failed, or None when the engine accepted it."""
-        from pivot_tui.rpc_client_impl import RpcError
-
+        """Send ``cancel`` once; return why it failed (``_rpc_failure``), or None when the engine
+        accepted it."""
         if self._client is None:
             return "no client connection"
-        try:
-            accepted = await self._client.cancel()
-        except TimeoutError:
-            return "no reply"
-        except _CONNECTION_ERRORS:
-            return "connection lost"
-        except RpcError as exc:
-            return exc.message
-        return None if accepted else "the engine did not accept it"
+        return await _rpc_failure(self._client.cancel())
 
     @textual.work
     async def _quit_with_commit_prompt(self) -> None:  # pragma: no cover

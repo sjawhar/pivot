@@ -87,11 +87,6 @@ def _helper_end_run(eng: engine.Engine, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(eng, "_current_run_id", None)
 
 
-def _helper_no_idle(eng: engine.Engine, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Go from a run to the next with no ``idle`` between, as a cancelled run and its replay
-    do (``Engine._run_execution_task`` starts the replay before it reports idle)."""
-
-
 async def _helper_schedule(
     eng: engine.Engine,
     monkeypatch: pytest.MonkeyPatch,
@@ -155,23 +150,14 @@ async def test_active_stages_are_empty_while_idle(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "between",
-    [
-        pytest.param(_helper_end_run, id="after-idle"),
-        pytest.param(_helper_no_idle, id="replay-after-a-cancel"),
-    ],
-)
 async def test_active_stages_ignore_the_previous_run_before_the_schedule(
     monkeypatch: pytest.MonkeyPatch,
-    between: Callable[[engine.Engine, pytest.MonkeyPatch], None],
 ) -> None:
     """A run that has started but has not built its schedule lists nothing, not the stages of
     the run before it, which the scheduler still holds; once it builds its schedule, it lists
     its own."""
     async with engine.Engine() as eng:
         previous = await _helper_previous_run(eng, monkeypatch)
-        between(eng, monkeypatch)
         _helper_start_run(eng, monkeypatch)
         unscheduled = eng.active_stages()
         await _helper_schedule(eng, monkeypatch, ["new/c"])
