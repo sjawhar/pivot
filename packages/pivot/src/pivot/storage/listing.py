@@ -383,20 +383,28 @@ def tracked_listing_path(pvt_path: pathlib.Path) -> pathlib.Path:
 
 
 CheckedBytes = NewType("CheckedBytes", bytes)
-"""Listing bytes known to hash to the ``DirHash`` they were read for (``check``,
-``read_bytes``); only these reach ``parse``."""
+"""Listing bytes known to hash to the directory hash they were read for (``check_hash``,
+``check``, ``read_bytes``); only these reach ``decode_from`` and ``parse``."""
+
+
+def check_hash(
+    data: bytes, expected: str, source: pathlib.Path | str, *, recorded_by: str
+) -> CheckedBytes:
+    """``data`` as listing bytes for directory hash ``expected``, refused, naming ``source``
+    and ``recorded_by``, unless they hash to ``expected``."""
+    actual = digest(data)
+    if actual != expected:
+        raise exceptions.CorruptListingError(
+            f"{source}: its bytes hash to {actual}, not to the directory hash {expected} "
+            + recorded_by
+        )
+    return CheckedBytes(data)
 
 
 def check(data: bytes, record: DirHash, source: pathlib.Path | str) -> CheckedBytes:
     """``data`` as listing bytes for ``record``, refused, naming ``source``, unless they hash to
     ``record["hash"]``."""
-    actual = digest(data)
-    if actual != record["hash"]:
-        raise exceptions.CorruptListingError(
-            f"{source}: its bytes hash to {actual}, not to the directory hash {record['hash']} "
-            + "its lock or .pvt records"
-        )
-    return CheckedBytes(data)
+    return check_hash(data, record["hash"], source, recorded_by="its lock or .pvt records")
 
 
 class OnStale(enum.Enum):
@@ -588,12 +596,17 @@ def read_bytes_if_matching(
     return _resolve(found, committed, record, cache_dir, on_stale=OnStale.WARN)[0]
 
 
-def parse(data: CheckedBytes, record: DirHash, source: pathlib.Path | str) -> DirListing:
-    """Decode listing bytes checked against ``record``, naming ``source`` on error."""
+def decode_from(data: CheckedBytes, source: pathlib.Path | str) -> DirListing:
+    """Decode checked listing bytes, naming ``source`` on error."""
     try:
-        parsed = decode(data)
+        return decode(data)
     except exceptions.CorruptListingError as e:
         raise exceptions.CorruptListingError(f"{source}: {e}") from e
+
+
+def parse(data: CheckedBytes, record: DirHash, source: pathlib.Path | str) -> DirListing:
+    """Decode listing bytes checked against ``record``, naming ``source`` on error."""
+    parsed = decode_from(data, source)
     sizes = sum(entry["size"] for entry in parsed["files"])
     if len(parsed["files"]) != record["nfiles"] or sizes != record["size"]:
         raise exceptions.CorruptListingError(

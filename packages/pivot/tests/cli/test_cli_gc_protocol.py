@@ -1932,7 +1932,7 @@ def test_pivot_gc_refuses_a_directory_whose_listing_is_gone(tmp_path: pathlib.Pa
 
     out = refused.stdout + refused.stderr
     assert refused.returncode != 0, out
-    assert record["hash"] in out and "no listing of it" in out, out
+    assert record["hash"] in out and "no readable listing of it" in out, out
     flat = " ".join(out.split())
     assert "until its listing is back" in flat and "register entry" not in flat, out
     for path in member_objects:
