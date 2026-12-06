@@ -2576,6 +2576,10 @@ class Engine:
 
                 # Stage must run — lazily create pool on first dispatch
                 started += 1
+                # BET-2424 row 11 plant: 15 ms of this thread's CPU for each stage that runs.
+                plant_end = time.thread_time() + 0.015
+                while time.thread_time() < plant_end:
+                    pass
                 pool = self._ensure_worker_pool()
                 worker_info = executor_core.prepare_worker_info(
                     stage_info,
