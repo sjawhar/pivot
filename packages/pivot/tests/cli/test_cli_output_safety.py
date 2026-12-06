@@ -180,33 +180,41 @@ def test_status_check_imports_warning_hides_the_credential(
     assert _REDACTED_URL in result.stderr, result.stderr
 
 
-def test_remote_list_hides_the_credential_of_a_remote_url(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(["remote", "list"], id="remote-list"),
+        pytest.param(["config", "list"], id="config-list-text"),
+        pytest.param(["config", "list", "--json"], id="config-list-json"),
+    ],
+)
+def test_a_credentialed_remote_url_is_refused_without_its_credential(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, argv: list[str]
 ) -> None:
-    """`pivot remote list` shows the host of a credentialed remote, never its secret."""
+    """A remote URL takes no user-info, so a command that reads the merged config refuses a
+    credentialed one, naming it with its credential hidden, in either format."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _write_remote_config(cwd, f"s3://key:{_SECRET}@bucket/prefix")
 
-        result = runner.invoke(cli.cli, ["remote", "list"])
+        result = runner.invoke(cli.cli, argv)
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert _SECRET not in result.output, result.output
-    assert "s3://***@bucket/prefix" in result.stdout, result.stdout
+    assert "s3://***@bucket/prefix" in result.output, result.output
 
 
 @pytest.mark.parametrize(
     "argv",
     [
-        pytest.param(["config", "list"], id="list-text"),
-        pytest.param(["config", "list", "--json"], id="list-json"),
         pytest.param(["config", "get", "remotes.origin"], id="get-text"),
         pytest.param(["config", "get", "remotes.origin", "--json"], id="get-json"),
     ],
 )
-def test_config_commands_hide_the_credential_of_a_remote_url(
+def test_config_get_hides_the_credential_of_a_remote_url(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, argv: list[str]
 ) -> None:
-    """Every `pivot config` view of a remote URL hides its credential."""
+    """`pivot config get`, which reads one value of one file, shows a stored credentialed URL
+    with its credential hidden."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _write_remote_config(cwd, f"s3://key:{_SECRET}@bucket/prefix")
 
@@ -217,33 +225,26 @@ def test_config_commands_hide_the_credential_of_a_remote_url(
     assert "s3://***@bucket/prefix" in result.stdout, result.stdout
 
 
-def test_config_set_hides_the_credential_it_echoes(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
-) -> None:
-    """`pivot config set` stores the URL as typed and echoes it redacted."""
-    with isolated_pivot_dir(runner, tmp_path) as cwd:
-        url = f"s3://key:{_SECRET}@bucket/prefix"
-
-        result = runner.invoke(cli.cli, ["config", "set", "remotes.origin", url])
-        stored = yaml.safe_load((cwd / ".pivot" / "config.yaml").read_text())
-
-    assert result.exit_code == 0, result.output
-    assert _SECRET not in result.output, result.output
-    assert "s3://***@bucket/prefix" in result.stdout, result.stdout
-    assert stored["remotes"]["origin"] == url, "the configured URL must keep its credential"
-
-
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param(f"ftp://key:{_SECRET}@bucket/prefix", id="bad-scheme"),
+        pytest.param(f"s3://key:{_SECRET}@bucket/prefix", id="user-info"),
+    ],
+)
 def test_config_set_refuses_an_invalid_url_without_echoing_its_credential(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, url: str
 ) -> None:
-    """The error of a refused remote URL hides the credential it carries."""
-    with isolated_pivot_dir(runner, tmp_path):
-        result = runner.invoke(
-            cli.cli, ["config", "set", "remotes.origin", f"ftp://key:{_SECRET}@bucket/prefix"]
-        )
+    """The error of a refused remote URL hides the credential it carries, and nothing is
+    stored."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        config_file = cwd / ".pivot" / "config.yaml"
+        result = runner.invoke(cli.cli, ["config", "set", "remotes.origin", url])
+        stored = config_file.read_text() if config_file.exists() else ""
 
     assert result.exit_code != 0
     assert _SECRET not in result.output, result.output
+    assert _SECRET not in stored, stored
 
 
 def test_get_remote_status_hides_the_credential_of_the_remote_url(
@@ -265,24 +266,21 @@ def test_get_remote_status_hides_the_credential_of_the_remote_url(
     assert result["url"] == "s3://***@bucket/prefix"
 
 
-def test_doctor_hides_the_credential_of_a_remote_url(
+def test_doctor_refuses_a_credentialed_remote_url_without_its_credential(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """`pivot doctor --remote` shows a redacted URL in text and in its JSONL stream."""
+    """`pivot doctor --remote` refuses a credentialed remote URL, in text and in its JSONL
+    stream, with the credential hidden."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _write_remote_config(cwd, f"s3://key:{_SECRET}@bucket/prefix")
 
         text = runner.invoke(cli.cli, ["doctor", "--remote"])
         jsonl = runner.invoke(cli.cli, ["doctor", "--remote", "--json"])
 
-    assert _SECRET not in text.output, text.output
-    assert _SECRET not in jsonl.output, jsonl.output
-    values = [
-        json.loads(line)["value"]
-        for line in jsonl.stdout.splitlines()
-        if json.loads(line).get("name") == "remote:origin"
-    ]
-    assert values == ["s3://***@bucket/prefix"], jsonl.stdout
+    for result in (text, jsonl):
+        assert result.exit_code == 1, result.output
+        assert _SECRET not in result.output, result.output
+        assert "s3://***@bucket/prefix" in result.output, result.output
 
 
 # =============================================================================

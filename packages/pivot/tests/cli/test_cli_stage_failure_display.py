@@ -356,11 +356,13 @@ def test_a_user_stages_traceback_escapes_the_control_characters_it_carries(
     assert _ESCAPE not in out, "a control character reached the terminal"
 
 
-def test_a_remote_urls_credentials_are_hidden_in_the_one_line(tmp_path: pathlib.Path) -> None:
-    """A pivot error naming a remote URL prints that URL with its user-info hidden (#534), and
-    keeps the cause's own text (#530's rule for a PivotError)."""
+def test_a_remote_url_is_named_in_the_one_line_with_its_cause(tmp_path: pathlib.Path) -> None:
+    """A pivot error naming a remote URL prints that URL and keeps the cause's own text (#530's
+    rule for a PivotError). A remote URL takes no user-info, so a configured URL holds none to
+    hide (#534); the CLI's one line goes through `display.safe_message`, which hides any URL's
+    user-info all the same (test_display.py, test_safe_message_escapes_then_redacts)."""
     root = _project(tmp_path, _BIG)
-    url = "s3://reader:sesame@bucket/prefix"
+    url = "s3://bucket/prefix"
     assert _pivot(root, "config", "set", "remotes.origin", url).returncode == 0
     assert _pivot(root, "config", "set", "default_remote", "origin").returncode == 0
     files = root / ".pivot" / "cache" / "files"
@@ -380,9 +382,8 @@ def test_a_remote_urls_credentials_are_hidden_in_the_one_line(tmp_path: pathlib.
     )
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "sesame" not in proc.stdout + proc.stderr, "the password reached the terminal"
     assert (
-        "Error: Cannot set up S3 access for s3://***@bucket/prefix: "
+        "Error: Cannot set up S3 access for s3://bucket/prefix: "
         + "The config profile (pr530-no-such-profile) could not be found"
     ) in proc.stderr.splitlines(), proc.stderr
 
