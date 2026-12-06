@@ -187,14 +187,13 @@ async with Engine(pipeline=pipeline, no_commit=True, on_error=OnError.KEEP_GOING
 
 The Engine uses structured concurrency with anyio:
 
-- All state access occurs within the event loop task in `run()`
-- Sources run in separate tasks but only send events to channels—they don't access engine state
-- Memory channels provide implicit serialization, so no explicit locks are needed
+- Only code on the event loop that runs `run()` changes the run state, the requests that wait and the session's options: the engine's own tasks, and synchronous methods that other tasks of that loop call (the RPC handler's queries, `set_on_error`), which do not await, so each runs whole between two awaits of the engine's tasks
+- `_emit_lock` orders the engine's own emits on the output stream: the events of one emit reach it together
 - Cancellation uses `anyio.Event`, not `threading.Event`
 
 ## Agent RPC Integration
 
-Agent RPC control uses event sources and handlers, not direct Engine methods:
+Agent RPC control goes through an event source and a handler: `run` and `cancel` become input events, and the handler's queries and `set_on_error` call `Engine` methods from the RPC server's tasks, on the engine's event loop:
 
 ```python
 from pivot.engine.agent_rpc import AgentRpcSource, AgentRpcHandler, EventBuffer
@@ -269,7 +268,7 @@ for versioned_event in result["events"]:
 last_version = result["version"]
 ```
 
-Each call returns the oldest events after `last_version` that fit in one RPC reply of at most 1 MiB, and `version` is the version of the last of them. To read all events, call it again from that version until `events` is empty. An event that alone does not fit comes shortened, or as an `engine_diagnostic` event in its place (see [Agent Server](agent-server.md#events_since)).
+Each call returns the oldest events after `last_version` that fit in one RPC reply of at most 1 MiB, and `version` is the version of the last of them. To read all events, call it again from that version until `events` is empty. An event that alone does not fit comes shortened, or as an `engine_diagnostic` event in its place (see [Agent Server](agent-server.md#events_since)). Each event comes as a client receives it, every artifact identity in its `{producer, key}` object form (`rpc_wire.py`); the buffer keeps the engine's events unchanged.
 
 ## TUI Integration
 
@@ -300,6 +299,7 @@ For details, see [TUI Architecture](tui.md).
 | Event sources | `packages/pivot/src/pivot/engine/sources.py` |
 | Event sinks | `packages/pivot/src/pivot/engine/sinks.py` |
 | Agent RPC | `packages/pivot/src/pivot/engine/agent_rpc.py` |
+| Agent RPC wire encoding | `packages/pivot/src/pivot/engine/rpc_wire.py` |
 | TUI launch coordinator | `packages/pivot/src/pivot/cli/_run_common.py` |
 | TUI app | `packages/pivot-tui/src/pivot_tui/run.py` |
 

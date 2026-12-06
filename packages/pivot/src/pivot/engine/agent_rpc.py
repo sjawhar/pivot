@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import enum
-import functools
 import itertools
 import json
 import logging
@@ -10,16 +8,15 @@ import pathlib
 import stat
 import threading
 from collections import deque
-from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NoReturn, TypedDict, cast
 
 import anyio
 from pydantic import BaseModel, ValidationError, field_validator
 
 from pivot import display, exceptions, project, types, unix_socket
-from pivot.engine import stage_queries
+from pivot.engine import rpc_wire, stage_queries
 from pivot.engine.types import (
     CancelRequested,
-    EngineDiagnostic,
     EngineState,
     OutputEvent,
     RunReply,
@@ -28,8 +25,6 @@ from pivot.engine.types import (
 from pivot.types import DataDiffResult, OnError, StageExplanation
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
-
     from anyio.abc import SocketListener, SocketStream
     from anyio.streams.memory import MemoryObjectSendStream
 
@@ -49,49 +44,11 @@ __all__ = [
 
 _logger = logging.getLogger(__name__)
 
-_MAX_VERSION = 2**63 - 1
-
-
-def _json_default(obj: object) -> object:
-    """Encode enums by value, and a diff result's numpy and pandas values as `--json` does."""
-    if isinstance(obj, enum.Enum):
-        return obj.value
-    from pivot.show import data as data_mod
-
-    return data_mod.json_default(obj)
-
-
-def _identity_json(ref: types.ArtifactRef) -> types.ArtifactIdentityJson:
-    return types.identity_to_json(ref.identity)
-
-
-def _to_wire(value: object) -> object:
-    """Return ``value`` with every ArtifactIdentity in its ``{producer, key}`` object form.
-
-    ArtifactIdentity is a NamedTuple, which ``json.dumps`` would write as an array without
-    consulting ``default``, so identities are converted before encoding.
-    """
-    if isinstance(value, types.ArtifactIdentity):
-        return types.identity_to_json(value)
-    if isinstance(value, dict):
-        mapping = cast("dict[str, object]", value)
-        return {key: _to_wire(item) for key, item in mapping.items()}
-    if isinstance(value, (list, tuple)):
-        items = cast("list[object] | tuple[object, ...]", value)
-        return [_to_wire(item) for item in items]
-    return value
-
-
-def _wire_text(value: object) -> str:
-    """``value``'s JSON text as a client receives it, without the newline, each ArtifactIdentity
-    in its object form (``_to_wire``). The text is ASCII: ``display.to_json`` writes each
-    character outside ASCII as ``\\uXXXX``, so its length is its byte length."""
-    return display.to_json(_to_wire(value), default=_json_default)
-
 
 def _encode_wire(message: object) -> bytes:
-    """Encode one JSON-RPC message as a newline-terminated line, as clients receive it."""
-    return _wire_text(message).encode() + b"\n"
+    """Encode one JSON-RPC message as a newline-terminated line, as clients receive it
+    (``rpc_wire.wire_text``)."""
+    return rpc_wire.wire_text(message).encode() + b"\n"
 
 
 # JSON-RPC 2.0: an id is a string, a number or null; a notification has no id member
@@ -185,18 +142,8 @@ class CommitResult(TypedDict):
     failed: list[str]
 
 
-class VersionedEvent(TypedDict):
-    """Event with version number."""
-
-    version: int
-    event: OutputEvent
-
-
-class EventsResult(TypedDict):
-    """Result of events_since query."""
-
-    version: int
-    events: list[VersionedEvent]
+VersionedEvent = rpc_wire.VersionedEvent
+EventsResult = rpc_wire.EventsResult
 
 
 type QueryResult = (
@@ -337,167 +284,6 @@ def _validate_stages_param(raw: object) -> list[str] | None | str:
             return "stages must be list of strings"
     # After validation, we know all items are strings
     return cast("list[str]", raw)
-
-
-# =============================================================================
-# events_since: each reply line holds at most 1 MiB
-# =============================================================================
-
-# pivot-tui reads a reply line only when its newline comes within its first 1 MiB
-# (`RpcPivotClient._read_response`), so an `events_since` reply line, its newline included, holds
-# at most this many bytes as `_encode_wire` writes it
-_MAX_REPLY_SIZE = 1024 * 1024
-# A reply cuts a string value of an event that alone does not fit to its first this many characters
-_CUT_FLOOR = 1024
-# The keys of an event whose values a reply never cuts
-_KEPT_WHOLE = frozenset({"type", "run_id"})
-# The bytes of a held event (`VersionedEvent`) beside the digits of its version and its event's text
-_HELD_EVENT_FRAME = len(display.to_json({"version": 0, "event": 0})) - len("00")
-# The bytes between two held events in a reply's list
-_HELD_EVENT_SEPARATOR = len(display.to_json([0, 0])) - len(display.to_json([0])) - len("0")
-
-
-class _LongText(NamedTuple):
-    """A string value of an event that a cut can shorten, in the copy of the event a reply holds."""
-
-    value: str
-    # The bytes of its JSON text
-    size: int
-    # Puts a text in its place
-    replace: Callable[[str], None]
-
-
-def _text_size(value: object) -> int:
-    """The bytes of ``value``'s JSON text as ``_encode_wire`` writes it, without the newline
-    (``_wire_text``)."""
-    return len(_wire_text(value))
-
-
-def _held_size(version: int, text_size: int) -> int:
-    """The bytes of a held event of ``version`` whose event's JSON text is ``text_size`` bytes."""
-    return _HELD_EVENT_FRAME + len(str(version)) + text_size
-
-
-def _events_room(request_id: JsonRpcId) -> int:
-    """The bytes that an ``events_since`` reply line to ``request_id`` leaves for the digits of its
-    ``version`` and for the held events in its list, the id written as ``_encode_wire`` writes it
-    (each character outside ASCII as ``\\uXXXX``)."""
-    empty = JsonRpcSuccessResponse(
-        jsonrpc="2.0", result=EventsResult(version=0, events=list[VersionedEvent]()), id=request_id
-    )
-    return _MAX_REPLY_SIZE - (len(_encode_wire(empty)) - len("0"))
-
-
-def _stand_in(
-    event_type: str, size: int, *, seq: int | None, run_id: str | None
-) -> EngineDiagnostic:
-    """The ``engine_diagnostic`` that a reply holds in place of an event of ``event_type`` whose
-    JSON text of ``size`` bytes does not fit in one reply, even cut. It keeps the event's ``seq``
-    and ``run_id``."""
-    stand_in = EngineDiagnostic(
-        type="engine_diagnostic",
-        message=f"Event {event_type} of {size} bytes left out of this reply",
-        detail=f"The event did not fit in one events_since reply of at most {_MAX_REPLY_SIZE} bytes.",
-    )
-    if seq is not None:
-        stand_in["seq"] = seq
-    if run_id is not None:
-        stand_in["run_id"] = run_id
-    return stand_in
-
-
-# The longest `type` of a member of `OutputEvent`, which the largest stand-in names
-_LONGEST_EVENT_TYPE = "engine_state_changed"
-# The characters of a run id as `run_history.generate_run_id` makes it: YYYYMMDD_HHMMSS_<8 hex>
-_RUN_ID_LENGTH = 24
-
-
-def _stand_in_room() -> int:
-    """The room (``_events_room``) that a reply needs for the largest stand-in (``_stand_in``) at
-    the largest version: the one for the longest event type of ``OutputEvent``, a size of the
-    largest 64-bit count, the largest seq, and a run id of ``_RUN_ID_LENGTH`` characters. A
-    reply to a request id that leaves this room holds at least one event."""
-    largest = _stand_in(_LONGEST_EVENT_TYPE, 2**64 - 1, seq=2**63 - 1, run_id="0" * _RUN_ID_LENGTH)
-    return len(str(_MAX_VERSION)) + _held_size(_MAX_VERSION, _text_size(largest))
-
-
-# What `EventBuffer.events_since` fills by default: the room of a reply whose id is null
-_DEFAULT_ROOM = _events_room(None)
-# A request id that leaves an `events_since` reply less room than this is refused
-_STAND_IN_ROOM = _stand_in_room()
-
-
-def _add_long_texts(value: object, found: list[_LongText], kept: Collection[str] = ()) -> None:
-    """Add to ``found`` each string value inside ``value``, through its objects and lists, of
-    more than ``_CUT_FLOOR`` characters, which a cut can shorten; none of ``value``'s own keys in
-    ``kept``."""
-    if isinstance(value, dict):
-        mapping = cast("dict[str, object]", value)
-        for key, item in mapping.items():
-            if key not in kept:
-                _add_long_text(item, found, functools.partial(mapping.__setitem__, key))
-    elif isinstance(value, list):
-        items = cast("list[object]", value)
-        for index, item in enumerate(items):
-            _add_long_text(item, found, functools.partial(items.__setitem__, index))
-
-
-def _add_long_text(item: object, found: list[_LongText], replace: Callable[[str], None]) -> None:
-    """Add ``item``, a value inside an event that ``replace`` puts a text in place of, to
-    ``found`` when it is a string a cut can shorten (``_add_long_texts``); else each such string
-    inside it."""
-    if isinstance(item, str) and len(item) > _CUT_FLOOR:
-        found.append(_LongText(item, _text_size(item), replace))
-    else:
-        _add_long_texts(item, found)
-
-
-def _fitted_event(event: OutputEvent, text_size: int, room: int) -> OutputEvent:
-    """``event``, whose JSON text of ``text_size`` bytes is over ``room``, as one reply holds it
-    alone: its string values cut, the longest first, until its text fits in ``room``. A cut keeps
-    a value's first ``_CUT_FLOOR`` characters and ends with ``… [<n> characters cut]``, and is
-    made only when it shortens the value. An event still over ``room`` gives its place to an
-    ``engine_diagnostic`` (``_stand_in``). The cuts go to a copy: ``event`` stays whole for the
-    buffer and the other sinks."""
-    wire = _to_wire(event)
-    texts = list[_LongText]()
-    _add_long_texts(wire, texts, _KEPT_WHOLE)
-    size = text_size
-    for text in sorted(texts, key=lambda text: text.size, reverse=True):
-        if size <= room:
-            break
-        cut = f"{text.value[:_CUT_FLOOR]}… [{len(text.value) - _CUT_FLOOR} characters cut]"
-        cut_size = _text_size(cut)
-        if cut_size < text.size:
-            text.replace(cut)
-            size -= text.size - cut_size
-    if size <= room:
-        return cast("OutputEvent", wire)
-    return _stand_in(event["type"], text_size, seq=event.get("seq"), run_id=event.get("run_id"))
-
-
-def _held_events(waiting: list[tuple[int, OutputEvent]], room: int) -> list[VersionedEvent]:
-    """The oldest of the ``waiting`` events, each with its version, that one ``events_since``
-    reply holds whole in ``room`` (``_events_room``) beside the version of the last one held;
-    when the oldest alone does not fit, that one alone, cut or replaced (``_fitted_event``).
-    Each event is encoded once, and the reply's size is their sum."""
-    held = list[VersionedEvent]()
-    used = 0
-    for version, event in waiting:
-        digits = len(str(version))
-        text_size = _text_size(event)
-        size = (_HELD_EVENT_SEPARATOR if held else 0) + _held_size(version, text_size)
-        # The reply's version is the last held event's, so its digits take room too
-        if used + size + digits <= room:
-            held.append(VersionedEvent(version=version, event=event))
-            used += size
-            continue
-        if not held:
-            event_room = room - digits - _held_size(version, 0)
-            fitted = _fitted_event(event, text_size, event_room)
-            held.append(VersionedEvent(version=version, event=fitted))
-        break
-    return held
 
 
 # =============================================================================
@@ -650,18 +436,18 @@ class AgentRpcHandler:
         (``Engine.set_on_error``)."""
         self._engine.set_on_error(mode)
 
-    def events_since(self, version: object, *, room: int = _DEFAULT_ROOM) -> EventsResult:
-        """The events after ``version``, an integer between 0 and ``_MAX_VERSION``, that one reply
-        holds in ``room``: the bytes its line leaves for its version and its events
-        (``_events_room``; by default, those of a reply whose id is null). See
+    def events_since(self, version: object, *, room: int = rpc_wire.DEFAULT_ROOM) -> EventsResult:
+        """The events after ``version``, an integer between 0 and ``rpc_wire.MAX_VERSION``, that
+        one reply holds in ``room``: the bytes its line leaves for its version and its events
+        (``rpc_wire.events_room``; by default, those of a reply whose id is null). See
         ``EventBuffer.events_since``."""
         if self._event_buffer is None:
             raise ValueError("Event buffer not configured")
         # Note: isinstance(True, int) is True in Python, so check bool explicitly
         if isinstance(version, bool) or not isinstance(version, int):
-            raise ValueError(f"version must be integer between 0 and {_MAX_VERSION}")
-        if version < 0 or version > _MAX_VERSION:
-            raise ValueError(f"version must be integer between 0 and {_MAX_VERSION}")
+            raise ValueError(f"version must be integer between 0 and {rpc_wire.MAX_VERSION}")
+        if version < 0 or version > rpc_wire.MAX_VERSION:
+            raise ValueError(f"version must be integer between 0 and {rpc_wire.MAX_VERSION}")
         return self._event_buffer.events_since(version, room=room)
 
     def _stage_param(self, params: dict[str, object]) -> tuple[str, PipelineLike]:
@@ -733,8 +519,8 @@ class AgentRpcHandler:
                 reg_info = stage_queries.stage_info(self._engine, pipeline, stage)
                 return QueryStageInfoResult(
                     name=stage,
-                    deps=[_identity_json(dep) for dep in reg_info["deps"].values()],
-                    outs=[_identity_json(out) for out in reg_info["outs"]],
+                    deps=[rpc_wire.identity_json(dep) for dep in reg_info["deps"].values()],
+                    outs=[rpc_wire.identity_json(out) for out in reg_info["outs"]],
                 )
             case "diff_output":
                 path = params.get("path")
@@ -1031,8 +817,8 @@ class AgentRpcSource:
         if self._handler is not None:
             try:
                 if method == "events_since":
-                    room = _events_room(request_id)
-                    if room < _STAND_IN_ROOM:
+                    room = rpc_wire.events_room(request_id)
+                    if room < rpc_wire.STAND_IN_ROOM:
                         # A reply that repeats this id could not hold one event, so a client
                         # polling with it would never move its version
                         return _json_rpc_error(-32600, "Request id too long", None)
@@ -1180,14 +966,14 @@ class EventBuffer:
     def handle_sync(self, event: OutputEvent) -> None:
         """Store event with version number (sync, thread-safe).
 
-        The version wraps from _MAX_VERSION to 1 to prevent overflow; ``events_since`` pages
-        forward across the wrap.
+        The version wraps from ``rpc_wire.MAX_VERSION`` to 1 to prevent overflow;
+        ``events_since`` pages forward across the wrap.
         """
         stored = _shown_event(event)
         with self._lock:
             self._version += 1
             # Wrap version to prevent overflow
-            if self._version > _MAX_VERSION:
+            if self._version > rpc_wire.MAX_VERSION:
                 self._version = 1
             self._events.append((self._version, stored))
 
@@ -1195,16 +981,19 @@ class EventBuffer:
         """Async wrapper for sink interface compatibility."""
         self.handle_sync(event)
 
-    def events_since(self, since_version: int, *, room: int = _DEFAULT_ROOM) -> EventsResult:
-        """Return the oldest events after the given version that one reply holds whole.
+    def events_since(
+        self, since_version: int, *, room: int = rpc_wire.DEFAULT_ROOM
+    ) -> EventsResult:
+        """Return the oldest events after the given version that one reply holds whole, each as
+        a client receives it: each ArtifactIdentity in its ``{producer, key}`` object form.
 
         ``room`` is the bytes the reply line leaves for its version and its events
-        (``_events_room``; by default, those of a reply whose id is null), at least
-        ``_STAND_IN_ROOM``, which ``AgentRpcSource`` checks. The reply holds at least one event
-        when one waits: an event that alone does not fit goes alone, its string values cut, or
-        an ``engine_diagnostic`` in its place (``_held_events``). The buffer keeps each event
-        whole. The reply's version is the last held event's, or the buffer's when it holds none,
-        so a client that polls again from it gets the rest.
+        (``rpc_wire.events_room``; by default, those of a reply whose id is null), at least
+        ``rpc_wire.STAND_IN_ROOM``, which ``AgentRpcSource`` checks. The reply holds at least one
+        event when one waits: an event that alone does not fit goes alone, its string values
+        cut, or an ``engine_diagnostic`` in its place (``rpc_wire.held_events``). The buffer
+        keeps each event whole. The reply's version is the last held event's, or the buffer's
+        when it holds none, so a client that polls again from it gets the rest.
 
         The events after ``since_version`` are those after the kept event of that version, in
         the buffer's order, so a client pages forward across a version wrap. A version that no
@@ -1221,7 +1010,7 @@ class EventBuffer:
                 0,
             )
             waiting = list(itertools.islice(self._events, after, None))
-        held = _held_events(waiting, room)
+        held = rpc_wire.held_events(waiting, room)
         return EventsResult(version=held[-1]["version"] if held else version, events=held)
 
     async def close(self) -> None:

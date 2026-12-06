@@ -24,7 +24,7 @@ import rich.console
 
 from pivot import compose, config, executor, loaders, run_history, types
 from pivot.compose import Pipeline
-from pivot.engine import agent_rpc, sinks, sources
+from pivot.engine import agent_rpc, rpc_wire, sinks, sources
 from pivot.engine.agent_rpc import (
     AgentRpcHandler,
     AgentRpcSource,
@@ -1484,16 +1484,14 @@ async def test_handler_events_since_query() -> None:
 
 @pytest.mark.anyio
 async def test_event_buffer_version_wraparound() -> None:
-    """EventBuffer wraps version at _MAX_VERSION to prevent overflow.
+    """EventBuffer wraps version at rpc_wire.MAX_VERSION to prevent overflow.
 
     Critical: Prevents version overflow causing event loss or duplication.
     """
-    from pivot.engine.agent_rpc import _MAX_VERSION
-
     buffer = EventBuffer(max_events=10)
 
     # Set version near max
-    buffer._version = _MAX_VERSION - 1
+    buffer._version = rpc_wire.MAX_VERSION - 1
 
     # Add events that trigger wraparound
     buffer.handle_sync(
@@ -1506,7 +1504,7 @@ async def test_event_buffer_version_wraparound() -> None:
             run_id="test-run",
         )
     )
-    assert buffer._version == _MAX_VERSION
+    assert buffer._version == rpc_wire.MAX_VERSION
 
     buffer.handle_sync(
         StageStarted(
@@ -1519,7 +1517,7 @@ async def test_event_buffer_version_wraparound() -> None:
         )
     )
     # Version should wrap to 1, not overflow
-    assert buffer._version == 1, "Version should wrap to 1 after reaching _MAX_VERSION"
+    assert buffer._version == 1, "Version should wrap to 1 after reaching rpc_wire.MAX_VERSION"
 
     # Client polling with old version should get all buffered events
     result = buffer.events_since(0)
@@ -1571,7 +1569,7 @@ async def test_event_buffer_query_future_version() -> None:
 
     Edge case: Client with version > current indicates wraparound - return all events
     to prevent missing data. This handles the case where version wrapped from
-    _MAX_VERSION to 1, but client still has old version number.
+    rpc_wire.MAX_VERSION to 1, but client still has old version number.
     """
     buffer = EventBuffer(max_events=100)
     buffer.handle_sync(
@@ -1699,39 +1697,35 @@ async def test_handler_events_since_negative_version() -> None:
 
 @pytest.mark.anyio
 async def test_handler_events_since_max_version_boundary() -> None:
-    """Handler accepts version exactly at _MAX_VERSION.
+    """Handler accepts version exactly at rpc_wire.MAX_VERSION.
 
-    Boundary condition: _MAX_VERSION itself is valid.
+    Boundary condition: rpc_wire.MAX_VERSION itself is valid.
     """
     from unittest.mock import MagicMock
-
-    from pivot.engine.agent_rpc import _MAX_VERSION
 
     buffer = EventBuffer(max_events=100)
     mock_engine = MagicMock()
     handler = AgentRpcHandler(engine=mock_engine, event_buffer=buffer)
 
-    # Should not raise - _MAX_VERSION is valid
-    result = await handler.handle_query("events_since", {"version": _MAX_VERSION})
+    # Should not raise - rpc_wire.MAX_VERSION is valid
+    result = await handler.handle_query("events_since", {"version": rpc_wire.MAX_VERSION})
     assert "version" in result
 
 
 @pytest.mark.anyio
 async def test_handler_events_since_exceeds_max_version() -> None:
-    """Handler rejects version > _MAX_VERSION with ValueError.
+    """Handler rejects version > rpc_wire.MAX_VERSION with ValueError.
 
     Boundary condition: Versions beyond max are invalid.
     """
     from unittest.mock import MagicMock
-
-    from pivot.engine.agent_rpc import _MAX_VERSION
 
     buffer = EventBuffer(max_events=100)
     mock_engine = MagicMock()
     handler = AgentRpcHandler(engine=mock_engine, event_buffer=buffer)
 
     with pytest.raises(ValueError, match="version must be integer between"):
-        await handler.handle_query("events_since", {"version": _MAX_VERSION + 1})
+        await handler.handle_query("events_since", {"version": rpc_wire.MAX_VERSION + 1})
 
 
 # =============================================================================
@@ -1851,7 +1845,7 @@ def _helper_id_room() -> int:
         seq=_LARGEST_SEQ,
         run_id="0" * len(run_history.generate_run_id()),
     )
-    version = agent_rpc._MAX_VERSION
+    version = rpc_wire.MAX_VERSION
     return _REPLY_BOUND - len(_helper_reply_line("", version, [(version, largest)]))
 
 
@@ -2286,7 +2280,7 @@ async def test_events_since_after_a_version_wrap_returns_batches() -> None:
     assert 0 < first < len(versioned), "the events need more than one reply"
     assert _helper_held_count(1, rest) == len(rest), "the rest fits in a second reply"
 
-    replies = [await _helper_poll(source, since) for since in (agent_rpc._MAX_VERSION, first)]
+    replies = [await _helper_poll(source, since) for since in (rpc_wire.MAX_VERSION, first)]
 
     assert [len(line) for line, _ in replies if len(line) > _REPLY_BOUND] == [], (
         "every reply line is at most 1,048,576 bytes"
@@ -2305,8 +2299,8 @@ async def test_events_since_after_a_version_wrap_returns_batches() -> None:
     )
 
 
-# A version wrap inside the buffer: with `_MAX_VERSION` at 1,500 and 1,700 events stored, the
-# buffer keeps the newest 1,000, at versions 701 to 1,500 and then 1 to 200
+# A version wrap inside the buffer: with `rpc_wire.MAX_VERSION` at 1,500 and 1,700 events
+# stored, the buffer keeps the newest 1,000, at versions 701 to 1,500 and then 1 to 200
 _WRAP_MAX_VERSION = 1_500
 _WRAPPED_EVENTS = 1_700
 # A version a client saw before the wrap, of an event the buffer no longer holds
@@ -2323,7 +2317,7 @@ async def test_events_since_pages_forward_across_a_real_version_wrap(
     client that last saw version 600, from before the wrap, polls as a client does, each time
     from the last reply's version, until a reply holds no event. It gets each buffered event
     once, in the buffer's order, in more than one reply, and reaches the newest."""
-    monkeypatch.setattr(agent_rpc, "_MAX_VERSION", _WRAP_MAX_VERSION)
+    monkeypatch.setattr(rpc_wire, "MAX_VERSION", _WRAP_MAX_VERSION)
     buffer = EventBuffer(max_events=1000)
     for seq in range(1, _WRAPPED_EVENTS + 1):
         buffer.handle_sync(_helper_log_line(seq, f"{seq:04d} " + "x" * 1_600))
@@ -2489,13 +2483,13 @@ def test_stand_in_room_names_the_longest_event_type_and_a_run_ids_length() -> No
     (``run_history.generate_run_id``). A new event type or a new run-id form changes them."""
     names = _helper_output_event_type_names()
 
-    assert agent_rpc._LONGEST_EVENT_TYPE in names, f"{agent_rpc._LONGEST_EVENT_TYPE} is no type"
-    assert len(agent_rpc._LONGEST_EVENT_TYPE) == max(len(name) for name in names), (
-        f"a type is longer than {agent_rpc._LONGEST_EVENT_TYPE}: {sorted(names, key=len)[-1]}"
+    assert rpc_wire._LONGEST_EVENT_TYPE in names, f"{rpc_wire._LONGEST_EVENT_TYPE} is no type"
+    assert len(rpc_wire._LONGEST_EVENT_TYPE) == max(len(name) for name in names), (
+        f"a type is longer than {rpc_wire._LONGEST_EVENT_TYPE}: {sorted(names, key=len)[-1]}"
     )
     run_id = run_history.generate_run_id()
-    assert len(run_id) == agent_rpc._RUN_ID_LENGTH, (
-        f"the run id {run_id} is not {agent_rpc._RUN_ID_LENGTH} characters"
+    assert len(run_id) == rpc_wire._RUN_ID_LENGTH, (
+        f"the run id {run_id} is not {rpc_wire._RUN_ID_LENGTH} characters"
     )
 
 
