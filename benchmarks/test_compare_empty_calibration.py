@@ -1,8 +1,9 @@
 """A calibration file that derives no limits cannot be compared, whatever shape gives it no limits.
 
 The ruled contract: an empty `samples` list is unreadable and exits 2, because it derives no
-limits (compare.py's docstring: "an empty one derives no limits, and exits 2"). A list of samples
-whose `changes` are all empty derives no limits either, so it is refused the same way.
+limits (compare.py's docstring: "Its `samples` must be a non-empty list that names at least one
+scenario; otherwise it derives no limits and exits 2."). A list of samples whose `changes` are all
+empty derives no limits either, so it is refused the same way.
 """
 
 from __future__ import annotations
