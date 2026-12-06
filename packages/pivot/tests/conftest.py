@@ -278,34 +278,6 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
     project._project_root_cache = None
 
 
-# The XDG base directories that hold other tools' caches and data, each with its default under
-# ``HOME``. ``XDG_CONFIG_HOME`` is left as it is: where it is unset, a tool's config (git's) is
-# looked up under the isolated home, as under the installed-CLI tests' home.
-_XDG_STORAGE_DEFAULTS = (
-    ("XDG_CACHE_HOME", ".cache"),
-    ("XDG_DATA_HOME", ".local/share"),
-)
-
-
-@pytest.fixture(autouse=True)
-def isolated_home(
-    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Point ``HOME`` at an empty directory of the test's own, outside ``tmp_path``, so no test
-    reads the developer's global config (``~/.config/pivot/config.yaml``), whose remotes and
-    other values merge into the project's. A test that sets ``HOME`` itself overrides this.
-
-    Each of ``XDG_CACHE_HOME`` and ``XDG_DATA_HOME`` that is unset or empty is first set to its
-    default under the real home, so other tools' caches and data (uv's cache, tools and Pythons,
-    matplotlib's font cache) stay where they were. Pivot finds its global config under ``HOME``
-    alone and reads no XDG variable, so that config stays isolated."""
-    home = pathlib.Path.home()
-    for variable, default in _XDG_STORAGE_DEFAULTS:
-        if not os.environ.get(variable):
-            monkeypatch.setenv(variable, str(home / default))
-    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
-
-
 @pytest.fixture(autouse=True)
 def restore_import_machinery(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Give the next test the import machinery this test started with.

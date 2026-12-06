@@ -100,7 +100,7 @@ def test_a_pivot_command_in_the_test_process_reads_no_shell_setting(
                     "rootdir": str(request.config.rootpath),
                     "pointed_back": {
                         variable: os.environ.get(variable)
-                        for variable, _, _ in _shell_isolation.POINTED_BACK
+                        for variable, _ in _shell_isolation.POINTED_BACK
                     },
                 }
             )

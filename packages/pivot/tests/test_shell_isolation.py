@@ -230,9 +230,9 @@ def test_git_reads_maintenance_off_over_the_shells_git_config_parameters(
 
 
 _DOCKER = ("DOCKER_CONFIG", "/home/developer/.docker")
-_UV_CACHE = ("UV_CACHE_DIR", "/home/developer/.cache/uv")
-_UV_PYTHON = ("UV_PYTHON_INSTALL_DIR", "/home/developer/.local/share/uv/python")
-_ALL = [_DOCKER, _UV_CACHE, _UV_PYTHON]
+_XDG_CACHE = ("XDG_CACHE_HOME", "/home/developer/.cache")
+_XDG_DATA = ("XDG_DATA_HOME", "/home/developer/.local/share")
+_ALL = [_DOCKER, _XDG_CACHE, _XDG_DATA]
 _DEVELOPER = {"HOME": "/home/developer"}
 
 
@@ -241,27 +241,17 @@ _DEVELOPER = {"HOME": "/home/developer"}
     [
         pytest.param(_DEVELOPER, None, _ALL, id="none-set"),
         pytest.param(
-            {**_DEVELOPER, "DOCKER_CONFIG": "/d"}, None, [_UV_CACHE, _UV_PYTHON], id="docker-set"
+            {**_DEVELOPER, "DOCKER_CONFIG": "/d"}, None, [_XDG_CACHE, _XDG_DATA], id="docker-set"
         ),
         pytest.param(
-            {**_DEVELOPER, "UV_CACHE_DIR": "/c"}, None, [_DOCKER, _UV_PYTHON], id="uv-cache-set"
+            {**_DEVELOPER, "XDG_CACHE_HOME": "/x"}, None, [_DOCKER, _XDG_DATA], id="xdg-cache-set"
         ),
         pytest.param(
-            {**_DEVELOPER, "XDG_CACHE_HOME": "/x"}, None, [_DOCKER, _UV_PYTHON], id="xdg-cache-set"
+            {**_DEVELOPER, "XDG_DATA_HOME": "/x"}, None, [_DOCKER, _XDG_CACHE], id="xdg-data-set"
         ),
-        pytest.param(
-            {**_DEVELOPER, "UV_PYTHON_INSTALL_DIR": "/p"},
-            None,
-            [_DOCKER, _UV_CACHE],
-            id="uv-python-set",
-        ),
-        pytest.param(
-            {**_DEVELOPER, "XDG_DATA_HOME": "/x"}, None, [_DOCKER, _UV_CACHE], id="xdg-data-set"
-        ),
-        pytest.param(_DEVELOPER, "/elsewhere", _ALL, id="home-wins-over-the-database"),
         pytest.param({**_DEVELOPER, "DOCKER_CONFIG": ""}, None, _ALL, id="docker-empty"),
         pytest.param({**_DEVELOPER, "XDG_CACHE_HOME": ""}, None, _ALL, id="xdg-cache-empty"),
-        pytest.param({**_DEVELOPER, "XDG_DATA_HOME": "rel"}, None, _ALL, id="xdg-data-relative"),
+        pytest.param(_DEVELOPER, "/elsewhere", _ALL, id="home-wins-over-the-database"),
         pytest.param({}, "/home/developer", _ALL, id="home-unset-takes-the-database"),
         pytest.param({"HOME": ""}, "/home/developer", _ALL, id="home-empty-takes-the-database"),
         pytest.param({"HOME": ""}, None, [], id="no-home-at-all"),
@@ -365,7 +355,7 @@ def test_a_pivot_command_in_the_test_process_reads_no_shell_setting(
                     "rootdir": str(request.config.rootpath),
                     "pointed_back": {
                         variable: os.environ.get(variable)
-                        for variable, _, _ in shell_isolation.POINTED_BACK
+                        for variable, _ in shell_isolation.POINTED_BACK
                     },
                 }
             )
@@ -393,12 +383,12 @@ def test_a_suite_started_from_a_configured_shell_reads_and_writes_none_of_its_se
 ) -> None:
     """Each suite's inner test, run as CI runs that suite (pivot-tui from its own rootdir), from a
     shell with a Pivot cache, a global Pivot config, Pivot variables, a virtualenv, git's
-    background maintenance on, and no ``DOCKER_CONFIG`` or uv directory variables: of the shell's
+    background maintenance on, and none of the ``POINTED_BACK`` variables: of the shell's
     ``PIVOT*`` variables the inner test sees only the suite's own inputs
     (``SHELL_VARIABLES_KEPT``), nothing is written into the shell's cache or ``~/.config/pivot/``,
-    docker and uv still read the shell's ``~/.docker`` and uv cache and Pythons, and pytest picks
-    the suite's rootdir. The child starts without this process's ``PYTEST_ADDOPTS``, which this
-    test sets to a selection of no test so that a leak fails."""
+    each ``POINTED_BACK`` variable names its path under the shell's home, and pytest picks the
+    suite's rootdir. The child starts without this process's ``PYTEST_ADDOPTS``, which this test
+    sets to a selection of no test so that a leak fails."""
     monkeypatch.setenv("PYTEST_ADDOPTS", "-k no_test_matches_this_selection")
     cache = tmp_path / "shell-cache"
     cache.mkdir()
@@ -413,12 +403,10 @@ def test_a_suite_started_from_a_configured_shell_reads_and_writes_none_of_its_se
     # The shell's PYTEST_ADDOPTS (a -k above that selects nothing) would join the child's command
     # line and leave it no test to run; the child gets none, so it runs the one test named below.
     env.pop("PYTEST_ADDOPTS", None)
-    # A shell without the POINTED_BACK variables or their XDG_* variables, whatever this process
-    # holds: the child's isolate_session_home then points each at this shell's home.
-    for variable, moved_by, _ in shell_isolation.POINTED_BACK:
+    # A shell without the POINTED_BACK variables, whatever this process holds: the child's
+    # isolate_session_home then points each at this shell's home.
+    for variable, _ in shell_isolation.POINTED_BACK:
         env.pop(variable, None)
-        if moved_by is not None:
-            env.pop(moved_by, None)
     env.setdefault("PIVOT_TEST_UV", "/pivot-test-shell/bin/uv")
     env.update(
         PIVOT_CACHE_DIR=str(cache),

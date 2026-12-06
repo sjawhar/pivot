@@ -111,21 +111,23 @@ def _new_home(tmp_path_factory: pytest.TempPathFactory) -> str:
     return str(tmp_path_factory.mktemp(f"home-{next(_home_ids)}", numbered=False))
 
 
-# What the session points back at the shell's home, each a (variable, the variable that already
-# moves it off ~, the path under the shell's home the program reads by default) row: docker's
-# config, so fake_gcs_server's docker keeps the developer's context and credential helpers, and
-# uv's cache and Python installs, so a test that runs uv reuses what the developer has downloaded.
+# What the session points back at the shell's home, each a (variable, the path under the shell's
+# home the programs that read it use by default) row: docker's config, so fake_gcs_server's docker
+# keeps the developer's context and credential helpers, and the XDG cache and data directories, so
+# uv's cache ($XDG_CACHE_HOME/uv), its tools and Pythons (under $XDG_DATA_HOME/uv) and matplotlib's
+# font cache (under $XDG_CACHE_HOME) stay where they are. Pivot reads no XDG variable, so its
+# global config stays isolated.
 POINTED_BACK = (
-    ("DOCKER_CONFIG", None, ".docker"),
-    ("UV_CACHE_DIR", "XDG_CACHE_HOME", ".cache/uv"),
-    ("UV_PYTHON_INSTALL_DIR", "XDG_DATA_HOME", ".local/share/uv/python"),
+    ("DOCKER_CONFIG", ".docker"),
+    ("XDG_CACHE_HOME", ".cache"),
+    ("XDG_DATA_HOME", ".local/share"),
 )
 
 
 def pointed_back(environ: Mapping[str, str], database_home: str | None) -> dict[str, str]:
     """The variables of ``POINTED_BACK`` to set, each to its path under the shell's home: those
-    that ``environ`` sets neither directly, to a value that is not empty, nor through their
-    ``XDG_*`` variable, to an absolute path (uv ignores an empty or relative one).
+    that ``environ`` leaves unset or empty, as docker and the XDG Base Directory Specification
+    read an empty one as unset.
 
     The shell's home is ``environ``'s ``HOME``, or, where that is unset or empty,
     ``database_home``, the user database's, which docker and uv fall back to there. A home that is
@@ -136,9 +138,8 @@ def pointed_back(environ: Mapping[str, str], database_home: str | None) -> dict[
         return {}
     return {
         variable: str(pathlib.Path(home) / default)
-        for variable, moved_by, default in POINTED_BACK
+        for variable, default in POINTED_BACK
         if not environ.get(variable)
-        and (moved_by is None or not pathlib.Path(environ.get(moved_by, "")).is_absolute())
     }
 
 
