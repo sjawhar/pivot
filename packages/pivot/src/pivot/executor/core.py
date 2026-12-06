@@ -20,6 +20,7 @@ import sys
 import threading
 import types as _stdlib_types
 import typing
+import uuid
 import weakref
 from multiprocessing import managers
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypedDict, cast, final, override
@@ -534,12 +535,14 @@ def _forking_reducer_override(
     pickle tasks, arguments and results, pickles a function, a class or a ``TypeVar`` only by
     reference. A function or a class that a module the worker imported by name (a ``src``
     layout's, one outside the root, one a stage body imports) holds by its qualified name still
-    goes by name, and a pool's child imports it from its file. A class sent by value loads as the
-    class the loading process holds, where it holds one (``_make_class_once``), so a class a pool's
-    child sends back loads as the class the worker holds; a function sent by value that has a
-    module version loads into the namespace of that version in the loading process
-    (``_JobPickler._dynamic_function_reduce``), and a module sent by value that has one loads as
-    the module of that version there (``_reduce_module``). The C pickler sends a function to
+    goes by name, and a pool's child imports it from its file. A versioned function or module
+    carries the running job's id only where that job owns its namespace. A class sent by value
+    carries it where the job holds its module version or the class itself. A child forwards the
+    job recorded for the version, or for the class where it has no version. A feeder pickling an
+    ended job's function therefore gives it no job. Only matching tags reuse a worker job's
+    namespaces or tracked classes; other versioned namespace loads and all other by-value class
+    loads use copies made for their message (``_JobPickler``, ``_Message``).
+    The C pickler sends a function to
     ``save_global`` before it reads any dispatch table, so a reducer override is the only hook.
 
     Under loky's start method, which a worker has until ``_init_worker`` sets ``spawn``, a stage's
@@ -562,10 +565,11 @@ def _forking_reducer_override(
         raise pickle.PicklingError(
             f"Can't send {obj!r} by value to another process: {error}"
         ) from error
-    # One dictionary per dump, kept on its pickler: pickle memoizes it, so every object the dump
-    # sends by value loads with the same new dictionary (``_HELD_BEFORE_MESSAGE``).
-    held_before = vars(pickler).setdefault("_pivot_held_before", {})
-    return _load_by_value, (held_before, data)
+    # Pickle memoizes this record, so all by-value objects of one dump share its load state.
+    message = vars(pickler).get("_pivot_message")
+    if message is None:
+        message = vars(pickler)["_pivot_message"] = _Message()
+    return _load_by_value, (message, data)
 
 
 # A dispatch table, as typeshed declares ``pickle.Pickler.dispatch_table``: ``Any`` for the object
@@ -582,11 +586,12 @@ class _JobPickler(Pickler):
     registers for a ``Connection`` and a socket, so a ``Queue`` or a ``Pipe`` that what it sends
     by value captures still passes its descriptors to the process being started, but for its
     reducer of a ``functools.partial``, which drops the partial's ``__dict__``, so a partial goes
-    as pickle sends it. A function it sends by value that has a module version loads into the
-    namespace of that version in the loading process (``_dynamic_function_reduce``), a module
-    that has one goes by value and loads as the module of that version there
-    (``_reduce_module``), and a text file whose mode holds ``+``, other than a standard stream,
-    raises ``TypeError`` (``_refuse_file_open_for_update``)."""
+    as pickle sends it. Versioned functions and modules are tagged by namespace ownership;
+    classes by module-version or class ownership (``_namespace_job``, ``_class_job``). Only a
+    matching worker job reuses its namespaces and tracked classes. Other versioned namespace
+    loads and all other by-value class loads use message-local copies (``_Message``). A text file
+    whose mode holds ``+``, other than a standard stream, raises ``TypeError``
+    (``_refuse_file_open_for_update``)."""
 
     def __init__(self, file: io.BytesIO, forking_table: _DispatchTable) -> None:
         forking_reducers = dict(forking_table)
@@ -605,6 +610,19 @@ class _JobPickler(Pickler):
         super().__init__(file, protocol=pickle.HIGHEST_PROTOCOL)
 
     @override
+    def reducer_override(self, obj: object) -> object:
+        reduced = cloudpickle.Pickler.reducer_override(self, obj)
+        if not isinstance(obj, type) or not _is_class_reduce(reduced):
+            return reduced
+        make, args, state, _, _, set_state = reduced
+        version = _class_version(obj)
+        builder = _make_class_for_job, (version, _class_job(obj, version), make, args)
+        steps = _class_state_in_two_steps(obj, state, set_state, self)
+        if steps is None:
+            return *builder, state, None, None, set_state
+        return *builder, steps, None, None, _keep_class
+
+    @override
     def _dynamic_function_reduce(self, func: _stdlib_types.FunctionType) -> tuple[object, ...]:
         """cloudpickle's reduce of ``func``, which it sends by value, with a new namespace for each
         load, except where ``func`` has a module version (``_module_version``): then ``func``
@@ -612,10 +630,10 @@ class _JobPickler(Pickler):
         (``_make_function_in_namespace``) and adds to it only the globals it lacks
         (``_set_function_state``), as the functions of an imported module share its dictionary. So
         a global that a pool's initializer sets is the one its tasks read, one that a task sets is
-        the one the child's next task reads, and a function that a pool returns to a worker's job
-        reads the values the job's own code set. For a function that has a version, a reduce of
-        another form than ``_FunctionReduce`` raises ``pickle.PicklingError``; for one that has
-        none, cloudpickle's reduce is returned unchanged, whatever its form."""
+        the one the child's next task reads, and a function carrying the running job's id reads
+        the values that job's own code set. A late function instead uses its message's namespace.
+        For a function that has a version, a reduce of another form than ``_FunctionReduce``
+        raises ``pickle.PicklingError``; one without a version keeps cloudpickle's reduce."""
         reduced = super()._dynamic_function_reduce(func)
         version = _module_version(func.__globals__)
         if version is None:
@@ -629,7 +647,15 @@ class _JobPickler(Pickler):
         _, (code, base_globals, name, argdefs, closure), state, listitems, dictitems, _ = reduced
         return (
             _make_function_in_namespace,
-            (version, code, base_globals, name, argdefs, closure),
+            (
+                version,
+                _namespace_job(version, func.__globals__),
+                code,
+                base_globals,
+                name,
+                argdefs,
+                closure,
+            ),
             state,
             listitems,
             dictitems,
@@ -643,11 +669,12 @@ type _ModuleVersion = tuple[str, str]
 
 
 class _Reached(TypedDict):
-    """The namespace and the module of each module version that a job's own code holds, by
-    version (``_code_reached``)."""
+    """The namespaces, modules, classes and class versions that one job's code reaches."""
 
     namespaces: dict[_ModuleVersion, dict[str, object]]
     modules: dict[_ModuleVersion, _stdlib_types.ModuleType]
+    class_versions: set[_ModuleVersion]
+    classes: set[type]
 
 
 # The module this process keeps for each module version where it is not a worker
@@ -658,23 +685,37 @@ class _Reached(TypedDict):
 # separate unpickle, and nothing but the process links them, as nothing but ``sys.modules`` links
 # two imports of one module.
 _MODULES: Final = dict[_ModuleVersion, _stdlib_types.ModuleType]()
+# The job of the last message a child loaded for each version, including class-only messages.
+_MODULE_JOBS: Final = dict[_ModuleVersion, str | None]()
+# Classes need their own provenance: a class without user methods has no function namespace,
+# and a child can hold several versions of the same module name. Weak keys retain no class.
+_CLASS_VERSIONS: Final = weakref.WeakKeyDictionary[type, _ModuleVersion]()
+# A child's last loaded job for each class without a module version.
+_CLASS_JOBS: Final = weakref.WeakKeyDictionary[type, str | None]()
 
-# For the message ``_load_by_value`` loads (every object one ``ForkingPickler`` dump sent by
-# value, which share this record: ``_forking_reducer_override``), the names each namespace held
-# before the message first touched it (``_record_held_before``), by the namespace's id, beside the
-# namespace, which keeps that id from going to another dictionary while the record lasts; set
-# only while one of those objects loads. A message can load a function of a version before the
-# version's module, as cloudpickle pickles a function's globals in the order its code names them
-# and a pool sends a task and its arguments as separate objects, and the function adds to its
-# namespace the globals it carries that the namespace lacks (``_set_function_state``): in a worker
-# those are stale, as cloudpickle gave the module's copy and its functions' copies two
-# dictionaries. So a module's contents are set over each name its dictionary did not hold before
-# the message (``_set_module_contents``), whichever comes first, and a name it held before, such as
-# one a pool's initializer set, keeps its value. Each dictionary has its own entry, so a module
-# that loads inside another's load leaves the other's alone, and a function and a module of one
-# version that load into two dictionaries, as during a worker's job, each keep their own.
-type _HeldBefore = dict[int, tuple[dict[str, object], frozenset[str]]]
-_HELD_BEFORE_MESSAGE: Final = contextvars.ContextVar[_HeldBefore]("pivot_held_before_message")
+
+# Each message shares its held-before names and, for loads outside the running job, its modules
+# and classes. Pickle memoizes the record across the by-value objects of one ForkingPickler dump.
+# A module's contents override globals its functions added in that message, but never names held
+# before the message. Each dictionary has its own entry: a module loaded inside another module
+# must not change which names the outer one keeps.
+@final
+class _Message:
+    """Per-message load state for held names, isolated modules and isolated classes."""
+
+    def __init__(self) -> None:
+        self.held_before = dict[int, tuple[dict[str, object], frozenset[str]]]()
+        self.modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()
+        self.classes = dict[str, type]()
+
+    def module(self, version: _ModuleVersion) -> _stdlib_types.ModuleType:
+        module = self.modules.get(version)
+        if module is None:
+            module = self.modules[version] = _empty_module(version[0])
+        return module
+
+
+_MESSAGE: Final = contextvars.ContextVar[_Message]("pivot_pool_message")
 
 
 @final
@@ -682,23 +723,22 @@ class _Job:
     """The namespace and the module of each module version during one job of a worker
     (``_job_scope``), whose sent stage info is ``stage_info``: the globals dict that the job's own
     code of the version runs in and the job's own copy of the version's module, found in what the
-    coordinator sent the first time a load asks for either (``_code_reached``, which says what it
-    does not find); else a module made for the job, whose dictionary is the version's namespace
-    where the job's code holds no function of the version. So what a stage's pool returns reads
-    the stage's current module values, and so does an instance the stage built once the methods
-    of its class load back. cloudpickle loaded the job's code with two dictionaries for a module,
-    its copy's and its functions', and ``ModuleType.__dict__`` cannot be replaced, so the two stay
-    apart."""
+    coordinator sent when first needed (``_code_reached``, which says what it does not find);
+    else a module made for the job, whose dictionary is the version's namespace where the job's
+    code holds no function of the version. Only pool functions and modules carrying this job's id
+    load there.
+    cloudpickle loaded the job's code with two dictionaries for a module, its copy's and its
+    functions', and ``ModuleType.__dict__`` cannot be replaced, so the two stay apart."""
 
     def __init__(self, stage_info: Mapping[str, object]) -> None:
+        self.id = uuid.uuid4().hex
         self._stage_info = stage_info
         self._made = dict[_ModuleVersion, _stdlib_types.ModuleType]()
 
     @functools.cached_property
     def _reached(self) -> _Reached:
-        """The namespaces and modules of the job's own code (``_code_reached``), found once, as
-        a load first asks: most jobs load nothing a pool sends back. Two threads loading at once
-        may both find them, the same objects."""
+        """The namespaces and modules of the job's own code, found once when first needed.
+        Two threads may both find them, the same objects."""
         return _code_reached(self._stage_info)
 
     def namespace(self, version: _ModuleVersion) -> dict[str, object]:
@@ -711,6 +751,29 @@ class _Job:
         module = self._reached["modules"].get(version)
         return self._made_module(version) if module is None else module
 
+    def owns_namespace(self, version: _ModuleVersion, namespace: dict[str, object]) -> bool:
+        """Check ownership without making a module for a version the job does not hold."""
+        module = self._reached["modules"].get(version)
+        made = self._made.get(version)
+        return (
+            self._reached["namespaces"].get(version) is namespace
+            or (module is not None and module.__dict__ is namespace)
+            or (made is not None and made.__dict__ is namespace)
+        )
+
+    def holds_version(self, version: _ModuleVersion) -> bool:
+        """Whether the job holds this version already, without making a module for it."""
+        return (
+            version in self._reached["namespaces"]
+            or version in self._reached["modules"]
+            or version in self._reached["class_versions"]
+            or version in self._made
+        )
+
+    def holds_class(self, cls: type) -> bool:
+        """Whether the job's reached code holds this class, even without a module version."""
+        return cls in self._reached["classes"]
+
     def _made_module(self, version: _ModuleVersion) -> _stdlib_types.ModuleType:
         """The module made for the job for ``version``, made where the job has none yet."""
         made = self._made.get(version)
@@ -722,17 +785,15 @@ class _Job:
 
 # The job this process runs while ``_job_scope`` runs one, else None. Process state, as
 # ``_MODULES`` is: a stage's pool loads what its children send back in a thread the pool starts,
-# which no context variable of the stage reaches. A load that a thread of an ended job runs later
-# finds None, or the next job, and so never reaches the ended job's namespaces. A pool's ``fork``
-# child copies the job and never runs its end, so it keeps one namespace per version for its
-# life, as any child does.
+# which no context variable of the stage reaches. A late load carries another job's id or None,
+# so it cannot touch this job's namespaces or classes. A pool's ``fork`` child copies the job and
+# never runs its end, so messages tagged by that job keep working there.
 _job: _Job | None = None
 
 
 @contextlib.contextmanager
 def _job_scope(stage_info: Mapping[str, object]) -> Generator[None]:
-    """Run the block as a job whose sent stage info is ``stage_info`` (``_Job``); the block's end,
-    however it ends, drops everything found or made for the job."""
+    """Run one job; its end drops the namespaces and modules it found or made."""
     global _job
     _job = _Job(stage_info)
     try:
@@ -820,6 +881,71 @@ def _module_version(namespace: dict[str, object]) -> _ModuleVersion | None:
     return None if record is None else (name, record)
 
 
+def _namespace_job(version: _ModuleVersion, namespace: dict[str, object]) -> str | None:
+    """Tag the namespace's job, never an unrelated job running while a feeder pickles it."""
+    if not loaded_source.is_worker():
+        return _MODULE_JOBS.get(version)
+    job = _job
+    return job.id if job is not None and job.owns_namespace(version, namespace) else None
+
+
+def _class_version(cls: type) -> _ModuleVersion | None:
+    """Keep a known version; an imported module excludes only the class it holds by identity."""
+    known = _CLASS_VERSIONS.get(cls)
+    if known is not None:
+        return known
+    if not loaded_source.is_worker():
+        return None
+    found: object = sys.modules.get(cls.__module__)
+    for part in cls.__qualname__.split("."):
+        found = getattr(found, part, None)
+    if found is cls:
+        return None
+    record = loaded_source.coordinator_record(cls.__module__)
+    return None if record is None else (cls.__module__, record)
+
+
+def _class_job(cls: type, version: _ModuleVersion | None) -> str | None:
+    """Tag a held module version or class; a child forwards the provenance it loaded."""
+    if not loaded_source.is_worker():
+        return _CLASS_JOBS.get(cls) if version is None else _MODULE_JOBS.get(version)
+    job = _job
+    return (
+        job.id
+        if job is not None
+        and ((version is not None and job.holds_version(version)) or job.holds_class(cls))
+        else None
+    )
+
+
+def _make_class_for_job(
+    version: _ModuleVersion | None,
+    job_id: str | None,
+    make: typing.Callable[..., type],
+    args: tuple[object, ...],
+) -> type:
+    """Keep same-job class identity, but build late classes once per message without tracking."""
+    if not loaded_source.is_worker():
+        if version is not None:
+            _MODULE_JOBS[version] = job_id
+        cls = _make_class_once(make, args)
+        if version is None:
+            _CLASS_JOBS[cls] = job_id
+    else:
+        job = _job
+        if job is not None and job.id == job_id:
+            cls = _make_class_once(make, args)
+        else:
+            classes = _MESSAGE.get().classes
+            tracker_id = cast("str", args[-2])
+            cls = classes.get(tracker_id)
+            if cls is None:
+                cls = classes[tracker_id] = make(*args[:-2], None, args[-1])
+    if version is not None:
+        _CLASS_VERSIONS[cls] = version
+    return cls
+
+
 # The objects ``_code_reached`` passes over without recording them, as none holds another object:
 # a long list of numbers in a stage's params costs it one step a number, not an entry each in its
 # record of what it visited.
@@ -852,6 +978,8 @@ def _code_reached(sent: object) -> _Reached:
     function it meets."""
     namespaces = dict[_ModuleVersion, dict[str, object]]()
     modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()
+    classes = set[type]()
+    class_versions = set[_ModuleVersion]()
     # By id, beside each object, which keeps that id from going to another object meanwhile.
     seen = dict[int, object]()
     verdicts = dict[type, bool]()
@@ -882,6 +1010,10 @@ def _code_reached(sent: object) -> _Reached:
             pending.extend(_entered(namespace, seen))
         elif _of_type(obj, type):
             if _class_sent_by_value(obj, verdicts):
+                classes.add(obj)
+                version = _class_version(obj)
+                if version is not None:
+                    class_versions.add(version)
                 # A snapshot, as in ``_entered``.
                 pending.extend(tuple(vars(obj).values()))
                 pending.extend(obj.__bases__)
@@ -910,7 +1042,9 @@ def _code_reached(sent: object) -> _Reached:
             # Pivot's own): its attributes are its library's, whose reads can run that library's
             # code, so the search reads none of them and follows only its class.
             pass
-    return _Reached(namespaces=namespaces, modules=modules)
+    return _Reached(
+        namespaces=namespaces, modules=modules, class_versions=class_versions, classes=classes
+    )
 
 
 def _class_sent_by_value(cls: type, verdicts: dict[type, bool]) -> bool:
@@ -996,37 +1130,33 @@ def _kept_module(version: _ModuleVersion) -> _stdlib_types.ModuleType:
     return module
 
 
-def _namespace_of_version(version: _ModuleVersion) -> dict[str, object]:
-    """The namespace that a function of ``version`` sent by value loads into in this process:
-    during a job, the job's (``_Job.namespace``); in a worker outside a job, a new one, which it
-    keeps nowhere; in any other process, such as a pool's child, the dictionary of the module it
-    keeps for the version (``_kept_module``). A worker is a process that holds the coordinator's
-    records (``loaded_source.is_worker``), which a pool's ``spawn`` or ``forkserver`` child does
-    not. Where the message being loaded touches the namespace for the first time, its names are
-    recorded first (``_record_held_before``)."""
+def _namespace_of_version(version: _ModuleVersion, job_id: str | None) -> dict[str, object]:
+    """Load a matching job's function into its namespace; isolate every other worker message."""
     job = _job
-    if job is not None:
-        namespace = job.namespace(version)
-    elif loaded_source.is_worker():
-        namespace = dict[str, object]()
+    if loaded_source.is_worker():
+        namespace = (
+            job.namespace(version)
+            if job is not None and job.id == job_id
+            else _MESSAGE.get().module(version).__dict__
+        )
     else:
+        _MODULE_JOBS[version] = job_id
         namespace = _kept_module(version).__dict__
     _record_held_before(namespace)
     return namespace
 
 
-def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
-    """The module that a module of ``version`` sent by value loads as in this process: during a
-    job, the job's (``_Job.module``); in a worker outside a job, a new one, which it keeps
-    nowhere; in any other process, the one it keeps for the version (``_kept_module``), as
-    ``_namespace_of_version`` says. Where the message being loaded touches its dictionary for the
-    first time, the names it holds are recorded first (``_record_held_before``)."""
+def _module_of_version(version: _ModuleVersion, job_id: str | None) -> _stdlib_types.ModuleType:
+    """Load a matching job's module as its copy; isolate every other worker message."""
     job = _job
-    if job is not None:
-        module = job.module(version)
-    elif loaded_source.is_worker():
-        module = _empty_module(version[0])
+    if loaded_source.is_worker():
+        module = (
+            job.module(version)
+            if job is not None and job.id == job_id
+            else _MESSAGE.get().module(version)
+        )
     else:
+        _MODULE_JOBS[version] = job_id
         module = _kept_module(version)
     _record_held_before(module.__dict__)
     return module
@@ -1034,8 +1164,8 @@ def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
 
 def _record_held_before(namespace: dict[str, object]) -> None:
     """Record the names ``namespace`` holds where the message being loaded touches it for the
-    first time (``_HELD_BEFORE_MESSAGE``)."""
-    held_before = _HELD_BEFORE_MESSAGE.get()
+    first time (``_MESSAGE``)."""
+    held_before = _MESSAGE.get().held_before
     if id(namespace) not in held_before:
         # ``frozenset`` copies the names in C under the GIL: another thread may set a global
         # meanwhile.
@@ -1068,6 +1198,7 @@ def _is_function_reduce(reduced: tuple[object, ...]) -> typing.TypeGuard[_Functi
 
 def _make_function_in_namespace(
     version: _ModuleVersion,
+    job_id: str | None,
     code: _stdlib_types.CodeType,
     base_globals: dict[str, object],
     name: str | None,
@@ -1075,11 +1206,9 @@ def _make_function_in_namespace(
     closure: tuple[_stdlib_types.CellType, ...] | None,
 ) -> _stdlib_types.FunctionType:
     """cloudpickle's ``_make_function`` with the namespace of ``version`` in this process
-    (``_namespace_of_version``) in place of a new namespace, whoever sent the function, given the
-    names of ``base_globals``, the module attributes cloudpickle sends with a function
-    (``__package__``, ``__name__``, ``__path__``, ``__file__``), that it lacks
-    (``_names_not_held``, passed the live namespace as ``held``)."""
-    namespace = _namespace_of_version(version)
+    (``_namespace_of_version``) in place of a new namespace, routed by ``job_id``, given the
+    module attributes of ``base_globals`` that it lacks (``_names_not_held``)."""
+    namespace = _namespace_of_version(version, job_id)
     namespace.update(_names_not_held(base_globals, namespace))
     return _MAKE_FUNCTION(code, namespace, name, argdefs, closure)
 
@@ -1104,8 +1233,8 @@ def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
     as the module of that version in the loading process (``_module_of_version``): in a pool's
     child, the one whose dictionary the version's functions load into, so an initializer and a
     task sent apart whose globals hold a project module read and set one module, as in an imported
-    program; during a worker's job, the job's own copy of it. Its contents go in the state for
-    ``_set_module_contents`` to set once they have unpickled (``_HELD_BEFORE_MESSAGE`` says why)."""
+    program; for the matching worker job, the job's own copy, otherwise the message's copy.
+    Its contents go in the state for ``_set_module_contents`` to set after they unpickle."""
     version = _module_version(module.__dict__)
     if version is None:
         return _MODULE_REDUCE(module)
@@ -1113,16 +1242,23 @@ def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
     # (3.1.2) makes them: ``state = obj.__dict__.copy(); state.pop("__builtins__", None)``.
     contents = module.__dict__.copy()
     contents.pop("__builtins__", None)
-    return (_module_of_version, (version,), contents, None, None, _set_module_contents)
+    return (
+        _module_of_version,
+        (version, _namespace_job(version, module.__dict__)),
+        contents,
+        None,
+        None,
+        _set_module_contents,
+    )
 
 
 def _set_module_contents(module: _stdlib_types.ModuleType, contents: dict[str, object]) -> None:
     """The state setter of a module ``_reduce_module`` loads as its version's module: set on
     ``module`` each name of ``contents``, the sent module's, that its dictionary did not hold
-    before the message being loaded touched it (``_HELD_BEFORE_MESSAGE``), and ``__builtins__`` as
+    before the message being loaded touched it (``_MESSAGE``), and ``__builtins__`` as
     cloudpickle's ``dynamic_subimport`` sets it."""
     namespace = module.__dict__
-    _, held = _HELD_BEFORE_MESSAGE.get()[id(namespace)]
+    _, held = _MESSAGE.get().held_before[id(namespace)]
     namespace.update(_names_not_held(contents, held))
     namespace["__builtins__"] = builtins.__dict__
 
@@ -1271,17 +1407,14 @@ def _dumps_by_value(obj: object, forking_table: _DispatchTable) -> bytes:
     return buffer.getvalue()
 
 
-def _load_by_value(held_before: _HeldBefore, data: bytes) -> object:
-    """Load what ``_dumps_by_value`` made, with ``held_before``, its message's record
-    (``_HELD_BEFORE_MESSAGE``), set for this load only, after installing
-    ``_forking_reducer_override`` in this process (``_install_forking_override``), so a pool this
-    process starts sends what it loaded by value in turn."""
+def _load_by_value(message: _Message, data: bytes) -> object:
+    """Load by value with this message's state, installing the override for nested pools."""
     _install_forking_override()
-    token = _HELD_BEFORE_MESSAGE.set(held_before)
+    token = _MESSAGE.set(message)
     try:
         return pickle.loads(data)
     finally:
-        _HELD_BEFORE_MESSAGE.reset(token)
+        _MESSAGE.reset(token)
 
 
 def _requested_reusable_executor_kwargs(

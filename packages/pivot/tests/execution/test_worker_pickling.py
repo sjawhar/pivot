@@ -25,10 +25,11 @@ a ``functools.partial`` inside what goes by value keeps its attributes. A functi
 one version of its module's code loads, in a pool's child, into the one namespace that process
 keeps for that version, and a module it sends with that version loads as that namespace's module,
 with its own values over the stale ones its functions carry, whichever of them one message loads
-first. In a worker, while a job runs, the function loads into the globals of the job's own code
-of that version, found in the stage info the coordinator sent (``executor.core._code_reached``),
-and the module as the job's own copy of it, else into a namespace and as a module made for the
-job, and the job's end drops them.
+first. In a worker, only a matching job tag loads the function into the globals of the job's own
+code of that version, found in the stage info the coordinator sent (``executor.core._code_reached``),
+and the module as the job's own copy, else into ones made for the job, dropped when the job ends.
+Every other versioned namespace load and every unmatched by-value class load use copies made only
+for their message.
 Those tests run in this process and start no other.
 """
 
@@ -71,7 +72,7 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
 _FIELD_VALIDATOR = """\
 import pydantic
@@ -1081,13 +1082,12 @@ def read_under_lock():
 def _helper_held_copies(
     monkeypatch: pytest.MonkeyPatch, source: str = _PROJECT_MODULE, name: str = "wp_project"
 ) -> dict[str, Any]:
-    """The namespace of a second run of ``source`` as module ``name``, while that module is
-    imported: as in a worker, its functions and classes are copies that no module holds by their
-    qualified names."""
+    """Run a second module copy whose dictionary keeps its module alive for child simulation."""
     _helper_imported_module(monkeypatch, source, name)
-    copies: dict[str, Any] = {"__name__": name}
-    exec(source, copies)  # noqa: S102 - a copy of that module's code
-    return copies
+    module = types.ModuleType(name)
+    exec(source, module.__dict__)  # noqa: S102 - a copy of that module's code
+    module.__dict__["__test_module__"] = module
+    return module.__dict__
 
 
 def _helper_install_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1402,6 +1402,11 @@ def override_with_no_module_versions(monkeypatch: pytest.MonkeyPatch) -> None:
     kept per module version (``executor_core._MODULES``) and no job running
     (``executor_core._job``), all restored when the test ends."""
     monkeypatch.setattr(executor_core, "_MODULES", {})
+    monkeypatch.setattr(executor_core, "_MODULE_JOBS", {})
+    monkeypatch.setattr(
+        executor_core, "_CLASS_VERSIONS", weakref.WeakKeyDictionary[type, tuple[str, str]]()
+    )
+    monkeypatch.setattr(executor_core, "_CLASS_JOBS", weakref.WeakKeyDictionary[type, str | None]())
     monkeypatch.setattr(executor_core, "_job", None)
     _helper_install_override(monkeypatch)
 
@@ -1413,15 +1418,30 @@ def _helper_send(
     *,
     in_worker: bool = False,
 ) -> Any:
-    """``obj``, a function, a module or a tuple of them, sent through ``ForkingPickler`` by a
-    process that holds the coordinator's ``records``, as a worker does, and loaded in this
-    process: as a pool's ``spawn`` child loads it, without the coordinator's records, or, where
-    ``in_worker``, as the worker loads what a pool's child sends back, with them. The records are
-    restored when the test ends."""
+    """Send a worker's copy to a child, or send a child's kept copy back to its running job.
+    The child has no coordinator records; its kept modules carry the running job's id, or None
+    outside a job. Child state is restored before loading the reply in the worker."""
     monkeypatch.setattr(loaded_source, "_coordinator", None)
     loaded_source.set_coordinator(records)
-    data = reduction.ForkingPickler.dumps(obj)
-    if not in_worker:
+    if in_worker:
+        reached = executor_core._code_reached(obj)
+        modules = reached["modules"].copy()
+        for version, namespace in reached["namespaces"].items():
+            if "__test_module__" in namespace:
+                modules[version] = cast("types.ModuleType", namespace["__test_module__"])
+        job = executor_core._job
+        with monkeypatch.context() as patch:
+            patch.setattr(loaded_source, "_coordinator", None)
+            patch.setattr(executor_core, "_job", None)
+            patch.setattr(executor_core, "_MODULES", modules)
+            patch.setattr(
+                executor_core,
+                "_MODULE_JOBS",
+                dict.fromkeys(modules, None if job is None else job.id),
+            )
+            data = reduction.ForkingPickler.dumps(obj)
+    else:
+        data = reduction.ForkingPickler.dumps(obj)
         monkeypatch.setattr(loaded_source, "_coordinator", None)
     return pickle.loads(data)
 
@@ -1842,6 +1862,319 @@ def test_the_next_job_on_a_worker_loads_into_its_own_globals_with_nothing_of_the
     assert second_get.__globals__ is second.__globals__, "it should load into the next stage's"
     assert second_get() == 3, "it should read the value the next job set"
     assert "EXTRA" not in second.__globals__, "nothing the first job's loads added should reach it"
+
+
+@contextlib.contextmanager
+def _helper_child_process(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Use a fresh child's modules, records and class tracker without starting a process."""
+    with monkeypatch.context() as patch:
+        patch.setattr(loaded_source, "_coordinator", None)
+        patch.setattr(executor_core, "_job", None)
+        patch.setattr(executor_core, "_MODULES", {})
+        patch.setattr(executor_core, "_MODULE_JOBS", {})
+        patch.setattr(
+            executor_core, "_CLASS_VERSIONS", weakref.WeakKeyDictionary[type, tuple[str, str]]()
+        )
+        patch.setattr(executor_core, "_CLASS_JOBS", weakref.WeakKeyDictionary[type, str | None]())
+        tracked = weakref.WeakValueDictionary[str, type]()
+        patch.setattr(executor_core, "_TRACKED_CLASSES", tracked)
+        patch.setattr(cloudpickle_module, "_DYNAMIC_CLASS_TRACKER_BY_ID", tracked)
+        patch.setattr(
+            cloudpickle_module,
+            "_DYNAMIC_CLASS_TRACKER_BY_CLASS",
+            weakref.WeakKeyDictionary[type, str](),
+        )
+        yield
+
+
+def _helper_child_reply(monkeypatch: pytest.MonkeyPatch, data: bytes | memoryview) -> bytes:
+    """Load and send a pool message in a fresh child's process state."""
+    with _helper_child_process(monkeypatch):
+        loaded = pickle.loads(data)
+        return bytes(reduction.ForkingPickler.dumps(loaded))
+
+
+def _helper_assert_late_function_isolated(
+    monkeypatch: pytest.MonkeyPatch, data: bytes | memoryview, second: Any
+) -> None:
+    """A child's late reply must neither use nor add globals to the next job's namespace."""
+    reply = _helper_child_reply(monkeypatch, data)
+    loaded = pickle.loads(reply)
+
+    assert "EXTRA" not in second.__globals__, "a late reply must not add EXTRA to job B"
+    assert loaded.__globals__ is not second.__globals__, "a late reply needs its own namespace"
+    assert loaded() == (0, "job-A-value"), "the late function must retain job A's EXTRA"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_late_function_pickled_during_its_job_does_not_reach_the_next_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pool reply tagged by its ended job cannot load into the next job's globals."""
+    first = _helper_job_function(monkeypatch, "get_both")
+    second = _helper_job_function(monkeypatch, "get_value")
+    loaded_source.set_coordinator({"wp_job": "v1"})
+
+    with executor_core._job_scope({"func": first}):
+        first.__globals__["EXTRA"] = "job-A-value"
+        data = bytes(reduction.ForkingPickler.dumps(first))
+    with executor_core._job_scope({"func": second}):
+        _helper_assert_late_function_isolated(monkeypatch, data, second)
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_late_function_pickled_during_the_next_job_does_not_reach_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A feeder pickling an ended job's function cannot tag it as the currently running job."""
+    first = _helper_job_function(monkeypatch, "get_both")
+    second = _helper_job_function(monkeypatch, "get_value")
+    loaded_source.set_coordinator({"wp_job": "v1"})
+
+    with executor_core._job_scope({"func": first}):
+        first.__globals__["EXTRA"] = "job-A-value"
+    with executor_core._job_scope({"func": second}):
+        data = bytes(reduction.ForkingPickler.dumps(first))
+        _helper_assert_late_function_isolated(monkeypatch, data, second)
+
+
+_LATE_CLASS = """\
+class Result:
+    scale = 1
+
+    def read(self):
+        return self.scale
+"""
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_late_class_reply_does_not_set_the_next_jobs_tracked_class_attributes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late instance gets a message-local class instead of resetting the next job's class."""
+    module = _helper_held_module(monkeypatch, _LATE_CLASS, "wp_late_class")
+    cls = module.Result
+    loaded_source.set_coordinator({"wp_late_class": "v1"})
+
+    with executor_core._job_scope({"result": cls()}):
+        cls.scale = 5
+        data = bytes(reduction.ForkingPickler.dumps(cls()))
+    with executor_core._job_scope({"result": cls()}):
+        cls.scale = 1
+        reply = _helper_child_reply(monkeypatch, data)
+        loaded = pickle.loads(reply)
+
+        assert cls.scale == 1, "a late reply must not reset job B's class attribute"
+        assert type(loaded) is not cls, "a late reply needs its own class"
+        assert loaded.read() == 5, "the late instance must retain job A's class attribute"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_same_job_class_without_user_methods_keeps_its_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A class alone in the job's code still identifies its module version as the job's."""
+    cls = _helper_held_module(monkeypatch, "class Result:\n    scale = 1\n", "wp_class").Result
+    loaded_source.set_coordinator({"wp_class": "v1"})
+
+    with executor_core._job_scope({"result": cls()}):
+        data = bytes(reduction.ForkingPickler.dumps(cls()))
+        reply = _helper_child_reply(monkeypatch, data)
+        loaded = pickle.loads(reply)
+
+        assert type(loaded) is cls, "a same-job class needs no user method to retain identity"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_child_forwards_each_class_version_when_two_versions_share_a_module_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A methodless class keeps its own version's job even after a child loads another version."""
+    first = _helper_held_module(monkeypatch, "class Result:\n    scale = 1\n", "wp_class").Result
+    second = _helper_held_module(monkeypatch, "class Result:\n    scale = 2\n", "wp_class").Result
+    loaded_source.set_coordinator({"wp_class": "v2"})
+    with executor_core._job_scope({"result": second()}):
+        second_data = bytes(reduction.ForkingPickler.dumps(second()))
+
+    loaded_source.set_coordinator({"wp_class": "v1"})
+    with executor_core._job_scope({"result": first()}):
+        first_data = bytes(reduction.ForkingPickler.dumps(first()))
+        with _helper_child_process(monkeypatch):
+            child_first = pickle.loads(first_data)
+            child_second = pickle.loads(second_data)
+            reply = bytes(reduction.ForkingPickler.dumps((child_first, child_second)))
+        loaded_first, loaded_second = pickle.loads(reply)
+
+        assert type(loaded_first) is first, "the child must forward the first version's job"
+        assert type(loaded_second) is not second, "the other version's job is not running"
+        assert loaded_second.scale == 2, "the other version must retain its own class state"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_late_module_reply_shares_only_its_messages_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late module and its functions share a message-local dictionary, not the next job's."""
+    first = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    second = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    loaded_source.set_coordinator({"wp_shared": "v1"})
+
+    with executor_core._job_scope({"module": first}):
+        vars(first)["MODEL"] = 5
+        vars(first)["EXTRA"] = "job-A-value"
+        data = bytes(reduction.ForkingPickler.dumps(first))
+    with executor_core._job_scope({"module": second}):
+        reply = _helper_child_reply(monkeypatch, data)
+        loaded = pickle.loads(reply)
+
+        assert "EXTRA" not in vars(second), "a late module must not add globals to job B"
+        assert loaded is not second, "a late module needs its own copy"
+        assert loaded.get_model.__globals__ is vars(loaded), "one message must share one namespace"
+        assert loaded.get_model() == 5, "the module's own value must win over its function's"
+        assert loaded.EXTRA == "job-A-value", "the late module must retain job A's added global"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_class_loads_between_jobs_share_identity_only_within_their_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Separate by-value pickles within one message share its untracked class, not another's."""
+    source = "class Result:\n    scale = 1\n\n\ndef get_class():\n    return Result\n"
+    module = _helper_held_module(monkeypatch, source, "wp_class")
+    loaded_source.set_coordinator({"wp_class": "v1"})
+    data = bytes(reduction.ForkingPickler.dumps((module.Result(), module.get_class)))
+
+    first, get_first = pickle.loads(data)
+    second, get_second = pickle.loads(data)
+
+    assert type(first) is get_first(), "objects of one message must share the isolated class"
+    assert type(second) is get_second(), "the next message must share its own isolated class"
+    assert type(second) is not type(first), "separate messages must not share their classes"
+    assert type(first) is not module.Result, "no-job loads must not reuse the tracked class"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_late_shadowed_class_reply_does_not_reset_the_next_jobs_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A same-named imported module must not remove a by-value class's job provenance."""
+    cls = _helper_held_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class").Result
+    other = _helper_imported_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class")
+    loaded_source.set_coordinator({"wp_shadowed_class": "v1"})
+    assert other.Result is not cls, "the imported module must hold a different class"
+
+    with executor_core._job_scope({"result": cls()}):
+        cls.scale = 5
+        data = bytes(reduction.ForkingPickler.dumps(cls()))
+    with executor_core._job_scope({"result": cls()}):
+        cls.scale = 1
+        loaded = pickle.loads(_helper_child_reply(monkeypatch, data))
+
+        assert cls.scale == 1, "a shadowed late class must not reset job B"
+        assert type(loaded) is not cls, "a shadowed late class needs a message-local copy"
+        assert loaded.scale == 5, "the shadowed late class must retain the sender's state"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_same_job_shadowed_class_keeps_its_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A by-value class still belongs to its job when another module holds its name."""
+    cls = _helper_held_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class").Result
+    _helper_imported_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class")
+    loaded_source.set_coordinator({"wp_shadowed_class": "v1"})
+
+    with executor_core._job_scope({"result": cls()}):
+        data = bytes(reduction.ForkingPickler.dumps(cls()))
+        loaded = pickle.loads(_helper_child_reply(monkeypatch, data))
+
+        assert type(loaded) is cls, "a same-job shadowed class must retain identity"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_shadowed_class_follows_its_versions_last_child_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Known class identity preserves version routing even after a child imports its name."""
+    cls = _helper_held_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class").Result
+    read = _helper_held_copies(monkeypatch, "def read():\n    return 1\n", "wp_shadowed_class")[
+        "read"
+    ]
+    _helper_imported_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class")
+    loaded_source.set_coordinator({"wp_shadowed_class": "v1"})
+
+    with executor_core._job_scope({"result": cls()}):
+        first = bytes(reduction.ForkingPickler.dumps(cls()))
+    with executor_core._job_scope({"result": cls(), "read": read}):
+        second = bytes(reduction.ForkingPickler.dumps(read))
+        with _helper_child_process(monkeypatch):
+            child_result = pickle.loads(first)
+            pickle.loads(second)
+            reply = bytes(reduction.ForkingPickler.dumps(child_result))
+        loaded = pickle.loads(reply)
+
+        assert type(loaded) is cls, "the known version must forward its last loaded job"
+
+
+def _helper_versionless_class() -> tuple[Any, Any, dict[str, str]]:
+    cls = type("Result", (), {"__module__": "wp_no_record", "scale": 1})
+    tracked = pickle.loads(cloudpickle.dumps(cls))
+    return tracked, tracked, {}
+
+
+def _helper_class_with_versionless_base() -> tuple[Any, Any, dict[str, str]]:
+    base = type("Base", (), {"__module__": "wp_no_record", "scale": 1})
+    cls = type("Result", (base,), {"__module__": "wp_versioned_result"})
+    tracked = pickle.loads(cloudpickle.dumps(cls))
+    return tracked, tracked.__bases__[0], {"wp_versioned_result": "v1"}
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(_helper_versionless_class, id="versionless-class"),
+        pytest.param(_helper_class_with_versionless_base, id="versionless-base"),
+    ],
+)
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_late_versionless_class_cannot_reset_the_next_jobs_class(
+    make: Callable[[], tuple[Any, Any, dict[str, str]]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Late classes and bases need message-local state even without a module version."""
+    cls, owner, records = make()
+    loaded_source.set_coordinator(records)
+
+    with executor_core._job_scope({"result": cls()}):
+        owner.scale = 5
+        data = bytes(reduction.ForkingPickler.dumps(cls()))
+    with executor_core._job_scope({"result": cls()}):
+        owner.scale = 1
+        loaded = pickle.loads(_helper_child_reply(monkeypatch, data))
+
+        assert owner.scale == 1, "a late versionless class must not reset job B"
+        assert type(loaded) is not cls, "a late versionless class needs its own identity"
+        assert loaded.scale == 5, "a late versionless class must retain the sender's state"
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(_helper_versionless_class, id="versionless-class"),
+        pytest.param(_helper_class_with_versionless_base, id="versionless-base"),
+    ],
+)
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_same_job_versionless_class_keeps_class_and_base_identity(
+    make: Callable[[], tuple[Any, Any, dict[str, str]]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Versionless classes and bases retain their tracked identity within the same job."""
+    cls, owner, records = make()
+    loaded_source.set_coordinator(records)
+
+    with executor_core._job_scope({"result": cls()}):
+        data = bytes(reduction.ForkingPickler.dumps(cls()))
+        loaded = pickle.loads(_helper_child_reply(monkeypatch, data))
+
+        assert type(loaded) is cls, "a same-job versionless class must retain identity"
+        assert owner in type(loaded).__mro__, "a same-job versionless base must retain identity"
 
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
@@ -2347,11 +2680,8 @@ def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_nam
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
 def test_a_worker_between_jobs_keeps_nothing_it_loads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """In a worker, a process that holds the coordinator's records, outside a job, each function
-    and each module of a version that a pool's child sends back loads into a namespace and as a
-    module of its own, which the worker keeps nowhere, as where the sender holds no record of the
-    module: also after a job whose code held that version's function and module, whose end
-    dropped them."""
+    """Outside a job, a worker loads each child's message into modules made only for that message.
+    Separate messages share nothing, including after a job whose end dropped its own copies."""
     copies = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     records = {"wp_versioned": "v1", "wp_shared": "v1"}

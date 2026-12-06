@@ -92,30 +92,42 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     one loads as that module (`core._reduce_module`); each message (all one `ForkingPickler` dump
     sends) sets only the names the dictionary did not hold before it (`core._names_not_held`), and
     a module's own values win over the possibly stale globals its functions add during the
-    message, whichever comes first (`core._HELD_BEFORE_MESSAGE`), so a pool's initializer and
+    message, whichever comes first (`core._MESSAGE`), so a pool's initializer and
     per-child state in module globals, `helpers.MODEL = m` included, work as in a plain
-    `multiprocessing` program. In a worker, a version's namespace is the job's own for the length
-    of the job (`core._job_scope`, which `core.execute_stage_as_job`, what the engine submits for
-    each stage, enters around `worker.execute_stage`): the globals dict of the job's own code of
-    that version and its module the job's own copy, found in the stage info the coordinator sent
+    `multiprocessing` program. In a worker, a versioned function or module carries the running
+    job's id only when that job owns its namespace; otherwise it carries no job, even when a queue
+    feeder pickles an ended job's function while another job runs. A class sent by value carries
+    the running job's id when that job holds its module version or the class itself, else no job.
+    A child forwards the last job loaded for each version (`core._MODULE_JOBS`), or for each
+    versionless class (`core._CLASS_JOBS`). Known class versions (`core._CLASS_VERSIONS`) survive
+    an import of another module of the same name; without one, only the imported module's own
+    class is excluded from the coordinator's version. In a worker, a function or module with a
+    matching job tag loads into
+    the job's own namespace or module (`core._job_scope`, which `core.execute_stage_as_job`, what
+    the engine submits for each stage, enters around `worker.execute_stage`): the globals dict of
+    the job's own code of that version and its module the job's own copy, found in the stage info
+    the coordinator sent
     (`core._code_reached`: through functions, module copies, classes sent by value and their
     instances, bound methods, static and class methods and properties, exact lists, tuples, sets,
     frozensets and dicts, and partials), else ones made for the job, all dropped when the job
-    ends; outside a job the worker, a process that holds the coordinator's records
-    (`loaded_source.is_worker`), keeps none. Job code that only the items of another container
-    hold (an `OrderedDict`, a `defaultdict`, a `deque`, a subclass of `list` or `dict`), only an
+    ends. Every other versioned namespace load, including a reply from an ended job or a load
+    outside a job, uses modules made for its message alone (`core._Message`), kept nowhere by the
+    worker. Every by-value class load without a matching job tag also uses a class made only for
+    its message, including a class or base with no module version. Job code that only the items
+    of another container hold (an `OrderedDict`, a
+    `defaultdict`, a `deque`, a subclass of `list` or `dict`), only an
     object of a class sent by reference (a `SimpleNamespace`, a `functools.cache` wrapper), or
     only the `__dict__` of an instance whose classes keep no C descriptor for it (a class that
     defines `__dict__` itself and has no base whose instances have a `__dict__`, or a class whose
-    only base is `asyncio.Future`), is not found. So what a pool returns reads the stage's current
-    module values, and nothing a job loaded reaches the next.
+    only base is `asyncio.Future`), is not found. So what a pool returns to the same job reads the
+    stage's current module values, and nothing a job loaded reaches the next job's globals or classes.
     The version is the one whose module's dictionary is the function's globals or the module's
     own, found by identity, so a child sends on the version it got, else the worker's coordinator
     record of the module (`loaded_source.coordinator_record`). With neither, and for code of a
     module `sys.modules` holds by its name (its globals are `sys.modules[name].__dict__`, made at
     run time or imported from a file that can be newer than the record), cloudpickle's own reduce
-    gives each load a new namespace. Class attributes stay a snapshot: each load sets the
-    sender's again, so a class attribute a task changes in a child is reset by the next load.
+    gives each load a new namespace. Class attributes stay a snapshot: each load of the same job
+    sets the sender's again, so a class attribute a task changes in a child is reset by the next load.
   - The override also sends with that pickler each object whose exact type is in
     `core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of cloudpickle's own dispatch table that
     plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). A text file

@@ -135,20 +135,31 @@ Each child of a stage's pool keeps one namespace per version of a module whose c
 holds with the coordinator's record of it (`core._MODULES`): a function sent by value loads into it
 and a module object sent by value loads as its module, so a pool's initializer and per-child state
 in module globals work as in a plain `multiprocessing` program; without a record each load gets its
-own. In the worker, a version's namespace is the job's own for the length of the job
-(`core.execute_stage_as_job`, which the engine submits for each stage): what a pool returns loads
-into the globals the stage's own code of that module runs in, found in the stage info the
+own. In a worker, a versioned function or module carries the running job's id only when that job
+owns its namespace; otherwise it carries no job, even when a queue feeder pickles an ended job's
+function while another job runs. A class sent by value carries the running job's id when that job
+holds its module version or the class itself, else no job. A child forwards the last job loaded for
+each version, or for each versionless class. A known class version survives an import of another
+module of the same name; without one, only the imported module's own class is excluded from the
+coordinator's version. In the worker, a function or module with a matching job tag
+loads into the job's own namespace or module (`core.execute_stage_as_job`, which the engine submits
+for each stage): what a pool returns to the same job loads into the globals the stage's own code of
+that module runs in, found in the stage info the
 coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value and
 their instances, bound methods, static and class methods and properties, exact lists, tuples, sets,
 frozensets and dicts, and partials), so it, and an instance the stage built, read the stage's
 current module values, and the job's end drops it all, so nothing one stage sets that way reaches
-the next. Job code that only the items of another container hold (an `OrderedDict`, a
+the next. Every other versioned namespace load, including a reply from an ended job or a load outside
+a job, uses namespaces and modules made for its message alone, which the worker keeps nowhere.
+Every by-value class load without a matching job tag also uses a class made only for its message,
+including a class or base with no module version.
+Job code that only the items of another container hold (an `OrderedDict`, a
 `defaultdict`, a `deque`, a subclass of `list` or `dict`), only an object of a class sent by
 reference (a `SimpleNamespace`, a `functools.cache` wrapper), or only the `__dict__` of an instance
 whose classes keep no C descriptor for it (a class that defines `__dict__` itself and has no base
 whose instances have a `__dict__`, or a class whose only base is `asyncio.Future`), is not found.
-A class sent by value gets the sender's class attributes on each load, undoing a task's change to
-one.
+A class sent by value gets the sender's class attributes on each load of the same job, undoing a
+task's change to one.
 
 ### Pool Size
 
