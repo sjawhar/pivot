@@ -2340,9 +2340,9 @@ def _publish_tree(
                     source=path / relpath,
                     expected_hash=entry["hash"],
                 )
-            # A directory given a mode without the owner's search or write bit stops every
-            # placement and chmod below it, so each directory's mode is set after everything
-            # under it: deepest first.
+            # A directory without the owner's search bit refuses every chmod below it, so each
+            # directory's mode is set after those of the directories under it: deepest first,
+            # once every member is placed.
             for relpath in reversed(directories):
                 try:
                     found = os.lstat(path / relpath)

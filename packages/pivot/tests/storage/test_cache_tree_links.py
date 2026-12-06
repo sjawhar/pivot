@@ -1334,13 +1334,8 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     assert str(tree) in message
     assert not cache._tree_layout_marker(tree).exists()
     assert _helper_written(second) == written, "a refusal leaves the output as the stage wrote it"
-    commands = re.findall(r"`([^`]+)`", message)[:3]
-    marker = shlex.quote(str(cache._tree_layout_marker(tree)))
-    assert commands == [*_helper_delete_commands(tree), f"rm -f {marker}"]
 
-    for command in commands:
-        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, (command, proc.stderr)
+    _helper_run_refusal_commands(message, tree)
 
     assert not os.path.lexists(tree)
     assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
@@ -1356,10 +1351,11 @@ def test_the_commands_a_refused_commit_gives_remove_a_marker_for_another_listing
     tmp_path: pathlib.Path,
 ) -> None:
     """A marked tree whose marker then holds the bytes of another listing, as a listing whose
-    hash is the same leaves it: the commit raises ``exceptions.CacheRestoreError``, and the
-    commands its message gives each exit 0 and remove the tree and its marker. The next commit
-    then publishes the tree and marks it with its own listing's bytes, and the other listing
-    does not trust it."""
+    hash is the same leaves it: the commit raises ``exceptions.CacheRestoreError``, and the three
+    commands its message gives, those of "Deleting a project" in ``docs/concepts/caching.md``
+    given the tree, then an ``rm -f`` of its marker, each exit 0 and remove the tree and its
+    marker. The next commit then publishes the tree and marks it with its own listing's bytes,
+    and the other listing does not trust it."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
     hashed = cache.hash_directory(first, cache_dir=cache_dir)
@@ -1384,9 +1380,7 @@ def test_the_commands_a_refused_commit_gives_remove_a_marker_for_another_listing
     with pytest.raises(exceptions.CacheRestoreError) as refused:
         _helper_commit(second, second_hashed, cache_dir, state_dir)
 
-    for command in re.findall(r"`([^`]+)`", str(refused.value))[:3]:
-        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, (command, proc.stderr)
+    _helper_run_refusal_commands(str(refused.value), tree)
 
     assert not os.path.lexists(tree)
     assert not os.path.lexists(marker)
@@ -1612,6 +1606,23 @@ def _helper_delete_commands(path: pathlib.Path) -> list[str]:
     return [line.replace("<project>", quoted) for line in blocks[0].splitlines() if line.strip()]
 
 
+def _helper_run_commands(commands: list[str]) -> None:
+    """Run each of ``commands`` with ``sh -c``, in order: each exits 0."""
+    for command in commands:
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, (command, proc.stderr)
+
+
+def _helper_run_refusal_commands(message: str, tree: pathlib.Path) -> None:
+    """Run (``_helper_run_commands``) the first three commands ``message`` gives in backticks,
+    which must be those a commit refused at the tree ``tree`` gives: the commands of "Deleting a
+    project" given the tree (``_helper_delete_commands``), then an ``rm -f`` of its marker."""
+    commands = re.findall(r"`([^`]+)`", message)[:3]
+    marker = shlex.quote(str(cache._tree_layout_marker(tree)))
+    assert commands == [*_helper_delete_commands(tree), f"rm -f {marker}"], message
+    _helper_run_commands(commands)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root removes entries of a read-only directory")
 def test_row20_rm_rf_of_a_project_with_a_symlink_checkout_exits_1(tmp_path: pathlib.Path) -> None:
     """``rm -rf`` of a project whose output is linked to a tree in its own cache exits 1,
@@ -1646,9 +1657,7 @@ def test_row21_the_documented_commands_delete_the_project_and_keep_a_cp_al_copys
     modes = _helper_object_modes(project / ".pivot" / "cache" / "files")
     assert sorted(set(modes.values())) == [0o444, 0o555]
 
-    for command in commands:
-        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, (command, proc.stderr)
+    _helper_run_commands(commands)
 
     assert not os.path.lexists(project)
     assert _helper_object_modes(copy / ".pivot" / "cache" / "files") == modes

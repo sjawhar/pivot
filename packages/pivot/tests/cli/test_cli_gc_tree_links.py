@@ -610,12 +610,13 @@ def test_pg16_a_linked_tree_whose_listing_cannot_be_read_refuses_the_collection(
     workspace: gc_project.Workspace, runner: click.testing.CliRunner
 ) -> None:
     """A tree that only a workspace symlink names, whose listing object cannot be read (mode
-    0o000): the run refuses, naming the project, the link and the error and saying to remove the
-    link or restore the listing, and removes nothing."""
+    0o000): the run refuses, naming the project, the link, the listing object and the error and
+    saying to remove the link or restore the listing, and removes nothing."""
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
     out = gc_project.link_tree(workspace, tree)
-    cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]).chmod(0o000)
+    unreadable = cache.get_cache_path(workspace["object_root"], tree["record"]["hash"])
+    unreadable.chmod(0o000)
     before = (gc_project.keys(workspace), gc_project.trees(workspace))
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
@@ -625,6 +626,7 @@ def test_pg16_a_linked_tree_whose_listing_cannot_be_read_refuses_the_collection(
     assert f"{workspace['root']} (host " in flat, result.output
     assert os.strerror(errno.EACCES) in flat, result.output
     assert str(out) in flat, result.output
+    assert str(unreadable) in flat, result.output
     assert " ".join(gc.REMEDY_TREE_LINK.split()) in flat, result.output
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
 

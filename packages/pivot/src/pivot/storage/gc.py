@@ -201,8 +201,9 @@ REMEDY_LISTING = (
 REMEDY_TREE_LINK = (
     "That directory's files are unknown until its listing can be read. Remove the workspace "
     + "link\nnamed above (a killed run's backup, .pivot_backup_<token>.*, can leave one), or "
-    + "make the listing\nreadable: restore it from git, and remove a corrupt or unreadable copy "
-    + "of it from the cache,\nwhich is read first. Then collect again."
+    + "make the listing\nreadable: give read access back to the file named above, or restore the "
+    + "listing from git and\nremove a corrupt copy of it from the cache, which is read first. "
+    + "Then collect again."
 )
 
 
@@ -895,11 +896,17 @@ class _Listings:
 
         Raises:
             exceptions.ListingMissingError: no listing of it is in the cache or committed.
-            exceptions.CorruptListingError: the listing found does not hash to ``key`` or does
-                not decode.
-            OSError: the listing found cannot be read.
+            exceptions.CorruptListingError: the listing found cannot be read (naming the file
+                the error names), does not hash to ``key``, or does not decode.
         """
-        data, where = self._find(key, f"the workspace link {link} names the directory tree {key}")
+        recorder = f"the workspace link {link} names the directory tree {key}"
+        try:
+            data, where = self._find(key, recorder)
+        except OSError as e:
+            named = f" ({e.filename})" if e.filename else ""
+            raise exceptions.CorruptListingError(
+                f"{recorder}, whose listing cannot be read: {_error_text(e)}{named}"
+            ) from e
         checked = listing.check_hash(
             data,
             key,
@@ -1559,13 +1566,6 @@ def collect_roots(
                     members = listings.members_by_key(tree_key, link)
                 except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
                     raise ProjectUnreadableError(scope, str(e), REMEDY_TREE_LINK) from e
-                except OSError as e:
-                    raise ProjectUnreadableError(
-                        scope,
-                        f"the workspace link {link} names the directory tree {tree_key}, whose "
-                        + f"listing cannot be read: {_error_text(e)}",
-                        REMEDY_TREE_LINK,
-                    ) from e
                 roots["linked"].update(entry["hash"] for entry in members["files"])
             roots["outward_dirs"].extend(str(path) for path in walked.outward)
         except (OSError, lmdb.Error, state.StateDBError) as e:
@@ -1765,7 +1765,11 @@ class _Candidate(NamedTuple):
     hardlink rule can keep it, decided once every store is listed (``build_plan``)."""
 
     path: pathlib.Path
-    stats: os.stat_result
+    # (st_dev, st_ino) of the entry: its key in ``_Inodes.tree_links``
+    inode: tuple[int, int]
+    # Its link count and change time as listed (``Doomed.nlink``, ``Doomed.ctime_ns``)
+    nlink: int
+    ctime_ns: int
     # (st_dev, st_ino) of the prefix directory it was listed in (``Doomed.prefix``)
     prefix: tuple[int, int]
     # The bytes it counts: each inode once (``build_plan``)
@@ -1865,7 +1869,7 @@ def build_plan(
         _decide(
             plan,
             candidate,
-            tree_links=inodes.tree_links[(candidate.stats.st_dev, candidate.stats.st_ino)],
+            tree_links=inodes.tree_links[candidate.inode],
             remove_linked=remove_linked,
         )
     return plan
@@ -1931,7 +1935,17 @@ def _plan_prefix(
         if reason is not None:
             _keep(plan, reason, size)
             continue
-        candidates.append(_Candidate(prefix_dir / entry.name, stats, prefix, size, is_dir))
+        candidates.append(
+            _Candidate(
+                path=prefix_dir / entry.name,
+                inode=(stats.st_dev, stats.st_ino),
+                nlink=stats.st_nlink,
+                ctime_ns=stats.st_ctime_ns,
+                prefix=prefix,
+                size=size,
+                is_dir=is_dir,
+            )
+        )
 
 
 def _tree_size(prefix_fd: int, name: str, inodes: _Inodes, *, count_links: bool) -> int:
@@ -1976,8 +1990,7 @@ def _decide(plan: Plan, candidate: _Candidate, *, tree_links: int, remove_linked
     (``build_plan``) when another entry links it besides the ``tree_links`` links taken from its
     link count (``_linked_elsewhere``), unless ``remove_linked``; else doomed, and counted in
     ``plan["linked"]`` when so linked."""
-    stats = candidate.stats
-    linked = _linked_elsewhere(stats, is_dir=candidate.is_dir, tree_links=tree_links)
+    linked = _linked_elsewhere(candidate.nlink, is_dir=candidate.is_dir, tree_links=tree_links)
     if linked and not remove_linked:
         _keep(plan, "hardlinked", candidate.size)
         return
@@ -1988,8 +2001,8 @@ def _decide(plan: Plan, candidate: _Candidate, *, tree_links: int, remove_linked
             bytes=candidate.size,
             linked=linked,
             prefix=candidate.prefix,
-            ctime_ns=stats.st_ctime_ns,
-            nlink=stats.st_nlink,
+            ctime_ns=candidate.ctime_ns,
+            nlink=candidate.nlink,
         )
     )
     plan["doomed_bytes"] += candidate.size
@@ -1998,12 +2011,12 @@ def _decide(plan: Plan, candidate: _Candidate, *, tree_links: int, remove_linked
         plan["linked"]["bytes"] += candidate.size
 
 
-def _linked_elsewhere(stats: os.stat_result, *, is_dir: bool, tree_links: int) -> bool:
+def _linked_elsewhere(nlink: int, *, is_dir: bool, tree_links: int) -> bool:
     """Whether some directory entry the plan counts as outside the cache still hardlinks this
     object (``build_plan``): a name besides its own and besides the ``tree_links`` links taken
-    from its link count. A directory's ``st_nlink`` counts its subdirectories, so only a file
-    can be."""
-    return not is_dir and stats.st_nlink - tree_links > 1
+    from its link count ``nlink``. A directory's link count counts its subdirectories, so only a
+    file can be."""
+    return not is_dir and nlink - tree_links > 1
 
 
 def _record_reason(key: str, roots: Roots) -> _KeepReason | None:
@@ -2052,9 +2065,9 @@ def execute_plan(plan: Plan, *, snapshot: StoreSnapshot, roots: Roots) -> Object
     removed) means the cache is no longer the one the plan read, so the entry stays, with
     ``--remove-linked`` too, and counts in nothing. The link count is compared beside the change
     time because a filesystem with whole-second change times can hide a change made in the same
-    second as the plan's ``stat``; one link added and another removed in that second pass both.
-    A doomed entry's change time is at least the grace older than the plan's ``stat``, so a
-    change after that ``stat`` moves a whole-second change time to a later second unless the
+    second as the object's last change; one link added and another removed in that second pass
+    both. A doomed entry's change time is at least the grace older than the plan's ``stat``, so
+    a change after that ``stat`` moves a whole-second change time to a later second unless the
     grace is shorter than one second (``--grace-hours 0``). An entry that passes is re-checked
     against the records collected under the lock (``_record_reason``).
 
