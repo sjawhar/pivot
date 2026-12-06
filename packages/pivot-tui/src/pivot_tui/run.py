@@ -13,6 +13,7 @@ from typing import (
     IO,
     TYPE_CHECKING,
     ClassVar,
+    Literal,
     Protocol,
     override,
 )
@@ -193,6 +194,9 @@ _NO_REPLY = "Engine did not answer in time"
 _CONNECTION_LOST = "Engine closed the connection"
 _CONNECTION_ERRORS = (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError)
 
+# The engine's error modes, as the client sends them in set_on_error
+type _OnErrorMode = Literal["fail", "keep_going"]
+
 # Minimum terminal size for proper display
 _MIN_TERMINAL_WIDTH = 80
 _MIN_TERMINAL_HEIGHT = 24
@@ -212,7 +216,6 @@ class PivotApp(textual.app.App[None]):
     _TAB_IDS: ClassVar[tuple[str, str, str]] = ("tab-logs", "tab-input", "tab-output")
 
     # Instance attributes (annotated for type checking since class is not @final)
-    _cancel_event: threading.Event | None
     _client: PivotClient | None
     _socket_path: pathlib.Path | None
     _stages: dict[str, StageInfo]
@@ -224,7 +227,6 @@ class PivotApp(textual.app.App[None]):
         stage_names: list[str] | None = None,
         tui_log: pathlib.Path | None = None,
         *,
-        cancel_event: threading.Event | None = None,
         watch_mode: bool = False,
         no_commit: bool = False,
         serve: bool = False,
@@ -256,8 +258,8 @@ class PivotApp(textual.app.App[None]):
         self._stats_log_timer: textual.timer.Timer | None = None
 
         # Run mode state
-        self._cancel_event = cancel_event
         self._exit_message: str | None = None
+        self._quit_requested: bool = False
 
         # Watch mode state
         self._no_commit: bool = no_commit
@@ -275,6 +277,13 @@ class PivotApp(textual.app.App[None]):
         self._log_file_lock: threading.Lock = threading.Lock()
         # Why the watched pipeline is invalid, shown until a reload loads a good pipeline
         self._pipeline_error: str | None = None
+        # The keep-going toggle. The TUI cannot learn the mode the command line set, so it
+        # starts at fail. `_accepted_on_error` is the mode the engine last accepted;
+        # `_sent_on_error` is the mode of the newest set_on_error still waiting for its reply
+        # (None when none waits), and `_on_error_waiting` counts the requests that wait.
+        self._accepted_on_error: _OnErrorMode = "fail"
+        self._sent_on_error: _OnErrorMode | None = None
+        self._on_error_waiting: int = 0
 
         # Open log file if configured
         if tui_log:
@@ -301,8 +310,16 @@ class PivotApp(textual.app.App[None]):
 
     @property
     def exit_message(self) -> str | None:
-        """Return message to display after TUI exits (e.g., running stages warning)."""
+        """Return the message to print after the TUI exits: the cancelled run's note after a
+        confirmed quit, or None."""
         return self._exit_message
+
+    @property
+    def quit_requested(self) -> bool:
+        """Whether the person quit the TUI in run mode: after a confirmed prompt, or on ``q``
+        with no stage running. It stays False after a declined prompt, so a later end of the
+        TUI does not cancel the run."""
+        return self._quit_requested
 
     def set_event_poller(self, poller: EventPoller) -> None:
         """Set the event poller for clean shutdown.
@@ -1033,13 +1050,9 @@ class PivotApp(textual.app.App[None]):
         """Update footer context when focus changes."""
         self._update_footer_context()
 
-    def _get_keep_going_prefix(self) -> str:  # pragma: no cover
-        """Return title prefix for keep-going mode.
-
-        Note: keep_going toggle is not yet implemented in async Engine.
-        """
-        # TODO: Add keep_going support to async Engine
-        return ""
+    def _get_keep_going_prefix(self) -> str:
+        """Return the title prefix for the mode the engine last accepted: keep-going or none."""
+        return "[keep-going] " if self._accepted_on_error == "keep_going" else ""
 
     # =========================================================================
     # Actions
@@ -1264,16 +1277,55 @@ class PivotApp(textual.app.App[None]):
             self._debug_timer.stop()
             self._debug_timer = None
 
-    def action_toggle_keep_going(self) -> None:  # pragma: no cover
-        """Toggle keep-going mode (watch mode only).
+    def action_toggle_keep_going(self) -> None:
+        """Ask the engine for the other error mode (watch mode only).
 
-        Note: This feature is temporarily unavailable while migrating to async Engine.
+        The other mode is that of the newest request still waiting for its reply, else that of
+        the mode the engine last accepted, so quick presses alternate. The title changes only
+        when the engine accepts.
         """
-        # TODO: Add keep_going support to async Engine
-        self.notify(
-            "Keep-going toggle is temporarily unavailable during async migration",
-            severity="warning",
-        )
+        if not self._watch_mode:
+            return
+        if self._client is None:
+            self.notify("No client connection", severity="warning")
+            return
+        current = self._sent_on_error or self._accepted_on_error
+        mode: _OnErrorMode = "fail" if current == "keep_going" else "keep_going"
+        self._sent_on_error = mode
+        self._on_error_waiting += 1
+        self._send_on_error(self._client, mode)
+
+    @textual.work(group="rpc")
+    async def _send_on_error(self, client: PivotClient, mode: _OnErrorMode) -> None:
+        """Send ``set_on_error`` off the message loop; show the mode the engine accepts in the
+        title, or the error when it does not accept it.
+
+        Each press starts its worker in press order, and the client sends one request at a time,
+        so the requests go out and their replies come back in press order.
+        """
+        from pivot_tui.rpc_client_impl import RpcError
+
+        try:
+            accepted = await client.set_on_error(mode)
+        except TimeoutError:
+            self.notify(f"Keep-going toggle failed: {_NO_REPLY}", severity="error")
+            return
+        except _CONNECTION_ERRORS:
+            self.notify(f"Keep-going toggle failed: {_CONNECTION_LOST}", severity="error")
+            return
+        except RpcError as exc:
+            self.notify(f"Keep-going toggle failed: {exc.message}", severity="error")
+            return
+        finally:
+            self._on_error_waiting -= 1
+            if self._on_error_waiting == 0:
+                self._sent_on_error = None
+        if not accepted:
+            self.notify("Keep-going toggle failed: the engine did not accept it", severity="error")
+            return
+        title = self.title.removeprefix(self._get_keep_going_prefix())
+        self._accepted_on_error = mode
+        self.title = self._get_keep_going_prefix() + title
 
     def action_show_help(self) -> None:  # pragma: no cover
         """Show help screen with all keybindings."""
@@ -1483,21 +1535,25 @@ class PivotApp(textual.app.App[None]):
             self._quit_run_mode()
 
     @textual.work
-    async def _quit_run_mode(self) -> None:  # pragma: no cover
-        """Worker to handle quit in run mode (may show confirmation dialog)."""
+    async def _quit_run_mode(self) -> None:
+        """Worker to handle quit in run mode (may show confirmation dialog).
+
+        A confirmed prompt sends ``cancel`` once, so the engine starts no new stage, and leaves
+        the exit message that the command prints once it has stopped the running stages. A
+        declined prompt sends nothing and keeps the TUI open.
+        """
         if self._has_running_stages:
             should_quit = await self.push_screen_wait(ConfirmKillWorkersScreen())
             if not should_quit:
                 self._quitting = False  # Allow retry after cancel
                 return
-            # User confirmed quit - signal cancellation to engine
-            if self._cancel_event is not None:
-                self._cancel_event.set()
-            # Store message to print after TUI exits
             running = sum(1 for s in self._stages.values() if s.status == StageStatus.IN_PROGRESS)
-            self._exit_message = (
-                f"Note: {running} stage(s) are still running. Press Ctrl+C to forcefully kill them."
-            )
+            message = f"Run cancelled: {running} running stage(s) stopped."
+            failure = await self._cancel_run()
+            if failure is not None:
+                message = f"{message} The cancel request failed: {failure}."
+            self._exit_message = message
+        self._quit_requested = True
         # Exit cleanly - Textual restores terminal, loky cleanup skipped
         if self._event_poller is not None:
             self._event_poller.stop()
@@ -1507,6 +1563,22 @@ class PivotApp(textual.app.App[None]):
         self._shutdown_event.set()
         self._close_log_file()
         self.exit()
+
+    async def _cancel_run(self) -> str | None:
+        """Send ``cancel`` once; return why it failed, or None when the engine accepted it."""
+        from pivot_tui.rpc_client_impl import RpcError
+
+        if self._client is None:
+            return "no client connection"
+        try:
+            accepted = await self._client.cancel()
+        except TimeoutError:
+            return "no reply"
+        except _CONNECTION_ERRORS:
+            return "connection lost"
+        except RpcError as exc:
+            return exc.message
+        return None if accepted else "the engine did not accept it"
 
     @textual.work
     async def _quit_with_commit_prompt(self) -> None:  # pragma: no cover
