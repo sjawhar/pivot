@@ -195,8 +195,10 @@ immediately. The wait never exits the worker on its own.
   under its worker-spawn lock (`shutdown_lock` in CPython, `processes_management_lock` in loky),
   and waits for an open pool's worker handler to append any replacements it has started.
   While waiting for an unowned child's exit, `_join_unowned` stops waiting once `child.exitcode`
-  is set or its sentinel is ready, so a grandchild holding the sentinel pipe open does not block
-  exit. It rechecks ownership and leaves a child that has become owned alone. Each unowned child
+  is set or its sentinel is ready, so a grandchild holding the sentinel pipe open does not hold
+  the wait unless another reaper collected the child (then `Popen.poll()` returns `None` on
+  `ECHILD`, only the sentinel ends the wait, and a grandchild holding it open holds the wait).
+  It rechecks ownership and leaves a child that has become owned alone. Each unowned child
   is joined only once per job-end wait, even if another reaper collected it and
   `multiprocessing` still lists it as active.
   A `LokyProcess` of loky started directly by a stage is not an executor worker and is joined.

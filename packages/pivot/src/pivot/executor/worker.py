@@ -2202,7 +2202,7 @@ def _wait_for_stage_pools() -> None:
 def _finish_stage_pools(
     joined_pools: dict[int, Any], swept_children: dict[int, BaseProcess]
 ) -> bool:
-    """Run one pass and report whether work was awaited or executor submissions changed."""
+    """Run one pass and report whether work was awaited or live executors or counts changed."""
     before_executors = _executor_fingerprint()
     waited = False
     for module, _ in _EXECUTOR_MODULES:
@@ -2221,10 +2221,10 @@ def _snapshot(view: Callable[[], Iterable[Any]]) -> tuple[Any, ...]:
             continue
 
 
-def _executor_fingerprint() -> dict[int, int]:
+def _executor_fingerprint() -> dict[object, int]:
     """The submission count of each live executor, including ones created by done callbacks."""
     return {
-        id(manager): _submitted(manager)
+        manager: _submitted(manager)
         for module, _ in _EXECUTOR_MODULES
         for manager in _snapshot(module._threads_wakeups.keys)
         if manager.is_alive()
@@ -2507,9 +2507,10 @@ def _sweep_children(swept_children: dict[int, BaseProcess]) -> bool:
 def _join_unowned(child: BaseProcess) -> bool:
     """Join ``child`` once it exits and report True, or report False once an owner holds it.
 
-    Poll its exit code as well as its sentinel: a grandchild may keep the sentinel pipe open.
-    A child that another reaper collected, or that exited while SIGCHLD was ignored, has no exit
-    code because ``Popen.poll()`` takes ECHILD for a child still running, but its sentinel is ready.
+    Poll its exit code as well as its sentinel, so a grandchild keeping the sentinel pipe open
+    does not hold the wait unless another reaper collected the child (or SIGCHLD was ignored).
+    In that ECHILD case ``Popen.poll()`` returns None, so only the sentinel ends the wait, and
+    a grandchild holding it open holds the wait.
     """
     while child.exitcode is None and not multiprocessing.connection.wait(
         [child.sentinel], timeout=_POOL_POLL_S

@@ -177,17 +177,18 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     executor's `_ThreadWakeup` and waits for the manager to clear its pipe on returning to its
     wait for results. Recheck shutdown, pending futures and the executor's submission count
     after syncing. Never set `_global_shutdown`, which would refuse later submissions.
-    An open `multiprocessing.Pool` or subclass finishes pending work and stays open; a closed one
-    is joined. Match its
-    `_terminate_pool` finalizer by the bound class so inherited methods count, and never run
-    any finalizer, which would abort pending work. Read candidate children before their owners.
-    Read executor workers under `shutdown_lock` in CPython or `processes_management_lock` in
-    loky; wait for an open pool's worker handler to append any replacements it started. Leave
-    open executors' workers, open pools' workers and managers' servers alone. Terminate unowned
-    daemon children, then join each unowned child once its exit code is set or its sentinel is
-    ready, rechecking ownership during the wait. A grandchild holding the sentinel pipe open
-    must not block exit. Keep each swept child for this job-end wait so an already-reaped child
-    still in `active_children()` is not joined again. A direct `LokyProcess` of loky is unowned
+    An open `multiprocessing.Pool` or subclass finishes pending work and stays open; a closed
+    one is joined. Match its `_terminate_pool` finalizer by the bound class so inherited methods
+    count, and never run any finalizer, which would abort pending work. Read candidate children
+    before their owners. Read executor workers under `shutdown_lock` in CPython or
+    `processes_management_lock` in loky; wait for an open pool's worker handler to append any
+    replacements it started. Leave open executors' workers, open pools' workers and managers'
+    servers alone. Terminate unowned daemon children, then join each unowned child once its exit
+    code is set or its sentinel is ready, rechecking ownership during the wait. A grandchild
+    holding the sentinel pipe open does not hold the wait unless another reaper collected the
+    child (then only the sentinel ends the wait, and a grandchild holding it open holds the
+    wait). Keep each swept child for this job-end wait so an already-reaped child still in
+    `active_children()` is not joined again. A direct `LokyProcess` of loky is unowned
     unless an executor's manager thread holds it in `processes`. Repeat after a pass that waited
     or changed live executors or their submission counts, including work a callback submits to
     another or new executor. `test_job_end_wait_private_records_match_cpython_and_loky` checks the

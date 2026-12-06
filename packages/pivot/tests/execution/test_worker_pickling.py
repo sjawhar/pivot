@@ -4022,7 +4022,7 @@ def test_job_end_wait_drains_work_a_done_callback_submits_to_another_or_new_exec
     connections: list[multiprocessing.connection._ConnectionBase[Any, Any]] = []
 
     def start_executor() -> tuple[
-        _HelperExecutor, _HelperManagerLoop, multiprocessing.connection._ConnectionBase[Any, Any]
+        _HelperExecutor, multiprocessing.connection._ConnectionBase[Any, Any]
     ]:
         executor = _HelperExecutor()
         results, worker_end = multiprocessing.connection.Pipe(duplex=False)
@@ -4034,11 +4034,11 @@ def test_job_end_wait_drains_work_a_done_callback_submits_to_another_or_new_exec
             executor._executor_manager_thread_wakeup
         )
         manager.start()
-        return executor, manager, worker_end
+        return executor, worker_end
 
     # Dictionary order makes B drain before the wait reaches A's blocked callback.
-    earlier, _, earlier_end = start_executor()
-    source, _, source_end = start_executor()
+    earlier, earlier_end = start_executor()
+    source, source_end = start_executor()
     callback_running = threading.Event()
     release_callback = threading.Event()
     callback_finished = threading.Event()
@@ -4055,7 +4055,7 @@ def test_job_end_wait_drains_work_a_done_callback_submits_to_another_or_new_exec
         try:
             assert release_callback.wait(_BOUND_S), "the test should release A's callback"
             earlier_future = earlier.submit(str)
-            created, _, created_end = start_executor()
+            created, created_end = start_executor()
             follow_ups.put((earlier_future, created.submit(str), created_end))
         finally:
             callback_finished.set()
