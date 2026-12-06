@@ -198,6 +198,74 @@ def test_a_refused_mapping_key_neither_string_nor_integer_is_named_in_its_file(
     ("project_config", "clause"),
     [
         pytest.param(
+            b'remotes:\n  "[key]": s3://b/p\n',
+            "Invalid config remotes.[key] in {file}: 's3://b/p'; "
+            + "Invalid remote name '[key]': must be alphanumeric, hyphens, or underscores",
+            id="remote",
+        ),
+        pytest.param(
+            b'resources:\n  "[key]": 0\n',
+            "Invalid config resources.[key] in {file}: 0; expected Input should be greater than 0",
+            id="resource",
+        ),
+    ],
+)
+def test_a_refused_value_at_a_key_named_like_pydantic_s_key_marker_is_named_by_its_key(
+    tmp_path: pathlib.Path, project_config: bytes, clause: str
+) -> None:
+    """A remote or a resource literally named `[key]`, the part pydantic's location gives a
+    refused mapping key, is a refused value, not a refused key: it is named by its own key in
+    the project file; no global file exists."""
+    root, home = _helper_project(tmp_path, project_config)
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_fails_with(proc, "Error: " + clause.format(file=_helper_project_file(root)))
+
+
+def test_a_refused_global_null_key_is_not_taken_for_a_project_string_key(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A global null remote key, which pydantic's location names `None`, is named in the global
+    file, though the project file holds the string key `"None"`: the model refuses no string
+    key, so a refused key never names one."""
+    root, home = _helper_project(
+        tmp_path, b'remotes:\n  "None": s3://b/p\n', b"remotes:\n  ~: s3://b/p\n"
+    )
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config remotes in {_helper_global_file(home)}: None; "
+        + "expected Input should be a valid string",
+    )
+
+
+def test_a_refused_key_whose_value_is_a_mapping_is_named_in_its_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A refused project mapping key whose value is itself a mapping is named in the project
+    file, which holds the key, and its value, which the model refuses too, has its own clause
+    there; no global file exists."""
+    root, home = _helper_project(tmp_path, b"resources:\n  1:\n    x: 1\n")
+    project_file = _helper_project_file(root)
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config resources in {project_file}: 1; "
+        + "expected Input should be a valid string. "
+        + f"Invalid config resources in {project_file}: "
+        + "{'x': 1}; expected Input should be a valid integer",
+    )
+
+
+@pytest.mark.parametrize(
+    ("project_config", "clause"),
+    [
+        pytest.param(
             b"remotes:\n  origin: 5\n",
             "Invalid config remotes.origin in {file}: 5; expected Input should be a valid string",
             id="remote-url-not-a-string",
