@@ -3,8 +3,9 @@ command that reads the merged config with one `Error` line naming the file, neve
 text or `Unexpected <exception>`. A refused value's line names its key, the file in effect for it
 (the project file when that file sets the key, else the global file), the value and the model's
 rule, one clause per refused value, never a remote URL's credentials. `config get`, `config set`
-and `config unset`, which work on one value of one file, keep working on a refused value, and
-each test names the case it checks."""
+and `config unset`, which work on one value of one file, keep working on a refused value. Pivot
+reads and writes a config file as UTF-8 whatever the locale's codec. Each test names the case it
+checks."""
 
 from __future__ import annotations
 
@@ -348,41 +349,26 @@ def test_a_refused_key_whose_value_is_a_mapping_is_named_in_its_file(
             + "expected Input should be a valid dictionary or instance of CoreConfig",
             id="section-not-a-mapping",
         ),
+        pytest.param(
+            b"core:\n  max_workers: 0\n",
+            "Invalid config core.max_workers in {file}: 0; max_workers cannot be 0",
+            id="validator-message-alone",
+        ),
+        pytest.param(
+            b"resources:\n  gpu: 1\n  GPU: 2\n",
+            "Invalid config resources in {file}: {{'gpu': 1, 'GPU': 2}}; "
+            + "resource 'GPU' is declared more than once",
+            id="validator-rule-over-several-entries",
+        ),
     ],
 )
 def test_a_refused_value_is_named_by_its_key_value_and_rule(
     tmp_path: pathlib.Path, project_config: bytes, clause: str
 ) -> None:
     """The key is the value's path up to its first list index (a list item is named by its
-    list's key), the value is the one refused, and the rule is the model's."""
-    root, home = _helper_project(tmp_path, project_config)
-
-    proc = helpers.run_pivot(root, home, "status")
-
-    _helper_fails_with(proc, "Error: " + clause.format(file=_helper_project_file(root)))
-
-
-@pytest.mark.parametrize(
-    ("project_config", "clause"),
-    [
-        pytest.param(
-            b"core:\n  max_workers: 0\n",
-            "Invalid config core.max_workers in {file}: 0; max_workers cannot be 0",
-            id="field-validator",
-        ),
-        pytest.param(
-            b"resources:\n  gpu: 1\n  GPU: 2\n",
-            "Invalid config resources in {file}: {{'gpu': 1, 'GPU': 2}}; "
-            + "resource 'GPU' is declared more than once",
-            id="rule-over-several-entries",
-        ),
-    ],
-)
-def test_a_message_a_pivot_validator_raises_stands_alone_after_the_value(
-    tmp_path: pathlib.Path, project_config: bytes, clause: str
-) -> None:
-    """A message one of Pivot's own validators raises follows the value alone: no `expected`
-    before it, and no pydantic `Value error, ` prefix."""
+    list's key), the value is the one refused, and the rule is pydantic's message after
+    `expected`, or a message one of Pivot's own validators raises alone, without pydantic's
+    `Value error, `."""
     root, home = _helper_project(tmp_path, project_config)
 
     proc = helpers.run_pivot(root, home, "status")

@@ -253,11 +253,6 @@ def _model_rule(detail: "pydantic_core.ErrorDetails") -> str:
     return f"expected {detail['msg']}"
 
 
-def _refusal_at(location: tuple[object, ...], detail: "pydantic_core.ErrorDetails") -> _Refusal:
-    """The refusal at ``location`` of a pydantic error: the error's input and its rule."""
-    return _Refusal(location, detail["input"], _model_rule(detail))
-
-
 def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal]:
     """Each refusal of an entry of the mapping field ``field`` the model validates alone, in
     mapping order, located at ``(field, <key>)`` with the entry's own key object; empty when the
@@ -272,10 +267,10 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
             models.PivotConfig.model_validate({field: {key: value}})
         except pydantic.ValidationError as error:
             for detail in error.errors():
-                if detail["loc"] == (field,):
-                    invalid.append(_Refusal((field, key), value, _model_rule(detail)))
-                else:
-                    invalid.append(_refusal_at((field, key), detail))
+                # A field validator's error is located at the field, and its input is the whole
+                # mapping: the entry's own value is shown instead
+                shown = value if detail["loc"] == (field,) else detail["input"]
+                invalid.append(_Refusal((field, key), shown, _model_rule(detail)))
     return invalid
 
 
@@ -316,14 +311,12 @@ def _format_config_validation_error(
     """The words of the merged config ``merged`` the model refuses: one clause per error, in the
     model's order, joined by ``". "``.
 
-    Each clause is ``Invalid config <key> in <file>: <value!r>; <rule>``: the rule is pydantic's
-    own message after ``expected`` (``expected Input should be …``), or a message one of Pivot's
-    validators raises (pydantic type ``value_error``) alone, without pydantic's ``Value error, ``
-    (``max_workers cannot be 0``). The errors of a mapping field (one of ``_MAPPING_FIELDS``)
-    whose merged value is a mapping give way, at the field's first error, to the refusals of its
-    entries validated alone, in mapping order, each located at its entry's own key object; a
-    field validator's refusal of an entry shows the entry's value. When the model refuses no
-    entry alone (a rule over several entries), the field's own errors stand. The key is a
+    Each clause is ``Invalid config <key> in <file>: <value!r>; <rule>``, the rule
+    ``_model_rule``'s. The errors of a mapping field (one of ``_MAPPING_FIELDS``) whose merged
+    value is a mapping give way, at the field's first error, to the refusals of its entries
+    validated alone, in mapping order, each located at its entry's own key object; a field
+    validator's refusal of an entry shows the entry's value. When the model refuses no entry
+    alone (a rule over several entries), the field's own errors stand. The key is a
     location's parts up to the first that is not a string, so a list item is named by its list's
     key and an entry at a key that is not a string by its mapping's key. The project file is
     named when ``project_data`` (the project file's data as its read returned it) holds the
@@ -345,7 +338,7 @@ def _format_config_validation_error(
                 refusals.extend(invalid)
             if entries_stand[field]:
                 continue
-        refusals.append(_refusal_at(location, detail))
+        refusals.append(_Refusal(location, detail["input"], _model_rule(detail)))
     clauses = list[str]()
     for location, value, rule in refusals:
         path = project_path if _holds_location(project_data, location) else global_path
