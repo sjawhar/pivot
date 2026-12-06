@@ -207,6 +207,18 @@ def _json_rpc_response(result: object, request_id: JsonRpcId) -> JsonRpcSuccessR
     return JsonRpcSuccessResponse(jsonrpc="2.0", result=result, id=request_id)
 
 
+def _events_room(request_id: JsonRpcId) -> int:
+    """The bytes that an ``events_since`` reply line to ``request_id`` leaves for the digits of its
+    ``version`` and for the held events in its list, the id written as ``rpc_wire.wire_text`` writes
+    it (each character outside ASCII as ``\\uXXXX``)."""
+    empty = _json_rpc_response(EventsResult(version=0, events=list[VersionedEvent]()), request_id)
+    return rpc_wire.MAX_REPLY_SIZE - (len(_encode_wire(empty)) - len("0"))
+
+
+# What `EventBuffer.events_since` fills by default: the room of a reply whose id is null
+_DEFAULT_ROOM = _events_room(None)
+
+
 def _json_rpc_error(code: int, message: str, request_id: JsonRpcId) -> JsonRpcErrorResponse:
     """Build a JSON-RPC error response, the URL user-info in its message hidden, for a null
     ``request_id`` too; ``_handle_request`` drops the reply of a notification."""
@@ -436,10 +448,10 @@ class AgentRpcHandler:
         (``Engine.set_on_error``)."""
         self._engine.set_on_error(mode)
 
-    def events_since(self, version: object, *, room: int = rpc_wire.DEFAULT_ROOM) -> EventsResult:
+    def events_since(self, version: object, *, room: int = _DEFAULT_ROOM) -> EventsResult:
         """The events after ``version``, an integer between 0 and ``rpc_wire.MAX_VERSION``, that
         one reply holds in ``room``: the bytes its line leaves for its version and its events
-        (``rpc_wire.events_room``; by default, those of a reply whose id is null). See
+        (``_events_room``; by default, those of a reply whose id is null). See
         ``EventBuffer.events_since``."""
         if self._event_buffer is None:
             raise ValueError("Event buffer not configured")
@@ -519,8 +531,10 @@ class AgentRpcHandler:
                 reg_info = stage_queries.stage_info(self._engine, pipeline, stage)
                 return QueryStageInfoResult(
                     name=stage,
-                    deps=[rpc_wire.identity_json(dep) for dep in reg_info["deps"].values()],
-                    outs=[rpc_wire.identity_json(out) for out in reg_info["outs"]],
+                    deps=[
+                        types.identity_to_json(dep.identity) for dep in reg_info["deps"].values()
+                    ],
+                    outs=[types.identity_to_json(out.identity) for out in reg_info["outs"]],
                 )
             case "diff_output":
                 path = params.get("path")
@@ -817,7 +831,7 @@ class AgentRpcSource:
         if self._handler is not None:
             try:
                 if method == "events_since":
-                    room = rpc_wire.events_room(request_id)
+                    room = _events_room(request_id)
                     if room < rpc_wire.STAND_IN_ROOM:
                         # A reply that repeats this id could not hold one event, so a client
                         # polling with it would never move its version
@@ -981,14 +995,12 @@ class EventBuffer:
         """Async wrapper for sink interface compatibility."""
         self.handle_sync(event)
 
-    def events_since(
-        self, since_version: int, *, room: int = rpc_wire.DEFAULT_ROOM
-    ) -> EventsResult:
+    def events_since(self, since_version: int, *, room: int = _DEFAULT_ROOM) -> EventsResult:
         """Return the oldest events after the given version that one reply holds whole, each as
         a client receives it: each ArtifactIdentity in its ``{producer, key}`` object form.
 
         ``room`` is the bytes the reply line leaves for its version and its events
-        (``rpc_wire.events_room``; by default, those of a reply whose id is null), at least
+        (``_events_room``; by default, those of a reply whose id is null), at least
         ``rpc_wire.STAND_IN_ROOM``, which ``AgentRpcSource`` checks. The reply holds at least one
         event when one waits: an event that alone does not fit goes alone, its string values
         cut, or an ``engine_diagnostic`` in its place (``rpc_wire.held_events``). The buffer

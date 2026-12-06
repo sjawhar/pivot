@@ -196,7 +196,7 @@ class _WaitingRequest:
     @property
     def named_id(self) -> str | None:
         """The request's id when a reply named it, else None. Such an id wins every merge
-        (``Engine._merge_run_requests``) and gets an end when a reload empties its request
+        (``_merge_run_requests``) and gets an end when a reload empties its request
         (``Engine._end_unrun_request``)."""
         return None if self.made_for_cancelled_run else self.request["run_id"]
 
@@ -288,6 +288,57 @@ def _same_options(first: RunRequested, second: RunRequested) -> bool:
         and first["allow_uncached_incremental"] == second["allow_uncached_incremental"]
         and first["checkout_missing"] == second["checkout_missing"]
     )
+
+
+def _joins(queued: _WaitingRequest, request: _WaitingRequest) -> bool:
+    """Whether ``request`` merges into ``queued``: their options match (``_same_options``),
+    and not both wait under an id a reply named. ``Engine.set_on_error`` can make the options of two
+    such requests equal, and a merge would make the two runs that the replies named one."""
+    return _same_options(queued.request, request.request) and (
+        queued.named_id is None or request.named_id is None
+    )
+
+
+def _merge_run_requests(earlier: _WaitingRequest, later: _WaitingRequest) -> _WaitingRequest:
+    """One request that runs everything ``earlier`` and ``later`` would run, for two requests
+    with the same options (``_same_options``): requests whose options differ run apart.
+
+    A restart replays this instead of ``later`` alone, so it never narrows what was going to
+    run: the stages are the union (no list or an empty list, all stages, wins), the merged
+    run is forced if either was, and dependencies are resolved unless both ran single
+    stages. The reason and the options come from ``later``, the newest request.
+
+    The id is the one a reply named (``_WaitingRequest.named_id``) when either request has
+    one, so the run it names runs both requests; else ``earlier``'s id, else ``later``'s,
+    each with where it came from. Two ids a reply named never meet here: ``_joins`` keeps
+    their requests apart. Each request is answered when the engine first takes it, so the
+    merge carries no reply stream.
+    """
+    old, new = earlier.request, later.request
+    stages = (
+        None
+        if not old["stages"] or not new["stages"]
+        else list(dict.fromkeys([*old["stages"], *new["stages"]]))
+    )
+    id_from = later if later.named_id is not None or not old["run_id"] else earlier
+    merged = RunRequested(
+        type="run_requested",
+        stages=stages,
+        force=old["force"] or new["force"],
+        reason=new["reason"],
+        single_stage=old["single_stage"] and new["single_stage"],
+        parallel=new["parallel"],
+        max_workers=new["max_workers"],
+        resource_capacity=new["resource_capacity"],
+        no_commit=new["no_commit"],
+        on_error=new["on_error"],
+        cache_dir=new["cache_dir"],
+        allow_uncached_incremental=new["allow_uncached_incremental"],
+        checkout_missing=new["checkout_missing"],
+        run_id=id_from.request["run_id"],
+        reply=None,
+    )
+    return _WaitingRequest(merged, made_for_cancelled_run=id_from.made_for_cancelled_run)
 
 
 def _made_in_an_earlier_second(run_id: str | None, other: str | None) -> bool:
@@ -1520,7 +1571,7 @@ class Engine:
         if request["on_error"] is None:
             request["on_error"] = self._session_on_error
         waiting = replace(waiting, request=request)
-        kept = self._drop_removed_stages_of(waiting) if self._watches_filesystem() else waiting
+        kept = self._drop_removed_stages(waiting) if self._watches_filesystem() else waiting
         if kept is None:
             _logger.info(
                 "Run request dropped: a reload removed each stage it names: %r", request["stages"]
@@ -1565,7 +1616,7 @@ class Engine:
             if missing is None or not recover_missing:
                 _logger.debug("Pipeline invalid - ignoring run request until it is fixed")
                 return RunReply(run_id=None, error=self._pipeline_error, removed_stages=None)
-            waiting = self._merge_run_requests(_WaitingRequest(missing.request), waiting)
+            waiting = _merge_run_requests(_WaitingRequest(missing.request), waiting)
 
         if self._run_state == _RunState.RUNNING:
             # Coalesce: hold the cancelled run's request apart, queued only at replay, under an
@@ -1598,11 +1649,11 @@ class Engine:
             # A run starts while restarts wait when a reload's re-run or a missing-input
             # recovery starts, or when a request arrives while a reload deferred to a run's end
             # imports the edited code; it runs those with its options too
-            kept = self._drop_removed_stages_of(pending)
+            kept = self._drop_removed_stages(pending)
             if kept is None:
                 await self._end_unrun_request(pending)
             else:
-                waiting = self._merge_run_requests(kept, waiting)
+                waiting = _merge_run_requests(kept, waiting)
 
         # The run spends its id: the copy kept for a replay (a restart's cancel, a missing
         # input) has none
@@ -1707,8 +1758,8 @@ class Engine:
         request it ends in, which ``_name_queued`` names for a request whose client waits for an
         id."""
         for index, queued in enumerate(self._restart_pending):
-            if self._joins(queued, request):
-                self._restart_pending[index] = self._merge_run_requests(queued, request)
+            if _joins(queued, request):
+                self._restart_pending[index] = _merge_run_requests(queued, request)
                 return index
         self._restart_pending.append(request)
         return len(self._restart_pending) - 1
@@ -1731,60 +1782,9 @@ class Engine:
         """Remove and return the first queued request that ``request`` joins (``_joins``), if
         there is one."""
         for index, queued in enumerate(self._restart_pending):
-            if self._joins(queued, request):
+            if _joins(queued, request):
                 return self._restart_pending.pop(index)
         return None
-
-    def _joins(self, queued: _WaitingRequest, request: _WaitingRequest) -> bool:
-        """Whether ``request`` merges into ``queued``: their options match (``_same_options``),
-        and not both wait under an id a reply named. ``set_on_error`` can make the options of two
-        such requests equal, and a merge would make the two runs that the replies named one."""
-        return _same_options(queued.request, request.request) and (
-            queued.named_id is None or request.named_id is None
-        )
-
-    def _merge_run_requests(
-        self, earlier: _WaitingRequest, later: _WaitingRequest
-    ) -> _WaitingRequest:
-        """One request that runs everything ``earlier`` and ``later`` would run, for two requests
-        with the same options (``_same_options``): requests whose options differ run apart.
-
-        A restart replays this instead of ``later`` alone, so it never narrows what was going to
-        run: the stages are the union (no list or an empty list, all stages, wins), the merged
-        run is forced if either was, and dependencies are resolved unless both ran single
-        stages. The reason and the options come from ``later``, the newest request.
-
-        The id is the one a reply named (``_WaitingRequest.named_id``) when either request has
-        one, so the run it names runs both requests; else ``earlier``'s id, else ``later``'s,
-        each with where it came from. Two ids a reply named never meet here: ``_joins`` keeps
-        their requests apart. Each request is answered when the engine first takes it, so the
-        merge carries no reply stream.
-        """
-        old, new = earlier.request, later.request
-        stages = (
-            None
-            if not old["stages"] or not new["stages"]
-            else list(dict.fromkeys([*old["stages"], *new["stages"]]))
-        )
-        id_from = later if later.named_id is not None or not old["run_id"] else earlier
-        merged = RunRequested(
-            type="run_requested",
-            stages=stages,
-            force=old["force"] or new["force"],
-            reason=new["reason"],
-            single_stage=old["single_stage"] and new["single_stage"],
-            parallel=new["parallel"],
-            max_workers=new["max_workers"],
-            resource_capacity=new["resource_capacity"],
-            no_commit=new["no_commit"],
-            on_error=new["on_error"],
-            cache_dir=new["cache_dir"],
-            allow_uncached_incremental=new["allow_uncached_incremental"],
-            checkout_missing=new["checkout_missing"],
-            run_id=id_from.request["run_id"],
-            reply=None,
-        )
-        return _WaitingRequest(merged, made_for_cancelled_run=id_from.made_for_cancelled_run)
 
     def _queue_cancelled_request(self) -> None:
         """Queue the cancelled run's request to replay, merged with the first queued request it
@@ -1816,13 +1816,13 @@ class Engine:
         self._cancelled_request = None
         if cancelled is None:
             return
-        cancelled = self._drop_removed_stages_of(cancelled)
+        cancelled = self._drop_removed_stages(cancelled)
         if cancelled is None:
             return
         queued = self._take_queued(cancelled)
         request = cancelled
         if queued is not None:
-            merged = self._drop_removed_stages_of(self._merge_run_requests(cancelled, queued))
+            merged = self._drop_removed_stages(_merge_run_requests(cancelled, queued))
             assert merged is not None, "the cancelled run's request keeps a stage"
             request = merged
         position = 0
@@ -1850,7 +1850,7 @@ class Engine:
         kept_requests = list[_WaitingRequest]()
         emptied = list[_WaitingRequest]()
         for request in self._restart_pending:
-            kept = self._drop_removed_stages_of(request)
+            kept = self._drop_removed_stages(request)
             if kept is None:
                 emptied.append(request)
             else:
@@ -1895,26 +1895,22 @@ class Engine:
             if name in current or registry.template_of(name, templates) is not None
         ]
 
-    def _drop_removed_stages(self, request: RunRequested) -> RunRequested | None:
-        """``request`` without stages a reload removed since it was made; None if none remain
+    def _drop_removed_stages(self, waiting: _WaitingRequest) -> _WaitingRequest | None:
+        """``waiting`` without stages a reload removed since it was made; None if none remain
         (``_current_targets``). No list and an empty list both mean every stage, so such a
         request keeps all; an empty list left after the drop would mean every stage too, so a
-        request that named stages and is left with none is dropped.
+        request that named stages and is left with none is dropped. Where its id came from stays
+        unchanged.
         """
+        request = waiting.request
         if not request["stages"]:
-            return request
+            return waiting
         stages = self._current_targets(request["stages"])
         if not stages:
             return None
         kept = request.copy()
         kept["stages"] = stages
-        return kept
-
-    def _drop_removed_stages_of(self, waiting: _WaitingRequest) -> _WaitingRequest | None:
-        """``waiting`` without the stages a reload removed (``_drop_removed_stages``), with where
-        its id came from; None if none remain."""
-        kept = self._drop_removed_stages(waiting.request)
-        return None if kept is None else replace(waiting, request=kept)
+        return replace(waiting, request=kept)
 
     def _has_pending_work(self) -> bool:
         """A deferred reload, or requests waiting to replay while the pipeline is valid; those a

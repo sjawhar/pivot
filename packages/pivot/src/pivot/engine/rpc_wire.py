@@ -11,15 +11,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
 __all__ = [
-    "DEFAULT_ROOM",
+    "MAX_REPLY_SIZE",
     "MAX_VERSION",
     "STAND_IN_ROOM",
     "EventsResult",
     "VersionedEvent",
     "WireEvent",
-    "events_room",
     "held_events",
-    "identity_json",
     "wire_text",
 ]
 
@@ -53,11 +51,6 @@ def _json_default(obj: object) -> object:
     from pivot.show import data as data_mod
 
     return data_mod.json_default(obj)
-
-
-def identity_json(ref: types.ArtifactRef) -> types.ArtifactIdentityJson:
-    """``ref``'s identity in its ``{producer, key}`` object form."""
-    return types.identity_to_json(ref.identity)
 
 
 def _to_wire(value: object) -> object:
@@ -97,7 +90,7 @@ def wire_text(value: object) -> str:
 # pivot-tui reads a reply line only when its newline comes within its first 1 MiB
 # (`RpcPivotClient._read_response`), so an `events_since` reply line, its newline included, holds
 # at most this many bytes as `agent_rpc._encode_wire` writes it
-_MAX_REPLY_SIZE = 1024 * 1024
+MAX_REPLY_SIZE = 1024 * 1024
 # A reply cuts a string value of an event that alone does not fit to its first this many characters
 _CUT_FLOOR = 1024
 # The keys of an event whose values a reply never cuts
@@ -129,20 +122,6 @@ def _held_size(version: int, text_size: int) -> int:
     return _HELD_EVENT_FRAME + len(str(version)) + text_size
 
 
-def events_room(request_id: str | int | None) -> int:
-    """The bytes that an ``events_since`` reply line to ``request_id`` leaves for the digits of its
-    ``version`` and for the held events in its list, the id written as ``wire_text`` writes it
-    (each character outside ASCII as ``\\uXXXX``)."""
-    # The reply is a JSON-RPC 2.0 success response (`agent_rpc._json_rpc_response`), sent as one
-    # line that ends with a newline (`agent_rpc._encode_wire`)
-    empty = {
-        "jsonrpc": "2.0",
-        "result": EventsResult(version=0, events=list[VersionedEvent]()),
-        "id": request_id,
-    }
-    return _MAX_REPLY_SIZE - (len(wire_text(empty)) + len("\n") - len("0"))
-
-
 def _stand_in(event_type: str, size: int, *, seq: int | None, run_id: str | None) -> WireEvent:
     """The ``engine_diagnostic``, as a client receives it, that a reply holds in place of an event
     of ``event_type`` whose JSON text of ``size`` bytes does not fit in one reply, even cut. It
@@ -150,7 +129,7 @@ def _stand_in(event_type: str, size: int, *, seq: int | None, run_id: str | None
     stand_in = EngineDiagnostic(
         type="engine_diagnostic",
         message=f"Event {event_type} of {size} bytes left out of this reply",
-        detail=f"The event did not fit in one events_since reply of at most {_MAX_REPLY_SIZE} bytes.",
+        detail=f"The event did not fit in one events_since reply of at most {MAX_REPLY_SIZE} bytes.",
     )
     if seq is not None:
         stand_in["seq"] = seq
@@ -166,7 +145,7 @@ _RUN_ID_LENGTH = 24
 
 
 def _stand_in_room() -> int:
-    """The room (``events_room``) that a reply needs for the largest stand-in (``_stand_in``) at
+    """The room (``agent_rpc._events_room``) a reply needs for the largest stand-in (``_stand_in``) at
     the largest version: the one for the longest event type of ``OutputEvent``, a size of the
     largest 64-bit count, the largest seq, and a run id of ``_RUN_ID_LENGTH`` characters. A
     reply to a request id that leaves this room holds at least one event."""
@@ -174,8 +153,6 @@ def _stand_in_room() -> int:
     return len(str(MAX_VERSION)) + _held_size(MAX_VERSION, _text_size(largest))
 
 
-# What `agent_rpc.EventBuffer.events_since` fills by default: the room of a reply whose id is null
-DEFAULT_ROOM = events_room(None)
 # A request id that leaves an `events_since` reply less room than this is refused
 STAND_IN_ROOM = _stand_in_room()
 
@@ -231,7 +208,7 @@ def _fitted_event(event: OutputEvent, wire: WireEvent, text_size: int, room: int
 
 def held_events(waiting: list[tuple[int, OutputEvent]], room: int) -> list[VersionedEvent]:
     """The oldest of the ``waiting`` events, each with its version and as a client receives it
-    (``_wire_event``), that one ``events_since`` reply holds whole in ``room`` (``events_room``)
+    (``_wire_event``), that one ``events_since`` reply holds in ``room`` (``agent_rpc._events_room``)
     beside the version of the last one held; when the oldest alone does not fit, that one alone,
     cut or replaced (``_fitted_event``). Each event is converted and encoded once, and the reply's
     size is their sum."""

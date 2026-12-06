@@ -842,7 +842,7 @@ async def test_queued_empty_stage_list_stays_every_stage_when_a_request_joins_it
 ) -> None:
     """Run R of ``p/a`` is in progress; a restart Q with ``stages`` ``[]``, which names every
     stage as no list does, cancels it, and a later request of ``p/b`` joins Q in the queue. The
-    merge keeps every stage (``Engine._merge_run_requests``), and so does R's request merged into
+    merge keeps every stage (``_merge_run_requests``), and so does R's request merged into
     it at R's end: the replay runs every stage, not ``p/a`` and ``p/b`` alone."""
     async with _helper_queue_engine(monkeypatch) as queue:
         eng = queue.eng
