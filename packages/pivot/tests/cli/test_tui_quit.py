@@ -13,7 +13,10 @@ The Ctrl+C ending a test compares with is measured in the same test: the same co
 ``--tui``, stopped by SIGINT while `slow` runs. Its ending is what it prints after that SIGINT,
 and its exit status. The ending of a ``--tui`` command is what it prints after the stub app's
 ``run()`` ended; its stdout must equal the other's, and its stderr must end with the other's,
-since a warning that the event poller logs while the command stops may come first.
+since a warning that the event poller logs while the command stops may come first. Neither
+ending holds the warnings loky's resource tracker prints when it exits (``_helper_own_lines``):
+that is a process of its own, which shares the command's stderr and can write after the
+command's last line, with either ending.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import dataclasses
 import io
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -173,10 +177,10 @@ class _Finished:
 
     def after(self, stdout_offset: int, stderr_offset: int) -> _Ending:
         """What the command printed after it had written ``stdout_offset`` bytes on stdout and
-        ``stderr_offset`` bytes on stderr."""
+        ``stderr_offset`` bytes on stderr, without the lines of loky's resource tracker."""
         return _Ending(
             stdout=self.stdout[stdout_offset:].decode(errors="replace"),
-            stderr=self.stderr[stderr_offset:].decode(errors="replace"),
+            stderr=_helper_own_lines(self.stderr[stderr_offset:].decode(errors="replace")),
             returncode=self.returncode,
         )
 
@@ -188,6 +192,31 @@ class _Finished:
         """What the command printed after the stub app's run() ended."""
         report = self.tui_report()
         return self.after(report["stdout_offset"], report["stderr_offset"])
+
+
+# A warning loky's resource tracker prints when it exits, as Python's warnings module writes it:
+# `<path>/loky/backend/resource_tracker.py:<line>: UserWarning: resource_tracker: ...`, then the
+# source line it was raised at, indented
+_TRACKER_WARNING = re.compile(r"^\S*/loky/backend/resource_tracker\.py:\d+: \w+: ")
+
+
+def _helper_own_lines(stderr: str) -> str:
+    """``stderr`` without the warnings loky's resource tracker printed at its exit, such as
+    "There appear to be 1 leaked semlock objects to clean up at shutdown" after a stop killed a
+    worker: that process shares the command's stderr, so it can write them after the command's
+    last line, and they say nothing of how the command ended. Each warning is its line and the
+    indented source line after it."""
+    kept = list[str]()
+    skip_source = False
+    for line in stderr.splitlines(keepends=True):
+        if _TRACKER_WARNING.match(line):
+            skip_source = True
+            continue
+        if skip_source and line.startswith("  "):
+            continue
+        skip_source = False
+        kept.append(line)
+    return "".join(kept)
 
 
 def _helper_wait_until(predicate: Callable[[], bool], timeout: float) -> bool:
