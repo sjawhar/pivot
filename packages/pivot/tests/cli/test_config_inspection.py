@@ -432,6 +432,24 @@ def test_raw_config_list_shows_a_whole_remotes_container_by_its_kind(
             "remotes.True = s3://good/x (",
             id="boolean-name",
         ),
+        pytest.param(
+            b"remotes:\n  2020-01-01: s3://good/x\n",
+            {"remotes": {"2020-01-01": "s3://good/x"}},
+            "remotes.2020-01-01 = s3://good/x (",
+            id="date-name",
+        ),
+        pytest.param(
+            b"remotes:\n  2020-01-01 10:00:00: s3://good/x\n",
+            {"remotes": {"***:1": "s3://good/x"}},
+            "remotes.***:1 = s3://good/x (",
+            id="datetime-name",
+        ),
+        pytest.param(
+            b"remotes:\n  ? [a, b]\n  : s3://good/x\n",
+            {"remotes": {"('a', 'b')": "s3://good/x"}},
+            "remotes.('a', 'b') = s3://good/x (",
+            id="complex-name",
+        ),
     ],
 )
 def test_raw_config_list_shows_non_string_remote_names(
@@ -442,8 +460,9 @@ def test_raw_config_list_shows_non_string_remote_names(
     listed: dict[str, dict[str, str]],
     row_start: str,
 ) -> None:
-    """Raw listings show integer and boolean YAML remote names: the text form renders the key as
-    text, as other rows render their key segments, and JSON keeps it as JSON writes it."""
+    """Raw listings show integer, boolean, date, datetime and complex YAML remote names: the text
+    form renders the key as text, as other rows render their key segments; JSON keeps a key
+    `json.dumps` takes as it writes it, and gives any other key the text form's text."""
     root, home, before = _helper_raw_config_project(tmp_path, raw_config, scope)
 
     text = helpers.run_pivot(root, home, "config", "list", *options)
