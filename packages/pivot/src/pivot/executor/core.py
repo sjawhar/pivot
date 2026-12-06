@@ -740,8 +740,8 @@ class _Job:
 # ``worker._wait_for_stage_pools`` finishes supported pool work and joins unowned children
 # before the job ends; unowned daemon children are terminated, then joined. Its four limits are
 # documented in docs/architecture/execution.md. Within those limits, each such load belongs to
-# the job that runs. A pool's ``fork`` child copies the job and never runs its end, so it keeps
-# one namespace per version for its life, as any child does.
+# the job that runs. A pool's ``fork`` child copies the job and never runs its end, so for its
+# life what it loads goes into that job's namespaces and modules.
 _job: _Job | None = None
 
 

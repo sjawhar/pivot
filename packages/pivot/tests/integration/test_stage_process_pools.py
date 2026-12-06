@@ -1,48 +1,3 @@
-"""Process pools a stage starts inside a Pivot worker.
-
-A Pivot worker is a loky process, and CPython's process bootstrap makes ``"loky"`` the default
-start method of multiprocessing in it, a method no ``spawn`` or ``forkserver`` child can set, since
-such a child sets its start method before it has imported loky, whose import registers
-``"loky"``; Pivot sets the worker's default start method to ``"spawn"``.
-Discovery registers ``pipeline.py`` and ``helpers.py``, modules at the project root, with
-cloudpickle by value, so the worker holds each function and class of theirs that a stage reaches
-as a copy cloudpickle sent by value, which ``multiprocessing.reduction.ForkingPickler`` cannot
-pickle by reference. In the worker, Pivot has that pickler send such copies by value, with Pivot's
-cloudpickle-based pickler, and with the same pickler an object only cloudpickle pickles, such as a
-module, but for a text file whose mode holds ``+``, which it refuses; a pool's child unpickles
-them through Pivot, which has the child's own pickler do the same, so the child runs the worker's
-copies without importing ``pipeline.py``, and a pool the child starts works too. A
-standard-library function still goes by reference.
-
-So a stage's pool with a ``spawn``, ``forkserver``, ``fork`` or default context runs its tasks,
-whether a task is a function of ``pipeline.py``, a lambda written in the stage, a standard-library
-function or a function of another module of the project, and an instance of a project dataclass
-that a task returns comes back as an instance of the class the worker holds. So do a
-``multiprocessing.Pool``, a pool a pool child starts, joblib (which Pivot runs on threads inside a
-stage) and loky's reusable executor.
-
-In each child, the copies of one module's functions share one namespace, as the functions of an
-imported module do: a global that a pool's initializer sets is the one its tasks read, a global
-that a task sets is the one the child's next task reads, an attribute that a function of another
-module sets through the module object is the global the module's own functions read, and one the
-stage set so before it started the pool is the value a task reads through the module, whichever
-of the module and a function of it the task's code names first. A process the stage starts gets a
-module passed to it as an argument. In the worker, a function a pool's child sends back loads
-into the globals of the stage's own code of its module, so what the pool returns, and an instance
-the stage built, read the module values the stage set last.
-
-Each row of ``_PIPELINE`` (numbered in its comments and in the test ids) is one stage of pipeline
-``pools``, but row 26, which is two, one for each order of names. Each case of
-``test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned`` writes ``_PIPELINE`` as
-``pipeline.py`` and ``_HELPERS`` as ``helpers.py`` in a fresh git project (``helpers.git_project``)
-and runs one row's stage alone with the installed ``pivot`` (``helpers.run_pivot``), with
-``pivot repro`` or ``pivot run``: each stage has a case for each.
-``test_a_stage_run_again_on_a_warm_worker_reads_the_module_values_it_set`` writes
-``_WARM_PIPELINE`` as ``pipeline.py`` and no ``helpers.py``, sets ``core.max_workers`` to 1 and
-runs ``pivot repro`` on both variants of its stage, ``warm@two`` and ``warm@three``. Every stage
-returns ``str``, which Pivot writes as text to ``data/<pipeline>/<stage>.txt``.
-"""
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -119,7 +74,7 @@ def nested_pool(n: int) -> str:
         return _summary(list(pool.map(square_and_method, range(n), timeout=60)))
 
 
-_SCALE = 1
+_SCALE = 0
 
 
 def set_scale(value: int) -> None:
@@ -150,6 +105,10 @@ def append_line(handle: typing.TextIO) -> None:
 
 def set_model(value: int) -> None:
     helpers.MODEL = value
+
+
+def model_through_module(_: int) -> int:
+    return helpers.MODEL
 
 
 def type_name(variable: typing.TypeVar) -> str:
@@ -486,6 +445,31 @@ def spawn_limit() -> str:
     return f"{first} | {second}"
 
 
+# Row 39: row 16 on a `fork` pool. Its child copies the initializer from the worker rather than
+# loading it, so the global the initializer sets is the one the tasks in its child read only where
+# they load into the job's namespace the child inherited
+@stage
+def fork_initializer() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("fork"), initializer=set_scale, initargs=(5,)
+    ) as pool:
+        results = list(pool.map(scaled, range(4), timeout=60))
+    return ",".join(str(v) for v in results)
+
+
+# Row 39 again: the initializer sets an attribute of helpers.py through the module object, and
+# each task, a function of pipeline.py, reads it through that same module object, not through a
+# function of helpers.py, whose globals a `fork` child can hold apart from the module's own
+# dictionary (docs/architecture/execution.md)
+@stage
+def fork_module_attribute() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("fork"), initializer=set_model, initargs=(5,)
+    ) as pool:
+        results = list(pool.map(model_through_module, range(4), timeout=60))
+    return ",".join(str(v) for v in results)
+
+
 with Pipeline("pools") as pipeline:
     spawn_pool()
     spawn_mp_pool()
@@ -513,9 +497,11 @@ with Pipeline("pools") as pipeline:
     spawn_threshold_helpers_first()
     default_nested_target_queue()
     spawn_limit()
+    fork_initializer()
+    fork_module_attribute()
 """
 
-# The project's own module helpers.py beside pipeline.py (rows 15, 22 and 26), not this test
+# The project's own module helpers.py beside pipeline.py (rows 15, 22, 26 and 39), not this test
 # package's `helpers`. Each row's cases write it, so every row loads the same project.
 # predict names THRESHOLD, so cloudpickle sends THRESHOLD among predict's globals, but it returns
 # x for every non-None THRESHOLD, so row 26's tasks compare x with the THRESHOLD helpers.py's
@@ -586,28 +572,14 @@ def predict(x: int) -> int:
             id="row27-default_nested_target_queue",
         ),
         pytest.param("spawn_limit", "T,F,F False | T,T,F True", id="row30-spawn_limit"),
+        pytest.param("fork_initializer", "0,5,10,15", id="row39-fork_initializer"),
+        pytest.param("fork_module_attribute", "5,5,5,5", id="row39-fork_module_attribute"),
     ],
 )
 def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
     tmp_path: pathlib.Path, command: str, stage: str, expected: str
 ) -> None:
-    """A stage run by itself in a Pivot worker, by `pivot repro` or `pivot run`, starts its
-    process pool and gets its tasks' results: the command exits 0 and the stage's output holds
-    exactly what its tasks returned. A task that reports its square and its process's start
-    method, whether a function of pipeline.py, a lambda written in the stage or a function of
-    helpers.py, gives the sum of the squares and `spawn` wherever the pool takes the worker's
-    default, the method of its own context otherwise and `loky` under loky's executor. A
-    standard-library task runs, the pool's child never imports pipeline.py, and each dataclass
-    instance a task returns equals the stage's own. A global that the pool's initializer sets
-    reaches its tasks, as does an attribute it sets through helpers.py's module object, which a
-    task of helpers.py reads as its own global, a global that a task sets reaches the next task of
-    the pool's one child, and a type variable the stage makes reaches its task. A stage that sets
-    a module global before each of two pools reads, after each, the value it set last, on the
-    instances that pool returned and on one it built before the first. A process the stage starts
-    gets the module passed to it, and a text file open for reading at the line the stage had read
-    to; a text file whose mode holds `+` is refused with an error that names it and says to pass
-    its path, and stays as it was. joblib's tasks run in the stage's own process; a stage that
-    starts no pool runs as before."""
+    """Each installed-CLI invocation writes the exact result of the selected pool scenario."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_PIPELINE)
     (root / "helpers.py").write_text(_HELPERS)

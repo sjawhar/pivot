@@ -86,15 +86,16 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   by name, and the pool's child imports it from its file. A pool's child unpickles a
   copy through `core._load_by_value`, which installs the override there too, so a pool the child
   starts sends its copies by value as well.
-  - A pool's child keeps one module per module version (`core._MODULES`, process state by nature,
-    as `sys.modules` is). A function sent by value whose module has a version loads into that
-    module's dictionary (`core._make_function_in_namespace`), and a module sent by value that has
-    one loads as that module (`core._reduce_module`); each message (all one `ForkingPickler` dump
-    sends) sets only the names the dictionary did not hold before it (`core._names_not_held`), and
-    a module's own values win over the possibly stale globals its functions add during the
-    message, whichever comes first (`core._HELD_BEFORE_MESSAGE`), so a pool's initializer and
-    per-child state in module globals, `helpers.MODEL = m` included, work as in a plain
-    `multiprocessing` program. In a worker, a version's namespace is the job's own for the length
+  - A pool's `spawn` or `forkserver` child keeps one module per module version (`core._MODULES`,
+    process state by nature, as `sys.modules` is). A function sent by value whose module has a
+    version loads into that module's dictionary (`core._make_function_in_namespace`), and a module
+    sent by value that has one loads as that module (`core._reduce_module`); each message (all one
+    `ForkingPickler` dump sends) sets only the names the dictionary did not hold before it
+    (`core._names_not_held`), and a module's own values win over the possibly stale globals its
+    functions add during the message, whichever comes first (`core._HELD_BEFORE_MESSAGE`), so a
+    pool's initializer and per-child state in module globals, `helpers.MODEL = m` included, work
+    as in a plain `multiprocessing` program. A `fork` child differs (end of this item). In a
+    worker, a version's namespace is the job's own for the length
     of the job (`core._job_scope`, which `core.execute_stage_as_job`, what the engine submits for
     each stage, enters around `worker.execute_stage`): the globals dict of the job's own code of
     that version and its module the job's own copy, found in the stage info the coordinator sent
@@ -125,6 +126,13 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     run time or imported from a file that can be newer than the record), cloudpickle's own reduce
     gives each load a new namespace. Class attributes stay a snapshot: each load sets the
     sender's again, so a class attribute a task changes in a child is reset by the next load.
+    A pool's `fork` child copies the worker's job (`core._job`) and never runs its end, so for its
+    life a function or a module of a version loads into that job's namespace or module, and the
+    pool's initializer runs there as copied, not loaded: a global it sets with `global`, and an
+    attribute it sets through a module object, reach the tasks that read that global or that same
+    module object. The job's code can hold a module's copy and its functions' globals as two
+    dictionaries (`core._Job`), and the child inherits both, so there what a task reads through
+    the module object and what the module's own functions read as their globals can differ.
   - The override also sends with that pickler each object whose exact type is in
     `core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of cloudpickle's own dispatch table that
     plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). A text file
@@ -156,6 +164,17 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     pickled with loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`
     fails on a cloudpickle release that adds a type to that table.
+  - `core._forking_reducer_override` and the reducers of what goes by value (the reducer
+    overrides of `core.Pickler`, which `core._JobPickler` inherits, and of `core._SubclassProbe`,
+    and `core._reduce_bound_method`) classify a payload by `type(obj)` alone (`core._of_type`),
+    never by `isinstance`, which reads `obj.__class__` through the object's own `__getattribute__`:
+    a lazy proxy answers that by loading its target. They give cloudpickle's own override only a
+    real class or function; anything else goes to the dispatch table or its own reduce.
+    cloudpickle itself still reads `__class__` while it scans the captured globals and closure
+    values of a function it sends by value, and while it classifies a class sent by value whose
+    metaclass is custom; where that read raises, the payload fails under cloudpickle alone too.
+    `core._module_holding` keeps `isinstance` for the entries of `sys.modules`, as cloudpickle's
+    `_whichmodule` does: it resolves the module that holds an object, not a payload's type.
   - The namespaces read cloudpickle internals: the reduce value its private
     `Pickler._dynamic_function_reduce` gives a function (`core._FunctionReduce`), which
     `core._JobPickler` overrides and, for a function that has a version, refuses with a

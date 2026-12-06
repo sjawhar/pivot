@@ -136,11 +136,12 @@ Unbounded `readline()` sequences still match.
 
 ### Module globals in a stage's pool
 
-Each child of a stage's pool keeps one namespace per version of a module whose copies the worker
-holds with the coordinator's record of it (`core._MODULES`): a function sent by value loads into it
-and a module object sent by value loads as its module, so a pool's initializer and per-child state
-in module globals work as in a plain `multiprocessing` program; without a record each load gets its
-own. In the worker, a version's namespace is the job's own for the length of the job
+Each `spawn` or `forkserver` child of a stage's pool keeps one namespace per version of a module
+whose copies the worker holds with the coordinator's record of it (`core._MODULES`): a function
+sent by value loads into it and a module object sent by value loads as its module, so a pool's
+initializer and per-child state in module globals work as in a plain `multiprocessing` program;
+without a record each load gets its own. A `fork` child differs (below). In the worker, a
+version's namespace is the job's own for the length of the job
 (`core.execute_stage_as_job`, which the engine submits for each stage): what a pool returns loads
 into the globals the stage's own code of that module runs in, found in the stage info the
 coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value and
@@ -163,6 +164,15 @@ that defines `__dict__` itself without a base descriptor, or a class whose only 
 `asyncio.Future`.
 A class sent by value gets the sender's class attributes on each load, undoing a task's change
 to one.
+
+A `fork` child copies the worker, its job (`core._job`) included, and never runs the job's end,
+so for its life what it loads goes into that job's namespaces and modules, not into ones of its
+own. Its pool's initializer runs as copied from the worker, not loaded, so a global it sets with
+`global` and an attribute it sets through a module object reach the tasks that read that global
+or that same module object. One limit remains: the job's code can hold two dictionaries for one
+module, its module copy's and its functions' globals, and the child inherits both, so what a
+task reads through the module object and what the module's own functions read as their globals
+can differ.
 
 ### Waiting for a stage's pools and children
 
