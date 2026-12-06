@@ -258,8 +258,9 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
     model refuses no entry alone (a rule over several entries, such as a resource declared twice).
 
     The value shown is the error's input, except for a field validator's error (located at
-    ``(field,)``), which shows the entry's value; a remote's URL (a string entry of ``remotes``)
-    is shown from its parsed parts (``display.redact_remote_url``). The rule is ``_model_rule``'s.
+    ``(field,)``), which shows the entry's value. Remote strings and bytes follow
+    ``display.redact_remote_url``'s masking policy. Bytes keep their type and invalid UTF-8
+    through a surrogateescape round trip. The rule is ``_model_rule``'s.
     """
     invalid = list[_Refusal]()
     for key, value in mapping.items():
@@ -272,6 +273,9 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
                 shown = value if detail["loc"] == (field,) else detail["input"]
                 if field == "remotes" and isinstance(shown, str):
                     shown = display.redact_remote_url(shown)
+                elif field == "remotes" and isinstance(shown, bytes):
+                    text = display.redact_remote_url(shown.decode(errors="surrogateescape"))
+                    shown = text.encode(errors="surrogateescape")
                 invalid.append(_Refusal((field, key), shown, _model_rule(detail)))
     return invalid
 
@@ -323,11 +327,9 @@ def _format_config_validation_error(
     key and an entry at a key that is not a string by its mapping's key. The project file is
     named when ``project_data`` (the project file's data as its read returned it) holds the
     location, else the global file. Control characters in a key or a rule are escaped, so the
-    words stay on one line. A remote's URL, in its value and in its rule, is shown from its
-    parsed parts, so no character of its user-info shows; the user-info of any other URL in the
-    words is hidden by ``display.redact_url_credentials``, but for a password that holds a raw
-    ``/`` or space, which no URL grammar can tell from a path or the URL's end. Both hold for a
-    library caller too.
+    words stay on one line. Remote values and their rules follow ``display.redact_remote_url``'s
+    masking policy. Other URLs follow ``display.redact_url_credentials``'s policy. Both apply
+    to library callers too.
     """
     refusals = list[_Refusal]()
     # Each mapping field met, and whether the refusals of its entries stand for its errors

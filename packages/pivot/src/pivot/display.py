@@ -39,9 +39,15 @@ _URL_USER_INFO = re.compile(r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CONTROL_CHARACTER_BUT_NEWLINE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
-# A URL read as a remote URL reads it: a scheme and "://", the bucket part up to the first "/",
-# and the rest
-_REMOTE_URL_PARTS = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^/]*)(.*)", re.DOTALL)
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
+
+# S3 accepts the colon resource separator in these access point ARN shapes. Keep this check
+# structural: botocore owns the remaining ARN validation.
+# https://docs.aws.amazon.com/IAM/latest/UserGuide/reference-arns.html#arns-syntax
+_S3_ACCESS_POINT_ARN = re.compile(
+    r"arn:aws(?:-[a-z]+)*:s3(?:-object-lambda|-outposts)?:[a-z0-9-]*:[0-9]{12}:"
+    + r"(?:outpost:[a-z0-9-]+:)?accesspoint:[a-z0-9.-]+"
+)
 
 
 def redact_url_credentials(text: str) -> str:
@@ -55,30 +61,33 @@ def redact_url_credentials(text: str) -> str:
     return _URL_USER_INFO.sub(r"\1\2***@", text)
 
 
+def remote_bucket_holds_user_info(scheme: str, bucket: str) -> bool:
+    """Identify raw bucket markers whose remote URL must not be shown past its scheme."""
+    is_s3_access_point = scheme == "s3" and _S3_ACCESS_POINT_ARN.fullmatch(bucket) is not None
+    return "@" in bucket or (":" in bucket and not is_s3_access_point)
+
+
 def redact_remote_url(url: str) -> str:
-    """The remote URL ``url`` as Pivot shows it, built from its parsed parts, so no character of
-    its user-info shows, whatever it holds (a space, ``/``, ``?`` or ``#``).
+    """Show a refused remote URL without any text after its scheme when it may hold user-info.
 
-    - A bucket part (the text between ``://`` and the first ``/``) that holds an ``@`` shows as
-      ``<scheme>://***@<text after its last @><rest>``.
-    - One that holds a ``:`` and no ``@``, and does not start with ``arn:``, shows as
-      ``<scheme>://***``: a password holding a raw ``/`` ends the bucket part early, so nothing
-      after the scheme can be known to be free of it. No bucket name or access point alias
-      holds a ``:``, and an S3 access point ARN starts with ``arn:``.
-    - Any other URL comes back unchanged, and text that is no URL goes through
-      ``redact_url_credentials``.
+    The raw bucket part ends at the first ``/`` after ``://``. An ``@`` or ``:`` in it masks
+    the whole suffix as ``<scheme>://***``. Only an S3 access point ARN, for ``s3://`` alone,
+    exempts a colon. Never retain a bucket or prefix: either can hold part of a password.
 
-    A remote URL holds user-info exactly when this changes it.
+    A malformed scheme, including one with leading whitespace, also masks the whole suffix, and
+    the text before ``://`` stays as written unless it holds an ``@``. Text with an ``@`` before
+    ``://``, or with an ``@`` and no ``://``, shows as ``***``: no part of it is known to be free
+    of a password. Other text with no ``://`` comes back unchanged. This is an output helper, not
+    validation: refusal must use the raw bucket markers, even for an already-masked input.
     """
-    match = _REMOTE_URL_PARTS.fullmatch(url)
-    if match is None:
-        return redact_url_credentials(url)
-    scheme, bucket, rest = match.groups()
-    if "@" in bucket:
-        return f"{scheme}***@{bucket.rpartition('@')[2]}{rest}"
-    if ":" in bucket and not bucket.startswith("arn:"):
-        return f"{scheme}***"
-    return url
+    head, separator, tail = url.partition("://")
+    if "@" in head:
+        return "***"
+    if not separator:
+        return url
+    if _SCHEME.fullmatch(head) and not remote_bucket_holds_user_info(head, tail.partition("/")[0]):
+        return url
+    return f"{head}://***"
 
 
 def escape_control(text: str, *, keep_newlines: bool = False) -> str:

@@ -200,7 +200,8 @@ def test_a_credentialed_remote_url_is_refused_without_its_credential(
 
     assert result.exit_code == 1, result.output
     assert _SECRET not in result.output, result.output
-    assert "s3://***@bucket/prefix" in result.output, result.output
+    assert "s3://***" in result.output, result.output
+    assert "bucket/prefix" not in result.output, result.output
 
 
 @pytest.mark.parametrize(
@@ -280,7 +281,8 @@ def test_doctor_refuses_a_credentialed_remote_url_without_its_credential(
     for result in (text, jsonl):
         assert result.exit_code == 1, result.output
         assert _SECRET not in result.output, result.output
-        assert "s3://***@bucket/prefix" in result.output, result.output
+        assert "s3://***" in result.output, result.output
+        assert "bucket/prefix" not in result.output, result.output
 
 
 # =============================================================================

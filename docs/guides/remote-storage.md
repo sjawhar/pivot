@@ -32,7 +32,33 @@ Verify with:
 pivot config list
 ```
 
-The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`; any other scheme is rejected when the config is set or loaded, and so is a URL whose part before the first `/` after the scheme holds a user name or password: an `@` (`s3://user:secret@bucket/prefix`), which the error shows as `s3://***@bucket/prefix`, or a `:` in a part that does not start with `arn:`, as when the password holds a `/` (`s3://key:se/cret@bucket/prefix`), which the error shows as `s3://***`. No bucket name holds either character, and an S3 access point ARN starts with `arn:`. Pivot reads no credentials from the URL, so put none in it: credentials come from each cloud's own chain (see [Credentials](#credentials)). Pivot stores cached files under this prefix, organized by content hash (`<prefix>/files/ab/cdef…` for hash `abcdef…`), the same layout on both clouds.
+The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`.
+Pivot rejects other schemes when the config is set or loaded.
+The bucket part is the text between `://` and the first `/`, as written.
+Pivot refuses a bucket part with `@`, or with `:` unless it names an S3 access point ARN.
+The ARN exception applies only to `s3://`, in these shapes with `:` before the resource name:
+
+- Access point: `arn:aws:s3:us-west-2:123456789012:accesspoint:myap`
+- Object Lambda: `arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint:myap`
+- Multi-Region: `arn:aws:s3::123456789012:accesspoint:myap.mrap`
+- Outposts: `arn:aws:s3-outposts:us-west-2:123456789012:outpost:op-0123456789abcdef0:accesspoint:myap`
+
+Other AWS partitions, such as `aws-cn` and `aws-us-gov`, also work.
+An `arn:` prefix alone does not exempt a colon.
+No bucket name or access point alias holds `@` or `:`.
+
+A refusal for user-info shows only `<scheme>://***`, with no bucket or prefix.
+This also applies to YAML `!!binary` URLs and literal `***@` user-info.
+Nothing after the scheme appears, even when a password holds a space, `/`, or another `@`.
+For example, both `s3://user:secret@bucket/prefix` and `s3://key:se/cret@bucket/prefix` show as `s3://***`.
+The config error's key and file identify the remote.
+Use `pivot config set remotes.<name> <url>` to replace it, or `pivot config unset remotes.<name>` to remove it.
+Those commands still work when the stored URL is refused.
+
+Pivot reads no credentials from a remote URL.
+Use each cloud's standard credential chain (see [Credentials](#credentials)).
+Pivot stores cached files under the prefix by content hash, with the same layout on both clouds:
+`<prefix>/files/ab/cdef…` for hash `abcdef…`.
 
 ## Push Outputs
 

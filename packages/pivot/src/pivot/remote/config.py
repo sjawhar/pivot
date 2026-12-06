@@ -41,17 +41,10 @@ _GCS_BUCKET_RULE = (
 def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     """Validate and parse an s3:// or gs:// remote URL. Returns (scheme, bucket, prefix).
 
-    A remote URL takes no user-info, for either scheme: a bucket part (the text between ``://``
-    and the first ``/``) that holds an ``@``, or a ``:`` and does not start with ``arn:`` (a
-    password holding a raw ``/`` ends the bucket part before its ``@``), is refused. No bucket
-    name or access point alias holds either character, and an S3 access point ARN starts with
-    ``arn:``, so the refusal turns away no URL that names a bucket. A gs:// bucket must also
-    follow Cloud Storage's naming rules. An s3:// URL is otherwise accepted on the grammar alone,
-    leaving the bucket to botocore.
-
-    A refusal's message shows the URL built from its parsed parts
-    (``display.redact_remote_url``), so no character of its user-info is in the message, for a
-    library caller too.
+    Refuse raw bucket markers using ``display.remote_bucket_holds_user_info``. A gs:// bucket
+    must also follow Cloud Storage's naming rules. An s3:// URL is otherwise accepted on the
+    grammar alone, leaving the bucket to botocore. Refusals use ``display.redact_remote_url``
+    for the URL's masking policy, including for library callers.
     """
     match = _REMOTE_URL_PATTERN.match(url)
     if not match:
@@ -61,15 +54,11 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
         )
     scheme = RemoteScheme(match.group(1))
     bucket = match.group(2)
-    shown = display.redact_remote_url(url)
-    if shown != url:
-        if "@" in bucket:
-            held = f"is {'***@' + bucket.rpartition('@')[2]!r}"
-        else:
-            held = "holds a ':' and does not start with 'arn:'"
+    if display.remote_bucket_holds_user_info(scheme, bucket):
         raise exceptions.InvalidRemoteURLError(
-            f"Invalid remote URL: {shown!r}. A remote URL takes no user-info: its bucket part "
-            + f"{held}. Expected format: {REMOTE_URL_FORMATS}"
+            f"Invalid remote URL: {display.redact_remote_url(url)!r}. A remote URL takes no "
+            + "user-info: its bucket part holds an '@', or a ':' and is not an S3 access point "
+            + f"ARN. Expected format: {REMOTE_URL_FORMATS}"
         )
     if scheme is RemoteScheme.GS and not _GCS_BUCKET_PATTERN.fullmatch(bucket):
         raise exceptions.InvalidRemoteURLError(

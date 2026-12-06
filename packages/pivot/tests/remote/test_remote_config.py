@@ -142,6 +142,21 @@ def _base_parse(url: str) -> tuple[str, str]:
             + ":accesspoint:my-ap/cache",
             id="outposts-arn",
         ),
+        pytest.param(
+            "s3://arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint:my-ap/cache",
+            id="object-lambda-arn",
+        ),
+        pytest.param(
+            "s3://arn:aws:s3::123456789012:accesspoint:my-ap.mrap/cache", id="multi-region-arn"
+        ),
+        pytest.param(
+            "s3://arn:aws-cn:s3:cn-north-1:123456789012:accesspoint:my-ap/cache",
+            id="china-partition-arn",
+        ),
+        pytest.param(
+            "s3://arn:aws-us-gov:s3:us-gov-west-1:123456789012:accesspoint:my-ap/cache",
+            id="govcloud-partition-arn",
+        ),
         pytest.param("s3://My_Legacy_Bucket/p", id="legacy-upper-underscore"),
         pytest.param("s3://" + "a" * 256 + "/p", id="256-characters"),
         pytest.param("s3://bucket./p", id="trailing-dot"),
@@ -178,40 +193,53 @@ def test_every_s3_url_the_old_grammar_accepted_parses_the_same(url: str) -> None
 
 
 @pytest.mark.parametrize(
-    ("url", "shown", "held"),
+    ("url", "shown"),
     [
-        pytest.param("s3://u:p@b/x", "s3://***@b/x", "is '***@b'", id="user-and-password"),
-        pytest.param("s3://a@b@c/x", "s3://***@c/x", "is '***@c'", id="two-at-signs"),
-        pytest.param("gs://u:p@b/x", "gs://***@b/x", "is '***@b'", id="gs"),
-        pytest.param("s3://u:SEC RET@bucket/x", "s3://***@bucket/x", "is '***@bucket'", id="space"),
+        pytest.param("s3://u:p@b/x", "s3://***", id="user-and-password"),
+        pytest.param("s3://a@b@c/x", "s3://***", id="two-at-signs"),
+        pytest.param("gs://u:p@b/x", "gs://***", id="gs"),
+        pytest.param("s3://u:SEC RET@bucket/x", "s3://***", id="space"),
+        pytest.param("s3://key:SEC/RET@bucket/x", "s3://***", id="slash-in-password"),
+        pytest.param("gs://key:SEC/RET@bucket/x", "gs://***", id="gs-slash-in-password"),
+        pytest.param("s3://***@bucket/x", "s3://***", id="already-masked"),
+        pytest.param("s3://u:not-a-secret@SEC/RET@bucket/x", "s3://***", id="mixed-at-slash"),
+        pytest.param("s3://arn:SEC/RET@bucket/x", "s3://***", id="malformed-s3-arn"),
+        pytest.param("gs://arn:SEC/RET@bucket/x", "gs://***", id="malformed-gs-arn"),
         pytest.param(
-            "s3://key:SEC/RET@bucket/x",
-            "s3://***",
-            "holds a ':' and does not start with 'arn:'",
-            id="slash-in-password",
+            "gs://arn:aws:s3:us-west-2:123456789012:accesspoint:my-ap/cache",
+            "gs://***",
+            id="s3-arn-on-gs",
         ),
         pytest.param(
-            "gs://key:SEC/RET@bucket/x",
-            "gs://***",
-            "holds a ':' and does not start with 'arn:'",
-            id="gs-slash-in-password",
+            "s3://arn:aws:s3:us-west-2:123:accesspoint:my-ap/cache",
+            "s3://***",
+            id="arn-short-account",
+        ),
+        pytest.param(
+            "s3://arn:aws:s3:us-west-2:123456789012:bucket:my-ap/cache",
+            "s3://***",
+            id="arn-not-accesspoint",
+        ),
+        pytest.param(
+            "s3://arn:aws:s3:us-west-2:123456789012:accesspoint:not-a-secret@bucket/cache",
+            "s3://***",
+            id="arn-with-user-info",
         ),
     ],
 )
-def test_a_remote_url_with_user_info_is_refused_showing_its_parsed_parts(
-    url: str, shown: str, held: str
+def test_a_remote_url_with_user_info_is_refused_showing_only_its_scheme(
+    url: str, shown: str
 ) -> None:
-    """A bucket part that holds an `@`, or a `:` and does not start with `arn:`, is refused,
-    and the message shows the URL built from its parsed parts, with no character of the
-    password."""
+    """The raw bucket decides refusal, even when masking would not change the input."""
     with pytest.raises(exceptions.InvalidRemoteURLError) as exc_info:
         remote_config.validate_remote_url(url)
     message = str(exc_info.value)
     assert message == (
         f"Invalid remote URL: {shown!r}. A remote URL takes no user-info: its bucket part "
-        + f"{held}. Expected format: s3://bucket/prefix or gs://bucket/prefix"
+        + "holds an '@', or a ':' and is not an S3 access point ARN. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
     ), message
-    assert "SEC" not in message, message
+    assert "SEC" not in message and "RET" not in message and "not-a-secret" not in message, message
 
 
 def test_invalid_remote_url_suggests_only_supported_schemes() -> None:
