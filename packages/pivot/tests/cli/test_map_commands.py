@@ -10,16 +10,19 @@ it shows the mapped stage as not yet expanded.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, cast
 
 import boto3
 import pytest
 import xxhash
 import yaml
 
+from pivot.storage import listing as listing_mod
 from tests import helpers
+from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
     import pathlib
@@ -1247,3 +1250,259 @@ def test_a_mapped_stage_or_an_instance_is_refused_by_pivot_run(tmp_path: pathlib
     assert "pivot repro p/cut" in template.stdout + template.stderr, template.stderr
     assert instance.returncode != 0
     assert "'cut@a' is mapped over the files of 'p/plan'" in instance.stderr, instance.stderr
+
+
+# A stage with a lock in both stages directories after `core.state_dir` moved the state from
+# `.pivot` to `.state` (`map_removal_project`'s mapped project: `p/pack` mapped over `p/plan`)
+
+
+_CACHE_COPY_ONLY = "only the cache's copy of that listing is transferred"
+"""What a pull or fetch writes after a committed listing it cannot use, naming the listing
+object alone and leaving its files to a second round."""
+
+
+_PUSH_TARGETS = [
+    pytest.param("p/plan", id="stage"),
+    pytest.param("data/p/plan", id="output-path"),
+    pytest.param("p/pack", id="mapped-stage"),
+]
+"""A push target that names `p/plan`'s directory: the stage, its output path, or the stage
+mapped over it, whose instances name the listing they expand from."""
+
+
+class _S3Lister(Protocol):
+    """The boto3 call these tests make to list a bucket; boto3 ships no stubs."""
+
+    def list_objects_v2(self, **kwargs: object) -> dict[str, object]: ...
+
+
+def _remote_objects(root: pathlib.Path, home: pathlib.Path, env: Mapping[str, str]) -> set[str]:
+    """The hash of each cache object the project's remote (``_s3_remote``) holds, at
+    ``files/<first two characters>/<the rest>`` below the prefix of its URL."""
+    shown = json.loads(
+        _stdout(helpers.run_pivot(root, home, "config", "get", "--json", "remotes.origin"))
+    )
+    bucket = str(shown["value"]).removeprefix("s3://").split("/")[0]
+    s3 = cast(
+        "_S3Lister",
+        boto3.client(
+            "s3",
+            endpoint_url=env["AWS_ENDPOINT_URL"],
+            region_name="us-east-1",
+            aws_access_key_id="x",
+            aws_secret_access_key="x",
+        ),
+    )
+    listed = s3.list_objects_v2(Bucket=bucket, Prefix="cache/files/")
+    contents = cast("list[dict[str, str]]", listed.get("Contents", []))
+    return {"".join(item["Key"].split("/")[-2:]) for item in contents}
+
+
+def _cached_hashes(root: pathlib.Path) -> set[str]:
+    """The hash of each object in the cache of either state directory, `.pivot` and `.state`."""
+    return {
+        path.parent.name + path.name
+        for state_dir in (".pivot", ".state")
+        for path in (root / state_dir / "cache" / "files").glob("*/*")
+        if len(path.parent.name) == 2 and path.is_file() and not path.name.startswith(".")
+    }
+
+
+def _rerun_after_the_move(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """The mapped project (`map_removal_project.ONE_FILE_MAPPED`) run under `.pivot` over keys
+    a, b and c; then `core.state_dir` set to `.state` and a run over keys a (now 10), b and c,
+    which writes `p/plan`'s lock and listing in `.state/stages`. That lock is current, and
+    `.pivot/stages` keeps the older lock and listing."""
+    root, home = map_removal_project.project(tmp_path, map_removal_project.ONE_FILE_MAPPED)
+    map_removal_project.move_state_dir(root, home)
+    map_removal_project.write_plan(root, {"a": 10, "b": 2, "c": 3})
+    _ok(helpers.run_pivot(root, home, "repro"))
+    return root, home
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
+@pytest.mark.usefixtures("moto_services")
+@pytest.mark.parametrize("target", _PUSH_TARGETS)
+def test_push_sends_the_listing_beside_the_producers_current_lock(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], target: str
+) -> None:
+    """After a run that fell back to `.pivot` while `.state` could not be written
+    (`map_removal_project.fallen_back_project`), `p/plan`'s current lock is its `.pivot` one, over
+    keys a and c, and `.state/stages` keeps the older lock and listing over a, b and c. With no
+    copy of the current listing in the cache, `pivot push` of `p/plan`'s directory, by stage,
+    output path or the stage mapped over it, reads that listing from beside the current lock, in
+    `.pivot/stages`, never the older one in `.state/stages`: it succeeds, the remote then holds
+    the listing's object, and nothing says that a committed listing does not hash to its lock's
+    record."""
+    root, home = map_removal_project.fallen_back_project(tmp_path)
+    listing_hash = map_removal_project.drop_cached_listing(root)
+    env = _s3_remote(root, home, moto_services["s3"])
+
+    proc = helpers.run_pivot(root, home, "push", target, extra_env=env)
+    out = proc.stdout + proc.stderr
+
+    assert {
+        "exit": proc.returncode,
+        "listing_on_remote": listing_hash in _remote_objects(root, home, env),
+        "stale_listing": map_removal_project.STALE_LISTING in out,
+    } == {"exit": 0, "listing_on_remote": True, "stale_listing": False}, out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
+@pytest.mark.usefixtures("moto_services")
+@pytest.mark.parametrize(
+    ("command", "restores"),
+    [pytest.param("pull", True, id="pull"), pytest.param("fetch", False, id="fetch")],
+)
+def test_pull_and_fetch_read_the_listing_beside_the_producers_current_lock(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], command: str, restores: bool
+) -> None:
+    """After a run that fell back to `.pivot` while `.state` could not be written
+    (`map_removal_project.fallen_back_project`), `p/plan`'s current lock is its `.pivot` one, over
+    keys a and c, and `.state/stages` keeps the older lock and listing over a, b and c. Every
+    cached object is pushed; then the cache loses the current listing's object and the objects
+    of the files it names, and the workspace loses `p/plan`'s output. `pivot pull p/plan` and
+    `pivot fetch p/plan` read that listing from beside the current lock, in `.pivot/stages`,
+    never the older one in `.state/stages`: the cache gets that listing and the objects of a and
+    c, and nothing else; the pull restores those two files with the bytes the lock records; and
+    neither command says that a committed listing does not hash to its lock's record, or that
+    it transfers the listing object alone."""
+    root, home = map_removal_project.fallen_back_project(tmp_path)
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    plan = root / "data" / "p" / "plan"
+    committed = map_removal_project.files_under(plan)
+    listing_hash = map_removal_project.drop_cached_listing(root)
+    members = listing_mod.decode((root / ".pivot" / "stages" / "p" / "plan=.listing").read_bytes())
+    member_hashes = {entry["hash"] for entry in members["files"]}
+    map_removal_project.drop_cached(root, member_hashes)
+    shutil.rmtree(plan)
+    before = _cached_hashes(root)
+
+    proc = helpers.run_pivot(root, home, command, "p/plan", extra_env=env)
+    out = proc.stdout + proc.stderr
+
+    assert {
+        "exit": proc.returncode,
+        "fetched": _cached_hashes(root) - before,
+        "workspace": map_removal_project.files_under(plan),
+        "stale_listing": map_removal_project.STALE_LISTING in out,
+        "cache_copy_only": _CACHE_COPY_ONLY in out,
+    } == {
+        "exit": 0,
+        "fetched": {listing_hash, *member_hashes},
+        "workspace": committed if restores else {},
+        "stale_listing": False,
+        "cache_copy_only": False,
+    }, out
+
+
+@pytest.mark.usefixtures("moto_services")
+@pytest.mark.parametrize("target", _PUSH_TARGETS)
+def test_push_reads_no_older_listing_when_the_current_locks_listing_is_gone(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], target: str
+) -> None:
+    """`p/plan`'s lock in `.state/stages` is current, over keys a (now 10), b and c, and
+    `.pivot/stages` keeps the older lock and listing (`_rerun_after_the_move`). With the listing
+    beside the current lock deleted, `pivot push` of `p/plan`'s directory, by stage, output path
+    or the stage mapped over it, takes that listing from the cache, never from beside the older
+    lock: it succeeds, the remote then holds the object of the listing the current lock records,
+    and nothing says that a committed listing does not hash to its lock's record."""
+    root, home = _rerun_after_the_move(tmp_path)
+    stages = root / ".state" / "stages" / "p"
+    listing_hash = map_removal_project.recorded_listing(stages / "plan.lock")
+    (stages / "plan=.listing").unlink()
+    env = _s3_remote(root, home, moto_services["s3"])
+
+    proc = helpers.run_pivot(root, home, "push", target, extra_env=env)
+    out = proc.stdout + proc.stderr
+
+    assert {
+        "exit": proc.returncode,
+        "listing_on_remote": listing_hash in _remote_objects(root, home, env),
+        "stale_listing": map_removal_project.STALE_LISTING in out,
+    } == {"exit": 0, "listing_on_remote": True, "stale_listing": False}, out
+
+
+@pytest.mark.usefixtures("moto_services")
+@pytest.mark.parametrize(
+    ("command", "restores"),
+    [pytest.param("pull", True, id="pull"), pytest.param("fetch", False, id="fetch")],
+)
+def test_pull_and_fetch_read_no_older_listing_when_the_current_locks_listing_is_gone(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], command: str, restores: bool
+) -> None:
+    """`p/plan`'s lock in `.state/stages` is current, over keys a (now 10), b and c, and
+    `.pivot/stages` keeps the older lock and listing (`_rerun_after_the_move`). Every cached
+    object is pushed while the listing beside the current lock still stands; then that listing
+    file is deleted, the cache loses the listing's object and the objects of the files it names,
+    and the workspace loses `p/plan`'s output. `pivot pull p/plan` and `pivot fetch p/plan` take
+    that listing from the remote, never from beside the older lock: the cache gets the listing
+    and the objects of a, b and c, and nothing else; the pull restores those three files with
+    the bytes the current lock records; and neither command says that a committed listing does
+    not hash to its lock's record, or that it transfers the listing object alone."""
+    root, home = _rerun_after_the_move(tmp_path)
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "push", extra_env=env))
+    plan = root / "data" / "p" / "plan"
+    committed = map_removal_project.files_under(plan)
+    stages = root / ".state" / "stages" / "p"
+    listing_hash = map_removal_project.recorded_listing(stages / "plan.lock")
+    members = listing_mod.decode((stages / "plan=.listing").read_bytes())
+    member_hashes = {entry["hash"] for entry in members["files"]}
+    (stages / "plan=.listing").unlink()
+    map_removal_project.drop_cached(root, {listing_hash, *member_hashes})
+    shutil.rmtree(plan)
+    before = _cached_hashes(root)
+
+    proc = helpers.run_pivot(root, home, command, "p/plan", extra_env=env)
+    out = proc.stdout + proc.stderr
+
+    assert {
+        "exit": proc.returncode,
+        "fetched": _cached_hashes(root) - before,
+        "workspace": map_removal_project.files_under(plan),
+        "stale_listing": map_removal_project.STALE_LISTING in out,
+        "cache_copy_only": _CACHE_COPY_ONLY in out,
+    } == {
+        "exit": 0,
+        "fetched": {listing_hash, *member_hashes},
+        "workspace": committed if restores else {},
+        "stale_listing": False,
+        "cache_copy_only": False,
+    }, out
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_push_takes_a_matching_listing_beside_the_older_lock_when_the_current_one_is_gone(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """The mapped project runs under `.pivot`; then `core.state_dir` is set to `.state`, and a run
+    after an edit to `data/raw/plan.yaml` that leaves its entries as they were reruns `p/plan`,
+    which writes the same files. Its lock in `.state/stages` is then current and records the
+    same listing as the older lock in `.pivot/stages`, beside which the same listing file
+    stands. With the listing file beside the current lock deleted and no copy of it in the
+    cache, `pivot push p/plan` sends the listing from the file beside the older lock, whose
+    bytes hash to the current lock's record: it succeeds, the remote then holds the listing's
+    object, and nothing says that a committed listing does not hash to its lock's record."""
+    root, home = map_removal_project.project(tmp_path, map_removal_project.ONE_FILE_MAPPED)
+    map_removal_project.move_state_dir(root, home)
+    plan_file = root / "data" / "raw" / "plan.yaml"
+    plan_file.write_text(plan_file.read_text() + "# the same entries\n")
+    _ok(helpers.run_pivot(root, home, "repro"))
+    stages = root / ".state" / "stages" / "p"
+    listing_hash = map_removal_project.recorded_listing(stages / "plan.lock")
+    older = map_removal_project.recorded_listing(root / ".pivot" / "stages" / "p" / "plan.lock")
+    assert older == listing_hash, "both locks of p/plan must record the same listing"
+    (stages / "plan=.listing").unlink()
+    map_removal_project.drop_cached(root, {listing_hash})
+    env = _s3_remote(root, home, moto_services["s3"])
+
+    proc = helpers.run_pivot(root, home, "push", "p/plan", extra_env=env)
+    out = proc.stdout + proc.stderr
+
+    assert {
+        "exit": proc.returncode,
+        "listing_on_remote": listing_hash in _remote_objects(root, home, env),
+        "stale_listing": map_removal_project.STALE_LISTING in out,
+    } == {"exit": 0, "listing_on_remote": True, "stale_listing": False}, out
