@@ -570,15 +570,16 @@ def _output_failure(
     """Describe why an output cannot be committed.
 
     A ``FileNotFoundError`` means the output is missing if its first path names the output or a
-    path under it, or if nothing remains at ``out_path``. Its second path decides nothing: a
-    link names its destination there, which can lie inside the output even when the missing path
-    is the cache object it links. Otherwise it names the error and its paths, such as a missing
-    cache object.
+    path under it, or if nothing remains at ``out_path``. Its second path, a link's destination,
+    means the output is missing only when it lies under the output and the directory that would
+    hold it is gone; else the missing path is the link's source, such as a cache object.
+    Otherwise it names the error and its paths.
     """
     if isinstance(exc, FileNotFoundError) and (
-        (
-            isinstance(exc.filename, str | bytes | os.PathLike)
-            and pathlib.Path(os.fsdecode(exc.filename)).is_relative_to(out_path)
+        _is_under(exc.filename, out_path)
+        or (
+            _is_under(exc.filename2, out_path)
+            and not os.path.lexists(os.path.dirname(os.fsdecode(exc.filename2)))
         )
         or not os.path.lexists(out_path)
     ):
@@ -588,3 +589,10 @@ def _output_failure(
     if isinstance(exc, exceptions.UnreadableLinkError):
         return f"{exc} — skipping"
     return f"cannot commit output {identity_key}: {exceptions.describe_error(exc)} — skipping"
+
+
+def _is_under(name: object, out_path: pathlib.Path) -> bool:
+    """Whether ``name``, a path an ``OSError`` names, is ``out_path`` or a path under it."""
+    return isinstance(name, str | bytes | os.PathLike) and pathlib.Path(
+        os.fsdecode(name)
+    ).is_relative_to(out_path)

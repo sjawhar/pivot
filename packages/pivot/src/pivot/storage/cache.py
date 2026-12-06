@@ -1403,7 +1403,16 @@ def _checkout_from_cache(
             _stage_checkout(
                 tmp_path, cache_path, checkout_mode, executable=executable, cache_root=cache_root
             )
-        staged = _fstat_staged(tmp_path)
+        try:
+            staged = _fstat_staged(tmp_path)
+        except FileNotFoundError:
+            # A symlink is made whether or not its target exists, so a staged symlink that
+            # cannot be followed names a cache object that is gone.
+            if checkout_mode != CheckoutMode.SYMLINK or not os.path.lexists(tmp_path):
+                raise
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), os.fspath(cache_path)
+            ) from None
         if before_swap is None:
             try:
                 tmp_path.replace(path)

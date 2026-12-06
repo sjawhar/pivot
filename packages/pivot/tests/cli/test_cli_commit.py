@@ -7,7 +7,7 @@ import os
 import pathlib
 import shutil
 import time
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import anyio
 import pytest
@@ -721,6 +721,72 @@ def test_commit_names_the_object_gone_at_a_directory_members_hardlink(
         assert f"{os.strerror(errno.ENOENT)}: {cache_object}" in output, result.output
         assert "output missing" not in output, result.output
         assert member.read_text() == "ALPHA", "the output and its member stay on disk"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_names_the_object_gone_at_a_directory_members_symlink_fallback(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``hardlink`` first, `pivot commit` of demo/tree publishes value.txt's cache object,
+    then links the member to it through a staging name inside the output. The hard link is
+    refused with EXDEV, so the member falls back to a symlink, and the object is removed outside
+    Pivot before it: the symlink is made all the same and cannot be followed. The output and its
+    member are on disk, so the commit fails naming that error and the object, never a missing
+    output, and writes no lock."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root)
+        (root / ".pivot" / "config.yaml").write_text(
+            "cache:\n  checkout_mode: [hardlink, symlink, copy]\n"
+        )
+        member = out / "value.txt"
+        files = (root / ".pivot" / "cache" / "files").resolve()
+        cache_object = cache.get_cache_path(files, cache.hash_file(member)[0])
+        helpers.refuse_links_to(monkeypatch, cache_object, errno.EXDEV)
+        removed = helpers.remove_before(monkeypatch, os, "symlink", cache_object)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert removed == [cache_object], "the object was not removed at the member's symlink"
+        output = " ".join(result.output.split())
+        assert f"{os.strerror(errno.ENOENT)}: {cache_object}" in output, result.output
+        assert "output missing" not in output, result.output
+        assert member.read_text() == "ALPHA", "the output and its member stay on disk"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_reports_output_missing_when_a_members_directory_vanishes_at_its_hardlink(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``hardlink`` first, `pivot commit` of demo/tree publishes sub/value.txt's cache
+    object, then links the member to it through a staging name in sub, which is removed before
+    that link: the link fails naming the object, which is there, and the staging name, whose
+    directory is gone. The output's directory is on disk, but the commit reports the output
+    missing, never the object, and writes no lock."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root)
+        (root / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink, copy]\n")
+        sub = out / "sub"
+        sub.mkdir()
+        member = (out / "value.txt").rename(sub / "value.txt")
+        files = (root / ".pivot" / "cache" / "files").resolve()
+        cache_object = cache.get_cache_path(files, cache.hash_file(member)[0])
+        real_link = os.link
+
+        def remove_sub_then_link(source: str, dest: str, **kwargs: Any) -> None:
+            if pathlib.Path(source) == cache_object and sub.exists():
+                shutil.rmtree(sub)
+            real_link(source, dest, **kwargs)
+
+        monkeypatch.setattr(os, "link", remove_sub_then_link)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert not sub.exists(), "sub was not removed at its member's link"
+        assert out.is_dir(), "the output's directory stays on disk"
+        assert cache_object.exists(), "the object the link names is there"
+        assert "output missing: demo/tree" in " ".join(result.output.split()), result.output
         assert _helper_lock_bytes(root, "tree") is None
 
 
