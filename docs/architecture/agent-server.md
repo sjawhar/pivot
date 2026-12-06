@@ -22,6 +22,8 @@ When running in watch mode with the TUI, Pivot starts an Agent Server that expos
 
 The server reads the lines of one connection one at a time, and it answers each line before it reads the next one. It serves all connections at the same time.
 
+When the server cannot accept a connection (for example, the process has no free file descriptor: `EMFILE` or `ENFILE`), it logs a warning, waits 0.1 s and tries again. The connection waits in the socket's backlog until the server accepts it. The server does not stop.
+
 **One server for each socket:** Each command that serves the socket first connects to it, for at most 1 s. When a server answers, or when the connect does not finish in 1 s, the command exits 1 before it starts a worker or the TUI. Its message names the socket path, relative to the project root when the path is inside the project: `A server already listens on .pivot/agent.sock. Stop it, or remove .pivot/agent.sock if no server runs.` The first server keeps its socket and its clients. When no server listens on the socket file (a stale socket, for example after a SIGKILL), the new server removes the file and starts. It also removes a regular file, a FIFO or a symbolic link at the path. A directory at the path, or a socket that refuses the connect for lack of access, also makes the command exit 1.
 
 Example request:

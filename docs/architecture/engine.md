@@ -56,6 +56,7 @@ Sources push input events via memory channels (`MemoryObjectSendStream[InputEven
 |--------|--------|----------|
 | `FilesystemSource` | `DataArtifactChanged`, `CodeOrConfigChanged` | Watch mode |
 | `OneShotSource` | `RunRequested` | Batch mode |
+| `DeferredRequestSource` | `RunRequested`, built when the source runs | Watch mode's startup run |
 | `AgentRpcSource` | `RunRequested`, `CancelRequested` | Agent RPC control |
 
 For RPC control (agent integration), use `AgentRpcSource` which converts JSON-RPC commands into input events and delegates query methods to an `AgentRpcHandler`.
@@ -145,9 +146,12 @@ async with Engine(pipeline=pipeline) as engine:
 ```python
 async with Engine(pipeline=pipeline, no_commit=True, on_error=OnError.KEEP_GOING) as engine:
     engine.add_source(FilesystemSource(watch_paths=paths))
-    # The startup run takes the session's run options, as every later run does
+    # The startup run takes the session's run options, as every later run does. The engine
+    # starts this source after its startup snapshot, so the request is built then
     engine.add_source(
-        OneShotSource.from_request(engine.session_request(None, force=False, reason="startup"))
+        DeferredRequestSource(
+            functools.partial(engine.session_request, None, force=False, reason="startup")
+        )
     )
 
     await engine.run(exit_on_completion=False)  # Blocks until shutdown
@@ -223,7 +227,7 @@ async with Engine(pipeline=pipeline) as engine:
     await engine.run(exit_on_completion=False)
 ```
 
-The session's run options (`--no-commit`, `--keep-going` or `--fail-fast`, `--resources`) go to the `Engine` constructor, once: the startup run is built from them (`OneShotSource.from_request(engine.session_request(...))`), and the runs the engine starts itself for a watched change or a reload, and RPC `run` calls, take them too. A run request never changes them, and requests whose options differ never merge into one run (see [Watch mode](watch.md)). Only `Engine.set_on_error`, which the RPC `set_on_error` calls, changes one of them, the error mode. Each run that starts after it takes the new mode, also each request that waits to run. The run in progress keeps its mode. A watch session whose `OneShotSource` sets options the `Engine` does not hold runs its later runs with the `Engine`'s.
+The session's run options (`--no-commit`, `--keep-going` or `--fail-fast`, `--resources`) go to the `Engine` constructor, once: the startup run is built from them (`DeferredRequestSource(functools.partial(engine.session_request, ...))`), and the runs the engine starts itself for a watched change or a reload, and RPC `run` calls, take them too. The engine starts the startup run's source after its startup snapshot, and the source builds the request then, so a `set_on_error` accepted during the snapshot reaches the startup run. A run request never changes them, and requests whose options differ never merge into one run (see [Watch mode](watch.md)). Only `Engine.set_on_error`, which the RPC `set_on_error` calls, changes one of them, the error mode. Each run that starts after it takes the new mode, also each request that waits to run. The run in progress keeps its mode. A watch session whose `OneShotSource` sets options the `Engine` does not hold runs its later runs with the `Engine`'s.
 
 ### Serve Mode Components
 

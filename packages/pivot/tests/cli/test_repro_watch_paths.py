@@ -39,9 +39,9 @@ def test_watch_sources_request_startup_run(force: bool) -> None:
         eng, [pathlib.Path("/project")], 300, force=force, stages=["demo/clean"]
     )
 
-    initial_runs = [s for s in eng.sources if isinstance(s, engine_sources.OneShotSource)]
+    initial_runs = [s for s in eng.sources if isinstance(s, engine_sources.DeferredRequestSource)]
     assert len(initial_runs) == 1, "watch mode must request one startup run"
-    request = initial_runs[0]._event
+    request = initial_runs[0]._make_request()
     assert request["force"] is force
     assert request["stages"] == ["demo/clean"]
     assert (request["resource_capacity"], request["no_commit"], request["on_error"]) == (

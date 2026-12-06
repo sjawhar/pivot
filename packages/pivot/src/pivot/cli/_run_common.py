@@ -830,14 +830,10 @@ def run_tui_with_engine(
             raise app_error
         if exit_message is not None:
             click.echo(exit_message, err=True)
-            # The engine's error, else the Ctrl+C ending, whether or not the run ended first
-            if engine_errors:
-                raise engine_errors[0]
-            raise KeyboardInterrupt
-        if quit_requested and not engine_results:
-            # The quit's cancel stopped the run, unless the engine failed first
-            if engine_errors:
-                raise engine_errors[0]
+        # A quit ends as Ctrl+C does, after a confirmed prompt whether or not the run ended first,
+        # else when the quit's cancel stopped the run; the engine's error, raised below, wins
+        stopped_by_quit = exit_message is not None or (quit_requested and not engine_results)
+        if stopped_by_quit and not engine_errors:
             raise KeyboardInterrupt
 
     # A crashed engine fails the command with its own error, not the TUI's return code.

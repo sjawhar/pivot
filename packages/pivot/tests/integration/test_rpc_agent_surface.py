@@ -11,7 +11,8 @@ sandbox that forbids process signals included:
 - connections: test_client_that_closes_with_a_reply_unread_logs_no_error,
   test_closed_client_frees_its_connection, test_half_line_completed_later_gets_its_reply,
   test_half_line_then_end_of_file_ends_the_connection, test_line_just_under_1_mib_is_one_request,
-  test_line_of_exactly_1_mib_is_refused;
+  test_line_of_exactly_1_mib_is_refused, test_silent_connection_outlives_the_old_deadline,
+  test_accept_error_does_not_stop_the_server;
 - malformed requests: test_unparseable_line_gets_parse_error_with_null_id,
   test_non_object_request_gets_invalid_request_with_null_id,
   test_invalid_request_object_gets_invalid_request_with_null_id,
@@ -37,7 +38,8 @@ sandbox that forbids process signals included:
   test_cancel_after_a_queued_restart_still_runs_the_restart_under_its_id,
   test_two_runs_queued_during_one_run_share_one_id, test_every_run_request_path_answers_once,
   test_only_a_request_with_a_reply_gets_an_id_in_the_queue,
-  test_cancelled_run_with_other_options_replays_under_an_id_made_before_the_restart;
+  test_cancelled_run_with_other_options_replays_under_an_id_made_before_the_restart,
+  test_cancelled_run_made_after_a_waiting_named_id_replays_after_it;
 - ``set_on_error`` and the requests that wait: test_set_on_error_reaches_a_queued_restart,
   test_set_on_error_reaches_a_held_request, test_set_on_error_merges_no_two_waiting_requests,
   test_set_on_error_during_a_run_reaches_its_restart.
@@ -57,6 +59,7 @@ import dataclasses
 import datetime
 import errno
 import functools
+import itertools
 import json
 import logging
 import os
@@ -71,7 +74,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 import anyio
 import anyio.abc
@@ -91,6 +94,7 @@ from pivot import (
     types,
     unix_socket,
 )
+from pivot.cli import repro
 from pivot.engine import agent_rpc, engine, sources
 from pivot.engine import types as engine_types
 from pivot.executor import commit
@@ -535,6 +539,101 @@ async def test_line_of_exactly_1_mib_is_refused(tmp_path: pathlib.Path) -> None:
         f"the server did not refuse the line of 1 MiB and close: {received[:200]!r}"
     )
     assert requests == [], f"the refused line reached the engine as {requests}"
+
+
+# How long a client stays silent before it sends its first request, in seconds
+_SILENCE_S = 6
+
+
+@pytest.mark.anyio
+async def test_silent_connection_outlives_the_old_deadline(tmp_path: pathlib.Path) -> None:
+    """A client that connects and sends nothing for 6 s keeps its connection, as no deadline
+    applies to it: a ``cancel`` it sends then gets its reply, and reaches the engine."""
+    socket_path = tmp_path / "agent.sock"
+
+    async with (
+        _helper_serving(socket_path) as engine_queue,
+        await _Connection.open(socket_path) as connection,
+    ):
+        await anyio.sleep(_SILENCE_S)
+        await connection.send({"jsonrpc": "2.0", "method": "cancel", "id": 6})
+        reply = await connection.reply()
+        requests = _helper_received(engine_queue)
+
+    assert reply == {"jsonrpc": "2.0", "result": "accepted", "id": 6}, (
+        f"the client silent for {_SILENCE_S} s got {reply}"
+    )
+    assert requests == ["cancel_requested"], f"the engine got {requests}"
+
+
+class _ListenerOutOfDescriptorsOnce(anyio.abc.SocketListener):
+    """The server's listener, whose first ``accept`` fails as an ``accept`` does when the process
+    has no file descriptor left (EMFILE); each later ``accept`` is the listener's own."""
+
+    failure: OSError | None
+    _listener: anyio.abc.SocketListener
+
+    def __init__(self, listener: anyio.abc.SocketListener) -> None:
+        self._listener = listener
+        self.failure = None
+
+    @property
+    @override
+    def _raw_socket(self) -> socket.socket:
+        return self._listener.extra(anyio.abc.SocketAttribute.raw_socket)
+
+    @override
+    async def accept(self) -> anyio.abc.SocketStream:
+        if self.failure is None:
+            self.failure = OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+            raise self.failure
+        return await self._listener.accept()
+
+    @override
+    async def aclose(self) -> None:
+        await self._listener.aclose()
+
+
+@pytest.mark.anyio
+async def test_accept_error_does_not_stop_the_server(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An ``accept`` that fails with EMFILE, as when the process has no file descriptor left,
+    does not stop the server: it logs a warning, accepts again, and a client that connects gets
+    its reply. No limit of the process changes: a stand-in listener fails its first ``accept``."""
+    socket_path = tmp_path / "agent.sock"
+    caplog.set_level(logging.WARNING, logger=agent_rpc.__name__)
+    listen = agent_rpc.AgentRpcSource._listen
+    listeners = list[_ListenerOutOfDescriptorsOnce]()
+
+    async def _listen_out_of_descriptors_once(
+        source: agent_rpc.AgentRpcSource,
+    ) -> anyio.abc.SocketListener:
+        listener = _ListenerOutOfDescriptorsOnce(await listen(source))
+        listeners.append(listener)
+        return listener
+
+    monkeypatch.setattr(agent_rpc.AgentRpcSource, "_listen", _listen_out_of_descriptors_once)
+
+    async with (
+        _helper_serving(socket_path) as engine_queue,
+        await _Connection.open(socket_path) as connection,
+    ):
+        await connection.send({"jsonrpc": "2.0", "method": "cancel", "id": 8})
+        reply = await connection.reply()
+        requests = _helper_received(engine_queue)
+
+    failures = [listener.failure for listener in listeners]
+    assert len(failures) == 1 and failures[0] is not None, f"the accepts failed with {failures}"
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == agent_rpc.__name__ and record.levelno >= logging.WARNING
+    ] == [f"Could not accept an agent connection: {failures[0]}"], caplog.text
+    assert reply == {"jsonrpc": "2.0", "result": "accepted", "id": 8}, (
+        f"the client got {reply} after a failed accept"
+    )
+    assert requests == ["cancel_requested"], f"the engine got {requests}"
 
 
 # CI: starts a pivot server and stops it with SIGTERM
@@ -1744,23 +1843,27 @@ class _StagesOnly:
 class _QueueEngine:
     """An engine whose runs only record that they started, driven as its input loop drives it,
     with no worker. The first run stays in progress until the test sets ``release``, as a run
-    whose stage still runs does; every later run ends at once."""
+    whose stage still runs does, and so does each later run that ``holds`` names by its index in
+    ``runs``, until the test sets its event; every other run ends at once."""
 
     eng: engine.Engine
     pipeline: _StagesOnly
     release: anyio.Event
     runs: list[_StartedRun] = dataclasses.field(default_factory=list[_StartedRun])
+    holds: dict[int, anyio.Event] = dataclasses.field(default_factory=dict[int, anyio.Event])
 
     def loaded_pipeline(self) -> _StagesOnly:
         return self.pipeline
 
     async def orchestrate(self, **options: object) -> dict[str, object]:
+        index = len(self.runs)
         self.runs.append(
             _StartedRun(self.eng._current_run_id, options["stages"], options["on_error"])
         )
-        if len(self.runs) == 1:
+        hold = self.release if index == 0 else self.holds.get(index)
+        if hold is not None:
             with anyio.fail_after(_TIMEOUT):
-                await self.release.wait()
+                await hold.wait()
         return {}
 
 
@@ -2085,13 +2188,30 @@ async def test_only_a_request_with_a_reply_gets_an_id_in_the_queue(
     )
 
 
+def _helper_increasing_run_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make each run id the engine makes from now on (``run_history.generate_run_id``) carry a
+    time one second after the last one's, whatever the clock says: the ids sort, by their time
+    (``run_history.run_id_time``) and whole, in the order the engine made them."""
+    made = itertools.count()
+    first = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+
+    def _generate_run_id() -> str:
+        number = next(made)
+        return f"{first + datetime.timedelta(seconds=number):%Y%m%d_%H%M%S}_{number:08x}"
+
+    monkeypatch.setattr(run_history, "generate_run_id", _generate_run_id)
+
+
 @pytest.mark.anyio
 async def test_cancelled_run_with_other_options_replays_under_an_id_made_before_the_restart(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A restart named N cancels a one-shot run made with ``--checkout-missing``: the cancelled
     run's request replays alone, first, under an id made when the restart cancelled it, never
-    the cancelled run's own and no later than N; then N runs."""
+    the cancelled run's own and before N; then N runs. Each id the engine makes carries a later
+    second than the one before, so the replay's id carries an earlier time than N only when it
+    was made first."""
+    _helper_increasing_run_ids(monkeypatch)
     send, answers = _helper_reply_stream()
     async with send, answers:
         async with _helper_queue_engine(monkeypatch) as queue:
@@ -2113,9 +2233,49 @@ async def test_cancelled_run_with_other_options_replays_under_an_id_made_before_
     replay_time = run_history.run_id_time(replay.run_id or "")
     restart_time = run_history.run_id_time(restart_id)
     assert replay_time is not None and restart_time is not None, (replay.run_id, restart_id)
-    assert replay_time <= restart_time, (
+    assert replay_time < restart_time, (
         f"the replay's id {replay.run_id} was made after the restart's {restart_id}"
     )
+
+
+@pytest.mark.anyio
+async def test_cancelled_run_made_after_a_waiting_named_id_replays_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restart named Q cancels a one-shot run made with ``--checkout-missing``, whose request
+    replays first, as R1, while Q waits. A watched change then cancels R1: R1's request waits
+    again, under an id C2 made then, after Q. Its options differ from Q's, which the change
+    joins, so it replays alone, after Q: the runs start in the order of their ids. Each id the
+    engine makes carries a later second than the one before."""
+    _helper_increasing_run_ids(monkeypatch)
+    send, answers = _helper_reply_stream()
+    async with send, answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            eng = queue.eng
+            replay_release = anyio.Event()
+            queue.holds[1] = replay_release
+            one_shot = eng.session_request(["p/a"], force=False, reason="cli")
+            one_shot["checkout_missing"] = True
+            await eng._handle_run_requested(one_shot)
+            await anyio.wait_all_tasks_blocked()
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], send))
+            queue.release.set()
+            # The first run ends, and the replay of its request, R1, starts and stays running
+            await anyio.wait_all_tasks_blocked()
+            replay_started = len(queue.runs)
+            await eng._handle_run_requested(
+                eng.session_request(["p/c"], force=False, reason="watch:affected")
+            )
+            replay_release.set()
+        restart_id = _helper_named_id(answers)
+
+    assert replay_started == 2, f"the replay had not started: {queue.runs}"
+    assert [run.stages for run in queue.runs] == [["p/a"], ["p/a"], ["p/b", "p/c"], ["p/a"]], (
+        f"the cancelled replay did not wait for the restart named before it: {queue.runs}"
+    )
+    assert queue.runs[2].run_id == restart_id, "the restart ran under another id than its reply's"
+    run_ids = [run.run_id or "" for run in queue.runs]
+    assert run_ids == sorted(set(run_ids)), f"the runs started out of their ids' order: {run_ids}"
 
 
 # =============================================================================
@@ -3685,6 +3845,79 @@ async def test_set_on_error_reaches_the_next_watch_rerun(
         "demo/slow": types.StageStatus.RAN,
         "demo/downstream": types.StageStatus.RAN,
     }
+
+
+@contextlib.asynccontextmanager
+async def _helper_watch_session(pipeline: PipelineLike) -> AsyncIterator[_Served]:
+    """Run a watch session of ``pipeline`` with its server at ``.pivot/agent.sock`` while the
+    block runs, its file watcher and its startup run configured as ``pivot repro --watch
+    --serve`` configures them (``repro._configure_watch_sources``): the startup run, of every
+    stage, starts after the startup snapshot. The block starts once the server listens, which
+    can be before the snapshot ends."""
+    root = project.get_project_root()
+    socket_path = root / _SOCKET
+    buffer = agent_rpc.EventBuffer()
+    ready = threading.Event()
+    async with engine.Engine(pipeline=pipeline, max_workers=2) as eng:
+        eng.add_sink(buffer)
+        eng.add_source(
+            agent_rpc.AgentRpcSource(
+                socket_path=socket_path,
+                handler=agent_rpc.AgentRpcHandler(engine=eng, event_buffer=buffer),
+                ready=ready,
+            )
+        )
+        repro._configure_watch_sources(eng, [root], 50, force=False, stages=None)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
+            with anyio.fail_after(_RUN_TIMEOUT):
+                while not ready.is_set():
+                    await anyio.sleep(0.01)
+            yield _Served(eng, socket_path)
+            tg.cancel_scope.cancel()
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_set_on_error_during_the_startup_snapshot_reaches_the_startup_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``set_on_error`` with ``keep_going`` while a watch session takes its startup snapshot,
+    which the test holds: the startup run, which starts after the snapshot, takes
+    ``keep_going``, so demo/downstream, which does not depend on demo/failing, still runs when
+    demo/failing fails."""
+    pipeline = _helper_project(
+        tmp_path, monkeypatch, _helper_keep_going_source(tmp_path), _KEEP_GOING_INPUTS
+    )
+    snapshot_release = anyio.Event()
+    take_snapshot = engine.Engine._fingerprint_watched_stages
+
+    async def _held_snapshot(eng: engine.Engine) -> None:
+        await snapshot_release.wait()
+        await take_snapshot(eng)
+
+    monkeypatch.setattr(engine.Engine, "_fingerprint_watched_stages", _held_snapshot)
+
+    async with (
+        _helper_watch_session(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        with _helper_holding(tmp_path / "hold"):
+            accepted = await _helper_call(client, "set_on_error", {"mode": "keep_going"})
+            starting = served.eng.is_starting
+            snapshot_release.set()
+            await events.wait_for(_helper_is("stage_completed", stage="demo/failing"))
+        start, end = await events.wait_for_run()
+
+    assert accepted == _KEEP_GOING_REPLY, f"set_on_error got {accepted}"
+    assert starting, "the startup snapshot had ended before set_on_error was answered"
+    assert _helper_completions(events.events[start : end + 1]) == {
+        "demo/failing": types.StageStatus.FAILED,
+        "demo/slow": types.StageStatus.RAN,
+        "demo/downstream": types.StageStatus.RAN,
+    }, "the startup run did not take the mode set during the startup snapshot"
 
 
 # CI: a watch engine runs stages in worker processes

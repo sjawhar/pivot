@@ -159,7 +159,7 @@ After `g` turns keep-going mode on, the watch-mode title starts with `[keep-goin
 
 ## Run Mode vs Watch Mode
 
-**Run mode** (`pivot repro --tui`) executes the pipeline once. The TUI shows progress and exits automatically when all stages complete. If you press `q` while stages are running, a dialog asks "Stages are still running. Kill them and quit?". If you answer yes, Pivot starts no further stage, stops the running stages as `Ctrl+C` does (each stage's cleanup runs), and prints `Run cancelled: <n> running stage(s) stopped.`. The command then ends as it ends on `Ctrl+C`. If you answer no, the run goes on. If you press `q` while no stage runs, the TUI exits at once and Pivot starts no further stage.
+**Run mode** (`pivot repro --tui`) executes the pipeline once. The TUI shows progress and exits automatically when all stages complete. If you press `q` while stages are running, a dialog asks "Stages are still running. Kill them and quit?". If you answer yes, Pivot starts no further stage, stops the running stages as `Ctrl+C` does (each stage's cleanup runs), and prints `Run cancelled: <n> running stage(s) stopped.`. The command then ends as it ends on `Ctrl+C`, or with the engine's error if the engine failed. If you answer no, the run goes on. If you press `q` while no stage runs, the TUI exits at once and Pivot starts no further stage.
 
 **Watch mode** (`pivot repro --watch --tui`) monitors the filesystem for changes and re-runs affected stages. The TUI stays open until you press `q`. Additional features in watch mode:
 

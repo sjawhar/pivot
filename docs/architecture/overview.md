@@ -114,6 +114,7 @@ Sources produce input events:
 
 - **FilesystemSource** - Watches files via watchfiles, emits `DataArtifactChanged` and `CodeOrConfigChanged`
 - **OneShotSource** - Emits single `RunRequested` for batch mode
+- **DeferredRequestSource** - Emits single `RunRequested`, built when the source runs, for a watch session's startup run
 - **AgentRpcSource** - Receives JSON-RPC commands (`run`, `cancel`) and emits input events
 
 ### Event Sinks

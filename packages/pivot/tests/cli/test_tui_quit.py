@@ -709,6 +709,29 @@ def test_ctrl_c_while_the_command_waits_stops_the_stages_and_ends_as_ctrl_c_does
     assert ending.returncode == plain.returncode, done.text()
 
 
+def test_ctrl_c_after_the_old_five_second_wait_stops_the_stages(tmp_path: pathlib.Path) -> None:
+    """Ctrl+C ``_OUTLAST_S`` after the TUI has left the terminal, longer than the 5 s the command
+    once waited for the engine, while the command waits for the run: the stub app waits on
+    `slow.started` and returns 0 with no quit; the command gets one SIGINT. The command stops
+    `slow`, whose cleanup runs to its end, leaves no worker, and ends as `pivot run slow`
+    stopped by SIGINT ends."""
+    plain = _helper_ctrl_c_ending(tmp_path / "plain", _RUN)
+    stub = tui_stub_runner.Stub(wait_for="slow.started")
+
+    with _helper_command(tmp_path / "tui", [*_RUN, _TUI], stub) as tui:
+        tui.wait_for_tui_exit()
+        time.sleep(_OUTLAST_S)
+        _helper_interrupt(tui, 1)
+        done = tui.finish()
+
+    assert done.trace == _STOPPED, _NOT_STOPPED + done.text()
+    assert done.live_workers == [], f"a worker outlived the command:\n{done.text()}"
+    ending = done.after_tui()
+    assert ending.stdout == plain.stdout, done.text()
+    assert ending.stderr.endswith(plain.stderr), f"expected {plain.stderr!r}:\n{done.text()}"
+    assert ending.returncode == plain.returncode, done.text()
+
+
 def test_ctrl_c_while_the_command_waits_on_the_poller_stops_the_stages(
     tmp_path: pathlib.Path,
 ) -> None:

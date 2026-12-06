@@ -720,7 +720,9 @@ async def test_watch_reload_restarts_workers_after_user_code_changes(
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[root], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource.from_request(eng.session_request(None, force=True, reason="test"))
+            sources.DeferredRequestSource(
+                functools.partial(eng.session_request, None, force=True, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -1785,7 +1787,9 @@ async def test_watch_reload_checks_dependencies_once(
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[root], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource.from_request(eng.session_request(None, force=True, reason="test"))
+            sources.DeferredRequestSource(
+                functools.partial(eng.session_request, None, force=True, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -1899,7 +1903,9 @@ async def test_watch_reload_restarts_its_runs_width_of_warm_workers(
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[root], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource.from_request(eng.session_request(None, force=True, reason="test"))
+            sources.DeferredRequestSource(
+                functools.partial(eng.session_request, None, force=True, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
@@ -1942,7 +1948,9 @@ async def test_watch_reload_keeps_going_past_a_pipeline_with_a_missing_input(
         eng.add_sink(recorder)
         eng.add_source(sources.FilesystemSource(watch_paths=[root], debounce_ms=50))
         eng.add_source(
-            sources.OneShotSource.from_request(eng.session_request(None, force=True, reason="test"))
+            sources.DeferredRequestSource(
+                functools.partial(eng.session_request, None, force=True, reason="test")
+            )
         )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))

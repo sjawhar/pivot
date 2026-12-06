@@ -9,12 +9,12 @@ import pathlib
 import stat
 import threading
 from collections import deque
-from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict, cast, get_args, get_type_hints
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict, cast
 
 import anyio
 from pydantic import BaseModel, ValidationError, field_validator
 
-from pivot import display, exceptions, project, run_history, types, unix_socket
+from pivot import display, exceptions, project, types, unix_socket
 from pivot.engine import stage_queries
 from pivot.engine.types import (
     CancelRequested,
@@ -27,7 +27,7 @@ from pivot.engine.types import (
 from pivot.types import DataDiffResult, OnError, StageExplanation
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection, Iterable
 
     from anyio.abc import SocketListener, SocketStream
     from anyio.streams.memory import MemoryObjectSendStream
@@ -222,6 +222,9 @@ def _validate_json_rpc_request(
 
 # Limits for security
 _MAX_MESSAGE_SIZE = 1024 * 1024  # 1MB
+# After an `accept` that fails (no file descriptor left: EMFILE, ENFILE), the server waits this
+# many seconds and accepts again; the connection waits in the listener's backlog meanwhile
+_ACCEPT_RETRY_S = 0.1
 
 # Custom error codes
 _ERR_STAGE_NOT_FOUND = -32001
@@ -320,8 +323,6 @@ _MAX_REPLY_SIZE = 1024 * 1024
 _CUT_FLOOR = 1024
 # The keys of an event whose values a reply never cuts
 _KEPT_WHOLE = frozenset({"type", "run_id"})
-# Inside an event, a reply may cut the value of any key
-_NONE_KEPT = frozenset[str]()
 # The bytes of a held event (`VersionedEvent`) beside the digits of its version and its event's text
 _HELD_EVENT_FRAME = len(display.to_json({"version": 0, "event": 0})) - len("00")
 # The bytes between two held events in a reply's list
@@ -376,25 +377,18 @@ def _stand_in(
     return stand_in
 
 
+# The longest `type` of a member of `OutputEvent`, which the largest stand-in names
+_LONGEST_EVENT_TYPE = "engine_state_changed"
+# The characters of a run id as `run_history.generate_run_id` makes it: YYYYMMDD_HHMMSS_<8 hex>
+_RUN_ID_LENGTH = 24
+
+
 def _stand_in_room() -> int:
     """The room (``_events_room``) that a reply needs for the largest stand-in (``_stand_in``) at
     the largest version: the one for the longest event type of ``OutputEvent``, a size of the
-    largest 64-bit count, the largest seq, and a run id of ``run_history.generate_run_id``'s
-    length. A reply to a request id that leaves this room holds at least one event."""
-    longest_type = max(
-        (
-            name
-            for member in get_args(OutputEvent)
-            for name in get_args(get_type_hints(member, localns=vars(types))["type"])
-        ),
-        key=len,
-    )
-    largest = _stand_in(
-        longest_type,
-        2**64 - 1,
-        seq=2**63 - 1,
-        run_id="0" * len(run_history.generate_run_id()),
-    )
+    largest 64-bit count, the largest seq, and a run id of ``_RUN_ID_LENGTH`` characters. A
+    reply to a request id that leaves this room holds at least one event."""
+    largest = _stand_in(_LONGEST_EVENT_TYPE, 2**64 - 1, seq=2**63 - 1, run_id="0" * _RUN_ID_LENGTH)
     return len(str(_MAX_VERSION)) + _held_size(_MAX_VERSION, _text_size(largest))
 
 
@@ -404,30 +398,26 @@ _DEFAULT_ROOM = _events_room(None)
 _STAND_IN_ROOM = _stand_in_room()
 
 
-def _add_long_texts(
-    value: object, found: list[_LongText], kept: frozenset[str] = _NONE_KEPT
-) -> None:
+def _add_long_texts(value: object, found: list[_LongText], kept: Collection[str] = ()) -> None:
     """Add to ``found`` each string value inside ``value``, through its objects and lists, of
     more than ``_CUT_FLOOR`` characters, which a cut can shorten; none of ``value``'s own keys in
     ``kept``."""
+    pairs: Iterable[tuple[Any, object]]
+    set_item: Callable[[Any, str], None]
     if isinstance(value, dict):
         mapping = cast("dict[str, object]", value)
-        for key, item in mapping.items():
-            if key in kept:
-                continue
-            if isinstance(item, str) and len(item) > _CUT_FLOOR:
-                replace = functools.partial(mapping.__setitem__, key)
-                found.append(_LongText(item, _text_size(item), replace))
-            else:
-                _add_long_texts(item, found)
+        pairs = ((key, item) for key, item in mapping.items() if key not in kept)
+        set_item = mapping.__setitem__
     elif isinstance(value, list):
         items = cast("list[object]", value)
-        for index, item in enumerate(items):
-            if isinstance(item, str) and len(item) > _CUT_FLOOR:
-                replace = functools.partial(items.__setitem__, index)
-                found.append(_LongText(item, _text_size(item), replace))
-            else:
-                _add_long_texts(item, found)
+        pairs, set_item = enumerate(items), items.__setitem__
+    else:
+        return
+    for key, item in pairs:
+        if isinstance(item, str) and len(item) > _CUT_FLOOR:
+            found.append(_LongText(item, _text_size(item), functools.partial(set_item, key)))
+        else:
+            _add_long_texts(item, found)
 
 
 def _fitted_event(event: OutputEvent, text_size: int, room: int) -> OutputEvent:
@@ -802,7 +792,8 @@ class AgentRpcSource:
         """Listen for agent connections and process requests.
 
         Refuses to start, with a ``PivotError``, while a server answers on the socket path
-        (``claim_socket``).
+        (``claim_socket``). An ``accept`` that fails with an ``OSError`` does not stop it: it
+        logs a warning and accepts again ``_ACCEPT_RETRY_S`` later.
         """
         await claim_socket(self._socket_path)
 
@@ -815,7 +806,12 @@ class AgentRpcSource:
                     self._ready.set()
                 async with anyio.create_task_group() as tg:
                     while True:
-                        conn = await listener.accept()
+                        try:
+                            conn = await listener.accept()
+                        except OSError as err:
+                            _logger.warning("Could not accept an agent connection: %s", err)
+                            await anyio.sleep(_ACCEPT_RETRY_S)
+                            continue
                         tg.start_soon(self._handle_connection, conn, send)
             finally:
                 # A newer serve can take this pathname while this source still accepts clients.

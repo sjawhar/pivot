@@ -2404,6 +2404,22 @@ async def test_events_since_answers_an_id_that_leaves_just_enough_room(
     )
 
 
+def test_stand_in_room_names_the_longest_event_type_and_a_run_ids_length() -> None:
+    """The room a reply needs for the largest stand-in is sized by two constants: the longest
+    ``type`` of a member of ``OutputEvent`` and the length of a run id
+    (``run_history.generate_run_id``). A new event type or a new run-id form changes them."""
+    names = _helper_output_event_type_names()
+
+    assert agent_rpc._LONGEST_EVENT_TYPE in names, f"{agent_rpc._LONGEST_EVENT_TYPE} is no type"
+    assert len(agent_rpc._LONGEST_EVENT_TYPE) == max(len(name) for name in names), (
+        f"a type is longer than {agent_rpc._LONGEST_EVENT_TYPE}: {sorted(names, key=len)[-1]}"
+    )
+    run_id = run_history.generate_run_id()
+    assert len(run_id) == agent_rpc._RUN_ID_LENGTH, (
+        f"the run id {run_id} is not {agent_rpc._RUN_ID_LENGTH} characters"
+    )
+
+
 @pytest.mark.anyio
 async def test_events_since_keeps_the_buffered_event_whole() -> None:
     """A reply that has to cut an event leaves it whole in the buffer and in the event the other

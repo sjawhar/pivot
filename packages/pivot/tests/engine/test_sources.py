@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -9,7 +10,7 @@ import anyio
 import pytest
 import watchfiles
 
-from pivot.engine import sources, types
+from pivot.engine import engine, sources, types
 from pivot.types import OnError
 
 if TYPE_CHECKING:
@@ -58,7 +59,9 @@ def test_async_oneshot_source_conforms_to_protocol() -> None:
     assert _source is source
 
 
-async def _helper_emitted(source: sources.OneShotSource) -> types.InputEvent:
+async def _helper_emitted(
+    source: sources.OneShotSource | sources.DeferredRequestSource,
+) -> types.InputEvent:
     """The one event ``source`` sends."""
     send, receive = anyio.create_memory_object_stream[types.InputEvent](1)
     with send, receive:
@@ -68,8 +71,8 @@ async def _helper_emitted(source: sources.OneShotSource) -> types.InputEvent:
 
 async def test_one_shot_source_request_carries_no_id_and_no_reply() -> None:
     """A one-shot run (``pivot run``, a watch session's startup run) carries no run id and no
-    reply stream, whether built from its options or copied from a request: the engine makes its
-    id when it starts the run."""
+    reply stream, whether built from its options or, when its source runs, from the session's
+    run options (``Engine.session_request``): the engine makes its id when it starts the run."""
     request = types.RunRequested(
         type="run_requested",
         stages=["train"],
@@ -87,16 +90,22 @@ async def test_one_shot_source_request_carries_no_id_and_no_reply() -> None:
         run_id=None,
         reply=None,
     )
+    session = engine.Engine()
 
-    copied = await _helper_emitted(sources.OneShotSource.from_request(request))
+    deferred = await _helper_emitted(
+        sources.DeferredRequestSource(
+            functools.partial(session.session_request, ["train"], force=False, reason="cli")
+        )
+    )
     built = await _helper_emitted(
         sources.OneShotSource(stages=["train"], force=False, reason="cli")
     )
 
     assert [
-        {key: event.get(key, "absent") for key in ("run_id", "reply")} for event in (copied, built)
+        {key: event.get(key, "absent") for key in ("run_id", "reply")}
+        for event in (deferred, built)
     ] == [{"run_id": None, "reply": None}] * 2, "neither request carries a run id or a reply"
-    assert copied == request, "from_request sends the request as it is"
+    assert deferred == request, "the source sends the session's request, built when it runs"
     assert built == request, "the source sends its options with no run id and no reply"
 
 

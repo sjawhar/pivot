@@ -10,13 +10,14 @@ from pivot.engine.types import CodeOrConfigChanged, DataArtifactChanged, RunRequ
 from pivot.types import OnError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from anyio.streams.memory import MemoryObjectSendStream
 
     from pivot.engine.types import InputEvent
 
-__all__ = ["FilesystemSource", "OneShotSource"]
+__all__ = ["DeferredRequestSource", "FilesystemSource", "OneShotSource"]
 
 _logger = logging.getLogger(__name__)
 
@@ -119,29 +120,29 @@ class OneShotSource:
             reply=None,
         )
 
-    @classmethod
-    def from_request(cls, request: RunRequested) -> OneShotSource:
-        """A source that emits ``request``'s run, such as a watch session's startup run built with
-        the session's run options (``Engine.session_request``), with no run id and no reply
-        stream: the engine makes the run's id when it starts it."""
-        return cls(
-            stages=request["stages"],
-            force=request["force"],
-            reason=request["reason"],
-            single_stage=request["single_stage"],
-            parallel=request["parallel"],
-            max_workers=request["max_workers"],
-            resource_capacity=request["resource_capacity"],
-            no_commit=request["no_commit"],
-            on_error=request["on_error"],
-            cache_dir=request["cache_dir"],
-            allow_uncached_incremental=request["allow_uncached_incremental"],
-            checkout_missing=request["checkout_missing"],
-        )
-
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
         """Emit single event then exit."""
         await send.send(self._event)
+
+
+class DeferredRequestSource:
+    """Async source that emits one RunRequested event, built when the source runs, then exits.
+
+    Used for a watch session's startup run, built with the session's run options
+    (``Engine.session_request``): the engine starts this source after its startup fingerprint
+    snapshot, so the run takes each option a client changed during the snapshot
+    (``Engine.set_on_error``).
+    """
+
+    _make_request: Callable[[], RunRequested]
+
+    def __init__(self, make_request: Callable[[], RunRequested]) -> None:
+        """``make_request`` returns the request to emit; the source calls it once, in ``run``."""
+        self._make_request = make_request
+
+    async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
+        """Build the request, emit it, then exit."""
+        await send.send(self._make_request())
 
 
 class FilesystemSource:
