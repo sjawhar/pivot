@@ -2036,6 +2036,19 @@ def _helper_through_an_instance_whose_dict_property_raises(step: Callable[..., o
     return proxy
 
 
+def _helper_through_an_instance_whose_later_base_keeps_its_dict_descriptor(
+    step: Callable[..., object],
+) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose
+    ``__dict__`` property raises (``_helper_fail_to_load``), with a slot-only first base and a
+    second base that keeps the C descriptor of its real ``__dict__``, which holds ``step``."""
+    with_dict = type("A", (), {})
+    without_dict = type("B", (), {"__slots__": ()})
+    holder = type("C", (without_dict, with_dict), {"__dict__": property(_helper_fail_to_load)})()
+    object.__setattr__(holder, "step", step)
+    return holder
+
+
 def _helper_through_an_instance_whose_metaclass_mro_read_raises(
     step: Callable[..., object],
 ) -> object:
@@ -2069,7 +2082,7 @@ class _StaticmethodWhoseAttributeReadsRaise(staticmethod):  # pyright: ignore[re
     """A ``staticmethod`` whose every attribute read raises (``_helper_fail_to_load``)."""
 
     @override
-    def __getattribute__(self, name: str) -> Any:
+    def __getattribute__(self, name: str) -> NoReturn:
         _helper_fail_to_load(self)
 
 
@@ -2086,7 +2099,7 @@ class _ClassmethodWhoseAttributeReadsRaise(classmethod):  # pyright: ignore[repo
     """A ``classmethod`` whose every attribute read raises (``_helper_fail_to_load``)."""
 
     @override
-    def __getattribute__(self, name: str) -> Any:
+    def __getattribute__(self, name: str) -> NoReturn:
         _helper_fail_to_load(self)
 
 
@@ -2103,7 +2116,7 @@ class _PropertyWhoseAttributeReadsRaise(property):
     """A ``property`` whose every attribute read raises (``_helper_fail_to_load``)."""
 
     @override
-    def __getattribute__(self, name: str) -> Any:
+    def __getattribute__(self, name: str) -> NoReturn:
         _helper_fail_to_load(self)
 
 
@@ -2118,7 +2131,7 @@ class _PartialWhoseAttributeReadsRaise(functools.partial[object]):
     """A ``functools.partial`` whose every attribute read raises (``_helper_fail_to_load``)."""
 
     @override
-    def __getattribute__(self, name: str) -> Any:
+    def __getattribute__(self, name: str) -> NoReturn:
         _helper_fail_to_load(self)
 
 
@@ -2189,6 +2202,10 @@ def _helper_beside_a_lazy_module_that_fails_to_load(step: Callable[..., object])
             id="instance-whose-dict-property-raises",
         ),
         pytest.param(
+            _helper_through_an_instance_whose_later_base_keeps_its_dict_descriptor,
+            id="instance-whose-later-base-keeps-its-dict-descriptor",
+        ),
+        pytest.param(
             _helper_beside_an_instance_whose_classes_keep_no_dict_descriptor,
             id="beside-an-instance-whose-classes-keep-no-dict-descriptor",
         ),
@@ -2231,16 +2248,10 @@ def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_an
     ``__wrapped__``, a module copy, an item of a list, a tuple, a set, a frozenset or a dict (a
     value or a key), a ``functools.partial`` (its function, an argument or a keyword) or an
     instance of a class sent by value (its ``__dict__``, a slot or its class), a function of that
-    version that a pool's child sends back loads into that copy's globals. It does so too where a
-    list holds the copy beside an object whose ``__class__`` read raises, beside a lazy module
-    whose load raises or beside an instance of a class sent by value whose ``__dict__`` property
-    raises and whose classes keep no C descriptor of its ``__dict__``; where a
-    ``functools.partial``, or a static method, a class method or a property of a class sent by
-    value, whose attribute reads raise holds it; where the ``__dict__`` of an instance of a class
-    sent by value, a ``dict`` whose ``values`` raises, holds it; and where the real ``__dict__``
-    of an instance of a class sent by value holds it while that class's ``__dict__`` property or
-    its metaclass's ``__mro__`` property raises, as reads of a lazy proxy whose target fails to
-    load raise."""
+    version that a pool's child sends back loads into that copy's globals. It does so too for the
+    objects here whose reads raise, as a lazy proxy's do when its target fails to load
+    (``_helper_fail_to_load``): the search avoids those reads by using object types, C descriptors
+    and built-in operations, or leaving an object's state unread."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(reached)

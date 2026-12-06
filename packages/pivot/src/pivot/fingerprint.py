@@ -5856,9 +5856,9 @@ def _read_layout(cls: type[Any]) -> _Layout:
         size += _POINTER_SIZE
     known = solid is object or id(solid) in _SOLID_READERS or _on_mro(solid, BaseException)
     descriptor = instance_descriptors(cls).dict_descriptor
-    # An instance dict no C descriptor reads (that of a class that gives its instances their
-    # `__dict__` and defines `__dict__` itself, a subclass of `asyncio.Future`) is state no form
-    # can show without running that class's code.
+    # An instance dict no C descriptor reads (that of a class that defines `__dict__` itself and
+    # has no base whose instances have a `__dict__`, or a subclass of `asyncio.Future`) is state
+    # no form can show without running that class's code.
     shown = descriptor is not None or _class_dictoffset(cls) == 0
     return _Layout(
         known and shown and size == _class_basicsize(cls), solid, tuple(slots), descriptor
@@ -5874,13 +5874,13 @@ class InstanceDescriptors(typing.NamedTuple):
 
 def instance_descriptors(cls: type[Any]) -> InstanceDescriptors:
     """The C descriptors that read an instance of `cls` without running code of it or its
-    classes: the one that the class on its real MRO that gave its instances a `__dict__` keeps for
-    it (a getset, or a member, as `types.SimpleNamespace` keeps), which reads that `__dict__` also
-    where a class before it shadows it with a `__dict__` property, or None where no class keeps
-    one; and the member descriptor of each slot its classes declare. Each is taken only from the
-    class it belongs to (`__objclass__`): one copied into another class's namespace raises
-    `TypeError` for that class's instances. The MRO and the namespaces are read through `type`'s
-    own descriptors (`_class_mro`, `_class_namespace`), so no metaclass code runs."""
+    classes: the `__dict__` getset or member descriptor kept by the first class on its real MRO
+    whose namespace holds one (a member for `types.SimpleNamespace`), which reads that `__dict__`
+    also where a class before it shadows it with a `__dict__` property, or None where no class
+    keeps one; and the member descriptor of each slot its classes declare. Each is taken only
+    from the class it belongs to (`__objclass__`): one copied into another class's namespace
+    raises `TypeError` for that class's instances. The MRO and the namespaces are read through
+    `type`'s own descriptors (`_class_mro`, `_class_namespace`), so no metaclass code runs."""
     dict_descriptor: types.GetSetDescriptorType | types.MemberDescriptorType | None = None
     slot_descriptors = list[types.MemberDescriptorType]()
     for klass in _class_mro(cls):
