@@ -14,9 +14,9 @@ The Ctrl+C ending a test compares with is measured in the same test: the same co
 and its exit status. The ending of a ``--tui`` command is what it prints after the stub app's
 ``run()`` ended; its stdout must equal the other's, and its stderr must end with the other's,
 since a warning that the event poller logs while the command stops may come first. Neither
-ending holds the warnings loky's resource tracker prints at its exit (``_TRACKER_WARNING``):
-the tracker is a process of its own that shares the command's stderr, and it can print them
-after the command's last line.
+ending holds the warnings loky's resource tracker prints about the resources in its registry
+(``_TRACKER_WARNING``): the tracker is a process of its own that shares the command's stderr, and
+it can print them after the command's last line.
 """
 
 from __future__ import annotations
@@ -72,11 +72,12 @@ _OUTLAST_S = 7.0  # longer than 5 s: the command waits for its engine with no ti
 _SETTLE_S = 2.0  # lets a command whose TUI exited reach its wait; shorter than 5 s
 _APART_S = 0.5  # between two SIGINTs, inside the stop's cleanup
 
-# The two warnings loky's resource tracker prints at its exit for the resources left in its
-# registry (`_unlink_resources` in loky's resource_tracker.py), as Python's warnings module writes
-# them: `<path>/loky/backend/resource_tracker.py:<line>: UserWarning: resource_tracker: <message>`,
+# The warnings loky's resource tracker prints about the resources in its registry, as Python's
+# warnings module writes them:
+# `<path>/loky/backend/resource_tracker.py:<line>: UserWarning: resource_tracker: <message>`,
 # then the source line, indented by two spaces. The messages are "There appear to be <n> leaked
-# <type> objects to clean up at shutdown" and "<name>: <the error its unlink raised>".
+# <type> objects to clean up at shutdown" (at its exit) and "<name>: <the error its unlink
+# raised>" (whenever an unlink fails: at its exit, or when a resource's last user releases it).
 _TRACKER_WARNING = re.compile(
     r"^.*/loky/backend/resource_tracker\.py:\d+: UserWarning: resource_tracker: "
     + r"(?:There appear to be \d+ leaked \w+ objects to clean up at shutdown|\S+: \w+\(.*\))\n"
@@ -189,8 +190,7 @@ class _Finished:
 
     def after(self, stdout_offset: int, stderr_offset: int) -> _Ending:
         """What the command printed after it had written ``stdout_offset`` bytes on stdout and
-        ``stderr_offset`` bytes on stderr, without the exit warnings of loky's resource
-        tracker."""
+        ``stderr_offset`` bytes on stderr, without the warnings of loky's resource tracker."""
         return _Ending(
             stdout=self.stdout[stdout_offset:].decode(errors="replace"),
             stderr=_TRACKER_WARNING.sub("", self.stderr[stderr_offset:].decode(errors="replace")),
