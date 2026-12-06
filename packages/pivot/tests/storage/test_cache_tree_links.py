@@ -251,7 +251,7 @@ def _helper_mode(path: pathlib.Path) -> int:
     return stat.S_IMODE(os.lstat(path).st_mode)
 
 
-# --- Table M: placing one member ----------------------------------------------------------
+# --- Placing one member -------------------------------------------------------------------
 
 
 def test_row01_a_member_is_a_hard_link_of_its_object(tmp_path: pathlib.Path) -> None:
@@ -452,10 +452,10 @@ def test_row09_an_object_removed_before_it_is_read_is_copied_from_the_output(
 def test_row09_an_object_removed_before_it_is_copied_is_copied_from_the_output(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An executable member whose object is stored 0o444 (row 3), so the member is copied from
-    the object, and the object removed between its lstat and that copy (a collection), so the
-    copy raises ``FileNotFoundError``: the member is a private copy of the output's file, and
-    the commit completes."""
+    """An executable member whose object is stored 0o444, as ``pivot pull`` stores it, so the
+    member is copied from the object, and the object removed between its lstat and that copy (a
+    collection), so the copy raises ``FileNotFoundError``: the member is a private copy of the
+    output's file, and the commit completes."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     out = _helper_output(tmp_path)
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
@@ -725,7 +725,7 @@ def test_an_object_that_is_a_directory_fails_the_publish(tmp_path: pathlib.Path)
     assert _helper_states(objects.values()) == before
 
 
-# --- Table T: publishing a tree -------------------------------------------------------------
+# --- Publishing a tree ----------------------------------------------------------------------
 
 
 def test_row11_hardlink_first_publishes_no_tree(tmp_path: pathlib.Path) -> None:
@@ -997,7 +997,7 @@ def test_a_file_or_a_link_at_the_output_path_is_replaced_by_the_existing_tree(
     assert stat.S_ISFIFO(os.lstat(pipe).st_mode), "the FIFO elsewhere stays"
 
 
-# --- Table N: the modes of a tree's directories ---------------------------------------------
+# --- The modes of a tree's directories ------------------------------------------------------
 
 
 def test_tree_directories_below_the_root_take_the_outputs_modes(tmp_path: pathlib.Path) -> None:
@@ -1164,7 +1164,7 @@ def test_tree_directories_below_an_output_path_that_became_a_file_keep_the_mkdir
     assert _helper_inode(tree / "a" / "b" / "f.txt") == _helper_inode(objects["a/b/f.txt"])
 
 
-# --- Table R: checking and repairing a tree ---------------------------------------------------
+# --- Checking and repairing a tree ------------------------------------------------------------
 
 
 def test_row15_a_marked_copied_tree_is_restored_whole_and_kept_by_a_commit(
@@ -1308,11 +1308,11 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     """An unmarked tree missing ``sub/f.txt``, whose object's bytes then changed outside Pivot:
     the commit's repair places the changed object, the tree's hash check fails, and the commit
     raises ``exceptions.CacheRestoreError`` saying to remove the tree, which stays unmarked,
-    and leaves the output as the stage wrote it. The two commands the message gives, those of
-    "Deleting a project" in ``docs/concepts/caching.md`` given the tree, each exit 0 and remove
-    the tree, and the object keeps its bytes and its mode. The next commit then publishes the
-    tree with ``sub/f.txt`` a private copy of the output's file, and the object still keeps its
-    bytes and its mode."""
+    and leaves the output as the stage wrote it. The three commands the message gives, those of
+    "Deleting a project" in ``docs/concepts/caching.md`` given the tree, then an ``rm -f`` of the
+    tree's marker, each exit 0 and remove the tree, and the object keeps its bytes and its mode.
+    The next commit then publishes the tree with ``sub/f.txt`` a private copy of the output's
+    file, and the object still keeps its bytes and its mode."""
     cache_dir, state_dir = _helper_cache(tmp_path)
     first = _helper_output(tmp_path, "first")
     hashed = cache.hash_directory(first, cache_dir=cache_dir)
@@ -1334,8 +1334,9 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     assert str(tree) in message
     assert not cache._tree_layout_marker(tree).exists()
     assert _helper_written(second) == written, "a refusal leaves the output as the stage wrote it"
-    commands = re.findall(r"`([^`]+)`", message)[:2]
-    assert commands == _helper_delete_commands(tree)
+    commands = re.findall(r"`([^`]+)`", message)[:3]
+    marker = shlex.quote(str(cache._tree_layout_marker(tree)))
+    assert commands == [*_helper_delete_commands(tree), f"rm -f {marker}"]
 
     for command in commands:
         proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
@@ -1349,6 +1350,52 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     assert second.resolve() == tree.resolve()
     _helper_assert_copy(tree / "sub" / "f.txt", changed, executable=False, content=_DATA)
     assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
+
+
+def test_the_commands_a_refused_commit_gives_remove_a_marker_for_another_listing(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A marked tree whose marker then holds the bytes of another listing, as a listing whose
+    hash is the same leaves it: the commit raises ``exceptions.CacheRestoreError``, and the
+    commands its message gives each exit 0 and remove the tree and its marker. The next commit
+    then publishes the tree and marks it with its own listing's bytes, and the other listing
+    does not trust it."""
+    cache_dir, state_dir = _helper_cache(tmp_path)
+    first = _helper_output(tmp_path, "first")
+    hashed = cache.hash_directory(first, cache_dir=cache_dir)
+    _helper_commit(first, hashed, cache_dir, state_dir)
+    tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
+    marker = cache._tree_layout_marker(tree)
+    other = listing.DirListing(
+        files=[
+            types.DirManifestEntry(
+                relpath="other.txt", hash="0123456789abcdef", size=6, isexec=False
+            )
+        ],
+        empty_dirs=[],
+    )
+    other_bytes = listing.encode(other)
+    assert other_bytes != hashed["data"]
+    cache._mark_tree(tree, other_bytes)
+    assert marker.read_bytes() == other_bytes
+    second = _helper_output(tmp_path, "second")
+    second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
+
+    with pytest.raises(exceptions.CacheRestoreError) as refused:
+        _helper_commit(second, second_hashed, cache_dir, state_dir)
+
+    for command in re.findall(r"`([^`]+)`", str(refused.value))[:3]:
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, (command, proc.stderr)
+
+    assert not os.path.lexists(tree)
+    assert not os.path.lexists(marker)
+
+    _helper_commit(second, second_hashed, cache_dir, state_dir)
+
+    assert second.resolve() == tree.resolve()
+    assert cache._tree_marker_matches(tree, listing.encode(second_hashed["listing"]))
+    assert not cache._ensure_tree_complete(tree, other, cache_dir, repair=False)
 
 
 def test_a_copied_member_with_the_wrong_mode_and_no_object_becomes_a_private_copy(
@@ -1523,7 +1570,7 @@ def test_row24_a_marked_tree_shows_an_object_whose_bytes_changed_after_the_publi
     assert cache._tree_layout_marker(tree).exists()
 
 
-# --- Table D: deleting a project --------------------------------------------------------------
+# --- Deleting a project -----------------------------------------------------------------------
 
 
 def _helper_project(project: pathlib.Path) -> pathlib.Path:

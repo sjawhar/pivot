@@ -2270,9 +2270,9 @@ def _refuse_unstored_special_files(path: pathlib.Path) -> None:
     whole-directory SYMLINK tree, would lose it. Raise ``exceptions.NotAFileError`` naming the
     first one met (``regular_file.require_regular_file``).
 
-    A symbolic link at ``path`` is followed, as ``shutil.copytree`` followed it when it built a
-    tree; below it each directory is walked and no symbolic link is followed: removing the
-    output removes a link, never what it leads to. Every OSError the walk meets is raised,
+    A symbolic link at ``path`` is followed, since the output is listed and published through
+    it; below it each directory is walked and no symbolic link is followed: removing the output
+    removes a link, never what it leads to. Every OSError the walk meets is raised,
     ``FileNotFoundError`` for a missing ``path`` included, so it never passes over what it
     cannot read.
     """
@@ -2305,9 +2305,8 @@ def _publish_tree(
     (``_refuse_unstored_special_files``): a FIFO, a socket or a device in it fails the publish.
 
     Each directory below the root takes the permission bits of the output's directory at its
-    relpath, as ``shutil.copytree`` gave them, once every member is in place. Where the output
-    no longer has a directory there (it changed after its hash), the tree's keeps the mode
-    ``mkdir`` gives it. The root is 0o555.
+    relpath once every member is in place. Where the output no longer has a directory there (it
+    changed after its hash), the tree's keeps the mode ``mkdir`` gives it. The root is 0o555.
 
     A restore symlinks to a tree as soon as its name exists, so the tree is built under a
     temporary name beside it and renamed into place complete. rename() will not replace a
@@ -2341,7 +2340,9 @@ def _publish_tree(
                     source=path / relpath,
                     expected_hash=entry["hash"],
                 )
-            # Deepest first, as copytree set each directory's mode once its contents were in
+            # A directory given a mode without the owner's search or write bit stops every
+            # placement and chmod below it, so each directory's mode is set after everything
+            # under it: deepest first.
             for relpath in reversed(directories):
                 try:
                     found = os.lstat(path / relpath)
@@ -2404,15 +2405,20 @@ def _store_directory(
             # repair-capable call that may write and mark the canonical listing.
             if not _ensure_tree_complete(cache_dir_path, members, cache_dir, repair=True):
                 quoted = shlex.quote(str(cache_dir_path))
+                quoted_marker = shlex.quote(str(_tree_layout_marker(cache_dir_path)))
                 raise exceptions.CacheRestoreError(
                     f"Cache tree {cache_dir_path} differs from what its listing records, or "
                     + "cannot be read, and cannot be repaired (a file's cache object is missing, "
                     + "holds other bytes than its key (changed outside Pivot), or another user "
-                    + "owns it); remove the tree, or have its owner remove it, to let this commit "
-                    + f"publish it again: run `find {quoted} -type d -exec "
-                    + f"chmod u+w {{}} +`, then `rm -rf {quoted}`. Its root is read-only, so "
-                    + "`rm -rf` alone fails, and `find` gives write to its directories alone: "
-                    + "its files may be hard links of cache objects, which a chmod would change"
+                    + "owns it), or it is marked for another listing whose hash is the same; "
+                    + "remove the tree and its marker, or have their owner remove them, to let "
+                    + f"this commit publish the tree again: run `find {quoted} -type d -exec "
+                    + f"chmod u+w {{}} +`, then `rm -rf {quoted}`, then `rm -f {quoted_marker}`. "
+                    + "Its root is read-only, so `rm -rf` alone fails, and `find` gives write to "
+                    + "its directories alone: its files may be hard links of cache objects, which "
+                    + "a chmod would change. The marker is a file beside the tree, which `rm -rf` "
+                    + "of the tree leaves: kept, it names the listing the next tree at this path "
+                    + "is trusted for"
                 )
 
             # Before the output is removed: a refusal leaves it as the stage wrote it. The output

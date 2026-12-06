@@ -224,8 +224,9 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
   publish, the member itself in the executable-bit repair. A publish passes the member's listed hash
   (`expected_hash`), and an object whose bytes differ from it (changed outside Pivot) is not used:
   the member is a copy of the output's file. A repair does not check, so a repair over such an
-  object fails its tree's hash check, and the commit says to remove the tree. Any other link
-  error is raised, `EACCES` included, and so is anything but a regular file at the object's path
+  object fails its tree's hash check, and the commit says to remove the tree and its
+  `.content-checked` marker, which removing the tree leaves. Any other link error is raised,
+  `EACCES` included, and so is anything but a regular file at the object's path
   (`CacheError`). It never changes the object, nor the mode of a name it linked: that name is the
   object.
 - `cache._publish_tree` (from `_store_directory` and `publish_hashed_output`) builds a tree under

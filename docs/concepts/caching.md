@@ -55,9 +55,11 @@ the canonical listing bytes after Pivot verifies the tree. Pivot uses a tree wit
 when the listing bytes match that marker. It checks an unmarked tree by content first, and it does
 not use a tree marked for other listing bytes. A restore can mark a matching tree, but it never
 repairs a tree. Only a commit can repair a tree from its file objects. A commit whose repair of
-an existing tree meets an object whose bytes no longer match its key fails and says to remove the
-tree with `find <tree> -type d -exec chmod u+w {} +`, then `rm -rf <tree>` (the commands of
-[Deleting a project](#deleting-a-project), given the tree); the next commit then publishes the
+an existing tree meets an object whose bytes no longer match its key, or that finds the tree
+marked for other listing bytes, fails and says to remove the tree with
+`find <tree> -type d -exec chmod u+w {} +`, then `rm -rf <tree>` (the commands of
+[Deleting a project](#deleting-a-project), given the tree), then its marker with
+`rm -f <tree>.content-checked`, which `rm -rf <tree>` leaves; the next commit then publishes the
 tree afresh. Pivot keeps lock files and removes stale `.pivot_tmp_*` entries at most once each
 hour per prefix directory. Do not delete these files while Pivot runs. A tree that Pivot 0.5.11
 or older marked `<hash>.verified` is checked by content again. A user who cannot write the cache
