@@ -52,6 +52,15 @@ _CREDENTIALED_CLAUSE = (
     + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
 )
 
+# A gs:// remote whose bucket part holds user-info, which the bucket rule refuses, and its clause
+_CREDENTIALED_GS_REMOTE = b"remotes:\n  origin: 'gs://user:secret@Bad_B/x'\n"
+_CREDENTIALED_GS_CLAUSE = (
+    "Invalid config remotes.origin in {file}: 'gs://***@Bad_B/x'; "
+    + "Remote 'origin': Invalid remote URL: 'gs://***@Bad_B/x'. Bucket name '***@Bad_B' may "
+    + "contain only lowercase letters, digits, '.', '-' and '_', starting and ending with a "
+    + "letter or digit. Expected format: s3://bucket/prefix or gs://bucket/prefix"
+)
+
 _NO_REMOTES = "No remotes configured.\nUse 'pivot config set remotes.<name> <url>' to add one.\n"
 
 # Text no failing command prints: the CLI's words for an exception it does not handle, and
@@ -379,18 +388,23 @@ def test_a_refused_value_is_named_by_its_key_value_and_rule(
 @pytest.mark.parametrize(
     "args", [pytest.param(("status",), id="status"), pytest.param(("doctor",), id="doctor")]
 )
+@pytest.mark.parametrize(
+    ("project_config", "clause"),
+    [
+        pytest.param(_CREDENTIALED_REMOTE, _CREDENTIALED_CLAUSE, id="url"),
+        pytest.param(_CREDENTIALED_GS_REMOTE, _CREDENTIALED_GS_CLAUSE, id="gs-bucket-part"),
+    ],
+)
 def test_a_refused_remote_url_is_named_without_its_credentials(
-    tmp_path: pathlib.Path, args: tuple[str, ...]
+    tmp_path: pathlib.Path, args: tuple[str, ...], project_config: bytes, clause: str
 ) -> None:
-    """A refused remote URL is named with its credentials hidden, and the hidden password
-    appears in no output."""
-    root, home = _helper_project(tmp_path, _CREDENTIALED_REMOTE)
+    """A refused remote URL is named with its credentials hidden, also where the rule names the
+    gs:// bucket part that holds them, and the hidden password appears in no output."""
+    root, home = _helper_project(tmp_path, project_config)
 
     proc = helpers.run_pivot(root, home, *args)
 
-    _helper_fails_with(
-        proc, "Error: " + _CREDENTIALED_CLAUSE.format(file=_helper_project_file(root))
-    )
+    _helper_fails_with(proc, "Error: " + clause.format(file=_helper_project_file(root)))
     assert "secret" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
 
 

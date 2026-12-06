@@ -43,6 +43,10 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
 
     A gs:// bucket must follow Cloud Storage's naming rules. An s3:// URL is accepted on the
     grammar alone, leaving the bucket to botocore.
+
+    The URL in a refusal's message is hidden by ``display.redact_url_credentials`` wherever the
+    message is printed; the bucket it names is not a URL, so its user-info (``user:secret@``,
+    which the bucket rule refuses) is hidden here, in the same ``***@`` form.
     """
     match = _REMOTE_URL_PATTERN.match(url)
     if not match:
@@ -52,8 +56,10 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     scheme = RemoteScheme(match.group(1))
     bucket = match.group(2)
     if scheme is RemoteScheme.GS and not _GCS_BUCKET_PATTERN.fullmatch(bucket):
+        _, at, host = bucket.rpartition("@")
+        shown = f"***@{host}" if at else bucket
         raise exceptions.InvalidRemoteURLError(
-            f"Invalid remote URL: {url!r}. Bucket name {bucket!r} may contain only "
+            f"Invalid remote URL: {url!r}. Bucket name {shown!r} may contain only "
             + f"{_GCS_BUCKET_RULE}. Expected format: {REMOTE_URL_FORMATS}"
         )
     prefix = (match.group(3) or "").lstrip("/")
