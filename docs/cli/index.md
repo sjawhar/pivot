@@ -45,8 +45,9 @@ All commands support:
   `https://user:token@host/repo.git` prints as `https://***@host/repo.git`. So does a URL in a
   stage's reason or an error text in `--json` and `--jsonl` output, in the reason `pivot list`
   and `pivot params` give a mapped stage not yet expanded, in the
-  [agent RPC](../architecture/agent-server.md) (`events_since` events, an `explain` result's
-  `reason`, and error replies), and in `pivot history` and `pivot show`, whenever the run was
+  [agent RPC](../architecture/agent-server.md) (`events_since` events, whole or shortened, an
+  `explain` result's `reason`, and error replies), and in `pivot history` and `pivot show`,
+  whenever the run was
   recorded. The stored URL is unchanged, a stored run keeps its reason as it was written, and a
   URL without credentials prints byte for byte, unless an `@` follows its host before the next
   ASCII space, `/`, `?` or `#` (as in `https://example.com,bob@example.com`, or a host that ends

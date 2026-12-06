@@ -14,6 +14,16 @@ When running in watch mode with the TUI, Pivot starts an Agent Server that expos
 
 **Security:** Socket permissions `0o600` (owner-only read/write)
 
+**Connections:** A client can keep a connection open for as long as it needs it. The server never closes a connection because its client is silent. It closes a connection only in these three cases:
+
+1. The client closes its end. A client process that dies closes its end too, because the kernel closes its socket.
+2. A message breaks the framing: 1 MiB (1,048,576 bytes) arrives with no newline. The server sends error `-32600` "Request too large" with `"id": null`, then closes the connection.
+3. The server stops.
+
+The server reads the lines of one connection one at a time, and it answers each line before it reads the next one. It serves all connections at the same time.
+
+**One server for each socket:** Each command that serves the socket first connects to it, for at most 1 s. When a server answers, or when the connect does not finish in 1 s, the command exits 1 before it starts a worker or the TUI. Its message names the socket path, relative to the project root when the path is inside the project: `A server already listens on .pivot/agent.sock. Stop it, or remove .pivot/agent.sock if no server runs.` The first server keeps its socket and its clients. When no server listens on the socket file (a stale socket, for example after a SIGKILL), the new server removes the file and starts. It also removes a regular file, a FIFO or a symbolic link at the path. A directory at the path, or a socket that refuses the connect for lack of access, also makes the command exit 1.
+
 Example request:
 
 ```json
@@ -43,27 +53,43 @@ Example response:
 
 | Method | Type | Params | Description |
 |--------|------|--------|-------------|
-| `run` | Command | `stages?`, `force?` | Queue execution request |
-| `cancel` | Command | - | Request cancellation of current execution |
-| `set_on_error` | Command | `mode` | Set the error handling of later `run` calls (`"fail"` or `"keep_going"`) |
-| `status` | Query | - | Get current execution state |
+| `run` | Command | `stages?`, `force?`, `return_run_id?` | Queue a run. The reply is `"accepted"`, or the run's id with `return_run_id: true` |
+| `cancel` | Command | - | Stop the run in progress from starting new stages. The reply is `"accepted"` |
+| `set_on_error` | Command | `mode` | Set the session's error mode (`"fail"` or `"keep_going"`) for each run that starts after the reply |
+| `status` | Query | - | Get the engine's state and the running and pending stages of the run in progress |
 | `stages` | Query | - | List the registered stages and the mapped stages' templates |
 | `stage_info` | Query | `stage` | Get detailed info for a specific stage |
 | `explain` | Query | `stage` | Get explanation of why a stage will run |
-| `events_since` | Query | `version` | Poll for events since a version cursor |
+| `events_since` | Query | `version?` | Poll for the events after a version cursor, at most 1 MiB in each reply |
 | `commit` | Query | - | Commit pending output changes |
 | `diff_output` | Query | `path`, `old_hash?`, `new_hash?`, `max_rows?` | Get diff of an output file, read in the format its path's extension names (CSV, JSON or JSONL) |
 
 ### run
 
-Queue stages for execution. The run takes the options of the session that serves the socket, as its command line gives them (`--no-commit`, `--keep-going` or `--fail-fast`, `--resources`), with the error handling `set_on_error` chose, if it was called. A run that arrives while another runs cancels it, and both replay: merged into one run when their options are the same, else one after the other (see [Watch mode](watch.md)).
+Queue stages for execution. The run takes the options of the session that serves the socket, as its command line gives them (`--no-commit`, `--keep-going` or `--fail-fast`, `--resources`), with the error mode that [set_on_error](#set_on_error) set, if it was called. A run that arrives while another runs cancels it, and both replay: merged into one run when their options are the same, else one after the other (see [Watch mode](watch.md)).
 
 **Parameters:**
 
 - `stages` (optional): List of stage names to run. If omitted, runs all stages.
 - `force` (optional): If true, ignore cache and force re-execution.
+- `return_run_id` (optional, default `false`): If true, the reply gives the id of the run in place of `"accepted"`.
 
-**Returns:** `"accepted"` once the request is queued. The engine's events report the run (`events_since`).
+**Returns:** without `return_run_id`, or with `false`: `"accepted"`. The server sends this reply before the engine reads the request. The engine's events report the run (`events_since`).
+
+With `return_run_id: true`: `{"run_id": "<id>"}`. The server sends this reply when the engine takes the request. The id names the run that the request starts, or the queued run that it joins:
+
+- When no run is in progress, the request starts a run, and the reply names that run.
+- When a run is in progress, the engine queues a restart for the request and cancels the run, unless the run is already cancelling. The reply names the restart.
+- When a queued restart with the same options waits, the request joins it, and the reply names that restart.
+
+Every event of that run carries the id in its `run_id` field. [Waiting on a run](#waiting-on-a-run) tells how a client finds the end of the run. While the server waits for the engine, it reads no other line of that connection. A notification (no `id` member) with `return_run_id: true` gets no reply, and the server does not wait for the engine.
+
+A run id starts with the UTC time at which the engine made it (`YYYYMMDD_HHMMSS_` and 8 hexadecimal digits). The engine makes the id of a queued request with `return_run_id: true` when it queues the request. So a run id can carry the time of its request, not the time at which its run started.
+
+**Errors:**
+
+- `-32602` "Invalid params: return_run_id must be boolean": `return_run_id` is not a boolean (for example `"yes"`, `1` or `null`). The request does not reach the engine.
+- `-32003` "Pipeline invalid - waiting for fix: <error>": the pipeline is invalid when the server checks it. With `return_run_id: true`, the request also gets this error when the pipeline becomes invalid before the engine reads the request.
 
 **Example:**
 
@@ -73,23 +99,27 @@ Queue stages for execution. The run takes the options of the session that serves
 
 // Response
 {"jsonrpc": "2.0", "result": "accepted", "id": 1}
+
+// Request
+{"jsonrpc": "2.0", "method": "run", "params": {"stages": ["train"], "return_run_id": true}, "id": 2}
+
+// Response
+{"jsonrpc": "2.0", "result": {"run_id": "20261206_101500_1a2b3c4d"}, "id": 2}
 ```
 
 ### status
 
-Get the current state of the pipeline or a specific run.
+Get the engine's state and the stages of the run in progress.
 
-**Parameters:**
-
-- `run_id` (optional): Specific run to query. If omitted, returns current state.
+**Parameters:** None
 
 **Returns:**
 
-- `state`: Current state (`idle`, `watching`, `running`, `completed`, `failed`)
-- `run_id`: Current or specified run ID (when applicable)
-- `stages_completed`: List of completed stage names
-- `stages_pending`: List of pending stage names
-- `ran`, `skipped`, `failed`: Counts of stage outcomes
+- `state`: `"active"` while a run is in progress, else `"idle"`
+- `running`: the stages of the run in progress that prepare, wait on an artifact lock, or run
+- `pending`: the stages of the run in progress that wait to start: pending, blocked or ready
+
+Each list keeps the order of the run's schedule. Neither list holds a stage that has its result in this run (it ran, was cached, failed, was blocked or was cancelled), or a template of `pipeline.map`. An instance that a template added is in the list of its state. While no run is in progress, both lists are empty. They are also empty from the start of a run until the run has built its schedule.
 
 **Example:**
 
@@ -101,13 +131,9 @@ Get the current state of the pipeline or a specific run.
 {
   "jsonrpc": "2.0",
   "result": {
-    "state": "running",
-    "run_id": "abc123def456",
-    "stages_completed": ["preprocess"],
-    "stages_pending": ["train", "evaluate"],
-    "ran": 1,
-    "skipped": 0,
-    "failed": 0
+    "state": "active",
+    "running": ["train"],
+    "pending": ["evaluate"]
   },
   "id": 2
 }
@@ -159,56 +185,108 @@ A template (`demo/cut`) and an instance (`demo/cut@a`) are names these methods t
 
 ### cancel
 
-Request cancellation of current execution.
+Stop the run in progress from starting new stages.
 
 **Parameters:** None
 
+**Returns:** `"accepted"`, also when no run is in progress.
+
+During a run, the engine starts no new stage. Each stage that runs goes on to its end, so its outputs are in a consistent state. Each stage that is ready or pending ends with status `cancelled` and reason `"cancelled"`.
+
+### set_on_error
+
+Set the error mode of the session that serves the socket.
+
+**Parameters:**
+
+- `mode`: `"fail"`, as `--fail-fast`, or `"keep_going"`, as `--keep-going`.
+
+**Returns:** `true`
+
+Each run that starts after the reply takes the new mode:
+
+- a run that a file change or a reload starts, and a run that `run` starts
+- a restart that waits in the queue
+- the request of a cancelled run that waits to replay
+- a request that waits for a missing input
+
+The run in progress keeps the mode that it started with. The change merges no two waiting requests, and it changes no run id. A `mode` that is not `"fail"` or `"keep_going"` gets error `-32602`.
+
+### events_since
+
+Poll for the events after a version.
+
+**Parameters:**
+
+- `version` (optional, default `0`): the version of the last event that the client read, an integer from 0 to 2^63 - 1. Another value gets error `-32602`.
+
 **Returns:**
 
-- `cancelled`: `true` if a running execution was cancelled, `false` if nothing was running
+- `version`: the version of the last event in this reply. When the reply holds no event, the newest version.
+- `events`: the oldest events after `version`, in order, each as `{"version": <n>, "event": {...}}`. A `version` above the newest version (after the versions wrap at 2^63 - 1) gets the oldest kept events.
 
-When called during an active execution, sets a `threading.Event` that the executor checks between stages. Cancellation is **stage-level granularity**: the currently running stage completes normally (ensuring outputs are in a consistent state), but no new stages are started. Pending stages are marked as skipped with reason "cancelled".
+Each reply, as one line with its newline, holds at most 1,048,576 bytes (1 MiB). The bound counts bytes as the server sends them, and the server writes each character outside ASCII as `\uXXXX`. A reply holds as many whole events as fit, and at least one event when one waits. To get the next events, poll again from the reply's `version`.
 
-## State Machine
+When one event alone does not fit, the reply holds that event alone:
 
-The Agent Server tracks pipeline state through these transitions:
+1. The server shortens the event's string values, the longest first, until the event fits. Each shortened value keeps at least its first 1,024 characters and ends with `… [<n> characters cut]`, where `<n>` is the number of characters cut. The server never shortens the event's `type` or `run_id`, and it shortens a value only when the cut makes the value shorter.
+2. If the event still does not fit, the reply holds an `engine_diagnostic` event in its place, with the same version, `seq` and `run_id`. Its `message` is `Event <type> of <size> bytes left out of this reply`, where `<size>` is the size of the event's JSON text. Its `detail` is `The event did not fit in one events_since reply of at most 1048576 bytes.`
 
-```
-IDLE → WATCHING → RUNNING → COMPLETED/FAILED → WATCHING
-                     ↑                              │
-                     └──────────────────────────────┘
-```
+The server shortens only the copy in the reply. The console and the `--jsonl` output get each event whole.
+
+A request `id` so long that a reply which repeats it has no room for one event gets error `-32600` "Request id too long" with `"id": null`.
+
+## Waiting on a run
+
+A client that sends `run` with `return_run_id: true` gets the id of its run, X. Two rules tell the client when its wait ends:
+
+1. Run X ends at the first `engine_state_changed` event after the `engine_state_changed` event with state `active` and `run_id` X. Each id that a reply names gets these events. This includes the id of a queued request that a reload emptied. When a reload removes every stage of a queued request, the engine drops the request. It then emits `engine_state_changed` with state `active`, then with state `idle`, both with `run_id` X and with no stage event between them.
+2. After an edit of the pipeline's code, the next `pipeline_reloaded` event gives the result of the reload. When its `error` is set, no run starts, and the wait for the run of that edit ends with that error.
+
+To use these rules, do these three things:
+
+- Get the newest event version before you send `run`. Poll `events_since` from your last version until a reply holds no event: the `version` of that reply is the newest version. Then send `run`, and poll from that version. So you do not miss the `active` event of your run.
+- Poll on a connection other than the one that waits for the `run` reply. While the server waits for the engine on a connection, it reads no other line of that connection.
+- Check the versions. Event versions count up by one, with no gaps. The server keeps the last 1,000 events. When the first event of a reply has a version more than one above your version, you lost events, and the end of your run can be among them.
+
+## Engine States
+
+The `state` of a `status` reply, and the `state` of each `engine_state_changed` event, is one of two values:
 
 | State | Description |
 |-------|-------------|
-| `IDLE` | Server started, not yet watching |
-| `WATCHING` | Monitoring for file changes |
-| `RUNNING` | Executing stages |
-| `COMPLETED` | Last run succeeded |
-| `FAILED` | Last run had failures |
+| `idle` | No run is in progress |
+| `active` | A run is in progress |
 
-After `COMPLETED` or `FAILED`, the state returns to `WATCHING` to await further changes or explicit run requests.
+The engine goes to `active` when a run starts. It goes back to `idle` when no run is left to start. When a queued restart starts as soon as a run ends, the events show `active` for the restart with no `idle` between the two runs.
 
 ## Thread Safety
 
-A `run` request that arrives during execution is accepted: it cancels the running run, which replays with it once it ends, merged into one run when their options are the same and one after the other when they differ (see [run](#run)). A reload deferred to the end of a run overlaps the input loop while it imports the edited code, so a request already queued can start a run then; `run` sent while a reload is in flight is refused with `-32004`.
+A `run` request that arrives during execution cancels the running run, which replays with it once it ends, merged into one run when their options are the same and one after the other when they differ (see [run](#run)). A reload deferred to the end of a run overlaps the input loop while it imports the edited code, so a request already queued can start a run then; `run` sent while a reload is in flight is refused with `-32004`.
 
 ## Error Codes
 
 | Code | Name | Description |
 |------|------|-------------|
-| `-32700` | Parse error | Invalid JSON |
-| `-32600` | Invalid request | Request structure invalid |
+| `-32700` | Parse error | A line that is not JSON, or not UTF-8. The reply has `"id": null` |
+| `-32600` | Invalid request | A JSON value that is not a valid request object (see below). Also "Request too large", a message of 1 MiB with no newline, after which the server closes the connection, and "Request id too long" (see [events_since](#events_since)). The reply has `"id": null` |
 | `-32601` | Method not found | Unknown RPC method |
-| `-32602` | Invalid params | Method parameters invalid |
+| `-32602` | Invalid params | Method parameters invalid, for example a `return_run_id` that is not a boolean |
 | `-32603` | Internal error | Server-side exception; a query that raises a Pivot error (for example a stage that fails to fingerprint) gets this code with the error's message |
 | `-32001` | Stage not found | `run` names a stage the pipeline does not have (`Unknown stages: ...`) |
-| `-32003` | Pipeline invalid | `run` or `commit` refused because the watched pipeline is invalid (it fails to load, a stage fails to fingerprint, or `params.yaml` fails its checks, at startup or after an edit; or a run found a stage over its resource capacity, or an input missing that left it no stage to run); the message carries the error. Refused until an edit reloads a good pipeline, or a data change finds the missing input, so a commit never records outputs the current code did not produce |
+| `-32003` | Pipeline invalid | `run` or `commit` refused because the watched pipeline is invalid (it fails to load, a stage fails to fingerprint, or `params.yaml` fails its checks, at startup or after an edit; or a run found a stage over its resource capacity, or an input missing that left it no stage to run); the message carries the error. Refused until an edit reloads a good pipeline, or a data change finds the missing input, so a commit never records outputs the current code did not produce. A `run` with `return_run_id: true` also gets this error when the pipeline becomes invalid before the engine reads the request |
 | `-32004` | Engine starting | `run` or `commit` refused because a watched engine is fingerprinting stages: its startup snapshot ("Engine is starting") or a code reload ("Engine is reloading"). The reply is immediate; retry once the engine is ready |
+
+**Invalid requests:** these JSON values get error `-32600` "Invalid Request" with `"id": null`, also when the value holds an `id`:
+
+- an array, empty or not (the server takes no batch), a number, a string, `true`, `false` or `null`
+- an object without `method`, without `"jsonrpc": "2.0"`, with `params` that is not an object, or with an `id` that is not a string, an integer or `null`
+
+**Notifications:** a request object without an `id` member is a notification. It gets no reply, also when its method is unknown or its parameters are bad. A request whose `id` is `null` is not a notification: it gets its reply, with `"id": null`. A line that holds only white space gets no reply.
 
 ## Client Example
 
-The socket is `<state dir>/agent.sock`, where `core.state_dir` defaults to `.pivot`. Using Python
+The socket is `<state dir>/agent.sock`, where `core.state_dir` defaults to `.pivot`. Each reply is one line that ends with a newline. Using Python
 with raw sockets:
 
 ```python
@@ -227,7 +305,8 @@ def call_agent(method: str, params: dict | None = None) -> dict:
     }
 
     sock.sendall(json.dumps(request).encode() + b"\n")
-    response = sock.recv(4096).decode()
+    with sock.makefile("rb") as reader:
+        response = reader.readline().decode()
     sock.close()
 
     return json.loads(response)
@@ -245,7 +324,9 @@ print(f"State: {status['result']['state']}")
 
 - **Cancellation granularity:** Cancellation takes effect between stages, not mid-stage. The currently running stage will complete before cancellation is observed.
 
-- **Single client:** The server handles one request at a time. Concurrent requests are serialized.
+- **One line at a time on each connection:** The server answers the lines of one connection in order. A `run` with `return_run_id: true` holds its connection until the engine takes the request, so poll on another connection while you wait.
+
+- **Two servers in the same instant:** Two servers that start in the same instant can both find no server at the socket path. Then the server that binds later takes the path.
 
 - **Local only:** Unix sockets are local-machine only. For remote access, use SSH tunneling or a proxy.
 

@@ -70,8 +70,7 @@ Sinks consume output events via `sink.handle()`:
 | `LiveConsoleSink` | Rich terminal (live) | TTY — live progress bar with running/completed counts for the current run; log records print above it |
 | `ResultCollectorSink` | Dict collection | Programmatic result access |
 | `JsonlSink` | JSONL records | `--jsonl` output for machine consumption |
-| `BroadcastEventSink` | Pub-sub | Agent RPC subscribers |
-| `EventBuffer` | Ring buffer | Agent RPC polling (`events_since`) |
+| `EventBuffer` | Ring buffer of the last 1,000 events | Agent RPC polling (`events_since`), at most 1 MiB in each reply |
 
 The CLI chooses between `StaticConsoleSink` and `LiveConsoleSink` automatically based on whether stdout is a TTY. The TUI is **not** a sink — it is a separate package (`pivot-tui`) that connects as a JSON-RPC client. See [TUI Architecture](tui.md).
 
@@ -197,16 +196,15 @@ The Engine uses structured concurrency with anyio:
 Agent RPC control uses event sources and handlers, not direct Engine methods:
 
 ```python
-from pivot.engine.agent_rpc import AgentRpcSource, AgentRpcHandler, EventBuffer, BroadcastEventSink
+from pivot.engine.agent_rpc import AgentRpcSource, AgentRpcHandler, EventBuffer
 
 # Create handler for status/stages/metadata queries
 handler = AgentRpcHandler(engine=engine, event_buffer=event_buffer)
 
 # Add RPC source to Engine (converts JSON-RPC to events; queries handled by handler)
 engine.add_source(AgentRpcSource(socket_path=socket_path, handler=handler))
-# Add sinks for polling and pub-sub
+# Add the sink for polling
 engine.add_sink(event_buffer)
-engine.add_sink(BroadcastEventSink())
 ```
 
 ## Serve Mode
@@ -221,36 +219,34 @@ async with Engine(pipeline=pipeline) as engine:
     engine.add_source(FilesystemSource(watch_paths=paths))
     engine.add_source(AgentRpcSource(socket_path=socket_path, handler=handler))
     engine.add_sink(event_buffer)
-    engine.add_sink(BroadcastEventSink())
 
     await engine.run(exit_on_completion=False)
 ```
 
-The session's run options (`--no-commit`, `--keep-going` or `--fail-fast`, `--resources`) go to the `Engine` constructor, once: the startup run is built from them (`OneShotSource.from_request(engine.session_request(...))`), and the runs the engine starts itself for a watched change or a reload, and RPC `run` calls, take them too. A request never changes them, and requests whose options differ never merge into one run (see [Watch mode](watch.md)). A watch session whose `OneShotSource` sets options the `Engine` does not hold runs its later runs with the `Engine`'s.
+The session's run options (`--no-commit`, `--keep-going` or `--fail-fast`, `--resources`) go to the `Engine` constructor, once: the startup run is built from them (`OneShotSource.from_request(engine.session_request(...))`), and the runs the engine starts itself for a watched change or a reload, and RPC `run` calls, take them too. A run request never changes them, and requests whose options differ never merge into one run (see [Watch mode](watch.md)). Only `Engine.set_on_error`, which the RPC `set_on_error` calls, changes one of them, the error mode. Each run that starts after it takes the new mode, also each request that waits to run. The run in progress keeps its mode. A watch session whose `OneShotSource` sets options the `Engine` does not hold runs its later runs with the `Engine`'s.
 
 ### Serve Mode Components
 
 | Component | Purpose |
 |-----------|---------|
 | `AgentRpcSource` | JSON-RPC 2.0 over Unix socket |
-| `BroadcastEventSink` | Broadcast events to subscribed clients |
 | `EventBuffer` | Ring buffer for event polling |
 
 ### Agent RPC Protocol
 
 The `AgentRpcSource` implements JSON-RPC 2.0 over Unix socket:
 
-**Commands** (become input events):
-- `run` - Start a run with optional stages/force, with the session's run options (`AgentRpcHandler.run_request`)
-- `cancel` - Request cancellation
-- `set_on_error` - Update the error mode (`fail`/`keep_going`) of later `run` calls; runs the engine starts itself keep the session's
+**Commands** (`run` and `cancel` become input events):
+- `run` - Start a run with optional stages/force, with the session's run options (`AgentRpcHandler.run_request`). With `return_run_id: true`, the reply names the id of the run (`Engine` answers through the request's `reply` stream)
+- `cancel` - Request cancellation. The reply is `"accepted"`
+- `set_on_error` - Set the session's error mode (`fail`/`keep_going`) through `Engine.set_on_error`. Each run that starts after the reply takes it: the runs the engine starts itself, RPC runs, a queued restart, and a request that waits to replay or for a missing input. The run in progress keeps its mode
 
 **Queries** (handled by `AgentRpcHandler`):
-- `status` - Get engine state (idle/active)
+- `status` - Get engine state (idle/active) and the running and pending stages of the run in progress (`Engine.active_stages`)
 - `stages` - List registered stages
 - `stage_info` - Get deps/outs for a stage
 - `explain` - Compute a `StageExplanation`
-- `events_since` - Poll buffered output events (requires `EventBuffer` sink)
+- `events_since` - Poll buffered output events (requires `EventBuffer` sink), at most 1 MiB in each reply
 - `commit` - Persist current workspace state (`pivot commit`)
 - `diff_output` - Diff cached outputs for TUI panels
 
@@ -260,25 +256,9 @@ The `AgentRpcSource` implements JSON-RPC 2.0 over Unix socket:
 {"jsonrpc": "2.0", "method": "events_since", "params": {"version": 0}, "id": 2}
 ```
 
-### Event Broadcasting
+### Event Polling
 
-`BroadcastEventSink` provides pub-sub event delivery to connected agents:
-
-```python
-# Subscribe a client
-recv = await event_sink.subscribe("client_id")
-
-# Receive events
-async for event in recv:
-    process(event)
-
-# Unsubscribe when done
-await event_sink.unsubscribe("client_id")
-```
-
-**Backpressure Handling:** If a client's buffer is full, events are dropped silently with a debug log. Clients should process events quickly or increase buffer size.
-
-Alternatively, `EventBuffer` provides polling-based access via `events_since(version)`:
+`EventBuffer` keeps the last 1,000 events and gives polling access through `events_since(version)`:
 
 ```python
 # Poll for new events
@@ -287,6 +267,8 @@ for versioned_event in result["events"]:
     process(versioned_event["event"])
 last_version = result["version"]
 ```
+
+Each call returns the oldest events after `last_version` that fit in one RPC reply of at most 1 MiB, and `version` is the version of the last of them. To read all events, call it again from that version until `events` is empty. An event that alone does not fit comes shortened, or as an `engine_diagnostic` event in its place (see [Agent Server](agent-server.md#events_since)).
 
 ## TUI Integration
 
@@ -298,7 +280,9 @@ The TUI (`pivot-tui` package) is **not** an engine sink. It runs in a separate p
 | Engine | `anyio.run()` with Engine + RPC socket server |
 | Poller | Polls `events_since()`, posts `TuiUpdate` messages to app |
 
-The poller thread converts engine output events into typed TUI messages (`TuiStatusMessage`, `TuiLogMessage`, etc.) and feeds them to the Textual app via `post_message()`. UI commands (`run`, `cancel`, `commit`) go from the TUI's own RPC client directly to the engine.
+The poller thread converts engine output events into typed TUI messages (`TuiStatusMessage`, `TuiLogMessage`, etc.) and feeds them to the Textual app via `post_message()`. UI commands go from the TUI's own RPC client directly to the engine: `stages`, `commit` and `run`, `cancel` when a person confirms the quit prompt in run mode, and `set_on_error` when a person presses `g` in watch mode.
+
+In run mode, `run_tui_with_engine()` waits for the engine thread with no time limit after the TUI exits. After a person's quit, it first stops the engine, which stops the running stages as Ctrl+C does. The command then ends as it ends on Ctrl+C. See [TUI Architecture](tui.md#shutdown).
 
 For details, see [TUI Architecture](tui.md).
 

@@ -78,7 +78,7 @@ When a dependency file changes:
 3. Engine executes affected stages and their downstream dependencies
 4. StageStarted/StageCompleted events emitted to sinks
 
-Every run of a watch session takes the session's options, which its command line gives (`--no-commit`, `--keep-going` or `--fail-fast`, `--resources`): the startup run, each run a change or a reload starts, and each RPC `run`. An RPC `set_on_error` changes the error mode of the later RPC runs only. A request with options of its own (a library caller's) runs with them and changes no other run's.
+Every run of a watch session takes the session's options, which its command line gives (`--no-commit`, `--keep-going` or `--fail-fast`, `--resources`): the startup run, each run a change or a reload starts, and each RPC `run`. An RPC `set_on_error`, which the TUI sends when you press `g`, sets the session's error mode (`Engine.set_on_error`). Each run that starts after its reply takes the new mode: a run that a change or a reload starts, an RPC `run`, a queued restart, the request of a cancelled run that waits to replay, and a request that a missing input holds. The run in progress keeps the mode that it started with, and no two waiting requests merge because of the change. A request with options of its own (a library caller's) runs with them and changes no other run's.
 
 A change that arrives while a run is in progress cancels that run and queues a restart. Queued requests with the same options merge into one restart, which covers the cancelled run's stages and theirs (all stages if any was all), so it never narrows what was going to run. Requests whose options differ never merge: each set of options replays in its own run, the cancelled run's first, then the oldest. A change that arrives while a run is still cancelling (a running stage has not finished) starts nothing alongside it: it joins the queued restarts. An explicit RPC `cancel`, whether it comes before or after those changes, keeps the cancelled run's own stages out of the restart, so only the changes replay. If a code reload was deferred to the end of that run, every queued restart first loses the stages the reload removed; the reload's re-run then runs first, with the restart of its options folded in, and the others, the cancelled run's included when its options differ, replay after it.
 
@@ -140,7 +140,8 @@ Note: JsonlSink renames the engine's `stage_started` and `stage_completed` to th
 
 When Python files change, `WorkerPool.restart()` replaces the workers, starting the reloaded
 run's width of fresh workers together (see [Pool Size](execution.md#pool-size)). Across all
-pipelines with `--keep-going`, the reload re-runs only the stages a missing dependency leaves
+pipelines with `--keep-going`, or after `set_on_error` set the mode `keep_going`, the reload
+re-runs only the stages a missing dependency leaves
 runnable. A missing tracked file still stops the re-run: a watch session is never in leave-out
 mode, so the re-run's pre-flight raises `TrackedFileMissingError` before any stage runs (see
 [Missing inputs](execution.md#missing-inputs)).

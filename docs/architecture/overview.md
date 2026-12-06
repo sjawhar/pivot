@@ -122,8 +122,7 @@ Sinks consume output events for display:
 
 - **StaticConsoleSink / LiveConsoleSink** - Rich-formatted terminal output (buffered for CI, live for TTY)
 - **ResultCollectorSink** - Collects `StageCompleted` events for programmatic access
-- **BroadcastEventSink** - Pub-sub event delivery for connected agents
-- **EventBuffer** - Ring buffer for `events_since` polling (RPC clients)
+- **EventBuffer** - Ring buffer of the last 1,000 events for `events_since` polling (RPC clients). Each reply holds at most 1 MiB, so a client reads the events in batches
 - **JsonlSink** - Newline-delimited JSON for tooling integration (CLI helper)
 
 ### Executor
