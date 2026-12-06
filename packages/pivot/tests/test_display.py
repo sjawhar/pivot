@@ -59,6 +59,19 @@ if TYPE_CHECKING:
             "ssh://***@github.com/org/repo.git",
             id="ssh-url-user-info",
         ),
+        # The passwords hold "not-a-secret", which the push's public leak check takes as a
+        # placeholder; the "?" or "#" after it is inside the password all the same
+        pytest.param(
+            "s3://user:not-a-secret?x@bucket/x",
+            "s3://***@bucket/x",
+            id="question-mark-in-password",
+        ),
+        pytest.param(
+            "s3://user:not-a-secret#x@bucket/x", "s3://***@bucket/x", id="hash-in-password"
+        ),
+        pytest.param(
+            "https://host?x=a@b", "https://***@b", id="at-in-query-before-any-slash-hidden"
+        ),
     ],
 )
 def test_redact_url_credentials_replaces_user_info(text: str, expected: str) -> None:
@@ -95,6 +108,48 @@ def test_redact_url_credentials_keeps_a_credential_whole_across_a_carriage_retur
     redacted = display.redact_url_credentials("https://user:se\rcret@host/x")
     assert "cret" not in redacted, redacted
     assert redacted == "https://***@host/x"
+
+
+# =============================================================================
+# redact_remote_url
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        pytest.param("s3://bucket/prefix", "s3://***", id="plain-bucket"),
+        pytest.param(
+            "s3://arn:aws:s3:us-west-2:123456789012:accesspoint:myap/x",
+            "s3://***",
+            id="accesspoint-arn",
+        ),
+        pytest.param("s3://u:SEC RET@bucket/x", "s3://***", id="user-info"),
+        pytest.param("s3:///u:SEC RET@bucket/x", "s3://***", id="empty-bucket"),
+        pytest.param("ftp://u:SEC RET@host/x", "ftp://***", id="other-scheme"),
+    ],
+)
+def test_redact_remote_url_shows_only_a_scheme(url: str, shown: str) -> None:
+    """Whatever follows the scheme, no text of it shows: the helper does not decide acceptance."""
+    assert display.redact_remote_url(url) == shown, "A refused URL must show its scheme alone"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param(" s3://u:SEC RET@bucket/x", id="leading-space"),
+        pytest.param("\ts3://u:SEC RET@bucket/x", id="leading-tab"),
+        pytest.param("u:SEC RET@bucket/x", id="no-scheme-separator"),
+        pytest.param("s3:/u:SEC RET@bucket/x", id="one-slash-after-scheme"),
+        pytest.param("u:not-a-secret@bucket/s3://x", id="at-before-separator"),
+        pytest.param("not-a-remote", id="no-scheme"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_redact_remote_url_shows_nothing_without_a_scheme(url: str) -> None:
+    """Text whose part before its first ``://`` is not a scheme, or that has no ``://``, shows
+    as ``***``."""
+    assert display.redact_remote_url(url) == "***", "Text with no scheme must show nothing"
 
 
 # =============================================================================

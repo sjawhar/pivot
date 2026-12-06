@@ -256,7 +256,7 @@ def test_validate_remotes_rejects_unknown_scheme_naming_both_schemes() -> None:
     with pytest.raises(exceptions.ConfigValidationError) as exc_info:
         config.validate_config_value("remotes.origin", "gcs://my-bucket/prefix")
     assert str(exc_info.value) == (
-        "'remotes.origin': Invalid remote URL: gcs://my-bucket/prefix. "
+        "'remotes.origin': Invalid remote URL: gcs://***. "
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
     )
 
@@ -266,14 +266,14 @@ def test_config_load_rejects_unknown_scheme_naming_both_schemes() -> None:
     with pytest.raises(pydantic.ValidationError) as exc_info:
         config.PivotConfig(remotes={"origin": "s3://ok/p", "gcs": "gcs://my-bucket/prefix"})
     assert (
-        "Remote 'gcs': Invalid remote URL: gcs://my-bucket/prefix. "
+        "Remote 'gcs': Invalid remote URL: gcs://***. "
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
     ) in str(exc_info.value)
 
 
 _BAD_GS_BUCKET = (
-    "Invalid remote URL: 'gs://Bad_Bucket/x'. Bucket name 'Bad_Bucket' may contain only "
-    + "lowercase letters, digits, '.', '-' and '_', starting and ending with a letter or digit. "
+    "Invalid remote URL: 'gs://***'. The bucket name may contain only lowercase letters, digits, "
+    + "'.', '-' and '_', starting and ending with a letter or digit. "
     + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
 )
 

@@ -1,12 +1,14 @@
+import collections.abc
 from typing import Any, cast
 
 import click
-import pydantic
+import ruamel.yaml.comments
 
 from pivot import config, config_files, display, exceptions
 from pivot import state_dir as state_dir_mod
 from pivot.cli import completion
 from pivot.cli import decorators as cli_decorators
+from pivot.remote import config as remote_config
 
 # The key path of `core.state_dir` in a config file.
 _STATE_DIR_PATH = ("core", "state_dir")
@@ -25,9 +27,11 @@ def _format_value(value: Any) -> str:
 
 
 def _redact(value: Any) -> Any:
-    """``value`` with URL credentials hidden in every string it holds, for JSON output."""
+    """Redact text for JSON, formatting bytes and tagged scalars as ordinary text output does."""
     if isinstance(value, str):
         return display.redact_url_credentials(value)
+    if isinstance(value, (bytes, ruamel.yaml.comments.TaggedScalar)):
+        return _format_value(value)
     if isinstance(value, dict):
         mapping = cast("dict[Any, Any]", value)
         return {key: _redact(item) for key, item in mapping.items()}
@@ -35,6 +39,45 @@ def _redact(value: Any) -> Any:
         items = cast("list[Any]", value)
         return [_redact(item) for item in items]
     return value
+
+
+def _redact_remote_value(value: Any) -> Any:
+    """Mask a raw remote value without changing whether the stored config can be read."""
+    if isinstance(value, (list, dict, collections.abc.Set)):
+        return display.remote_value_kind(
+            cast("list[Any] | dict[Any, Any] | collections.abc.Set[Any]", value)
+        )
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="surrogateescape")
+    elif isinstance(value, (str, ruamel.yaml.comments.TaggedScalar)):
+        text = str(value)
+    else:
+        return value
+
+    try:
+        remote_config.validate_remote_url(text)
+    except exceptions.InvalidRemoteURLError:
+        text = display.redact_remote_url(text)
+        if isinstance(value, bytes):
+            return text.encode()
+        return text
+
+    return value
+
+
+def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
+    """Prepare remote JSON, numbering unsafe names only when listing a raw file."""
+    if not isinstance(value, dict):
+        return _redact(_redact_remote_value(value))
+    remotes = cast("dict[object, Any]", value)
+    return {
+        (
+            display.redact_remote_name(name, position=position if raw_listing else None)
+            if isinstance(name, str)
+            else name
+        ): _redact(_redact_remote_value(url))
+        for position, (name, url) in enumerate(remotes.items(), start=1)
+    }
 
 
 def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tuple[Any, ...], Any]:
@@ -60,21 +103,12 @@ def _render_key(path: tuple[Any, ...]) -> str:
     return ".".join(str(segment) for segment in path)
 
 
-def refuse_non_string_state_dir() -> None:
-    """Refuse a project config file (``.pivot/config.yaml``) whose ``core.state_dir`` is set to
-    a value that is neither a string nor null.
-
-    `pivot config list` and `pivot remote list` run this check before they read the merged
-    config, so both fail in one line where the merged read would end in a pydantic error.
-
-    Raises:
-        click.ClickException: The project file's ``core.state_dir`` is neither a string nor
-            null.
-    """
-    data = config.load_config_file(config.get_local_config_path())
-    value = config_files.get_nested(data, list(_STATE_DIR_PATH))
-    if value is not config_files.NOT_FOUND and not isinstance(value, str | None):
-        raise click.ClickException("core.state_dir must be a string")
+def _redact_key(key: str) -> str:
+    """Mask an unsafe remote name in a displayed config key without changing the key itself."""
+    if key.startswith("remotes."):
+        name = key[len("remotes.") :]
+        return f"remotes.{display.redact_remote_name(name)}"
+    return key
 
 
 @click.group()
@@ -95,7 +129,6 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     elif use_local:
         data = config.load_config_file(config.get_local_config_path())
     else:
-        refuse_non_string_state_dir()
         merged = config.get_merged_config()
         data = merged.model_dump()
         # As `config get cache.dir` shows it: an unset value is this invocation's
@@ -103,7 +136,15 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         data["cache"]["dir"], _ = config.get_config_value("cache.dir")
 
     if output_json:
-        click.echo(display.to_json(_redact(data), indent=2))
+        shown = {
+            key: (
+                _redact_remotes(value, raw_listing=use_global or use_local)
+                if key == "remotes"
+                else _redact(value)
+            )
+            for key, value in data.items()
+        }
+        click.echo(display.to_json(shown, indent=2))
         return
 
     flat = _flatten_config(data)
@@ -126,14 +167,19 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         key = _render_key(path)
         value = flat[path]
         if key == "remotes" and isinstance(value, dict):
-            remotes_dict = cast("dict[str, str]", value)
-            for remote_name, remote_url in remotes_dict.items():
+            # YAML can read a remote's key as an integer, a boolean or null; the row renders it
+            # as text, as `_render_key` renders every other segment, before the name rule applies
+            remotes_dict = cast("dict[object, Any]", value)
+            for position, (remote_name, remote_url) in enumerate(remotes_dict.items(), start=1):
                 if use_global:
                     source = config.ConfigSource.GLOBAL
                 else:
                     _, source = config.get_config_value(f"remotes.{remote_name}")
-                name = display.escape_control(remote_name)
-                click.echo(f"remotes.{name} = {_format_value(remote_url)} ({source})")
+                name = display.redact_remote_name(
+                    str(remote_name), position=None if merged_listing else position
+                )
+                shown_value = _format_value(_redact_remote_value(remote_url))
+                click.echo(f"remotes.{name} = {shown_value} ({source})")
         else:
             if use_global:
                 # Every row comes from the global file, so every label does too.
@@ -144,6 +190,8 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                 configured_value, source = config.get_config_value(key)
                 if source == config.ConfigSource.GLOBAL_IGNORED:
                     value = configured_value
+            if key == "remotes":
+                value = _redact_remote_value(value)
             row = f"{display.escape_control(key)} = {_format_value(value)} ({source})"
             if (
                 merged_listing
@@ -183,7 +231,7 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
         raise click.ClickException("Cannot use both --global and --local")
 
     if not config.is_valid_key(key):
-        raise click.ClickException(f"Unknown config key: '{key}'")
+        raise click.ClickException(f"Unknown config key: '{_redact_key(key)}'")
 
     if use_global:
         data = config.load_config_file(config_files.get_global_config_path())
@@ -200,6 +248,9 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
         source = config.ConfigScope.LOCAL
     else:
         value, source = config.get_config_value(key)
+
+    if key.startswith("remotes."):
+        value = _redact_remote_value(value)
 
     if output_json:
         click.echo(display.to_json({"key": key, "value": _redact(value), "source": str(source)}))
@@ -219,9 +270,6 @@ def config_set(key: str, value: str, use_global: bool) -> None:
         validated = config.validate_config_value(key, value)
     except exceptions.ConfigValidationError as e:
         raise click.ClickException(str(e)) from e
-    except pydantic.ValidationError as e:
-        errors = "; ".join(err["msg"] for err in e.errors())
-        raise click.ClickException(f"Invalid value for '{key}': {errors}") from e
 
     scope = config.ConfigScope.GLOBAL if use_global else config.ConfigScope.LOCAL
     try:
@@ -240,7 +288,7 @@ def config_set(key: str, value: str, use_global: bool) -> None:
 def config_unset(key: str, use_global: bool) -> None:
     """Remove a configuration value (reverts to default or inherited value)."""
     if not config.is_valid_key(key):
-        raise click.ClickException(f"Unknown config key: '{key}'")
+        raise click.ClickException(f"Unknown config key: '{_redact_key(key)}'")
 
     scope = config.ConfigScope.GLOBAL if use_global else config.ConfigScope.LOCAL
     removed, notices = config.unset_config_value(key, scope)

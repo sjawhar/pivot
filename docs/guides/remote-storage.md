@@ -32,7 +32,61 @@ Verify with:
 pivot config list
 ```
 
-The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`; any other scheme is rejected when the config is set or loaded. Pivot stores cached files under this prefix, organized by content hash (`<prefix>/files/ab/cdef…` for hash `abcdef…`), the same layout on both clouds.
+The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`.
+Pivot rejects other schemes when setting a URL or validating the merged configuration.
+The bucket part is the text between `://` and the first `/`, as written.
+Pivot refuses a bucket part with `@`, or with `:` unless it names an S3 access point ARN.
+The ARN exception applies only to `s3://`, to a bucket part of the form
+`arn:<aws partition>:s3[-object-lambda|-outposts]:<region or empty>:<12-digit account>:[outpost:<id>:]accesspoint:<name>`,
+such as:
+
+- Access point: `arn:aws:s3:us-west-2:123456789012:accesspoint:myap`
+- Object Lambda: `arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint:myap`
+- Multi-Region: `arn:aws:s3::123456789012:accesspoint:myap.mrap`
+- Outposts: `arn:aws:s3-outposts:us-west-2:123456789012:outpost:op-0123456789abcdef0:accesspoint:myap`
+
+Other AWS partitions, such as `aws-cn` and `aws-us-gov`, also work.
+An `arn:` prefix alone does not exempt a colon.
+No bucket name or access point alias holds `@` or `:`.
+
+In a merged-config refusal, a remote URL shows only `<scheme>://***`, with no bucket or prefix, whatever the reason: user-info, an empty bucket part, another scheme, a `gs://` bucket name that Cloud Storage does not allow, or the remote's name.
+This also applies to YAML `!!binary` URLs and literal `***@` user-info.
+Nothing after the scheme appears, even when a password holds a space, `/`, or another `@`.
+For example, both `s3://user:secret@bucket/prefix` and `s3://key:se/cret@bucket/prefix` show as `s3://***`.
+A URL whose text before `://` is not a scheme, or that has no `://`, shows as `***`.
+In these errors, a refused remote value that is neither text nor bytes, such as a list, a mapping, a YAML `!!set` or a YAML-tagged value, shows only its kind (`a list`, `a mapping`, `a set`, `a tagged value`), never its contents.
+Commands that read the merged configuration, such as `status`, `doctor`, `config list` and
+`remote list`, exit 1; the config error's key and file identify the remote.
+For a valid remote name, use `pivot config set remotes.<name> <url>` to replace the value, or
+`pivot config unset remotes.<name>` to remove it, even when the stored URL is refused.
+
+A refused remote name that holds `@`, `:`, `/` or any control character shows as `***`, in both
+the dotted key (`remotes.***`) and the rule. Other invalid names, such as `my.remote!`,
+`bad name` and `[key]`, stay visible. This also applies when `config set` refuses the name.
+An invalid key still makes `config get`, `config get --json` or `config unset` exit 1;
+their `Unknown config key` error shows an unsafe remote name as plain `remotes.***`.
+
+Raw inspection under a valid key with `config get`, or a file listing with `config list --local`
+or `--global`, keeps the supported remote value forms readable with exit 0, including in JSON.
+It leaves the file unchanged. Raw listings show masked names as `***:<n>`, where `<n>` is the
+1-based position among all of that file's remote entries, accepted entries included. Text and
+JSON use the same name. A literal `***` stays literal; a literal `***:2` is unsafe because it
+contains `:` and is masked with its actual position. No entry is lost through name masking in
+the JSON object. Refusal lines continue to use plain `***`, not an ordinal.
+
+Valid URLs stay whole in raw output; refused or unparsed URLs use the scheme-only mask.
+Bytes and YAML-tagged scalars are checked through their URL content; bytes keep their
+`b'...'` wrapper. For example, a valid binary URL shows as `b's3://good/x'`, and a refused one
+as `b's3://***'`. JSON writes the same text value as ordinary output for both bytes and tagged
+scalars. A remote list, mapping or YAML set shows only its kind, without parsing its contents;
+this also covers a whole `remotes` list or set. Sets show as `a set` in both raw output and
+merged-config errors. Other stored values retain general free-text URL redaction; this does
+not add JSON serialization for every YAML kind.
+
+Pivot reads no credentials from a remote URL.
+Use each cloud's standard credential chain (see [Credentials](#credentials)).
+Pivot stores cached files under the prefix by content hash, with the same layout on both clouds:
+`<prefix>/files/ab/cdef…` for hash `abcdef…`.
 
 ## Push Outputs
 

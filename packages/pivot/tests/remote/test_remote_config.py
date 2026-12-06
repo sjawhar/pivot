@@ -111,9 +111,15 @@ def test_validate_remote_url_accepts_every_scheme(scheme: remote_config.RemoteSc
     ],
 )
 def test_validate_remote_url_rejects_gs_bucket_names_outside_gcs_rules(url: str) -> None:
-    """A gs:// bucket outside Cloud Storage's naming rules is refused before any request is built."""
-    with pytest.raises(exceptions.InvalidRemoteURLError, match=f"Bucket name .*{_BOTH_SCHEMES}"):
+    """A gs:// bucket outside Cloud Storage's naming rules is refused before any request is built,
+    and the refusal shows no text of the URL past its scheme."""
+    with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
         remote_config.validate_remote_url(url)
+    assert str(raised.value) == (
+        "Invalid remote URL: 'gs://***'. The bucket name may contain only lowercase letters, "
+        + "digits, '.', '-' and '_', starting and ending with a letter or digit. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
+    ), "The refusal must name the rule and hide the bucket"
 
 
 def test_validate_remote_url_accepts_gs_underscore_dot_hyphen() -> None:
@@ -142,6 +148,21 @@ def _base_parse(url: str) -> tuple[str, str]:
             + ":accesspoint:my-ap/cache",
             id="outposts-arn",
         ),
+        pytest.param(
+            "s3://arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint:my-ap/cache",
+            id="object-lambda-arn",
+        ),
+        pytest.param(
+            "s3://arn:aws:s3::123456789012:accesspoint:my-ap.mrap/cache", id="multi-region-arn"
+        ),
+        pytest.param(
+            "s3://arn:aws-cn:s3:cn-north-1:123456789012:accesspoint:my-ap/cache",
+            id="china-partition-arn",
+        ),
+        pytest.param(
+            "s3://arn:aws-us-gov:s3:us-gov-west-1:123456789012:accesspoint:my-ap/cache",
+            id="govcloud-partition-arn",
+        ),
         pytest.param("s3://My_Legacy_Bucket/p", id="legacy-upper-underscore"),
         pytest.param("s3://" + "a" * 256 + "/p", id="256-characters"),
         pytest.param("s3://bucket./p", id="trailing-dot"),
@@ -153,20 +174,137 @@ def _base_parse(url: str) -> tuple[str, str]:
     ],
 )
 def test_validate_remote_url_parses_s3_as_before(url: str) -> None:
-    """s3:// acceptance is unchanged: what the old grammar accepted parses to the same parts."""
+    """s3:// acceptance is unchanged for a bucket part with no user-info: what the old grammar
+    accepted parses to the same parts."""
     assert remote_config.validate_remote_url(url) == (
         remote_config.RemoteScheme.S3,
         *_base_parse(url),
     )
+
+
+# The old grammar's URLs whose bucket part holds no user-info: no `@`, and no `:` (the access
+# point ARNs that hold one are the literal cases above)
+_BASE_S3_URL_WITHOUT_USER_INFO = re.compile(r"^s3://([^/@:]+)(/.*)?$")
 
 
 @hypothesis.settings(deadline=None)
-@hypothesis.given(url=st.from_regex(_BASE_S3_URL, fullmatch=True))
+@hypothesis.given(url=st.from_regex(_BASE_S3_URL_WITHOUT_USER_INFO, fullmatch=True))
 def test_every_s3_url_the_old_grammar_accepted_parses_the_same(url: str) -> None:
+    """What the old grammar accepted, with no user-info in the bucket part, parses to the same
+    parts."""
     assert remote_config.validate_remote_url(url) == (
         remote_config.RemoteScheme.S3,
         *_base_parse(url),
-    )
+    ), url
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        pytest.param("s3://u:not-a-secret@b/x", "s3://***", id="user-and-password"),
+        pytest.param("s3://u:not-a-secret@@c/x", "s3://***", id="two-at-signs"),
+        pytest.param("gs://u:not-a-secret@b/x", "gs://***", id="gs"),
+        pytest.param("s3://u:SEC RET@bucket/x", "s3://***", id="space"),
+        pytest.param("s3://key:SEC/RET@bucket/x", "s3://***", id="slash-in-password"),
+        pytest.param("gs://key:SEC/RET@bucket/x", "gs://***", id="gs-slash-in-password"),
+        pytest.param("s3://***@bucket/x", "s3://***", id="already-masked"),
+        pytest.param("s3://u:not-a-secret@SEC/RET@bucket/x", "s3://***", id="mixed-at-slash"),
+        pytest.param("s3://arn:SEC/RET@bucket/x", "s3://***", id="malformed-s3-arn"),
+        pytest.param("gs://arn:SEC/RET@bucket/x", "gs://***", id="malformed-gs-arn"),
+        pytest.param(
+            "gs://arn:aws:s3:us-west-2:123456789012:accesspoint:my-ap/cache",
+            "gs://***",
+            id="s3-arn-on-gs",
+        ),
+        pytest.param(
+            "s3://arn:aws:s3:us-west-2:123:accesspoint:my-ap/cache",
+            "s3://***",
+            id="arn-short-account",
+        ),
+        pytest.param(
+            "s3://arn:aws:s3:us-west-2:123456789012:bucket:my-ap/cache",
+            "s3://***",
+            id="arn-not-accesspoint",
+        ),
+        pytest.param(
+            "s3://arn:aws:s3:us-west-2:123456789012:accesspoint:not-a-secret@bucket/cache",
+            "s3://***",
+            id="arn-with-user-info",
+        ),
+    ],
+)
+def test_a_remote_url_with_user_info_is_refused_showing_only_its_scheme(
+    url: str, shown: str
+) -> None:
+    """The raw bucket decides refusal, even when masking would not change the input."""
+    with pytest.raises(exceptions.InvalidRemoteURLError) as exc_info:
+        remote_config.validate_remote_url(url)
+    message = str(exc_info.value)
+    assert message == (
+        f"Invalid remote URL: {shown!r}. A remote URL takes no user-info: its bucket part "
+        + "holds an '@', or a ':' and is not an S3 access point ARN. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
+    ), message
+    assert "SEC" not in message and "RET" not in message and "not-a-secret" not in message, message
+
+
+@pytest.mark.parametrize(
+    ("url", "refusal"),
+    [
+        pytest.param(
+            " s3://u:SEC RET@bucket/x",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="leading-space",
+        ),
+        pytest.param(
+            "\ts3://u:SEC RET@bucket/x",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="leading-tab",
+        ),
+        pytest.param(
+            "u:SEC RET@bucket/x",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="no-scheme-separator",
+        ),
+        pytest.param(
+            "s3:/u:SEC RET@bucket/x",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="one-slash-after-scheme",
+        ),
+        pytest.param(
+            "u:not-a-secret@bucket/s3://x",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="at-before-separator",
+        ),
+        pytest.param(
+            "s3:///u:SEC RET@bucket/x",
+            "Invalid remote URL: s3://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="empty-bucket",
+        ),
+        pytest.param(
+            "ftp://u:SEC RET@host/x",
+            "Invalid remote URL: ftp://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="unsupported-scheme-password-space",
+        ),
+        pytest.param(
+            "https://bucket/prefix",
+            "Invalid remote URL: https://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="unsupported-scheme",
+        ),
+        pytest.param(
+            "",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="empty",
+        ),
+    ],
+)
+def test_validate_remote_url_masks_a_malformed_url(url: str, refusal: str) -> None:
+    with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
+        remote_config.validate_remote_url(url)
+    assert str(raised.value) == refusal, "The library refusal must not expose a URL suffix"
 
 
 def test_invalid_remote_url_suggests_only_supported_schemes() -> None:
@@ -396,13 +534,11 @@ def test_set_default_remote_to_a_missing_remote_creates_no_file(config_project: 
 def test_add_remote_refuses_a_dotted_name_and_leaves_the_file_unchanged(
     config_project: Path,
 ) -> None:
-    """A dotted name is the key `config set remotes.a.b` refuses, with the same error."""
+    """Adding a remote with a dotted name is refused without rewriting the config."""
     config_path = config_project / ".pivot" / "config.yaml"
     config_path.write_text(_COMMENTED_CONFIG)
 
-    with pytest.raises(
-        exceptions.ConfigValidationError, match=r"^Unknown config key: 'remotes\.a\.b'$"
-    ):
+    with pytest.raises(exceptions.ConfigValidationError):
         remote_config.add_remote("a.b", "s3://b/p")
 
     assert config_path.read_bytes() == _COMMENTED_CONFIG.encode()

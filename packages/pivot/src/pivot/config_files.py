@@ -49,10 +49,10 @@ def parse_yaml(stream: Any, source: object, *, as_dict: bool) -> Any:
 
 @contextlib.contextmanager
 def _opened(path: pathlib.Path) -> Generator[TextIO]:
-    """The config file at ``path`` open for reading; an OSError opening it or reading it in the
-    block is a ConfigError naming ``path``."""
+    """The config file at ``path`` open for reading as UTF-8, whatever the locale's codec; an
+    OSError opening it or reading it in the block is a ConfigError naming ``path``."""
     try:
-        with path.open() as f:
+        with path.open(encoding="utf-8") as f:
             yield f
     except PermissionError:
         raise exceptions.ConfigError(f"Permission denied reading {path}") from None
@@ -67,6 +67,16 @@ def load_yaml(path: pathlib.Path, *, as_dict: bool) -> Any:
 
     with _opened(path) as f:
         return parse_yaml(f, path, as_dict=as_dict)
+
+
+def not_utf8_error(path: pathlib.Path) -> exceptions.ConfigError:
+    """The error for the config file at ``path`` that holds a byte that is not UTF-8.
+
+    ``load_yaml`` lets the ``UnicodeDecodeError`` through, because ``pivot.state_dir`` reports it
+    as its own case (a warning that names the codec's message). The reads of ``pivot.config.io``
+    and ``state_dir.global_state_dir_refusal`` raise this error in its place.
+    """
+    return exceptions.ConfigError(f"{path} is not valid UTF-8")
 
 
 def comment_lines(path: pathlib.Path) -> str:
