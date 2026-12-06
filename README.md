@@ -212,3 +212,5 @@ uv run ruff format . && uv run ruff check . && uv run basedpyright   # Quality
 ## License
 
 TBD
+
+<!-- BET-2424 tester scratch 1: row 10 control, never merges. -->
