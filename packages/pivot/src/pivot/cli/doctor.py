@@ -235,7 +235,8 @@ def _check_git_repository(project_root: pathlib.Path | None) -> DoctorCheckEvent
 
 
 def _check_remote_connectivity(project_root: pathlib.Path | None) -> list[DoctorCheckEvent]:
-    """Check connectivity to configured remotes."""
+    """Report the remotes of the merged config. Its validation has already checked every URL, so
+    no remote is checked again here."""
     if project_root is None:
         return [_skipped_check("remote")]
 
@@ -256,25 +257,10 @@ def _check_remote_connectivity(project_root: pathlib.Path | None) -> list[Doctor
     if not remotes:
         return [_check_event("remote", CheckStatus.OK, "none configured")]
 
-    results = list[DoctorCheckEvent]()
-    for name, url in remotes.items():
-        shown_url = _redacted(url)
-        try:
-            remote_config.validate_remote_url(url)
-            results.append(
-                _check_event(f"remote:{name}", CheckStatus.OK, shown_url, {"valid": True})
-            )
-        except Exception as e:
-            results.append(
-                _check_event(
-                    f"remote:{name}",
-                    CheckStatus.ERROR,
-                    shown_url,
-                    {"valid": False, "error": _redacted(exceptions.describe_error(e))},
-                )
-            )
-
-    return results
+    return [
+        _check_event(f"remote:{name}", CheckStatus.OK, _redacted(url), {"valid": True})
+        for name, url in remotes.items()
+    ]
 
 
 def _print_check_human(check: DoctorCheckEvent) -> None:
