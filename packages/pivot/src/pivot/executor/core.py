@@ -45,11 +45,11 @@ from pivot.executor import tracked_restore, worker
 from pivot.storage import cache, naming, ownership, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
-from pivot.types import OnError, StageStatus
+from pivot.types import OnError, OutputMessage, StageResult, StageStatus
 
 if TYPE_CHECKING:
     import concurrent.futures
-    from collections.abc import Container, Generator, Mapping, Sequence
+    from collections.abc import Container, Generator, Iterable, Mapping, Sequence
 
     from pivot.engine import types as engine_types
     from pivot.registry import RegistryStageInfo
@@ -578,19 +578,23 @@ class _JobPickler(Pickler):
     process-wide pickler, and without loky's own reducers. It keeps the reducers of the
     ``ForkingPickler`` dump it serves (``forking_table``), which ``multiprocessing.reduction``
     registers for a ``Connection`` and a socket, so a ``Queue`` or a ``Pipe`` that what it sends
-    by value captures still passes its descriptors to the process being started. A function it
-    sends by value that has a module version loads into the namespace of that version in the
-    loading process (``_dynamic_function_reduce``), a module that has one goes by value and loads
-    as the module of that version there (``_reduce_module``), and a text file whose mode holds
-    ``+``, other than a standard stream, raises ``TypeError``
-    (``_refuse_file_open_for_update``)."""
+    by value captures still passes its descriptors to the process being started, but for its
+    reducer of a ``functools.partial``, which drops the partial's ``__dict__``, so a partial goes
+    as pickle sends it. A function it sends by value that has a module version loads into the
+    namespace of that version in the loading process (``_dynamic_function_reduce``), a module
+    that has one goes by value and loads as the module of that version there
+    (``_reduce_module``), and a text file whose mode holds ``+``, other than a standard stream,
+    raises ``TypeError`` (``_refuse_file_open_for_update``)."""
 
     def __init__(self, file: io.BytesIO, forking_table: _DispatchTable) -> None:
+        forking_reducers = dict(forking_table)
+        # ForkingPickler's reducer of a partial drops its ``__dict__``; pickle's own keeps it.
+        forking_reducers.pop(functools.partial, None)
         # The C pickler reads its dispatch table as it is initialized, not later. cloudpickle's
         # own entries win over copyreg's, as in its ``ChainMap``, and the ``ForkingPickler``
         # dump's other reducers fill the rest.
         self.dispatch_table = {
-            **forking_table,
+            **forking_reducers,
             **Pickler.dispatch_table,
             **_JOB_REDUCERS,
             _stdlib_types.ModuleType: _reduce_module,
@@ -635,6 +639,12 @@ class _JobPickler(Pickler):
 # (``loaded_source.coordinator_record``).
 type _ModuleVersion = tuple[str, str]
 
+# The namespace and the module of each module version that a job's own code holds, by version
+# (``_code_reached``).
+type _Reached = tuple[
+    dict[_ModuleVersion, dict[str, object]], dict[_ModuleVersion, _stdlib_types.ModuleType]
+]
+
 # The module this process keeps for each module version where it is not a worker
 # (``_kept_module``), as in a pool's child: its dictionary is the namespace that the version's
 # functions sent by value load into (``_make_function_in_namespace``), and the version's module
@@ -665,84 +675,82 @@ _HELD_BEFORE_MESSAGE: Final = contextvars.ContextVar[_HeldBefore]("pivot_held_be
 @final
 class _Job:
     """The namespace and the module of each module version during one job of a worker
-    (``job_scope``), whose stage function is ``code``: the globals dict that the job's own code of
-    the version runs in and the job's own copy of the version's module, registered from the job's
-    code the first time a load asks for either (``_code_reached``); else a module made for the job,
-    whose dictionary is the version's namespace where the job's code holds no function of the
-    version. cloudpickle loaded the job's code with two dictionaries for a module, its copy's and
-    its functions', and ``ModuleType.__dict__`` cannot be replaced, so the two stay apart."""
+    (``_job_scope``), whose sent stage info is ``stage_info``: the globals dict that the job's own
+    code of the version runs in and the job's own copy of the version's module, found in what the
+    coordinator sent the first time a load asks for either (``_code_reached``); else a module
+    made for the job, whose dictionary is the version's namespace where the job's code holds no
+    function of the version. cloudpickle loaded the job's code with two dictionaries for a module,
+    its copy's and its functions', and ``ModuleType.__dict__`` cannot be replaced, so the two stay
+    apart."""
 
-    def __init__(self) -> None:
-        # The job's stage function while the job runs, else None.
-        self.code: typing.Callable[..., object] | None = None
-        # Whether the namespaces and modules of the job's code are registered.
-        self.registered = False
-        self.namespaces = dict[_ModuleVersion, dict[str, object]]()
-        self.modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()
-        self.made = dict[_ModuleVersion, _stdlib_types.ModuleType]()
+    def __init__(self, stage_info: Mapping[str, object]) -> None:
+        self._stage_info = stage_info
+        self._made = dict[_ModuleVersion, _stdlib_types.ModuleType]()
+
+    @functools.cached_property
+    def _reached(self) -> _Reached:
+        """The namespaces and modules of the job's own code (``_code_reached``), found once, as
+        a load first asks: most jobs load nothing a pool sends back. Two threads loading at once
+        may both find them, the same objects."""
+        return _code_reached(self._stage_info)
 
     def namespace(self, version: _ModuleVersion) -> dict[str, object]:
         """The namespace of ``version`` during the job."""
-        self._register()
-        namespace = self.namespaces.get(version)
-        return self._made(version).__dict__ if namespace is None else namespace
+        namespace = self._reached[0].get(version)
+        return self._made_module(version).__dict__ if namespace is None else namespace
 
     def module(self, version: _ModuleVersion) -> _stdlib_types.ModuleType:
         """The module of ``version`` during the job."""
-        self._register()
-        module = self.modules.get(version)
-        return self._made(version) if module is None else module
+        module = self._reached[1].get(version)
+        return self._made_module(version) if module is None else module
 
-    def _register(self) -> None:
-        """Register the namespaces and modules of the job's code, once: most jobs load nothing a
-        pool sends back. Two threads loading at once may both register them, the same objects."""
-        if self.registered:
-            return
-        namespaces, modules = _code_reached(self.code)
-        for version, namespace in namespaces.items():
-            self.namespaces.setdefault(version, namespace)
-        for version, module in modules.items():
-            self.modules.setdefault(version, module)
-        self.registered = True
-
-    def _made(self, version: _ModuleVersion) -> _stdlib_types.ModuleType:
+    def _made_module(self, version: _ModuleVersion) -> _stdlib_types.ModuleType:
         """The module made for the job for ``version``, made where the job has none yet."""
-        made = self.made.get(version)
+        made = self._made.get(version)
         if made is None:
             # Another thread of this process may have made one since the lookup.
-            made = self.made.setdefault(version, _empty_module(version[0]))
+            made = self._made.setdefault(version, _empty_module(version[0]))
         return made
 
 
-# The job this process runs while ``job_scope`` runs one; its ``code`` is None outside a job.
-# Process state, as ``_MODULES`` is: a stage's pool loads what its children send back in a thread
-# the pool starts, which no context variable of the stage reaches. Each job's end replaces it with
-# an empty one, so a load that a thread of the ended job still runs registers nothing in the next.
-# A pool's ``fork`` child copies the job and never runs its end, so it keeps one namespace per
-# version for its life, as any child does.
-_job = _Job()
-
-# Whether this process is a worker (``_init_worker``), which keeps nothing for a module version
-# outside a job.
-_in_worker = False
+# The job this process runs while ``_job_scope`` runs one, else None. Process state, as
+# ``_MODULES`` is: a stage's pool loads what its children send back in a thread the pool starts,
+# which no context variable of the stage reaches. A load that a thread of an ended job runs later
+# finds None, or the next job, and so never reaches the ended job's namespaces. A pool's ``fork``
+# child copies the job and never runs its end, so it keeps one namespace per version for its
+# life, as any child does.
+_job: _Job | None = None
 
 
 @contextlib.contextmanager
-def job_scope(code: typing.Callable[..., object]) -> Generator[None]:
-    """Run the block as a job of this process whose stage function is ``code``, as a worker runs
-    each stage (``worker.execute_stage``). While the block runs, a function of a module version
-    sent by value loads into the globals dict that the job's own code of that version runs in, the
-    one Pivot made when it sent the stage, and a module of a version as the job's own copy of it,
-    else into a namespace and as a module made for the job (``_Job``). So what a stage's pool
-    returns reads the stage's current module values, and so does an instance the stage built once
-    the methods of its class load back. The block's end, however the block ends, drops every
-    namespace and module registered or made for the job, so the next job starts with none."""
+def _job_scope(stage_info: Mapping[str, object]) -> Generator[None]:
+    """Run the block as a job of this process whose sent stage info is ``stage_info``, as a
+    worker runs each stage (``execute_stage_as_job``). While the block runs, a function of a
+    module version sent by value loads into the globals dict that the job's own code of that
+    version runs in, the one Pivot made when it sent the stage, found anywhere in
+    ``stage_info``, and a module of a version as the job's own copy of it, else into a namespace
+    and as a module made for the job (``_Job``). So what a stage's pool returns reads the stage's
+    current module values, and so does an instance the stage built once the methods of its class
+    load back. The block's end, however the block ends, drops every namespace and module found or
+    made for the job, so the next job starts with none."""
     global _job
-    _job.code = code
+    _job = _Job(stage_info)
     try:
         yield
     finally:
-        _job = _Job()
+        _job = None
+
+
+def execute_stage_as_job(
+    stage_name: str,
+    stage_info: worker.WorkerStageInfo,
+    cache_dir: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+) -> StageResult:
+    """What the engine submits to a worker for each stage: ``worker.execute_stage``, run as a job
+    of the worker whose sent stage info is ``stage_info`` (``_job_scope``)."""
+    with _job_scope(stage_info):
+        return worker.execute_stage(stage_name, stage_info, cache_dir, output_queue)
 
 
 def _imported_namespace(namespace: dict[str, object]) -> bool:
@@ -773,26 +781,43 @@ def _module_version(namespace: dict[str, object]) -> _ModuleVersion | None:
     return None if record is None else (name, record)
 
 
-def _code_reached(
-    code: object,
-) -> tuple[dict[_ModuleVersion, dict[str, object]], dict[_ModuleVersion, _stdlib_types.ModuleType]]:
-    """The namespace and the module of each module version that ``code``, a job's stage function,
-    reaches: each function's globals and each module copy, by its version (``_module_version``),
-    the first found for a version. It follows functions' globals, closures, defaults and
-    attributes (``_function_parts``), the attributes and bases of classes cloudpickle sends by
-    value (``_sent_by_value``) and module copies' dictionaries, visits each object once, and enters
-    neither a module ``sys.modules`` holds by its name nor the globals of a function of one
-    (``_imported_namespace``), so it stays within the code the worker got by value."""
+# The objects ``_code_reached`` passes over without recording them, as none holds another object:
+# a long list of numbers in a stage's params costs it one step a number, not an entry each in its
+# record of what it visited.
+_LEAVES: Final[frozenset[type]] = frozenset(
+    {_stdlib_types.NoneType, bool, int, float, complex, str, bytes}
+)
+
+# The containers whose items ``_code_reached`` follows: these exact types, since iterating a
+# subclass can run its own code.
+_COLLECTIONS: Final[frozenset[type]] = frozenset({list, tuple, set, frozenset})
+
+
+def _code_reached(sent: object) -> _Reached:
+    """The namespace and the module of each module version that ``sent``, the stage info the
+    coordinator sent a job, reaches: each function's globals and each module copy, by its version
+    (``_module_version``), the first found for a version. It follows the class of each object;
+    functions' globals, closures, defaults and attributes (``_function_parts``); the attributes
+    and bases of classes cloudpickle sends by value and the attributes of their instances
+    (``_class_sent_by_value``, ``_instance_parts``); module copies' dictionaries; bound methods,
+    static and class methods and properties; the items of an exact ``list``, ``tuple``, ``set``,
+    ``frozenset`` and ``dict``, keys and values; and a ``functools.partial``'s function, arguments
+    and keywords. It visits each object once, and enters neither a module ``sys.modules`` holds by
+    its name nor the globals of a function of one (``_imported_namespace``), so it stays within
+    the code the worker got by value."""
     namespaces = dict[_ModuleVersion, dict[str, object]]()
     modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()
     # By id, beside each object, which keeps that id from going to another object meanwhile.
     seen = dict[int, object]()
-    pending: list[object] = [code]
+    verdicts = dict[type, bool]()
+    pending: list[object] = [sent]
     while pending:
         obj = pending.pop()
-        if id(obj) in seen:
+        cls = type(obj)
+        if cls in _LEAVES or id(obj) in seen:
             continue
         seen[id(obj)] = obj
+        pending.append(cls)
         match obj:
             case _stdlib_types.FunctionType():
                 pending.extend(_function_parts(obj))
@@ -806,23 +831,72 @@ def _code_reached(
                     modules.setdefault(version, obj)
                 pending.extend(_entered(vars(obj), seen))
             case type():
-                if _sent_by_value(obj):
+                if _class_sent_by_value(obj, verdicts):
                     # A snapshot, as in ``_entered``.
                     pending.extend(tuple(vars(obj).values()))
                     pending.extend(obj.__bases__)
             case _stdlib_types.MethodType():
-                pending.append(obj.__func__)
+                pending.extend((obj.__func__, obj.__self__))
             case staticmethod() | classmethod():
                 # The class pattern leaves typeshed's type parameters unknown.
                 wrapper = cast("staticmethod[..., object] | classmethod[Any, ..., object]", obj)
                 pending.append(wrapper.__func__)
             case property():
                 pending.extend((obj.fget, obj.fset, obj.fdel))
+            case functools.partial():
+                partial = cast("functools.partial[object]", obj)
+                pending.append(partial.func)
+                pending.extend(partial.args)
+                pending.extend(tuple(partial.keywords.values()))
+            case dict() if cls is dict:
+                held = cast("dict[object, object]", obj)
+                pending.extend(tuple(held))
+                pending.extend(tuple(held.values()))
+            case _ if cls in _COLLECTIONS:
+                pending.extend(tuple(cast("Iterable[object]", obj)))
+            case _ if _class_sent_by_value(cls, verdicts):
+                pending.extend(_instance_parts(obj))
             case _:
-                # Data, containers among it: a load asks only for code, which functions, classes
-                # and module copies reach.
+                # An object of a builtin class, or of a class sent by reference (a library's,
+                # Pivot's own): its attributes are its library's, whose reads can run that
+                # library's code, so the search ends at it, and job code that only such an object
+                # holds loads as code the job's code lacks.
                 pass
     return namespaces, modules
+
+
+def _class_sent_by_value(cls: type, verdicts: dict[type, bool]) -> bool:
+    """Whether cloudpickle sends ``cls`` by value (``_sent_by_value``), never for a class of
+    module ``builtins``, which it sends by name, as ``_forking_reducer_override`` leaves them;
+    ``verdicts`` keeps each answer for the rest of one search (``_code_reached``)."""
+    verdict = verdicts.get(cls)
+    if verdict is None:
+        verdict = verdicts[cls] = cls.__module__ != "builtins" and _sent_by_value(cls)
+    return verdict
+
+
+def _instance_parts(obj: object) -> list[object]:
+    """What ``_code_reached`` follows from ``obj``, an instance of a class cloudpickle sends by
+    value, besides its class: the values of its ``__dict__`` and of the slots its classes declare,
+    read through ``object.__getattribute__`` and the slots' own descriptors, so no
+    ``__getattribute__`` or ``__getattr__`` of the class runs."""
+    parts = list[object]()
+    try:
+        held: object = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        held = None
+    if isinstance(held, dict):
+        # A snapshot, as in ``_entered``.
+        parts.extend(tuple(cast("dict[str, object]", held).values()))
+    for cls in type(obj).__mro__:
+        if "__slots__" not in vars(cls):
+            continue
+        for slot in tuple(vars(cls).values()):
+            if isinstance(slot, _stdlib_types.MemberDescriptorType) and slot.__objclass__ is cls:
+                # An empty slot raises ``AttributeError``.
+                with contextlib.suppress(AttributeError):
+                    parts.append(slot.__get__(obj, cls))
+    return parts
 
 
 def _entered(namespace: dict[str, object], seen: dict[int, object]) -> tuple[object, ...]:
@@ -873,13 +947,15 @@ def _kept_module(version: _ModuleVersion) -> _stdlib_types.ModuleType:
 def _namespace_of_version(version: _ModuleVersion) -> dict[str, object]:
     """The namespace that a function of ``version`` sent by value loads into in this process:
     during a job, the job's (``_Job.namespace``); in a worker outside a job, a new one, which it
-    keeps nowhere; in any other process, the dictionary of the module it keeps for the version
-    (``_kept_module``). Where the message being loaded touches it for the first time, its names
-    are recorded first (``_record_held_before``)."""
+    keeps nowhere; in any other process, such as a pool's child, the dictionary of the module it
+    keeps for the version (``_kept_module``). A worker is a process that holds the coordinator's
+    records (``loaded_source.is_worker``), which a pool's ``spawn`` or ``forkserver`` child does
+    not. Where the message being loaded touches the namespace for the first time, its names are
+    recorded first (``_record_held_before``)."""
     job = _job
-    if job.code is not None:
+    if job is not None:
         namespace = job.namespace(version)
-    elif _in_worker:
+    elif loaded_source.is_worker():
         namespace = dict[str, object]()
     else:
         namespace = _kept_module(version).__dict__
@@ -890,13 +966,13 @@ def _namespace_of_version(version: _ModuleVersion) -> dict[str, object]:
 def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
     """The module that a module of ``version`` sent by value loads as in this process: during a
     job, the job's (``_Job.module``); in a worker outside a job, a new one, which it keeps
-    nowhere; in any other process, the one it keeps for the version (``_kept_module``). Where the
-    message being loaded touches its dictionary for the first time, the names it holds are
-    recorded first (``_record_held_before``)."""
+    nowhere; in any other process, the one it keeps for the version (``_kept_module``), as
+    ``_namespace_of_version`` says. Where the message being loaded touches its dictionary for the
+    first time, the names it holds are recorded first (``_record_held_before``)."""
     job = _job
-    if job.code is not None:
+    if job is not None:
         module = job.module(version)
-    elif _in_worker:
+    elif loaded_source.is_worker():
         module = _empty_module(version[0])
     else:
         module = _kept_module(version)
@@ -1002,30 +1078,34 @@ def _set_module_contents(module: _stdlib_types.ModuleType, contents: dict[str, o
 # ``tuple[Any, ...]``, a tuple of any length, fits each tuple form typeshed declares for a dispatch
 # table's reduce value (``pickle.Pickler.dispatch_table``), the form cloudpickle's reduce takes.
 def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
-    """``_JobPickler``'s reduce of ``file``: cloudpickle's, from its ``Pickler.dispatch_table``,
-    with the copy made here, but for a mode holding ``+``, which raises ``TypeError``
-    (``_refuse_file_open_for_update``), since writes to the copy would be lost without an error. A
-    file held in what this pickler sends by value (a function's global, a class attribute, a
-    module's dictionary) reaches this table, never ``_forking_reducer_override``, whose
-    ``PicklingError`` naming what it sent then holds that ``TypeError`` in its message, and as its
-    cause where it is raised. The override refuses a file that ``ForkingPickler`` meets itself
-    before it pickles it, so that ``TypeError`` comes alone.
+    """``_JobPickler``'s reduce of ``file``: the reduce of a copy of it made here, but for a mode
+    holding ``+``, which raises ``TypeError`` (``_refuse_file_open_for_update``), since writes to
+    the copy would be lost without an error, and for the files cloudpickle's reduce, from its
+    ``Pickler.dispatch_table``, gets as they are. A file held in what this pickler sends by value
+    (a function's global, a class attribute, a module's dictionary) reaches this table, never
+    ``_forking_reducer_override``, whose ``PicklingError`` naming what it sent then holds that
+    ``TypeError`` in its message, and as its cause where it is raised. The override refuses a file
+    that ``ForkingPickler`` meets itself before it pickles it, so that ``TypeError`` comes alone.
 
-    The copy, an ``io.StringIO``, is the file's whole decoded text at the character the sender
-    had read to, since a ``StringIO`` is sought by character and the file's ``tell()`` is an
-    opaque number that need not count characters, and it splits lines as the file does
-    (``_copy_splitting_as``). cloudpickle seeks its copy to that number, which can be too large
-    for ``StringIO.seek``, and gives it the default ``newline``, so the copy is made here from the
-    lines the file's own ``readline()`` gives from its start, where ``tell()`` is 0, in
-    cloudpickle's form. A closed file, a standard stream, a file not open for reading and a tty go
-    to cloudpickle as they are: it sends ``sys.stdout`` and ``sys.stderr`` by reference and
-    refuses the rest, so no copy comes of them, and seeking an open one would only flush its
-    buffer, move a descriptor's offset that another process can share, or drop the input a tty
-    has buffered."""
+    The copy, an ``io.StringIO`` with the file's ``name``, is the file's whole decoded text at the
+    character the sender had read to, since a ``StringIO`` is sought by character and the file's
+    ``tell()`` is an opaque number that need not count characters, and it splits lines as the file
+    does (``_copy_splitting_as``): cloudpickle seeks its copy to that number, which can be too
+    large for ``StringIO.seek``, and gives it the default ``newline``. The copy is made from the
+    lines the file's own ``readline()`` gives from its start, where ``tell()`` is 0, and from
+    where the sender had read to (``_lines_read``), and goes with its own reduce (``_file_copy``).
+    A file with no ``name`` or no ``mode`` (over an in-memory buffer or a ``subprocess`` pipe), a
+    closed file, a standard stream, a file not open for reading, a tty and a file with no
+    ``tell()`` go to cloudpickle as they are: it sends ``sys.stdout`` and ``sys.stderr`` by
+    reference and refuses the rest, so no copy comes of them, and seeking an open one would only
+    flush its buffer, move a descriptor's offset that another process can share, or drop the input
+    a tty has buffered."""
     _refuse_file_open_for_update(file)
     cloudpickle_reduce = Pickler.dispatch_table[io.TextIOWrapper]
     if (
-        file.closed
+        not hasattr(file, "name")
+        or not hasattr(file, "mode")
+        or file.closed
         or file in (sys.stdin, sys.stdout, sys.stderr)
         or not file.readable()
         or file.isatty()
@@ -1037,34 +1117,42 @@ def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
         # A file that is not seekable (a pipe) or that ``next()`` is iterating has no ``tell()``;
         # cloudpickle refuses it.
         return cloudpickle_reduce(file)
+    copy = _copy_splitting_as(*_lines_read(file, cookie))
+    if copy is None:
+        raise pickle.PicklingError(
+            f"Pivot cannot copy {file!r}: no newline mode it knows splits the file's text into the "
+            + "lines its readline() gives."
+        )
+    copy.name = file.name
+    return _file_copy, (copy,)
+
+
+def _file_copy(copy: io.StringIO) -> io.StringIO:
+    """The copy of a text file that ``_reduce_text_file`` sends, which pickle loads with the
+    copy's own reduce: pickle refuses a reduce of the file in that form, as it names the class of
+    the object it makes, ``io.StringIO``, which is not the file's."""
+    return copy
+
+
+def _lines_read(file: io.TextIOWrapper, cookie: int) -> tuple[str, list[int], list[int]]:
+    """The whole decoded text of ``file``, a text file open for reading at ``cookie``, its
+    ``tell()``, the lengths of the lines its ``readline()`` gives from its start and the lengths of
+    those it gives from ``cookie``, where the file is left. Only the text and the lengths outlast
+    the call: the file can be large. An ``OSError`` raises ``pickle.PicklingError`` naming the
+    file, as cloudpickle refuses a file that cannot be read."""
     try:
-        file.seek(0)
-        reduced = cloudpickle_reduce(file)
-        file.seek(0)
-        lines = list(iter(file.readline, ""))
-        file.seek(cookie)
-        rest = file.read()
-    finally:
-        file.seek(cookie)
-    match reduced:
-        case (rebuild, (io.StringIO(),)):
-            text = "".join(lines)
-            copy = _copy_splitting_as(text, lines)
-            if copy is None:
-                raise pickle.PicklingError(
-                    f"Pivot cannot copy {file!r}: no newline mode it knows splits the file's text "
-                    + "into the lines its readline() gives."
-                )
-            # Not before the copy's start where the file changed between the reads.
-            copy.seek(max(0, len(text) - len(rest)))
-            copy.name = file.name
-            return rebuild, (copy,)
-        case _:
-            raise pickle.PicklingError(
-                f"cloudpickle {cloudpickle.__version__} reduces {file!r} in a form Pivot does not "
-                + "read, so Pivot cannot seek its copy to where the file was read to. Pivot "
-                + f"supports {_SUPPORTED_CLOUDPICKLE}."
-            )
+        try:
+            file.seek(0)
+            lines = list(iter(file.readline, ""))
+            file.seek(cookie)
+            rest = [len(line) for line in iter(file.readline, "")]
+        finally:
+            file.seek(cookie)
+    except OSError as error:
+        raise pickle.PicklingError(
+            f"Cannot pickle file {file.name} as it cannot be read"
+        ) from error
+    return "".join(lines), [len(line) for line in lines], rest
 
 
 # The ``newline`` modes ``_copy_splitting_as`` tries, in order. A file opened with ``newline=None``
@@ -1072,18 +1160,35 @@ def _reduce_text_file(file: io.TextIOWrapper) -> str | tuple[Any, ...]:
 _COPY_NEWLINES: Final = ("\n", "", "\r", "\r\n")
 
 
-def _copy_splitting_as(text: str, lines: list[str]) -> io.StringIO | None:
-    """An ``io.StringIO`` of ``text``, the joined ``lines`` a text file's ``readline()`` gave,
-    whose ``readline()`` gives those ``lines``: with the first ``newline`` of ``_COPY_NEWLINES``
-    that splits ``text`` so, since ``TextIOWrapper`` keeps its own private. Where several do, the
-    copy reads ``text`` alike under each. None where none does."""
+def _copy_splitting_as(text: str, lines: list[int], rest: list[int]) -> io.StringIO | None:
+    """An ``io.StringIO`` of ``text``, a text file's whole decoded text, at the character where
+    the file's rest starts, whose ``readline()`` gives lines of the lengths ``lines`` from its
+    start and of the lengths ``rest`` from there, as the file's own ``readline()`` gave them from
+    its start and from where the sender had read to (``_lines_read``): with the first ``newline``
+    of ``_COPY_NEWLINES`` that splits ``text`` so both ways, since ``TextIOWrapper`` keeps its own
+    private. Lengths suffice while the file is unchanged: the lines ``readline()`` gives join into
+    the text it reads, so two splits of one text into lines of the same lengths are the same
+    lines, and the file's rest, read from the ``tell()`` the sender had, is the end of its text.
+    None where no mode splits it so."""
+    # Not before the copy's start where the file grew between the reads: no mode then splits it.
+    start = max(0, len(text) - sum(rest))
     for newline in _COPY_NEWLINES:
-        copy = io.StringIO(newline=newline)
-        # ``__setstate__``, with which pickle restores a ``StringIO``, keeps ``text`` as it is,
-        # where the constructor and ``write`` turn its ``"\n"`` into ``"\r"`` or ``"\r\n"``.
-        copy.__setstate__((text, newline, 0, None))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType] - typeshed declares no StringIO.__setstate__
-        if all(copy.readline() == line for line in lines):
-            return copy
+        if newline in {"\n", ""}:
+            # Under these modes the constructor keeps ``text`` as it is, in one copy.
+            copy = io.StringIO(text, newline=newline)
+        else:
+            copy = io.StringIO(newline=newline)
+            # ``__setstate__``, with which pickle restores a ``StringIO``, keeps ``text`` as it is,
+            # where the constructor turns its ``"\n"`` into ``"\r"`` or ``"\r\n"``, at the cost of
+            # a second copy while it runs.
+            copy.__setstate__((text, newline, 0, None))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType] - typeshed declares no StringIO.__setstate__
+        if all(len(copy.readline()) == length for length in lines):
+            copy.seek(start)
+            if all(len(copy.readline()) == length for length in rest):
+                copy.seek(start)
+                return copy
+        # Closing frees its buffer before the next mode's copy is made: the text can be large.
+        copy.close()
     return None
 
 
@@ -1251,14 +1356,14 @@ def _init_worker(
 ) -> None:
     """Loky worker initializer: set the worker's default start method to ``spawn``, have its
     ``ForkingPickler`` send with Pivot's pickler what cloudpickle sends by value and what only
-    cloudpickle pickles (``_install_forking_override``), keep nothing for a module version outside
-    a job (``_in_worker``), stop the worker when it is told to or ``parent_pid`` dies
-    (``worker.unwind_when_stopped``), record the user modules each stage imports
-    (``worker.install_import_hooks``), keep the digests of the user code the coordinator loaded
-    (``loaded_source.set_coordinator``), record the user modules the worker imported before this
-    ran, as ``sitecustomize`` or a ``.pth`` file does (``loaded_source.record_unseen_modules``),
-    and import user code through discovery's checked loader when a discovery's import session for
-    ``user_code_root`` lasts.
+    cloudpickle pickles (``_install_forking_override``), stop the worker when it is told to or
+    ``parent_pid`` dies (``worker.unwind_when_stopped``), record the user modules each stage
+    imports (``worker.install_import_hooks``), keep the digests of the user code the coordinator
+    loaded (``loaded_source.set_coordinator``), which also makes the worker keep nothing for a
+    module version outside a job (``_namespace_of_version``), record the user modules the worker
+    imported before this ran, as ``sitecustomize`` or a ``.pth`` file does
+    (``loaded_source.record_unseen_modules``), and import user code through discovery's checked
+    loader when a discovery's import session for ``user_code_root`` lasts.
 
     A loky worker starts with ``"loky"`` as its default start method
     (``LokyProcess._start_method``), which each ``spawn`` or ``forkserver`` child of the worker is
@@ -1266,10 +1371,8 @@ def _init_worker(
     pool from forking the worker, whose parent-watch thread a fork would not carry. What a stage's
     pools then send by value, and why, is in ``_forking_reducer_override``.
     """
-    global _in_worker
     mp.set_start_method("spawn", force=True)
     _install_forking_override()
-    _in_worker = True
     worker.unwind_when_stopped(parent_pid)
     worker.install_import_hooks()
     loaded_source.set_coordinator(coordinator_sources)

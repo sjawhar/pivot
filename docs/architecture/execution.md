@@ -121,11 +121,12 @@ event, so logs cannot cross run boundaries. A manager that cannot be reached whe
   from its file
 
 Inside what goes by value, `ForkingPickler`'s own reducers still apply, so a `Queue` or a `Pipe`
-that a nested process target captures passes its descriptors to the child; a module copy that has
-a version goes by value even where `sys.modules` holds another module of its name; a text file
-open for reading arrives as a copy that keeps the sender's newline mode; and `sys.stdin`,
-`sys.stdout` and `sys.stderr` keep cloudpickle's handling, while any other file open for update
-is refused.
+that a nested process target captures passes its descriptors to the child, but for its reducer of a
+`functools.partial`, which drops the attributes `functools.update_wrapper` sets; a module copy
+that has a version goes by value even where `sys.modules` holds another module of its name; a text
+file open for reading arrives as a copy that keeps the sender's newline mode, so each `readline()`
+of it from where the sender had read to returns the file's; and `sys.stdin`, `sys.stdout` and
+`sys.stderr` keep cloudpickle's handling, while any other file open for update is refused.
 
 ### Module globals in a stage's pool
 
@@ -134,10 +135,12 @@ holds with the coordinator's record of it (`core._MODULES`): a function sent by 
 and a module object sent by value loads as its module, so a pool's initializer and per-child state
 in module globals work as in a plain `multiprocessing` program; without a record each load gets its
 own. In the worker, a version's namespace is the job's own for the length of the job
-(`core.job_scope`): what a pool returns loads into the globals the stage's own code of that module
-runs in, so it, and an instance the stage built, read the stage's current module values, and the
-job's end drops it all, so nothing one stage sets that way reaches the next. A class sent by value
-gets the sender's class attributes on each load, undoing a task's change to one.
+(`core.execute_stage_as_job`, which the engine submits for each stage): what a pool returns loads
+into the globals the stage's own code of that module runs in, wherever the stage info the
+coordinator sent holds that code (`core._code_reached`), so it, and an instance the stage built,
+read the stage's current module values, and the job's end drops it all, so nothing one stage sets
+that way reaches the next. A class sent by value gets the sender's class attributes on each load,
+undoing a task's change to one.
 
 ### Pool Size
 

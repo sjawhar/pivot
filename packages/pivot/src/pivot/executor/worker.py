@@ -66,7 +66,6 @@ from pivot import (
     types,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.executor import core
 from pivot.storage import artifact_lock, cache, listing, lock, naming, ownership, state
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -1713,9 +1712,8 @@ def execute_stage(
 
     A stage interrupted by a stop signal (``unwind_when_stopped``) fails without committing
     anything. After SIGTERM or the death of its Pivot process, the worker exits once the stage
-    has unwound instead of returning. The stage runs as a job (``core.job_scope``): what its pools
-    send back reads the module values the stage's own code set, and the namespaces those loads use
-    go when the stage ends.
+    has unwound instead of returning. The engine runs it in a worker as a job of that worker
+    (``core.execute_stage_as_job``).
     """
     invocation = state_dir_mod.begin_invocation(
         report=False,
@@ -1723,8 +1721,7 @@ def execute_stage(
     )
     try:
         _begin_stage()
-        with core.job_scope(stage_info["func"]):
-            result = _execute_stage(stage_name, stage_info, cache_dir, output_queue)
+        result = _execute_stage(stage_name, stage_info, cache_dir, output_queue)
     except WorkerTerminated:
         # Raised outside the stage's own error handling, as while its logging is set up.
         result = StageResult(

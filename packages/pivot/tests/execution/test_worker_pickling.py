@@ -16,15 +16,17 @@ In a worker, ``ForkingPickler``, with which a stage's own process pools pickle, 
 cloudpickle sends by value as the coordinator does, a copy of a ``TypeVar`` among it, sends as
 cloudpickle does each object of a type only cloudpickle pickles (a module, a mapping proxy, a code
 object, ...) but a text file, which it refuses where it is open for update and else, where
-cloudpickle copies it, sends at the character its sender had read to, alone or inside what it
-sends by value, and pickles everything else as it would alone
+cloudpickle copies it, sends at the character its sender had read to, with its newline mode,
+alone or inside what it sends by value, and pickles everything else as it would alone, but a
+``functools.partial`` inside what it sends by value, which keeps its attributes
 (``executor.core._forking_reducer_override``). A function it sends with one version of its
 module's code loads, in a pool's child, into the one namespace that process keeps for that
 version, and a module it sends with that version loads as that namespace's module, with its own
 values over the stale ones its functions carry, whichever of them one message loads first. In a
 worker, while a job runs, the function loads into the globals of the job's own code of that
-version and the module as the job's own copy of it, else into a namespace and as a module made
-for the job, and the job's end drops them. Those tests run in this process and start no other.
+version, wherever the stage info the coordinator sent holds it, and the module as the job's own
+copy of it, else into a namespace and as a module made for the job, and the job's end drops them.
+Those tests run in this process and start no other.
 """
 
 from __future__ import annotations
@@ -1196,6 +1198,39 @@ def test_a_stage_pool_sends_a_connection_a_copy_captures_as_the_standard_library
     assert inside_a_copy == alone, "inside a copy the connection should go as it goes alone"
 
 
+# A project module that holds a `functools.partial` to which `functools.update_wrapper` gave its
+# base's name, which its function reads.
+_NAMED_PARTIAL = """\
+import functools
+
+
+def scale(factor, value):
+    return factor * value
+
+
+double = functools.update_wrapper(functools.partial(scale, 2), scale)
+
+
+def describe():
+    return double.__name__, double(3)
+"""
+
+
+def test_a_stage_pool_sends_a_partial_a_copy_holds_with_its_attributes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``functools.partial`` that a copy of a project function holds as a global arrives inside
+    the copy with the attributes ``functools.update_wrapper`` set on it: inside what goes by value
+    a partial goes with pickle's own reduce, which keeps its ``__dict__``, not with the reducer
+    ``multiprocessing.reduction`` registers on ``ForkingPickler`` for a partial, which drops it."""
+    describe = _helper_held_copies(monkeypatch, _NAMED_PARTIAL, "wp_partial")["describe"]
+    _helper_install_override(monkeypatch)
+
+    loaded = pickle.loads(reduction.ForkingPickler.dumps(describe))
+
+    assert loaded() == ("scale", 6), "the partial should keep the name update_wrapper gave it"
+
+
 # Each value reaches the override, whole or in part: the C pickler pickles an exact `int`, `str`,
 # `list` or `dict` itself before it asks the override, but not what such a list or dict holds.
 @pytest.mark.parametrize(
@@ -1354,17 +1389,28 @@ def override_with_no_module_versions(monkeypatch: pytest.MonkeyPatch) -> None:
     kept per module version (``executor_core._MODULES``) and no job running
     (``executor_core._job``), all restored when the test ends."""
     monkeypatch.setattr(executor_core, "_MODULES", {})
-    monkeypatch.setattr(executor_core, "_job", executor_core._Job())
+    monkeypatch.setattr(executor_core, "_job", None)
     _helper_install_override(monkeypatch)
 
 
-def _helper_send(monkeypatch: pytest.MonkeyPatch, obj: object, records: dict[str, str]) -> Any:
+def _helper_send(
+    monkeypatch: pytest.MonkeyPatch,
+    obj: object,
+    records: dict[str, str],
+    *,
+    in_worker: bool = False,
+) -> Any:
     """``obj``, a function, a module or a tuple of them, sent through ``ForkingPickler`` by a
-    worker that started with the coordinator's ``records``, and loaded in this process, as a
-    pool's child loads it. The records are restored when the test ends."""
+    process that holds the coordinator's ``records``, as a worker does, and loaded in this
+    process: as a pool's ``spawn`` child loads it, without the coordinator's records, or, where
+    ``in_worker``, as the worker loads what a pool's child sends back, with them. The records are
+    restored when the test ends."""
     monkeypatch.setattr(loaded_source, "_coordinator", None)
     loaded_source.set_coordinator(records)
-    return pickle.loads(reduction.ForkingPickler.dumps(obj))
+    data = reduction.ForkingPickler.dumps(obj)
+    if not in_worker:
+        monkeypatch.setattr(loaded_source, "_coordinator", None)
+    return pickle.loads(data)
 
 
 def _helper_held_module(
@@ -1691,9 +1737,9 @@ def test_a_project_module_a_pool_returns_loads_as_the_jobs_own_copy(
     sent = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     vars(sent)["MODEL"] = 9
 
-    with executor_core.job_scope(pipe["init"]):
+    with executor_core._job_scope({"func": pipe["init"]}):
         pipe["init"](5)
-        loaded = _helper_send(monkeypatch, sent, {"wp_shared": "v1"})
+        loaded = _helper_send(monkeypatch, sent, {"wp_shared": "v1"}, in_worker=True)
 
     assert loaded is pipe["wp_shared"], "the module should load as the job's own copy"
     assert loaded.MODEL == 5, "the job's copy should keep the value the job set"
@@ -1748,9 +1794,9 @@ def test_a_function_a_pool_returns_loads_into_the_globals_of_the_jobs_own_code(
     sent["VALUE"] = 3
     held = set(stage.__globals__)
 
-    with executor_core.job_scope(stage):
+    with executor_core._job_scope({"func": stage}):
         stage(7)
-        get_both = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"})
+        get_both = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
 
     assert get_both.__globals__ is stage.__globals__, "it should load into the stage's globals"
     assert get_both() == (7, "sent"), "it should read the job's value and the global it added"
@@ -1770,12 +1816,12 @@ def test_the_next_job_on_a_worker_loads_into_its_own_globals_with_nothing_of_the
     sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
     records = {"wp_job": "v1"}
 
-    with executor_core.job_scope(first):
+    with executor_core._job_scope({"func": first}):
         first(2)
-        first_get = _helper_send(monkeypatch, sent["get_both"], records)
-    with executor_core.job_scope(second):
+        first_get = _helper_send(monkeypatch, sent["get_both"], records, in_worker=True)
+    with executor_core._job_scope({"func": second}):
         second(3)
-        second_get = _helper_send(monkeypatch, sent["get_value"], records)
+        second_get = _helper_send(monkeypatch, sent["get_value"], records, in_worker=True)
 
     assert first_get() == (2, "sent"), "the first job's function should read the first job's value"
     assert second_get.__globals__ is second.__globals__, "it should load into the next stage's"
@@ -1795,12 +1841,12 @@ def test_a_function_of_a_version_the_jobs_code_lacks_loads_into_a_namespace_made
     sent = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
     records = {"wp_versioned": "v1"}
 
-    with executor_core.job_scope(stage):
-        set_value = _helper_send(monkeypatch, sent["set_value"], records)
+    with executor_core._job_scope({"func": stage}):
+        set_value = _helper_send(monkeypatch, sent["set_value"], records, in_worker=True)
         set_value(7)
-        get_value = _helper_send(monkeypatch, sent["get_value"], records)
-    with executor_core.job_scope(stage):
-        next_get_value = _helper_send(monkeypatch, sent["get_value"], records)
+        get_value = _helper_send(monkeypatch, sent["get_value"], records, in_worker=True)
+    with executor_core._job_scope({"func": stage}):
+        next_get_value = _helper_send(monkeypatch, sent["get_value"], records, in_worker=True)
 
     assert get_value.__globals__ is set_value.__globals__, "both should load into one namespace"
     assert get_value() == 7, "the second should read the global the first set"
@@ -1862,6 +1908,70 @@ def _helper_through_module_copy(step: Callable[..., object]) -> object:
     return module
 
 
+def _helper_through_list(step: Callable[..., object]) -> object:
+    return [step]
+
+
+def _helper_through_tuple(step: Callable[..., object]) -> object:
+    return (step,)
+
+
+def _helper_through_set(step: Callable[..., object]) -> object:
+    return {step}
+
+
+def _helper_through_frozenset(step: Callable[..., object]) -> object:
+    return frozenset({step})
+
+
+def _helper_through_dict_value(step: Callable[..., object]) -> object:
+    return {"step": step}
+
+
+def _helper_through_dict_key(step: Callable[..., object]) -> object:
+    return {step: "step"}
+
+
+def _helper_through_partial(step: Callable[..., object]) -> object:
+    return functools.partial(step)
+
+
+def _helper_returns(value: object) -> object:
+    """What the partial samples below wrap: a function of this test module, whose globals the
+    search does not enter."""
+    return value
+
+
+def _helper_through_partial_argument(step: Callable[..., object]) -> object:
+    return functools.partial(_helper_returns, step)
+
+
+def _helper_through_partial_keyword(step: Callable[..., object]) -> object:
+    return functools.partial(_helper_returns, value=step)
+
+
+def _helper_through_instance(step: Callable[..., object]) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose
+    ``__dict__`` holds ``step``."""
+    holder = type("Holder", (), {})()
+    vars(holder)["step"] = step
+    return holder
+
+
+def _helper_through_slot(step: Callable[..., object]) -> object:
+    """An instance of a class defined in a function, which cloudpickle sends by value, whose
+    slot holds ``step``."""
+
+    @final
+    class Holder:
+        __slots__ = ("step",)
+
+        def __init__(self, step: Callable[..., object]) -> None:
+            self.step = step
+
+    return Holder(step)
+
+
 @pytest.mark.usefixtures("override_with_no_module_versions")
 @pytest.mark.parametrize(
     "hold",
@@ -1876,6 +1986,17 @@ def _helper_through_module_copy(step: Callable[..., object]) -> object:
         pytest.param(_helper_through_default, id="default"),
         pytest.param(_helper_through_wrapped, id="wrapped"),
         pytest.param(_helper_through_module_copy, id="module-copy"),
+        pytest.param(_helper_through_list, id="list"),
+        pytest.param(_helper_through_tuple, id="tuple"),
+        pytest.param(_helper_through_set, id="set"),
+        pytest.param(_helper_through_frozenset, id="frozenset"),
+        pytest.param(_helper_through_dict_value, id="dict-value"),
+        pytest.param(_helper_through_dict_key, id="dict-key"),
+        pytest.param(_helper_through_partial, id="partial"),
+        pytest.param(_helper_through_partial_argument, id="partial-argument"),
+        pytest.param(_helper_through_partial_keyword, id="partial-keyword"),
+        pytest.param(_helper_through_instance, id="instance"),
+        pytest.param(_helper_through_slot, id="slot"),
     ],
 )
 def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_any_way(
@@ -1883,15 +2004,36 @@ def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_an
 ) -> None:
     """During a job whose stage function reaches a copy of a function of a module version only
     through a class sent by value (a method, a static method, a class method, a property, a base),
-    a bound method, a closure, a default, ``__wrapped__`` or a module copy, a function of that
-    version that a pool's child sends back loads into that copy's globals."""
+    a bound method, a closure, a default, ``__wrapped__``, a module copy, an item of a list, a
+    tuple, a set, a frozenset or a dict (a value or a key), a ``functools.partial`` (its function,
+    an argument or a keyword) or an instance of a class sent by value (its ``__dict__`` or a
+    slot), a function of that version that a pool's child sends back loads into that copy's
+    globals."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(reached)
     sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
 
-    with executor_core.job_scope(stage["run"]):
-        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"})
+    with executor_core._job_scope({"func": stage["run"]}):
+        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
+
+    assert loaded.__globals__ is reached.__globals__, "it should load into the job's own globals"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_beside_the_stage_function(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """During a job whose stage function holds nothing of a module version, a copy of a function
+    of that version that another part of what the coordinator sent holds (here an instance of a
+    class sent by value in the stage's params) is the job's own code too: a function of that
+    version that a pool's child sends back loads into that copy's globals."""
+    reached = _helper_job_function(monkeypatch, "get_value")
+    run = _helper_held_copies(monkeypatch, "def run():\n    return 1\n", "wp_stage")["run"]
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+
+    with executor_core._job_scope({"func": run, "params": _helper_through_instance(reached)}):
+        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
 
     assert loaded.__globals__ is reached.__globals__, "it should load into the job's own globals"
 
@@ -1936,8 +2078,8 @@ def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_nam
     stage["held"] = hold(monkeypatch, reached)
     sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
 
-    with executor_core.job_scope(stage["run"]):
-        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"})
+    with executor_core._job_scope({"func": stage["run"]}):
+        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
 
     assert loaded.__globals__ is not reached.__globals__, "it should load into a made namespace"
     assert loaded() == (0, "sent"), "it should read the values it carried"
@@ -1945,19 +2087,23 @@ def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_nam
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
 def test_a_worker_between_jobs_keeps_nothing_it_loads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """In a worker outside a job, each function and each module of a version that a pool's child
-    sends back loads into a namespace and as a module of its own, which the worker keeps nowhere,
-    as where the sender holds no record of the module."""
-    monkeypatch.setattr(executor_core, "_in_worker", True)
+    """In a worker, a process that holds the coordinator's records, outside a job, each function
+    and each module of a version that a pool's child sends back loads into a namespace and as a
+    module of its own, which the worker keeps nowhere, as where the sender holds no record of the
+    module: also after a job whose code held that version's function and module, whose end
+    dropped them."""
     copies = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     records = {"wp_versioned": "v1", "wp_shared": "v1"}
+    with executor_core._job_scope({"func": copies["set_value"], "sent_submodules": (shared,)}):
+        # A load during the job finds this version's function and module in the job's code.
+        _helper_send(monkeypatch, (copies["get_value"], shared), records, in_worker=True)
 
-    set_value = _helper_send(monkeypatch, copies["set_value"], records)
+    set_value = _helper_send(monkeypatch, copies["set_value"], records, in_worker=True)
     set_value(7)
-    get_value = _helper_send(monkeypatch, copies["get_value"], records)
-    first = _helper_send(monkeypatch, shared, records)
-    second = _helper_send(monkeypatch, shared, records)
+    get_value = _helper_send(monkeypatch, copies["get_value"], records, in_worker=True)
+    first = _helper_send(monkeypatch, shared, records, in_worker=True)
+    second = _helper_send(monkeypatch, shared, records, in_worker=True)
 
     assert get_value.__globals__ is not set_value.__globals__, "each should get its own namespace"
     assert get_value() == 0, "the second should read the value it carried"
@@ -2335,6 +2481,42 @@ def test_a_stage_pool_sends_a_text_file_open_for_reading_with_its_newline_mode(
     assert [loaded.readline(), loaded.readline()] == sender_next, "the copy should read as the file"
 
 
+@pytest.mark.parametrize(
+    ("data", "newline", "read"),
+    [
+        pytest.param(b"a\r\nb\r\nc\r\n", "\r\n", 2, id="crlf-read-into-a-line-ending"),
+        pytest.param(b"", None, 0, id="empty"),
+        pytest.param(b"\r", None, 0, id="only-cr-universal"),
+        pytest.param(b"\r", "", 0, id="only-cr-untranslated"),
+        pytest.param(b"\r", "\n", 0, id="only-cr-lf"),
+        pytest.param(b"\r", "\r", 0, id="only-cr-cr"),
+        pytest.param(b"\r", "\r\n", 0, id="only-cr-crlf"),
+    ],
+)
+def test_a_stage_pool_sends_a_text_file_whose_copy_reads_each_line_on_as_the_file_does(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    data: bytes,
+    newline: str | None,
+    read: int,
+) -> None:
+    """Each ``readline()`` of the copy of a text file open for reading returns what the same
+    ``readline()`` of the file returns, from where the sender had read to until the end: also
+    where the sender read into the middle of a ``\\r\\n`` under ``newline="\\r\\n"``, from where a
+    mode that splits the whole text as the file does (``"\\n"``) splits the rest otherwise; for an
+    empty file; and for a file of only ``\\r`` under each ``newline`` mode."""
+    path = tmp_path / "data.txt"
+    path.write_bytes(data)
+    _helper_install_override(monkeypatch)
+
+    with open(path, encoding="utf-8", newline=newline) as file:
+        file.read(read)
+        loaded = pickle.loads(reduction.ForkingPickler.dumps(file))
+        sender_rest = list(iter(file.readline, ""))
+
+    assert list(iter(loaded.readline, "")) == sender_rest, "the copy should read on as the file"
+
+
 def test_a_stage_pool_leaves_a_text_file_where_it_was_when_its_rest_does_not_decode(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
@@ -2356,6 +2538,29 @@ def test_a_stage_pool_leaves_a_text_file_where_it_was_when_its_rest_does_not_dec
     assert isinstance(raised.value.__cause__, UnicodeDecodeError), (
         "the decode error should cause it"
     )
+    assert sender_at == cookie, "the sender's file should stay where it was"
+
+
+def test_a_stage_pool_refuses_a_text_file_it_cannot_read_as_cloudpickle_does(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A text file open for reading over a descriptor that cannot be read (one opened write-only)
+    is refused as cloudpickle refuses a file that cannot be read, with a ``PicklingError`` that
+    names the file, inside the override's ``PicklingError``, and the sender's file stays where it
+    was."""
+    path = tmp_path / "data.txt"
+    path.write_text("first\nsecond\n", encoding="utf-8")
+    _helper_install_override(monkeypatch)
+    descriptor = os.open(path, os.O_WRONLY)
+
+    with open(descriptor, encoding="utf-8") as file:
+        cookie = file.tell()
+        with pytest.raises(pickle.PicklingError, match="cannot be read") as raised:
+            reduction.ForkingPickler.dumps(file)
+        sender_at = file.tell()
+
+    assert isinstance(raised.value.__cause__, pickle.PicklingError), "the refusal should cause it"
+    assert f"file {descriptor} " in str(raised.value), "the refusal should name the file"
     assert sender_at == cookie, "the sender's file should stay where it was"
 
 

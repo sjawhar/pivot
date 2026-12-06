@@ -95,10 +95,15 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     message, whichever comes first (`core._HELD_BEFORE_MESSAGE`), so a pool's initializer and
     per-child state in module globals, `helpers.MODEL = m` included, work as in a plain
     `multiprocessing` program. In a worker, a version's namespace is the job's own for the length
-    of the job (`core.job_scope`, which `worker.execute_stage` enters): the globals dict of the
-    job's own code of that version, and its module the job's own copy, else ones made for the
-    job, all dropped when the job ends; outside a job the worker keeps none. So what a pool
-    returns reads the stage's current module values, and nothing a job loaded reaches the next.
+    of the job (`core._job_scope`, which `core.execute_stage_as_job`, what the engine submits for
+    each stage, enters around `worker.execute_stage`): the globals dict of the job's own code of
+    that version and its module the job's own copy, found anywhere in the stage info the
+    coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value
+    and their instances, exact lists, tuples, sets, frozensets and dicts, and partials), else ones
+    made for the job, all dropped when the job ends; outside a job the worker, a process that holds
+    the coordinator's records (`loaded_source.is_worker`), keeps none. Job code that only an object
+    of a class sent by reference holds is not found. So what a pool returns reads the stage's
+    current module values, and nothing a job loaded reaches the next.
     The version is the one whose module's dictionary is the function's globals or the module's
     own, found by identity, so a child sends on the version it got, else the worker's coordinator
     record of the module (`loaded_source.coordinator_record`). With neither, and for code of a
@@ -125,11 +130,14 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     copy, goes by value as a class does (`core._sent_by_value`).
     Inside what goes by value, `core._JobPickler` keeps the reducers of the `ForkingPickler` dump
     it serves, so a `Queue` or a `Pipe` that a nested process target captures still passes its
-    descriptors to the child as the standard library does; a module copy that has a version goes
-    by value even where `sys.modules` holds another module of its name (one a stage body
-    imported); a read-only file's copy keeps the sender's `newline` mode
-    (`core._copy_splitting_as`); and `sys.stdin`, `sys.stdout` and `sys.stderr` keep cloudpickle's
-    handling whatever their mode, before the `+` refusal can reach them.
+    descriptors to the child as the standard library does, but for its reducer of a
+    `functools.partial`, which drops the attributes `functools.update_wrapper` sets, so a partial
+    goes as pickle sends it; a module copy that has a version goes by value even where
+    `sys.modules` holds another module of its name (one a stage body imported); a read-only file's
+    copy keeps the sender's `newline` mode, so each `readline()` of it from where the sender had
+    read to returns the file's (`core._copy_splitting_as`); and `sys.stdin`, `sys.stdout` and
+    `sys.stderr` keep cloudpickle's handling whatever their mode, before the `+` refusal can reach
+    them.
     Under loky's start method a stage's default-context `Queue`, `SimpleQueue` and `Process`
     pickled with loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`
