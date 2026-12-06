@@ -2645,16 +2645,19 @@ def _helper_hold_the_idle_condition(
         pytest.param(_helper_hold_the_idle_condition, id="idle-condition"),
     ],
 )
+@pytest.mark.parametrize("failed_reload", [False, True], ids=["alone", "after-failed-reload"])
 async def test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named(
     monkeypatch: pytest.MonkeyPatch,
     hold: Callable[[engine.Engine, pytest.MonkeyPatch], tuple[anyio.Event, anyio.Event]],
+    failed_reload: bool,
 ) -> None:
     """A ``run`` C that asks for its id reaches the engine while run A ends: while A's ``idle``
     is sent, or while A's end waits to notify the tasks that wait for the engine to be idle.
-    A's ``idle``, with A's id, comes before C's ``active``. C runs under the id its reply
-    named, which its run-history record takes (``Engine._orchestrate_execution``), and its
-    stage event and its ``idle`` carry that id, with no ``engine_state_changed`` event between
-    C's ``active`` and its ``idle``."""
+    A's ``idle`` comes before C's ``active``, with A's id, or with none when A's end first
+    replayed a reload deferred to it that started no run (it failed). C runs under the id its
+    reply named, which its run-history record takes (``Engine._orchestrate_execution``), and
+    its stage event and its ``idle`` carry that id, with no ``engine_state_changed`` event
+    between C's ``active`` and its ``idle``."""
     send, answers = _helper_reply_stream()
     async with send, answers:
         async with _helper_queue_engine(monkeypatch) as queue:
@@ -2664,10 +2667,18 @@ async def test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named(
                 "_orchestrate_execution",
                 functools.partial(_helper_run_that_starts_a_stage, queue),
             )
+            reloads = list[engine_types.CodeOrConfigChanged]()
+
+            async def reload_that_starts_no_run(event: engine_types.CodeOrConfigChanged) -> None:
+                reloads.append(event)
+
+            monkeypatch.setattr(eng, "_handle_code_or_config_changed", reload_that_starts_no_run)
             queue.holds[1] = anyio.Event()
             reached, release = hold(eng, monkeypatch)
             await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
             await anyio.wait_all_tasks_blocked()
+            if failed_reload:
+                eng._reload_pending = {"pipeline.py"}
             queue.release.set()
             with anyio.fail_after(_TIMEOUT):
                 await reached.wait()
@@ -2683,10 +2694,11 @@ async def test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named(
         run_c = _helper_named_id(answers)
 
     run_a = queue.runs[0].run_id
+    assert [event["paths"] for event in reloads] == ([["pipeline.py"]] if failed_reload else [])
     assert emitted == [
         ("engine_state_changed", engine_types.EngineState.ACTIVE, run_a),
         ("stage_started", None, run_a),
-        ("engine_state_changed", engine_types.EngineState.IDLE, run_a),
+        ("engine_state_changed", engine_types.EngineState.IDLE, "" if failed_reload else run_a),
         ("engine_state_changed", engine_types.EngineState.ACTIVE, run_c),
         ("stage_started", None, run_c),
         ("engine_state_changed", engine_types.EngineState.IDLE, run_c),

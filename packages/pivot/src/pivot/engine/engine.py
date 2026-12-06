@@ -1614,14 +1614,22 @@ class Engine:
                 )
         finally:
             self._running_request = None
-            pending_reload = self._reload_pending is not None
-            pending_restart = bool(self._restart_pending)
+            replays = self._reload_pending is not None or bool(self._restart_pending)
+            # The run's state and its id are cleared together, with no yield between, so a
+            # ``run`` the input loop takes at any later yield starts its run under its own id,
+            # which this end neither stamps on its ``idle`` nor clears. The ``idle`` carries the
+            # ended run's id when nothing waits to replay, and none after a replay. ``_emit_idle``
+            # takes a free ``_emit_lock`` without yielding (``fast_acquire``) and queues for a
+            # held one in order, so the ``idle`` goes out before a new run's ``active``. Its sends
+            # yield, and so does the condition's entry, which comes after the ``idle``.
+            ended = "" if replays else (self._current_run_id or "")
+            self._run_state = _RunState.IDLE
+            self._state = EngineState.IDLE
+            self._current_run_id = None
 
-            if pending_reload or pending_restart:
-                self._run_state = _RunState.IDLE
-                self._state = EngineState.IDLE
-                self._current_run_id = None
-
+            # Only when something waits: a replay that yields with nothing to do would let a run
+            # start before this run's ``idle``, which the check below would then never send
+            if replays:
                 # Process deferred reload before restart (reload may change stage list)
                 reload_pending = self._reload_pending
                 if reload_pending is not None:
@@ -1636,24 +1644,7 @@ class Engine:
 
                 await self._replay_restarts()
 
-                if self._run_state == _RunState.IDLE and not self._has_pending_work():
-                    # No run is in progress: the run's id was cleared with its state above and
-                    # no replay started one, so its ``idle`` carries no id. It goes out before
-                    # the condition's entry, which yields, as below.
-                    await self._emit_idle("")
-                    async with self._idle_condition:
-                        self._idle_condition.notify_all()
-            else:
-                # The run's state and its id are cleared together, with no yield between, so a
-                # ``run`` the input loop takes at any later yield starts its run under its own
-                # id, which this end neither stamps on its ``idle`` nor clears. ``_emit_idle``
-                # takes a free ``_emit_lock`` without yielding (``fast_acquire``) and queues for
-                # a held one in order, so the ``idle`` goes out before that run's ``active``. Its
-                # sends yield, and so does the condition's entry, which comes after the ``idle``.
-                ended = self._current_run_id or ""
-                self._run_state = _RunState.IDLE
-                self._state = EngineState.IDLE
-                self._current_run_id = None
+            if self._is_idle():
                 await self._emit_idle(ended)
                 async with self._idle_condition:
                     self._idle_condition.notify_all()
