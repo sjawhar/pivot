@@ -5855,24 +5855,24 @@ def _read_layout(cls: type[Any]) -> _Layout:
     if _class_weakrefoffset(cls) > 0 and _class_weakrefoffset(solid) <= 0:
         size += _POINTER_SIZE
     known = solid is object or id(solid) in _SOLID_READERS or _on_mro(solid, BaseException)
-    descriptor = instance_readers(cls)[0]
-    # An instance dict no C descriptor reads (a class shadows it with a `__dict__` property) is
-    # state no form can show without running that class's code.
+    descriptor = instance_descriptors(cls).dict_descriptor
+    # An instance dict no C descriptor reads (that of a class that gives its instances their
+    # `__dict__` and defines `__dict__` itself, a subclass of `asyncio.Future`) is state no form
+    # can show without running that class's code.
     shown = descriptor is not None or _class_dictoffset(cls) == 0
     return _Layout(
         known and shown and size == _class_basicsize(cls), solid, tuple(slots), descriptor
     )
 
 
-# The C descriptors that read an instance's state (`instance_readers`): that of its `__dict__`, or
-# None, and that of each of its slots.
-type InstanceReaders = tuple[
-    types.GetSetDescriptorType | types.MemberDescriptorType | None,
-    tuple[types.MemberDescriptorType, ...],
-]
+class InstanceDescriptors(typing.NamedTuple):
+    """The C descriptors that read an instance's state (`instance_descriptors`)."""
+
+    dict_descriptor: types.GetSetDescriptorType | types.MemberDescriptorType | None
+    slot_descriptors: tuple[types.MemberDescriptorType, ...]
 
 
-def instance_readers(cls: type[Any]) -> InstanceReaders:
+def instance_descriptors(cls: type[Any]) -> InstanceDescriptors:
     """The C descriptors that read an instance of `cls` without running code of it or its
     classes: the one that the class on its real MRO that gave its instances a `__dict__` keeps for
     it (a getset, or a member, as `types.SimpleNamespace` keeps), which reads that `__dict__` also
@@ -5881,26 +5881,26 @@ def instance_readers(cls: type[Any]) -> InstanceReaders:
     class it belongs to (`__objclass__`): one copied into another class's namespace raises
     `TypeError` for that class's instances. The MRO and the namespaces are read through `type`'s
     own descriptors (`_class_mro`, `_class_namespace`), so no metaclass code runs."""
-    dict_reader: types.GetSetDescriptorType | types.MemberDescriptorType | None = None
-    slot_readers = list[types.MemberDescriptorType]()
+    dict_descriptor: types.GetSetDescriptorType | types.MemberDescriptorType | None = None
+    slot_descriptors = list[types.MemberDescriptorType]()
     for klass in _class_mro(cls):
         namespace = _class_namespace(klass)
         entry = namespace.get("__dict__")
         if (
-            dict_reader is None
+            dict_descriptor is None
             and (type(entry) is _GETSET_DESCRIPTOR or type(entry) is _MEMBER_DESCRIPTOR)
             and entry.__objclass__ is klass
         ):
-            dict_reader = entry
+            dict_descriptor = entry
         if "__slots__" in namespace:
             # A snapshot, which `tuple` builds in C under the GIL: another thread can set an
             # attribute of the class meanwhile.
-            slot_readers.extend(
+            slot_descriptors.extend(
                 slot
                 for slot in tuple(namespace.values())
                 if type(slot) is _MEMBER_DESCRIPTOR and slot.__objclass__ is klass
             )
-    return dict_reader, tuple(slot_readers)
+    return InstanceDescriptors(dict_descriptor, tuple(slot_descriptors))
 
 
 def _instance_dict(cls: type[Any], value: Any) -> dict[str, Any] | None:

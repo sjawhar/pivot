@@ -106,8 +106,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     hold (an `OrderedDict`, a `defaultdict`, a `deque`, a subclass of `list` or `dict`), only an
     object of a class sent by reference (a `SimpleNamespace`, a `functools.cache` wrapper), or
     only the `__dict__` of an instance whose classes keep no C descriptor for it (a class that
-    defines `__dict__` itself, a subclass of `asyncio.Future`), is not found. So what a pool
-    returns reads the stage's current module values, and nothing a job loaded reaches the next.
+    gives its instances their `__dict__` and defines `__dict__` itself, a subclass of
+    `asyncio.Future`), is not found. So what a pool returns reads the stage's current module
+    values, and nothing a job loaded reaches the next.
     The version is the one whose module's dictionary is the function's globals or the module's
     own, found by identity, so a child sends on the version it got, else the worker's coordinator
     record of the module (`loaded_source.coordinator_record`). With neither, and for code of a

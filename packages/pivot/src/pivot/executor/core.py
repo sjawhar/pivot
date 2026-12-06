@@ -843,18 +843,16 @@ def _code_reached(sent: object) -> _Reached:
     ``OrderedDict``, a ``defaultdict``, a ``deque``, a subclass of ``list`` or ``dict``), only an
     object of a class sent by reference (a ``SimpleNamespace``, a ``functools.cache`` wrapper), or
     only the ``__dict__`` of an instance whose classes keep no C descriptor for it (a class that
-    defines ``__dict__`` itself, a subclass of ``asyncio.Future``), is not found. It visits each
-    object once, sorts it by its type alone (``_of_type``), reads a module, a bound method, a
-    static or class method, a property and a partial through C members of their base types
-    (``_MODULE_DICT`` to ``_PARTIAL_KEYWORDS``), and enters neither a module ``sys.modules`` holds
-    by its name nor the globals of a function of one (``_imported_namespace``), so it stays within
-    the code the worker got by value."""
+    gives its instances their ``__dict__`` and defines ``__dict__`` itself, a subclass of
+    ``asyncio.Future``), is not found. It visits each object once and enters neither a module
+    ``sys.modules`` holds by its name nor the globals of a function of one
+    (``_imported_namespace``), so it stays within the code the worker got by value."""
     namespaces = dict[_ModuleVersion, dict[str, object]]()
     modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()
     # By id, beside each object, which keeps that id from going to another object meanwhile.
     seen = dict[int, object]()
     verdicts = dict[type, bool]()
-    readers = dict[type, fingerprint.InstanceReaders]()
+    descriptors = dict[type, fingerprint.InstanceDescriptors]()
     pending: list[object] = [sent]
     while pending:
         obj = pending.pop()
@@ -865,7 +863,7 @@ def _code_reached(sent: object) -> _Reached:
         pending.append(cls)
         # Each object is sorted by its type alone: by ``_of_type`` where its branch reads it as
         # that type, else by ``cls``, where its branch reads it as an exact type or only through
-        # C descriptors, which take any object (``_METHOD_FUNC`` to ``_PARTIAL_KEYWORDS``,
+        # C descriptors typed to take any object (``_METHOD_FUNC`` to ``_PARTIAL_KEYWORDS``,
         # ``_instance_parts``).
         if _of_type(obj, _stdlib_types.FunctionType):
             pending.extend(_function_parts(obj))
@@ -903,7 +901,7 @@ def _code_reached(sent: object) -> _Reached:
         elif cls in _COLLECTIONS:
             pending.extend(tuple(cast("Iterable[object]", obj)))
         elif _class_sent_by_value(cls, verdicts):
-            pending.extend(_instance_parts(obj, readers))
+            pending.extend(_instance_parts(obj, descriptors))
         else:
             # An object of a builtin class, or of a class sent by reference (a library's,
             # Pivot's own): its attributes are its library's, whose reads can run that library's
@@ -922,27 +920,28 @@ def _class_sent_by_value(cls: type, verdicts: dict[type, bool]) -> bool:
     return verdict
 
 
-def _instance_parts(obj: object, readers: dict[type, fingerprint.InstanceReaders]) -> list[object]:
+def _instance_parts(
+    obj: object, descriptors: dict[type, fingerprint.InstanceDescriptors]
+) -> list[object]:
     """What ``_code_reached`` follows from ``obj``, an instance of a class cloudpickle sends by
     value, besides its class: the values of its ``__dict__`` and of the slots its classes declare,
-    read through the C descriptors its classes keep for them (``fingerprint.instance_readers``),
+    read through the C descriptors its classes keep for them (``fingerprint.instance_descriptors``),
     so neither a ``__getattribute__`` or ``__getattr__`` of the class nor a ``__dict__`` property,
-    which a lazy proxy can define, runs; ``readers`` keeps each class's descriptors for the rest of
-    one search."""
+    which a lazy proxy can define, runs; ``descriptors`` keeps each class's descriptors for the
+    rest of one search."""
     cls = type(obj)
-    found = readers.get(cls)
+    found = descriptors.get(cls)
     if found is None:
-        found = readers[cls] = fingerprint.instance_readers(cls)
-    dict_reader, slot_readers = found
+        found = descriptors[cls] = fingerprint.instance_descriptors(cls)
     parts = list[object]()
-    if dict_reader is not None:
-        held: object = dict_reader.__get__(obj, cls)
+    if found.dict_descriptor is not None:
+        held: object = found.dict_descriptor.__get__(obj, cls)
         if issubclass(type(held), dict):
             # A snapshot, as in ``_entered``.
             parts.extend(tuple(_DICT_VALUES(held)))
-    for slot_reader in slot_readers:
+    for slot_descriptor in found.slot_descriptors:
         try:
-            parts.append(slot_reader.__get__(obj, cls))
+            parts.append(slot_descriptor.__get__(obj, cls))
         except AttributeError:
             # An empty slot.
             continue

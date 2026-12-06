@@ -2016,6 +2016,16 @@ def _helper_beside_an_object_whose_class_read_raises(step: Callable[..., object]
     return [_ProxyWhoseClassReadRaises(), step]
 
 
+def _helper_beside_an_instance_whose_classes_keep_no_dict_descriptor(
+    step: Callable[..., object],
+) -> object:
+    """A list that holds ``step`` beside an instance of a class built at run time, which
+    cloudpickle sends by value, that gives its instances their ``__dict__`` and defines
+    ``__dict__`` itself, a property that raises (``_helper_fail_to_load``): none of its classes
+    keeps a C descriptor of that dictionary."""
+    return [type("Proxy", (), {"__dict__": property(_helper_fail_to_load)})(), step]
+
+
 def _helper_through_an_instance_whose_dict_property_raises(step: Callable[..., object]) -> object:
     """An instance of a class built at run time, which cloudpickle sends by value, whose
     ``__dict__`` property raises (``_helper_fail_to_load``), of a base built so too, which keeps
@@ -2036,6 +2046,71 @@ def _helper_through_an_instance_whose_metaclass_mro_read_raises(
     holder = meta("Holder", (), {})()
     vars(holder)["step"] = step
     return holder
+
+
+class _DictWhoseValuesRaise(dict[str, object]):
+    """A ``dict`` whose ``values`` raises (``_helper_fail_to_load``)."""
+
+    @override
+    def values(self) -> NoReturn:
+        _helper_fail_to_load(self)
+
+
+def _helper_through_an_instance_whose_dict_values_raise(step: Callable[..., object]) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose
+    ``__dict__`` is a ``_DictWhoseValuesRaise`` that holds ``step``."""
+    holder = type("Holder", (), {})()
+    object.__setattr__(holder, "__dict__", _DictWhoseValuesRaise(step=step))
+    return holder
+
+
+@final
+class _StaticmethodWhoseAttributeReadsRaise(staticmethod):  # pyright: ignore[reportMissingTypeArgument] - not subscriptable at run time
+    """A ``staticmethod`` whose every attribute read raises (``_helper_fail_to_load``)."""
+
+    @override
+    def __getattribute__(self, name: str) -> Any:
+        _helper_fail_to_load(self)
+
+
+def _helper_through_a_staticmethod_whose_attribute_reads_raise(
+    step: Callable[..., object],
+) -> object:
+    """A class built at run time, which cloudpickle sends by value, that holds a
+    ``_StaticmethodWhoseAttributeReadsRaise`` of ``step``."""
+    return type("Holder", (), {"step": _StaticmethodWhoseAttributeReadsRaise(step)})
+
+
+@final
+class _ClassmethodWhoseAttributeReadsRaise(classmethod):  # pyright: ignore[reportMissingTypeArgument] - not subscriptable at run time
+    """A ``classmethod`` whose every attribute read raises (``_helper_fail_to_load``)."""
+
+    @override
+    def __getattribute__(self, name: str) -> Any:
+        _helper_fail_to_load(self)
+
+
+def _helper_through_a_classmethod_whose_attribute_reads_raise(
+    step: Callable[..., object],
+) -> object:
+    """A class built at run time, which cloudpickle sends by value, that holds a
+    ``_ClassmethodWhoseAttributeReadsRaise`` of ``step``."""
+    return type("Holder", (), {"step": _ClassmethodWhoseAttributeReadsRaise(step)})
+
+
+@final
+class _PropertyWhoseAttributeReadsRaise(property):
+    """A ``property`` whose every attribute read raises (``_helper_fail_to_load``)."""
+
+    @override
+    def __getattribute__(self, name: str) -> Any:
+        _helper_fail_to_load(self)
+
+
+def _helper_through_a_property_whose_attribute_reads_raise(step: Callable[..., object]) -> object:
+    """A class built at run time, which cloudpickle sends by value, that holds a
+    ``_PropertyWhoseAttributeReadsRaise`` whose getter is ``step``."""
+    return type("Holder", (), {"step": _PropertyWhoseAttributeReadsRaise(step)})
 
 
 @final
@@ -2063,8 +2138,8 @@ class _LoaderThatFails(importlib.abc.Loader):
 
 def _helper_lazy_module(name: str, held: dict[str, object]) -> types.ModuleType:
     """Module ``name``, holding ``held``, made lazy by ``importlib.util.LazyLoader`` over a
-    ``_LoaderThatFails``: it runs its code, which raises, where any attribute of it is read, its
-    ``__dict__`` among them."""
+    ``_LoaderThatFails``: the first read of any attribute of it, its ``__dict__`` among them, runs
+    its code, which raises; later reads find the module unloaded."""
     loader = importlib.util.LazyLoader(_LoaderThatFails())
     module = importlib.util.module_from_spec(importlib.machinery.ModuleSpec(name, loader))
     vars(module).update(held)
@@ -2114,12 +2189,32 @@ def _helper_beside_a_lazy_module_that_fails_to_load(step: Callable[..., object])
             id="instance-whose-dict-property-raises",
         ),
         pytest.param(
+            _helper_beside_an_instance_whose_classes_keep_no_dict_descriptor,
+            id="beside-an-instance-whose-classes-keep-no-dict-descriptor",
+        ),
+        pytest.param(
+            _helper_through_an_instance_whose_dict_values_raise,
+            id="instance-whose-dict-values-raise",
+        ),
+        pytest.param(
             _helper_through_an_instance_whose_metaclass_mro_read_raises,
             id="instance-whose-metaclass-mro-read-raises",
         ),
         pytest.param(
             _helper_through_a_partial_whose_attribute_reads_raise,
             id="partial-whose-attribute-reads-raise",
+        ),
+        pytest.param(
+            _helper_through_a_staticmethod_whose_attribute_reads_raise,
+            id="staticmethod-whose-attribute-reads-raise",
+        ),
+        pytest.param(
+            _helper_through_a_classmethod_whose_attribute_reads_raise,
+            id="classmethod-whose-attribute-reads-raise",
+        ),
+        pytest.param(
+            _helper_through_a_property_whose_attribute_reads_raise,
+            id="property-whose-attribute-reads-raise",
         ),
         pytest.param(
             _helper_beside_a_lazy_module_that_fails_to_load,
@@ -2137,11 +2232,15 @@ def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_an
     value or a key), a ``functools.partial`` (its function, an argument or a keyword) or an
     instance of a class sent by value (its ``__dict__``, a slot or its class), a function of that
     version that a pool's child sends back loads into that copy's globals. It does so too where a
-    list holds the copy beside an object whose ``__class__`` read raises or beside a lazy module
-    whose load raises, where a ``functools.partial`` whose attribute reads raise holds it, and
-    where the real ``__dict__`` of an instance of a class sent by value holds it while that
-    class's ``__dict__`` property or its metaclass's ``__mro__`` property raises, as reads of a
-    lazy proxy whose target fails to load raise."""
+    list holds the copy beside an object whose ``__class__`` read raises, beside a lazy module
+    whose load raises or beside an instance of a class sent by value whose ``__dict__`` property
+    raises and whose classes keep no C descriptor of its ``__dict__``; where a
+    ``functools.partial``, or a static method, a class method or a property of a class sent by
+    value, whose attribute reads raise holds it; where the ``__dict__`` of an instance of a class
+    sent by value, a ``dict`` whose ``values`` raises, holds it; and where the real ``__dict__``
+    of an instance of a class sent by value holds it while that class's ``__dict__`` property or
+    its metaclass's ``__mro__`` property raises, as reads of a lazy proxy whose target fails to
+    load raise."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(reached)
