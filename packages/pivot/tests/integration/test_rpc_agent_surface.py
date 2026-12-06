@@ -95,6 +95,7 @@ import anyio.abc
 import anyio.streams.buffered
 import anyio.to_thread
 import pytest
+import watchfiles
 
 import pivot_tui.run
 from pivot import (
@@ -2730,6 +2731,11 @@ _REMOVED_CASES = [
         ),
         id="none-left-with-return-run-id",
     ),
+    # An empty list names every stage, as no list does: no reload can leave it with none
+    pytest.param(
+        _RemovedCase([], ["p/gone"], True, [[]], ("run", 0)),
+        id="empty-list-with-return-run-id",
+    ),
 ]
 
 
@@ -5224,3 +5230,83 @@ async def test_edit_during_the_startup_snapshot_gets_no_reload_and_the_snapshots
     assert _helper_reload_changes(events.events[later : later + 1]) == [
         ("pipeline_reloaded", None, "", _BAD_PARAMS_ERROR)
     ], f"the edit made after the snapshot's event got {events.events[later]}"
+
+
+def _helper_hold_the_watcher_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[anyio.Event, anyio.Event]:
+    """Hold the next file watch that starts (``watchfiles.awatch``) before it watches, until the
+    test sets the second event; the first is set when that start gets there. The watch that runs
+    now keeps running. ``FilesystemSource.run`` starts the next watch once a reload has set its
+    watch paths (``FilesystemSource.set_watch_paths``), which stops the watch that runs."""
+    reached, release = anyio.Event(), anyio.Event()
+    awatch = watchfiles.awatch
+
+    async def _held(
+        *paths: pathlib.Path, debounce: int, stop_event: anyio.Event
+    ) -> AsyncIterator[set[tuple[watchfiles.Change, str]]]:
+        if not reached.is_set():
+            reached.set()
+            await release.wait()
+        async with contextlib.aclosing(
+            awatch(*paths, debounce=debounce, stop_event=stop_event)
+        ) as watch:
+            async for changes in watch:
+                yield changes
+
+    monkeypatch.setattr(watchfiles, "awatch", _held)
+    return reached, release
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_edit_after_a_reload_event_and_before_the_watcher_restarts_gets_no_reload(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit E1 of pipeline.py removes demo/other. Its reload sends its ``pipeline_reloaded``,
+    then restarts the file watcher: it stops the old watch, and the test holds the new one
+    before it starts. Once the client has E1's event and E1's re-run has ended, an edit E2
+    brings demo/other back while no watch runs. So E2 gets no reload: once the test lets the
+    new watch start, no ``pipeline_reloaded`` and no run come within ``_NO_RELOAD_S``. The same
+    edit made again, E3, gets its reload, which finds demo/other added: the engine never loaded
+    E2."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+    pipeline_py = project.get_project_root() / "pipeline.py"
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        restart_reached, restart_release = _helper_hold_the_watcher_restart(monkeypatch)
+        await events.poll()
+        first_edit = len(events.events)
+        pipeline_py.write_text(_helper_held_source(hold, other_call=""))
+        reload = await events.wait_for(_helper_is("pipeline_reloaded", run_id=""), start=first_edit)
+        await events.wait_for_run(start=reload)
+        with anyio.fail_after(_RUN_TIMEOUT):
+            await restart_reached.wait()
+        await events.poll()
+        second_edit = len(events.events)
+        pipeline_py.write_text(_helper_held_source(hold))
+        restart_release.set()
+        await anyio.sleep(_NO_RELOAD_S)
+        await events.poll()
+        quiet = len(events.events)
+        pipeline_py.write_text(_helper_held_source(hold))
+        again = await events.wait_for(_helper_is("pipeline_reloaded", run_id=""), start=quiet)
+        await events.wait_for_run(start=again)
+
+    first_reload = events.events[reload]
+    assert (first_reload["error"], _helper_reload_diff(first_reload)) == (
+        None,
+        ([], ["demo/other"], []),
+    ), f"the first pipeline_reloaded after E1 is not E1's result: {first_reload}"
+    changes = _helper_reload_changes(events.events[second_edit:quiet])
+    assert changes == [], f"until {_NO_RELOAD_S} s after the new watch could start: {changes}"
+    again_reload = events.events[again]
+    assert (again_reload["error"], _helper_reload_diff(again_reload)) == (
+        None,
+        (["demo/other"], [], []),
+    ), f"the edit made again once the new watch could start got {again_reload}"

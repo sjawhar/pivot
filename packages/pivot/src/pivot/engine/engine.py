@@ -1498,8 +1498,7 @@ class Engine:
         kept = self._drop_removed_stages(event) if self._watches_filesystem() else event
         if kept is None:
             _logger.info(
-                "Run request dropped: a reload removed each stage it names (%s)",
-                ", ".join(event["stages"] or []),
+                "Run request dropped: a reload removed each stage it names: %r", event["stages"]
             )
             await self._end_unrun_request(event)
             answer = RunReply(run_id=None, error=None, removed_stages=event["stages"])
@@ -1776,16 +1775,17 @@ class Engine:
         one that waits under a later id, unless one of two things happens. A run that starts
         while requests wait takes the first waiting request of its options with it, wherever that
         request sits, and runs under its id (``_take_queued`` in ``_route_run_request``): a
-        reload's re-run, a missing-input recovery, and a ``run`` the engine takes during a
-        deferred reload's import. Or a library caller's request with options of its own waits: a
-        ``set_on_error`` can give it the session's options, or it can carry a reply stream of its
-        own, and a request whose client waits for an id can then join a waiting request that no
-        reply named at that request's earlier place, under a new id (``_queue_restart``,
-        ``_name_queued``). A waiting request with no id gets its id when its run starts, so it
-        can start before a request that waits under an earlier id. A run is cancelled only for a
-        restart, so its request replays at the run's end (``_run_execution_task``) even when a
-        reload removed every stage of the restarts that cancelled it. Its own id, which no reply
-        named, needs no end when a reload empties it.
+        reload's re-run, a missing-input recovery, and a ``run`` the engine takes while a
+        deferred reload imports the edited code, or while it ends the ids of the queued requests
+        that it emptied (``_drop_removed_stages_from_queue``). Or a library caller's request with
+        options of its own waits: a ``set_on_error`` can give it the session's options, or it can
+        carry a reply stream of its own, and a request whose client waits for an id can then join
+        a waiting request that no reply named at that request's earlier place, under a new id
+        (``_queue_restart``, ``_name_queued``). A waiting request with no id gets its id when its
+        run starts, so it can start before a request that waits under an earlier id. A run is
+        cancelled only for a restart, so its request replays at the run's end
+        (``_run_execution_task``) even when a reload removed every stage of the restarts that
+        cancelled it. Its own id, which no reply named, needs no end when a reload empties it.
 
         The cancelled run's request is held apart until now so an explicit cancel made after the
         restart was queued can still drop it. It loses here the stages the loaded pipeline no
@@ -1878,10 +1878,11 @@ class Engine:
 
     def _drop_removed_stages(self, request: RunRequested) -> RunRequested | None:
         """``request`` without stages a reload removed since it was made; None if none remain
-        (``_current_targets``). An empty stage list would mean every stage, so a request left
-        with none is dropped.
+        (``_current_targets``). No list and an empty list both mean every stage, so such a
+        request keeps all; an empty list left after the drop would mean every stage too, so a
+        request that named stages and is left with none is dropped.
         """
-        if request["stages"] is None:
+        if not request["stages"]:
             return request
         stages = self._current_targets(request["stages"])
         if not stages:
