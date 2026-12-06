@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import pathlib
+import typing
+
+from tests.conftest import send_rpc
 
 _NOOP_PIPELINE = """\
 import pathlib
@@ -42,3 +45,13 @@ def process_signal_disposition(pid: int, signum: int) -> str:
     }
     bit = 1 << (signum - 1)
     return "ignored" if masks["SigIgn"] & bit else "caught" if masks["SigCgt"] & bit else "default"
+
+
+def serve_state(socket_path: pathlib.Path) -> str | None:
+    """The serve session's engine state over RPC, or None while its socket is not answering."""
+    try:
+        response = send_rpc(socket_path, "status")
+    except (ConnectionRefusedError, FileNotFoundError):
+        return None
+    result = response.get("result")
+    return typing.cast("dict[str, str]", result)["state"] if isinstance(result, dict) else None

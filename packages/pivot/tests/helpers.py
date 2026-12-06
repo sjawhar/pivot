@@ -41,7 +41,7 @@ from tests import shell_isolation
 
 if TYPE_CHECKING:
     import types as stdlib_types
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
     from multiprocessing.synchronize import Event
 
     import click.testing
@@ -232,6 +232,16 @@ def ok(proc: subprocess.CompletedProcess[str]) -> str:
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out
     return out
+
+
+@contextlib.contextmanager
+def umask(value: int) -> Generator[None]:
+    """The process umask set to ``value`` inside the block, and the previous umask back after it."""
+    previous = os.umask(value)
+    try:
+        yield
+    finally:
+        os.umask(previous)
 
 
 def git_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:

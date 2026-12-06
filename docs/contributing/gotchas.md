@@ -182,7 +182,7 @@ my_db = lmdb.open("my_state.lmdb")
 - **ruamel.yaml** - For every read and write of a config file, through `config_files.py` and `config/io.py` (preserves comments, and reads YAML 1.2 as `config set` writes it)
 - **PyYAML** - For every other YAML file: lock files, `.pvt` files, params, data (faster)
 
-Never read a config file with PyYAML, even for one key: PyYAML reads YAML 1.1, so an unquoted `on` written by `config set` comes back as `True` and `1:20` as `80`. `docs/solutions/2026-02-01-yaml-library-choice-ruamel-vs-pyyaml.md` lists the exceptions kept from 0.5.2.
+Never read a config file with PyYAML, even for one key: PyYAML reads YAML 1.1, so an unquoted `on` written by `config set` comes back as `True` and `1:20` as `80`. `docs/solutions/2026-02-01-yaml-library-choice-ruamel-vs-pyyaml.md` explains the choice.
 
 ```python
 # Config files - one reader and one writer

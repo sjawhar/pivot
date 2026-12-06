@@ -4,7 +4,8 @@ import fcntl
 import logging
 import os
 import pathlib
-import tempfile
+import secrets
+import stat
 from collections.abc import Generator, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,6 +26,9 @@ _merged_config_cache: models.PivotConfig | None = None
 DEFAULT_CHECKOUT_MODE_ORDER: list[models.CheckoutMode] = list(models.CheckoutMode)
 
 _CACHE_GITIGNORE_CONTENT = "# Pivot cache; never commit it\n*\n"
+
+# The mode of a config file a write creates: a config can hold a remote URL's credentials.
+_NEW_CONFIG_MODE = 0o600
 
 
 def get_local_config_path(root: pathlib.Path | None = None) -> pathlib.Path:
@@ -57,31 +61,53 @@ def _load_config_raw(path: pathlib.Path) -> dict[str, Any]:
     return config_files.load_yaml(path, as_dict=True)
 
 
-def _load_config_preserving_structure(path: pathlib.Path) -> Any:
-    """Load YAML config preserving ruamel structure for comments."""
-    return config_files.load_yaml(path, as_dict=False)
+def _load_config_preserving_structure(path: pathlib.Path) -> dict[str, Any] | None:
+    """Load YAML config preserving ruamel structure for comments; None for an absent or empty
+    file. A file whose top level is not a mapping is refused, so no edit rewrites it."""
+    data: object = config_files.load_yaml(path, as_dict=False)
+    return None if data is None else config_files.require_mapping(data, path)
 
 
-def parse_config_yaml(raw: bytes, source: str) -> dict[str, Any]:
-    """Parse config file contents exactly as ``load_config_file`` parses a file."""
-    return config_files.parse_yaml(raw, source, as_dict=True)
+def parse_config_yaml(raw: bytes, source: str) -> object:
+    """Parse config file contents with the YAML 1.2 parser that reads config files.
+
+    Returns the document as parsed, which may be a mapping or not.
+    """
+    return config_files.parse_yaml(raw, source, as_dict=False)
 
 
-def _save_config(path: pathlib.Path, data: dict[str, Any]) -> None:
-    """Save YAML config atomically using temp file + rename."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") -> None:
+    """Save ``header`` then ``data`` as YAML atomically: write a new file beside the file ``path``
+    resolves to, then rename it over that file.
+
+    ``path`` is resolved through its links (a chain of them, or one to a file not made yet), so a
+    link at ``path`` stays a link and the file it names gets the contents. The rename gives the
+    file the new file's mode, so the new file takes the mode of the file it replaces, or 0o600
+    for a file the save creates: a config can hold a remote URL's credentials, so a new one is
+    readable by its owner alone. The new file is created with that mode, not with 0o666 under the
+    umask, which can be wider, so a private config is never readable through it; the mode is set
+    again once the file is open, since the umask may have taken bits from it at creation.
+    """
+    target = pathlib.Path(os.path.realpath(path))
+    tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
 
     try:
-        fd, tmp_path = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except FileNotFoundError:
+            mode = _NEW_CONFIG_MODE
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         try:
             yaml = ruamel.yaml.YAML(typ="rt")
             yaml.default_flow_style = False
             with os.fdopen(fd, "w") as f:
+                os.fchmod(fd, mode)
+                f.write(header)
                 yaml.dump(data, f)
-            os.rename(tmp_path, path)
+            os.rename(tmp_path, target)
         except BaseException:
             with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+                tmp_path.unlink()
             raise
     except PermissionError:
         raise exceptions.ConfigError(f"Permission denied writing {path}") from None
@@ -98,7 +124,10 @@ def edit_config(
     Usage:
         with edit_config(ConfigScope.LOCAL) as config:
             config["cache"]["dir"] = "/new/path"
-        # File is automatically saved on context exit
+        # File is automatically saved on context exit, then the merged-config cache is cleared
+
+    A block that raises saves nothing and clears nothing. A file that holds only comments keeps
+    them, above the YAML the edit writes.
     """
     path = get_config_path(scope)
     lock_path = _config_lock_path(path)
@@ -108,12 +137,15 @@ def edit_config(
     with lock_path.open("w") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            raw_data = _load_config_preserving_structure(path)
-            data: dict[str, Any] = raw_data if raw_data is not None else {}
+            data: dict[str, Any] | None = _load_config_preserving_structure(path)
+            header = ""
+            if data is None:
+                data, header = {}, config_files.comment_lines(path)
 
             yield data
 
-            _save_config(path, data)
+            _save_config(path, data, header=header)
+            clear_config_cache()
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
@@ -299,7 +331,6 @@ def set_config_value(
     keys = config_files.parse_dotted_key(key)
     with edit_config(scope) as data:
         set_nested(data, keys, value)
-    clear_config_cache()
     if not changes_state_dir:
         return []
     return state_dir_mod.transition_local_state_dir(old_state_dir)
@@ -328,11 +359,10 @@ def unset_config_value(
     with lock_path.open("w") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            raw_data = _load_config_preserving_structure(path)
-            if raw_data is None:
+            data = _load_config_preserving_structure(path)
+            if data is None:
                 return False, []
 
-            data: dict[str, Any] = raw_data
             removed = unset_nested(data, keys)
             if removed:
                 _save_config(path, data)
