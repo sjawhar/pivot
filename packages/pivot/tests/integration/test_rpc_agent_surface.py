@@ -46,7 +46,8 @@ sandbox that forbids process signals included:
   test_cancelled_run_with_other_options_replays_under_an_id_made_before_the_restart,
   test_cancelled_run_made_after_a_waiting_named_id_replays_after_it,
   test_runs_start_in_the_order_of_their_ids_across_two_cancels,
-  test_emptied_request_ends_after_the_run_in_progress;
+  test_emptied_request_ends_after_the_run_in_progress,
+  test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named;
 - ``set_on_error`` and the requests that wait: test_set_on_error_reaches_a_queued_restart,
   test_set_on_error_reaches_a_held_request, test_set_on_error_merges_no_two_waiting_requests,
   test_set_on_error_during_a_run_reaches_its_restart,
@@ -2570,6 +2571,129 @@ async def test_emptied_request_ends_after_the_run_in_progress(
         ("engine_state_changed", engine_types.EngineState.ACTIVE, run_b),
         ("engine_state_changed", engine_types.EngineState.IDLE, run_b),
     ], f"A is {run_a}, B is {run_b}; the engine emitted {emitted}"
+
+
+async def _helper_run_that_starts_a_stage(
+    queue: _QueueEngine, **options: object
+) -> dict[str, object]:
+    """A run of ``queue`` (``_QueueEngine.orchestrate``) that, once it may end, reports that its
+    first stage started, as a run whose stage ran does."""
+    result = await queue.orchestrate(**options)
+    stage = cast("list[str]", options["stages"])[0]
+    await queue.eng.emit(
+        engine_types.StageStarted(type="stage_started", stage=stage, index=1, total=1)
+    )
+    return result
+
+
+def _helper_hold_the_idle_send(
+    eng: engine.Engine, monkeypatch: pytest.MonkeyPatch
+) -> tuple[anyio.Event, anyio.Event]:
+    """Hold the first send of an ``idle`` event, which ends a run (``Engine._emit_idle``), until
+    the test sets the second event; the first is set when the send is reached."""
+    reached, release = anyio.Event(), anyio.Event()
+    send_stamped = eng._send_stamped
+
+    async def held(event: engine_types.OutputEvent, run_id: str) -> None:
+        if (
+            not reached.is_set()
+            and event["type"] == "engine_state_changed"
+            and event["state"] == engine_types.EngineState.IDLE
+        ):
+            reached.set()
+            await release.wait()
+        await send_stamped(event, run_id)
+
+    monkeypatch.setattr(eng, "_send_stamped", held)
+    return reached, release
+
+
+class _HeldCondition(anyio.Condition):
+    """An idle condition (``Engine._idle_condition``) whose first entry waits until the test
+    sets ``entry_released``; ``entry_reached`` is set when a task first enters it."""
+
+    entry_reached: anyio.Event
+    entry_released: anyio.Event
+
+    def __init__(self, entry_reached: anyio.Event, entry_released: anyio.Event) -> None:
+        super().__init__()
+        self.entry_reached = entry_reached
+        self.entry_released = entry_released
+
+    @override
+    async def __aenter__(self) -> None:
+        self.entry_reached.set()
+        await self.entry_released.wait()
+        await super().__aenter__()
+
+
+def _helper_hold_the_idle_condition(
+    eng: engine.Engine, monkeypatch: pytest.MonkeyPatch
+) -> tuple[anyio.Event, anyio.Event]:
+    """Hold the first entry into the condition a run's end notifies (``Engine._idle_condition``)
+    until the test sets the second event; the first is set when the entry is reached."""
+    reached, release = anyio.Event(), anyio.Event()
+    monkeypatch.setattr(eng, "_idle_condition", _HeldCondition(reached, release))
+    return reached, release
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "hold",
+    [
+        pytest.param(_helper_hold_the_idle_send, id="idle-send"),
+        pytest.param(_helper_hold_the_idle_condition, id="idle-condition"),
+    ],
+)
+async def test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: Callable[[engine.Engine, pytest.MonkeyPatch], tuple[anyio.Event, anyio.Event]],
+) -> None:
+    """A ``run`` C that asks for its id reaches the engine while run A ends: while A's ``idle``
+    is sent, or while A's end waits to notify the tasks that wait for the engine to be idle.
+    A's ``idle``, with A's id, comes before C's ``active``. C runs under the id its reply
+    named, which its run-history record takes (``Engine._orchestrate_execution``), and its
+    stage event and its ``idle`` carry that id, with no ``engine_state_changed`` event between
+    C's ``active`` and its ``idle``."""
+    send, answers = _helper_reply_stream()
+    async with send, answers:
+        async with _helper_queue_engine(monkeypatch) as queue:
+            eng = queue.eng
+            monkeypatch.setattr(
+                eng,
+                "_orchestrate_execution",
+                functools.partial(_helper_run_that_starts_a_stage, queue),
+            )
+            queue.holds[1] = anyio.Event()
+            reached, release = hold(eng, monkeypatch)
+            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+            await anyio.wait_all_tasks_blocked()
+            queue.release.set()
+            with anyio.fail_after(_TIMEOUT):
+                await reached.wait()
+            # C reaches the engine while A's end is held, as the input loop takes it
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(eng._handle_run_requested, _helper_rpc_request(eng, ["p/b"], send))
+                await anyio.wait_all_tasks_blocked()
+                release.set()
+            await anyio.wait_all_tasks_blocked()
+            queue.holds[1].set()
+            await anyio.wait_all_tasks_blocked()
+            emitted = _helper_emitted(eng)
+        run_c = _helper_named_id(answers)
+
+    run_a = queue.runs[0].run_id
+    assert emitted == [
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, run_a),
+        ("stage_started", None, run_a),
+        ("engine_state_changed", engine_types.EngineState.IDLE, run_a),
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, run_c),
+        ("stage_started", None, run_c),
+        ("engine_state_changed", engine_types.EngineState.IDLE, run_c),
+    ], f"A is {run_a}, C's reply named {run_c}; the engine emitted {emitted}"
+    assert [run.run_id for run in queue.runs] == [run_a, run_c], (
+        f"C's reply named {run_c}, but the runs started under {queue.runs}"
+    )
 
 
 # =============================================================================

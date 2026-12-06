@@ -113,8 +113,7 @@ All code paths (CLI run, watch mode, agent RPC) route through the Engine.
 Sources produce input events:
 
 - **FilesystemSource** - Watches files via watchfiles, emits `DataArtifactChanged` and `CodeOrConfigChanged`
-- **OneShotSource** - Emits single `RunRequested` for batch mode
-- **DeferredRequestSource** - Emits single `RunRequested`, built when the source runs, for a watch session's startup run
+- **OneShotSource** - Emits single `RunRequested` for batch mode and for a watch session's startup run. The startup run's request has no error mode of its own: the engine gives it the session's mode when it takes the request
 - **AgentRpcSource** - Receives JSON-RPC commands (`run`, `cancel`) and emits input events
 
 ### Event Sinks

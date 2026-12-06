@@ -10,14 +10,13 @@ from pivot.engine.types import CodeOrConfigChanged, DataArtifactChanged, RunRequ
 from pivot.types import OnError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
     from anyio.streams.memory import MemoryObjectSendStream
 
     from pivot.engine.types import InputEvent
 
-__all__ = ["DeferredRequestSource", "FilesystemSource", "OneShotSource"]
+__all__ = ["FilesystemSource", "OneShotSource"]
 
 _logger = logging.getLogger(__name__)
 
@@ -81,7 +80,7 @@ class OneShotSource:
         max_workers: int | None = None,
         resource_capacity: dict[str, int] | None = None,
         no_commit: bool = False,
-        on_error: OnError = OnError.FAIL,
+        on_error: OnError | None = OnError.FAIL,
         cache_dir: Path | None = None,
         allow_uncached_incremental: bool = False,
         checkout_missing: bool = False,
@@ -97,7 +96,8 @@ class OneShotSource:
             max_workers: Maximum worker processes.
             resource_capacity: CLI resource capacity overrides.
             no_commit: If True, don't update lockfiles.
-            on_error: Error handling mode.
+            on_error: Error handling mode. None leaves the mode to the session, which the
+                engine gives the request when it takes it.
             cache_dir: Directory for lock files.
             allow_uncached_incremental: Allow incremental outputs without cache.
             checkout_missing: Checkout missing dependency files from cache.
@@ -120,29 +120,28 @@ class OneShotSource:
             reply=None,
         )
 
+    @classmethod
+    def from_request(cls, request: RunRequested) -> OneShotSource:
+        """A source that emits ``request`` as it is, such as a watch session's startup run
+        built with the session's run options (``Engine.session_request``)."""
+        return cls(
+            stages=request["stages"],
+            force=request["force"],
+            reason=request["reason"],
+            single_stage=request["single_stage"],
+            parallel=request["parallel"],
+            max_workers=request["max_workers"],
+            resource_capacity=request["resource_capacity"],
+            no_commit=request["no_commit"],
+            on_error=request["on_error"],
+            cache_dir=request["cache_dir"],
+            allow_uncached_incremental=request["allow_uncached_incremental"],
+            checkout_missing=request["checkout_missing"],
+        )
+
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
         """Emit single event then exit."""
         await send.send(self._event)
-
-
-class DeferredRequestSource:
-    """Async source that emits one RunRequested event, built when the source runs, then exits.
-
-    Used for a watch session's startup run, built with the session's run options
-    (``Engine.session_request``). The request leaves its error mode to the session, and the
-    engine gives it the session's mode when it takes the request, so the run takes the mode a
-    client set during the startup snapshot (``Engine.set_on_error``).
-    """
-
-    _make_request: Callable[[], RunRequested]
-
-    def __init__(self, make_request: Callable[[], RunRequested]) -> None:
-        """``make_request`` returns the request to emit; the source calls it once, in ``run``."""
-        self._make_request = make_request
-
-    async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
-        """Build the request, queue it, then exit."""
-        await send.send(self._make_request())
 
 
 class FilesystemSource:

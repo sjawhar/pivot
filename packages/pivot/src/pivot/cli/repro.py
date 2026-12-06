@@ -9,7 +9,6 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import datetime
-import functools
 import logging
 import pathlib
 import signal
@@ -66,18 +65,16 @@ def _configure_watch_sources(
     """Configure sources for watch mode: one startup run, then filesystem changes.
 
     The startup run takes the session's run options, which ``eng`` holds, as every later run
-    does: its request is built when the engine starts the source, after the startup fingerprint
-    snapshot, so a ``set_on_error`` accepted during the snapshot reaches it. It uses normal skip
-    detection, so only stale stages execute unless ``force`` is set.
+    does. Its request leaves the error mode to the session, and the engine gives it the
+    session's mode when it takes the request, so a ``set_on_error`` accepted during the startup
+    snapshot reaches it. It uses normal skip detection, so only stale stages execute unless
+    ``force`` is set.
     """
     eng.add_source(engine_sources.FilesystemSource(watch_paths=watch_paths, debounce_ms=debounce))
     eng.add_source(
-        engine_sources.DeferredRequestSource(
-            functools.partial(
-                eng.session_request,
-                stages,
-                force=force,
-                reason="watch:initial:forced" if force else "watch:initial",
+        engine_sources.OneShotSource.from_request(
+            eng.session_request(
+                stages, force=force, reason="watch:initial:forced" if force else "watch:initial"
             )
         )
     )

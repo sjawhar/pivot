@@ -208,10 +208,8 @@ class _Harness:
         self.engine.add_sink(self.recorder)
         self.engine.add_source(sources.FilesystemSource(watch_paths=[self.root], debounce_ms=50))
         self.engine.add_source(
-            sources.DeferredRequestSource(
-                functools.partial(
-                    self.engine.session_request, None, force=False, reason="watch:initial"
-                )
+            sources.OneShotSource.from_request(
+                self.engine.session_request(None, force=False, reason="watch:initial")
             )
         )
         self._record_orchestration()

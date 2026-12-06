@@ -227,7 +227,7 @@ Poll for the events after a version.
 **Returns:**
 
 - `version`: the version of the last event in this reply. When the reply holds no event, the newest version.
-- `events`: the oldest events after `version`, in order, each as `{"version": <n>, "event": {...}}`: the events after the kept event of that version, also when the versions wrapped from 2^63 - 1 back to 1 between them. A `version` that no kept event has and that is above the newest version (from before a wrap) gets the oldest kept events.
+- `events`: the oldest events after `version`, in order, each as `{"version": <n>, "event": {...}}`: the events after the kept event of that version, also when the versions wrapped from 2^63 - 1 back to 1 between them. A version that no kept event has gets the oldest kept events.
 
 Each reply, as one line with its newline, holds at most 1,048,576 bytes (1 MiB). The bound counts bytes as the server sends them, and the server writes each character outside ASCII as `\uXXXX`. A reply holds as many whole events as fit, and at least one event when one waits. To get the next events, poll again from the reply's `version`.
 

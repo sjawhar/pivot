@@ -1177,11 +1177,9 @@ class EventBuffer:
         whole. The reply's version is the last held event's, or the buffer's when it holds none,
         so a client that polls again from it gets the rest.
 
-        The events after ``since_version`` are those after the buffered event of that version,
-        in the buffer's order, so a client pages forward across a version wrap. When no buffered
-        event has that version and it is above the buffer's version, it is from before a wrap,
-        and the events start at the oldest buffered one. Otherwise they are the buffered events
-        of a higher version.
+        The events after ``since_version`` are those after the kept event of that version, in
+        the buffer's order, so a client pages forward across a version wrap. A version that no
+        kept event has gets the oldest kept events.
         """
         with self._lock:
             version = self._version
@@ -1191,14 +1189,9 @@ class EventBuffer:
                     for index, (held_version, _) in enumerate(self._events)
                     if held_version == since_version
                 ),
-                None,
+                0,
             )
-            if after is not None:
-                waiting = list(itertools.islice(self._events, after, None))
-            elif since_version > version:
-                waiting = list(self._events)
-            else:
-                waiting = [(v, e) for v, e in self._events if v > since_version]
+            waiting = list(itertools.islice(self._events, after, None))
         held = _held_events(waiting, room)
         return EventsResult(version=held[-1]["version"] if held else version, events=held)
 
