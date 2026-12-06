@@ -171,7 +171,7 @@ def _sent_by_value(obj: type | _stdlib_types.FunctionType | typing.TypeVar) -> b
     nothing binds a method to ``None``, and a method bound to a function or a module loads from
     the form it gives; ``_forking_reducer_override`` leaves every builtin type to
     ``ForkingPickler`` without asking this."""
-    name = obj.__name__ if isinstance(obj, typing.TypeVar) else obj.__qualname__
+    name = obj.__name__ if _of_type(obj, typing.TypeVar) else obj.__qualname__
     # Typeshed declares ``str``, but a function made with globals that lack ``__name__`` has None.
     module_name = cast("str | None", obj.__module__)
     if module_name is None:
@@ -231,7 +231,7 @@ def _reduce_bound_method(
     ``pd.Timestamp.now``, only through its class.
     """
     owner = method.__self__
-    owner_class: type = owner if isinstance(owner, type) else type(owner)
+    owner_class: type = owner if _of_type(owner, type) else type(owner)
     name = method.__name__
     if _sent_by_value(owner_class):
         definer = next((cls for cls in owner_class.__mro__ if name in vars(cls)), None)
@@ -309,8 +309,16 @@ class Pickler(cloudpickle.Pickler):
 
     @override
     def reducer_override(self, obj: object) -> object:
+        # cloudpickle's own override asks ``isinstance`` whether anything but a class is a
+        # function, which reads its ``__class__`` through its own ``__getattribute__``. Only a
+        # class or a function goes to it here; anything else goes to the dispatch table or its own
+        # reduce, as after cloudpickle's ``NotImplemented``.
+        if _of_type(obj, _stdlib_types.FunctionType):
+            return super().reducer_override(obj)
+        if not _of_type(obj, type):
+            return NotImplemented
         reduced = super().reducer_override(obj)
-        if not isinstance(obj, type) or not _is_class_reduce(reduced):
+        if not _is_class_reduce(reduced):
             return reduced
         make, args, state, _, _, set_state = reduced
         steps = _class_state_in_two_steps(obj, state, set_state, self)
@@ -321,19 +329,19 @@ class Pickler(cloudpickle.Pickler):
 
 def _is_class_reduce(reduced: object) -> typing.TypeGuard[_ClassReduce]:
     """Whether ``reduced`` has the form of ``_ClassReduce``."""
-    parts = cast("tuple[object, ...]", reduced) if isinstance(reduced, tuple) else ()
+    parts = cast("tuple[object, ...]", reduced) if issubclass(type(reduced), tuple) else ()
     if len(parts) != 6 or parts[3] is not None or parts[4] is not None:
         return False
     make, args, state, _, _, set_state = parts
-    arguments = cast("tuple[object, ...]", args) if isinstance(args, tuple) else ()
-    halves = cast("tuple[object, ...]", state) if isinstance(state, tuple) else ()
+    arguments = cast("tuple[object, ...]", args) if issubclass(type(args), tuple) else ()
+    halves = cast("tuple[object, ...]", state) if issubclass(type(state), tuple) else ()
     return (
         callable(make)
         and callable(set_state)
         and len(arguments) >= 2
-        and isinstance(arguments[-2], str)
+        and issubclass(type(arguments[-2]), str)
         and len(halves) == 2
-        and isinstance(halves[0], dict)
+        and issubclass(type(halves[0]), dict)
     )
 
 
@@ -421,11 +429,14 @@ class _SubclassProbe(cloudpickle.Pickler):
 
     @override
     def reducer_override(self, obj: object) -> object:
-        if isinstance(obj, type):
+        if _of_type(obj, type):
             if id(obj) in self._subclasses and _sent_by_value(obj):
                 raise _SubclassReachedError
             if id(obj) in self._in_stream:
                 return str, ()
+        elif not _of_type(obj, _stdlib_types.FunctionType):
+            # As in ``Pickler``: cloudpickle's override reads the ``__class__`` of anything else.
+            return NotImplemented
         return super().reducer_override(obj)
 
 
@@ -476,10 +487,11 @@ def _install_forking_override() -> None:
     multiprocessing.reduction.ForkingPickler.reducer_override = _forking_reducer_override  # pyright: ignore[reportAttributeAccessIssue] - typeshed declares the bound form; pickle binds this class attribute to each pickler
 
 
-# What ``_forking_reducer_override`` asks ``_sent_by_value`` about. A tuple, since
-# ``type | FunctionType | TypeVar`` builds a new ``types.UnionType`` each time it runs, and the
-# override runs for each object of each ``ForkingPickler`` dump in a worker that the C pickler does
-# not pickle itself, as it does an exact ``int``, ``str``, ``list``, ``dict`` or ``tuple``.
+# What ``_forking_reducer_override`` asks ``_sent_by_value`` about, by the object's type alone
+# (``_of_type`` says why). A tuple, since ``type | FunctionType | TypeVar`` builds a new
+# ``types.UnionType`` each time it runs, and the override runs for each object of each
+# ``ForkingPickler`` dump in a worker that the C pickler does not pickle itself, as it does an
+# exact ``int``, ``str``, ``list``, ``dict`` or ``tuple``.
 _CLASS_FUNCTION_OR_TYPEVAR: Final = (type, _stdlib_types.FunctionType, typing.TypeVar)
 
 # The types of cloudpickle 3.1's own dispatch table (``Pickler._dispatch_table``) that plain
@@ -546,12 +558,14 @@ def _forking_reducer_override(
     default-context ``Queue``, ``SimpleQueue`` and ``Process`` pickled with loky's
     cloudpickle-based pickler; under ``spawn`` they pickle with ``ForkingPickler``, so an object
     only cloudpickle pickles, such as a module passed to a process, goes with Pivot's pickler."""
-    if isinstance(obj, _CLASS_FUNCTION_OR_TYPEVAR):
-        if obj.__module__ == "builtins" or not _sent_by_value(obj):
+    if issubclass(type(obj), _CLASS_FUNCTION_OR_TYPEVAR):
+        # ``issubclass`` over a tuple narrows nothing for the type checker.
+        code = cast("type | _stdlib_types.FunctionType | typing.TypeVar", obj)
+        if code.__module__ == "builtins" or not _sent_by_value(code):
             return NotImplemented
     elif type(obj) not in _TYPES_ONLY_CLOUDPICKLE_PICKLES:
         return NotImplemented
-    elif isinstance(obj, io.TextIOWrapper):
+    elif _of_type(obj, io.TextIOWrapper):
         _refuse_file_open_for_update(obj)
     try:
         data = _dumps_by_value(obj, pickler.dispatch_table)
@@ -799,7 +813,7 @@ def _imported_namespace(namespace: dict[str, object]) -> bool:
     """Whether ``namespace`` is the dictionary of the module ``sys.modules`` holds by its
     ``__name__``: one this process made at run time or imported from its file."""
     name = namespace.get("__name__")
-    imported = sys.modules.get(name) if isinstance(name, str) else None
+    imported = sys.modules.get(name) if _of_type(name, str) else None
     return _of_type(imported, _stdlib_types.ModuleType) and _MODULE_DICT(imported) is namespace
 
 
@@ -812,7 +826,7 @@ def _module_version(namespace: dict[str, object]) -> _ModuleVersion | None:
     worker's coordinator record of that module, which a worker's job's own code and what it loads
     during a job have; else None."""
     name = namespace.get("__name__")
-    if not isinstance(name, str) or _imported_namespace(namespace):
+    if not _of_type(name, str) or _imported_namespace(namespace):
         return None
     # A snapshot, which ``tuple`` builds in C under the GIL: a pool's result thread in this process
     # can unpickle a function or a module of another version, and so add one, meanwhile.
@@ -1076,8 +1090,8 @@ def _is_function_reduce(reduced: tuple[object, ...]) -> typing.TypeGuard[_Functi
     ):
         return False
     args = reduced[1]
-    arguments = cast("tuple[object, ...]", args) if isinstance(args, tuple) else ()
-    return len(arguments) == 5 and isinstance(arguments[1], dict)
+    arguments = cast("tuple[object, ...]", args) if issubclass(type(args), tuple) else ()
+    return len(arguments) == 5 and issubclass(type(arguments[1]), dict)
 
 
 def _make_function_in_namespace(

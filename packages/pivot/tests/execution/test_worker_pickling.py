@@ -1317,6 +1317,175 @@ def test_a_stage_pool_pickles_everything_else_as_the_standard_library_does(
     assert bytes(reduction.ForkingPickler.dumps(obj)) == without, "the bytes should not change"
 
 
+@final
+class _OneWhoseClassReadRaises:
+    """An object that its own ``__reduce__`` pickles as ``1``, whose ``__class__`` read counts
+    itself in ``class_reads``, then raises (``_helper_fail_to_load``), as a lazy proxy's does
+    where its target fails to load."""
+
+    def __init__(self) -> None:
+        self.class_reads = 0
+
+    @property
+    @override
+    def __class__(self) -> type:  # pyright: ignore[reportIncompatibleMethodOverride] - read-only here
+        self.class_reads += 1
+        _helper_fail_to_load(self)
+
+    @override
+    def __reduce__(self) -> tuple[type[int], tuple[int]]:
+        return int, (1,)
+
+
+def test_a_stage_pool_pickles_an_object_whose_class_read_raises_as_the_standard_library_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 38: an object that its own ``__reduce__`` pickles, whose ``__class__`` read raises, as
+    a lazy proxy's does where its target fails to load, pickles with the override as plain
+    ``ForkingPickler`` pickles it: the override sorts what it sends by value by the object's type
+    alone, so the bytes are those ``ForkingPickler`` makes without the override, both load as the
+    value the reduce gives, and neither reads the object's ``__class__``."""
+    sample = _OneWhoseClassReadRaises()
+    monkeypatch.delattr(reduction.ForkingPickler, "reducer_override", raising=False)
+    without = bytes(reduction.ForkingPickler.dumps(sample))
+    _helper_install_override(monkeypatch)
+
+    sent = bytes(reduction.ForkingPickler.dumps(sample))
+
+    assert sent == without, "the bytes should not change"
+    assert pickle.loads(without) == pickle.loads(sent) == 1, "both should load as 1"
+    assert sample.class_reads == 0, "neither should read its __class__"
+
+
+def _helper_in_a_mapping_proxy(held: object) -> object:
+    """A mapping proxy, a type only cloudpickle pickles, whose item ``"held"`` is ``held``."""
+    return types.MappingProxyType({"held": held})
+
+
+def _helper_item_held(loaded: Any) -> object:
+    """The item ``"held"`` of ``loaded``, a mapping (``_helper_in_a_mapping_proxy``)."""
+    return loaded["held"]
+
+
+def _helper_in_a_class_built_at_run_time(held: object) -> object:
+    """A class built at run time, which cloudpickle sends by value, whose attribute ``held`` is
+    ``held``."""
+    return type("Holder", (), {"held": held})
+
+
+def _helper_attribute_held(loaded: Any) -> object:
+    """The attribute ``held`` of ``loaded``, a class (``_helper_in_a_class_built_at_run_time``),
+    read from its dictionary."""
+    return vars(loaded)["held"]
+
+
+@pytest.mark.parametrize(
+    ("hold", "read"),
+    [
+        pytest.param(_helper_in_a_mapping_proxy, _helper_item_held, id="mapping-proxy"),
+        pytest.param(
+            _helper_in_a_class_built_at_run_time, _helper_attribute_held, id="class-attribute"
+        ),
+    ],
+)
+def test_a_stage_pool_sends_an_object_whose_class_read_raises_inside_what_goes_by_value(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: Callable[[object], object],
+    read: Callable[[Any], object],
+) -> None:
+    """An object that its own ``__reduce__`` pickles, whose ``__class__`` read raises, held by
+    what the override sends with the Pivot pickler (a mapping proxy, or a class built at run time,
+    which loads as the class this process holds with the state it carried), loads as that reduce
+    gives it: the Pivot pickler hands cloudpickle's own override only the classes and functions
+    it finds by their types, since that override reads the ``__class__`` of anything else, and
+    nothing reads the object's."""
+    sample = _OneWhoseClassReadRaises()
+    _helper_install_override(monkeypatch)
+
+    loaded = pickle.loads(reduction.ForkingPickler.dumps(hold(sample)))
+
+    assert read(loaded) == 1, "the object should load as its reduce gives"
+    assert sample.class_reads == 0, "nothing should read its __class__"
+
+
+@final
+class _OwnerWhoseClassReadRaises:
+    """An object holding ``value``, whose ``__class__`` read counts itself in ``class_reads``,
+    then raises (``_helper_fail_to_load``), and that its own ``__reduce__`` pickles as a new one
+    holding ``value``."""
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+        self.class_reads = 0
+
+    @property
+    @override
+    def __class__(self) -> type:  # pyright: ignore[reportIncompatibleMethodOverride] - read-only here
+        self.class_reads += 1
+        _helper_fail_to_load(self)
+
+    @override
+    def __reduce__(self) -> tuple[type[_OwnerWhoseClassReadRaises], tuple[int]]:
+        return _OwnerWhoseClassReadRaises, (self.value,)
+
+    def doubled(self) -> int:
+        return 2 * self.value
+
+
+def test_a_stage_pool_sends_a_method_bound_to_an_object_whose_class_read_raises_by_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A method bound to an object whose ``__class__`` read raises, and that its own
+    ``__reduce__`` makes again, held by what the override sends with the Pivot pickler (a mapping
+    proxy), goes by its name on that object, as loky's reducer sends a method whose object's class
+    cloudpickle sends by reference: it loads bound to the object the reduce made, and returns what
+    it returns here, and nothing reads the object's ``__class__``."""
+    owner = _OwnerWhoseClassReadRaises(21)
+    held = _helper_in_a_mapping_proxy(owner.doubled)
+    _helper_install_override(monkeypatch)
+
+    loaded = pickle.loads(reduction.ForkingPickler.dumps(held))
+
+    assert loaded["held"]() == 42, "the method should load bound and return its value"
+    assert owner.class_reads == 0, "nothing should read its object's __class__"
+
+
+# A module that holds by its qualified name a class whose metaclass's `__class__` read counts
+# itself in the class's `class_reads`, then raises, as a lazy proxy's does where its target fails
+# to load.
+_CLASS_WHOSE_CLASS_READ_RAISES = """\
+class Meta(type):
+    @property
+    def __class__(cls):
+        cls.class_reads += 1
+        raise RuntimeError("the proxy's target failed to load")
+
+
+class Held(metaclass=Meta):
+    class_reads = 0
+"""
+
+
+def test_a_stage_pool_pickles_a_class_whose_class_read_raises_as_the_standard_library_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A class that its module holds by its qualified name, whose metaclass's ``__class__`` read
+    raises, pickles with the override as plain ``ForkingPickler`` pickles it, by reference: the
+    override's test of whether cloudpickle would send it by value tells a class from a ``TypeVar``
+    by its type alone, so the bytes are those ``ForkingPickler`` makes without the override, both
+    load as the class, and neither reads its ``__class__``."""
+    held = _helper_imported_module(monkeypatch, _CLASS_WHOSE_CLASS_READ_RAISES, "wp_meta").Held
+    monkeypatch.delattr(reduction.ForkingPickler, "reducer_override", raising=False)
+    without = bytes(reduction.ForkingPickler.dumps(held))
+    _helper_install_override(monkeypatch)
+
+    sent = bytes(reduction.ForkingPickler.dumps(held))
+
+    assert sent == without, "the bytes should not change"
+    assert pickle.loads(without) is pickle.loads(sent) is held, "both should load as the class"
+    assert vars(held)["class_reads"] == 0, "neither should read its __class__"
+
+
 @pytest.mark.parametrize(
     "source",
     [
@@ -2463,6 +2632,35 @@ def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_nam
     assert loaded() == (0, "sent"), "it should read the values it carried"
 
 
+def _helper_function_whose_globals_are_named(name: object) -> types.FunctionType:
+    """A function of this test module's code whose globals' ``__name__``, the name of the module
+    they are taken for, is ``name``."""
+    return types.FunctionType(_module_level_function.__code__, {"__name__": name})
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_the_search_of_a_jobs_code_passes_globals_whose_name_is_an_object_whose_class_read_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The search of a job's code tells whether a function's globals have a module version, and
+    whether ``sys.modules`` holds them as a module's dictionary, by the type of their ``__name__``
+    alone: beside a function whose globals' ``__name__`` is an object whose ``__class__`` read
+    raises, which has neither, a copy of a function of a module version is still found, so a
+    function of that version that a pool's child sends back loads into its globals, and nothing
+    reads that object's ``__class__``."""
+    name = _OneWhoseClassReadRaises()
+    reached = _helper_job_function(monkeypatch, "get_value")
+    stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
+    stage["held"] = [_helper_function_whose_globals_are_named(name), reached]
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+
+    with executor_core._job_scope({"func": stage["run"]}):
+        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
+
+    assert loaded.__globals__ is reached.__globals__, "it should load into the job's own globals"
+    assert name.class_reads == 0, "nothing should read its __class__"
+
+
 @pytest.mark.usefixtures("override_with_no_module_versions")
 def test_a_worker_between_jobs_keeps_nothing_it_loads(monkeypatch: pytest.MonkeyPatch) -> None:
     """In a worker, a process that holds the coordinator's records, outside a job, each function
@@ -2522,6 +2720,74 @@ def test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_read
 def _tuple_items(value: object) -> tuple[object, ...]:
     """``value``'s items where it is a tuple, else none."""
     return cast("tuple[object, ...]", value) if isinstance(value, tuple) else ()
+
+
+def _helper_class_reduce() -> object:
+    """cloudpickle's reduce of a class it sends by value (``executor_core._ClassReduce``)."""
+    return cloudpickle.Pickler(io.BytesIO()).reducer_override(_helper_local_class())
+
+
+def _helper_function_reduce() -> tuple[object, ...]:
+    """cloudpickle's reduce of a function it sends by value (``executor_core._FunctionReduce``)."""
+    function = types.FunctionType(_module_level_function.__code__, {"__name__": "wp_reduced"})
+    return cloudpickle.Pickler(io.BytesIO())._dynamic_function_reduce(function)
+
+
+def _helper_with_part(reduced: object, path: tuple[int, ...], part: object) -> object:
+    """``reduced`` with ``part`` at ``path``, the indices that lead to it through the tuples
+    ``reduced`` holds; ``part`` itself where ``path`` is empty."""
+    if not path:
+        return part
+    items = list(_tuple_items(reduced))
+    items[path[0]] = _helper_with_part(items[path[0]], path[1:], part)
+    return tuple(items)
+
+
+# Each part of cloudpickle's reduce of a class or a function that the Pivot pickler's check of
+# its form reads as a tuple, a str or a dict: the check, the reduce, and the part's path in it.
+@pytest.mark.parametrize(
+    ("check", "reduce", "path"),
+    [
+        pytest.param(executor_core._is_class_reduce, _helper_class_reduce, (), id="class-reduce"),
+        pytest.param(
+            executor_core._is_class_reduce, _helper_class_reduce, (1,), id="class-arguments"
+        ),
+        pytest.param(
+            executor_core._is_class_reduce, _helper_class_reduce, (1, -2), id="class-tracker-id"
+        ),
+        pytest.param(executor_core._is_class_reduce, _helper_class_reduce, (2,), id="class-state"),
+        pytest.param(
+            executor_core._is_class_reduce, _helper_class_reduce, (2, 0), id="class-dictionary"
+        ),
+        pytest.param(
+            executor_core._is_function_reduce,
+            _helper_function_reduce,
+            (1,),
+            id="function-arguments",
+        ),
+        pytest.param(
+            executor_core._is_function_reduce,
+            _helper_function_reduce,
+            (1, 1),
+            id="function-base-globals",
+        ),
+    ],
+)
+def test_the_pickler_checks_the_form_of_a_reduce_by_the_types_of_its_parts(
+    check: Callable[[Any], bool], reduce: Callable[[], object], path: tuple[int, ...]
+) -> None:
+    """The Pivot pickler's check of the form of cloudpickle's reduce of a class or a function
+    passes cloudpickle's own and refuses one that holds, where the check reads a tuple, a str or
+    a dict, an object whose ``__class__`` read raises, judging each part by its type alone: a
+    form it does not read still meets the pickler's own handling (cloudpickle's reduce of a class
+    as it is, the ``PicklingError`` for a function that has a module version), and nothing reads
+    that object's ``__class__``."""
+    reduced = reduce()
+    part = _OneWhoseClassReadRaises()
+
+    assert check(reduced), "cloudpickle's own form should pass"
+    assert not check(_helper_with_part(reduced, path, part)), "the changed form should not pass"
+    assert part.class_reads == 0, "nothing should read its __class__"
 
 
 def _class_name(cls: type[object]) -> str:
@@ -3098,6 +3364,37 @@ class Base:
     finally:
         cloudpickle.unregister_pickle_by_value(module)
     assert buffer.getvalue(), "the base should pickle"
+
+
+def _helper_registry_holding(held: object) -> type:
+    """A base built at run time, so cloudpickle sends it by value, whose registry holds its
+    subclass, built so too, and whose attribute ``held`` is ``held``."""
+    kinds = dict[str, type]()
+    base = type("Base", (), {"kinds": kinds, "held": held})
+    kinds["Child"] = type("Child", (base,), {})
+    return base
+
+
+def test_a_stage_pool_sends_a_registry_base_holding_an_object_whose_class_read_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A base sent by value whose registry holds its subclass, so that a probe pickles each of
+    its attributes before the Pivot pickler sends its state in two steps, and which holds an
+    object that its own ``__reduce__`` pickles, whose ``__class__`` read raises: the probe, as the
+    Pivot pickler, hands cloudpickle's own override only the classes and functions it finds by
+    their types, so the base loads, as the class this process holds, with that object as its
+    reduce gives it and with its registry, and nothing reads the object's ``__class__``."""
+    held = _OneWhoseClassReadRaises()
+    base = _helper_registry_holding(held)
+    kinds = dict(vars(base)["kinds"])
+    _helper_install_override(monkeypatch)
+
+    loaded = pickle.loads(reduction.ForkingPickler.dumps(base))
+
+    assert loaded is base, "the base should load as the class this process holds"
+    assert vars(loaded)["held"] == 1, "the object should load as its reduce gives"
+    assert vars(loaded)["kinds"] == kinds, "its registry should hold its subclass"
+    assert held.class_reads == 0, "nothing should read its __class__"
 
 
 def _helper_registry_with_a_grandchild() -> type:
