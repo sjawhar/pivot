@@ -168,6 +168,24 @@ def steer_with_relpath(
     return [*entries, {**extra, "relpath": forge_value(build, target_hex, prefix="zz")}]
 
 
+def forge_listing(
+    target_hex: str,
+    files: list[dict[str, object]] | None = None,
+    extra: dict[str, object] | None = None,
+) -> bytes:
+    """Listing bytes whose XXH64 equals ``target_hex`` but whose content differs: ``files`` (by
+    default a file ``a.txt``) and ``extra`` (by default a file of 4 bytes) named by
+    ``steer_with_relpath``."""
+    entries = steer_with_relpath(
+        files
+        if files is not None
+        else [{"relpath": "a.txt", "hash": "0123456789abcdef", "size": 5, "isexec": False}],
+        extra if extra is not None else {"hash": "fedcba9876543210", "size": 4, "isexec": False},
+        target_hex,
+    )
+    return _encode(entries, None)
+
+
 def steer_with_size(
     entries: list[dict[str, object]], target_hex: str, empty_dirs: list[str] | None = None
 ) -> list[dict[str, object]]:

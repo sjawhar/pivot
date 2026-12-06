@@ -97,22 +97,26 @@ def _parse_pvt_data_from_bytes(
 
 def get_lock_data_from_revision(
     stage_name: str, rev: str, state_dir: pathlib.Path
-) -> lock.CommittedLock | None:
-    """Read a lock at a revision, falling back to the legacy state directory when needed."""
+) -> lock.LocatedLock | None:
+    """Read a lock at a revision, with its repository-relative stages directory, falling back
+    to the other state directory when needed. A state directory outside the project is not
+    read from git."""
     root = project.get_project_root()
     state_dirs = [state_dir]
     if (other_state_dir := state_dir_mod.other_state_dir_for(state_dir)) is not None:
         state_dirs.append(other_state_dir)
     for candidate in state_dirs:
         try:
-            rel_path = str(lock.get_stages_dir(candidate).relative_to(root) / f"{stage_name}.lock")
+            stages_rel = lock.stages_rel_path(candidate, root)
+            rel_path = f"{stages_rel}/{stage_name}.lock"
         except ValueError:
             continue
         content = git.read_file_from_revision(rel_path, rev)
         if content is not None:
             if candidate != state_dir:
                 state_dir_mod.report_legacy_state_dir(state_dir)
-            return _parse_lock_data_from_bytes(content)
+            committed = _parse_lock_data_from_bytes(content)
+            return None if committed is None else lock.LocatedLock(committed, stages_rel)
     return None
 
 
@@ -175,11 +179,12 @@ def resolve_targets(
         if target in stage_targets:
             stage_target = stage_targets[target]
             stage_name = stage_target["stage_name"]
-            committed = get_lock_data_from_revision(stage_name, rev, stage_target["state_dir"])
-            if committed is None:
+            at_revision = get_lock_data_from_revision(stage_name, rev, stage_target["state_dir"])
+            if at_revision is None:
                 raise exceptions.TargetNotFoundError(
                     f"Stage '{stage_name}' has no lock file at revision '{rev}'"
                 )
+            committed = at_revision.committed
             paths_by_key = stage_target["paths_by_key"]
             selected_key = types.identity_from_key(target).key
             hashes = dict[str, HashInfo | None]()
@@ -202,18 +207,9 @@ def resolve_targets(
                     if key in committed.listings:
                         members[path] = committed.listings[key]
                         continue
-                    listing_state_dir = stage_target["state_dir"]
-                    try:
-                        stages_rel = lock.get_stages_dir(listing_state_dir).relative_to(proj_root)
-                    except ValueError:
-                        legacy_state_dir = state_dir_mod.other_state_dir_for(listing_state_dir)
-                        if legacy_state_dir is None:
-                            raise exceptions.TargetNotFoundError(
-                                f"Stage '{stage_name}' has no git-tracked state directory"
-                            ) from None
-                        stages_rel = lock.get_stages_dir(legacy_state_dir).relative_to(proj_root)
                     listing_rel = listing.output_listing_path(
-                        stages_rel, types.ArtifactIdentity(stage_name, key)
+                        pathlib.Path(at_revision.stages_rel),
+                        types.ArtifactIdentity(stage_name, key),
                     ).as_posix()
                     found = _listing_from_revision(listing_rel, rev, hash_info, cache_dir)
                     if found is not None:

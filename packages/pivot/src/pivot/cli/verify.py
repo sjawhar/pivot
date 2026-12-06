@@ -219,7 +219,7 @@ def _get_stage_lock_hashes(
     # read beside the producer's own lock, which alone says whether that file is its listing.
     all_stages = cli_helpers.get_all_stages()
     dep_refs = {ref.identity: ref for ref in stage_info["deps"].values()}
-    producer_locks = dict[str, LockData | None]()
+    producer_locks = dict[str, tuple[lock.StageLock, LockData | None]]()
     dep_hashes = dict[str, str]()
     for identity, hash_info in lock_data["dep_hashes"].items():
         ref = dep_refs.get(identity)
@@ -228,18 +228,23 @@ def _get_stage_lock_hashes(
             continue
         if identity.producer in all_stages:
             dep_path = workspace_store.resolve_display_path(ref)
-            producer_dir = lock.get_stages_dir(
-                registry.get_stage_state_dir(all_stages[identity.producer], default_state_dir)
-            )
-            committed = listing.output_listing_path(producer_dir, identity)
+            committed = None
             if is_dir_hash(hash_info):
                 if identity.producer not in producer_locks:
-                    producer_locks[identity.producer] = lock.StageLock(
-                        identity.producer, producer_dir
-                    ).read(cache_dir=files_dir)
-                producer_lock = producer_locks[identity.producer]
-                if producer_lock is not None:
-                    committed = lock.committed_listing(producer_lock, committed)
+                    producer_dir = lock.get_stages_dir(
+                        registry.get_stage_state_dir(
+                            all_stages[identity.producer], default_state_dir
+                        )
+                    )
+                    producer_lock = lock.StageLock(identity.producer, producer_dir)
+                    producer_locks[identity.producer] = (
+                        producer_lock,
+                        producer_lock.read(cache_dir=files_dir),
+                    )
+                producer_lock, producer_data = producer_locks[identity.producer]
+                committed = producer_lock.output_listing_path(identity)
+                if producer_data is not None:
+                    committed = lock.committed_listing(producer_data, committed)
         else:
             dep_path = workspace_store.checkout(ref)
             if is_dir_hash(hash_info):
@@ -251,9 +256,7 @@ def _get_stage_lock_hashes(
                     continue
             committed = lock.committed_listing(
                 lock_data,
-                listing.input_listing_path(
-                    stage_lock.stages_dir, workspace_store.input_relpath(ref)
-                ),
+                stage_lock.input_listing_path(workspace_store.input_relpath(ref)),
             )
             if is_dir_hash(hash_info):
                 data_path = project.normalize_path(dep_path)

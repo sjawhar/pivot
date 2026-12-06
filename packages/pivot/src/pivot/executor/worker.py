@@ -1406,6 +1406,7 @@ def _execute_stage(
                                     output_lines=ring_buffer.snapshot(),
                                     metrics=metrics.get_entries(),
                                     deferred_writes=deferred,
+                                    lock_written=True,
                                 )
 
                 output_keys = frozenset(types.identity_key(out.identity) for out in stage_outs)
@@ -1622,6 +1623,7 @@ def _execute_stage(
                                 output_lines=ring_buffer.snapshot(),
                                 metrics=metrics.get_entries(),
                                 deferred_writes=deferred,
+                                lock_written=True,
                             )
         except (
             exceptions.OutputMissingError,

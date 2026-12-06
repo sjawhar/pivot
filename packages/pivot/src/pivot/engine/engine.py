@@ -1738,6 +1738,8 @@ class Engine:
         # A run start removes every instance, so it waits for a thread reading the registry
         await self._wait_for_registry_readers()
         pipeline.reset_expansions()
+        # Locks an earlier run in this record wrote are ordered by the run records again
+        lock.clear_locks_written()
         self._expansion_keys.clear()
         self._expansion_failures.clear()
         all_stages = self._get_all_stages()
@@ -2120,6 +2122,11 @@ class Engine:
                                             state_mod.save_file_hashes(
                                                 stage_state_dir, file_hash_entries, create=False
                                             )
+                                        if "lock_written" in result and result["lock_written"]:
+                                            # The expansion of a mapped stage and every other
+                                            # read later in this run take the lock this stage
+                                            # just wrote, before any run record names it.
+                                            lock.record_lock_written(stage_name, stage_state_dir)
 
                                     # Record result
                                     results[stage_name] = executor_core.ExecutionSummary(
@@ -2243,6 +2250,7 @@ class Engine:
             if self._worker_pool is not None and self._worker_pool.in_run:
                 self._worker_pool.end_run()
             self._map_run = None
+            lock.clear_locks_written()
 
         # Write run history after execution completes. The record's order holds each instance
         # the run added (stage_order grows with every expansion), and no template; its targets
@@ -2855,7 +2863,8 @@ class Engine:
                     run_id,
                     skip_state_dbs,
                     restore=outs_mode is artifact_lock.LockMode.WRITE,
-                    membership_lock=None if no_commit else stage_lock,
+                    stage_lock=stage_lock,
+                    no_commit=no_commit,
                 )
             finally:
                 lock_handle.release()
@@ -2888,7 +2897,8 @@ class Engine:
         skip_state_dbs: dict[pathlib.Path, state_mod.StateDB] | None,
         *,
         restore: bool,
-        membership_lock: lock.StageLock | None,
+        stage_lock: lock.StageLock,
+        no_commit: bool,
     ) -> _SkipOutcome:
         """Perform skip detection while artifact locks are held.
 
@@ -2896,17 +2906,17 @@ class Engine:
         needs WRITE on them. Without it, nothing is written: a cached stage whose outputs
         need restoring returns ``NEEDS_RESTORE``, for the caller to decide again under WRITE.
 
-        ``membership_lock``, the stage's lock as it was read to give ``lock_data``, records the
-        membership the pipeline gives the stage in that lock and the stage's records as it skips
+        ``stage_lock`` is the stage's lock as it was read to give ``lock_data``: its directory
+        outputs' committed listings are read beside it, and as the stage skips it records the
+        membership the pipeline gives the stage in that lock and the stage's records
         (``worker.record_membership``): in the thread call that decided the skip, under the
         artifact locks it was decided under, so a skip takes no thread hop more than it did
-        before. None, for a run that commits nothing, writes neither.
+        before. A run that commits nothing (``no_commit``) writes neither.
         """
         from pivot import reads, run_history
         from pivot import skip as skip_mod
 
         deps = stage_info["deps"]
-        listing_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_state_dir))
 
         def _save_file_hashes(entries: list[types.FileHashEntry]) -> None:
             """Record file hashes this check read or restored, without creating a database."""
@@ -2914,9 +2924,9 @@ class Engine:
 
         def _use_outputs(state_db: state_mod.StateDB) -> _SkipOutcome:
             outcome = _check_or_restore_outputs(state_db)
-            if outcome is _SkipOutcome.SKIPPED and membership_lock is not None:
+            if outcome is _SkipOutcome.SKIPPED and not no_commit:
                 worker.record_membership(
-                    membership_lock,
+                    stage_lock,
                     lock_data,
                     stage_state_dir,
                     stage_info["instance_of"] if "instance_of" in stage_info else None,
@@ -2933,7 +2943,7 @@ class Engine:
                     lock_data["output_hashes"],
                     state_db,
                     state_dir=state_dir,
-                    listing_lock=None if "older_format" in lock_data else listing_lock,
+                    listing_lock=None if "older_format" in lock_data else stage_lock,
                     restore=False,
                     report_changes=True,
                     file_hash_entries=file_hash_entries,
@@ -2948,7 +2958,7 @@ class Engine:
                 lock_data["output_hashes"],
                 state_db,
                 state_dir=state_dir,
-                listing_lock=None if "older_format" in lock_data else listing_lock,
+                listing_lock=None if "older_format" in lock_data else stage_lock,
                 file_hash_entries=file_hash_entries,
                 claims=worker.stage_claims(
                     store,
@@ -2956,7 +2966,7 @@ class Engine:
                     lock_data,
                     state_db.get_no_commit_record(stage_name),
                     project.get_project_root(),
-                    stage_lock=listing_lock,
+                    stage_lock=stage_lock,
                 ),
             )
             _save_file_hashes(file_hash_entries)
