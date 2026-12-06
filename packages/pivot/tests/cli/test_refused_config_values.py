@@ -255,25 +255,6 @@ def test_a_refused_value_at_a_key_named_like_pydantic_s_key_marker_is_named_by_i
     )
 
 
-def test_a_refused_global_null_key_is_not_taken_for_a_project_string_key(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A global null remote key, which pydantic's location names `None`, is named in the global
-    file, though the project file holds the string key `"None"`: the model refuses no string
-    key, so a refused key never names one."""
-    root, home = _helper_project(
-        tmp_path, b'remotes:\n  "None": s3://b/p\n', b"remotes:\n  ~: s3://b/p\n"
-    )
-
-    proc = helpers.run_pivot(root, home, "status")
-
-    _helper_fails_with(
-        proc,
-        f"Error: Invalid config remotes in {_helper_global_file(home)}: None; "
-        + "expected Input should be a valid string",
-    )
-
-
 @pytest.mark.parametrize(
     ("project_config", "global_config", "clause"),
     [
@@ -295,6 +276,13 @@ def test_a_refused_global_null_key_is_not_taken_for_a_project_string_key(
             + "expected Input should be a valid string",
             id="global-string-key-1-beside-project-integer-key-1",
         ),
+        pytest.param(
+            b'remotes:\n  "None": s3://b/p\n',
+            b"remotes:\n  ~: s3://b/p\n",
+            "Invalid config remotes in {global_file}: None; "
+            + "expected Input should be a valid string",
+            id="global-null-remote-key-beside-project-string-key-None",
+        ),
     ],
 )
 def test_a_refused_value_is_named_in_the_file_that_holds_its_own_key(
@@ -302,10 +290,11 @@ def test_a_refused_value_is_named_in_the_file_that_holds_its_own_key(
 ) -> None:
     """A refused value is named in the file that holds its own key, never in a file that holds
     a key of another type pydantic's location writes the same way: the value 0 at the global
-    null key is the global file's, though the project file holds the string key `"None"`, and
-    the value 0 at the global string key `"1"` is the global file's, though the project file
-    holds the integer key 1. The clauses follow the merged mapping's order, the global file's
-    keys first."""
+    null key is the global file's, though the project file holds the string key `"None"`, the
+    value 0 at the global string key `"1"` is the global file's, though the project file holds
+    the integer key 1, and a global null remote key, which the model refuses itself, is the
+    global file's, though the project file holds the string key `"None"`. The clauses follow
+    the merged mapping's order, the global file's keys first."""
     root, home = _helper_project(tmp_path, project_config, global_config)
 
     proc = helpers.run_pivot(root, home, "status")

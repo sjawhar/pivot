@@ -6,6 +6,7 @@ import os
 import pathlib
 import secrets
 import stat
+import typing
 from collections.abc import Generator, Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -17,6 +18,8 @@ from pivot import state_dir as state_dir_mod
 from pivot.config import models
 
 if TYPE_CHECKING:
+    import pydantic_core
+
     from pivot.storage.store import InstancePlacement
 
 logger = logging.getLogger(__name__)
@@ -31,8 +34,13 @@ _CACHE_GITIGNORE_CONTENT = "# Pivot cache; never commit it\n*\n"
 # The mode of a config file a write creates: a config can hold a remote URL's credentials.
 _NEW_CONFIG_MODE = 0o600
 
-# The model's mapping fields; the formatter validates each entry of one alone to locate a refusal
-_MAPPING_FIELDS = ("remotes", "resources")
+# The model's mapping fields (each field a `dict`), in field order; the formatter validates each
+# entry of one alone to locate a refusal
+_MAPPING_FIELDS = tuple(
+    name
+    for name, info in models.PivotConfig.model_fields.items()
+    if typing.get_origin(info.annotation) is dict
+)
 
 
 def get_local_config_path(root: pathlib.Path | None = None) -> pathlib.Path:
@@ -236,6 +244,17 @@ class _Refusal(NamedTuple):
     rule: str
 
 
+def _model_message(detail: "pydantic_core.ErrorDetails") -> str:
+    """A pydantic error's message as the model words it: without pydantic's ``Value error, ``."""
+    return detail["msg"].removeprefix("Value error, ")
+
+
+def _refusal(location: tuple[object, ...], detail: "pydantic_core.ErrorDetails") -> _Refusal:
+    """The refusal at ``location`` of a pydantic error: the error's input, and the model's message
+    after ``expected``."""
+    return _Refusal(location, detail["input"], f"expected {_model_message(detail)}")
+
+
 def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal]:
     """Each refusal of an entry of the mapping field ``field`` the model validates alone, in
     mapping order, located at ``(field, <key>)`` with the entry's own key object; empty when the
@@ -251,28 +270,25 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
             models.PivotConfig.model_validate({field: {key: value}})
         except pydantic.ValidationError as error:
             for detail in error.errors():
-                message = detail["msg"].removeprefix("Value error, ")
                 if detail["loc"] == (field,):
-                    invalid.append(_Refusal((field, key), value, message))
+                    invalid.append(_Refusal((field, key), value, _model_message(detail)))
                 else:
-                    invalid.append(_Refusal((field, key), detail["input"], f"expected {message}"))
+                    invalid.append(_refusal((field, key), detail))
     return invalid
 
 
 def _holds_location(data: object, location: tuple[object, ...]) -> bool:
-    """Whether ``data`` holds ``location``: each part matches a key of the mapping reached so far
-    that is the part or equals it (identity first, so a NaN key matches itself), and a value that
-    is not a mapping (a list, whose item the location goes on to name) ends the walk held."""
+    """Whether ``data`` holds ``location``: each part is a key of the mapping reached so far, and
+    a value that is not a mapping (a list, whose item the location goes on to name) ends the walk
+    held."""
     current = data
     for part in location:
         if not isinstance(current, dict):
             return True
-        for key, value in cast("dict[object, object]", current).items():
-            if key is part or key == part:
-                current = value
-                break
-        else:
+        mapping = cast("dict[object, object]", current)
+        if part not in mapping:
             return False
+        current = mapping[part]
     return True
 
 
@@ -299,7 +315,7 @@ def _format_config_validation_error(
     model's order, joined by ``". "``.
 
     Each clause is ``Invalid config <key> in <file>: <value!r>; expected <rule>``. The errors of a
-    mapping field (``remotes``, ``resources``) whose merged value is a mapping give way, at the
+    mapping field (one of ``_MAPPING_FIELDS``) whose merged value is a mapping give way, at the
     field's first error, to the refusals of its entries validated alone, in mapping order, each
     located at its entry's own key object; a field validator's refusal of an entry shows the
     entry's value and the validator's message with no ``expected``. When the model refuses no
@@ -316,7 +332,8 @@ def _format_config_validation_error(
     entries_stand = dict[str, bool]()
     for detail in error.errors():
         location = detail["loc"]
-        field = location[0]
+        # An error located at the model itself (a model validator) names no field
+        field = location[0] if location else None
         if field in _MAPPING_FIELDS and isinstance(mapping := merged[field], dict):
             if field not in entries_stand:
                 invalid = _invalid_entries(field, cast("dict[object, object]", mapping))
@@ -324,8 +341,7 @@ def _format_config_validation_error(
                 refusals.extend(invalid)
             if entries_stand[field]:
                 continue
-        message = detail["msg"].removeprefix("Value error, ")
-        refusals.append(_Refusal(location, detail["input"], f"expected {message}"))
+        refusals.append(_refusal(location, detail))
     clauses = list[str]()
     for location, value, rule in refusals:
         path = project_path if _holds_location(project_data, location) else global_path
