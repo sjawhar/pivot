@@ -117,6 +117,89 @@ _NOT_TEXT_REMOTES = [
     ),
 ]
 
+_UNSAFE_REMOTE_NAME_CLAUSE = (
+    "Invalid config remotes.*** in {file}: 's3://***'; "
+    + "Invalid remote name '***': must be alphanumeric, hyphens, or underscores"
+)
+_REFUSED_REMOTE_NAMES = [
+    pytest.param(
+        b"remotes:\n  's3://u:SEC RET@bucket/x': s3://good/x\n",
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("SEC", "RET", "bucket/x"),
+        id="name-url-password-space",
+    ),
+    pytest.param(
+        b"remotes:\n  's3://u:SEC RET@bucket.example/x': s3://good/x\n",
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("SEC", "RET", "bucket.example/x"),
+        id="name-url-periods",
+    ),
+    pytest.param(
+        b"remotes:\n  'SEC@RET': s3://good/x\n",
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("SEC", "RET"),
+        id="name-at",
+    ),
+    pytest.param(
+        b"remotes:\n  'SEC:RET': s3://good/x\n",
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("SEC", "RET"),
+        id="name-colon",
+    ),
+    pytest.param(
+        b"remotes:\n  'SEC/RET': s3://good/x\n",
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("SEC", "RET"),
+        id="name-slash",
+    ),
+    pytest.param(
+        b'remotes:\n  "SEC\\tRET": s3://good/x\n',
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("SEC", "RET"),
+        id="name-c0-tab",
+    ),
+    pytest.param(
+        b'remotes:\n  "SEC\\nRET": s3://good/x\n',
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("SEC", "RET"),
+        id="name-c0-newline",
+    ),
+    pytest.param(
+        b'remotes:\n  "SEC\\x7fRET": s3://good/x\n',
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("SEC", "RET"),
+        id="name-del",
+    ),
+    pytest.param(
+        b'remotes:\n  "SEC\\x9bRET": s3://good/x\n',
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("SEC", "RET"),
+        id="name-c1",
+    ),
+    pytest.param(
+        b"remotes:\n  'my.remote!': s3://good/x\n",
+        "Invalid config remotes.my.remote! in {file}: 's3://***'; "
+        + "Invalid remote name 'my.remote!': must be alphanumeric, hyphens, or underscores",
+        (),
+        id="name-harmless-period",
+    ),
+    pytest.param(
+        b"remotes:\n  'bad name': s3://good/x\n",
+        "Invalid config remotes.bad name in {file}: 's3://***'; "
+        + "Invalid remote name 'bad name': must be alphanumeric, hyphens, or underscores",
+        (),
+        id="name-harmless-space",
+    ),
+    pytest.param(
+        b"remotes:\n  '[key]': s3://good/x\n",
+        "Invalid config remotes.[key] in {file}: 's3://***'; "
+        + "Invalid remote name '[key]': must be alphanumeric, hyphens, or underscores",
+        (),
+        id="name-harmless-brackets",
+    ),
+]
+
+
 _ACCESS_POINT_URLS = [
     pytest.param(
         "s3://arn:aws:s3:us-west-2:123456789012:accesspoint:myap/prefix", id="accesspoint"
@@ -272,6 +355,7 @@ def _helper_refused(
             id="unsupported-scheme-password-space",
         ),
         *_NOT_TEXT_REMOTES,
+        *_REFUSED_REMOTE_NAMES,
     ],
 )
 def test_a_refused_remote_value_is_named_without_its_credentials(
@@ -281,8 +365,8 @@ def test_a_refused_remote_value_is_named_without_its_credentials(
     clause: str,
     hidden: tuple[str, ...],
 ) -> None:
-    """A refused remote value shows its URL by the scheme alone, or a value that is neither text
-    nor bytes by its kind alone, with its key, file and rule and no bucket or password fragment."""
+    """A refused remote value hides its contents, and an unsafe refused name shows as `***`,
+    with the key, file and rule and no bucket or password fragment."""
     root, home, config_path = _helper_project(tmp_path, project_config)
     before = config_path.read_bytes()
 
@@ -395,6 +479,49 @@ def test_config_set_refuses_a_remote_url_whose_bucket_part_holds_user_info(
 
     _helper_refused(proc, "Error: 'remotes.origin': " + refusal, hidden)
     assert config_path.read_bytes() == config_bytes, "config set wrote the file"
+
+
+@pytest.mark.parametrize(
+    ("name", "shown", "hidden"),
+    [
+        pytest.param(
+            "s3://u:SEC RET@bucket/x",
+            "***",
+            ("SEC", "RET", "bucket/x"),
+            id="url-password-space",
+        ),
+        pytest.param(
+            "s3://u:SEC RET@bucket.example/x",
+            "***",
+            ("SEC", "RET", "bucket.example/x"),
+            id="url-periods",
+        ),
+        pytest.param("SEC@RET", "***", ("SEC", "RET"), id="at"),
+        pytest.param("SEC:RET", "***", ("SEC", "RET"), id="colon"),
+        pytest.param("SEC/RET", "***", ("SEC", "RET"), id="slash"),
+        pytest.param("SEC\tRET", "***", ("SEC", "RET"), id="c0-tab"),
+        pytest.param("SEC\nRET", "***", ("SEC", "RET"), id="c0-newline"),
+        pytest.param("SEC\x7fRET", "***", ("SEC", "RET"), id="del"),
+        pytest.param("SEC\x9bRET", "***", ("SEC", "RET"), id="c1"),
+        pytest.param("bad name", "bad name", (), id="harmless-space"),
+        pytest.param("[key]", "[key]", (), id="harmless-brackets"),
+    ],
+)
+def test_config_set_masks_unsafe_remote_names(
+    tmp_path: pathlib.Path, name: str, shown: str, hidden: tuple[str, ...]
+) -> None:
+    """A refused name stays private even when periods would route it as an unknown key."""
+    config_bytes = b"core:\n  max_workers: 2\n"
+    root, home, config_path = _helper_project(tmp_path, config_bytes)
+
+    proc = helpers.run_pivot(root, home, "config", "set", f"remotes.{name}", "s3://good/x")
+
+    _helper_refused(
+        proc,
+        f"Error: Invalid remote name '{shown}': must be alphanumeric, hyphens, or underscores",
+        hidden,
+    )
+    assert config_path.read_bytes() == config_bytes, "A refused name must not rewrite the file"
 
 
 @pytest.mark.parametrize(
