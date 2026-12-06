@@ -66,9 +66,11 @@ model = pipeline.input("model.pkl")
 
 1. Pivot resolves the git ref to a commit SHA
 2. Reads the source repo's `.pivot/config.yaml` to find its remote storage URL and
-   `core.state_dir`. A `core.state_dir` that cannot be read, is not a directory path inside the
-   repo, or has no readable `stages` directory at the imported revision is reported in one warning,
-   and the locks are read from the default `.pivot`.
+   `core.state_dir`, as YAML 1.2, as `pivot config set` writes it. A config that does not parse
+   (a duplicate key, for one) fails the import with `Invalid YAML in remote config`. A
+   `core.state_dir` that is not a directory path inside the repo, or has no readable `stages`
+   directory at the imported revision, is reported in one warning, and the locks are read from
+   the default `.pivot`.
 3. Reads the source lock files to find the artifact and its content hash; for one file of a
    directory output, reads that output's committed listing.
 4. Downloads the file from the source's remote, S3 or GCS (hash-verified)

@@ -597,63 +597,6 @@ def test_import_ignores_a_source_state_dir_that_is_not_a_repo_path(
     assert f"Ignoring core.state_dir in .pivot/config.yaml of /source: {value!r}" in caplog.text
 
 
-def test_import_reads_a_source_config_with_a_duplicate_key(tmp_path: pathlib.Path) -> None:
-    """PyYAML, which 0.5.2 used, keeps the last duplicate; the import still writes its `.pvt`."""
-    home = tmp_path / "home"
-    source = tmp_path / "source"
-    source.mkdir()
-    init_git_repo(source)
-    subprocess.run(
-        ["git", "config", "uploadArchive.allowUnreachable", "true"],
-        cwd=source,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(["git", "checkout", "-b", "main"], cwd=source, check=False, capture_output=True)
-    (source / ".pivot").mkdir()
-    (source / ".pivot" / "config.yaml").write_text(
-        "core:\n  max_workers: 1\n  max_workers: 2\nremotes:\n  origin: s3://source-cache\n"
-    )
-    lock_file = source / ".pivot" / "stages" / "test" / "writes_state.lock"
-    lock_file.parent.mkdir(parents=True)
-    lock_file.write_text(
-        yaml.safe_dump(
-            {
-                "code_manifest": {},
-                "params": {},
-                "deps": [],
-                "outs": [{"key": None, "tag": "data", "hash": "0123456789abcdef", "size": 5}],
-            }
-        )
-    )
-    subprocess.run(["git", "add", "."], cwd=source, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "commit", "-m", "duplicate key"], cwd=source, check=True, capture_output=True
-    )
-    consumer = tmp_path / "consumer"
-    consumer.mkdir()
-    init_git_repo(consumer)
-    assert helpers.run_pivot(consumer, home, "init").returncode == 0
-
-    result = helpers.run_pivot(
-        consumer,
-        home,
-        "import",
-        str(source),
-        "test/writes_state",
-        "--out",
-        "got.txt",
-        "--no-download",
-    )
-
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, output
-    assert (consumer / "got.txt.pvt").is_file()
-    assert "Traceback" not in output
-    warning = f"Ignoring core.state_dir in .pivot/config.yaml of {source}: "
-    assert result.stderr.count(warning) == 1, result.stderr
-
-
 _YAML_1_1_SOURCE_CONFIG = (
     "core:\n  state_dir: on\nremotes:\n  on: s3://source-cache\ndefault_remote: on\n"
 )
@@ -698,27 +641,6 @@ def test_import_reads_a_source_state_dir_named_like_a_yaml_1_1_scalar(
 
     assert resolved["stage"] == "test/writes_state"
     assert resolved["remote_url"] == "s3://source-cache"
-
-
-def test_import_reads_the_same_source_remotes_as_pivot_052(
-    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Remotes keep 0.5.2's parse: `default_remote: on` is not a name there, so it is ignored."""
-    mocker.patch.object(
-        import_artifact,
-        "_read_remote_file",
-        autospec=True,
-        return_value=_YAML_1_1_SOURCE_CONFIG.encode(),
-    )
-
-    with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
-        url, source_config = asyncio.run(
-            import_artifact.read_remote_config("/source", "main", None)
-        )
-
-    assert url == "s3://source-cache"
-    assert "default_remote in /source must be a remote name, got True; ignoring it" in caplog.text
-    assert import_artifact._remote_state_dir("/source", source_config) == "on"
 
 
 def test_serve_mode_uses_the_configured_state_directory_socket(tmp_path: pathlib.Path) -> None:
