@@ -2,10 +2,10 @@
 command that reads the merged config with one `Error` line naming the file, never with pydantic's
 text or `Unexpected <exception>`. A refused value's line names its key, the file in effect for it
 (the project file when that file sets the key, else the global file), the value and the model's
-rule, one clause per refused value, never a remote URL's credentials. `config get`, `config set`
-and `config unset`, which work on one value of one file, keep working on a refused value. Pivot
-reads and writes a config file as UTF-8 whatever the locale's codec. Each test names the case it
-checks."""
+rule, one clause per refused value, never a remote URL's credentials: a refused remote value that
+is neither text nor bytes shows by its kind alone. `config get`, `config set` and `config unset`,
+which work on one value of one file, keep working on a refused value. Pivot reads and writes a
+config file as UTF-8 whatever the locale's codec. Each test names the case it checks."""
 
 from __future__ import annotations
 
@@ -165,31 +165,31 @@ def test_a_refused_global_mapping_key_is_named_in_the_global_file(
 
     _helper_fails_with(
         proc,
-        f"Error: Invalid config remotes in {_helper_global_file(home)}: 1; "
+        f"Error: Invalid config remotes in {_helper_global_file(home)}: an integer; "
         + "expected Input should be a valid string",
     )
 
 
 @pytest.mark.parametrize(
-    ("project_config", "key"),
+    ("project_config", "shown"),
     [
-        pytest.param(b"remotes:\n  2024-01-01: s3://b/p\n", "datetime.date(2024, 1, 1)", id="date"),
-        pytest.param(b"remotes:\n  ~: s3://b/p\n", "None", id="null"),
+        pytest.param(b"remotes:\n  2024-01-01: s3://b/p\n", "a value of type date", id="date"),
+        pytest.param(b"remotes:\n  ~: s3://b/p\n", "null", id="null"),
     ],
 )
 def test_a_refused_mapping_key_neither_string_nor_integer_is_named_in_its_file(
-    tmp_path: pathlib.Path, project_config: bytes, key: str
+    tmp_path: pathlib.Path, project_config: bytes, shown: str
 ) -> None:
-    """A project mapping key YAML reads as neither a string nor an integer, which pydantic's
-    location names by its `repr()`, is named in the project file by its mapping's key, as an
-    integer key is; no global file exists."""
+    """A project mapping key YAML reads as neither a string nor an integer is named in the
+    project file by its mapping's key, as an integer key is, and, as a refused value under
+    `remotes`, shows by its kind; no global file exists."""
     root, home = _helper_project(tmp_path, project_config)
 
     proc = helpers.run_pivot(root, home, "status")
 
     _helper_fails_with(
         proc,
-        f"Error: Invalid config remotes in {_helper_project_file(root)}: {key}; "
+        f"Error: Invalid config remotes in {_helper_project_file(root)}: {shown}; "
         + "expected Input should be a valid string",
     )
 
@@ -215,7 +215,7 @@ def test_a_refused_nan_key_is_named_in_the_project_file(tmp_path: pathlib.Path) 
         pytest.param(
             b'remotes:\n  "[key]": s3://b/p\n',
             None,
-            "Invalid config remotes.[key] in {project_file}: 's3://b/p'; "
+            "Invalid config remotes.[key] in {project_file}: 's3://***'; "
             + "Invalid remote name '[key]': must be alphanumeric, hyphens, or underscores",
             id="remote",
         ),
@@ -229,7 +229,7 @@ def test_a_refused_nan_key_is_named_in_the_project_file(tmp_path: pathlib.Path) 
         pytest.param(
             b"remotes:\n  origin: s3://b/p\n",
             b'remotes:\n  "[key]": s3://b/p\n',
-            "Invalid config remotes.[key] in {global_file}: 's3://b/p'; "
+            "Invalid config remotes.[key] in {global_file}: 's3://***'; "
             + "Invalid remote name '[key]': must be alphanumeric, hyphens, or underscores",
             id="global-remote",
         ),
@@ -279,7 +279,7 @@ def test_a_refused_value_at_a_key_named_like_pydantic_s_key_marker_is_named_by_i
         pytest.param(
             b'remotes:\n  "None": s3://b/p\n',
             b"remotes:\n  ~: s3://b/p\n",
-            "Invalid config remotes in {global_file}: None; "
+            "Invalid config remotes in {global_file}: null; "
             + "expected Input should be a valid string",
             id="global-null-remote-key-beside-project-string-key-None",
         ),
@@ -333,7 +333,8 @@ def test_a_refused_key_whose_value_is_a_mapping_is_named_in_its_file(
     [
         pytest.param(
             b"remotes:\n  origin: 5\n",
-            "Invalid config remotes.origin in {file}: 5; expected Input should be a valid string",
+            "Invalid config remotes.origin in {file}: an integer; "
+            + "expected Input should be a valid string",
             id="remote-url-not-a-string",
         ),
         pytest.param(
@@ -468,7 +469,7 @@ def test_a_refused_value_whose_key_holds_a_newline_stays_on_one_line(
 
     _helper_fails_with(
         proc,
-        f"Error: Invalid config remotes.bad\\x0aname in {project_file}: 's3://b/p'; "
+        f"Error: Invalid config remotes.bad\\x0aname in {project_file}: 's3://***'; "
         + "Invalid remote name 'bad\\x0aname': must be alphanumeric, hyphens, or underscores",
     )
 

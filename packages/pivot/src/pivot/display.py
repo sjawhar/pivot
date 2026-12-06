@@ -54,27 +54,17 @@ def redact_url_credentials(text: str) -> str:
 
 
 def redact_remote_url(url: str) -> str:
-    """Show a refused remote URL without any text after its scheme when it may hold user-info.
+    """Show a refused remote URL as ``<scheme>://***``: no text after its scheme shows.
 
-    The raw bucket part ends at the first ``/`` after ``://``. An ``@`` or ``:`` in it masks
-    the whole suffix as ``<scheme>://***``.
-    When it masks, it keeps no bucket or prefix: either can hold part of a password.
-
-    A malformed scheme, including one with leading whitespace, also masks the whole suffix, and
-    the text before ``://`` stays as written unless it holds an ``@``. Text with an ``@`` before
-    ``://``, or with an ``@`` and no ``://``, shows as ``***``: no part of it is known to be free
-    of a password. Other text with no ``://`` comes back unchanged. This is an output helper, not
-    validation: refusal must use the raw bucket markers, even for an already-masked input.
+    The bucket, the prefix and any user-info can each hold part of a password, so none shows,
+    whatever they hold. When the text before the first ``://`` is not a scheme, or there is no
+    ``://``, the URL shows as ``***``. This is an output helper for a URL already refused: it
+    decides no acceptance.
     """
-    head, separator, tail = url.partition("://")
-    if "@" in head:
-        return "***"
-    if not separator:
-        return url
-    bucket = tail.partition("/")[0]
-    if _SCHEME.fullmatch(head) and "@" not in bucket and ":" not in bucket:
-        return url
-    return f"{head}://***"
+    head, separator, _ = url.partition("://")
+    if separator and _SCHEME.fullmatch(head):
+        return f"{head}://***"
+    return "***"
 
 
 def escape_control(text: str, *, keep_newlines: bool = False) -> str:

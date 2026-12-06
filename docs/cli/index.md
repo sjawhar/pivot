@@ -53,8 +53,8 @@ All commands support:
   host that ends one line before a word holding `@`), which hides the text up to the last such
   `@`; a password that holds a raw `?` or `#` is hidden whole, and one that holds a raw `/` or
   space is not, as no URL grammar can tell it from a path or the URL's end. A refused remote URL
-  whose bucket part holds `@` or `:` shows only `<scheme>://***`, with no bucket or prefix
-  (see `config list`).
+  shows only `<scheme>://***`, with no bucket or prefix, whatever the reason Pivot refuses it,
+  and a refused remote value that is not text shows only its kind (see `config list`).
   An scp-like `git@host:path` is not a URL and prints as typed.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
@@ -1103,10 +1103,15 @@ nothing else from it, such as `list` or `dag`, still runs. A value that the conf
 fails each command that reads the merged configuration, in one line with one clause for each
 refused value, including each refused remote: the clause names the dotted key, the file that sets
 it (the project file when it holds the key, else the global file), the value, and the rule. A
-remote URL with a user name or password shows only `<scheme>://***`, with no bucket or prefix.
-This also applies to YAML `!!binary` URLs, literal `***@` user-info, and passwords with spaces
-or `/`. A refused remote value that holds an `@` before any `://`, or an `@` and no `://`, shows
-as `***`. Only an `s3://` bucket part in S3's access point ARN form allows `:`
+refused remote shows its URL as `<scheme>://***`, with no bucket, prefix or user-info, whatever
+the reason: user-info, an empty bucket part, a scheme other than `s3` or `gs`, a bucket name
+Cloud Storage does not allow, or the remote's name. This also applies to YAML `!!binary` URLs,
+which show as bytes, to literal `***@` user-info, and to passwords with spaces or `/`. A URL
+whose text before its first `://` is not a scheme, or that has no `://`, shows as `***`. A
+refused remote value that is neither text nor bytes, whether one entry or the whole `remotes`
+value, shows only its kind, never its contents: `null`, `a boolean`, `an integer`, `a float`,
+`a list`, `a mapping`, `a tagged value` (a YAML scalar under a tag YAML does not define), or
+`a value of type <type>`. Only an `s3://` bucket part in S3's access point ARN form allows `:`
 (see [Remote Storage](../guides/remote-storage.md#configure-a-remote)).
 A `cache.dir` that holds a NUL byte is a value the model refuses, since no command
 can use it. Pivot reads and writes each config file as UTF-8, whatever the

@@ -49,10 +49,12 @@ Other AWS partitions, such as `aws-cn` and `aws-us-gov`, also work.
 An `arn:` prefix alone does not exempt a colon.
 No bucket name or access point alias holds `@` or `:`.
 
-A refusal for user-info shows only `<scheme>://***`, with no bucket or prefix.
+A refused remote URL shows only `<scheme>://***`, with no bucket or prefix, whatever the reason: user-info, an empty bucket part, another scheme, a `gs://` bucket name that Cloud Storage does not allow, or the remote's name.
 This also applies to YAML `!!binary` URLs and literal `***@` user-info.
 Nothing after the scheme appears, even when a password holds a space, `/`, or another `@`.
 For example, both `s3://user:secret@bucket/prefix` and `s3://key:se/cret@bucket/prefix` show as `s3://***`.
+A URL whose text before `://` is not a scheme, or that has no `://`, shows as `***`.
+A remote value that is not text, such as a list, a mapping or a YAML-tagged value, shows only its kind (`a list`, `a mapping`, `a tagged value`), never its contents.
 The config error's key and file identify the remote.
 Use `pivot config set remotes.<name> <url>` to replace it, or `pivot config unset remotes.<name>` to remove it.
 Those commands still work when the stored URL is refused.

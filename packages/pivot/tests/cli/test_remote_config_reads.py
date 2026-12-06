@@ -219,20 +219,20 @@ def test_remote_list_and_config_list_show_the_same_remotes(
         pytest.param(
             {_PROJECT: "remotes: {bad name: s3://b/p}\n"},
             0o644,
-            r"\AError: Invalid config remotes\.bad name in {project_file}: 's3://b/p'; "
+            r"\AError: Invalid config remotes\.bad name in {project_file}: 's3://\*\*\*'; "
             + r"Invalid remote name 'bad name': must be alphanumeric, hyphens, or underscores$",
             exceptions.ConfigValidationError,
-            r"^Invalid config remotes\.bad name in {project_file}: 's3://b/p'; "
+            r"^Invalid config remotes\.bad name in {project_file}: 's3://\*\*\*'; "
             + r"Invalid remote name 'bad name': must be alphanumeric, hyphens, or underscores$",
             id="invalid-name",
         ),
         pytest.param(
             {_PROJECT: "remotes: [s3://b/p]\n"},
             0o644,
-            r"\AError: Invalid config remotes in {project_file}: \['s3://b/p'\]; "
+            r"\AError: Invalid config remotes in {project_file}: a list; "
             + r"expected Input should be a valid dictionary$",
             exceptions.ConfigValidationError,
-            r"^Invalid config remotes in {project_file}: \['s3://b/p'\]; "
+            r"^Invalid config remotes in {project_file}: a list; "
             + r"expected Input should be a valid dictionary$",
             id="remotes-not-a-mapping",
         ),

@@ -56,9 +56,66 @@ _CREDENTIALED_S3_CLAUSE = "Invalid config remotes.origin in {file}: 's3://***'; 
 _SLASH_PASSWORD_REMOTE = (
     b"remotes:\n  origin: 's3://AKIAEXAMPLE:wJalrXUtnFEMI/K7MDENG@bucket/prefix'\n"
 )
-_LEADING_SPACE_REFUSAL = (
-    "Invalid remote URL:  s3://***. Expected format: s3://bucket/prefix or gs://bucket/prefix"
+# The refusal of a remote URL whose text before its first "://" is not a scheme
+_NO_SCHEME_REFUSAL = (
+    "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix"
 )
+# A remote URL Pivot's grammar does not parse: its bucket part is empty, so its user-info follows
+# the first "/"
+_EMPTY_BUCKET_REMOTE = b"remotes:\n  origin: 's3:///u:SEC RET@bucket/x'\n"
+_EMPTY_BUCKET_CLAUSE = (
+    "Invalid config remotes.origin in {file}: 's3://***'; "
+    + "Remote 'origin': Invalid remote URL: s3://***. "
+    + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
+)
+
+# Remote values that are neither text nor bytes, each holding a URL with user-info, the clause
+# for `{file}` that names the value's kind alone, and the text no output holds. YAML reads an
+# unknown tag on a sequence or a mapping as a list or a mapping, and on a scalar as a tagged value.
+_NOT_TEXT_HIDDEN = ("SEC", "RET", "bucket/x", "!url")
+_NOT_TEXT_REMOTES = [
+    pytest.param(
+        b"remotes:\n  origin: ['s3://u:SEC RET@bucket/x']\n",
+        "Invalid config remotes.origin in {file}: a list; "
+        + "expected Input should be a valid string",
+        _NOT_TEXT_HIDDEN,
+        id="list-entry",
+    ),
+    pytest.param(
+        b"remotes:\n  origin: {u: 's3://u:SEC RET@bucket/x'}\n",
+        "Invalid config remotes.origin in {file}: a mapping; "
+        + "expected Input should be a valid string",
+        _NOT_TEXT_HIDDEN,
+        id="mapping-entry",
+    ),
+    pytest.param(
+        b"remotes: ['s3://u:SEC RET@bucket/x']\n",
+        "Invalid config remotes in {file}: a list; expected Input should be a valid dictionary",
+        _NOT_TEXT_HIDDEN,
+        id="remotes-list",
+    ),
+    pytest.param(
+        b"remotes:\n  origin: !url 's3://u:SEC RET@bucket/x'\n",
+        "Invalid config remotes.origin in {file}: a tagged value; "
+        + "expected Input should be a valid string",
+        _NOT_TEXT_HIDDEN,
+        id="tagged-scalar",
+    ),
+    pytest.param(
+        b"remotes:\n  origin: !url ['s3://u:SEC RET@bucket/x']\n",
+        "Invalid config remotes.origin in {file}: a list; "
+        + "expected Input should be a valid string",
+        _NOT_TEXT_HIDDEN,
+        id="tagged-sequence",
+    ),
+    pytest.param(
+        b"remotes:\n  origin: !url {u: 's3://u:SEC RET@bucket/x'}\n",
+        "Invalid config remotes.origin in {file}: a mapping; "
+        + "expected Input should be a valid string",
+        _NOT_TEXT_HIDDEN,
+        id="tagged-mapping",
+    ),
+]
 
 _ACCESS_POINT_URLS = [
     pytest.param(
@@ -188,9 +245,9 @@ def _helper_refused(
         ),
         pytest.param(
             b"remotes:\n  origin: ' s3://u:SEC RET@bucket/x'\n",
-            "Invalid config remotes.origin in {file}: ' s3://***'; "
+            "Invalid config remotes.origin in {file}: '***'; "
             + "Remote 'origin': "
-            + _LEADING_SPACE_REFUSAL,
+            + _NO_SCHEME_REFUSAL,
             ("SEC", "RET", "bucket/x"),
             id="leading-whitespace",
         ),
@@ -202,6 +259,18 @@ def _helper_refused(
             ("SEC", "RET", "bucket/x"),
             id="yaml-binary",
         ),
+        pytest.param(
+            _EMPTY_BUCKET_REMOTE,
+            _EMPTY_BUCKET_CLAUSE,
+            ("SEC", "RET", "bucket/x"),
+            id="empty-bucket",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: 'ftp://u:SEC RET@host/x'\n",
+            _CREDENTIALED_CLAUSE,
+            ("SEC", "RET", "host/x"),
+            id="unsupported-scheme-password-space",
+        ),
     ],
 )
 def test_a_refused_remote_url_is_named_without_its_credentials(
@@ -211,7 +280,8 @@ def test_a_refused_remote_url_is_named_without_its_credentials(
     clause: str,
     hidden: tuple[str, ...],
 ) -> None:
-    """Refused user-info URLs show only their scheme, with no bucket or password fragment."""
+    """A refused remote URL, one whose bucket part holds user-info or one Pivot's grammar does
+    not parse, shows its scheme alone, with no bucket or password fragment."""
     root, home, config_path = _helper_project(tmp_path, project_config)
     before = config_path.read_bytes()
 
@@ -293,9 +363,23 @@ def test_a_refused_remote_url_is_named_without_its_credentials(
         ),
         pytest.param(
             " s3://u:SEC RET@bucket/x",
-            _LEADING_SPACE_REFUSAL,
+            _NO_SCHEME_REFUSAL,
             ("SEC", "RET", "bucket/x"),
             id="leading-whitespace",
+        ),
+        pytest.param(
+            "s3:///u:SEC RET@bucket/x",
+            "Invalid remote URL: s3://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            ("SEC", "RET", "bucket/x"),
+            id="empty-bucket",
+        ),
+        pytest.param(
+            "ftp://u:SEC RET@host/x",
+            "Invalid remote URL: ftp://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            ("SEC", "RET", "host/x"),
+            id="unsupported-scheme-password-space",
         ),
     ],
 )
@@ -323,9 +407,9 @@ def test_config_set_refuses_a_remote_url_whose_bucket_part_holds_user_info(
         ),
         pytest.param(
             b"remotes:\n  origin: ' s3://u:SEC RET@bucket/x'\n",
-            "Invalid config remotes.origin in {file}: ' s3://***'; "
+            "Invalid config remotes.origin in {file}: '***'; "
             + "Remote 'origin': "
-            + _LEADING_SPACE_REFUSAL,
+            + _NO_SCHEME_REFUSAL,
             ("SEC", "RET", "bucket/x"),
             id="leading-whitespace",
         ),
@@ -337,6 +421,13 @@ def test_config_set_refuses_a_remote_url_whose_bucket_part_holds_user_info(
             ("SEC", "RET", "bucket/x"),
             id="yaml-binary",
         ),
+        pytest.param(
+            _EMPTY_BUCKET_REMOTE,
+            _EMPTY_BUCKET_CLAUSE,
+            ("SEC", "RET", "bucket/x"),
+            id="empty-bucket",
+        ),
+        *_NOT_TEXT_REMOTES,
     ],
 )
 def test_the_merged_config_read_raises_the_error_without_credentials(
@@ -365,7 +456,8 @@ def test_the_merged_config_read_raises_the_error_without_credentials(
 def test_each_refused_remote_has_its_own_clause_in_mapping_order(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Each refused remote has a clause naming its URL and file, in the mapping's order."""
+    """Each refused remote has a clause naming its key and file, in the mapping's order, and
+    showing its URL by the scheme alone."""
     root, home, config_path = _helper_project(
         tmp_path, b"remotes:\n  a: ftp://h/x\n  b: ftp://h/y\n"
     )
@@ -374,14 +466,36 @@ def test_each_refused_remote_has_its_own_clause_in_mapping_order(
 
     _helper_refused(
         proc,
-        f"Error: Invalid config remotes.a in {config_path}: 'ftp://h/x'; "
-        + "Remote 'a': Invalid remote URL: ftp://h/x. "
+        f"Error: Invalid config remotes.a in {config_path}: 'ftp://***'; "
+        + "Remote 'a': Invalid remote URL: ftp://***. "
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix. "
-        + f"Invalid config remotes.b in {config_path}: 'ftp://h/y'; "
-        + "Remote 'b': Invalid remote URL: ftp://h/y. "
+        + f"Invalid config remotes.b in {config_path}: 'ftp://***'; "
+        + "Remote 'b': Invalid remote URL: ftp://***. "
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
-        (),
+        ("h/x", "h/y"),
     )
+
+
+@pytest.mark.parametrize(("project_config", "clause", "hidden"), _NOT_TEXT_REMOTES)
+@pytest.mark.parametrize(
+    "args", [pytest.param(("status",), id="status"), pytest.param(("doctor",), id="doctor")]
+)
+def test_a_refused_remote_value_that_is_not_text_shows_only_its_kind(
+    tmp_path: pathlib.Path,
+    args: tuple[str, ...],
+    project_config: bytes,
+    clause: str,
+    hidden: tuple[str, ...],
+) -> None:
+    """A refused remote value, or a whole `remotes` field, that is neither text nor bytes shows
+    as its kind alone: no text of the value, its tag or the URL it holds shows."""
+    root, home, config_path = _helper_project(tmp_path, project_config)
+    before = config_path.read_bytes()
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_refused(proc, "Error: " + clause.format(file=config_path), hidden)
+    assert config_path.read_bytes() == before, "Reading refused config must not rewrite it"
 
 
 @pytest.mark.parametrize("url", _ACCESS_POINT_URLS)
@@ -434,30 +548,30 @@ def test_config_set_accepts_s3_access_point_arn_shapes(tmp_path: pathlib.Path, u
     [
         pytest.param(
             "",
-            "''; Remote 'origin': Invalid remote URL: . "
-            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            "'***'; Remote 'origin': " + _NO_SCHEME_REFUSAL,
             (),
             id="empty-url",
         ),
-        pytest.param(None, "None; expected Input should be a valid string", (), id="missing-url"),
-        pytest.param(5, "5; expected Input should be a valid string", (), id="numeric-url"),
+        pytest.param(None, "null; expected Input should be a valid string", (), id="missing-url"),
+        pytest.param(
+            5, "an integer; expected Input should be a valid string", (), id="numeric-url"
+        ),
         pytest.param(
             "not-a-remote",
-            "'not-a-remote'; Remote 'origin': Invalid remote URL: not-a-remote. "
-            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
-            (),
+            "'***'; Remote 'origin': " + _NO_SCHEME_REFUSAL,
+            ("not-a-remote",),
             id="no-scheme",
         ),
         pytest.param(
-            "https://bucket/prefix",
-            "'https://bucket/prefix'; Remote 'origin': Invalid remote URL: https://bucket/prefix. "
+            "https://host-not-shown/path-not-shown",
+            "'https://***'; Remote 'origin': Invalid remote URL: https://***. "
             + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
-            (),
+            ("host-not-shown", "path-not-shown"),
             id="unsupported-scheme",
         ),
         pytest.param(
             b"\xff",
-            "b'\\xff'; expected Input should be a valid string, "
+            "b'***'; expected Input should be a valid string, "
             + "unable to parse raw data as a unicode string",
             (),
             id="binary-invalid-utf8",

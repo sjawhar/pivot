@@ -111,9 +111,15 @@ def test_validate_remote_url_accepts_every_scheme(scheme: remote_config.RemoteSc
     ],
 )
 def test_validate_remote_url_rejects_gs_bucket_names_outside_gcs_rules(url: str) -> None:
-    """A gs:// bucket outside Cloud Storage's naming rules is refused before any request is built."""
-    with pytest.raises(exceptions.InvalidRemoteURLError, match=f"Bucket name .*{_BOTH_SCHEMES}"):
+    """A gs:// bucket outside Cloud Storage's naming rules is refused before any request is built,
+    and the refusal shows no text of the URL past its scheme."""
+    with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
         remote_config.validate_remote_url(url)
+    assert str(raised.value) == (
+        "Invalid remote URL: 'gs://***'. The bucket name may contain only lowercase letters, "
+        + "digits, '.', '-' and '_', starting and ending with a letter or digit. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
+    ), "The refusal must name the rule and hide the bucket"
 
 
 def test_validate_remote_url_accepts_gs_underscore_dot_hyphen() -> None:
@@ -247,14 +253,12 @@ def test_a_remote_url_with_user_info_is_refused_showing_only_its_scheme(
     [
         pytest.param(
             " s3://u:SEC RET@bucket/x",
-            "Invalid remote URL:  s3://***. "
-            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
             id="leading-space",
         ),
         pytest.param(
             "\ts3://u:SEC RET@bucket/x",
-            "Invalid remote URL: \ts3://***. "
-            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
             id="leading-tab",
         ),
         pytest.param(
@@ -271,6 +275,29 @@ def test_a_remote_url_with_user_info_is_refused_showing_only_its_scheme(
             "u:not-a-secret@bucket/s3://x",
             "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
             id="at-before-separator",
+        ),
+        pytest.param(
+            "s3:///u:SEC RET@bucket/x",
+            "Invalid remote URL: s3://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="empty-bucket",
+        ),
+        pytest.param(
+            "ftp://u:SEC RET@host/x",
+            "Invalid remote URL: ftp://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="unsupported-scheme-password-space",
+        ),
+        pytest.param(
+            "https://bucket/prefix",
+            "Invalid remote URL: https://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="unsupported-scheme",
+        ),
+        pytest.param(
+            "",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="empty",
         ),
     ],
 )

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin
 
 import pydantic
 import ruamel.yaml
+import ruamel.yaml.comments
 
 from pivot import config_files, display, exceptions, project
 from pivot import state_dir as state_dir_mod
@@ -236,7 +237,7 @@ def _default_cache_dir() -> str:
 
 class _Refusal(NamedTuple):
     """A value the model refuses: its location (an entry of a mapping field at the entry's own
-    key object, else as pydantic gives it), the value shown, and the rule."""
+    key object, else as pydantic gives it), the value refused, and the rule."""
 
     location: tuple[object, ...]
     value: object
@@ -252,14 +253,42 @@ def _model_rule(detail: "pydantic_core.ErrorDetails") -> str:
     return f"expected {detail['msg']}"
 
 
-def _shown_remote(value: object) -> object:
-    """Mask remote strings and bytes, preserving bytes through a surrogateescape round trip."""
-    if isinstance(value, str):
-        return display.redact_remote_url(value)
-    if isinstance(value, bytes):
-        text = display.redact_remote_url(value.decode("utf-8", errors="surrogateescape"))
-        return text.encode("utf-8", errors="surrogateescape")
-    return value
+def _value_kind(value: object) -> str:
+    """The kind of a value that is neither text nor bytes, as a refusal shows a remote value in
+    place of its contents: one of a closed set of labels, else the name of the value's type."""
+    match value:
+        case None:
+            return "null"
+        case bool():
+            return "a boolean"
+        case int():
+            return "an integer"
+        case float():
+            return "a float"
+        case list():
+            return "a list"
+        case dict():
+            return "a mapping"
+        # The round-trip YAML loader reads a scalar under a tag it does not know as this type
+        case ruamel.yaml.comments.TaggedScalar():
+            return "a tagged value"
+        case _:
+            return f"a value of type {type(value).__name__}"
+
+
+def _shown_remote(value: object) -> str:
+    """A refused value under ``remotes`` as its clause shows it. Text shows as
+    ``display.redact_remote_url`` gives it, and bytes the same after a surrogateescape decode,
+    as bytes. Any other value shows by its kind alone (``_value_kind``): a list, a mapping or a
+    tagged value can hold a URL whose credentials no redaction of its text finds."""
+    match value:
+        case str():
+            return repr(display.redact_remote_url(value))
+        case bytes():
+            shown = display.redact_remote_url(value.decode("utf-8", errors="surrogateescape"))
+            return repr(shown.encode())
+        case _:
+            return _value_kind(value)
 
 
 def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal]:
@@ -267,9 +296,8 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
     mapping order, located at ``(field, <key>)`` with the entry's own key object; empty when the
     model refuses no entry alone (a rule over several entries, such as a resource declared twice).
 
-    The value shown is the error's input, except for a field validator's error (located at
-    ``(field,)``), which shows the entry's value. A remote's value is shown as ``_shown_remote``
-    gives it. The rule is ``_model_rule``'s.
+    The value refused is the error's input, except for a field validator's error (located at
+    ``(field,)``), whose value refused is the entry's value. The rule is ``_model_rule``'s.
     """
     invalid = list[_Refusal]()
     for key, value in mapping.items():
@@ -278,11 +306,9 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
         except pydantic.ValidationError as error:
             for detail in error.errors():
                 # A field validator's error is located at the field, and its input is the whole
-                # mapping: the entry's own value is shown instead
-                shown = value if detail["loc"] == (field,) else detail["input"]
-                if field == "remotes":
-                    shown = _shown_remote(shown)
-                invalid.append(_Refusal((field, key), shown, _model_rule(detail)))
+                # mapping: the entry's own value is the one refused
+                refused = value if detail["loc"] == (field,) else detail["input"]
+                invalid.append(_Refusal((field, key), refused, _model_rule(detail)))
     return invalid
 
 
@@ -323,7 +349,7 @@ def _format_config_validation_error(
     """The words of the merged config ``merged`` the model refuses: one clause per error, in the
     model's order, joined by ``". "``.
 
-    Each clause is ``Invalid config <key> in <file>: <value!r>; <rule>``, the rule
+    Each clause is ``Invalid config <key> in <file>: <value>; <rule>``, the rule
     ``_model_rule``'s. The errors of a mapping field (one of ``_MAPPING_FIELDS``) whose merged
     value is a mapping give way, at the field's first error, to the refusals of its entries
     validated alone, in mapping order, each located at its entry's own key object; a field
@@ -333,9 +359,11 @@ def _format_config_validation_error(
     key and an entry at a key that is not a string by its mapping's key. The project file is
     named when ``project_data`` (the project file's data as its read returned it) holds the
     location, else the global file. Control characters in a key or a rule are escaped, so the
-    words stay on one line. A remote's value is shown as ``_shown_remote`` gives it, and its rule
-    follows ``display.redact_remote_url``'s masking policy. Other URLs follow
-    ``display.redact_url_credentials``'s policy. These apply to library callers too.
+    words stay on one line. A value under ``remotes``, the whole field or one entry, shows as
+    ``_shown_remote`` gives it, and any other value as its ``repr()``. A remote's rule shows a
+    refused URL as ``display.redact_remote_url`` gives it (``remote.config.validate_remote_url``).
+    Other URLs follow ``display.redact_url_credentials``'s policy. These apply to library callers
+    too.
     """
     refusals = list[_Refusal]()
     # Each mapping field met, and whether the refusals of its entries stand for its errors
@@ -355,8 +383,9 @@ def _format_config_validation_error(
     clauses = list[str]()
     for location, value, rule in refusals:
         path = project_path if _holds_location(project_data, location) else global_path
+        shown = _shown_remote(value) if location[:1] == ("remotes",) else repr(value)
         clauses.append(
-            f"Invalid config {_config_key(location)} in {path}: {value!r}; "
+            f"Invalid config {_config_key(location)} in {path}: {shown}; "
             + display.escape_control(rule)
         )
     return display.redact_url_credentials(". ".join(clauses))

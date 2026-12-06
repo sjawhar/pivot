@@ -51,9 +51,9 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
 
     Refuse a raw bucket part holding ``@``, or ``:`` unless it is an S3 access point ARN for
     ``s3://``. A gs:// bucket must also follow Cloud Storage's naming rules. An s3:// URL is
-    otherwise accepted on the grammar alone, leaving the bucket to botocore. Grammar and
-    user-info refusals show the URL as ``display.redact_remote_url`` gives it, including for
-    library callers.
+    otherwise accepted on the grammar alone, leaving the bucket to botocore. Every refusal shows
+    the URL as ``display.redact_remote_url`` gives it, with no text past its scheme, including
+    for library callers.
     """
     match = _REMOTE_URL_PATTERN.match(url)
     if not match:
@@ -74,8 +74,8 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
         )
     if scheme is RemoteScheme.GS and not _GCS_BUCKET_PATTERN.fullmatch(bucket):
         raise exceptions.InvalidRemoteURLError(
-            f"Invalid remote URL: {url!r}. Bucket name {bucket!r} may contain only "
-            + f"{_GCS_BUCKET_RULE}. Expected format: {REMOTE_URL_FORMATS}"
+            f"Invalid remote URL: {display.redact_remote_url(url)!r}. The bucket name may "
+            + f"contain only {_GCS_BUCKET_RULE}. Expected format: {REMOTE_URL_FORMATS}"
         )
     prefix = (match.group(3) or "").lstrip("/")
     return scheme, bucket, prefix
