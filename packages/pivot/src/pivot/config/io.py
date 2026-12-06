@@ -249,7 +249,9 @@ def _model_message(detail: "pydantic_core.ErrorDetails") -> str:
     return detail["msg"].removeprefix("Value error, ")
 
 
-def _refusal(location: tuple[object, ...], detail: "pydantic_core.ErrorDetails") -> _Refusal:
+def _expected_refusal(
+    location: tuple[object, ...], detail: "pydantic_core.ErrorDetails"
+) -> _Refusal:
     """The refusal at ``location`` of a pydantic error: the error's input, and the model's message
     after ``expected``."""
     return _Refusal(location, detail["input"], f"expected {_model_message(detail)}")
@@ -273,7 +275,7 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
                 if detail["loc"] == (field,):
                     invalid.append(_Refusal((field, key), value, _model_message(detail)))
                 else:
-                    invalid.append(_refusal((field, key), detail))
+                    invalid.append(_expected_refusal((field, key), detail))
     return invalid
 
 
@@ -341,7 +343,7 @@ def _format_config_validation_error(
                 refusals.extend(invalid)
             if entries_stand[field]:
                 continue
-        refusals.append(_refusal(location, detail))
+        refusals.append(_expected_refusal(location, detail))
     clauses = list[str]()
     for location, value, rule in refusals:
         path = project_path if _holds_location(project_data, location) else global_path
