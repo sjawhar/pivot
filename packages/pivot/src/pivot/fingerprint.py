@@ -5855,28 +5855,60 @@ def _read_layout(cls: type[Any]) -> _Layout:
     if _class_weakrefoffset(cls) > 0 and _class_weakrefoffset(solid) <= 0:
         size += _POINTER_SIZE
     known = solid is object or id(solid) in _SOLID_READERS or _on_mro(solid, BaseException)
-    descriptor = None
-    for klass in mro:
-        entry = _class_namespace(klass).get("__dict__")
-        if (
-            type(entry) is _GETSET_DESCRIPTOR or type(entry) is _MEMBER_DESCRIPTOR
-        ) and entry.__objclass__ is klass:
-            descriptor = entry
-            break
-    # An instance dict no C descriptor reads (a class shadows it with a `__dict__` property) is
-    # state no form can show without running that class's code.
+    descriptor = instance_descriptors(cls).dict_descriptor
+    # An instance dict no C descriptor reads (that of a class that defines `__dict__` itself and
+    # has no base whose instances have a `__dict__`, or of a class whose only base is
+    # `asyncio.Future`) is state no form can show without running that class's code.
     shown = descriptor is not None or _class_dictoffset(cls) == 0
     return _Layout(
         known and shown and size == _class_basicsize(cls), solid, tuple(slots), descriptor
     )
 
 
+class InstanceDescriptors(typing.NamedTuple):
+    """The C descriptors that read an instance's state (`instance_descriptors`)."""
+
+    dict_descriptor: types.GetSetDescriptorType | types.MemberDescriptorType | None
+    slot_descriptors: tuple[types.MemberDescriptorType, ...]
+
+
+def instance_descriptors(cls: type[Any]) -> InstanceDescriptors:
+    """The C descriptors that read an instance of `cls` without running code of it or its
+    classes: the `__dict__` getset or member descriptor kept by the first class on its real MRO
+    whose namespace holds its own (a member for `types.SimpleNamespace`), which reads that
+    `__dict__` also where a class before it shadows it with a `__dict__` property, or None where
+    no class keeps one; and the member descriptor of each slot its classes declare. Each is taken
+    only from the class it belongs to (`__objclass__`): one copied into another class's namespace
+    raises `TypeError` for that class's instances. The MRO and the namespaces are read through
+    `type`'s own descriptors (`_class_mro`, `_class_namespace`), so no metaclass code runs."""
+    dict_descriptor: types.GetSetDescriptorType | types.MemberDescriptorType | None = None
+    slot_descriptors = list[types.MemberDescriptorType]()
+    for klass in _class_mro(cls):
+        namespace = _class_namespace(klass)
+        entry = namespace.get("__dict__")
+        if (
+            dict_descriptor is None
+            and (type(entry) is _GETSET_DESCRIPTOR or type(entry) is _MEMBER_DESCRIPTOR)
+            and entry.__objclass__ is klass
+        ):
+            dict_descriptor = entry
+        if "__slots__" in namespace:
+            # A snapshot, which `tuple` builds in C under the GIL: another thread can set an
+            # attribute of the class meanwhile.
+            slot_descriptors.extend(
+                slot
+                for slot in tuple(namespace.values())
+                if type(slot) is _MEMBER_DESCRIPTOR and slot.__objclass__ is klass
+            )
+    return InstanceDescriptors(dict_descriptor, tuple(slot_descriptors))
+
+
 def _instance_dict(cls: type[Any], value: Any) -> dict[str, Any] | None:
-    """`value`'s instance `__dict__`, without the by-name mark, read through the C descriptor
-    the class on `cls`'s real MRO that introduced it keeps for it (`_layout`), so no code of `cls`
-    runs; None when it has none. A dict whose keys are not all exact strings is returned as it
-    is: rebuilding it would hash and compare its keys, user code, and a form takes such a dict
-    as state it cannot read (`_FormBuilder.attributes`)."""
+    """`value`'s instance `__dict__`, without the by-name mark, read through the `__dict__`
+    descriptor `instance_descriptors` picks for `cls` (`_layout`), so no code of `cls` runs; None
+    when it picks none or what it reads is not a dict. A dict whose keys are not all exact strings
+    is returned as it is: rebuilding it would hash and compare its keys, user code, and a form
+    takes such a dict as state it cannot read (`_FormBuilder.attribute_rows`)."""
     descriptor = _layout(cls).dict_descriptor
     if descriptor is None:
         return None

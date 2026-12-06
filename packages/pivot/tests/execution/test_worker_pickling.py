@@ -11,29 +11,99 @@ override with the class it rebuilt. A library classmethod the stage calls still 
 worker by name. A base whose dictionary reaches its subclasses, a subclass of a subclass among
 them (a registry, a classmethod, a class variable), reaches the worker whole, with the validators
 its subclasses inherit (``executor.core.Pickler``).
+
+In a worker, ``ForkingPickler``, with which a stage's own process pools pickle, sends what
+cloudpickle sends by value as the coordinator does, a copy of a ``TypeVar`` among it, sends as
+cloudpickle does each object of a type only cloudpickle pickles (a module, a mapping proxy, a code
+object, ...), and pickles everything else as it would alone
+(``executor.core._forking_reducer_override``). The exceptions: a module copy that has a version
+goes by value even where ``sys.modules`` holds another module of its name; a text file open for
+update, but a standard stream, is refused, and any other that cloudpickle copies arrives, alone or
+inside what goes by value, at the character its sender had read to, as a copy whose ``readline()``
+splits its text as the file's own ``readline()`` does from its start and from that character; and
+a ``functools.partial`` inside what goes by value keeps its attributes. A function it sends with
+one version of its module's code loads, in a pool's child, into the one namespace that process
+keeps for that version, and a module it sends with that version loads as that namespace's module,
+with its own values over the stale ones its functions carry, whichever of them one message loads
+first. In a worker, while a job runs, the function loads into the globals of the job's own code
+of that version, found in the stage info the coordinator sent (``executor.core._code_reached``),
+and the module as the job's own copy of it, else into a namespace and as a module made for the
+job, and the job's end drops them.
+Those tests run in this process and start no other.
+
+Unless a stop reached its stage, a job ends only once the process pools and child processes the
+worker can still hear from have finished their work; unowned daemon children are terminated,
+then joined (``executor.worker._wait_for_stage_pools``). The wait's four limits are documented
+in ``docs/architecture/execution.md``. The other tests of that wait start no process: they read
+its private records, where a job runs it, and what it does to records and stand-in children made
+in this process.
+Each ``test_job_end_wait_process_*`` test starts real pools or processes, bounds each of its
+waits, and stops what it started when it ends.
 """
 
 from __future__ import annotations
 
+import abc
+import ast
+import collections
+import concurrent.futures
+import concurrent.futures.process
+import contextlib
+import dataclasses
+import fractions
+import functools
+import gc
+import importlib.abc
+import importlib.machinery
+import importlib.util
+import inspect
 import io
+import logging
+import math
+import multiprocessing
+import multiprocessing.connection
+import multiprocessing.context
+import multiprocessing.managers
+import multiprocessing.pool
+import multiprocessing.popen_fork
+import multiprocessing.process
+import multiprocessing.util
+import os
 import pickle
+import queue
+import signal
 import subprocess
 import sys
+import textwrap
+import threading
+import time
 import types
-from typing import TYPE_CHECKING, ClassVar, override
+import weakref
+from multiprocessing import reduction
+from typing import TYPE_CHECKING, Any, AnyStr, ClassVar, NoReturn, TypeVar, cast, final, override
 
 import cloudpickle
+import joblib
+import joblib.externals.loky as joblib_loky  # pyright: ignore[reportMissingImports] - joblib-stubs omits its vendored loky
+import loky
+import loky.backend.process as loky_process
+import loky.process_executor
 import pandas as pd
 import pydantic
 import pytest
+from cloudpickle import cloudpickle as cloudpickle_module
 
-from pivot import stage_def
+from pivot import loaded_source, stage_def
+from pivot import types as pivot_types
 from pivot.executor import core as executor_core
+from pivot.executor import worker
 from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
+
+    from pytest_mock import MockerFixture
 
 _FIELD_VALIDATOR = """\
 import pydantic
@@ -838,7 +908,8 @@ def test_a_base_whose_dictionary_reaches_a_subclass_runs_in_the_worker(
     )
 
 
-# Classes `executor.core._sent_by_value` judges, each made as a stage's code could make it.
+# Classes and functions `executor.core._sent_by_value` judges, each made as a stage's code could
+# make it.
 class _ModuleLevel:
     pass
 
@@ -870,9 +941,45 @@ def _helper_library_class() -> type:
     return pydantic.BaseModel
 
 
-def _sent_by_value_by_cloudpickle(cls: type) -> bool:
-    """Whether cloudpickle's own pickle of ``cls`` rebuilds it from its dictionary."""
-    return b"_make_skeleton_class" in cloudpickle.dumps(cls)
+def _module_level_function(value: int) -> int:
+    return 2 * value
+
+
+def _helper_module_level_function() -> Callable[..., object]:
+    return _module_level_function
+
+
+def _helper_library_function() -> Callable[..., object]:
+    return os.path.join
+
+
+def _helper_lambda() -> Callable[[int], int]:
+    return lambda value: 2 * value
+
+
+def _helper_nested_function() -> Callable[..., object]:
+    def nested(value: int) -> int:
+        return 2 * value
+
+    return nested
+
+
+def _helper_main_function() -> Callable[..., object]:
+    """A function of ``__main__``, as a program's own functions are."""
+    return types.FunctionType(_module_level_function.__code__, {"__name__": "__main__"})
+
+
+def _helper_function_without_module() -> Callable[..., object]:
+    """A function made with globals that lack ``__name__``, so its ``__module__`` is None, which no
+    module holds."""
+    return types.FunctionType(_module_level_function.__code__, {})
+
+
+def _sent_by_value_by_cloudpickle(obj: type | types.FunctionType) -> bool:
+    """Whether cloudpickle's own pickle of ``obj`` rebuilds it: a class from its dictionary, a
+    function from its code."""
+    marker = b"_make_skeleton_class" if isinstance(obj, type) else b"_make_function"
+    return marker in cloudpickle.dumps(obj)
 
 
 @pytest.mark.parametrize(
@@ -884,30 +991,2086 @@ def _sent_by_value_by_cloudpickle(cls: type) -> bool:
         pytest.param(_helper_local_class, id="local-class"),
         pytest.param(_helper_created_model, id="create-model"),
         pytest.param(_helper_main_class, id="main"),
+        pytest.param(_helper_module_level_function, id="function-module-level"),
+        pytest.param(_helper_library_function, id="library-function"),
+        pytest.param(_helper_lambda, id="lambda"),
+        pytest.param(_helper_nested_function, id="nested"),
+        pytest.param(_helper_main_function, id="function-main"),
+        pytest.param(_helper_function_without_module, id="no-module"),
     ],
 )
-def test_sent_by_value_agrees_with_what_cloudpickle_sends(make: Callable[[], type]) -> None:
-    """The reducer's by-value test gives cloudpickle's verdict, read from cloudpickle's own
-    pickle, so a cloudpickle release that changes its rule fails here."""
-    cls = make()
-
-    assert executor_core._sent_by_value(cls) is _sent_by_value_by_cloudpickle(cls), cls
-
-
-def test_sent_by_value_agrees_with_cloudpickle_for_a_registered_module(
-    monkeypatch: pytest.MonkeyPatch,
+def test_sent_by_value_agrees_with_what_cloudpickle_sends(
+    make: Callable[[], type | types.FunctionType],
 ) -> None:
-    """A class of a module registered by value goes by value, though the module holds it."""
+    """The reducer's by-value test gives cloudpickle's verdict on a class or a function, read from
+    cloudpickle's own pickle, so a cloudpickle release that changes its rule fails here."""
+    obj = make()
+
+    assert executor_core._sent_by_value(obj) is _sent_by_value_by_cloudpickle(obj), obj
+
+
+@pytest.mark.parametrize(
+    "name", [pytest.param("Registered", id="class"), pytest.param("registered", id="function")]
+)
+def test_sent_by_value_agrees_with_cloudpickle_for_a_registered_module(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A class or a function of a module registered by value goes by value, though the module
+    holds it."""
     module = types.ModuleType("wp_registered")
-    exec("class Registered:\n    pass\n", module.__dict__)  # noqa: S102 - a module made in the test
+    source = "class Registered:\n    pass\n\n\ndef registered():\n    pass\n"
+    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
     monkeypatch.setitem(sys.modules, "wp_registered", module)
     cloudpickle.register_pickle_by_value(module)
     try:
-        cls = module.Registered
-        assert _sent_by_value_by_cloudpickle(cls), "cloudpickle should send it by value"
-        assert executor_core._sent_by_value(cls), "the reducer should agree"
+        obj = getattr(module, name)
+        assert _sent_by_value_by_cloudpickle(obj), "cloudpickle should send it by value"
+        assert executor_core._sent_by_value(obj), "the reducer should agree"
     finally:
         cloudpickle.unregister_pickle_by_value(module)
+
+
+def _helper_imported_module(
+    monkeypatch: pytest.MonkeyPatch, source: str, name: str
+) -> types.ModuleType:
+    """Module ``name`` run from ``source``, which ``sys.modules`` holds by that name, as an import
+    leaves it, until the test ends."""
+    module = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(source, module.__dict__)  # noqa: S102 - a module made in the test
+    return module
+
+
+def test_sent_by_value_agrees_with_cloudpickle_for_a_copy_its_module_does_not_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy of a function that cloudpickle sent by value, as a worker holds the stage's code,
+    goes by value once its module is no longer registered: the module holds the function it
+    copies, not the copy."""
+    module = _helper_imported_module(monkeypatch, "def copied():\n    pass\n", "wp_copied")
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        copy = pickle.loads(cloudpickle.dumps(module.copied))
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+
+    assert copy is not module.copied, "cloudpickle should have built a new function"
+    assert _sent_by_value_by_cloudpickle(copy), "cloudpickle should send the copy by value"
+    assert executor_core._sent_by_value(copy), "the reducer should agree"
+
+
+def test_sent_by_value_finds_the_module_of_a_function_without_one_as_cloudpickle_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cloudpickle looks a function whose ``__module__`` is None up in each imported module: one
+    that holds it sends it by reference, unless it is registered by value."""
+    source = "def moduleless():\n    pass\n\n\nmoduleless.__module__ = None\n"
+    module = _helper_imported_module(monkeypatch, source, "wp_moduleless")
+    function = module.moduleless
+
+    assert not _sent_by_value_by_cloudpickle(function), "cloudpickle should find its module"
+    assert not executor_core._sent_by_value(function), "the reducer should find it too"
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        assert _sent_by_value_by_cloudpickle(function), "cloudpickle should send it by value"
+        assert executor_core._sent_by_value(function), "the reducer should agree"
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+
+
+# A project module, which a worker holds as copies: a dataclass whose method reads a function.
+_PROJECT_MODULE = """\
+import dataclasses
+
+
+@dataclasses.dataclass
+class Point:
+    x: int
+    y: int
+
+    def doubled(self):
+        return Point(double(self.x), double(self.y))
+
+
+def double(value):
+    return 2 * value
+"""
+
+
+# A project module whose function reads a lock its module holds, which cloudpickle cannot pickle.
+_LOCKED_MODULE = """\
+import threading
+
+LOCK = threading.Lock()
+
+
+def read_under_lock():
+    with LOCK:
+        return 1
+"""
+
+
+def _helper_held_copies(
+    monkeypatch: pytest.MonkeyPatch, source: str = _PROJECT_MODULE, name: str = "wp_project"
+) -> dict[str, Any]:
+    """The namespace of a second run of ``source`` as module ``name``, while that module is
+    imported: as in a worker, its functions and classes are copies that no module holds by their
+    qualified names."""
+    _helper_imported_module(monkeypatch, source, name)
+    copies: dict[str, Any] = {"__name__": name}
+    exec(source, copies)  # noqa: S102 - a copy of that module's code
+    return copies
+
+
+def _helper_install_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install ``_forking_reducer_override`` on ``ForkingPickler``, as ``_init_worker`` does in a
+    worker, until the test ends."""
+    monkeypatch.setattr(
+        reduction.ForkingPickler,
+        "reducer_override",
+        executor_core._forking_reducer_override,
+        raising=False,
+    )
+
+
+def test_a_stage_pool_sends_the_project_code_the_worker_holds_by_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the override, ``ForkingPickler``, with which a stage's pools pickle, sends a copy of a
+    project function, and an instance of a copy of a project dataclass, which it cannot send by
+    reference: each loads to working code, and the class loads as the class this process holds,
+    through cloudpickle's class tracker."""
+    copies = _helper_held_copies(monkeypatch)
+    double, point_class = copies["double"], copies["Point"]
+    _helper_install_override(monkeypatch)
+
+    loaded_double = pickle.loads(reduction.ForkingPickler.dumps(double))
+    loaded_point = pickle.loads(reduction.ForkingPickler.dumps(point_class(1, 2)))
+
+    assert loaded_double(21) == 42, "the function should load and run"
+    assert type(loaded_point) is point_class, "the instance should load with the class held here"
+    assert loaded_point.doubled() == point_class(2, 4), "its method should run"
+
+
+def test_a_stage_pool_names_a_copy_it_cannot_send_by_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy of a project function whose globals hold what cloudpickle cannot pickle (a lock)
+    fails to send with a ``PicklingError`` that names the function, caused by cloudpickle's own
+    error, rather than with that error alone, which names neither the function nor its module."""
+    function = _helper_held_copies(monkeypatch, _LOCKED_MODULE)["read_under_lock"]
+    _helper_install_override(monkeypatch)
+
+    with pytest.raises(pickle.PicklingError) as raised:
+        reduction.ForkingPickler.dumps(function)
+
+    assert function.__qualname__ in str(raised.value), "the error should name the function"
+    cause = raised.value.__cause__
+    assert isinstance(cause, TypeError), "the error should come from cloudpickle's own"
+    assert "_thread.lock" in str(cause), "cloudpickle's error should name the lock"
+
+
+# A project module whose function makes one that sends on a connection it captures, as a nested
+# process target captures the connections of a stage's queue.
+_SENDS_ON_A_CONNECTION = """\
+def make(connection):
+    def send(value):
+        connection.send(value)
+
+    return send
+"""
+
+
+@final
+class _DupFdStub:
+    """What ``_SpawningPopenStub`` gives for a descriptor it duplicates for the child."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+
+
+@final
+class _SpawningPopenStub:
+    """The process ``multiprocessing`` is starting, which it sets while ``ForkingPickler`` pickles
+    what goes to that process (``multiprocessing.context.set_spawning_popen``): it records each
+    descriptor a connection pickled meanwhile duplicates for the child."""
+
+    DupFd = _DupFdStub
+
+    def __init__(self) -> None:
+        self.duplicated = list[int]()
+
+    def duplicate_for_child(self, fd: int) -> int:
+        self.duplicated.append(fd)
+        return fd
+
+
+def _helper_duplicated_while_spawning(obj: object) -> list[int]:
+    """The descriptors duplicated for the child while ``ForkingPickler`` pickles ``obj`` as
+    ``multiprocessing`` pickles what goes to a process it starts."""
+    spawning = _SpawningPopenStub()
+    multiprocessing.context.set_spawning_popen(spawning)
+    try:
+        reduction.ForkingPickler.dumps(obj)
+    finally:
+        multiprocessing.context.set_spawning_popen(None)
+    return spawning.duplicated
+
+
+def test_a_stage_pool_sends_a_connection_a_copy_captures_as_the_standard_library_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 27: a connection that a copy of a project function captures, as a nested process
+    target captures a stage's ``Queue``, goes inside the copy as ``ForkingPickler`` sends it
+    alone, its descriptor duplicated for the process being started, not as a number that process
+    does not hold."""
+    make = _helper_held_copies(monkeypatch, _SENDS_ON_A_CONNECTION, "wp_connection")["make"]
+    _helper_install_override(monkeypatch)
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    with reader, writer:
+        alone = _helper_duplicated_while_spawning(writer)
+        inside_a_copy = _helper_duplicated_while_spawning(make(writer))
+        fd = writer.fileno()
+
+    assert alone == [fd], "ForkingPickler should duplicate the descriptor for the child"
+    assert inside_a_copy == alone, "inside a copy the connection should go as it goes alone"
+
+
+# A project module that holds a `functools.partial` to which `functools.update_wrapper` gave its
+# base's name, qualified name and attributes, and a function that returns it.
+_NAMED_PARTIAL = """\
+import functools
+
+
+def scale(factor, value):
+    return factor * value
+
+
+scale.unit = "metres"
+double = functools.update_wrapper(functools.partial(scale, 2), scale)
+
+
+def get_double():
+    return double
+"""
+
+
+def test_a_stage_pool_sends_a_partial_a_copy_holds_with_its_attributes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 32: a ``functools.partial`` that ``functools.update_wrapper`` made a wrapper of a
+    function, held as a global by a copy of a project function, arrives inside the copy with its
+    ``__name__`` and the other entries ``update_wrapper`` put in its ``__dict__``, among them the
+    function's ``__qualname__`` and an attribute set on the function: inside what goes by value a
+    partial goes with pickle's own reduce, which keeps its ``__dict__``, not with the reducer
+    ``multiprocessing.reduction`` registers on ``ForkingPickler`` for a partial, which drops it."""
+    get_double = _helper_held_copies(monkeypatch, _NAMED_PARTIAL, "wp_partial")["get_double"]
+    _helper_install_override(monkeypatch)
+
+    double = pickle.loads(reduction.ForkingPickler.dumps(get_double))()
+    kept = {name: getattr(double, name, None) for name in ("__name__", "__qualname__", "unit")}
+
+    assert kept == {"__name__": "scale", "__qualname__": "scale", "unit": "metres"}, (
+        "the partial should keep the entries update_wrapper put in its __dict__"
+    )
+    assert double(3) == 6, "the partial should call its function with its argument"
+
+
+# Each value reaches the override, whole or in part: the C pickler pickles an exact `int`, `str`,
+# `list` or `dict` itself before it asks the override, but not what such a list or dict holds.
+@pytest.mark.parametrize(
+    "obj",
+    [
+        pytest.param(range(7), id="range"),
+        pytest.param([fractions.Fraction(1, 7), "seven"], id="list-of-library-instance"),
+        pytest.param({"seven": os.path.join}, id="dict-of-library-function"),
+        pytest.param(_ModuleLevel(), id="module-level-instance"),
+        pytest.param(
+            pivot_types.LogMessage(
+                kind=pivot_types.OutputMessageKind.LOG, stage="s", line="x", is_stderr=True
+            ),
+            id="output-queue-log-message",
+        ),
+        pytest.param(fractions.Fraction, id="library-class"),
+        pytest.param(fractions.Fraction(1, 7), id="library-instance"),
+        pytest.param(os.path.join, id="library-function"),
+        pytest.param(math.factorial, id="builtin-function"),
+        pytest.param(type(None), id="none-type"),
+        pytest.param(int | None, id="optional-int"),
+        pytest.param(type(...), id="ellipsis-type"),
+        pytest.param(AnyStr, id="library-typevar"),
+    ],
+)
+def test_a_stage_pool_pickles_everything_else_as_the_standard_library_does(
+    monkeypatch: pytest.MonkeyPatch, obj: object
+) -> None:
+    """The override leaves to ``ForkingPickler`` all but what cloudpickle sends by value and the
+    types only cloudpickle pickles, so a class or a function that its module holds by its
+    qualified name (the standard library's, a library's, Pivot's or this module's) still goes by
+    reference, alone or inside a value such as the worker's output-queue message, and so does a
+    builtin type that no module holds by its name (``NoneType``), alone or in a union: the bytes
+    are those it makes without the override."""
+    monkeypatch.delattr(reduction.ForkingPickler, "reducer_override", raising=False)
+    without = bytes(reduction.ForkingPickler.dumps(obj))
+    _helper_install_override(monkeypatch)
+
+    assert bytes(reduction.ForkingPickler.dumps(obj)) == without, "the bytes should not change"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("import typing\n\nT = typing.TypeVar('T', bound=int)\n", id="bound"),
+        pytest.param("import typing\n\nT = typing.TypeVar('T', int, str)\n", id="constraints"),
+    ],
+)
+def test_a_stage_pool_sends_a_typevar_no_module_holds_by_value(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A worker's copy of a project ``TypeVar``, which no module holds by its name, fails to
+    pickle with plain ``ForkingPickler``, which pickles a ``TypeVar`` only by its name; with the
+    override it goes by value, as cloudpickle sends it, and loads with its name, bound and
+    constraints."""
+    typevar = _helper_held_copies(monkeypatch, source, "wp_typed")["T"]
+    monkeypatch.delattr(reduction.ForkingPickler, "reducer_override", raising=False)
+    with pytest.raises(pickle.PicklingError, match="not the same object"):
+        reduction.ForkingPickler.dumps(typevar)
+    _helper_install_override(monkeypatch)
+
+    loaded = pickle.loads(reduction.ForkingPickler.dumps(typevar))
+
+    assert (loaded.__name__, loaded.__bound__, loaded.__constraints__) == (
+        typevar.__name__,
+        typevar.__bound__,
+        typevar.__constraints__,
+    ), "it should load with its name, bound and constraints"
+
+
+def test_loading_project_code_a_pool_sent_installs_the_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pool's child, which has not run ``_init_worker``, installs the override as it loads the
+    copies a stage's pool sent it, so a pool the child starts sends them by value too."""
+    copies = _helper_held_copies(monkeypatch)
+    _helper_install_override(monkeypatch)
+    sent = reduction.ForkingPickler.dumps(copies["double"])
+    monkeypatch.delattr(reduction.ForkingPickler, "reducer_override")
+
+    loaded = pickle.loads(sent)
+
+    installed = getattr(reduction.ForkingPickler, "reducer_override", None)
+    assert installed is executor_core._forking_reducer_override, "loading should install it"
+    resent = pickle.loads(reduction.ForkingPickler.dumps(loaded))
+    assert resent(21) == 42, "the loaded copy should go by value again and run"
+
+
+# Two versions of one project module's code: only the first defines `ONLY_V1`.
+_VERSION_1 = """\
+ONLY_V1 = "v1"
+
+
+def f1():
+    return ONLY_V1
+"""
+
+_VERSION_2 = """\
+def f2():
+    return "v2"
+"""
+
+# A project module with a global that one function sets and another reads, as a pool's
+# initializer sets one that its tasks read.
+_SHARED_GLOBAL = """\
+VALUE = 0
+
+
+def set_value(value):
+    global VALUE
+    VALUE = value
+
+
+def get_value():
+    return VALUE
+"""
+
+# A project module whose global a pool's initializer sets and its tasks read, through the module.
+_SHARED_MODULE = """\
+MODEL = 0
+
+
+def get_model():
+    return MODEL
+"""
+
+# A project module whose functions set and read that global on the module, which their globals
+# hold as `wp_shared`, as a stage's functions hold a module of the root they import.
+_PIPE_MODULE = """\
+def init(model):
+    wp_shared.MODEL = model
+
+
+def read():
+    return wp_shared.MODEL
+"""
+
+# A module that the sender imported by name holds a nested function as `square`, which goes by
+# value since its qualified name, `make.<locals>.square`, is not an attribute of the module; its
+# globals are the module's own dictionary.
+_MAKES_A_NESTED_FUNCTION = """\
+def make():
+    def square(value):
+        return value * value
+
+    return square
+
+
+square = make()
+"""
+
+
+@pytest.fixture
+def override_with_no_module_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The override installed (``_helper_install_override``) with an empty registry of the modules
+    kept per module version (``executor_core._MODULES``) and no job running
+    (``executor_core._job``), all restored when the test ends."""
+    monkeypatch.setattr(executor_core, "_MODULES", {})
+    monkeypatch.setattr(executor_core, "_job", None)
+    _helper_install_override(monkeypatch)
+
+
+def _helper_send(
+    monkeypatch: pytest.MonkeyPatch,
+    obj: object,
+    records: dict[str, str],
+    *,
+    in_worker: bool = False,
+) -> Any:
+    """``obj``, a function, a module or a tuple of them, sent through ``ForkingPickler`` by a
+    process that holds the coordinator's ``records``, as a worker does, and loaded in this
+    process: as a pool's ``spawn`` child loads it, without the coordinator's records, or, where
+    ``in_worker``, as the worker loads what a pool's child sends back, with them. The records are
+    restored when the test ends."""
+    monkeypatch.setattr(loaded_source, "_coordinator", None)
+    loaded_source.set_coordinator(records)
+    data = reduction.ForkingPickler.dumps(obj)
+    if not in_worker:
+        monkeypatch.setattr(loaded_source, "_coordinator", None)
+    return pickle.loads(data)
+
+
+def _helper_held_module(
+    monkeypatch: pytest.MonkeyPatch, source: str, name: str
+) -> types.ModuleType:
+    """A copy of module ``name`` run from ``source``, as cloudpickle hands a worker a module of
+    the root it sends by value: a module object that ``sys.modules`` does not hold."""
+    module = _helper_imported_module(monkeypatch, source, name)
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        copy = pickle.loads(cloudpickle.dumps(module))
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+    monkeypatch.delitem(sys.modules, name)
+    return copy
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_two_versions_of_a_module_load_into_two_namespaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A function sent with one version of its module's code and one sent with another load into
+    two namespaces, and each stays: the second lacks a global that only the first version
+    defines, and the first function, sent again with its version, loads into the namespace it
+    loaded into before."""
+    f1 = _helper_held_copies(monkeypatch, _VERSION_1, "wp_versioned")["f1"]
+    f1_loaded = _helper_send(monkeypatch, f1, {"wp_versioned": "v1"})
+    f2 = _helper_held_copies(monkeypatch, _VERSION_2, "wp_versioned")["f2"]
+    f2_loaded = _helper_send(monkeypatch, f2, {"wp_versioned": "v2"})
+    f1_again = _helper_send(monkeypatch, f1, {"wp_versioned": "v1"})
+
+    assert f1_loaded() == "v1", "the first version's function should run"
+    assert f2_loaded.__globals__ is not f1_loaded.__globals__, "two versions should not share"
+    assert "ONLY_V1" not in f2_loaded.__globals__, "the second version defines no ONLY_V1"
+    assert f1_again.__globals__ is f1_loaded.__globals__, "the first version's namespace stays"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_functions_sent_apart_with_one_version_share_its_globals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two functions of one module, sent apart with the same version of its code, load into one
+    namespace: a global that the first sets is the one the second reads, as a global that a
+    pool's initializer sets is the one its tasks read, and the value the second carries for it
+    does not replace it."""
+    copies = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
+    records = {"wp_versioned": "v1"}
+
+    set_value = _helper_send(monkeypatch, copies["set_value"], records)
+    set_value(7)
+    get_value = _helper_send(monkeypatch, copies["get_value"], records)
+
+    assert get_value.__globals__ is set_value.__globals__, "both should load into one namespace"
+    assert get_value() == 7, "the second should read the global the first set"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+@pytest.mark.parametrize(
+    "records",
+    [
+        pytest.param({}, id="no-records"),
+        pytest.param({"wp_other": "v1"}, id="another-module-record"),
+    ],
+)
+def test_a_function_whose_module_the_sender_has_no_record_of_loads_into_a_new_namespace(
+    monkeypatch: pytest.MonkeyPatch, records: dict[str, str]
+) -> None:
+    """Where the sender holds no coordinator record for a function's module, each load of the
+    function gets a new namespace, as it does from cloudpickle."""
+    get_value = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")["get_value"]
+
+    first = _helper_send(monkeypatch, get_value, records)
+    second = _helper_send(monkeypatch, get_value, records)
+
+    assert first.__globals__ is not second.__globals__, "each load should get its own namespace"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("square = lambda value: value * value\n", id="lambda"),
+        pytest.param(_MAKES_A_NESTED_FUNCTION, id="nested-function"),
+    ],
+)
+def test_a_function_of_a_module_the_sender_imported_by_name_loads_into_a_new_namespace(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A function whose globals are the dictionary of the module ``sys.modules`` holds by its
+    name, as a lambda or a nested function of a module the worker imported from its file, has no
+    version even where the sender holds a coordinator record of that module, since the file can
+    be newer than the record: each load gets its own namespace, as from cloudpickle."""
+    module = _helper_imported_module(monkeypatch, source, "wp_imported")
+    records = {"wp_imported": "v1"}
+
+    first = _helper_send(monkeypatch, module.square, records)
+    second = _helper_send(monkeypatch, module.square, records)
+
+    assert first(3) == 9, "the function should load and run"
+    assert first.__globals__ is not second.__globals__, "each load should get its own namespace"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_function_goes_on_with_the_version_it_loaded_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pool's ``spawn`` or ``forkserver`` child holds no coordinator records: a function that it
+    loaded goes on with the version it came with when the child sends it to a pool of its own, so
+    it loads into the namespace it loaded into before."""
+    get_value = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")["get_value"]
+    loaded = _helper_send(monkeypatch, get_value, {"wp_versioned": "v1"})
+    monkeypatch.setattr(loaded_source, "_coordinator", None)
+
+    again = pickle.loads(reduction.ForkingPickler.dumps(loaded))
+
+    assert again.__globals__ is loaded.__globals__, "it should load into the namespace it came with"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+@pytest.mark.parametrize(
+    "records",
+    [
+        pytest.param({"wp_shared": "v1"}, id="functions-without-a-version"),
+        pytest.param({"wp_shared": "v1", "wp_pipe": "v1"}, id="functions-with-a-version"),
+    ],
+)
+def test_a_module_global_an_initializer_sets_is_the_one_its_tasks_read(
+    monkeypatch: pytest.MonkeyPatch, records: dict[str, str]
+) -> None:
+    """An initializer and a task, sent apart, whose globals hold a copy of a project module read
+    one module in the loading process, the one that module's version has: a global the
+    initializer sets on it before the task loads, as a pool's child runs its initializer before it
+    loads its first task, is the one the task reads, though the task carries the module again with
+    the sender's value of that global, and even where the two functions have no version, as the
+    functions of a module the coordinator holds no record for have none, and so load into two
+    namespaces."""
+    pipe = _helper_held_copies(monkeypatch, _PIPE_MODULE, "wp_pipe")
+    pipe["wp_shared"] = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+
+    init = _helper_send(monkeypatch, pipe["init"], records)
+    init(5)
+    read = _helper_send(monkeypatch, pipe["read"], records)
+
+    assert read() == 5, "the task should read the module global the initializer set"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_loads_as_the_one_module_of_its_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy of a project module, sent twice, loads as one module, whose dictionary is the
+    namespace that a function of the module, sent apart, loads into."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    records = {"wp_shared": "v1"}
+
+    first = _helper_send(monkeypatch, shared, records)
+    second = _helper_send(monkeypatch, shared, records)
+    get_model = _helper_send(monkeypatch, shared.get_model, records)
+
+    assert second is first, "both loads should give the one module of the version"
+    assert get_model.__globals__ is first.__dict__, "its function should load into the module"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_loads_with_its_own_values_over_its_functions_stale_globals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker holds a copy of a project module and copies of its functions whose globals are
+    another dictionary, so a global the stage sets on the module leaves its functions' value of it
+    stale: the module loads with the value it holds, not the one its function carries, and the
+    function, loaded into the module's dictionary, reads it."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    vars(shared)["MODEL"] = 5
+    assert shared.get_model() == 0, "the function's globals should hold a stale value"
+
+    loaded = _helper_send(monkeypatch, shared, {"wp_shared": "v1"})
+
+    assert loaded.MODEL == 5, "the module should load with its own value"
+    assert loaded.get_model() == 5, "its function should read the module's value"
+
+
+# A task that reads `wp_shared`'s model through the module's function, then through the module,
+# which its globals hold as `get_model` and `wp_shared`: cloudpickle pickles a function's globals
+# in the order its code names them, so the function loads first.
+_FUNCTION_FIRST_TASK = """\
+def task():
+    return get_model(), wp_shared.MODEL
+"""
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_a_task_holds_after_its_function_loads_with_its_own_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A task whose globals hold a copy of a project module and a copy of its function, and whose
+    code names the function first, loads the function first, which adds its stale globals to the
+    module before the module loads: the module still loads with the value it holds, and both read
+    it."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    vars(shared)["MODEL"] = 5
+    copies = _helper_held_copies(monkeypatch, _FUNCTION_FIRST_TASK, "wp_task")
+    copies.update(get_model=shared.get_model, wp_shared=shared)
+
+    task = _helper_send(monkeypatch, copies["task"], {"wp_shared": "v1"})
+
+    assert task() == (5, 5), "the function and the module should read the module's own value"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_sent_after_its_function_in_one_message_loads_with_its_own_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy of a project function and a copy of its module, sent in one message, as a pool sends
+    a task and its arguments, go by value as two objects that load one after the other, the
+    function first: the module still loads with the value it holds, over the stale one the
+    function added, and the function reads it."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    vars(shared)["MODEL"] = 5
+
+    get_model, loaded = _helper_send(monkeypatch, (shared.get_model, shared), {"wp_shared": "v1"})
+
+    assert loaded.MODEL == 5, "the module should load with its own value"
+    assert get_model() == 5, "the function should read the module's value"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_keeps_its_globals_while_a_module_it_holds_loads_inside_its_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy of a project module that holds a copy of another, sent twice, loads as the one
+    module of its version both times and keeps a global set on it since the first load, though
+    the inner module loads inside each load; the module it holds is the one module of the inner
+    module's version."""
+    inner = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_inner")
+    outer = _helper_held_module(monkeypatch, "STATE = 0\n", "wp_outer")
+    vars(outer)["wp_inner"] = inner
+    records = {"wp_inner": "v1", "wp_outer": "v1"}
+
+    first = _helper_send(monkeypatch, outer, records)
+    held_after_first = first.wp_inner
+    kept_inner = _helper_send(monkeypatch, inner, records)
+    first.STATE = 5
+    second = _helper_send(monkeypatch, outer, records)
+
+    assert held_after_first is kept_inner, "the first load should hold the one inner module"
+    assert second is first, "both loads should give the one module of the version"
+    assert second.STATE == 5, "a global set on the module since the first load should stay"
+    assert second.wp_inner is kept_inner, "the second load should keep the module it held"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_module_goes_on_with_the_version_it_loaded_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A module that a pool's ``spawn`` or ``forkserver`` child loaded, which holds no coordinator
+    records, goes on with the version it came with when the child sends it to a pool of its own, so
+    it loads as itself."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    loaded = _helper_send(monkeypatch, shared, {"wp_shared": "v1"})
+    monkeypatch.setattr(loaded_source, "_coordinator", None)
+
+    again = pickle.loads(reduction.ForkingPickler.dumps(loaded))
+
+    assert again is loaded, "it should load as the module it came as"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_module_the_sender_has_no_record_of_loads_as_a_new_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where the sender holds no coordinator record for a module, each load of a copy of it gives
+    a new module, as it does from cloudpickle."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+
+    first = _helper_send(monkeypatch, shared, {})
+    second = _helper_send(monkeypatch, shared, {})
+
+    assert first is not second, "each load should give its own module"
+
+
+# Another module of `wp_shared`'s name, whose code and value differ from the copy's: the module a
+# worker's `sys.modules` holds where something in the worker imported `wp_shared` by name, as a
+# stage body's `import` does, beside the copy the worker holds.
+_OTHER_SHARED_MODULE = """\
+MODEL = -1
+
+
+def get_model():
+    return -1
+"""
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_goes_by_value_while_sys_modules_holds_another_of_its_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 28: where ``sys.modules`` holds a module of a project module's name that is not the
+    worker's copy, the copy, then a function of the copy, sent to a loading process, load with the
+    copy's code and values, never as the other module, and the function loads into the module's
+    dictionary: an initializer that sets a global through the module and a task of the module that
+    reads it share it, and the loading process never imports the module from its file."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    vars(shared)["MODEL"] = 5
+    other = _helper_imported_module(monkeypatch, _OTHER_SHARED_MODULE, "wp_shared")
+    records = {"wp_shared": "v1"}
+
+    loaded = _helper_send(monkeypatch, shared, records)
+    get_model = _helper_send(monkeypatch, shared.get_model, records)
+
+    assert loaded is not other, "the copy should not load as the module sys.modules holds"
+    assert loaded.MODEL == 5, "the module should load with the copy's value"
+    assert get_model.__globals__ is loaded.__dict__, "its function should load into the module"
+    assert get_model() == 5, "its function should run the copy's code over the copy's value"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_a_pool_returns_loads_as_the_jobs_own_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 31: in a worker, during a job whose code holds a copy of a project module, a copy of
+    that module that a pool's child sends back, with the child's value of a global, loads as the
+    job's own copy, which keeps the value the job set; once the job ends, the worker holds
+    nothing of the job, so the job's copy goes once the job's code goes."""
+    pipe = _helper_held_copies(monkeypatch, _PIPE_MODULE, "wp_pipe")
+    pipe["wp_shared"] = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    sent = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    vars(sent)["MODEL"] = 9
+
+    with executor_core._job_scope({"func": pipe["init"]}):
+        pipe["init"](5)
+        loaded = _helper_send(monkeypatch, sent, {"wp_shared": "v1"}, in_worker=True)
+
+    assert loaded is pipe["wp_shared"], "the module should load as the job's own copy"
+    assert loaded.MODEL == 5, "the job's copy should keep the value the job set"
+    job_copy = weakref.ref(loaded)
+    del pipe, loaded
+    gc.collect()
+    assert job_copy() is None, "the worker should hold nothing of the job once it ends"
+
+
+# A project module, one of whose functions reads a global that the others do not read.
+_JOB_GLOBALS = """\
+VALUE = 0
+EXTRA = "sent"
+
+
+def set_value(value):
+    global VALUE
+    VALUE = value
+
+
+def get_value():
+    return VALUE
+
+
+def get_both():
+    return VALUE, EXTRA
+"""
+
+
+def _helper_job_function(monkeypatch: pytest.MonkeyPatch, name: str) -> Any:
+    """A copy of function ``name`` of module ``wp_job`` run from ``_JOB_GLOBALS``, as cloudpickle
+    hands a worker a job's code: its globals are a new dictionary that holds only the globals its
+    code reads."""
+    module = _helper_imported_module(monkeypatch, _JOB_GLOBALS, "wp_job")
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        return pickle.loads(cloudpickle.dumps(getattr(module, name)))
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_function_a_pool_returns_loads_into_the_globals_of_the_jobs_own_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 30: in a worker, during a job whose stage function is a copy of a project module's
+    function, a function of that module's version that a pool's child sends back loads into the
+    stage function's own globals: it reads the value the job set, not the one it carried, and adds
+    to them only the global they lacked."""
+    stage = _helper_job_function(monkeypatch, "set_value")
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+    sent["VALUE"] = 3
+    held = set(stage.__globals__)
+
+    with executor_core._job_scope({"func": stage}):
+        stage(7)
+        get_both = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
+
+    assert get_both.__globals__ is stage.__globals__, "it should load into the stage's globals"
+    assert get_both() == (7, "sent"), "it should read the job's value and the global it added"
+    assert set(stage.__globals__) - held == {"EXTRA"}, "it should add only the global they lacked"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_the_next_job_on_a_worker_loads_into_its_own_globals_with_nothing_of_the_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 29: after one job ends, the next job on the same worker, whose stage function is
+    another copy of the same function, loads a function of the same version into that stage
+    function's own globals, which read the value the next job set and hold nothing that the first
+    job's loads added."""
+    first = _helper_job_function(monkeypatch, "set_value")
+    second = _helper_job_function(monkeypatch, "set_value")
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+    records = {"wp_job": "v1"}
+
+    with executor_core._job_scope({"func": first}):
+        first(2)
+        first_get = _helper_send(monkeypatch, sent["get_both"], records, in_worker=True)
+    with executor_core._job_scope({"func": second}):
+        second(3)
+        second_get = _helper_send(monkeypatch, sent["get_value"], records, in_worker=True)
+
+    assert first_get() == (2, "sent"), "the first job's function should read the first job's value"
+    assert second_get.__globals__ is second.__globals__, "it should load into the next stage's"
+    assert second_get() == 3, "it should read the value the next job set"
+    assert "EXTRA" not in second.__globals__, "nothing the first job's loads added should reach it"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_function_of_a_version_the_jobs_code_lacks_loads_into_a_namespace_made_for_the_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a worker, during a job whose code holds no function of a module version, the functions
+    of that version that a pool's children send back load into one namespace made for the job, so
+    a global one sets is the one the next reads; the job's end drops it, so the next job loads
+    such a function into another, with the value the function carried."""
+    stage = _helper_held_copies(monkeypatch, "def run():\n    return 1\n", "wp_stage")["run"]
+    sent = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
+    records = {"wp_versioned": "v1"}
+
+    with executor_core._job_scope({"func": stage}):
+        set_value = _helper_send(monkeypatch, sent["set_value"], records, in_worker=True)
+        set_value(7)
+        get_value = _helper_send(monkeypatch, sent["get_value"], records, in_worker=True)
+    with executor_core._job_scope({"func": stage}):
+        next_get_value = _helper_send(monkeypatch, sent["get_value"], records, in_worker=True)
+
+    assert get_value.__globals__ is set_value.__globals__, "both should load into one namespace"
+    assert get_value() == 7, "the second should read the global the first set"
+    assert next_get_value.__globals__ is not get_value.__globals__, "the job's end should drop it"
+    assert next_get_value() == 0, "the next job's function should read the value it carried"
+
+
+def _helper_through_class(step: Callable[..., object]) -> type:
+    """A class built at run time, which cloudpickle sends by value, whose method is ``step``."""
+    return type("Holder", (), {"step": step})
+
+
+def _helper_through_staticmethod(step: Callable[..., object]) -> object:
+    return type("Holder", (), {"step": staticmethod(step)})
+
+
+def _helper_through_classmethod(step: Callable[..., object]) -> object:
+    return type("Holder", (), {"step": classmethod(step)})
+
+
+def _helper_through_property(step: Callable[..., object]) -> object:
+    return type("Holder", (), {"step": property(step)})
+
+
+def _helper_through_base(step: Callable[..., object]) -> object:
+    return type("Holder", (type("Base", (), {"step": step}),), {})
+
+
+def _helper_through_bound_method(step: Callable[..., object]) -> object:
+    return types.MethodType(step, object())
+
+
+def _helper_through_closure(step: Callable[..., object]) -> object:
+    """A function of this test module, whose globals the search does not enter, that holds
+    ``step`` in its closure."""
+
+    def run() -> object:
+        return step()
+
+    return run
+
+
+def _helper_through_default(step: Callable[..., object]) -> object:
+    """A function of this test module whose default is ``step``."""
+    return types.FunctionType(_module_level_function.__code__, globals(), "run", (step,))
+
+
+def _helper_through_wrapped(step: Callable[..., object]) -> object:
+    """A function of this test module that ``functools.update_wrapper`` made a wrapper of
+    ``step``."""
+    wrapper = types.FunctionType(_module_level_function.__code__, globals())
+    return functools.update_wrapper(wrapper, step)
+
+
+def _helper_through_module_copy(step: Callable[..., object]) -> object:
+    """A module that ``sys.modules`` does not hold, as a worker's copy of a project module."""
+    module = types.ModuleType("wp_holder")
+    vars(module)["step"] = step
+    return module
+
+
+def _helper_through_list(step: Callable[..., object]) -> object:
+    return [step]
+
+
+def _helper_through_tuple(step: Callable[..., object]) -> object:
+    return (step,)
+
+
+def _helper_through_set(step: Callable[..., object]) -> object:
+    return {step}
+
+
+def _helper_through_frozenset(step: Callable[..., object]) -> object:
+    return frozenset({step})
+
+
+def _helper_through_dict_value(step: Callable[..., object]) -> object:
+    return {"step": step}
+
+
+def _helper_through_dict_key(step: Callable[..., object]) -> object:
+    return {step: "step"}
+
+
+def _helper_through_partial(step: Callable[..., object]) -> object:
+    return functools.partial(step)
+
+
+def _helper_returns(value: object) -> object:
+    """What the partial samples below wrap: a function of this test module, whose globals the
+    search does not enter."""
+    return value
+
+
+def _helper_through_partial_argument(step: Callable[..., object]) -> object:
+    return functools.partial(_helper_returns, step)
+
+
+def _helper_through_partial_keyword(step: Callable[..., object]) -> object:
+    return functools.partial(_helper_returns, value=step)
+
+
+def _helper_through_instance(step: Callable[..., object]) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose
+    ``__dict__`` holds ``step``."""
+    holder = type("Holder", (), {})()
+    vars(holder)["step"] = step
+    return holder
+
+
+def _helper_through_slot(step: Callable[..., object]) -> object:
+    """An instance of a class defined in a function, which cloudpickle sends by value, whose
+    slot holds ``step``."""
+
+    @final
+    class Holder:
+        __slots__ = ("step",)
+
+        def __init__(self, step: Callable[..., object]) -> None:
+            self.step = step
+
+    return Holder(step)
+
+
+def _helper_through_class_of_an_instance(step: Callable[..., object]) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose class
+    attribute is ``step`` (``_helper_through_class``)."""
+    return _helper_through_class(step)()
+
+
+def _helper_through_bound_object(step: Callable[..., object]) -> object:
+    """A function of this test module bound to an instance whose ``__dict__`` holds ``step``."""
+    return types.MethodType(_helper_returns, _helper_through_instance(step))
+
+
+def _helper_fail_to_load(proxy: object) -> NoReturn:
+    """What a lazy proxy (``lazy_object_proxy.Proxy``) whose target fails to load does where its
+    ``__class__`` is read, as ``isinstance`` reads it where the type does not match, its
+    ``__dict__``, or any other attribute: it loads its target there."""
+    raise RuntimeError("the proxy's target failed to load")
+
+
+def _helper_through_deque(step: Callable[..., object]) -> object:
+    return collections.deque([step])
+
+
+def _helper_through_sequence_subclass(step: Callable[..., object], *, base: type) -> object:
+    """Store ``step`` in a container whose Python iterator must not run."""
+    holder = type("Holder", (base,), {"__iter__": _helper_fail_to_load})
+    return holder([step])
+
+
+def _helper_through_dict_subclass(step: Callable[..., object], *, as_key: bool) -> object:
+    """Store ``step`` in a dict whose Python readers must not run."""
+    holder = type(
+        "Holder",
+        (dict,),
+        {
+            "__iter__": _helper_fail_to_load,
+            "values": _helper_fail_to_load,
+            "keys": _helper_fail_to_load,
+            "items": _helper_fail_to_load,
+        },
+    )
+    entries: dict[object, object] = {step: "step"} if as_key else {"step": step}
+    return holder(entries)
+
+
+def _helper_through_container_subclass_state(step: Callable[..., object], *, base: type) -> object:
+    """Keep instance-state traversal for a by-value container subclass."""
+    holder = type("Holder", (base,), {"__iter__": _helper_fail_to_load})(())
+    vars(holder)["step"] = step
+    return holder
+
+
+@final
+class _ProxyWhoseClassReadRaises:
+    """An object whose ``__class__`` read raises (``_helper_fail_to_load``)."""
+
+    @property
+    @override
+    def __class__(self) -> type:  # pyright: ignore[reportIncompatibleMethodOverride] - read-only here
+        _helper_fail_to_load(self)
+
+
+def _helper_beside_an_object_whose_class_read_raises(step: Callable[..., object]) -> object:
+    """A list that holds ``step`` beside a ``_ProxyWhoseClassReadRaises``."""
+    return [_ProxyWhoseClassReadRaises(), step]
+
+
+def _helper_beside_an_instance_whose_classes_keep_no_dict_descriptor(
+    step: Callable[..., object],
+) -> object:
+    """A list that holds ``step`` beside an instance of a class built at run time, which
+    cloudpickle sends by value, that gives its instances their ``__dict__`` and defines
+    ``__dict__`` itself, a property that raises (``_helper_fail_to_load``): none of its classes
+    keeps a C descriptor of that dictionary."""
+    return [type("Proxy", (), {"__dict__": property(_helper_fail_to_load)})(), step]
+
+
+def _helper_through_an_instance_whose_dict_property_raises(step: Callable[..., object]) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose
+    ``__dict__`` property raises (``_helper_fail_to_load``), of a base built so too, which keeps
+    the C descriptor of the instance's real ``__dict__``; that dictionary holds ``step``."""
+    base = type("Base", (), {})
+    proxy = type("Proxy", (base,), {"__dict__": property(_helper_fail_to_load)})()
+    object.__setattr__(proxy, "step", step)
+    return proxy
+
+
+def _helper_through_an_instance_whose_later_base_keeps_its_dict_descriptor(
+    step: Callable[..., object],
+) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose
+    ``__dict__`` property raises (``_helper_fail_to_load``), with a slot-only first base and a
+    second base that keeps the C descriptor of its real ``__dict__``, which holds ``step``."""
+    with_dict = type("A", (), {})
+    without_dict = type("B", (), {"__slots__": ()})
+    holder = type("C", (without_dict, with_dict), {"__dict__": property(_helper_fail_to_load)})()
+    object.__setattr__(holder, "step", step)
+    return holder
+
+
+def _helper_through_an_instance_whose_metaclass_mro_read_raises(
+    step: Callable[..., object],
+) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose
+    ``__dict__`` holds ``step``, and whose metaclass, built so too, has a ``__mro__`` property that
+    raises (``_helper_fail_to_load``)."""
+    meta = type("Meta", (type,), {"__mro__": property(_helper_fail_to_load)})
+    holder = meta("Holder", (), {})()
+    vars(holder)["step"] = step
+    return holder
+
+
+class _DictWhoseValuesRaise(dict[str, object]):
+    """A ``dict`` whose ``values`` raises (``_helper_fail_to_load``)."""
+
+    @override
+    def values(self) -> NoReturn:
+        _helper_fail_to_load(self)
+
+
+def _helper_through_an_instance_whose_dict_values_raise(step: Callable[..., object]) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose
+    ``__dict__`` is a ``_DictWhoseValuesRaise`` that holds ``step``."""
+    holder = type("Holder", (), {})()
+    object.__setattr__(holder, "__dict__", _DictWhoseValuesRaise(step=step))
+    return holder
+
+
+@final
+class _StaticmethodWhoseAttributeReadsRaise(staticmethod):  # pyright: ignore[reportMissingTypeArgument] - not subscriptable at run time
+    """A ``staticmethod`` whose every attribute read raises (``_helper_fail_to_load``)."""
+
+    @override
+    def __getattribute__(self, name: str) -> NoReturn:
+        _helper_fail_to_load(self)
+
+
+def _helper_through_a_staticmethod_whose_attribute_reads_raise(
+    step: Callable[..., object],
+) -> object:
+    """A class built at run time, which cloudpickle sends by value, that holds a
+    ``_StaticmethodWhoseAttributeReadsRaise`` of ``step``."""
+    return type("Holder", (), {"step": _StaticmethodWhoseAttributeReadsRaise(step)})
+
+
+@final
+class _ClassmethodWhoseAttributeReadsRaise(classmethod):  # pyright: ignore[reportMissingTypeArgument] - not subscriptable at run time
+    """A ``classmethod`` whose every attribute read raises (``_helper_fail_to_load``)."""
+
+    @override
+    def __getattribute__(self, name: str) -> NoReturn:
+        _helper_fail_to_load(self)
+
+
+def _helper_through_a_classmethod_whose_attribute_reads_raise(
+    step: Callable[..., object],
+) -> object:
+    """A class built at run time, which cloudpickle sends by value, that holds a
+    ``_ClassmethodWhoseAttributeReadsRaise`` of ``step``."""
+    return type("Holder", (), {"step": _ClassmethodWhoseAttributeReadsRaise(step)})
+
+
+@final
+class _PropertyWhoseAttributeReadsRaise(property):
+    """A ``property`` whose every attribute read raises (``_helper_fail_to_load``)."""
+
+    @override
+    def __getattribute__(self, name: str) -> NoReturn:
+        _helper_fail_to_load(self)
+
+
+def _helper_through_a_property_whose_attribute_reads_raise(step: Callable[..., object]) -> object:
+    """A class built at run time, which cloudpickle sends by value, that holds a
+    ``_PropertyWhoseAttributeReadsRaise`` whose getter is ``step``."""
+    return type("Holder", (), {"step": _PropertyWhoseAttributeReadsRaise(step)})
+
+
+@final
+class _PartialWhoseAttributeReadsRaise(functools.partial[object]):
+    """A ``functools.partial`` whose every attribute read raises (``_helper_fail_to_load``)."""
+
+    @override
+    def __getattribute__(self, name: str) -> NoReturn:
+        _helper_fail_to_load(self)
+
+
+def _helper_through_a_partial_whose_attribute_reads_raise(step: Callable[..., object]) -> object:
+    """A ``_PartialWhoseAttributeReadsRaise`` of ``step``."""
+    return _PartialWhoseAttributeReadsRaise(step)
+
+
+@final
+class _LoaderThatFails(importlib.abc.Loader):
+    """The loader of a module whose code raises as it runs."""
+
+    @override
+    def exec_module(self, module: types.ModuleType) -> NoReturn:
+        raise ImportError("the lazy module failed to load")
+
+
+def _helper_lazy_module(name: str, held: dict[str, object]) -> types.ModuleType:
+    """Module ``name``, holding ``held``, made lazy by ``importlib.util.LazyLoader`` over a
+    ``_LoaderThatFails``: the first read of any attribute of it, its ``__dict__`` among them, runs
+    its code, which raises; later reads find the module unloaded."""
+    loader = importlib.util.LazyLoader(_LoaderThatFails())
+    module = importlib.util.module_from_spec(importlib.machinery.ModuleSpec(name, loader))
+    vars(module).update(held)
+    loader.exec_module(module)
+    return module
+
+
+def _helper_beside_a_lazy_module_that_fails_to_load(step: Callable[..., object]) -> object:
+    """A list that holds ``step`` beside a lazy module that ``sys.modules`` does not hold and
+    whose load raises (``_helper_lazy_module``)."""
+    return [_helper_lazy_module("wp_lazy_fails", {}), step]
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+@pytest.mark.parametrize(
+    "hold",
+    [
+        pytest.param(_helper_through_class, id="class-method"),
+        pytest.param(_helper_through_staticmethod, id="staticmethod"),
+        pytest.param(_helper_through_classmethod, id="classmethod"),
+        pytest.param(_helper_through_property, id="property"),
+        pytest.param(_helper_through_base, id="base-class"),
+        pytest.param(_helper_through_bound_method, id="bound-method"),
+        pytest.param(_helper_through_closure, id="closure"),
+        pytest.param(_helper_through_default, id="default"),
+        pytest.param(_helper_through_wrapped, id="wrapped"),
+        pytest.param(_helper_through_module_copy, id="module-copy"),
+        pytest.param(_helper_through_list, id="list"),
+        pytest.param(_helper_through_tuple, id="tuple"),
+        pytest.param(_helper_through_set, id="set"),
+        pytest.param(_helper_through_frozenset, id="frozenset"),
+        pytest.param(_helper_through_dict_value, id="dict-value"),
+        pytest.param(_helper_through_dict_key, id="dict-key"),
+        pytest.param(_helper_through_deque, id="deque"),
+        pytest.param(
+            functools.partial(_helper_through_dict_subclass, as_key=False),
+            id="dict-subclass-value",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_dict_subclass, as_key=True),
+            id="dict-subclass-key",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_sequence_subclass, base=list),
+            id="list-subclass",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_sequence_subclass, base=tuple),
+            id="tuple-subclass",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_sequence_subclass, base=set),
+            id="set-subclass",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_sequence_subclass, base=frozenset),
+            id="frozenset-subclass",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_sequence_subclass, base=collections.deque),
+            id="deque-subclass",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=dict),
+            id="dict-subclass-state",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=list),
+            id="list-subclass-state",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=tuple),
+            id="tuple-subclass-state",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=set),
+            id="set-subclass-state",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=frozenset),
+            id="frozenset-subclass-state",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=collections.deque),
+            id="deque-subclass-state",
+        ),
+        pytest.param(_helper_through_partial, id="partial"),
+        pytest.param(_helper_through_partial_argument, id="partial-argument"),
+        pytest.param(_helper_through_partial_keyword, id="partial-keyword"),
+        pytest.param(_helper_through_instance, id="instance"),
+        pytest.param(_helper_through_slot, id="slot"),
+        pytest.param(_helper_through_class_of_an_instance, id="class-of-an-instance"),
+        pytest.param(_helper_through_bound_object, id="bound-object"),
+        pytest.param(
+            _helper_beside_an_object_whose_class_read_raises,
+            id="beside-an-object-whose-class-read-raises",
+        ),
+        pytest.param(
+            _helper_through_an_instance_whose_dict_property_raises,
+            id="instance-whose-dict-property-raises",
+        ),
+        pytest.param(
+            _helper_through_an_instance_whose_later_base_keeps_its_dict_descriptor,
+            id="instance-whose-later-base-keeps-its-dict-descriptor",
+        ),
+        pytest.param(
+            _helper_beside_an_instance_whose_classes_keep_no_dict_descriptor,
+            id="beside-an-instance-whose-classes-keep-no-dict-descriptor",
+        ),
+        pytest.param(
+            _helper_through_an_instance_whose_dict_values_raise,
+            id="instance-whose-dict-values-raise",
+        ),
+        pytest.param(
+            _helper_through_an_instance_whose_metaclass_mro_read_raises,
+            id="instance-whose-metaclass-mro-read-raises",
+        ),
+        pytest.param(
+            _helper_through_a_partial_whose_attribute_reads_raise,
+            id="partial-whose-attribute-reads-raise",
+        ),
+        pytest.param(
+            _helper_through_a_staticmethod_whose_attribute_reads_raise,
+            id="staticmethod-whose-attribute-reads-raise",
+        ),
+        pytest.param(
+            _helper_through_a_classmethod_whose_attribute_reads_raise,
+            id="classmethod-whose-attribute-reads-raise",
+        ),
+        pytest.param(
+            _helper_through_a_property_whose_attribute_reads_raise,
+            id="property-whose-attribute-reads-raise",
+        ),
+        pytest.param(
+            _helper_beside_a_lazy_module_that_fails_to_load,
+            id="beside-a-lazy-module-that-fails-to-load",
+        ),
+    ],
+)
+def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_any_way(
+    monkeypatch: pytest.MonkeyPatch, hold: Callable[[Callable[..., object]], object]
+) -> None:
+    """During a job whose stage function reaches a copy of a function of a module version only
+    through a class sent by value (a method, a static method, a class method, a property, a base),
+    a bound method (its function or the object it is bound to), a closure, a default,
+    ``__wrapped__``, a module copy, an item of a list, a tuple, a set, a frozenset or a dict (a
+    value or a key), a ``functools.partial`` (its function, an argument or a keyword) or an
+    instance of a class sent by value (its ``__dict__``, a slot or its class), a function of that
+    version that a pool's child sends back loads into that copy's globals. It does so too for the
+    objects here whose reads raise, as a lazy proxy's do when its target fails to load
+    (``_helper_fail_to_load``): the search avoids those reads by using object types, C descriptors
+    and built-in operations, or leaving an object's state unread."""
+    reached = _helper_job_function(monkeypatch, "get_value")
+    stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
+    stage["held"] = hold(reached)
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+
+    with executor_core._job_scope({"func": stage["run"]}):
+        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
+
+    assert loaded.__globals__ is reached.__globals__, "it should load into the job's own globals"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_beside_the_stage_function(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """During a job whose stage function holds nothing of a module version, a copy of a function
+    of that version that another part of what the coordinator sent holds (here an instance of a
+    class sent by value in the stage's params) is the job's own code too: a function of that
+    version that a pool's child sends back loads into that copy's globals."""
+    reached = _helper_job_function(monkeypatch, "get_value")
+    run = _helper_held_copies(monkeypatch, "def run():\n    return 1\n", "wp_stage")["run"]
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+
+    with executor_core._job_scope({"func": run, "params": _helper_through_instance(reached)}):
+        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
+
+    assert loaded.__globals__ is reached.__globals__, "it should load into the job's own globals"
+
+
+def _helper_imported_holding(
+    monkeypatch: pytest.MonkeyPatch, step: Callable[..., object]
+) -> object:
+    """A module that ``sys.modules`` holds by its name, holding ``step``."""
+    module = _helper_imported_module(monkeypatch, "", "wp_imported")
+    vars(module)["step"] = step
+    return module
+
+
+def _helper_imported_lazy_module_holding(
+    monkeypatch: pytest.MonkeyPatch, step: Callable[..., object]
+) -> object:
+    """A lazy module that ``sys.modules`` holds by its name, holding ``step``, whose load raises
+    (``_helper_lazy_module``)."""
+    module = _helper_lazy_module("wp_lazy_fails", {"step": step})
+    monkeypatch.setitem(sys.modules, "wp_lazy_fails", module)
+    return module
+
+
+def _helper_imported_class_holding(
+    monkeypatch: pytest.MonkeyPatch, step: Callable[..., object]
+) -> object:
+    """A class that a module ``sys.modules`` holds by its name holds by its qualified name, which
+    cloudpickle sends by reference, whose method is ``step``."""
+    module = _helper_imported_module(monkeypatch, "class Holder:\n    pass\n", "wp_imported")
+    vars(module)["Holder"].step = step
+    return vars(module)["Holder"]
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+@pytest.mark.parametrize(
+    "hold",
+    [
+        pytest.param(_helper_imported_holding, id="imported-module"),
+        pytest.param(_helper_imported_class_holding, id="imported-class"),
+        pytest.param(_helper_imported_lazy_module_holding, id="imported-lazy-module"),
+    ],
+)
+def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_name(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: Callable[[pytest.MonkeyPatch, Callable[..., object]], object],
+) -> None:
+    """The search of a job's code enters neither a module ``sys.modules`` holds by its name nor the
+    globals of a function of one, and follows no attribute of a class cloudpickle sends by
+    reference: a copy of a function that the stage function reaches only through a module
+    ``sys.modules`` holds by its name, a lazy one whose load raises among them, which the search
+    does not load, or a class such a module holds, is not the job's own code, so a function of its
+    version that a pool's child sends back loads into a namespace made for the job."""
+    reached = _helper_job_function(monkeypatch, "get_value")
+    stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
+    stage["held"] = hold(monkeypatch, reached)
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+
+    with executor_core._job_scope({"func": stage["run"]}):
+        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
+
+    assert loaded.__globals__ is not reached.__globals__, "it should load into a made namespace"
+    assert loaded() == (0, "sent"), "it should read the values it carried"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_worker_between_jobs_keeps_nothing_it_loads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In a worker, a process that holds the coordinator's records, outside a job, each function
+    and each module of a version that a pool's child sends back loads into a namespace and as a
+    module of its own, which the worker keeps nowhere, as where the sender holds no record of the
+    module: also after a job whose code held that version's function and module, whose end
+    dropped them."""
+    copies = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    records = {"wp_versioned": "v1", "wp_shared": "v1"}
+    with executor_core._job_scope({"func": copies["set_value"], "sent_submodules": (shared,)}):
+        # A load during the job finds this version's function and module in the job's code.
+        _helper_send(monkeypatch, (copies["get_value"], shared), records, in_worker=True)
+
+    set_value = _helper_send(monkeypatch, copies["set_value"], records, in_worker=True)
+    set_value(7)
+    get_value = _helper_send(monkeypatch, copies["get_value"], records, in_worker=True)
+    first = _helper_send(monkeypatch, shared, records, in_worker=True)
+    second = _helper_send(monkeypatch, shared, records, in_worker=True)
+
+    assert get_value.__globals__ is not set_value.__globals__, "each should get its own namespace"
+    assert get_value() == 0, "the second should read the value it carried"
+    assert first is not second, "each load should give its own module"
+
+
+def test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loading a function into the namespace of its module's version reads the reduce value that
+    cloudpickle's pickler gives a function it sends by value (its private
+    ``_dynamic_function_reduce``): ``(make, (code, base_globals, name, argdefs, closure), state,
+    None, None, set_state)``, where ``base_globals`` names the module and the second half of
+    ``state`` holds the globals the function reads, so a cloudpickle release that changes that
+    form fails here."""
+    function = _helper_held_copies(monkeypatch, _SHARED_GLOBAL)["get_value"]
+    pickler = cloudpickle.Pickler(io.BytesIO())
+
+    reduced = cast("object", cloudpickle.Pickler._dynamic_function_reduce(pickler, function))
+
+    parts = _tuple_items(reduced)
+    assert len(parts) == 6, reduced
+    make, args, state, listitems, dictitems, set_state = parts
+    assert make is cloudpickle_module._make_function, make
+    arguments = _tuple_items(args)
+    assert len(arguments) == 5, args
+    code, base_globals, *_ = arguments
+    assert code is function.__code__, code
+    assert isinstance(base_globals, dict) and base_globals["__name__"] == "wp_project", args
+    halves = _tuple_items(state)
+    assert len(halves) == 2, state
+    _, slot_state = halves
+    assert isinstance(slot_state, dict) and slot_state["__globals__"] == {"VALUE": 0}, state
+    assert listitems is None and dictitems is None, reduced
+    assert set_state is cloudpickle_module._function_setstate, set_state
+
+
+def _tuple_items(value: object) -> tuple[object, ...]:
+    """``value``'s items where it is a tuple, else none."""
+    return cast("tuple[object, ...]", value) if isinstance(value, tuple) else ()
+
+
+def _class_name(cls: type[object]) -> str:
+    """What the classmethod, staticmethod and property samples below wrap."""
+    return cls.__name__
+
+
+def _marked_abstract(cls: type[object]) -> str:
+    """What the abstract samples below wrap: ``abc.abstractclassmethod`` and
+    ``abc.abstractstaticmethod`` mark it abstract (they set its ``__isabstractmethod__``), which a
+    builtin function refuses, so no other sample wraps it."""
+    return cls.__name__
+
+
+def _same_wrapped(sample: Any, loaded: Any) -> bool:
+    """Whether ``loaded`` has the sample's type and wraps the same function."""
+    return type(loaded) is type(sample) and loaded.__func__ is sample.__func__
+
+
+def _same_view(sample: Any, loaded: Any) -> bool:
+    """Whether ``loaded`` is a view of the sample's type over the same items, in order."""
+    return type(loaded) is type(sample) and list(loaded) == list(sample)
+
+
+def _open_this_file(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """This test module's file, opened for reading until ``stack`` closes it."""
+    return stack.enter_context(open(__file__, encoding="utf-8"))
+
+
+# One sample of each type in `executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of
+# cloudpickle 3.1's own dispatch table that plain `ForkingPickler` refuses (the table's other
+# types are in
+# `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`). Each
+# row holds the type, a function that makes the sample (a file it opens closes with the test's
+# `ExitStack`), and whether what loads is equivalent to the sample. Some load as cloudpickle loads
+# them, as another type: a file opened for reading as a `StringIO` of its text, a `memoryview` as
+# the bytes it views and an `abc.abstractproperty` as a `property`. The override refuses a file
+# whose mode holds `+`, alone or inside what it sends by value, as tests below check.
+_ONLY_CLOUDPICKLE_PICKLES: list[
+    tuple[type, Callable[[contextlib.ExitStack[bool | None]], object], Callable[[Any, Any], bool]]
+] = [
+    (types.ModuleType, lambda _: math, lambda sample, loaded: loaded is sample),
+    (
+        types.MappingProxyType,
+        lambda _: types.MappingProxyType({"a": 1}),
+        lambda sample, loaded: type(loaded) is types.MappingProxyType and loaded == sample,
+    ),
+    (
+        types.CodeType,
+        lambda _: _module_level_function.__code__,
+        lambda sample, loaded: (
+            loaded.co_code == sample.co_code and loaded.co_qualname == sample.co_qualname
+        ),
+    ),
+    (
+        property,
+        lambda _: property(_class_name, doc="the class's name"),
+        lambda sample, loaded: (
+            type(loaded) is property
+            and loaded.fget is sample.fget
+            and loaded.__doc__ == sample.__doc__
+        ),
+    ),
+    (classmethod, lambda _: classmethod(_class_name), _same_wrapped),
+    (staticmethod, lambda _: staticmethod(_class_name), _same_wrapped),
+    (abc.abstractclassmethod, lambda _: abc.abstractclassmethod(_marked_abstract), _same_wrapped),  # pyright: ignore[reportDeprecated] - cloudpickle's table still reduces it
+    (abc.abstractstaticmethod, lambda _: abc.abstractstaticmethod(_marked_abstract), _same_wrapped),  # pyright: ignore[reportDeprecated] - cloudpickle's table still reduces it
+    (
+        abc.abstractproperty,  # pyright: ignore[reportDeprecated] - cloudpickle's table still reduces it
+        lambda _: abc.abstractproperty(_marked_abstract),  # pyright: ignore[reportDeprecated] - cloudpickle's table still reduces it
+        lambda sample, loaded: type(loaded) is property and loaded.fget is sample.fget,
+    ),
+    (
+        types.CellType,
+        lambda _: types.CellType(7),
+        lambda sample, loaded: loaded.cell_contents == sample.cell_contents,
+    ),
+    (
+        types.GetSetDescriptorType,
+        lambda _: vars(types.FunctionType)["__code__"],
+        lambda sample, loaded: loaded is sample,
+    ),
+    (
+        memoryview,
+        lambda _: memoryview(b"seven"),
+        lambda sample, loaded: type(loaded) is bytes and loaded == sample.tobytes(),
+    ),
+    (
+        io.TextIOWrapper,
+        _open_this_file,
+        lambda sample, loaded: (
+            type(loaded) is io.StringIO
+            and loaded.name == sample.name
+            and loaded.read() == sample.read()
+        ),
+    ),
+    (
+        weakref.WeakSet,
+        lambda _: weakref.WeakSet([fractions.Fraction]),
+        lambda sample, loaded: type(loaded) is type(sample) and set(loaded) == set(sample),
+    ),
+    (
+        type(collections.OrderedDict[str, int]().keys()),
+        lambda _: collections.OrderedDict({"a": 1, "b": 2}).keys(),
+        _same_view,
+    ),
+    (
+        type(collections.OrderedDict[str, int]().values()),
+        lambda _: collections.OrderedDict({"a": 1, "b": 2}).values(),
+        _same_view,
+    ),
+    (
+        type(collections.OrderedDict[str, int]().items()),
+        lambda _: collections.OrderedDict({"a": 1, "b": 2}).items(),
+        _same_view,
+    ),
+]
+
+
+def test_the_types_only_cloudpickle_pickles_are_those_of_the_samples() -> None:
+    """``executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES``, the override's list of the types only
+    cloudpickle pickles, holds exactly the samples' types, so a type added to it without a sample,
+    or a sample whose type it drops, fails here."""
+    kinds = {kind for kind, _, _ in _ONLY_CLOUDPICKLE_PICKLES}
+
+    assert kinds == executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES
+
+
+def test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles() -> (
+    None
+):
+    """The override's list is cloudpickle's own dispatch table less the keys whose objects plain
+    ``ForkingPickler`` pickles (the comment on ``executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES``
+    says why for each), so a cloudpickle release that adds a type to its table, or drops one of
+    the list, fails here."""
+    forking_pickler_pickles = {
+        logging.Logger,
+        logging.RootLogger,
+        TypeVar,
+        dataclasses._FIELD_BASE,  # pyright: ignore[reportAttributeAccessIssue] - typeshed declares no private sentinel type
+        abc.abstractmethod,
+        type(dict[str, int]().keys()),
+        type(dict[str, int]().values()),
+        type(dict[str, int]().items()),
+        types.MethodType,
+    }
+    table = set(cloudpickle.Pickler._dispatch_table)
+
+    assert table - executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES == forking_pickler_pickles, (
+        "each type of the table the list leaves out should be one ForkingPickler pickles"
+    )
+    assert executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES.issubset(table), (
+        "each listed type should be one of the table's"
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "make"),
+    [pytest.param(kind, make, id=kind.__name__) for kind, make, _ in _ONLY_CLOUDPICKLE_PICKLES],
+)
+def test_plain_forking_pickler_refuses_each_type_only_cloudpickle_pickles(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: type,
+    make: Callable[[contextlib.ExitStack[bool | None]], object],
+) -> None:
+    """Without the override, ``ForkingPickler`` refuses each sample, so the override changes what
+    a stage's pool sends only where the pool could send nothing."""
+    monkeypatch.delattr(reduction.ForkingPickler, "reducer_override", raising=False)
+    with contextlib.ExitStack() as stack:
+        sample = make(stack)
+        assert type(sample) is kind, "the sample should have the type of its row"
+        with pytest.raises(TypeError, match="cannot pickle"):
+            reduction.ForkingPickler.dumps(sample)
+
+
+@pytest.mark.parametrize(
+    ("make", "equivalent"),
+    [
+        pytest.param(make, equivalent, id=kind.__name__)
+        for kind, make, equivalent in _ONLY_CLOUDPICKLE_PICKLES
+    ],
+)
+def test_a_stage_pool_sends_each_type_only_cloudpickle_pickles(
+    monkeypatch: pytest.MonkeyPatch,
+    make: Callable[[contextlib.ExitStack[bool | None]], object],
+    equivalent: Callable[[Any, Any], bool],
+) -> None:
+    """With the override, ``ForkingPickler`` sends each sample as cloudpickle does, and what loads
+    is equivalent to the sample, as its row says."""
+    _helper_install_override(monkeypatch)
+    with contextlib.ExitStack() as stack:
+        sample = make(stack)
+        loaded = pickle.loads(reduction.ForkingPickler.dumps(sample))
+        assert equivalent(sample, loaded), (sample, loaded)
+
+
+@pytest.mark.parametrize("mode", ["a+", "r+"])
+def test_a_stage_pool_refuses_a_text_file_open_for_update(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, mode: str
+) -> None:
+    """A text file whose mode holds ``+`` would arrive as an in-memory copy of its text, so what a
+    child writes to it would be lost without an error: the override refuses it with a
+    ``TypeError`` that names the file and says to pass its path."""
+    path = tmp_path / "log.txt"
+    path.write_text("first\nsecond\n", encoding="utf-8")
+    _helper_install_override(monkeypatch)
+
+    with (
+        open(path, mode, encoding="utf-8") as file,
+        pytest.raises(TypeError, match="Pass its path instead") as raised,
+    ):
+        reduction.ForkingPickler.dumps(file)
+
+    assert str(path) in str(raised.value), "the error should name the file"
+
+
+# A project module whose function writes to a file its module holds.
+_JOURNAL_MODULE = """\
+JOURNAL = None
+
+
+def append_entry(entry):
+    JOURNAL.write(entry)
+"""
+
+
+def test_a_stage_pool_refuses_a_text_file_open_for_update_that_a_copy_holds_as_a_global(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A text file whose mode holds ``+`` that a copy of a project function holds as a global
+    reaches the Pivot pickler inside the copy, not the override, and would arrive as an in-memory
+    copy of its text all the same: sending the function fails with a ``PicklingError`` that names
+    it and the file, caused by the ``TypeError`` that says to pass its path."""
+    path = tmp_path / "journal.txt"
+    copies = _helper_held_copies(monkeypatch, _JOURNAL_MODULE, "wp_journal")
+    function = copies["append_entry"]
+    _helper_install_override(monkeypatch)
+
+    with open(path, "a+", encoding="utf-8") as file:
+        copies["JOURNAL"] = file
+        with pytest.raises(pickle.PicklingError, match="Pass its path instead") as raised:
+            reduction.ForkingPickler.dumps(function)
+
+    assert repr(function) in str(raised.value), "the error should name the function"
+    assert str(path) in str(raised.value), "the error should name the file"
+    assert isinstance(raised.value.__cause__, TypeError), "the refusal should be its cause"
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_a_stage_pool_sends_a_standard_stream_open_for_update_as_cloudpickle_does(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, stream: str
+) -> None:
+    """Row 20: a text file opened ``"a+"`` that is ``sys.stdout`` (or ``sys.stderr``) keeps
+    cloudpickle's handling of the standard streams, which sends it by name, so it loads as the
+    loading process's own stream; the refusal of a file whose mode holds ``+`` does not reach
+    it."""
+    _helper_install_override(monkeypatch)
+
+    with open(tmp_path / "out.txt", "a+", encoding="utf-8") as file, monkeypatch.context() as patch:
+        patch.setattr(sys, stream, file)
+        loaded = pickle.loads(reduction.ForkingPickler.dumps(file))
+
+        assert loaded is file, "the stream should load as this process's own stream"
+
+
+def test_a_stage_pool_leaves_standard_input_open_for_update_to_cloudpickle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A text file opened ``"a+"`` that is ``sys.stdin`` keeps cloudpickle's handling too, which
+    refuses standard input: sending it fails with ``pickle.PicklingError``, not with the
+    ``TypeError`` of a file whose mode holds ``+``."""
+    _helper_install_override(monkeypatch)
+
+    with open(tmp_path / "in.txt", "a+", encoding="utf-8") as file, monkeypatch.context() as patch:
+        patch.setattr(sys, "stdin", file)
+        with pytest.raises(pickle.PicklingError, match="standard input"):
+            reduction.ForkingPickler.dumps(file)
+
+
+@pytest.mark.parametrize(
+    ("text", "encoding"),
+    [
+        pytest.param("first\nsecond\n", "utf-8", id="ascii"),
+        pytest.param("é\nsecond\n", "utf-8", id="non-ascii"),
+        pytest.param("first\r\nsecond\r\n", "utf-8", id="crlf"),
+        pytest.param("first\rsecond\r", "utf-8", id="cr"),
+        pytest.param("first\nsecond\n", "utf-16", id="utf-16"),
+        pytest.param("あ\nsecond\n", "iso2022_jp", id="iso2022-jp"),
+    ],
+)
+def test_a_stage_pool_sends_a_text_file_open_for_reading_as_a_copy_where_it_was_read_to(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, text: str, encoding: str
+) -> None:
+    """A text file open for reading only arrives as an ``io.StringIO`` of its decoded text at the
+    character the sender had read to, which the file's ``tell()``, an opaque number, does not give
+    where the text is not ASCII, its lines end in CRLF or CR, or its encoding is multibyte or
+    stateful, and the sender's file stays where it was."""
+    path = tmp_path / "data.txt"
+    path.write_text(text, encoding=encoding, newline="")
+    _helper_install_override(monkeypatch)
+
+    with open(path, encoding=encoding) as file:
+        file.readline()
+        loaded = pickle.loads(reduction.ForkingPickler.dumps(file))
+        sender_next = file.readline()
+
+    assert type(loaded) is io.StringIO, "the file should arrive as a copy of its text"
+    assert sender_next == "second\n", "the sender's file should stay where it was"
+    assert loaded.readline() == "second\n", "the copy should be where the sender had read to"
+
+
+@pytest.mark.parametrize(
+    "newline",
+    [
+        pytest.param(None, id="universal"),
+        pytest.param("", id="untranslated"),
+        pytest.param("\n", id="lf"),
+        pytest.param("\r", id="cr"),
+        pytest.param("\r\n", id="crlf"),
+    ],
+)
+def test_a_stage_pool_sends_a_text_file_open_for_reading_with_its_newline_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, newline: str | None
+) -> None:
+    """Row 25: a text file open for reading with a ``newline`` mode, over text that mixes
+    ``\\n``, ``\\r`` and ``\\r\\n``, arrives as a copy whose next two ``readline()`` calls return
+    what the sender's return, as the file's ``newline`` mode splits and translates its lines."""
+    path = tmp_path / "mixed.txt"
+    path.write_bytes(b"first\nsecond\rthird\r\nfourth\nfifth\r")
+    _helper_install_override(monkeypatch)
+
+    with open(path, encoding="utf-8", newline=newline) as file:
+        file.readline()
+        loaded = pickle.loads(reduction.ForkingPickler.dumps(file))
+        sender_next = [file.readline(), file.readline()]
+
+    assert [loaded.readline(), loaded.readline()] == sender_next, "the copy should read as the file"
+
+
+# The text of the row 25 test's file, whose lines end in `\n`, `\r` and `\r\n`.
+_MIXED_LINES = b"first\nsecond\rthird\r\nfourth\nfifth\r"
+
+
+@pytest.mark.parametrize(
+    ("data", "newline", "read"),
+    [
+        pytest.param(_MIXED_LINES, "\r", 6, id="mixed-cr-read-into-a-line"),
+        pytest.param(_MIXED_LINES, "\r\n", 6, id="mixed-crlf-read-into-a-line"),
+        pytest.param(b"a\r\nb\r\nc\r\n", "\r\n", 2, id="crlf-read-into-a-line-ending"),
+        pytest.param(b"", None, 0, id="empty"),
+    ],
+)
+def test_a_stage_pool_sends_a_text_file_whose_copy_reads_each_line_on_as_the_file_does(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    data: bytes,
+    newline: str | None,
+    read: int,
+) -> None:
+    """Each ``readline()`` of the copy of a text file open for reading returns what the same
+    ``readline()`` of the file returns, from where the sender had read to until the end: also
+    where the sender read into a line, over text that mixes ``\\n``, ``\\r`` and ``\\r\\n``, under
+    ``newline="\\r"`` or ``"\\r\\n"``, where ``\\n`` alone ends no line; where it read into the
+    middle of a ``\\r\\n`` under ``newline="\\r\\n"``, from where a mode that splits the whole text
+    as the file does (``"\\n"``) splits the rest otherwise; and for an empty file."""
+    path = tmp_path / "data.txt"
+    path.write_bytes(data)
+    _helper_install_override(monkeypatch)
+
+    with open(path, encoding="utf-8", newline=newline) as file:
+        file.read(read)
+        loaded = pickle.loads(reduction.ForkingPickler.dumps(file))
+        sender_rest = list(iter(file.readline, ""))
+
+    assert list(iter(loaded.readline, "")) == sender_rest, "the copy should read on as the file"
+
+
+@pytest.mark.parametrize(
+    "newline",
+    [
+        pytest.param(None, id="universal"),
+        pytest.param("", id="untranslated"),
+        pytest.param("\n", id="lf"),
+        pytest.param("\r", id="cr"),
+        pytest.param("\r\n", id="crlf"),
+    ],
+)
+def test_a_stage_pool_sends_a_text_file_after_a_bounded_readline_with_its_newline_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, newline: str | None
+) -> None:
+    """Row 34: a bounded read preserves the next two lines over distinguishable newline modes."""
+    path = tmp_path / "mixed.txt"
+    path.write_bytes(b"a\r\nb\rc\nd\r\ne\n")
+    _helper_install_override(monkeypatch)
+
+    with open(path, encoding="utf-8", newline=newline) as sender:
+        sender.readline(2)
+        loaded = pickle.loads(reduction.ForkingPickler.dumps(sender))
+        sender_next = [sender.readline(), sender.readline()]
+
+    assert [loaded.readline(), loaded.readline()] == sender_next, "the copy should read as the file"
+
+
+def test_a_stage_pool_leaves_a_text_file_where_it_was_when_its_rest_does_not_decode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A text file whose bytes past where the sender had read to do not decode cannot be copied:
+    sending it fails with a ``PicklingError`` caused by the ``UnicodeDecodeError``, and the
+    sender's file stays where it was. The file reads in chunks of 8192 bytes, so the sender's
+    first line decodes alone."""
+    path = tmp_path / "data.txt"
+    path.write_bytes(b"first\n" + b"x" * 65536 + b"\xff\n")
+    _helper_install_override(monkeypatch)
+
+    with open(path, encoding="utf-8") as file:
+        file.readline()
+        cookie = file.tell()
+        with pytest.raises(pickle.PicklingError) as raised:
+            reduction.ForkingPickler.dumps(file)
+        sender_at = file.tell()
+
+    assert isinstance(raised.value.__cause__, UnicodeDecodeError), (
+        "the decode error should cause it"
+    )
+    assert sender_at == cookie, "the sender's file should stay where it was"
+
+
+def test_a_stage_pool_refuses_a_text_file_it_cannot_read_as_cloudpickle_does(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A text file open for reading over a descriptor that cannot be read (one opened write-only)
+    is refused as cloudpickle refuses a file that cannot be read, with a ``PicklingError`` that
+    names the file, inside the override's ``PicklingError``, and the sender's file stays where it
+    was."""
+    path = tmp_path / "data.txt"
+    path.write_text("first\nsecond\n", encoding="utf-8")
+    _helper_install_override(monkeypatch)
+    descriptor = os.open(path, os.O_WRONLY)
+
+    with open(descriptor, encoding="utf-8") as file:
+        cookie = file.tell()
+        with pytest.raises(pickle.PicklingError, match="cannot be read") as raised:
+            reduction.ForkingPickler.dumps(file)
+        sender_at = file.tell()
+
+    assert isinstance(raised.value.__cause__, pickle.PicklingError), "the refusal should cause it"
+    assert f"file {descriptor} " in str(raised.value), "the refusal should name the file"
+    assert sender_at == cookie, "the sender's file should stay where it was"
+
+
+def _helper_standard_input(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """This test module's file, opened for reading as ``sys.stdin`` until ``stack`` closes it."""
+    file = _open_this_file(stack)
+    stack.enter_context(pytest.MonkeyPatch.context()).setattr(sys, "stdin", file)
+    return file
+
+
+def _helper_closed_file(_: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """This test module's file, opened for reading and closed."""
+    with open(__file__, encoding="utf-8") as file:
+        return file
+
+
+def _helper_write_only(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """The null device, open for writing only until ``stack`` closes it."""
+    return stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+
+
+def _helper_pipe(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """The reading end of a new pipe, open until ``stack`` closes it."""
+    reader, writer = os.pipe()
+    stack.callback(os.close, writer)
+    return stack.enter_context(open(reader, encoding="utf-8"))
+
+
+def _helper_iterated_file(stack: contextlib.ExitStack[bool | None]) -> io.TextIOWrapper:
+    """This test module's file, opened for reading until ``stack`` closes it, with ``next()``
+    partway through it, which disables its ``tell()``."""
+    file = _open_this_file(stack)
+    next(file)
+    return file
+
+
+# One text file for each case but a tty's in which `_reduce_text_file` hands a file to
+# cloudpickle's refusal (`_file_reduce`): its name, a function that makes it (a file it opens and
+# leaves open closes with the test's `ExitStack`), and a part of cloudpickle's message. On Linux,
+# where a tty is not seekable, a tty meets the same refusal without the `isatty()` check, so its
+# row would test cloudpickle alone; `test_a_stage_pool_refuses_a_tty_without_seeking_it` tests
+# that check.
+_FILES_CLOUDPICKLE_REFUSES: list[
+    tuple[str, Callable[[contextlib.ExitStack[bool | None]], io.TextIOWrapper], str]
+] = [
+    (
+        "in-memory",
+        lambda _: io.TextIOWrapper(io.BytesIO(), encoding="utf-8"),
+        "do not map to an actual file",
+    ),
+    ("standard-input", _helper_standard_input, "standard input"),
+    ("closed", _helper_closed_file, "closed files"),
+    ("write-only", _helper_write_only, "not opened for reading"),
+    ("pipe", _helper_pipe, "cannot be read"),
+    ("iterated", _helper_iterated_file, "cannot be read"),
+]
+
+
+@pytest.mark.parametrize(
+    ("make", "refusal"),
+    [pytest.param(make, refusal, id=name) for name, make, refusal in _FILES_CLOUDPICKLE_REFUSES],
+)
+def test_a_stage_pool_leaves_each_text_file_cloudpickle_refuses_to_it(
+    monkeypatch: pytest.MonkeyPatch,
+    make: Callable[[contextlib.ExitStack[bool | None]], io.TextIOWrapper],
+    refusal: str,
+) -> None:
+    """Each text file cloudpickle refuses meets its refusal, which comes inside the override's
+    ``PicklingError``, not as an error of Pivot's own reads, nor as an ``AttributeError`` where the
+    file has no ``mode`` (over an in-memory buffer)."""
+    _helper_install_override(monkeypatch)
+
+    with contextlib.ExitStack() as stack:
+        file = make(stack)
+        with pytest.raises(pickle.PicklingError, match=refusal) as raised:
+            reduction.ForkingPickler.dumps(file)
+
+    assert isinstance(raised.value.__cause__, pickle.PicklingError), "cloudpickle's should cause it"
+
+
+def test_a_stage_pool_refuses_a_tty_without_seeking_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A tty meets cloudpickle's refusal without Pivot seeking it, which, where the system can
+    seek a tty, would drop the input the file has buffered and move its descriptor's offset. A
+    tty on Linux cannot be sought, so a file whose ``isatty()`` says it is a tty stands in for
+    one: it reads in chunks of 8192 bytes, so after its first line its descriptor is at 8192, and
+    it stays there."""
+    path = tmp_path / "data.txt"
+    path.write_text("first\n" + "x" * 18432 + "\n", encoding="utf-8")
+    _helper_install_override(monkeypatch)
+
+    with open(path, encoding="utf-8") as file:
+        file.readline()
+        monkeypatch.setattr(file, "isatty", lambda: True)
+        offset = os.lseek(file.fileno(), 0, os.SEEK_CUR)
+        with pytest.raises(pickle.PicklingError, match="map to tty objects") as raised:
+            reduction.ForkingPickler.dumps(file)
+        sender_offset = os.lseek(file.fileno(), 0, os.SEEK_CUR)
+
+    assert isinstance(raised.value.__cause__, pickle.PicklingError), "cloudpickle's should cause it"
+    assert sender_offset == offset, "the descriptor should stay where the sender's reads left it"
 
 
 def test_the_pickler_leaves_a_subclass_the_pickle_never_reaches_alone(
@@ -1037,3 +3200,1679 @@ def test_a_cloudpickle_without_the_class_tracker_is_refused_with_the_supported_r
     assert done.returncode != 0, "the import should fail without the tracker"
     assert "cloudpickle" in err, err
     assert "<3.2" in err, err
+
+
+# The job-end wait (`worker._wait_for_stage_pools`): the private records it reads, where a job
+# runs it, and what it does to process pools and child processes. Each
+# `test_job_end_wait_process_*` test starts real pools or processes, runs the wait in a thread it
+# joins within `_BOUND_S` (`_helper_bounded_wait`), and stops what it started when it ends
+# (`leftover_children_stopped`); the other tests start no process.
+
+# How long a task or a child that a job leaves running works: long enough to be still running
+# when the job-end wait starts.
+_TASK_S = 1.0
+# How long a test waits for anything, past which a wait that does not end fails the test.
+_BOUND_S = 60.0
+# How long a test gives a wait that should still be waiting to end, and how long a stand-in
+# owner takes to add a worker it started to its records.
+_SETTLE_S = 0.2
+_SPAWN = multiprocessing.get_context("spawn")
+# The ``LokyProcess`` class of each copy of loky: both register the ``loky`` start method, and the
+# workers of an executor on it carry the class of the copy that registered it last.
+_LOKY_PROCESSES = (loky_process.LokyProcess, joblib_loky.backend.process.LokyProcess)
+
+
+class _HelperSubPool(multiprocessing.pool.Pool):
+    """A subclass of ``Pool`` that inherits ``_terminate_pool``, as ``joblib.pool.MemmappingPool``
+    does: its finalizer calls that classmethod bound to this class."""
+
+
+def _helper_source_tree(function: Callable[..., object]) -> ast.Module:
+    return ast.parse(textwrap.dedent(inspect.getsource(function)))
+
+
+def _helper_self_attributes(function: Callable[..., object]) -> set[str]:
+    """The attributes that ``function``'s source sets on ``self``."""
+    return {
+        node.attr
+        for node in ast.walk(_helper_source_tree(function))
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.ctx, ast.Store)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    }
+
+
+def _helper_assignments(function: Callable[..., object]) -> set[str]:
+    """The assignments in ``function``'s source, as ``ast.unparse`` writes them."""
+    return {
+        ast.unparse(node)
+        for node in ast.walk(_helper_source_tree(function))
+        if isinstance(node, ast.Assign)
+    }
+
+
+def _helper_calls(function: Callable[..., object]) -> set[str]:
+    """The calls in ``function``'s source, as ``ast.unparse`` writes them."""
+    return {
+        ast.unparse(node)
+        for node in ast.walk(_helper_source_tree(function))
+        if isinstance(node, ast.Call)
+    }
+
+
+def _helper_finalize_call(function: Callable[..., object]) -> ast.Call:
+    """The one ``util.Finalize(...)`` call in ``function``'s source."""
+    (call,) = [
+        node
+        for node in ast.walk(_helper_source_tree(function))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "util.Finalize"
+    ]
+    return call
+
+
+def test_job_end_wait_private_records_match_cpython_and_loky() -> None:
+    """Rule item 5: the job-end wait (``worker._wait_for_stage_pools``) reads private records of
+    CPython, which ``requires-python`` pins to 3.13, and of loky, which
+    ``packages/pivot/pyproject.toml`` caps below 3.8. Each has the form the wait reads in this
+    CPython and in the loky that ``uv.lock`` pins, and a release that changes one fails here, as
+    the tests of cloudpickle's private methods fail for cloudpickle."""
+    executors = (
+        (
+            concurrent.futures.process,
+            {"_closed", "_lock", "_reader"},
+            "_threads_wakeups[self._executor_manager_thread] = self._executor_manager_thread_wakeup",
+        ),
+        (
+            loky.process_executor,
+            {"_closed", "_reader"},
+            "_threads_wakeups[self._executor_manager_thread] = "
+            + "(self._shutdown_lock, self._executor_manager_thread_wakeup)",
+        ),
+    )
+    worker_locks = dict(worker._EXECUTOR_MODULES)
+    assert worker_locks.keys() == {module for module, _, _ in executors}, "the executor modules"
+    for module, wakeup_attributes, wakeup_entry in executors:
+        name = module.__name__
+        records = vars(module)
+        manager_thread = records["_ExecutorManagerThread"]
+        assert isinstance(records["_threads_wakeups"], weakref.WeakKeyDictionary), name
+        assert issubclass(manager_thread, threading.Thread), f"{name}: is_alive() and join()"
+        assert callable(vars(manager_thread)["is_shutting_down"]), name
+        assert {
+            "executor_reference",
+            "pending_work_items",
+            "processes",
+            worker_locks[module],
+        } <= _helper_self_attributes(manager_thread.__init__), f"{name}: the manager's attributes"
+        assert "self.thread_wakeup = executor._executor_manager_thread_wakeup" in (
+            _helper_assignments(manager_thread.__init__)
+        ), f"{name}: the manager clears the wakeup that _threads_wakeups holds"
+        assert "self.thread_wakeup.clear()" in _helper_calls(
+            vars(manager_thread)["wait_result_broken_or_wakeup"]
+        ), f"{name}: the manager clears its wakeup as each wait for a result or a wakeup ends"
+        assert callable(records["_ThreadWakeup"].wakeup), name
+        assert wakeup_attributes <= _helper_self_attributes(records["_ThreadWakeup"].__init__), (
+            f"{name}: the wakeup's pipe, its closed flag and the lock its closing takes"
+        )
+        assert "future" in _helper_self_attributes(records["_WorkItem"].__init__), name
+        executor = records["ProcessPoolExecutor"]
+        assert "_queue_count" in _helper_self_attributes(executor.__init__), name
+        assert "_queue_count" in _helper_self_attributes(executor.submit), (
+            f"{name}: submit() counts each task it takes"
+        )
+        assert wakeup_entry in _helper_assignments(executor._start_executor_manager_thread), (
+            f"{name}: what _threads_wakeups holds for each manager thread"
+        )
+
+    assert isinstance(vars(multiprocessing.util)["_finalizer_registry"], dict)
+    assert {"_callback", "_weakref", "_args"} <= _helper_self_attributes(
+        multiprocessing.util.Finalize.__init__
+    ), "a finalizer's callback, object and arguments"
+
+    pools = multiprocessing.pool
+    assert len({pools.RUN, pools.CLOSE, pools.TERMINATE}) == 3, "a pool's three states"
+    terminate_pool = vars(pools.Pool)["_terminate_pool"]
+    assert isinstance(terminate_pool, classmethod), "a pool's finalizer calls a classmethod"
+    for pool_class in (pools.Pool, _HelperSubPool, pools.ThreadPool):
+        bound = terminate_pool.__get__(None, pool_class)
+        assert isinstance(bound, types.MethodType), "a bound pool finalizer"
+        assert bound.__self__ is pool_class, "an inherited _terminate_pool binds to the subclass"
+    pool_finalize = _helper_finalize_call(pools.Pool.__init__)
+    assert [ast.unparse(argument) for argument in pool_finalize.args[:2]] == [
+        "self",
+        "self._terminate_pool",
+    ], "a pool's finalizer"
+    assert {
+        "_state",
+        "_cache",
+        "_pool",
+        "_processes",
+        "_result_handler",
+        "_worker_handler",
+    } <= _helper_self_attributes(pools.Pool.__init__), (
+        "a pool's state, pending tasks, workers, worker count, result handler and worker handler"
+    )
+    assert callable(vars(pools.ApplyResult)["wait"]), "an apply_async task's wait()"
+    assert callable(vars(pools.ApplyResult)["ready"]), "an apply_async task's ready()"
+    imap_init = vars(pools.IMapIterator)["__init__"]
+    assert {"_cond", "_job"} <= _helper_self_attributes(imap_init), "an imap's"
+    assert "self._cache[self._job] = self" in _helper_assignments(imap_init), (
+        "an imap stays in the pool's _cache by its job until it is done"
+    )
+
+    managers = multiprocessing.managers.BaseManager
+    assert isinstance(vars(managers)["_finalize_manager"], staticmethod), "a manager's finalizer"
+    manager_finalize = _helper_finalize_call(managers.start)
+    assert [ast.unparse(argument) for argument in manager_finalize.args[:2]] == [
+        "self",
+        "type(self)._finalize_manager",
+    ], "a manager's finalizer"
+    (arguments,) = [keyword.value for keyword in manager_finalize.keywords if keyword.arg == "args"]
+    assert isinstance(arguments, ast.Tuple), "a manager's finalizer arguments"
+    assert ast.unparse(arguments.elts[0]) == "self._process", "the server process comes first"
+
+    assert multiprocessing.active_children is multiprocessing.process.active_children
+
+
+def _helper_note(events: list[str], name: str) -> None:
+    """Note ``name`` in ``events``, with whether a stage counts as running then
+    (``worker._stop.stage_running``)."""
+    events.append(f"{name} running={worker._stop.stage_running}")
+
+
+def _helper_noted[**P, R](
+    events: list[str], name: str, function: Callable[P, R], *args: P.args, **kwargs: P.kwargs
+) -> R:
+    """Note ``name`` in ``events``, then call ``function``."""
+    events.append(name)
+    return function(*args, **kwargs)
+
+
+def _helper_fail(events: list[str]) -> None:
+    """A stage that raises an ordinary error."""
+    _helper_note(events, "stage")
+    raise ValueError("the stage failed")
+
+
+def _helper_interrupt(events: list[str], name: str) -> None:
+    """Note ``name``, then take Ctrl-C as the worker's SIGINT handler takes it
+    (``worker._interrupt_stage``), which raises ``WorkerTerminated`` only while a stage runs."""
+    _helper_note(events, name)
+    worker._interrupt_stage(signal.SIGINT, None)
+
+
+def _helper_sigterm(events: list[str], name: str) -> None:
+    _helper_note(events, name)
+    worker._stop_worker(signal.SIGTERM, None)
+
+
+def _helper_unwind_after_ctrl_c(events: list[str]) -> None:
+    """A stage that Ctrl-C interrupts and that unwinds."""
+    _helper_interrupt(events, "stage")
+
+
+def _helper_carry_on_after_ctrl_c(events: list[str]) -> None:
+    """A stage that Ctrl-C interrupts and that catches the ``WorkerTerminated`` and returns."""
+    with contextlib.suppress(worker.WorkerTerminated):
+        _helper_interrupt(events, "stage")
+
+
+def _helper_watch_job_end(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    wait: Callable[[], None],
+) -> None:
+    """Set up a worker's running stage that no stop has reached (``worker._begin_stage``), whose
+    job-end wait is ``wait``, and note in ``events`` where Pivot reads and writes its outputs."""
+    monkeypatch.setattr(worker, "_stop", worker._StopState(stage_running=True))
+    mocker.patch.object(worker, "_wait_for_stage_pools", autospec=True, side_effect=wait)
+    mocker.patch.object(
+        worker,
+        "_resolve_output_values",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_noted, events, "read outputs", worker._resolve_output_values
+        ),
+    )
+    mocker.patch.object(
+        worker,
+        "_write_outputs_with_store",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_noted, events, "write outputs", worker._write_outputs_with_store
+        ),
+    )
+
+
+def _helper_run_stage(
+    stage: Callable[[], object],
+    tmp_path: pathlib.Path,
+) -> worker.WrittenOutputs:
+    """Run ``stage``, a stage function with no params, dependencies or outputs, which reads no
+    store, as a worker runs a stage function (``worker._run_stage_function_with_store``)."""
+    return worker._run_stage_function_with_store(
+        stage,
+        "job_end",
+        cast("multiprocessing.Queue[pivot_types.OutputMessage]", cast("object", queue.Queue())),
+        worker._OutputRingBuffer(),
+        None,
+        {},
+        [],
+        cast("Any", None),
+        None,
+        {},
+        {},
+        None,
+        tmp_path,
+        tmp_path,
+        tmp_path,
+    )
+
+
+def test_job_end_wait_runs_after_the_stage_returns_before_its_outputs_are_read(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Rule item 5: right after the stage function returns, and before Pivot reads or writes the
+    stage's outputs, the job waits for its pools, while the stage still counts as running, so
+    Ctrl-C and ``WorkerTerminated`` stop the wait as they stop the stage."""
+    events = list[str]()
+    _helper_watch_job_end(
+        mocker, monkeypatch, events, functools.partial(_helper_note, events, "wait")
+    )
+
+    _helper_run_stage(functools.partial(_helper_note, events, "stage"), tmp_path)
+
+    assert events == [
+        "stage running=True",
+        "wait running=True",
+        "read outputs",
+        "write outputs",
+    ], events
+
+
+def test_job_end_wait_runs_when_the_stage_raises_and_the_stage_still_fails(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """A stage function that raises an ordinary error sets no stop, so the job still waits for its
+    pools, while the stage counts as running, and the stage then fails with its own error, its
+    outputs neither read nor written."""
+    events = list[str]()
+    _helper_watch_job_end(
+        mocker, monkeypatch, events, functools.partial(_helper_note, events, "wait")
+    )
+
+    with pytest.raises(ValueError, match="the stage failed"):
+        _helper_run_stage(functools.partial(_helper_fail, events), tmp_path)
+
+    assert events == ["stage running=True", "wait running=True"], events
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        pytest.param(_helper_unwind_after_ctrl_c, id="stage-unwinds"),
+        pytest.param(_helper_carry_on_after_ctrl_c, id="stage-carries-on"),
+    ],
+)
+def test_job_end_wait_is_skipped_for_a_stage_a_stop_reached(
+    stage: Callable[[list[str]], None],
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """A stage that a stop has reached (``worker._stop.stop_requested``), here Ctrl-C, unwinds at
+    once: the job does not wait for its pools, and the stage fails with ``WorkerTerminated``, its
+    outputs neither read nor written, whether it unwound or caught the interruption and
+    returned."""
+    events = list[str]()
+    _helper_watch_job_end(
+        mocker, monkeypatch, events, functools.partial(_helper_note, events, "wait")
+    )
+
+    with pytest.raises(worker.WorkerTerminated):
+        _helper_run_stage(functools.partial(stage, events), tmp_path)
+
+    assert events == ["stage running=True"], events
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [
+        pytest.param(_helper_interrupt, id="sigint"),
+        pytest.param(_helper_sigterm, id="sigterm"),
+    ],
+)
+def test_a_signal_during_the_job_end_wait_stops_it_and_fails_the_stage_unwritten(
+    interrupt: Callable[[list[str], str], None],
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Both stop handlers find the stage running during its wait and raise WorkerTerminated
+    before Pivot can read or write its outputs."""
+    events = list[str]()
+    mocker.patch.object(worker, "_start_exit_timer", autospec=True)
+    _helper_watch_job_end(mocker, monkeypatch, events, functools.partial(interrupt, events, "wait"))
+
+    with pytest.raises(worker.WorkerTerminated):
+        _helper_run_stage(functools.partial(_helper_note, events, "stage"), tmp_path)
+
+    assert events == ["stage running=True", "wait running=True"], events
+
+
+def _helper_record_errors(function: Callable[[], object], errors: list[Exception]) -> None:
+    """Call ``function``, adding to ``errors`` what it raises."""
+    try:
+        function()
+    except Exception as error:
+        errors.append(error)
+
+
+def _helper_bounded_wait(function: Callable[[], object]) -> float:
+    """Run a wait or cleanup call on a thread; fail rather than hang after _BOUND_S seconds."""
+    errors = list[Exception]()
+    waiter = threading.Thread(target=_helper_record_errors, args=(function, errors), daemon=True)
+    started = time.monotonic()
+    waiter.start()
+    waiter.join(_BOUND_S)
+    assert not waiter.is_alive(), f"{function!r} did not end within {_BOUND_S} s"
+    assert not errors, f"{function!r} raised {errors!r}"
+    return time.monotonic() - started
+
+
+@final
+class _HelperOpenManagerThread:
+    """Executor-manager records without starting any executor or process: the submission count
+    stays 0, with both locks under which an executor adds a worker to ``processes``
+    (``shutdown_lock`` in CPython, ``processes_management_lock`` in loky)."""
+
+    def __init__(
+        self,
+        pending_work_items: dict[int, object],
+        processes: dict[int, object],
+        *,
+        closing: bool = False,
+    ) -> None:
+        self.pending_work_items = pending_work_items
+        self.processes = processes
+        self.shutdown_lock = threading.Lock()
+        self.processes_management_lock = threading.Lock()
+        self.checks = 0
+        self.joined = False
+        self.closing = closing
+
+    def executor_reference(self) -> types.SimpleNamespace:
+        return types.SimpleNamespace(_queue_count=0)
+
+    def is_alive(self) -> bool:
+        return not self.joined
+
+    def is_shutting_down(self) -> bool:
+        self.checks += 1
+        return self.closing
+
+    def join(self) -> None:
+        self.joined = True
+
+
+@final
+class _HelperWakeup(concurrent.futures.process._ThreadWakeup):
+    """The wakeup of a manager thread that reads each wakeup at once, leaving the pipe empty."""
+
+    @override
+    def wakeup(self) -> None:
+        pass
+
+
+def _helper_job_end_records(
+    monkeypatch: pytest.MonkeyPatch,
+    managers: dict[object, object],
+    children: Callable[[], list[Any]],
+) -> None:
+    """Have the job-end wait find ``managers``, with their wakeups, as the executors' manager
+    threads and ``children()`` as this process's children, in place of this process's own."""
+    monkeypatch.setattr(
+        concurrent.futures.process, "_threads_wakeups", weakref.WeakKeyDictionary(managers)
+    )
+    monkeypatch.setattr(
+        loky.process_executor, "_threads_wakeups", weakref.WeakKeyDictionary[object, object]()
+    )
+    monkeypatch.setattr(multiprocessing, "active_children", children)
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        pytest.param(concurrent.futures.process, id="concurrent-futures"),
+        pytest.param(loky.process_executor, id="loky"),
+    ],
+)
+def test_job_end_wait_joins_a_shutting_down_executor_without_reading_its_futures(
+    module: types.ModuleType, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    manager = _HelperOpenManagerThread({0: object()}, {}, closing=True)
+    _helper_job_end_records(monkeypatch, {}, list)
+    lock = threading.Lock()
+    wakeup = _HelperWakeup()
+    wake = mocker.patch.object(
+        wakeup,
+        "wakeup",
+        autospec=True,
+        side_effect=functools.partial(_helper_assert_wakeup_lock, module, lock),
+    )
+    entry = (lock, wakeup) if module is loky.process_executor else wakeup
+    monkeypatch.setattr(module, "_threads_wakeups", weakref.WeakKeyDictionary({manager: entry}))
+
+    _helper_bounded_wait(worker._wait_for_stage_pools)
+
+    wake.assert_called_once_with()
+    assert manager.joined, "shutdown must join the manager rather than wait for futures"
+
+
+def _helper_assert_wakeup_lock(module: types.ModuleType, lock: threading.Lock) -> None:
+    assert lock.locked() is (module is loky.process_executor), "loky wakes under its shutdown lock"
+
+
+@pytest.mark.parametrize(
+    "future_class",
+    [
+        pytest.param(concurrent.futures.Future, id="concurrent-futures"),
+        pytest.param(vars(loky.process_executor)["Future"], id="loky"),
+    ],
+)
+def test_job_end_wait_counts_a_cancelled_future_of_an_open_executor_as_finished(
+    monkeypatch: pytest.MonkeyPatch,
+    future_class: Callable[[], concurrent.futures.Future[str]],
+) -> None:
+    """The pending work of an open executor holds a future that ``cancel()`` left in
+    ``CANCELLED``, for which ``concurrent.futures.wait()`` never returns: the job-end wait waits
+    for the other pending future, counts the cancelled one as finished without spinning on it, and
+    leaves the executor open."""
+    cancelled = future_class()
+    assert cancelled.cancel(), "a pending future can be cancelled"
+    running = future_class()
+    assert running.set_running_or_notify_cancel(), "a pending future can start running"
+    manager = _HelperOpenManagerThread(
+        {
+            0: concurrent.futures.process._WorkItem(cancelled, str, (), {}),
+            1: concurrent.futures.process._WorkItem(running, str, (), {}),
+        },
+        {},
+    )
+    _helper_job_end_records(monkeypatch, {manager: _HelperWakeup()}, list)
+    finisher = threading.Timer(0.2, running.set_result, ("done",))
+    finisher.start()
+    try:
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+    finally:
+        finisher.cancel()
+        finisher.join(_BOUND_S)
+
+    assert running.done(), "the job should end only once the running task is done"
+    assert cancelled.cancelled(), "the cancelled future should stay cancelled"
+    assert manager.checks < 10, f"the wait should not spin: it asked {manager.checks} times"
+    assert not manager.joined, "an open executor's manager thread should not be joined"
+
+
+@final
+class _HelperPoolRecord:
+    """A pool's records without starting any process or pool: ``handler`` stands for both its
+    result handler and its worker handler."""
+
+    def __init__(self, state: str, handler: threading.Thread, *, processes: int = 0) -> None:
+        self._state = state
+        self._result_handler = handler
+        self._worker_handler = handler
+        self._processes = processes
+        self._cache = dict[int, object]()
+        self._pool = list[object]()
+        self.joined = False
+
+    def join(self) -> None:
+        self._result_handler.join(_BOUND_S)
+        assert not self._result_handler.is_alive(), "the fake result handler should have finished"
+        self.joined = True
+
+
+def _helper_complete_pool_results(applied: Any, mapped: Any, finished: threading.Event) -> None:
+    applied._set(0, (True, "applied"))
+    mapped._set_length(1)
+    mapped._set(0, (True, "mapped"))
+    finished.set()
+
+
+def test_job_end_wait_drains_pool_records_without_starting_a_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real ApplyResult and IMapIterator records finish on a thread; fake open and closed pools
+    prove the drain leaves the open one running and joins the closed one without looping."""
+    _helper_job_end_records(monkeypatch, {}, list)
+    finished = threading.Event()
+    handler = threading.Thread(target=finished.wait, args=(_BOUND_S,))
+    open_pool = _HelperPoolRecord(multiprocessing.pool.RUN, handler)
+    closed_pool = _HelperPoolRecord(multiprocessing.pool.CLOSE, handler)
+    applied: multiprocessing.pool.ApplyResult[str] = multiprocessing.pool.ApplyResult(
+        cast("Any", open_pool), None, None
+    )
+    mapped: multiprocessing.pool.IMapIterator[str] = multiprocessing.pool.IMapIterator(
+        cast("Any", open_pool)
+    )
+    callback = vars(multiprocessing.pool.Pool)["_terminate_pool"].__get__(None, _HelperSubPool)
+    finalizers = [
+        multiprocessing.util.Finalize(pool, callback) for pool in (open_pool, closed_pool)
+    ]
+    finisher = threading.Timer(0.1, _helper_complete_pool_results, (applied, mapped, finished))
+    handler.start()
+    finisher.start()
+    try:
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert applied.ready(), "the apply_async record should be ready"
+        assert applied.get(timeout=0) == "applied"
+        assert mapped.next(timeout=0) == "mapped", "imap has no wait()"
+        assert open_pool._state == multiprocessing.pool.RUN, "an open pool stays open"
+        assert not open_pool.joined, "an open pool must never be joined"
+        assert closed_pool.joined, "a closed pool should be joined"
+    finally:
+        for finalizer in finalizers:
+            finalizer.cancel()
+        finisher.cancel()
+        finisher.join(_BOUND_S)
+        finished.set()
+        handler.join(_BOUND_S)
+
+
+@final
+class _HelperChild:
+    """A stand-in child that notes the job-end wait's calls, with an exit code and sentinel pipe."""
+
+    def __init__(self, *, daemon: bool, exited: bool = True) -> None:
+        self.daemon = daemon
+        self.exitcode: int | None = 0 if exited else None
+        self.calls = list[str]()
+        self._exited, self._writer = multiprocessing.Pipe(duplex=False)
+        if exited:
+            self._writer.close()
+
+    @property
+    def sentinel(self) -> int:
+        return self._exited.fileno()
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+
+    def join(self) -> None:
+        self.calls.append("join")
+
+    def close(self) -> None:
+        self._writer.close()
+        self._exited.close()
+
+
+@final
+class _HelperChildren:
+    """``active_children()`` over ``children``: each but a ``_HelperChild`` that was joined."""
+
+    def __init__(self, children: list[object]) -> None:
+        self.children = children
+
+    def __call__(self) -> list[object]:
+        return [
+            child
+            for child in self.children
+            if not (isinstance(child, _HelperChild) and "join" in child.calls)
+        ]
+
+
+def _helper_never_called() -> NoReturn:
+    raise AssertionError("the job-end wait runs no finalizer")
+
+
+def test_job_end_wait_joins_each_child_that_no_open_executor_or_manager_owns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The child sweep terminates and joins a daemon child that nothing owns and joins a non-daemon
+    one. It leaves alone a worker of an open executor, read from its manager thread's
+    ``processes``, the server process of a live manager, the first argument of its finalizer, and
+    every ``LokyProcess``, told by its class, whether loky's or that of joblib's own copy of loky
+    (each never started here, so it raises if it is terminated or joined)."""
+    daemon_child = _HelperChild(daemon=True)
+    plain_child = _HelperChild(daemon=False)
+    executor_worker = _HelperChild(daemon=False)
+    manager_server = _HelperChild(daemon=False)
+    loky_child = loky_process.LokyProcess(target=int)
+    joblib_worker = joblib_loky.backend.process.LokyProcess(target=int)
+    executor_manager = _HelperOpenManagerThread({}, {1: executor_worker})
+    _helper_job_end_records(
+        monkeypatch,
+        {executor_manager: _HelperWakeup()},
+        _HelperChildren(
+            [daemon_child, plain_child, executor_worker, manager_server, loky_child, joblib_worker]
+        ),
+    )
+    manager = multiprocessing.managers.BaseManager()
+    finalizer = multiprocessing.util.Finalize(manager, _helper_never_called, args=(manager_server,))
+    try:
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+    finally:
+        finalizer.cancel()
+
+    assert daemon_child.calls == ["terminate", "join"], "a daemon child is terminated, then joined"
+    assert plain_child.calls == ["join"], "a non-daemon child is joined"
+    assert executor_worker.calls == [], "an open executor's worker is left alone"
+    assert manager_server.calls == [], "a live manager's server process is left alone"
+
+
+@final
+class _HelperExecutor:
+    """What a ``concurrent.futures`` executor holds for its manager thread, with the bookkeeping of
+    its ``submit()`` but no worker process: the test sends each task's result itself."""
+
+    def __init__(self) -> None:
+        self._shutdown_thread = False
+        self._queue_count = 0
+        # `_WorkItem` is generic only in typeshed.
+        self._pending_work_items: dict[int, concurrent.futures.process._WorkItem[Any]] = {}
+        self._executor_manager_thread_wakeup = concurrent.futures.process._ThreadWakeup()
+
+    def submit(self, fn: Callable[[], object]) -> concurrent.futures.Future[Any]:
+        """Add a task already running on a worker, as ``ProcessPoolExecutor.submit()`` adds one."""
+        future = concurrent.futures.Future[Any]()
+        assert future.set_running_or_notify_cancel(), "a new future can start running"
+        self._pending_work_items[self._queue_count] = concurrent.futures.process._WorkItem(
+            future, fn, (), {}
+        )
+        self._queue_count += 1
+        self._executor_manager_thread_wakeup.wakeup()
+        return future
+
+
+@final
+class _HelperManagerLoop(concurrent.futures.process._ExecutorManagerThread):
+    """A ``concurrent.futures`` manager thread with no worker process. Its loop is the manager's
+    own ``wait_result_broken_or_wakeup()``, which clears the wakeup pipe, then its own
+    ``process_result_item()``, over the results the test sends on ``results`` as a worker sends
+    them. It ends once its executor shuts down."""
+
+    def __init__(
+        self,
+        executor: _HelperExecutor,
+        results: multiprocessing.connection._ConnectionBase[Any, Any],
+    ) -> None:
+        threading.Thread.__init__(self, daemon=True)
+        self.thread_wakeup = executor._executor_manager_thread_wakeup
+        self.shutdown_lock = threading.Lock()
+        self.executor_reference = weakref.ref(executor)
+        self.processes = {}
+        self.pending_work_items = executor._pending_work_items
+        self.result_queue = cast("Any", types.SimpleNamespace(_reader=results))
+
+    @override
+    def run(self) -> None:
+        while not self.is_shutting_down():
+            result_item, is_broken, cause = self.wait_result_broken_or_wakeup()
+            assert not is_broken, cause
+            if result_item is not None:
+                self.process_result_item(result_item)
+
+
+def _helper_submit_when_released(
+    executor: _HelperExecutor,
+    running: threading.Event,
+    release: threading.Event,
+    submitted: queue.SimpleQueue[concurrent.futures.Future[Any]],
+    _future: object,
+) -> None:
+    """A done callback that holds the manager thread until ``release``, then submits a task."""
+    running.set()
+    assert release.wait(_BOUND_S), "the test should release the callback"
+    submitted.put(executor.submit(str))
+
+
+def test_job_end_wait_waits_for_a_done_callback_the_manager_thread_still_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPython's manager thread takes a future out of ``pending_work_items`` and sets its result
+    before it runs the future's done callbacks, so a stage can see ``result()`` return while a
+    callback still runs on that thread. The job-end wait syncs with the manager's loop through its
+    wakeup pipe: it ends only after the callback, and after the task the callback submits."""
+    executor = _HelperExecutor()
+    wakeup = executor._executor_manager_thread_wakeup
+    results, worker_end = multiprocessing.connection.Pipe(duplex=False)
+    manager = _HelperManagerLoop(executor, results)
+    _helper_job_end_records(monkeypatch, {manager: wakeup}, list)
+    callback_running = threading.Event()
+    release_callback = threading.Event()
+    follow_callback_running = threading.Event()
+    release_follow_callback = threading.Event()
+    follow_ups = queue.SimpleQueue[concurrent.futures.Future[Any]]()
+    first = executor.submit(str)
+    first.add_done_callback(
+        functools.partial(
+            _helper_submit_when_released, executor, callback_running, release_callback, follow_ups
+        )
+    )
+    errors = list[Exception]()
+    waiter = threading.Thread(
+        target=_helper_record_errors, args=(worker._wait_for_stage_pools, errors), daemon=True
+    )
+    manager.start()
+    try:
+        worker_end.send(concurrent.futures.process._ResultItem(0, result="first"))
+        assert first.result(timeout=_BOUND_S) == "first"
+        assert callback_running.wait(_BOUND_S), "the manager thread should run the callback"
+
+        waiter.start()
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the job must not end while a done callback still runs"
+
+        release_callback.set()
+        follow_up = follow_ups.get(timeout=_BOUND_S)
+        follow_up.add_done_callback(
+            functools.partial(
+                _helper_submit_when_released,
+                executor,
+                follow_callback_running,
+                release_follow_callback,
+                follow_ups,
+            )
+        )
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the job must not end before the task the callback submitted"
+
+        worker_end.send(concurrent.futures.process._ResultItem(1, result="follow-up"))
+        assert follow_callback_running.wait(_BOUND_S), "the follow-up callback should run"
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the follow-up future's callbacks must finish too"
+
+        release_follow_callback.set()
+        last = follow_ups.get(timeout=_BOUND_S)
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "work submitted by the follow-up callback must finish too"
+        worker_end.send(concurrent.futures.process._ResultItem(2, result="last"))
+        waiter.join(_BOUND_S)
+        assert not waiter.is_alive(), f"the wait did not end within {_BOUND_S} s"
+        assert not errors, f"the wait raised {errors!r}"
+        assert follow_up.result(timeout=0) == "follow-up"
+        assert last.result(timeout=0) == "last"
+        assert manager.is_alive(), "an open executor's manager thread should not be joined"
+    finally:
+        release_callback.set()
+        release_follow_callback.set()
+        executor._shutdown_thread = True
+        wakeup.wakeup()
+        manager.join(_BOUND_S)
+        if waiter.is_alive():
+            waiter.join(_BOUND_S)
+        results.close()
+        worker_end.close()
+        wakeup.close()
+
+
+def test_job_end_wait_drains_work_a_done_callback_submits_to_another_or_new_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A's callback submits to B after B was drained, then creates C with pending work.
+    Real manager loops over pipes, without processes, keep the wait open until both finish."""
+    _helper_job_end_records(monkeypatch, {}, list)
+    executors = list[_HelperExecutor]()
+    managers = list[_HelperManagerLoop]()
+    connections: list[multiprocessing.connection._ConnectionBase[Any, Any]] = []
+
+    def start_executor() -> tuple[
+        _HelperExecutor, multiprocessing.connection._ConnectionBase[Any, Any]
+    ]:
+        executor = _HelperExecutor()
+        results, worker_end = multiprocessing.connection.Pipe(duplex=False)
+        manager = _HelperManagerLoop(executor, results)
+        executors.append(executor)
+        managers.append(manager)
+        connections.extend((results, worker_end))
+        vars(concurrent.futures.process)["_threads_wakeups"][manager] = (
+            executor._executor_manager_thread_wakeup
+        )
+        manager.start()
+        return executor, worker_end
+
+    # Dictionary order makes B drain before the wait reaches A's blocked callback.
+    earlier, earlier_end = start_executor()
+    source, source_end = start_executor()
+    callback_running = threading.Event()
+    release_callback = threading.Event()
+    callback_finished = threading.Event()
+    follow_ups: queue.SimpleQueue[
+        tuple[
+            concurrent.futures.Future[Any],
+            concurrent.futures.Future[Any],
+            multiprocessing.connection._ConnectionBase[Any, Any],
+        ]
+    ] = queue.SimpleQueue()
+
+    def submit_elsewhere(_future: object) -> None:
+        callback_running.set()
+        try:
+            assert release_callback.wait(_BOUND_S), "the test should release A's callback"
+            earlier_future = earlier.submit(str)
+            created, created_end = start_executor()
+            follow_ups.put((earlier_future, created.submit(str), created_end))
+        finally:
+            callback_finished.set()
+
+    first = source.submit(str)
+    first.add_done_callback(submit_elsewhere)
+    errors = list[Exception]()
+    waiter = threading.Thread(
+        target=_helper_record_errors, args=(worker._wait_for_stage_pools, errors), daemon=True
+    )
+    try:
+        source_end.send(concurrent.futures.process._ResultItem(0, result="source"))
+        assert first.result(timeout=_BOUND_S) == "source"
+        assert callback_running.wait(_BOUND_S), "A's manager should be running its callback"
+
+        waiter.start()
+        assert source._executor_manager_thread_wakeup._reader.poll(_BOUND_S), (
+            "the wait should have drained B and reached its sync with A's blocked callback"
+        )
+        release_callback.set()
+        earlier_future, created_future, created_end = follow_ups.get(timeout=_BOUND_S)
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the job must wait for the callback's work in B and C"
+
+        earlier_end.send(concurrent.futures.process._ResultItem(0, result="earlier"))
+        assert earlier_future.result(timeout=_BOUND_S) == "earlier"
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the job must also wait for the newly created executor C"
+
+        created_end.send(concurrent.futures.process._ResultItem(0, result="created"))
+        waiter.join(_BOUND_S)
+        assert not waiter.is_alive(), f"the wait did not end within {_BOUND_S} s"
+        assert not errors, errors
+        assert created_future.result(timeout=0) == "created"
+        assert all(manager.is_alive() for manager in managers), "all three executors stay open"
+    finally:
+        release_callback.set()
+        if callback_running.is_set():
+            assert callback_finished.wait(_BOUND_S), "A's callback should finish before cleanup"
+        for executor in executors:
+            for item in tuple(executor._pending_work_items.values()):
+                if not item.future.done():
+                    item.future.set_result("cleanup")
+            executor._shutdown_thread = True
+            executor._executor_manager_thread_wakeup.wakeup()
+        for manager in managers:
+            manager.join(_BOUND_S)
+            assert not manager.is_alive(), "the fake manager thread should stop"
+        if waiter.is_alive():
+            waiter.join(_BOUND_S)
+        for connection in connections:
+            connection.close()
+        for executor in executors:
+            executor._executor_manager_thread_wakeup.close()
+
+
+@final
+class _HelperReplacement:
+    """``active_children()`` while an executor or a pool replaces a worker: the first call finds
+    ``child`` started, and a thread adds it to its owner's records ``_SETTLE_S`` later
+    (``publish``), holding ``lock`` meanwhile where the owner adds it under one. ``owner`` is kept
+    alive. The child is listed until it is joined."""
+
+    def __init__(
+        self,
+        child: _HelperChild,
+        owner: object,
+        publish: Callable[[], object],
+        lock: threading.Lock | None,
+    ) -> None:
+        self.child = child
+        self.owner = owner
+        self.started = threading.Event()
+        self.publisher = threading.Thread(target=self._publish, args=(publish, lock), daemon=True)
+
+    def _publish(self, publish: Callable[[], object], lock: threading.Lock | None) -> None:
+        with lock or contextlib.nullcontext():
+            self.started.set()
+            time.sleep(_SETTLE_S)
+            publish()
+
+    def __call__(self) -> list[object]:
+        if not self.started.is_set():
+            self.publisher.start()
+            assert self.started.wait(_BOUND_S), "the owner should have started its replacement"
+        return [] if "join" in self.child.calls else [self.child]
+
+
+def _helper_executor_replacing(
+    module: types.ModuleType,
+    lock_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    child: _HelperChild,
+    stack: contextlib.ExitStack[bool | None],
+) -> _HelperReplacement:
+    """An open executor of ``module`` whose manager thread adds ``child`` to its ``processes``
+    under its lock ``lock_name``."""
+    manager = _HelperOpenManagerThread({}, {})
+    wakeup = _HelperWakeup()
+    entry = (threading.Lock(), wakeup) if module is loky.process_executor else wakeup
+    monkeypatch.setattr(module, "_threads_wakeups", weakref.WeakKeyDictionary({manager: entry}))
+    publish = functools.partial(manager.processes.__setitem__, 1, child)
+    return _HelperReplacement(child, manager, publish, getattr(manager, lock_name))
+
+
+def _helper_pool_replacing(
+    monkeypatch: pytest.MonkeyPatch,
+    child: _HelperChild,
+    stack: contextlib.ExitStack[bool | None],
+) -> _HelperReplacement:
+    """An open pool of one worker whose worker handler appends ``child`` to its ``_pool``."""
+    finished = threading.Event()
+    handler = threading.Thread(target=finished.wait, args=(_BOUND_S,))
+    pool = _HelperPoolRecord(multiprocessing.pool.RUN, handler, processes=1)
+    callback = vars(multiprocessing.pool.Pool)["_terminate_pool"].__get__(None, _HelperSubPool)
+    finalizer = multiprocessing.util.Finalize(pool, callback)
+    handler.start()
+    stack.callback(handler.join, _BOUND_S)
+    stack.callback(finished.set)
+    stack.callback(finalizer.cancel)
+    return _HelperReplacement(child, pool, functools.partial(pool._pool.append, child), None)
+
+
+@pytest.mark.parametrize(
+    ("replacing", "daemon"),
+    [
+        pytest.param(
+            functools.partial(
+                _helper_executor_replacing, concurrent.futures.process, "shutdown_lock"
+            ),
+            False,
+            id="concurrent-futures",
+        ),
+        pytest.param(
+            functools.partial(
+                _helper_executor_replacing, loky.process_executor, "processes_management_lock"
+            ),
+            False,
+            id="loky",
+        ),
+        pytest.param(_helper_pool_replacing, True, id="pool"),
+    ],
+)
+def test_job_end_wait_leaves_a_replacement_worker_its_owner_adds_after_the_children_are_read(
+    replacing: Callable[
+        [pytest.MonkeyPatch, _HelperChild, contextlib.ExitStack[bool | None]], _HelperReplacement
+    ],
+    daemon: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An executor replacing a worker (``max_tasks_per_child``, an idle loky worker's timeout)
+    starts it, then adds it to its manager's ``processes`` under a lock; an open pool's worker
+    handler starts a replacement, then appends it to ``_pool``. A replacement that the job-end
+    wait finds in ``active_children()`` before its owner added it is still its owner's: the wait
+    reads an executor's workers under that lock and an open pool's once each worker it started is
+    added, so the child sweep neither terminates nor joins it."""
+    replacement = _HelperChild(daemon=daemon)
+    _helper_job_end_records(monkeypatch, {}, list)
+    with contextlib.ExitStack() as stack:
+        children = replacing(monkeypatch, replacement, stack)
+        monkeypatch.setattr(multiprocessing, "active_children", children)
+        stack.callback(children.publisher.join, _BOUND_S)
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+    assert children.started.is_set(), "the wait should have read the children"
+    assert replacement.calls == [], "the child sweep should leave the replacement to its owner"
+
+
+def test_job_end_wait_leaves_a_child_that_becomes_owned_while_its_exit_is_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unowned child may become an executor worker while the sweep waits for its exit.
+    Stop waiting for it without joining it or recording it as swept."""
+    child = _HelperChild(daemon=False, exited=False)
+    manager = _HelperOpenManagerThread({}, {})
+    _helper_job_end_records(monkeypatch, {manager: _HelperWakeup()}, lambda: [child])
+    swept = dict[int, multiprocessing.process.BaseProcess]()
+    errors = list[Exception]()
+    waiter = threading.Thread(
+        target=_helper_record_errors,
+        args=(functools.partial(worker._sweep_children, swept), errors),
+        daemon=True,
+    )
+    waiter.start()
+    try:
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the sweep must wait for an unowned child that has not exited"
+        with manager.shutdown_lock:
+            manager.processes[1] = child
+        waiter.join(_BOUND_S)
+
+        assert not waiter.is_alive(), "the sweep must leave the newly owned child alone"
+        assert not errors, errors
+        assert child.calls == [], "the sweep must not join or terminate the new worker"
+        assert swept == {}, "a newly owned child must not be recorded as swept"
+    finally:
+        child._writer.close()
+        waiter.join(_BOUND_S)
+        child.close()
+
+
+def test_job_end_wait_joins_a_child_whose_sentinel_stays_open_after_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A terminated child's grandchild may keep the sentinel's write end open.
+    The exit code must end the wait without waiting for that pipe to close."""
+    child = _HelperChild(daemon=True, exited=False)
+    _helper_job_end_records(monkeypatch, {}, _HelperChildren([child]))
+    errors = list[Exception]()
+    waiter = threading.Thread(
+        target=_helper_record_errors, args=(worker._wait_for_stage_pools, errors), daemon=True
+    )
+    waiter.start()
+    try:
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the sweep must wait until the terminated child exits"
+        assert child.calls == ["terminate"], "the unowned daemon child must be terminated first"
+
+        child.exitcode = -signal.SIGTERM
+        waiter.join(_BOUND_S)
+
+        assert not waiter.is_alive(), (
+            "the exit code must end the wait while the sentinel stays open"
+        )
+        assert not errors, errors
+        assert child.calls == ["terminate", "join"], "the exited child must be joined"
+        assert not child._exited.poll(), "the sentinel's write end must still be open"
+    finally:
+        child._writer.close()
+        waiter.join(_BOUND_S)
+        child.close()
+
+
+# A pid above any kernel's `pid_max`, so it names no process.
+_NO_PROCESS_PID = 2**31 - 1
+
+
+@final
+class _HelperReapedPopen(multiprocessing.popen_fork.Popen):
+    """The ``Popen`` of a child that has exited and that another reaper collected, or that exited
+    while SIGCHLD was ignored. It starts no process: its sentinel is ready, and ``poll()`` returns
+    None, as ``Popen.poll()`` does when ``os.waitpid`` raises ECHILD."""
+
+    def _launch(self, process_obj: multiprocessing.process.BaseProcess) -> None:
+        sentinel, child_end = os.pipe()
+        os.close(child_end)
+        self.pid = _NO_PROCESS_PID
+        self.sentinel = sentinel
+        self.finalizer = multiprocessing.util.Finalize(self, os.close, (sentinel,))
+
+    @override
+    def poll(self, flag: int = os.WNOHANG) -> int | None:
+        return None
+
+    def _send_signal(self, sig: int) -> NoReturn:
+        raise AssertionError(f"the wait sent signal {sig} to a child that has exited")
+
+
+@final
+class _HelperReapedChild(multiprocessing.process.BaseProcess):
+    """A child that ``start()`` starts through ``_HelperReapedPopen``, whose ``join()``, as on
+    ECHILD, leaves it in ``active_children()``. It counts its ``join()`` calls."""
+
+    joins = 0
+
+    @staticmethod
+    def _Popen(process_obj: multiprocessing.process.BaseProcess) -> _HelperReapedPopen:  # noqa: N802 - the name BaseProcess.start() calls
+        return _HelperReapedPopen(process_obj)
+
+    @override
+    def join(self, timeout: float | None = None) -> None:
+        self.joins += 1
+        super().join(timeout)
+
+
+def test_job_end_wait_joins_once_a_child_another_reaper_collected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child that another reaper collected, or that exited while SIGCHLD was ignored, stays in
+    ``active_children()`` after ``join()``, and ``is_alive()`` stays true: CPython's
+    ``Popen.poll()`` takes ECHILD for a child still running. The child sweep waits on the child's
+    sentinel and joins it once, and the wait ends, rather than finding it again on every pass."""
+    monkeypatch.setattr(multiprocessing.process, "_children", set[object]())
+    _helper_job_end_records(monkeypatch, {}, multiprocessing.process.active_children)
+    child = _HelperReapedChild(target=int)
+    child.start()
+    try:
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert child.joins == 1, f"the sweep should join the child once, not {child.joins} times"
+        assert child.is_alive(), "multiprocessing still takes the child for running"
+        assert multiprocessing.process.active_children() == [child], "join() leaves the child"
+    finally:
+        vars(child)["_popen"].close()
+
+
+@pytest.fixture
+def leftover_children_stopped() -> Generator[None]:
+    """Terminate, then join within ``_BOUND_S``, each child process that the test started and left
+    alive, so a failing test leaves no process behind."""
+    before = set(multiprocessing.active_children())
+    yield
+    leftover = _helper_children_since(before)
+    for child in leftover:
+        child.terminate()
+    for child in leftover:
+        child.join(_BOUND_S)
+        assert not child.is_alive(), "cleanup must leave no child running"
+
+
+def _helper_children_since(
+    before: set[multiprocessing.process.BaseProcess],
+) -> list[multiprocessing.process.BaseProcess]:
+    """The live child processes of this process that are not in ``before``."""
+    return [child for child in multiprocessing.active_children() if child not in before]
+
+
+def _helper_stop(child: multiprocessing.process.BaseProcess) -> None:
+    """Terminate ``child``, a started process, where it is still alive, and join it within
+    ``_BOUND_S``."""
+    if child.is_alive():
+        child.terminate()
+    child.join(_BOUND_S)
+    assert not child.is_alive(), "cleanup must leave no child running"
+
+
+def _helper_write_after(path: str, seconds: float) -> str:
+    """A task, or a child's target, still running when its job ends: it sleeps ``seconds``, then
+    writes ``path``."""
+    time.sleep(seconds)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("done")
+    return "done"
+
+
+def _helper_mark_then_write(started: str, path: str, seconds: float) -> str:
+    """``_helper_write_after``, which first writes ``started``, so the test knows it runs."""
+    with open(started, "w", encoding="utf-8") as handle:
+        handle.write("started")
+    return _helper_write_after(path, seconds)
+
+
+def _helper_wait_for(path: pathlib.Path) -> None:
+    """Return once ``path`` exists; fail the test after ``_BOUND_S``."""
+    deadline = time.monotonic() + _BOUND_S
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} did not appear within {_BOUND_S} s"
+        time.sleep(0.05)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_task_of_an_executor_shut_down_without_waiting(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: a ``concurrent.futures`` executor that the stage shut down with
+    ``wait=False`` while a task was pending has its manager thread joined, so the task is done
+    and its result loaded, and the executor's worker has exited, before the job ends."""
+    done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
+    try:
+        future = pool.submit(_helper_write_after, str(done), _TASK_S)
+        (executor_worker,) = _helper_children_since(before)
+        pool.shutdown(wait=False)
+        assert not future.done(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert future.done(), "the job should end only once the task is done"
+        assert future.result(timeout=0) == "done", "the task's result should have loaded"
+        assert done.exists(), "the task should have run to its end"
+        assert not executor_worker.is_alive(), "the executor's worker should have exited"
+    finally:
+        _helper_bounded_wait(functools.partial(pool.shutdown, wait=True, cancel_futures=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_tasks_of_an_open_executor_past_a_cancelled_one(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: an open ``concurrent.futures`` executor finishes its pending tasks before
+    the job ends, past one that ``cancel()`` left in ``CANCELLED``, which counts as finished and
+    does not run, and stays open with its worker alive: the next task runs on that worker."""
+    first, second, third, cancelled_path = (
+        tmp_path / name for name in ("first", "second", "third", "cancelled")
+    )
+    before = set(multiprocessing.active_children())
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
+    try:
+        pending = [
+            pool.submit(_helper_write_after, str(path), _TASK_S) for path in (first, second, third)
+        ]
+        (executor_worker,) = _helper_children_since(before)
+        cancelled = pool.submit(_helper_write_after, str(cancelled_path), _TASK_S)
+        assert cancelled.cancel(), "a task beyond the full call queue should still be cancellable"
+        assert not pending[0].done(), "the executor must have pending work at job end"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert all(future.done() for future in pending), (
+            "the job should end once its tasks are done"
+        )
+        assert first.exists(), "the first task should have run to its end"
+        assert second.exists(), "the second task should have run to its end"
+        assert third.exists(), "the third task should have run to its end"
+        assert not cancelled_path.exists(), "the cancelled task should not run"
+        assert executor_worker.is_alive(), "the executor's worker should stay alive"
+        assert pool.submit(os.getpid).result(timeout=_BOUND_S) == executor_worker.pid, (
+            "the executor should stay open and run the next task on the same worker"
+        )
+    finally:
+        _helper_bounded_wait(functools.partial(pool.shutdown, wait=True, cancel_futures=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_task_of_an_executor_no_object_holds(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: a ``concurrent.futures`` executor that no object holds any more, with a
+    task pending, has its manager thread joined, so the task is done, and the executor's worker
+    has exited, before the job ends."""
+    done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
+    future = pool.submit(_helper_write_after, str(done), _TASK_S)
+    (executor_worker,) = _helper_children_since(before)
+    manager = cast("threading.Thread", cast("object", pool._executor_manager_thread))
+    del pool
+    try:
+        gc.collect()
+        assert not future.done(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert future.done(), "the job should end only once the task is done"
+        assert future.result(timeout=0) == "done", "the task's result should have loaded"
+        assert done.exists(), "the task should have run to its end"
+        assert not executor_worker.is_alive(), "the executor's worker should have exited"
+    finally:
+        manager.join(_BOUND_S)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_task_of_a_loky_executor_shut_down_without_waiting(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: the wait reads loky's records too. A ``loky`` executor shut down with
+    ``wait=False`` while a task was pending has its manager thread joined, which joins the
+    executor's worker, so the task is done and the worker has exited before the job ends."""
+    done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
+    executor = loky.ProcessPoolExecutor(max_workers=1)
+    try:
+        future = executor.submit(_helper_write_after, str(done), _TASK_S)
+        (executor_worker,) = _helper_children_since(before)
+        executor.shutdown(wait=False)
+        assert not future.done(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert future.done(), "the job should end only once the task is done"
+        assert future.result(timeout=0) == "done", "the task's result should have loaded"
+        assert done.exists(), "the task should have run to its end"
+        assert not executor_worker.is_alive(), (
+            "the executor's worker should have exited: its manager thread joins it"
+        )
+    finally:
+        _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_task_of_an_open_loky_executor(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: an open ``loky`` executor finishes its pending task before the job ends
+    and stays open with its worker alive: the next task runs on that worker."""
+    done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
+    executor = loky.ProcessPoolExecutor(max_workers=1)
+    try:
+        future = executor.submit(_helper_write_after, str(done), _TASK_S)
+        (executor_worker,) = _helper_children_since(before)
+        assert not future.done(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert future.done(), "the job should end only once the task is done"
+        assert done.exists(), "the task should have run to its end"
+        assert executor_worker.is_alive(), "the executor's worker should stay alive"
+        assert executor.submit(os.getpid).result(timeout=_BOUND_S) == executor_worker.pid, (
+            "the executor should stay open and run the next task on the same worker"
+        )
+    finally:
+        _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_apply_async_and_imap_tasks_of_an_open_pool(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: an open ``multiprocessing.Pool`` finishes its pending tasks before the
+    job ends, an ``imap`` among them, which has no ``wait()``, and stays open with its worker
+    alive: the next task runs on that worker."""
+    applied_path, first, second = (tmp_path / name for name in ("applied", "first", "second"))
+    before = set(multiprocessing.active_children())
+    pool = _SPAWN.Pool(1)
+    try:
+        (pool_worker,) = _helper_children_since(before)
+        applied = pool.apply_async(_helper_write_after, (str(applied_path), _TASK_S))
+        mapped = pool.imap(
+            functools.partial(_helper_write_after, seconds=_TASK_S), [str(first), str(second)]
+        )
+        assert not applied.ready(), "the tasks should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert applied.ready(), "the job should end only once the apply_async task is done"
+        assert applied.get(timeout=0) == "done", "the task's result should have loaded"
+        assert [mapped.next(timeout=0), mapped.next(timeout=0)] == ["done", "done"], (
+            "the job should end only once the imap tasks are done"
+        )
+        assert applied_path.exists(), "the apply_async task should have run to its end"
+        assert first.exists(), "the first imap task should have run to its end"
+        assert second.exists(), "the second imap task should have run to its end"
+        assert pool_worker.is_alive(), "the pool's worker should stay alive"
+        assert pool.apply_async(os.getpid).get(timeout=_BOUND_S) == pool_worker.pid, (
+            "the pool should stay open and run the next task on the same worker"
+        )
+    finally:
+        _helper_bounded_wait(pool.terminate)
+        _helper_bounded_wait(pool.join)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_task_of_an_open_pool_subclass(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: an open subclass of ``Pool`` that inherits ``_terminate_pool``, as
+    ``joblib.pool.MemmappingPool`` does, finishes its pending task before the job ends and stays
+    open with its worker alive, the next task running on that worker: its finalizer is told by
+    the class the classmethod is bound to."""
+    done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
+    pool = _HelperSubPool(1, context=_SPAWN)
+    try:
+        (pool_worker,) = _helper_children_since(before)
+        applied = pool.apply_async(_helper_write_after, (str(done), _TASK_S))
+        assert not applied.ready(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert applied.ready(), "the job should end only once the task is done"
+        assert applied.get(timeout=0) == "done", "the task's result should have loaded"
+        assert done.exists(), "the task should have run to its end"
+        assert pool_worker.is_alive(), "the pool's worker should stay alive"
+        assert pool.apply_async(os.getpid).get(timeout=_BOUND_S) == pool_worker.pid, (
+            "the pool should stay open and run the next task on the same worker"
+        )
+    finally:
+        _helper_bounded_wait(pool.terminate)
+        _helper_bounded_wait(pool.join)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_joins_a_closed_pool_so_its_task_finishes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: a ``multiprocessing.Pool`` that the stage closed without joining, while
+    a task was pending, is joined: the task is done and the pool's workers have exited when the job
+    ends."""
+    done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
+    pool = _SPAWN.Pool(1)
+    try:
+        applied = pool.apply_async(_helper_write_after, (str(done), _TASK_S))
+        pool.close()
+        assert not applied.ready(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert applied.ready(), "the job should end only once the task is done"
+        assert applied.get(timeout=0) == "done", "the task's result should have loaded"
+        assert done.exists(), "the task should have run to its end"
+        assert _helper_children_since(before) == [], "the closed pool's workers should have exited"
+    finally:
+        _helper_bounded_wait(pool.terminate)
+        _helper_bounded_wait(pool.join)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_joins_a_child_the_stage_started_once_it_finishes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: a non-daemon ``multiprocessing.Process`` that the stage started and left
+    running is joined: it has done its work and exited when the job ends."""
+    done = tmp_path / "done"
+    child = _SPAWN.Process(target=_helper_write_after, args=(str(done), _TASK_S))
+    child.start()
+    try:
+        assert child.is_alive(), "the child should still be running when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert not child.is_alive(), "the child should have exited when the job ends"
+        assert child.exitcode == 0, "the child should have finished, not been stopped"
+        assert done.exists(), "the child should have done its work"
+    finally:
+        _helper_stop(child)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_skips_the_tasks_shutdown_cancelled_and_joins_the_executor(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, cancellation: an executor shut down with ``wait=False, cancel_futures=True`` while a
+    task runs and others wait ends its job within the bound: the cancelled tasks do not run, the
+    running task finishes, and the executor's manager thread is joined."""
+    started, blocking_path = tmp_path / "started", tmp_path / "blocking"
+    queued_paths = [tmp_path / f"queued-{index}" for index in range(4)]
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
+    try:
+        blocking = pool.submit(_helper_mark_then_write, str(started), str(blocking_path), _TASK_S)
+        queued = [pool.submit(_helper_write_after, str(path), 0.0) for path in queued_paths]
+        manager = cast("threading.Thread", cast("object", pool._executor_manager_thread))
+        _helper_wait_for(started)
+        pool.shutdown(wait=False, cancel_futures=True)
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert blocking.done(), "the running task should have finished"
+        assert blocking_path.exists(), "the running task should have run to its end"
+        cancelled = [
+            path for path, future in zip(queued_paths, queued, strict=True) if future.cancelled()
+        ]
+        assert cancelled, "a task still waiting at the shutdown should be cancelled"
+        assert not any(path.exists() for path in cancelled), "a cancelled task should not run"
+        assert all(future.done() for future in queued), "each queued task should be done"
+        assert not manager.is_alive(), "the executor's manager thread should be joined"
+    finally:
+        _helper_bounded_wait(functools.partial(pool.shutdown, wait=True, cancel_futures=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_terminates_a_daemon_child_still_running() -> None:
+    """Row 33, termination: a daemon ``multiprocessing.Process`` still running is terminated and
+    joined before the job ends, as at process exit, rather than waited for."""
+    child = _SPAWN.Process(target=time.sleep, args=(2 * _BOUND_S,), daemon=True)
+    child.start()
+    try:
+        assert child.is_alive(), "the daemon child should still be running when the job ends"
+
+        elapsed = _helper_bounded_wait(worker._wait_for_stage_pools)
+        assert elapsed < _BOUND_S, "the wait must terminate the child, not wait out its sleep"
+
+        assert not child.is_alive(), "the daemon child should be stopped when the job ends"
+        assert child.exitcode == -signal.SIGTERM, "the daemon child should have been terminated"
+    finally:
+        _helper_stop(child)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_an_open_executor_with_its_worker() -> None:
+    """Row 33, preservation: an open ``concurrent.futures`` executor used in one job stays open
+    through the job-end wait: the next job's task runs on the same worker."""
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
+    try:
+        first_job = pool.submit(os.getpid).result(timeout=_BOUND_S)
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        next_job = pool.submit(os.getpid).result(timeout=_BOUND_S)
+        assert next_job == first_job, "the next job should run on the same worker"
+    finally:
+        _helper_bounded_wait(functools.partial(pool.shutdown, wait=True))
+
+
+@pytest.mark.parametrize(
+    ("context", "is_loky_process"),
+    [
+        pytest.param(None, True, id="loky"),
+        pytest.param(_SPAWN, False, id="spawn"),
+    ],
+)
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_an_open_loky_executor_with_its_worker(
+    context: multiprocessing.context.BaseContext | None,
+    is_loky_process: bool,
+) -> None:
+    """Row 33, preservation: an open ``loky`` executor used in one job stays open through the
+    job-end wait, and its worker, which its manager thread's ``processes`` holds, is not swept:
+    the worker stays alive, and the next job's task runs on it. On loky's own context the worker
+    is a ``LokyProcess`` of either copy of loky; on the ``spawn`` context it is a
+    ``SpawnProcess``, which the child sweep's ``LokyProcess`` class test misses."""
+    before = set(multiprocessing.active_children())
+    executor = loky.ProcessPoolExecutor(max_workers=1, context=context)
+    try:
+        first_job = executor.submit(os.getpid).result(timeout=_BOUND_S)
+        (executor_worker,) = _helper_children_since(before)
+        assert isinstance(executor_worker, _LOKY_PROCESSES) == is_loky_process, (
+            "the worker should be a LokyProcess of either copy of loky only on loky's context"
+        )
+        assert executor_worker.pid == first_job, "job 1 should run on the executor's worker"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert executor_worker.is_alive(), "the executor's worker should stay alive"
+        next_job = executor.submit(os.getpid).result(timeout=_BOUND_S)
+        assert next_job == first_job, "the next job should run on the same worker"
+    finally:
+        _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
+
+
+@pytest.mark.parametrize(
+    "pool_class",
+    [
+        pytest.param(multiprocessing.pool.Pool, id="pool"),
+        pytest.param(_HelperSubPool, id="pool-subclass"),
+    ],
+)
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_an_open_pool_with_its_worker(
+    pool_class: type[multiprocessing.pool.Pool],
+) -> None:
+    """Row 33, preservation: an open ``multiprocessing.Pool``, or a subclass that inherits
+    ``_terminate_pool``, used in one job stays open through the job-end wait, its finalizer not
+    run and its worker not swept: the next job's task runs on the same worker."""
+    pool = pool_class(1, context=_SPAWN)
+    try:
+        first_job = pool.apply_async(os.getpid).get(timeout=_BOUND_S)
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        next_job = pool.apply_async(os.getpid).get(timeout=_BOUND_S)
+        assert next_job == first_job, "the next job should run on the same worker"
+    finally:
+        _helper_bounded_wait(pool.terminate)
+        _helper_bounded_wait(pool.join)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_a_manager_with_its_server() -> None:
+    """Row 33, preservation: a ``SyncManager`` used in one job keeps its server process through the
+    job-end wait, which the child sweep leaves alone: the next job reads the proxy the last one
+    made."""
+    before = set(multiprocessing.active_children())
+    manager = _SPAWN.Manager()
+    try:
+        (server,) = _helper_children_since(before)
+        shared = manager.dict()
+        shared["job"] = 1
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert server.is_alive(), "the manager's server process should stay alive"
+        assert shared["job"] == 1, "the next job should read the proxy the last one made"
+    finally:
+        _helper_bounded_wait(manager.shutdown)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_a_loky_process_the_stage_started_alive(
+    mocker: MockerFixture,
+) -> None:
+    """Row 33, preservation: a non-daemon ``LokyProcess`` of loky that the stage started itself,
+    outside any executor, and left running is left alone, as the child sweep leaves every
+    ``LokyProcess``, of either copy's class: the wait ends within the bound, and the process is
+    still running, neither terminated nor joined."""
+    child = loky_process.LokyProcess(target=time.sleep, args=(2 * _BOUND_S,))
+    child.start()
+    try:
+        terminate = mocker.spy(child, "terminate")
+        join = mocker.spy(child, "join")
+        assert child.is_alive(), "the process should still be running when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert child.is_alive(), "the process should still be running after the job ends"
+        assert child.exitcode is None, "the process should have no exit code"
+        assert terminate.call_count == 0, "the child sweep should not terminate the process"
+        assert join.call_count == 0, "the child sweep should not join the process"
+    finally:
+        _helper_stop(child)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_the_workers_of_joblib_on_loky_alive() -> None:
+    """Row 33, preservation: ``joblib.Parallel`` on the ``loky`` backend runs on joblib's own copy
+    of loky, whose records the wait does not read. Its workers carry the ``LokyProcess`` class of
+    the copy that registered the ``loky`` start method last, and the child sweep leaves every
+    ``LokyProcess`` alone: they stay alive through the job-end wait, and the next job runs on
+    them. The test takes the workers from joblib's executor, whichever class they carry."""
+    executor: Any = None
+    try:
+        with joblib.Parallel(n_jobs=2, backend="loky", timeout=_BOUND_S) as parallel:
+            first_job = set(parallel(joblib.delayed(os.getpid)() for _ in range(4)))
+            # Joblib caches this executor after Parallel.__exit__; keep it for bounded cleanup.
+            executor = cast("Any", parallel)._backend._workers
+            joblib_workers = list(executor._processes.values())
+            assert joblib_workers, "joblib's executor should have started its workers"
+            assert all(
+                isinstance(joblib_worker, _LOKY_PROCESSES) for joblib_worker in joblib_workers
+            ), "joblib's workers should be a LokyProcess of either copy of loky"
+            worker_pids = {joblib_worker.pid for joblib_worker in joblib_workers}
+            assert first_job and first_job <= worker_pids, "job 1 should use joblib's loky workers"
+
+            _helper_bounded_wait(worker._wait_for_stage_pools)
+
+            assert all(joblib_worker.is_alive() for joblib_worker in joblib_workers), (
+                "joblib's loky workers should stay alive"
+            )
+            next_job = set(parallel(joblib.delayed(os.getpid)() for _ in range(4)))
+            assert next_job and next_job <= worker_pids, "job 2 should use the same workers"
+    finally:
+        if executor is not None:
+            _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))

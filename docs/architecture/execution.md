@@ -94,10 +94,11 @@ During watch mode, the Engine filters filesystem events based on stage state:
 
 ## Worker Pool
 
-Pivot uses `loky.get_reusable_executor()` with `spawn` context. `WorkerPool` owns workers and
-the manager process for the Engine lifetime. Each run gets its own manager-backed output queue
-and drain shutdown event, so logs cannot cross run boundaries. A manager that cannot be reached
-when a run starts (it died, or its socket was removed) is replaced then.
+Pivot uses `loky.get_reusable_executor()`, which starts each worker with loky's own `loky` start
+method, a fresh interpreter as with `spawn`. `WorkerPool` owns workers and the manager process
+for the Engine lifetime. Each run gets its own manager-backed output queue and drain shutdown
+event, so logs cannot cross run boundaries. A manager that cannot be reached when a run starts
+(it died, or its socket was removed) is replaced then.
 
 ### Why ProcessPoolExecutor?
 
@@ -110,6 +111,128 @@ when a run starts (it died, or its socket was removed) is replaced then.
 - **Safety** - Avoids fork() issues with threads (Python 3.13+ deprecates fork in multithreaded contexts)
 - **Compatibility** - Works on macOS and Linux
 - **Clean state** - Each worker starts fresh without inherited state
+- **Stage pools** - Inside a worker the default start method is `spawn` (`core._init_worker`),
+  so a stage's default-context pool starts fresh interpreters, and the children of its `spawn`
+  and `forkserver` pools start: a loky worker starts with `loky` as its default, which such a
+  child, never having imported loky, cannot set
+- **Stage code by value** - A stage's pool sends by value the code the worker got by value
+  (`core._forking_reducer_override`), and its children run that copy; a function or a class that
+  a module the worker imported holds by its qualified name goes by name, and the child imports it
+  from its file
+
+Inside what goes by value, `ForkingPickler`'s own reducers still apply, so a `Queue` or a `Pipe`
+that a nested process target captures passes its descriptors to the child, but for its reducer of a
+`functools.partial`, which drops the attributes `functools.update_wrapper` sets; a module copy
+that has a version goes by value even where `sys.modules` holds another module of its name; a text
+file open for reading arrives as a copy whose unbounded `readline()` calls return the sender's
+lines from its start and from where the sender had read to. `sys.stdin`, `sys.stdout` and
+`sys.stderr` keep cloudpickle's handling, while any other file open for update is refused.
+
+`TextIOWrapper` exposes no attribute for its `newline` argument. Pivot infers the copy's mode
+from how the sender splits its text. Some text, such as a file with only CRLF line endings,
+does not distinguish modes. A later bounded `read(n)` or `readline(n)` that ends between CR
+and LF can then make the copy's next `readline()` split differently from the sender's.
+Unbounded `readline()` sequences still match.
+
+### Module globals in a stage's pool
+
+Each child of a stage's pool keeps one namespace per version of a module whose copies the worker
+holds with the coordinator's record of it (`core._MODULES`): a function sent by value loads into it
+and a module object sent by value loads as its module, so a pool's initializer and per-child state
+in module globals work as in a plain `multiprocessing` program; without a record each load gets its
+own. In the worker, a version's namespace is the job's own for the length of the job
+(`core.execute_stage_as_job`, which the engine submits for each stage): what a pool returns loads
+into the globals the stage's own code of that module runs in, found in the stage info the
+coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value and
+their instances, bound methods, static and class methods and properties, partials, and dict,
+list, tuple, set, frozenset and `collections.deque` containers and their subclasses).
+The search reads container elements through base implementations, including dict keys and
+values, without invoking subclass iteration methods. This includes `OrderedDict`, `defaultdict`
+and list/dict subclasses. By-value container subclasses also retain instance-state traversal.
+The returned code and an instance the stage built read the stage's current module values.
+Where the search finds no namespace or module of a version, the job makes one. Its end drops
+the namespaces and modules it found or made. Outside a job, each versioned function or module
+the worker loads gets a new namespace or module, which the worker keeps nowhere.
+Job code held only in the elements of another container family, such as `array` or a library
+container that subclasses none of those six types, is not found through its elements.
+A module-level captured value of such a type requires unsafe fingerprinting
+(`PIVOT_UNSAFE_FINGERPRINTING=1`). Code held only by an object of a class sent by reference
+(a `SimpleNamespace`, a `functools.cache` wrapper), or only in the `__dict__` of an instance
+whose classes keep no C descriptor for it, is also not found. Examples of the latter are a class
+that defines `__dict__` itself without a base descriptor, or a class whose only base is
+`asyncio.Future`.
+A class sent by value gets the sender's class attributes on each load, undoing a task's change
+to one.
+
+### Waiting for a stage's pools and children
+
+Right after the stage function returns or raises, and before Pivot reads or writes its outputs,
+the worker waits for process-pool work and child processes (`worker._wait_for_stage_pools`).
+The wait runs inside the job while `_stop.stage_running` is still true, so Ctrl-C or SIGTERM
+interrupts it with `WorkerTerminated`. An already-stopped stage skips the wait and unwinds
+immediately. The wait never exits the worker on its own.
+
+- For `concurrent.futures.ProcessPoolExecutor` and `loky.ProcessPoolExecutor`, the worker wakes
+  and joins the manager thread of an executor shut down with `wait=False`, or one that no object
+  holds. It waits on none of that executor's futures, so `cancel_futures=True` does not leave
+  the wait stuck on a cancelled task.
+- An open executor finishes its pending futures and stays open for the next job. Cancelled
+  futures count as finished; the wait uses done callbacks, not `concurrent.futures.wait()`,
+  which never returns for a future left in `CANCELLED`. A future's result can be available while
+  its callbacks still run on the manager thread. Once no unfinished futures remain, the worker
+  wakes the executor's `_ThreadWakeup` and waits for the manager to clear its pipe on returning
+  to its wait for results. It then rechecks shutdown, pending futures and the executor's
+  submission count, so callbacks and work they submit finish before the job ends. It never sets
+  `_global_shutdown`, which would make every later `submit()` fail.
+- An open `multiprocessing.Pool`, subclasses such as `joblib.pool.MemmappingPool` included,
+  finishes its pending `apply_async`, `map_async` and `imap` work and stays open. A closed
+  pool is joined. The worker finds pools through their `_terminate_pool` finalizers but never
+  runs any finalizer: a pool's finalizer would abort pending tasks.
+- Of the processes in `multiprocessing.active_children()`, the worker joins each non-daemon
+  child and terminates then joins each daemon child that no open executor, open pool or manager
+  owns. Open pools and executors retain their workers, and managers retain their servers.
+  The worker reads candidate children before their owners. It snapshots an executor's workers
+  under its worker-spawn lock (`shutdown_lock` in CPython, `processes_management_lock` in loky),
+  and waits for an open pool's worker handler to append any replacements it has started.
+  While waiting for an unowned child's exit, `_join_unowned` stops waiting once `child.exitcode`
+  is set or its sentinel is ready, so a grandchild holding the sentinel pipe open does not hold
+  the wait unless another reaper collected the child (then `Popen.poll()` returns `None` on
+  `ECHILD`, only the sentinel ends the wait, and a grandchild holding it open holds the wait).
+  It rechecks ownership and leaves a child that has become owned alone. Each unowned child
+  is joined only once per job-end wait, even if another reaper collected it and
+  `multiprocessing` still lists it as active.
+  The sweep leaves every `LokyProcess` alone, of `loky` or of joblib's copy: both copies register
+  the `loky` start method, and joblib's workers carry the class of whichever registration stands.
+  It also leaves alone the workers that an open executor's manager thread holds in `processes`,
+  so an open `loky` executor on the `spawn` context keeps its `SpawnProcess` workers. A shut-down
+  `loky` executor's workers are joined through its manager thread.
+
+Within the four limits below, and unless the stage was stopped, results load before the job
+ends, not during the next stage. The worker repeats the checks after a pass that waited for
+work or changed the live executors or their submission counts, since a callback can submit to
+an executor checked earlier or create another. With no pools or children it returns after one pass.
+The records it reads are private to CPython 3.13 and loky below 3.8;
+`test_job_end_wait_private_records_match_cpython_and_loky` checks their form.
+Pivot has no stage timeout: work that never finishes holds its stage until Ctrl-C or the
+coordinator stops the worker.
+
+This wait has four limits:
+
+1. A thread that outlives its stage (`threading.Thread`, a `ThreadPoolExecutor` or a timer),
+   including what it later loads from a pipe, queue, manager proxy or subprocess output.
+2. Module state in the children of a pool that stays open across jobs. Those children keep
+   their module globals from one job to the next.
+3. A message a child left in a queue, pipe or connection that outlives the job. If the next
+   job reads it, its values fill names that job's namespace does not yet hold. Fingerprinting
+   refuses a project's module-level channel unless `PIVOT_UNSAFE_FINGERPRINTING=1`; a library
+   can still keep such a channel.
+4. Loky processes outside a `loky` executor that the stage shut down. That is a task still
+   pending in an executor of joblib's own copy of loky (`joblib.externals.loky`, joblib's `loky`
+   backend under `PIVOT_NESTED_PARALLELISM=processes`), whose records Pivot does not read, since
+   joblib is not a Pivot dependency and bounds no version of the copy it vendors; and a
+   `LokyProcess` that the stage started itself, outside any executor or pool, through
+   `multiprocessing.get_context("loky")` or loky's backend, which the sweep leaves alone with
+   every other `LokyProcess`.
 
 ### Pool Size
 
