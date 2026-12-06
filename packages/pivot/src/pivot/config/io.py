@@ -93,8 +93,8 @@ def parse_config_yaml(raw: bytes, source: str) -> object:
 
 
 def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") -> None:
-    """Save ``header`` then ``data`` as YAML atomically: write a new file beside the file ``path``
-    resolves to, then rename it over that file.
+    """Save ``header`` then ``data`` as YAML, in UTF-8 whatever the locale's codec, atomically:
+    write a new file beside the file ``path`` resolves to, then rename it over that file.
 
     ``path`` is resolved through its links (a chain of them, or one to a file not made yet), so a
     link at ``path`` stays a link and the file it names gets the contents. The rename gives the
@@ -116,7 +116,7 @@ def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") 
         try:
             yaml = ruamel.yaml.YAML(typ="rt")
             yaml.default_flow_style = False
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 os.fchmod(fd, mode)
                 f.write(header)
                 yaml.dump(data, f)
@@ -244,17 +244,18 @@ class _Refusal(NamedTuple):
     rule: str
 
 
-def _model_message(detail: "pydantic_core.ErrorDetails") -> str:
-    """A pydantic error's message as the model words it: without pydantic's ``Value error, ``."""
-    return detail["msg"].removeprefix("Value error, ")
+def _model_rule(detail: "pydantic_core.ErrorDetails") -> str:
+    """The rule a pydantic error gives: a message one of Pivot's validators raises (pydantic type
+    ``value_error``) as the validator words it, without pydantic's ``Value error, ``; pydantic's
+    own message (``Input should be …``) after ``expected``."""
+    if detail["type"] == "value_error":
+        return detail["msg"].removeprefix("Value error, ")
+    return f"expected {detail['msg']}"
 
 
-def _expected_refusal(
-    location: tuple[object, ...], detail: "pydantic_core.ErrorDetails"
-) -> _Refusal:
-    """The refusal at ``location`` of a pydantic error: the error's input, and the model's message
-    after ``expected``."""
-    return _Refusal(location, detail["input"], f"expected {_model_message(detail)}")
+def _refusal_at(location: tuple[object, ...], detail: "pydantic_core.ErrorDetails") -> _Refusal:
+    """The refusal at ``location`` of a pydantic error: the error's input and its rule."""
+    return _Refusal(location, detail["input"], _model_rule(detail))
 
 
 def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal]:
@@ -262,9 +263,8 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
     mapping order, located at ``(field, <key>)`` with the entry's own key object; empty when the
     model refuses no entry alone (a rule over several entries, such as a resource declared twice).
 
-    The value shown is the error's input and the rule the model's message after ``expected``,
-    except for a field validator's error (located at ``(field,)``), which shows the entry's value
-    and the validator's message as it words it.
+    The value shown is the error's input, except for a field validator's error (located at
+    ``(field,)``), which shows the entry's value; the rule is ``_model_rule``'s.
     """
     invalid = list[_Refusal]()
     for key, value in mapping.items():
@@ -273,9 +273,9 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
         except pydantic.ValidationError as error:
             for detail in error.errors():
                 if detail["loc"] == (field,):
-                    invalid.append(_Refusal((field, key), value, _model_message(detail)))
+                    invalid.append(_Refusal((field, key), value, _model_rule(detail)))
                 else:
-                    invalid.append(_expected_refusal((field, key), detail))
+                    invalid.append(_refusal_at((field, key), detail))
     return invalid
 
 
@@ -316,11 +316,13 @@ def _format_config_validation_error(
     """The words of the merged config ``merged`` the model refuses: one clause per error, in the
     model's order, joined by ``". "``.
 
-    Each clause is ``Invalid config <key> in <file>: <value!r>; expected <rule>``. The errors of a
-    mapping field (one of ``_MAPPING_FIELDS``) whose merged value is a mapping give way, at the
-    field's first error, to the refusals of its entries validated alone, in mapping order, each
-    located at its entry's own key object; a field validator's refusal of an entry shows the
-    entry's value and the validator's message with no ``expected``. When the model refuses no
+    Each clause is ``Invalid config <key> in <file>: <value!r>; <rule>``: the rule is pydantic's
+    own message after ``expected`` (``expected Input should be …``), or a message one of Pivot's
+    validators raises (pydantic type ``value_error``) alone, without pydantic's ``Value error, ``
+    (``max_workers cannot be 0``). The errors of a mapping field (one of ``_MAPPING_FIELDS``)
+    whose merged value is a mapping give way, at the field's first error, to the refusals of its
+    entries validated alone, in mapping order, each located at its entry's own key object; a
+    field validator's refusal of an entry shows the entry's value. When the model refuses no
     entry alone (a rule over several entries), the field's own errors stand. The key is a
     location's parts up to the first that is not a string, so a list item is named by its list's
     key and an entry at a key that is not a string by its mapping's key. The project file is
@@ -343,7 +345,7 @@ def _format_config_validation_error(
                 refusals.extend(invalid)
             if entries_stand[field]:
                 continue
-        refusals.append(_expected_refusal(location, detail))
+        refusals.append(_refusal_at(location, detail))
     clauses = list[str]()
     for location, value, rule in refusals:
         path = project_path if _holds_location(project_data, location) else global_path

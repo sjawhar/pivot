@@ -49,10 +49,10 @@ def parse_yaml(stream: Any, source: object, *, as_dict: bool) -> Any:
 
 @contextlib.contextmanager
 def _opened(path: pathlib.Path) -> Generator[TextIO]:
-    """The config file at ``path`` open for reading; an OSError opening it or reading it in the
-    block is a ConfigError naming ``path``."""
+    """The config file at ``path`` open for reading as UTF-8, whatever the locale's codec; an
+    OSError opening it or reading it in the block is a ConfigError naming ``path``."""
     try:
-        with path.open() as f:
+        with path.open(encoding="utf-8") as f:
             yield f
     except PermissionError:
         raise exceptions.ConfigError(f"Permission denied reading {path}") from None

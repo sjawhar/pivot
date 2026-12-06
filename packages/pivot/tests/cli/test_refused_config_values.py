@@ -363,6 +363,34 @@ def test_a_refused_value_is_named_by_its_key_value_and_rule(
 
 
 @pytest.mark.parametrize(
+    ("project_config", "clause"),
+    [
+        pytest.param(
+            b"core:\n  max_workers: 0\n",
+            "Invalid config core.max_workers in {file}: 0; max_workers cannot be 0",
+            id="field-validator",
+        ),
+        pytest.param(
+            b"resources:\n  gpu: 1\n  GPU: 2\n",
+            "Invalid config resources in {file}: {{'gpu': 1, 'GPU': 2}}; "
+            + "resource 'GPU' is declared more than once",
+            id="rule-over-several-entries",
+        ),
+    ],
+)
+def test_a_message_a_pivot_validator_raises_stands_alone_after_the_value(
+    tmp_path: pathlib.Path, project_config: bytes, clause: str
+) -> None:
+    """A message one of Pivot's own validators raises follows the value alone: no `expected`
+    before it, and no pydantic `Value error, ` prefix."""
+    root, home = _helper_project(tmp_path, project_config)
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_fails_with(proc, "Error: " + clause.format(file=_helper_project_file(root)))
+
+
+@pytest.mark.parametrize(
     "args", [pytest.param(("status",), id="status"), pytest.param(("doctor",), id="doctor")]
 )
 def test_a_refused_remote_url_is_named_without_its_credentials(
@@ -639,7 +667,9 @@ _UTF8_NOT_ASCII = "core:\n  max_workers: 2\n# café\n".encode()
 @pytest.mark.parametrize(
     ("args", "line"),
     [
-        pytest.param(("config", "get", "core.max_workers"), "core.max_workers = 2 (local)", id="get"),
+        pytest.param(
+            ("config", "get", "core.max_workers"), "core.max_workers = 2 (local)", id="get"
+        ),
         pytest.param(("config", "list"), "core.max_workers = 2 (local)", id="list"),
         pytest.param(("remote", "list"), "No remotes configured.", id="remote-list"),
     ],

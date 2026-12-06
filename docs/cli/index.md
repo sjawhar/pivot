@@ -1099,10 +1099,10 @@ nothing else from it, such as `list` or `dag`, still runs. A value that the conf
 fails each command that reads the merged configuration, in one line with one clause for each
 refused value, including each refused remote: the clause names the dotted key, the file that sets
 it (the project file when it holds the key, else the global file), the value with the credentials
-of a URL hidden, and the rule. A config file that holds a byte that is not UTF-8 fails each command
-that reads its settings, in one line naming the file; a command that needs only the state
-directory, such as `list` or `dag`, still runs, and warns when the project file is the one that is
-not UTF-8.
+of a URL hidden, and the rule. Pivot reads and writes each config file as UTF-8, whatever the
+codec of the locale. A config file that holds a byte that is not UTF-8 fails each command that
+reads its settings, in one line naming the file; a command that needs only the state directory,
+such as `list` or `dag`, still runs, and warns when the project file is the one that is not UTF-8.
 
 `--local` and `--global` show the values stored in that one file, as written, and exit 0 for any
 stored `core.state_dir`: `core.state_dir: 5` shows as `core.state_dir = 5 (local)`. Inside a
