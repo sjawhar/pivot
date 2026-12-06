@@ -66,15 +66,19 @@ def _redact_remote_value(value: Any) -> Any:
 
 
 def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
-    """Prepare remote JSON, numbering unsafe names only when listing a raw file."""
+    """Prepare remote JSON, numbering unsafe names only when listing a raw file.
+
+    A name `json.dumps` writes as a key (an integer, a float, a boolean, null) stays as YAML read
+    it; any other name gets the text the text form shows, after the same name rule.
+    """
     if not isinstance(value, dict):
         return _redact(_redact_remote_value(value))
     remotes = cast("dict[object, Any]", value)
     return {
         (
-            display.redact_remote_name(name, position=position if raw_listing else None)
-            if isinstance(name, str)
-            else name
+            name
+            if name is None or isinstance(name, (int, float))
+            else display.redact_remote_name(str(name), position=position if raw_listing else None)
         ): _redact(_redact_remote_value(url))
         for position, (name, url) in enumerate(remotes.items(), start=1)
     }
@@ -83,9 +87,9 @@ def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
 def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tuple[Any, ...], Any]:
     """Flatten a nested config dict to the key path of each value, as the file nests them.
 
-    A segment keeps the value YAML read: a mapping key can be an integer, a boolean or null,
-    and the path stays a tuple so a row still says which entry it comes from. `_render_key`
-    renders each segment for display.
+    A segment keeps the value YAML read: a mapping key can be an integer, a boolean, null, a date
+    or a complex key, and the path stays a tuple so a row still says which entry it comes from.
+    `_render_key` renders each segment for display.
     """
     result = dict[tuple[Any, ...], Any]()
     for key, value in data.items():
@@ -168,8 +172,9 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         key = _render_key(path)
         value = flat[path]
         if key == "remotes" and isinstance(value, dict):
-            # YAML can read a remote's key as an integer, a boolean or null; the row renders it
-            # as text, as `_render_key` renders every other segment, before the name rule applies
+            # YAML can read a remote's key as an integer, a boolean, null, a date or a complex key;
+            # the row renders it as text, as `_render_key` renders every other segment, before the
+            # name rule applies
             remotes_dict = cast("dict[object, Any]", value)
             for position, (remote_name, remote_url) in enumerate(remotes_dict.items(), start=1):
                 if use_global:
