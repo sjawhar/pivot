@@ -161,9 +161,10 @@ def isolate_session_home(tmp_path_factory: pytest.TempPathFactory) -> Generator[
     session fixtures and before the function-scoped ``isolate_home``.
 
     This process, and every program started with its environment, sees this empty ``HOME`` until
-    a test's own replaces it, so git, boto3 and uv's own config lose the shell's files there as
-    Pivot does. The ``pointed_back`` variables are first set to their paths under the shell's home,
-    where their programs look by default. None of them is Pivot's configuration.
+    a test's own replaces it, so boto3 loses the shell's ``~/.aws``, and git and uv lose their
+    config under the shell's home, except what they read through an ``XDG_CONFIG_HOME`` the shell
+    sets, as Pivot does. The ``pointed_back`` variables are first set to their paths under the
+    shell's home, where their programs look by default. None of them is Pivot's configuration.
 
     All are set through a ``pytest.MonkeyPatch`` of this fixture's own and put back when the
     session ends.

@@ -49,7 +49,7 @@ def test_it():
 
 **Never** manually reset these in individual tests or create duplicate fixtures. For a project of your own, use `set_project_root`, `pipeline_dir`, `mock_discovery`, or `isolated_pivot_dir(runner, tmp_path)` in place of `runner.isolated_filesystem()`.
 
-The test process sees none of your shell's `PIVOT*` variables except the suite inputs `PIVOT_TEST_UV`, `PIVOT_DIFFERENTIAL_SEEDS` and `PIVOT_IGNORE_GIT_CASES`, and no `VIRTUAL_ENV` or AWS profile. Git's background maintenance is off; a test that runs git in an environment without the test process's `GIT_*` variables must turn `maintenance.auto` off itself. Each test has a `HOME` of its own, and `PIVOT_CACHE_DIR` is unset. A test that needs one of these variables sets it with `monkeypatch`. `packages/pivot/tests/shell_isolation.py` has the details.
+The test process sees none of your shell's `PIVOT*` variables except the suite inputs `PIVOT_TEST_UV`, `PIVOT_DIFFERENTIAL_SEEDS` and `PIVOT_IGNORE_GIT_CASES`, and no `VIRTUAL_ENV` or AWS profile. Git's background maintenance is off; a test that runs git in an environment without the test process's `GIT_*` variables must turn `maintenance.auto` off itself, and so must a test that pushes to a local repository, because git starts its `receive-pack` without those variables (`test_release_workflow.py` sets it in its gitconfig). Each test has a `HOME` of its own, and `PIVOT_CACHE_DIR` is unset. A test that needs one of these variables sets it with `monkeypatch`. `packages/pivot/tests/shell_isolation.py` has the details.
 
 ### usefixtures
 
