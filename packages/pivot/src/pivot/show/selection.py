@@ -127,12 +127,13 @@ def _diff_outputs(
     ]()
     paths_by_identity = dict[types.ArtifactIdentity, list[str]]()
     for stage_name, outs in outs_by_stage.items():
-        committed = lock_data_by_stage[stage_name]
+        at_head = lock_data_by_stage[stage_name]
         entries = (
-            {} if committed is None else {entry["key"]: entry for entry in committed.data["outs"]}
+            {}
+            if at_head is None
+            else {entry["key"]: entry for entry in at_head.committed.data["outs"]}
         )
         state_dir = registry.get_stage_state_dir(stage_infos[stage_name], default_state_dir)
-        stages_dir = lock.get_stages_dir(state_dir)
         for out in outs:
             output_path = store.resolve_display_path(out)
             rel_path = project.to_relative_path(output_path, proj_root)
@@ -140,12 +141,12 @@ def _diff_outputs(
             entry = entries.get(out.identity.key)
             head = None if entry is None else lock.entry_hash_info(entry)
             listing_at_head: _HeadListing = ""
-            if head is not None and types.is_dir_hash(head):
-                listing_at_head = project.to_relative_path(
-                    listing.output_listing_path(stages_dir, out.identity), proj_root
-                )
-                if committed is not None and out.identity.key in committed.listings:
-                    listing_at_head = committed.listings[out.identity.key]
+            if head is not None and types.is_dir_hash(head) and at_head is not None:
+                listing_at_head = listing.output_listing_path(
+                    pathlib.Path(at_head.stages_rel), out.identity
+                ).as_posix()
+                if out.identity.key in at_head.committed.listings:
+                    listing_at_head = at_head.committed.listings[out.identity.key]
             head_path = rel_path if entry is None or "path" not in entry else entry["path"]
             if head is not None and head_path != rel_path:
                 moved_heads.setdefault(head_path, (head, paths, listing_at_head))

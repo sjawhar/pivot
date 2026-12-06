@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import functools
+import os
 import re
+import stat
 from typing import TYPE_CHECKING
 
 import hypothesis
@@ -8,10 +11,12 @@ import pytest
 import yaml
 from hypothesis import strategies as st
 
-from pivot import exceptions, project
+from pivot import config_files, exceptions, project
 from pivot.remote import config as remote_config
+from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 # -----------------------------------------------------------------------------
@@ -238,6 +243,9 @@ def test_remove_remote_not_found(config_project: Path) -> None:
 def test_remove_remote_clears_default(config_project: Path) -> None:
     remote_config.add_remote("origin", "s3://bucket/prefix")
     remote_config.set_default_remote("origin")
+    # Fills the merged-config cache with the default in effect, so a removal that leaves the
+    # cache stale fails the check below.
+    assert remote_config.get_default_remote() == "origin"
     remote_config.remove_remote("origin")
 
     assert remote_config.get_default_remote() is None
@@ -256,6 +264,16 @@ def test_list_remotes(config_project: Path) -> None:
     assert len(remotes) == 2
     assert "a" in remotes
     assert "b" in remotes
+
+
+def test_list_remotes_returns_a_copy_the_caller_may_change(config_project: Path) -> None:
+    remote_config.add_remote("origin", "s3://b/p")
+
+    remotes = remote_config.list_remotes()
+    remotes["other"] = "s3://o/p"
+
+    # The merged config is cached per process: a handed-out cached dict would keep the change.
+    assert remote_config.list_remotes() == {"origin": "s3://b/p"}
 
 
 # -----------------------------------------------------------------------------
@@ -324,3 +342,252 @@ def test_get_remote_url_not_found(config_project: Path) -> None:
 def test_get_remote_url_no_remotes(config_project: Path) -> None:
     with pytest.raises(exceptions.RemoteNotFoundError, match="No remotes configured"):
         remote_config.get_remote_url()
+
+
+# -----------------------------------------------------------------------------
+# Edits Keep the Rest of the File
+# -----------------------------------------------------------------------------
+
+_COMMENTED_CONFIG = "# keep this comment\ncore:\n  max_workers: 4\n"
+_COMMENTED_CONFIG_WITH_ORIGIN = (
+    "# keep this comment\ncore:\n  max_workers: 4\nremotes:\n  origin: s3://b/p\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("before", "edit", "after"),
+    [
+        pytest.param(
+            _COMMENTED_CONFIG,
+            functools.partial(remote_config.add_remote, "origin", "s3://b/p"),
+            _COMMENTED_CONFIG_WITH_ORIGIN,
+            id="add-remote",
+        ),
+        pytest.param(
+            _COMMENTED_CONFIG_WITH_ORIGIN + "default_remote: origin\n",
+            functools.partial(remote_config.remove_remote, "origin"),
+            _COMMENTED_CONFIG,
+            id="remove-remote",
+        ),
+    ],
+)
+def test_remote_edit_keeps_comments_and_other_keys(
+    config_project: Path, before: str, edit: Callable[[], None], after: str
+) -> None:
+    """Adding or removing a remote rewrites only the remote entries, as `config set` and
+    `config unset` do: the comment and the other keys stay."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(before)
+
+    edit()
+
+    assert config_path.read_text() == after
+
+
+def test_set_default_remote_to_a_missing_remote_creates_no_file(config_project: Path) -> None:
+    config_path = config_project / ".pivot" / "config.yaml"
+
+    with pytest.raises(exceptions.RemoteNotFoundError, match=r"^Remote 'x' not found$"):
+        remote_config.set_default_remote("x")
+
+    assert not config_path.exists()
+
+
+def test_add_remote_refuses_a_dotted_name_and_leaves_the_file_unchanged(
+    config_project: Path,
+) -> None:
+    """A dotted name is the key `config set remotes.a.b` refuses, with the same error."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(_COMMENTED_CONFIG)
+
+    with pytest.raises(
+        exceptions.ConfigValidationError, match=r"^Unknown config key: 'remotes\.a\.b'$"
+    ):
+        remote_config.add_remote("a.b", "s3://b/p")
+
+    assert config_path.read_bytes() == _COMMENTED_CONFIG.encode()
+
+
+def test_add_remote_refuses_a_config_that_is_not_a_mapping(config_project: Path) -> None:
+    """A file whose top level is a list holds no remotes to add to; it is left as it is."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text("- ab\n")
+
+    with pytest.raises(
+        exceptions.ConfigError,
+        match=rf"^Invalid config in {re.escape(str(config_path))}: .*not a mapping",
+    ):
+        remote_config.add_remote("origin", "s3://b/p")
+
+    assert config_path.read_text() == "- ab\n"
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param("# keep me\n", id="final-newline"),
+        pytest.param("# keep me", id="no-final-newline"),
+        pytest.param("%YAML 1.2\n---\n# keep me\n...\n", id="directive-and-markers"),
+        pytest.param("~\n# keep me\n", id="bare-null"),
+    ],
+)
+def test_add_remote_keeps_a_file_of_only_comments(config_project: Path, before: str) -> None:
+    """A project file that parses to no document keeps its comment lines and loses its other
+    lines (a directive, document markers, a bare null); the new remote follows them."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(before)
+
+    remote_config.add_remote("origin", "s3://b/p")
+
+    assert config_path.read_text() == "# keep me\nremotes:\n  origin: s3://b/p\n"
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param("\ufeff# keep me\n", id="one-comment"),
+        pytest.param("\ufeff# keep me\n# and me\n", id="two-comments"),
+    ],
+)
+def test_add_remote_keeps_the_comments_of_a_file_that_starts_with_a_byte_order_mark(
+    config_project: Path, before: str
+) -> None:
+    """A file of only comments that an editor saved with a UTF-8 byte order mark keeps every
+    comment, its first line included; the mark itself need not stay."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(before, encoding="utf-8")
+
+    remote_config.add_remote("origin", "s3://b/p")
+
+    expected = before.removeprefix("\ufeff") + "remotes:\n  origin: s3://b/p\n"
+    assert config_path.read_text(encoding="utf-8-sig") == expected
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param("  # keep me\n", id="no-mark"),
+        pytest.param("\ufeff  # keep me\n", id="byte-order-mark"),
+    ],
+)
+def test_add_remote_keeps_the_indent_of_the_first_comment(
+    config_project: Path, before: str
+) -> None:
+    """Only a byte order mark is taken off the first line of a file of only comments: the first
+    comment keeps its indent."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(before, encoding="utf-8")
+
+    remote_config.add_remote("origin", "s3://b/p")
+
+    assert (
+        config_path.read_text(encoding="utf-8-sig") == "  # keep me\nremotes:\n  origin: s3://b/p\n"
+    )
+
+
+def test_remove_remote_held_by_the_global_file_names_it_and_changes_no_file(
+    config_project: Path,
+) -> None:
+    """A remote only the global file holds is not in the project file: the error names the
+    global file and the command that removes the remote there, and neither file changes."""
+    global_path = config_files.get_global_config_path()
+    global_path.parent.mkdir(parents=True)
+    global_path.write_text("remotes:\n  g: s3://g/p\n")
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text("remotes:\n  origin: s3://b/p\n")
+
+    with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
+        remote_config.remove_remote("g")
+
+    message = str(exc_info.value)
+    assert str(global_path) in message, message
+    assert "pivot config unset --global remotes.g" in message, message
+    assert global_path.read_bytes() == b"remotes:\n  g: s3://g/p\n"
+    assert project_path.read_bytes() == b"remotes:\n  origin: s3://b/p\n"
+
+
+def test_remove_remote_names_the_global_file_while_another_project_value_is_invalid(
+    config_project: Path,
+) -> None:
+    """The global file itself is asked whether it holds the remote: an invalid value elsewhere in
+    the project file, which fails the merged config, does not hide that answer."""
+    global_path = config_files.get_global_config_path()
+    global_path.parent.mkdir(parents=True)
+    global_path.write_text("remotes:\n  g: s3://g/p\n")
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text("core:\n  max_workers: abc\n")
+
+    with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
+        remote_config.remove_remote("g")
+
+    message = str(exc_info.value)
+    assert str(global_path) in message, message
+    assert "pivot config unset --global remotes.g" in message, message
+    assert project_path.read_bytes() == b"core:\n  max_workers: abc\n"
+
+
+# -----------------------------------------------------------------------------
+# Edits Keep the File's Mode and Link
+# -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param(0o644, id="mode-644"), pytest.param(0o664, id="mode-664")]
+)
+def test_add_remote_keeps_the_mode_of_the_project_file(config_project: Path, mode: int) -> None:
+    """An edited project file keeps its own mode, not the umask's (0o664 under umask 0o022)."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text("core:\n  max_workers: 4\n")
+    config_path.chmod(mode)
+
+    with helpers.umask(0o022):
+        remote_config.add_remote("origin", "s3://b/p")
+
+    assert stat.S_IMODE(config_path.stat().st_mode) == mode
+
+
+@pytest.mark.parametrize(
+    "umask",
+    [
+        pytest.param(0o002, id="umask-002"),
+        pytest.param(0o022, id="umask-022"),
+        pytest.param(0o077, id="umask-077"),
+        pytest.param(0o277, id="umask-277-takes-the-owner-write-bit"),
+    ],
+)
+def test_add_remote_creates_the_project_file_private(config_project: Path, umask: int) -> None:
+    """A project file the edit creates is readable by its owner alone (0o600), whatever the
+    umask: a remote URL can hold credentials."""
+    config_path = config_project / ".pivot" / "config.yaml"
+
+    with helpers.umask(umask):
+        remote_config.add_remote("origin", "s3://b/p")
+
+    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        pytest.param(None, id="absolute"),
+        pytest.param("../elsewhere/config.yaml", id="relative"),
+    ],
+)
+def test_add_remote_writes_through_a_link_to_a_missing_project_file(
+    config_project: Path, relative: str | None
+) -> None:
+    """A project file that is a link to a file not yet made stays that link; the edit makes the
+    file it names, readable by its owner alone (0o600)."""
+    target = config_project / "elsewhere" / "config.yaml"
+    target.parent.mkdir()
+    config_path = config_project / ".pivot" / "config.yaml"
+    link = relative or str(target)
+    config_path.symlink_to(link)
+
+    with helpers.umask(0o022):
+        remote_config.add_remote("origin", "s3://b/p")
+
+    assert config_path.is_symlink(), "the project file is no longer a link"
+    assert os.readlink(config_path) == link
+    assert target.read_text() == "remotes:\n  origin: s3://b/p\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
