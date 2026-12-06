@@ -171,6 +171,30 @@ def test_a_refused_global_mapping_key_is_named_in_the_global_file(
 
 
 @pytest.mark.parametrize(
+    ("project_config", "key"),
+    [
+        pytest.param(b"remotes:\n  2024-01-01: s3://b/p\n", "datetime.date(2024, 1, 1)", id="date"),
+        pytest.param(b"remotes:\n  ~: s3://b/p\n", "None", id="null"),
+    ],
+)
+def test_a_refused_mapping_key_neither_string_nor_integer_is_named_in_its_file(
+    tmp_path: pathlib.Path, project_config: bytes, key: str
+) -> None:
+    """A project mapping key YAML reads as neither a string nor an integer, which pydantic's
+    location names by its `repr()`, is named in the project file by its mapping's key, as an
+    integer key is; no global file exists."""
+    root, home = _helper_project(tmp_path, project_config)
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config remotes in {_helper_project_file(root)}: {key}; "
+        + "expected Input should be a valid string",
+    )
+
+
+@pytest.mark.parametrize(
     ("project_config", "clause"),
     [
         pytest.param(
@@ -225,7 +249,8 @@ def test_a_refused_remote_url_is_named_without_its_credentials(
 def test_the_merged_config_read_raises_the_error_without_credentials(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The merged config error hides credentials in its text and suppresses pydantic's context."""
+    """The merged config error hides credentials in its text and carries no pydantic error,
+    neither as its cause nor as its context."""
     root, home = _helper_project(tmp_path, _CREDENTIALED_REMOTE)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(project, "_project_root_cache", root)
@@ -235,7 +260,7 @@ def test_the_merged_config_read_raises_the_error_without_credentials(
 
     assert str(raised.value) == _CREDENTIALED_CLAUSE.format(file=_helper_project_file(root))
     assert raised.value.__cause__ is None
-    assert raised.value.__suppress_context__
+    assert raised.value.__context__ is None
 
 
 def test_each_refused_value_has_its_own_clause_in_the_model_s_order(

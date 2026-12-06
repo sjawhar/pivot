@@ -6,7 +6,7 @@ import os
 import pathlib
 import secrets
 import stat
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Generator, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
 import pydantic
@@ -224,32 +224,39 @@ def _default_cache_dir() -> str:
         return str(cache_dir)
 
 
-def _invalid_remotes(
-    remotes: dict[object, object],
-) -> list[tuple[object, object, str]]:
-    """Return each remote entry that fails the configuration validator, in mapping order."""
-    invalid = list[tuple[object, object, str]]()
-    for name, remote in remotes.items():
+def _invalid_remotes(remotes: dict[str, str]) -> list[tuple[tuple[str, str], str, str]]:
+    """Return each remote entry that fails the configuration validator, in mapping order, as its
+    location ``("remotes", <name>)``, its URL and the validator's message."""
+    invalid = list[tuple[tuple[str, str], str, str]]()
+    for name, url in remotes.items():
         try:
-            models.PivotConfig.model_validate({"remotes": {name: remote}})
+            models.PivotConfig.model_validate({"remotes": {name: url}})
         except pydantic.ValidationError as error:
             detail = error.errors()[0]
-            invalid.append((name, remote, detail["msg"].removeprefix("Value error, ")))
+            invalid.append((("remotes", name), url, detail["msg"].removeprefix("Value error, ")))
     if not invalid:
         raise AssertionError("invalid remotes mapping contains no invalid entry")
     return invalid
 
 
 def _holds_location(data: object, location: tuple[str | int, ...]) -> bool:
-    """Whether the mapping holds the location, including a refused key or an item's container."""
+    """Whether the mapping holds the location, including a refused key or an item's container.
+
+    A string part also names a key that is not a string by its ``repr()``, as pydantic's location
+    names a date, a null, a float or a big integer key.
+    """
     current = data
     for part in location:
-        if part == "[key]" or not isinstance(current, Mapping):
+        if not isinstance(current, dict):
             return True
-        mapping = cast("Mapping[object, object]", current)
-        if part not in mapping:
-            return False
-        current = mapping[part]
+        for key, value in cast("dict[object, object]", current).items():
+            if key == part or (
+                isinstance(part, str) and not isinstance(key, str) and repr(key) == part
+            ):
+                current = value
+                break
+        else:
+            return part == "[key]"
     return True
 
 
@@ -264,37 +271,37 @@ def _format_config_validation_error(
 
     Each clause is ``Invalid config <key> in <file>: <value!r>; expected <rule>``. The key is the
     error's location up to its first part that is not a string, so a list item is named by its
-    list's key. The project file is named when ``project_data`` (the project file's data as its
-    read returned it) holds the full location, else the global file. The remotes validator's
-    refusal of a whole mapping is narrowed to each remote the model refuses on its own,
-    ``remotes.<name>`` with its URL, and the validator's message follows the value with no
-    ``expected``. Control characters in a key or a rule are escaped, so the words stay on one
-    line, and the credentials of every URL in them are hidden, for a library caller too.
+    list's key, and a refused mapping key is named by its mapping's key. The project file is
+    named when ``project_data`` (the project file's data as its read returned it) holds the full
+    location, else the global file. The remotes validator's refusal of a whole mapping is
+    narrowed to each remote the model refuses on its own, ``remotes.<name>`` with its URL, and
+    the validator's message follows the value with no ``expected``. Control characters in a key
+    or a rule are escaped, so the words stay on one line, and the credentials of every URL in
+    them are hidden, for a library caller too.
     """
-    clauses = list[str]()
+    refusals = list[tuple[tuple[str | int, ...], object, str]]()
     for detail in error.errors():
-        location = detail["loc"]
-        value = detail["input"]
-        entries: list[tuple[tuple[str | int, ...], object, str]]
-        if location == ("remotes",) and isinstance(value, dict) and value:
-            entries = [
-                (("remotes", str(name)), remote, rule)
-                for name, remote, rule in _invalid_remotes(cast("dict[object, object]", value))
-            ]
+        refused: object = detail["input"]
+        if detail["loc"] == ("remotes",) and refused and isinstance(refused, dict):
+            # The remotes validator runs after the `dict[str, str]` check: names and URLs are str
+            refusals.extend(_invalid_remotes(cast("dict[str, str]", refused)))
         else:
             message = detail["msg"].removeprefix("Value error, ")
-            entries = [(location, value, f"expected {message}")]
-        for location, value, rule in entries:
-            key_parts = list[str]()
-            for part in location:
-                if not isinstance(part, str):
-                    break
-                key_parts.append(part)
-            path = project_path if _holds_location(project_data, location) else global_path
-            key = display.escape_control(".".join(key_parts))
-            clauses.append(
-                f"Invalid config {key} in {path}: {value!r}; {display.escape_control(rule)}"
-            )
+            refusals.append((detail["loc"], refused, f"expected {message}"))
+    clauses = list[str]()
+    for location, refused, rule in refusals:
+        # A refused mapping key is the part before pydantic's `[key]`: name its mapping instead
+        named = location[:-2] if location[-1:] == ("[key]",) else location
+        key_parts = list[str]()
+        for part in named:
+            if not isinstance(part, str):
+                break
+            key_parts.append(part)
+        path = project_path if _holds_location(project_data, location) else global_path
+        key = display.escape_control(".".join(key_parts))
+        clauses.append(
+            f"Invalid config {key} in {path}: {refused!r}; {display.escape_control(rule)}"
+        )
     return display.redact_url_credentials(". ".join(clauses))
 
 
@@ -311,9 +318,10 @@ def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
     try:
         return models.PivotConfig.model_validate(merged)
     except pydantic.ValidationError as e:
-        raise exceptions.ConfigValidationError(
-            _format_config_validation_error(e, project_path, project_data, global_path)
-        ) from None
+        message = _format_config_validation_error(e, project_path, project_data, global_path)
+    # Raised after the `try` statement, so pydantic's error, whose text holds every URL as
+    # written, is neither its cause nor its context
+    raise exceptions.ConfigValidationError(message)
 
 
 def get_merged_config() -> models.PivotConfig:
