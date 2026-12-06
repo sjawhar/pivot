@@ -11,6 +11,7 @@ import builtins
 import codecs
 import collections
 import collections.abc as collections_abc
+import concurrent.futures.process
 import contextlib
 import ctypes
 import dataclasses
@@ -21,6 +22,11 @@ import importlib._bootstrap as importlib_bootstrap
 import importlib.util
 import inspect
 import logging
+import multiprocessing
+import multiprocessing.connection
+import multiprocessing.managers
+import multiprocessing.pool
+import multiprocessing.util
 import os
 import pathlib
 import queue
@@ -46,6 +52,7 @@ from typing import (
     override,
 )
 
+import loky.process_executor
 import psutil
 import pydantic
 
@@ -87,6 +94,7 @@ from pivot.types import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
     from multiprocessing import Queue
+    from multiprocessing.process import BaseProcess
     from types import ModuleType, TracebackType
 
 
@@ -2164,39 +2172,40 @@ def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, 
         return func(**kwargs)
 
 
-# Recheck pool state while waiting: a terminated pool never finishes its pending results.
+# How often a wait rechecks what can end it early: a terminated pool never finishes its pending
+# results, and an owner can take over a child the child sweep waits on.
 _POOL_POLL_S = 0.05
+# How often the job-end wait rechecks a manager thread's wakeup pipe and an open pool's workers.
+_SYNC_POLL_S = 0.005
+# Each executor module whose records the job-end wait reads, with the attribute of its manager
+# thread that holds the lock under which the executor starts a worker and adds it to `processes`.
+_EXECUTOR_MODULES: tuple[tuple[ModuleType, str], ...] = (
+    (concurrent.futures.process, "shutdown_lock"),
+    (loky.process_executor, "processes_management_lock"),
+)
 
 
 def _wait_for_stage_pools() -> None:
     """Finish pool work and join unowned children before the job ends, leaving cached pools open.
 
     Called before output handling while the stage counts as running, so stop handlers interrupt
-    the wait. Repeat after any work, since callbacks can create more. Only already-loaded
-    CPython and supported loky records are inspected; the child sweep reads only joblib's
-    LokyProcess class. The four limits are documented in docs/architecture/execution.md.
+    the wait. Repeat after any work, since callbacks can create more. Only CPython and supported
+    loky records are inspected; the child sweep reads only joblib's LokyProcess class. The four
+    limits are documented in docs/architecture/execution.md.
     """
     joined_pools = dict[int, Any]()
-    while _finish_stage_pools(joined_pools):
+    swept_children = dict[int, Any]()
+    while _finish_stage_pools(joined_pools, swept_children):
         pass
 
 
-def _finish_stage_pools(joined_pools: dict[int, Any]) -> bool:
+def _finish_stage_pools(joined_pools: dict[int, Any], swept_children: dict[int, Any]) -> bool:
     """Run one pass and report whether an executor, pool or child was waited on."""
-    executor_modules = (
-        sys.modules.get("concurrent.futures.process"),
-        sys.modules.get("loky.process_executor"),
-    )
-    util = sys.modules.get("multiprocessing.util")
-    pool_module = sys.modules.get("multiprocessing.pool")
     waited = False
-    for module in executor_modules:
-        if module is not None:
-            waited = _drain_executors(module) or waited
-    if util is not None and pool_module is not None:
-        waited = _drain_pools(_live_pools(util, pool_module), pool_module, joined_pools) or waited
-    owned = _owned_children(executor_modules, util, pool_module)
-    return _sweep_children(owned) or waited
+    for module, _ in _EXECUTOR_MODULES:
+        waited = _drain_executors(module) or waited
+    waited = _drain_pools(_live_pools(), joined_pools) or waited
+    return _sweep_children(swept_children) or waited
 
 
 def _snapshot(view: Callable[[], Iterable[Any]]) -> tuple[Any, ...]:
@@ -2212,27 +2221,60 @@ def _drain_executors(module: ModuleType) -> bool:
     """Join shutting-down managers without waiting on their futures; drain open executors.
 
     Open executors must stay open for later jobs. Never set _global_shutdown: later submit()
-    calls would fail. A shutting-down manager handles cancellation itself.
+    calls would fail. A shutting-down manager handles cancellation itself. An open executor is
+    drained once a sync with its manager thread (`_sync_manager_loop`) ends with no unfinished
+    task and no task submitted since the sync began.
     """
     waited = False
     for manager, wakeup in _snapshot(module._threads_wakeups.items):
+        synced_at: int | None = None
         while manager.is_alive():
             if manager.is_shutting_down():
                 _wake(wakeup)
                 manager.join()
                 waited = True
                 break
+            # Read before the pending tasks, so that a task submitted after them changes it.
+            submitted = _submitted(manager)
             pending = [
                 item.future
                 for item in _snapshot(manager.pending_work_items.values)
                 if not item.future.done()
             ]
-            if not pending:
+            if pending:
+                waited = True
+                # A callback of these futures can submit more work, or shut the executor down.
+                _wait_until_done(pending)
+            elif submitted != synced_at:
+                # Tasks submitted since the last sync are done, and their callbacks may still run.
+                waited = waited or synced_at is not None
+                _sync_manager_loop(manager, wakeup)
+                synced_at = submitted
+            else:
                 break
-            waited = True
-            # A callback of these futures can submit more work, or shut the executor down.
-            _wait_until_done(pending)
     return waited
+
+
+def _submitted(manager: Any) -> int:
+    """How many tasks the manager thread's executor has taken (``_queue_count``), or -1 once the
+    executor is collected and can take no more."""
+    executor = manager.executor_reference()
+    return -1 if executor is None else executor._queue_count
+
+
+def _sync_manager_loop(manager: Any, wakeup: Any) -> None:
+    """Return once an open executor's manager thread has come back to its wait for results.
+
+    Both managers take a future out of ``pending_work_items`` and set its result before they run
+    its done callbacks, so a stage can return while a callback, which may submit more work, still
+    runs. Each manager clears its wakeup pipe each time its wait for a result or a wakeup ends,
+    and it starts that wait only after the last result's callbacks and any worker replacement:
+    a wakeup sent now stays unread until the manager comes back to that wait.
+    """
+    _wake(wakeup)
+    pause = threading.Event()
+    while manager.is_alive() and not manager.is_shutting_down() and _wakeup_pending(wakeup):
+        pause.wait(_SYNC_POLL_S)
 
 
 def _wake(wakeup: Any) -> None:
@@ -2244,6 +2286,19 @@ def _wake(wakeup: Any) -> None:
                 thread_wakeup.wakeup()
         else:
             wakeup.wakeup()
+
+
+def _wakeup_pending(wakeup: Any) -> bool:
+    """Whether a manager's wakeup pipe still holds a wakeup, read under the lock its closing
+    takes: the wakeup's own in CPython, the executor's shutdown lock in loky."""
+    thread_wakeup = cast("tuple[Any, Any]", wakeup)[1] if isinstance(wakeup, tuple) else wakeup
+    reader = getattr(thread_wakeup, "_reader", None)
+    if reader is None:
+        return False
+    lock = cast("tuple[Any, Any]", wakeup)[0] if isinstance(wakeup, tuple) else wakeup._lock
+    with contextlib.suppress(OSError, ValueError), lock:
+        return not thread_wakeup._closed and bool(reader.poll())
+    return False
 
 
 def _wait_until_done(futures: Sequence[Any]) -> None:
@@ -2273,13 +2328,14 @@ class _CountDown:
                 self.finished.set()
 
 
-def _finalized_objects(util: ModuleType) -> list[tuple[Any, Any]]:
+def _finalized_objects() -> list[tuple[Any, Any]]:
     """Pair live objects with their finalizers, without invoking any finalizer.
 
     Snapshot keys then look up each entry, as util._run_finalizers does: GC or other threads
     can remove entries meanwhile.
     """
-    registry = util._finalizer_registry
+    # Typeshed does not declare `_finalizer_registry`.
+    registry = vars(multiprocessing.util)["_finalizer_registry"]
     found = list[tuple[Any, Any]]()
     for key in list(registry):
         finalizer = registry.get(key)
@@ -2303,24 +2359,22 @@ def _is_pool_finalizer(finalizer: Any, pool_class: type) -> bool:
     )
 
 
-def _live_pools(util: ModuleType, pool_module: ModuleType) -> list[Any]:
+def _live_pools() -> list[Any]:
     """Find live Pools and subclasses by their finalizers, which must never be run."""
     return [
         pool
-        for finalizer, pool in _finalized_objects(util)
-        if _is_pool_finalizer(finalizer, pool_module.Pool)
+        for finalizer, pool in _finalized_objects()
+        if _is_pool_finalizer(finalizer, multiprocessing.pool.Pool)
     ]
 
 
-def _drain_pools(
-    pools: Sequence[Any], pool_module: ModuleType, joined_pools: dict[int, Any]
-) -> bool:
+def _drain_pools(pools: Sequence[Any], joined_pools: dict[int, Any]) -> bool:
     """Drain open pools without closing them, and join closed pools once per job-end wait."""
     waited = False
     for pool in pools:
-        if pool._state == pool_module.RUN:
-            waited = _finish_pool_tasks(pool, pool_module) or waited
-        if pool._state == pool_module.CLOSE and id(pool) not in joined_pools:
+        if pool._state == multiprocessing.pool.RUN:
+            waited = _finish_pool_tasks(pool) or waited
+        if pool._state == multiprocessing.pool.CLOSE and id(pool) not in joined_pools:
             pool.join()
             # A closed pool keeps its finalizer registered even after join().
             joined_pools[id(pool)] = pool
@@ -2328,96 +2382,131 @@ def _drain_pools(
     return waited
 
 
-def _finish_pool_tasks(pool: Any, pool_module: ModuleType) -> bool:
+def _finish_pool_tasks(pool: Any) -> bool:
     """Drain unfinished cache entries while the pool and its result handler keep running."""
     waited = False
-    while _pool_running(pool, pool_module):
-        entries = [
+    while _pool_running(pool):
+        entries: list[Any] = [
             entry
             for entry in _snapshot(pool._cache.values)
-            if not (isinstance(entry, pool_module.ApplyResult) and entry.ready())
+            if not (isinstance(entry, multiprocessing.pool.ApplyResult) and entry.ready())
         ]
         if not entries:
             break
         waited = True
         for entry in entries:
-            _wait_for_pool_entry(pool, pool_module, entry)
+            _wait_for_pool_entry(pool, entry)
     return waited
 
 
-def _pool_running(pool: Any, pool_module: ModuleType) -> bool:
+def _pool_running(pool: Any) -> bool:
     """Whether ``pool`` is open and its result handler still delivers its results."""
-    return pool._state == pool_module.RUN and pool._result_handler.is_alive()
+    return pool._state == multiprocessing.pool.RUN and pool._result_handler.is_alive()
 
 
-def _wait_for_pool_entry(pool: Any, pool_module: ModuleType, entry: Any) -> None:
+def _wait_for_pool_entry(pool: Any, entry: Any) -> None:
     """Wait for ApplyResult readiness or IMapIterator cache removal, rechecking pool state."""
-    if isinstance(entry, pool_module.ApplyResult):
-        while not entry.ready() and _pool_running(pool, pool_module):
+    if isinstance(entry, multiprocessing.pool.ApplyResult):
+        while not entry.ready() and _pool_running(pool):
             entry.wait(timeout=_POOL_POLL_S)
-    elif isinstance(entry, pool_module.IMapIterator):
-        with entry._cond:
-            while entry._job in pool._cache and _pool_running(pool, pool_module):
-                entry._cond.wait(timeout=_POOL_POLL_S)
+    elif isinstance(entry, multiprocessing.pool.IMapIterator):
+        _wait_for_imap(pool, entry)
     else:
         threading.Event().wait(0.01)
 
 
-def _owned_children(
-    executor_modules: Sequence[ModuleType | None],
-    util: ModuleType | None,
-    pool_module: ModuleType | None,
-) -> set[int]:
+def _wait_for_imap(pool: Any, imap: Any) -> None:
+    """Wait until an imap's job leaves the pool's cache, which its last result does."""
+    with imap._cond:
+        while imap._job in pool._cache and _pool_running(pool):
+            imap._cond.wait(timeout=_POOL_POLL_S)
+
+
+def _owned_children() -> set[int]:
     """Collect child identities from live executor managers, open pools and live BaseManagers.
 
-    A manager finalizer holds its server process as its first argument.
+    Read an executor's workers under the lock it holds while it starts one and adds it to
+    ``processes``, and an open pool's once its worker handler has added each worker it started,
+    so a replacement started before the caller read ``active_children()`` is found here. A
+    manager finalizer holds its server process as its first argument.
     """
     owned = set[int]()
-    for module in executor_modules:
-        if module is None:
-            continue
+    for module, lock_name in _EXECUTOR_MODULES:
         for manager in _snapshot(module._threads_wakeups.keys):
             if manager.is_alive():
-                owned.update(id(child) for child in _snapshot(manager.processes.values))
-    if util is None:
-        return owned
-    finalized = _finalized_objects(util)
-    if pool_module is not None:
-        for finalizer, pool in finalized:
-            if _is_pool_finalizer(finalizer, pool_module.Pool) and pool._state == pool_module.RUN:
-                owned.update(id(child) for child in tuple(pool._pool))
-    base_manager = getattr(sys.modules.get("multiprocessing.managers"), "BaseManager", None)
-    if isinstance(base_manager, type):
-        for finalizer, manager in finalized:
-            args = getattr(finalizer, "_args", ())
-            if isinstance(manager, base_manager) and args:
-                owned.add(id(args[0]))
+                with getattr(manager, lock_name):
+                    owned.update(id(child) for child in _snapshot(manager.processes.values))
+    finalized = _finalized_objects()
+    for finalizer, pool in finalized:
+        if (
+            _is_pool_finalizer(finalizer, multiprocessing.pool.Pool)
+            and pool._state == multiprocessing.pool.RUN
+        ):
+            _wait_for_pool_workers(pool)
+            owned.update(id(child) for child in tuple(pool._pool))
+    for finalizer, manager in finalized:
+        args = getattr(finalizer, "_args", ())
+        if isinstance(manager, multiprocessing.managers.BaseManager) and args:
+            owned.add(id(args[0]))
     return owned
 
 
-def _sweep_children(owned: set[int]) -> bool:
-    """Terminate unowned daemon children, then join all unowned children.
+def _wait_for_pool_workers(pool: Any) -> None:
+    """Wait while an open pool's worker handler may hold a worker it started but has not yet
+    added to ``_pool``: ``_repopulate_pool_static`` starts each replacement, then appends it."""
+    pause = threading.Event()
+    while (
+        len(pool._pool) < pool._processes
+        and _pool_running(pool)
+        and pool._worker_handler.is_alive()
+    ):
+        pause.wait(_SYNC_POLL_S)
 
-    Skip joblib's vendored LokyProcess by class; read no executor records from that copy.
+
+def _sweep_children(swept_children: dict[int, Any]) -> bool:
+    """Terminate unowned daemon children, then join all unowned children, once per job-end wait.
+
+    Read the children before their owners (``_owned_children``), so a worker that an executor
+    or a pool starts in between is found owned. Skip each child swept before in this wait: a
+    child another reaper collected stays in ``active_children()``. Skip joblib's vendored
+    LokyProcess by class; read no executor records from that copy.
     """
-    multiprocessing_module = sys.modules.get("multiprocessing")
-    if multiprocessing_module is None:
-        return False
     joblib_process = getattr(
         sys.modules.get("joblib.externals.loky.backend.process"), "LokyProcess", None
     )
-    children = [
+    candidates = [
         child
-        for child in multiprocessing_module.active_children()
-        if id(child) not in owned
+        for child in multiprocessing.active_children()
+        if id(child) not in swept_children
         and not (isinstance(joblib_process, type) and isinstance(child, joblib_process))
     ]
+    if not candidates:
+        return False
+    owned = _owned_children()
+    children = [child for child in candidates if id(child) not in owned]
     for child in children:
         if child.daemon:
             child.terminate()
     for child in children:
-        child.join()
+        if _join_unowned(child):
+            swept_children[id(child)] = child
     return bool(children)
+
+
+def _join_unowned(child: BaseProcess) -> bool:
+    """Join ``child`` once it exits and report True, or report False once an owner holds it.
+
+    Wait on its sentinel, not on ``is_alive()``: a child that another reaper collected, or that
+    exited while SIGCHLD was ignored, stays alive to ``multiprocessing``, whose ``Popen.poll()``
+    takes ECHILD for a child still running, but its sentinel is ready once it exits.
+    """
+    while not multiprocessing.connection.wait([child.sentinel], timeout=_POOL_POLL_S):
+        if id(child) in _owned_children():
+            return False
+    if id(child) in _owned_children():
+        return False
+    child.join()
+    return True
 
 
 def _load_dep_from_path(ref: types.ArtifactRef, path: pathlib.Path) -> Any:

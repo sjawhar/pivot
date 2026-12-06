@@ -170,18 +170,25 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     returns or raises, before outputs are read or written (`worker._wait_for_stage_pools`).
     `_stop.stage_running` stays true so SIGINT and SIGTERM raise `WorkerTerminated` during the
     wait. An already-stopped stage skips it. The wait never exits the worker on its own.
-    A shut-down or unreferenced `concurrent.futures` or already-imported `loky` executor has its
-    manager thread woken and joined, without waiting on its futures. An open executor finishes
-    pending futures, counts cancelled ones as done through callbacks, and stays open. Never set
+    A shut-down or unreferenced `concurrent.futures` or `loky` executor has its manager thread
+    woken and joined, without waiting on its futures. An open executor finishes pending futures,
+    counts cancelled ones as done through callbacks, and stays open. A future's result can be
+    ready while its callbacks still run: once no unfinished futures remain, send a `_ThreadWakeup`
+    and wait for the manager to clear its pipe on returning to its wait for results. Recheck
+    shutdown, pending futures and the executor's submission count after syncing. Never set
     `_global_shutdown`, which would refuse later submissions. An open `multiprocessing.Pool`
     or subclass finishes pending work and stays open; a closed one is joined. Match its
     `_terminate_pool` finalizer by the bound class so inherited methods count, and never run
-    any finalizer, which would abort pending work. The child sweep leaves open executors'
-    workers, open pools' workers and managers' servers alone; it terminates unowned daemon
-    children, then joins all unowned children. A direct `LokyProcess` of loky is unowned unless
-    an executor's manager thread holds it in `processes`. Repeat after a pass that waited.
-    `test_job_end_wait_private_records_match_cpython_and_loky` checks the CPython 3.13 and
-    supported loky records before their version bounds change.
+    any finalizer, which would abort pending work. Read candidate children before their owners.
+    Read executor workers under `shutdown_lock` in CPython or `processes_management_lock` in
+    loky; wait for an open pool's worker handler to append any replacements it started. Leave
+    open executors' workers, open pools' workers and managers' servers alone. Terminate unowned
+    daemon children, then wait for each unowned child's exit sentinel and join it, rechecking
+    ownership during the wait. Keep each swept child for this job-end wait so an already-reaped
+    child still in `active_children()` is not joined again. A direct `LokyProcess` of loky is
+    unowned unless an executor's manager thread holds it in `processes`. Repeat after a pass
+    that waited. `test_job_end_wait_private_records_match_cpython_and_loky` checks the CPython
+    3.13 and supported loky records before their version bounds change.
     Four limits remain: a thread that outlives its stage, including what it loads from pipes,
     queues, manager proxies or subprocess output; module state in children of pools kept open
     across jobs; messages children left in queues, pipes or connections that outlive the job;

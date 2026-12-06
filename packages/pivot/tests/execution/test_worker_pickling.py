@@ -31,11 +31,15 @@ and the module as the job's own copy of it, else into a namespace and as a modul
 job, and the job's end drops them.
 Those tests run in this process and start no other.
 
-A job ends only once the process pools and child processes the worker can still hear from have
-finished their work (``executor.worker._wait_for_stage_pools``). The test of the private records
-that wait reads, and the tests of where a job runs it, start no process. Each
-``test_job_end_wait_process_*`` test starts real pools or processes, bounds each of its waits, and
-stops what it started when it ends.
+Unless a stop reached its stage, a job ends only once the process pools and child processes the
+worker can still hear from have finished their work, a daemon child being terminated rather than
+waited for (``executor.worker._wait_for_stage_pools``). The wait has four documented limits
+(``docs/architecture/execution.md``): a thread that outlives its stage, module state in the
+children of a pool kept open, messages left in channels that outlive the job, and joblib's
+vendored loky. The other tests of that wait start no process: they read its private records,
+where a job runs it, and what it does to records and stand-in children made in this process.
+Each ``test_job_end_wait_process_*`` test starts real pools or processes, bounds each of its
+waits, and stops what it started when it ends.
 """
 
 from __future__ import annotations
@@ -58,9 +62,11 @@ import io
 import logging
 import math
 import multiprocessing
+import multiprocessing.connection
 import multiprocessing.context
 import multiprocessing.managers
 import multiprocessing.pool
+import multiprocessing.popen_fork
 import multiprocessing.process
 import multiprocessing.util
 import os
@@ -3208,6 +3214,9 @@ def test_a_cloudpickle_without_the_class_tracker_is_refused_with_the_supported_r
 _TASK_S = 1.0
 # How long a test waits for anything, past which a wait that does not end fails the test.
 _BOUND_S = 60.0
+# How long a test gives a wait that should still be waiting to end, and how long a stand-in
+# owner takes to add a worker it started to its records.
+_SETTLE_S = 0.2
 _SPAWN = multiprocessing.get_context("spawn")
 
 
@@ -3241,6 +3250,15 @@ def _helper_assignments(function: Callable[..., object]) -> set[str]:
     }
 
 
+def _helper_calls(function: Callable[..., object]) -> set[str]:
+    """The calls in ``function``'s source, as ``ast.unparse`` writes them."""
+    return {
+        ast.unparse(node)
+        for node in ast.walk(_helper_source_tree(function))
+        if isinstance(node, ast.Call)
+    }
+
+
 def _helper_finalize_call(function: Callable[..., object]) -> ast.Call:
     """The one ``util.Finalize(...)`` call in ``function``'s source."""
     (call,) = [
@@ -3259,20 +3277,22 @@ def test_job_end_wait_private_records_match_cpython_and_loky() -> None:
     the tests of cloudpickle's private methods fail for cloudpickle."""
     executors = (
         (
-            "concurrent.futures",
-            vars(concurrent.futures.process),
-            set[str](),
+            concurrent.futures.process,
+            {"_closed", "_lock", "_reader"},
             "_threads_wakeups[self._executor_manager_thread] = self._executor_manager_thread_wakeup",
         ),
         (
-            "loky",
-            vars(loky.process_executor),
-            {"processes_management_lock"},
+            loky.process_executor,
+            {"_closed", "_reader"},
             "_threads_wakeups[self._executor_manager_thread] = "
             + "(self._shutdown_lock, self._executor_manager_thread_wakeup)",
         ),
     )
-    for name, records, more_attributes, wakeup_entry in executors:
+    worker_locks = dict(worker._EXECUTOR_MODULES)
+    assert worker_locks.keys() == {module for module, _, _ in executors}, "the executor modules"
+    for module, wakeup_attributes, wakeup_entry in executors:
+        name = module.__name__
+        records = vars(module)
         manager_thread = records["_ExecutorManagerThread"]
         assert isinstance(records["_threads_wakeups"], weakref.WeakKeyDictionary), name
         assert issubclass(manager_thread, threading.Thread), f"{name}: is_alive() and join()"
@@ -3281,15 +3301,27 @@ def test_job_end_wait_private_records_match_cpython_and_loky() -> None:
             "executor_reference",
             "pending_work_items",
             "processes",
-            "shutdown_lock",
-            "thread_wakeup",
-            *more_attributes,
+            worker_locks[module],
         } <= _helper_self_attributes(manager_thread.__init__), f"{name}: the manager's attributes"
+        assert "self.thread_wakeup = executor._executor_manager_thread_wakeup" in (
+            _helper_assignments(manager_thread.__init__)
+        ), f"{name}: the manager clears the wakeup that _threads_wakeups holds"
+        assert "self.thread_wakeup.clear()" in _helper_calls(
+            vars(manager_thread)["wait_result_broken_or_wakeup"]
+        ), f"{name}: the manager clears its wakeup as each wait for a result or a wakeup ends"
         assert callable(records["_ThreadWakeup"].wakeup), name
+        assert wakeup_attributes <= _helper_self_attributes(records["_ThreadWakeup"].__init__), (
+            f"{name}: the wakeup's pipe, its closed flag and the lock its closing takes"
+        )
         assert "future" in _helper_self_attributes(records["_WorkItem"].__init__), name
-        assert wakeup_entry in _helper_assignments(
-            records["ProcessPoolExecutor"]._start_executor_manager_thread
-        ), f"{name}: what _threads_wakeups holds for each manager thread"
+        executor = records["ProcessPoolExecutor"]
+        assert "_queue_count" in _helper_self_attributes(executor.__init__), name
+        assert "_queue_count" in _helper_self_attributes(executor.submit), (
+            f"{name}: submit() counts each task it takes"
+        )
+        assert wakeup_entry in _helper_assignments(executor._start_executor_manager_thread), (
+            f"{name}: what _threads_wakeups holds for each manager thread"
+        )
 
     assert isinstance(vars(multiprocessing.util)["_finalizer_registry"], dict)
     assert {"_callback", "_weakref", "_args"} <= _helper_self_attributes(
@@ -3309,9 +3341,16 @@ def test_job_end_wait_private_records_match_cpython_and_loky() -> None:
         "self",
         "self._terminate_pool",
     ], "a pool's finalizer"
-    assert {"_state", "_cache", "_pool", "_result_handler"} <= _helper_self_attributes(
-        pools.Pool.__init__
-    ), "a pool's state, pending tasks, workers and result handler"
+    assert {
+        "_state",
+        "_cache",
+        "_pool",
+        "_processes",
+        "_result_handler",
+        "_worker_handler",
+    } <= _helper_self_attributes(pools.Pool.__init__), (
+        "a pool's state, pending tasks, workers, worker count, result handler and worker handler"
+    )
     assert callable(vars(pools.ApplyResult)["wait"]), "an apply_async task's wait()"
     assert callable(vars(pools.ApplyResult)["ready"]), "an apply_async task's ready()"
     imap_init = vars(pools.IMapIterator)["__init__"]
@@ -3547,7 +3586,9 @@ def _helper_bounded_wait(function: Callable[[], object]) -> float:
 
 @final
 class _HelperOpenManagerThread:
-    """Executor-manager records without starting any executor or process."""
+    """Executor-manager records without starting any executor or process: the manager thread of
+    an executor that has taken no task, with both locks under which an executor adds a worker to
+    ``processes`` (``shutdown_lock`` in CPython, ``processes_management_lock`` in loky)."""
 
     def __init__(
         self,
@@ -3558,9 +3599,14 @@ class _HelperOpenManagerThread:
     ) -> None:
         self.pending_work_items = pending_work_items
         self.processes = processes
+        self.shutdown_lock = threading.Lock()
+        self.processes_management_lock = threading.Lock()
         self.checks = 0
         self.joined = False
         self.closing = closing
+
+    def executor_reference(self) -> types.SimpleNamespace:
+        return types.SimpleNamespace(_queue_count=0)
 
     def is_alive(self) -> bool:
         return not self.joined
@@ -3571,6 +3617,20 @@ class _HelperOpenManagerThread:
 
     def join(self) -> None:
         self.joined = True
+
+
+@final
+class _HelperWakeup(concurrent.futures.process._ThreadWakeup):
+    """The wakeup of a manager thread that reads each wakeup at once: ``wakeup()`` counts the call
+    and leaves the pipe empty."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wakeups = 0
+
+    @override
+    def wakeup(self) -> None:
+        self.wakeups += 1
 
 
 def _helper_job_end_records(
@@ -3643,7 +3703,7 @@ def test_job_end_wait_counts_a_cancelled_future_of_an_open_executor_as_finished(
         },
         {},
     )
-    _helper_job_end_records(monkeypatch, {manager: None}, list)
+    _helper_job_end_records(monkeypatch, {manager: _HelperWakeup()}, list)
     finisher = threading.Timer(0.2, running.set_result, ("done",))
     finisher.start()
     try:
@@ -3660,11 +3720,14 @@ def test_job_end_wait_counts_a_cancelled_future_of_an_open_executor_as_finished(
 
 @final
 class _HelperPoolRecord:
-    """A pool's records without starting any process or pool."""
+    """A pool's records without starting any process or pool: ``handler`` stands for both its
+    result handler and its worker handler."""
 
-    def __init__(self, state: str, handler: threading.Thread) -> None:
+    def __init__(self, state: str, handler: threading.Thread, *, processes: int = 0) -> None:
         self._state = state
         self._result_handler = handler
+        self._worker_handler = handler
+        self._processes = processes
         self._cache = dict[int, object]()
         self._pool = list[object]()
         self.joined = False
@@ -3725,11 +3788,19 @@ def test_job_end_wait_drains_pool_records_without_starting_a_pool(
 
 @final
 class _HelperChild:
-    """A stand-in for a child process that notes what the job-end wait does to it."""
+    """A stand-in for a child process that has exited, which notes what the job-end wait does to
+    it."""
 
     def __init__(self, *, daemon: bool) -> None:
         self.daemon = daemon
         self.calls = list[str]()
+        # The read end of a pipe whose write end is closed, as a child's sentinel is once it exits.
+        self._exited, writer = multiprocessing.Pipe(duplex=False)
+        writer.close()
+
+    @property
+    def sentinel(self) -> int:
+        return self._exited.fileno()
 
     def terminate(self) -> None:
         self.calls.append("terminate")
@@ -3773,7 +3844,7 @@ def test_job_end_wait_joins_each_child_that_no_open_executor_or_manager_owns(
     executor_manager = _HelperOpenManagerThread({}, {1: executor_worker})
     _helper_job_end_records(
         monkeypatch,
-        {executor_manager: None},
+        {executor_manager: _HelperWakeup()},
         _HelperChildren(
             [daemon_child, plain_child, executor_worker, manager_server, joblib_worker]
         ),
@@ -3789,6 +3860,374 @@ def test_job_end_wait_joins_each_child_that_no_open_executor_or_manager_owns(
     assert plain_child.calls == ["join"], "a non-daemon child is joined"
     assert executor_worker.calls == [], "an open executor's worker is left alone"
     assert manager_server.calls == [], "a live manager's server process is left alone"
+
+
+@final
+class _HelperExecutor:
+    """What a ``concurrent.futures`` executor holds for its manager thread, with the bookkeeping of
+    its ``submit()`` but no worker process: the test sends each task's result itself."""
+
+    def __init__(self) -> None:
+        self._shutdown_thread = False
+        self._queue_count = 0
+        # `_WorkItem` is generic only in typeshed.
+        self._pending_work_items: dict[int, concurrent.futures.process._WorkItem[Any]] = {}
+        self._executor_manager_thread_wakeup = concurrent.futures.process._ThreadWakeup()
+
+    def submit(self, fn: Callable[[], object]) -> concurrent.futures.Future[Any]:
+        """Add a task already running on a worker, as ``ProcessPoolExecutor.submit()`` adds one."""
+        future = concurrent.futures.Future[Any]()
+        assert future.set_running_or_notify_cancel(), "a new future can start running"
+        self._pending_work_items[self._queue_count] = concurrent.futures.process._WorkItem(
+            future, fn, (), {}
+        )
+        self._queue_count += 1
+        self._executor_manager_thread_wakeup.wakeup()
+        return future
+
+
+@final
+class _HelperManagerLoop(concurrent.futures.process._ExecutorManagerThread):
+    """A ``concurrent.futures`` manager thread with no worker process. Its loop is the manager's
+    own ``wait_result_broken_or_wakeup()``, which clears the wakeup pipe, then its own
+    ``process_result_item()``, over the results the test sends on ``results`` as a worker sends
+    them. It ends once its executor shuts down."""
+
+    def __init__(
+        self,
+        executor: _HelperExecutor,
+        results: multiprocessing.connection._ConnectionBase[Any, Any],
+    ) -> None:
+        threading.Thread.__init__(self, daemon=True)
+        self.thread_wakeup = executor._executor_manager_thread_wakeup
+        self.shutdown_lock = threading.Lock()
+        self.executor_reference = weakref.ref(executor)
+        self.processes = {}
+        self.pending_work_items = executor._pending_work_items
+        self.result_queue = cast("Any", types.SimpleNamespace(_reader=results))
+
+    @override
+    def run(self) -> None:
+        while not self.is_shutting_down():
+            result_item, is_broken, cause = self.wait_result_broken_or_wakeup()
+            assert not is_broken, cause
+            if result_item is not None:
+                self.process_result_item(result_item)
+
+
+def _helper_submit_when_released(
+    executor: _HelperExecutor,
+    running: threading.Event,
+    release: threading.Event,
+    submitted: queue.SimpleQueue[concurrent.futures.Future[Any]],
+    _future: object,
+) -> None:
+    """A done callback that holds the manager thread until ``release``, then submits a task."""
+    running.set()
+    assert release.wait(_BOUND_S), "the test should release the callback"
+    submitted.put(executor.submit(str))
+
+
+def test_job_end_wait_waits_for_a_done_callback_the_manager_thread_still_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPython's manager thread takes a future out of ``pending_work_items`` and sets its result
+    before it runs the future's done callbacks, so a stage can see ``result()`` return while a
+    callback still runs on that thread. The job-end wait syncs with the manager's loop through its
+    wakeup pipe: it ends only after the callback, and after the task the callback submits."""
+    executor = _HelperExecutor()
+    wakeup = executor._executor_manager_thread_wakeup
+    results, worker_end = multiprocessing.connection.Pipe(duplex=False)
+    manager = _HelperManagerLoop(executor, results)
+    _helper_job_end_records(monkeypatch, {manager: wakeup}, list)
+    callback_running = threading.Event()
+    release_callback = threading.Event()
+    follow_callback_running = threading.Event()
+    release_follow_callback = threading.Event()
+    follow_ups = queue.SimpleQueue[concurrent.futures.Future[Any]]()
+    first = executor.submit(str)
+    first.add_done_callback(
+        functools.partial(
+            _helper_submit_when_released, executor, callback_running, release_callback, follow_ups
+        )
+    )
+    errors = list[Exception]()
+    waiter = threading.Thread(
+        target=_helper_record_errors, args=(worker._wait_for_stage_pools, errors), daemon=True
+    )
+    manager.start()
+    try:
+        worker_end.send(concurrent.futures.process._ResultItem(0, result="first"))
+        assert first.result(timeout=_BOUND_S) == "first"
+        assert callback_running.wait(_BOUND_S), "the manager thread should run the callback"
+
+        waiter.start()
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the job must not end while a done callback still runs"
+
+        release_callback.set()
+        follow_up = follow_ups.get(timeout=_BOUND_S)
+        follow_up.add_done_callback(
+            functools.partial(
+                _helper_submit_when_released,
+                executor,
+                follow_callback_running,
+                release_follow_callback,
+                follow_ups,
+            )
+        )
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the job must not end before the task the callback submitted"
+
+        worker_end.send(concurrent.futures.process._ResultItem(1, result="follow-up"))
+        assert follow_callback_running.wait(_BOUND_S), "the follow-up callback should run"
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the follow-up future's callbacks must finish too"
+
+        release_follow_callback.set()
+        last = follow_ups.get(timeout=_BOUND_S)
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "work submitted by the follow-up callback must finish too"
+        worker_end.send(concurrent.futures.process._ResultItem(2, result="last"))
+        waiter.join(_BOUND_S)
+        assert not waiter.is_alive(), f"the wait did not end within {_BOUND_S} s"
+        assert not errors, f"the wait raised {errors!r}"
+        assert follow_up.result(timeout=0) == "follow-up"
+        assert last.result(timeout=0) == "last"
+        assert manager.is_alive(), "an open executor's manager thread should not be joined"
+    finally:
+        release_callback.set()
+        release_follow_callback.set()
+        executor._shutdown_thread = True
+        wakeup.wakeup()
+        manager.join(_BOUND_S)
+        if waiter.is_alive():
+            waiter.join(_BOUND_S)
+        results.close()
+        worker_end.close()
+        wakeup.close()
+
+
+def test_job_end_wait_sync_skips_wakeup_doubles_without_a_reader(
+    mocker: MockerFixture,
+) -> None:
+    manager = _HelperOpenManagerThread({}, {})
+    wakeup = mocker.Mock(spec=["wakeup"])
+
+    _helper_bounded_wait(functools.partial(worker._sync_manager_loop, manager, wakeup))
+
+    wakeup.wakeup.assert_called_once_with()
+
+
+@final
+class _HelperReplacement:
+    """``active_children()`` while an executor or a pool replaces a worker: the first call finds
+    ``child`` started, and a thread adds it to its owner's records ``_SETTLE_S`` later
+    (``publish``), holding ``lock`` meanwhile where the owner adds it under one. ``owner`` is kept
+    alive. The child is listed until it is joined."""
+
+    def __init__(
+        self,
+        child: _HelperChild,
+        owner: object,
+        publish: Callable[[], object],
+        lock: threading.Lock | None,
+    ) -> None:
+        self.child = child
+        self.owner = owner
+        self.started = threading.Event()
+        self.publisher = threading.Thread(target=self._publish, args=(publish, lock), daemon=True)
+
+    def _publish(self, publish: Callable[[], object], lock: threading.Lock | None) -> None:
+        with lock or contextlib.nullcontext():
+            self.started.set()
+            time.sleep(_SETTLE_S)
+            publish()
+
+    def __call__(self) -> list[object]:
+        if not self.started.is_set():
+            self.publisher.start()
+            assert self.started.wait(_BOUND_S), "the owner should have started its replacement"
+        return [] if "join" in self.child.calls else [self.child]
+
+
+def _helper_executor_replacing(
+    module: types.ModuleType,
+    lock_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    child: _HelperChild,
+    stack: contextlib.ExitStack[bool | None],
+) -> _HelperReplacement:
+    """An open executor of ``module`` whose manager thread adds ``child`` to its ``processes``
+    under its lock ``lock_name``."""
+    manager = _HelperOpenManagerThread({}, {})
+    wakeup = _HelperWakeup()
+    entry = (threading.Lock(), wakeup) if module is loky.process_executor else wakeup
+    monkeypatch.setattr(module, "_threads_wakeups", weakref.WeakKeyDictionary({manager: entry}))
+    publish = functools.partial(manager.processes.__setitem__, 1, child)
+    return _HelperReplacement(child, manager, publish, getattr(manager, lock_name))
+
+
+def _helper_pool_replacing(
+    monkeypatch: pytest.MonkeyPatch,
+    child: _HelperChild,
+    stack: contextlib.ExitStack[bool | None],
+) -> _HelperReplacement:
+    """An open pool of one worker whose worker handler appends ``child`` to its ``_pool``."""
+    finished = threading.Event()
+    handler = threading.Thread(target=finished.wait, args=(_BOUND_S,))
+    pool = _HelperPoolRecord(multiprocessing.pool.RUN, handler, processes=1)
+    callback = vars(multiprocessing.pool.Pool)["_terminate_pool"].__get__(None, _HelperSubPool)
+    finalizer = multiprocessing.util.Finalize(pool, callback)
+    handler.start()
+    stack.callback(handler.join, _BOUND_S)
+    stack.callback(finished.set)
+    stack.callback(finalizer.cancel)
+    return _HelperReplacement(child, pool, functools.partial(pool._pool.append, child), None)
+
+
+@pytest.mark.parametrize(
+    ("replacing", "daemon"),
+    [
+        pytest.param(
+            functools.partial(
+                _helper_executor_replacing, concurrent.futures.process, "shutdown_lock"
+            ),
+            False,
+            id="concurrent-futures",
+        ),
+        pytest.param(
+            functools.partial(
+                _helper_executor_replacing, loky.process_executor, "processes_management_lock"
+            ),
+            False,
+            id="loky",
+        ),
+        pytest.param(_helper_pool_replacing, True, id="pool"),
+    ],
+)
+def test_job_end_wait_leaves_a_replacement_worker_its_owner_adds_after_the_children_are_read(
+    replacing: Callable[
+        [pytest.MonkeyPatch, _HelperChild, contextlib.ExitStack[bool | None]], _HelperReplacement
+    ],
+    daemon: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An executor replacing a worker (``max_tasks_per_child``, an idle loky worker's timeout)
+    starts it, then adds it to its manager's ``processes`` under a lock; an open pool's worker
+    handler starts a replacement, then appends it to ``_pool``. A replacement that the job-end
+    wait finds in ``active_children()`` before its owner added it is still its owner's: the wait
+    reads an executor's workers under that lock and an open pool's once each worker it started is
+    added, so the child sweep neither terminates nor joins it."""
+    replacement = _HelperChild(daemon=daemon)
+    _helper_job_end_records(monkeypatch, {}, list)
+    with contextlib.ExitStack() as stack:
+        children = replacing(monkeypatch, replacement, stack)
+        monkeypatch.setattr(multiprocessing, "active_children", children)
+        stack.callback(children.publisher.join, _BOUND_S)
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+    assert children.started.is_set(), "the wait should have read the children"
+    assert replacement.calls == [], "the child sweep should leave the replacement to its owner"
+
+
+def test_job_end_wait_leaves_a_child_that_becomes_owned_while_its_exit_is_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unowned child may become an executor worker while the sweep waits for its exit.
+    Stop waiting for it without joining it or recording it as swept."""
+    child = _HelperChild(daemon=False)
+    child._exited.close()
+    child._exited, child_end = multiprocessing.Pipe(duplex=False)
+    manager = _HelperOpenManagerThread({}, {})
+    _helper_job_end_records(monkeypatch, {manager: _HelperWakeup()}, lambda: [child])
+    swept = dict[int, Any]()
+    errors = list[Exception]()
+    waiter = threading.Thread(
+        target=_helper_record_errors,
+        args=(functools.partial(worker._sweep_children, swept), errors),
+        daemon=True,
+    )
+    waiter.start()
+    try:
+        waiter.join(_SETTLE_S)
+        assert waiter.is_alive(), "the sweep must wait for an unowned child that has not exited"
+        with manager.shutdown_lock:
+            manager.processes[1] = child
+        waiter.join(_BOUND_S)
+
+        assert not waiter.is_alive(), "the sweep must leave the newly owned child alone"
+        assert not errors, errors
+        assert child.calls == [], "the sweep must not join or terminate the new worker"
+        assert swept == {}, "a newly owned child must not be recorded as swept"
+    finally:
+        child_end.close()
+        waiter.join(_BOUND_S)
+        child._exited.close()
+
+
+# A pid above any kernel's `pid_max`, so it names no process.
+_NO_PROCESS_PID = 2**31 - 1
+
+
+@final
+class _HelperReapedPopen(multiprocessing.popen_fork.Popen):
+    """The ``Popen`` of a child that has exited and that another reaper collected, or that exited
+    while SIGCHLD was ignored. It starts no process: its sentinel is ready, and ``poll()`` returns
+    None, as ``Popen.poll()`` does when ``os.waitpid`` raises ECHILD."""
+
+    def _launch(self, process_obj: multiprocessing.process.BaseProcess) -> None:
+        sentinel, child_end = os.pipe()
+        os.close(child_end)
+        self.pid = _NO_PROCESS_PID
+        self.sentinel = sentinel
+        self.finalizer = multiprocessing.util.Finalize(self, os.close, (sentinel,))
+
+    @override
+    def poll(self, flag: int = os.WNOHANG) -> int | None:
+        return None
+
+    def _send_signal(self, sig: int) -> NoReturn:
+        raise AssertionError(f"the wait sent signal {sig} to a child that has exited")
+
+
+@final
+class _HelperReapedChild(multiprocessing.process.BaseProcess):
+    """A child that ``start()`` starts through ``_HelperReapedPopen``, whose ``join()``, as on
+    ECHILD, leaves it in ``active_children()``. It counts its ``join()`` calls."""
+
+    joins = 0
+
+    @staticmethod
+    def _Popen(process_obj: multiprocessing.process.BaseProcess) -> _HelperReapedPopen:  # noqa: N802 - the name BaseProcess.start() calls
+        return _HelperReapedPopen(process_obj)
+
+    @override
+    def join(self, timeout: float | None = None) -> None:
+        self.joins += 1
+        super().join(timeout)
+
+
+def test_job_end_wait_joins_once_a_child_another_reaper_collected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child that another reaper collected, or that exited while SIGCHLD was ignored, stays in
+    ``active_children()`` after ``join()``, and ``is_alive()`` stays true: CPython's
+    ``Popen.poll()`` takes ECHILD for a child still running. The child sweep waits on the child's
+    sentinel and joins it once, and the wait ends, rather than finding it again on every pass."""
+    monkeypatch.setattr(multiprocessing.process, "_children", set[object]())
+    _helper_job_end_records(monkeypatch, {}, multiprocessing.process.active_children)
+    child = _HelperReapedChild(target=int)
+    child.start()
+    try:
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert child.joins == 1, f"the sweep should join the child once, not {child.joins} times"
+        assert child.is_alive(), "multiprocessing still takes the child for running"
+        assert multiprocessing.process.active_children() == [child], "join() leaves the child"
+    finally:
+        vars(child)["_popen"].close()
 
 
 @pytest.fixture

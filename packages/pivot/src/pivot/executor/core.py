@@ -722,11 +722,13 @@ class _Job:
 
 # The job this process runs while ``_job_scope`` runs one, else None. Process state, as
 # ``_MODULES`` is: a stage's pool loads what its children send back in a thread the pool starts,
-# which no context variable of the stage reaches. The job ends only once the process pools and
-# child processes the worker can still hear from have finished their work
-# (``worker._wait_for_stage_pools``), so each such load belongs to the job that runs. A pool's
-# ``fork`` child copies the job and never runs its end, so it keeps one namespace per version for
-# its life, as any child does.
+# which no context variable of the stage reaches. Unless a stop reached the stage,
+# ``worker._wait_for_stage_pools`` finishes supported pool work and joins unowned children
+# before the job ends; unowned daemon children are terminated instead of waited for. Its four
+# limits (docs/architecture/execution.md) are threads outliving the stage, cached-pool child
+# state, messages left in surviving channels, and joblib's vendored loky. Within those limits,
+# each such load belongs to the job that runs. A pool's ``fork`` child copies the job and never
+# runs its end, so it keeps one namespace per version for its life, as any child does.
 _job: _Job | None = None
 
 
