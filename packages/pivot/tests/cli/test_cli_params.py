@@ -617,6 +617,56 @@ def test_bad_params_value_is_refused_before_any_stage_runs(
     assert not (cwd / "data" / "smoke").exists(), "No stage may run with a refused params.yaml"
 
 
+# The scale pipeline whose params model has a field validator of its own, which refuses 0
+_POSITIVE_SCALE_PIPELINE = """\
+import pandas as pd
+import pydantic
+
+from pivot import Pipeline, StageParams, stage
+
+
+class ScaleParams(StageParams):
+    factor: int = 10
+
+    @pydantic.field_validator("factor")
+    @classmethod
+    def _positive(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("must be positive")
+        return value
+
+
+@stage
+def scale(numbers: pd.DataFrame, params: ScaleParams) -> pd.DataFrame:
+    return numbers * params.factor
+
+
+with Pipeline("smoke") as pipeline:
+    scale(pipeline.input("numbers.csv"), params=ScaleParams())
+"""
+
+
+@pytest.mark.parametrize("args", [["repro"], ["status"]], ids=["repro", "status"])
+def test_params_value_its_own_validator_refuses_is_named_without_pydantic_s_prefix(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str]
+) -> None:
+    """A value a field validator of the StageParams model refuses is refused at load in that
+    validator's words, without pydantic's `Value error, `."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        _write_scale_project(cwd, "smoke/scale:\n  factor: 0\n", "smoke")
+        (cwd / "pipeline.py").write_text(_POSITIVE_SCALE_PIPELINE)
+
+        result = runner.invoke(cli.cli, args)
+
+    assert result.exit_code == 1, result.output
+    assert (
+        "params.yaml key 'smoke/scale': field 'factor' value 0 is invalid for "
+        + "ScaleParams: must be positive"
+    ) in result.output, result.output
+    assert "Value error" not in result.output, result.output
+    assert not (cwd / "data" / "smoke").exists(), "No stage may run with a refused params.yaml"
+
+
 @pytest.mark.parametrize(
     "args",
     [["repro"], ["status"], ["params", "show"], ["commit"]],

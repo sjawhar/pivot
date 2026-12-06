@@ -242,9 +242,9 @@ _INT_VALIDATION_SPECS: dict[str, tuple[type[pydantic.BaseModel], str, str]] = {
 
 
 def error_message(detail: "pydantic_core.ErrorDetails") -> str:
-    """A pydantic error's message as Pivot shows it: a message one of Pivot's validators raises
-    (pydantic type ``value_error``) without the ``Value error, `` pydantic puts before it, and
-    pydantic's own message as it is."""
+    """A pydantic error's message as Pivot shows it: a message a validator raises (pydantic type
+    ``value_error``), Pivot's own or a stage's params model's, without the ``Value error, ``
+    pydantic puts before it, and pydantic's own message as it is."""
     return detail["msg"].removeprefix("Value error, ")
 
 
