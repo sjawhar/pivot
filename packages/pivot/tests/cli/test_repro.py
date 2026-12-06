@@ -935,7 +935,7 @@ def test_watch_output_is_the_same_with_and_without_serve(
     display on a terminal, naming each stage and showing each URL with its user-info hidden;
     without it static or live console lines that name each stage, a stage's output only with
     --show-output, and no stage line under --quiet. In no mode does stdout show a URL's password.
-    The serve session keeps its RPC source and its result and broadcast sinks."""
+    The serve session keeps its RPC source and its result sink."""
     _register_a_b_c(mock_discovery)
     mocker.patch(
         "rich.console.Console.is_terminal",
@@ -976,7 +976,6 @@ def test_watch_output_is_the_same_with_and_without_serve(
     assert _helper_output_sinks(serve_engine) == output_sinks, serve_engine.sinks
     serve_sinks = [type(sink) for sink in serve_engine.sinks]
     assert sinks.ResultCollectorSink in serve_sinks, "serve should still collect stage results"
-    assert agent_rpc.BroadcastEventSink in serve_sinks, "serve should still broadcast events"
     assert agent_rpc.AgentRpcSource in [type(source) for source in serve_engine.sources], (
         "serve should still answer RPC on its socket"
     )

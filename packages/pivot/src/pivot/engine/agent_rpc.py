@@ -2,24 +2,36 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import functools
+import itertools
 import json
 import logging
 import pathlib
+import stat
 import threading
 from collections import deque
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, TypedDict, cast
 
 import anyio
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from pydantic import BaseModel, ValidationError, field_validator
 
-from pivot import display, exceptions, types, unix_socket
+from pivot import display, exceptions, project, types, unix_socket
 from pivot.engine import stage_queries
-from pivot.engine.types import CancelRequested, EngineState, OutputEvent, RunRequested
+from pivot.engine.types import (
+    CancelRequested,
+    EngineDiagnostic,
+    EngineState,
+    OutputEvent,
+    RunReply,
+    RunRequested,
+)
 from pivot.types import DataDiffResult, OnError, StageExplanation
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Collection
+
     from anyio.abc import SocketListener, SocketStream
+    from anyio.streams.memory import MemoryObjectSendStream
 
     from pivot.engine.engine import Engine
     from pivot.engine.types import InputEvent
@@ -28,11 +40,11 @@ if TYPE_CHECKING:
 __all__ = [
     "AgentRpcHandler",
     "AgentRpcSource",
-    "BroadcastEventSink",
     "CommitResult",
     "EventBuffer",
     "EventsResult",
     "VersionedEvent",
+    "claim_socket",
 ]
 
 _logger = logging.getLogger(__name__)
@@ -70,12 +82,19 @@ def _to_wire(value: object) -> object:
     return value
 
 
+def _wire_text(value: object) -> str:
+    """``value``'s JSON text as a client receives it, without the newline, each ArtifactIdentity
+    in its object form (``_to_wire``). The text is ASCII: ``display.to_json`` writes each
+    character outside ASCII as ``\\uXXXX``, so its length is its byte length."""
+    return display.to_json(_to_wire(value), default=_json_default)
+
+
 def _encode_wire(message: object) -> bytes:
     """Encode one JSON-RPC message as a newline-terminated line, as clients receive it."""
-    return display.to_json(_to_wire(message), default=_json_default).encode() + b"\n"
+    return _wire_text(message).encode() + b"\n"
 
 
-# JSON-RPC 2.0: id can be string, number, or null (for notifications)
+# JSON-RPC 2.0: an id is a string, a number or null; a notification has no id member
 type JsonRpcId = str | int | None
 
 
@@ -108,9 +127,10 @@ type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse
 class JsonRpcRequest(BaseModel):
     """JSON-RPC 2.0 request validation model."""
 
-    jsonrpc: Literal["2.0"] = "2.0"
+    jsonrpc: Literal["2.0"]
     method: str
     params: dict[str, object] = dict[str, object]()
+    # Absent from a notification, which ``model_fields_set`` tells from an id of null
     id: str | int | None = None
 
     @field_validator("jsonrpc", mode="before")
@@ -124,8 +144,9 @@ class JsonRpcRequest(BaseModel):
     @field_validator("id", mode="before")
     @classmethod
     def validate_id(cls, v: object) -> str | int | None:
-        """Validate id is string, int, or None."""
-        if v is None or isinstance(v, str | int):
+        """Validate id is string, int, or None: JSON ``true`` is no integer, though Python's
+        ``bool`` is an ``int``, and a fraction is no integer either."""
+        if v is None or (isinstance(v, str | int) and not isinstance(v, bool)):
             return v
         raise ValueError("id must be string, integer, or null")
 
@@ -164,6 +185,20 @@ class CommitResult(TypedDict):
     failed: list[str]
 
 
+class VersionedEvent(TypedDict):
+    """Event with version number."""
+
+    version: int
+    event: OutputEvent
+
+
+class EventsResult(TypedDict):
+    """Result of events_since query."""
+
+    version: int
+    events: list[VersionedEvent]
+
+
 type QueryResult = (
     QueryStatusResult
     | QueryStagesResult
@@ -177,24 +212,40 @@ type QueryResult = (
 
 def _validate_json_rpc_request(
     raw: object,
-) -> tuple[str, dict[str, object], JsonRpcId] | None:
+) -> tuple[str, dict[str, object], JsonRpcId, bool] | None:
     """Validate and extract fields from a JSON-RPC request.
 
-    Returns (method, params, id) tuple if valid, None if invalid.
+    Returns (method, params, id, notification) tuple if valid, None if invalid. The request is a
+    notification only when it has no ``id`` member; an ``id`` of null makes no notification.
     """
     if not isinstance(raw, dict):
         return None
 
     try:
         request = JsonRpcRequest.model_validate(raw)
-        return request.method, request.params, request.id
     except ValidationError:
         return None
+    return request.method, request.params, request.id, "id" not in request.model_fields_set
 
 
 # Limits for security
 _MAX_MESSAGE_SIZE = 1024 * 1024  # 1MB
-_CLIENT_TIMEOUT = 300  # 5 minutes
+# After an `accept` that fails (no file descriptor left: EMFILE, ENFILE), the server waits this
+# many seconds and accepts again; later connections wait in the listener's backlog meanwhile,
+# and the one whose accept failed can be reset, depending on the kernel
+_ACCEPT_RETRY_S = 0.1
+
+
+def _refuse_non_json_constant(name: str) -> NoReturn:
+    """The request decoder's ``parse_constant``: Python's reader takes ``NaN``, ``Infinity`` and
+    ``-Infinity`` as numbers, but JSON has no such value (RFC 8259, section 6), so a line that
+    holds one anywhere is no JSON and gets a parse error."""
+    raise ValueError(f"{name} is not JSON")
+
+
+# Reads each request line; it keeps no state between calls, so one serves every connection
+_REQUEST_DECODER = json.JSONDecoder(parse_constant=_refuse_non_json_constant)
+
 
 # Custom error codes
 _ERR_STAGE_NOT_FOUND = -32001
@@ -203,23 +254,35 @@ _ERR_ENGINE_STARTING = -32004
 _ERR_INTERNAL = -32603
 
 
-def _json_rpc_response(result: object, request_id: JsonRpcId) -> JsonRpcSuccessResponse | None:
-    """Build a JSON-RPC response, or None for notifications (no request_id)."""
-    if request_id is None:
-        return None
+def _json_rpc_response(result: object, request_id: JsonRpcId) -> JsonRpcSuccessResponse:
+    """Build a JSON-RPC response, for a null ``request_id`` too; ``_handle_request`` drops the
+    reply of a notification."""
     return JsonRpcSuccessResponse(jsonrpc="2.0", result=result, id=request_id)
 
 
-def _json_rpc_error(code: int, message: str, request_id: JsonRpcId) -> JsonRpcErrorResponse | None:
-    """Build a JSON-RPC error response, the URL user-info in its message hidden, or None for
-    notifications."""
-    if request_id is None:
-        return None
+def _json_rpc_error(code: int, message: str, request_id: JsonRpcId) -> JsonRpcErrorResponse:
+    """Build a JSON-RPC error response, the URL user-info in its message hidden, for a null
+    ``request_id`` too; ``_handle_request`` drops the reply of a notification."""
     return JsonRpcErrorResponse(
         jsonrpc="2.0",
         error=JsonRpcErrorDetail(code=code, message=display.redact_url_credentials(message)),
         id=request_id,
     )
+
+
+def _pipeline_invalid(error: str, request_id: JsonRpcId) -> JsonRpcErrorResponse:
+    """The refusal of a request while the pipeline is invalid, as the server's own check and the
+    engine (a ``run`` with ``return_run_id: true``) answer it."""
+    return _json_rpc_error(
+        _ERR_PIPELINE_INVALID, f"Pipeline invalid - waiting for fix: {error}", request_id
+    )
+
+
+def _unknown_stages(stages: list[str]) -> str:
+    """The message of error -32001 for a ``run`` of ``stages`` the pipeline does not have, as the
+    server's own check and the engine (a ``run`` with ``return_run_id: true`` whose every stage a
+    reload removed before the engine took it) answer it."""
+    return f"Unknown stages: {', '.join(stages)}"
 
 
 def _shown_event(event: OutputEvent) -> OutputEvent:
@@ -276,12 +339,264 @@ def _validate_stages_param(raw: object) -> list[str] | None | str:
     return cast("list[str]", raw)
 
 
+# =============================================================================
+# events_since: each reply line holds at most 1 MiB
+# =============================================================================
+
+# pivot-tui reads a reply line only when its newline comes within its first 1 MiB
+# (`RpcPivotClient._read_response`), so an `events_since` reply line, its newline included, holds
+# at most this many bytes as `_encode_wire` writes it
+_MAX_REPLY_SIZE = 1024 * 1024
+# A reply cuts a string value of an event that alone does not fit to its first this many characters
+_CUT_FLOOR = 1024
+# The keys of an event whose values a reply never cuts
+_KEPT_WHOLE = frozenset({"type", "run_id"})
+# The bytes of a held event (`VersionedEvent`) beside the digits of its version and its event's text
+_HELD_EVENT_FRAME = len(display.to_json({"version": 0, "event": 0})) - len("00")
+# The bytes between two held events in a reply's list
+_HELD_EVENT_SEPARATOR = len(display.to_json([0, 0])) - len(display.to_json([0])) - len("0")
+
+
+class _LongText(NamedTuple):
+    """A string value of an event that a cut can shorten, in the copy of the event a reply holds."""
+
+    value: str
+    # The bytes of its JSON text
+    size: int
+    # Puts a text in its place
+    replace: Callable[[str], None]
+
+
+def _text_size(value: object) -> int:
+    """The bytes of ``value``'s JSON text as ``_encode_wire`` writes it, without the newline
+    (``_wire_text``)."""
+    return len(_wire_text(value))
+
+
+def _held_size(version: int, text_size: int) -> int:
+    """The bytes of a held event of ``version`` whose event's JSON text is ``text_size`` bytes."""
+    return _HELD_EVENT_FRAME + len(str(version)) + text_size
+
+
+def _events_room(request_id: JsonRpcId) -> int:
+    """The bytes that an ``events_since`` reply line to ``request_id`` leaves for the digits of its
+    ``version`` and for the held events in its list, the id written as ``_encode_wire`` writes it
+    (each character outside ASCII as ``\\uXXXX``)."""
+    empty = JsonRpcSuccessResponse(
+        jsonrpc="2.0", result=EventsResult(version=0, events=list[VersionedEvent]()), id=request_id
+    )
+    return _MAX_REPLY_SIZE - (len(_encode_wire(empty)) - len("0"))
+
+
+def _stand_in(
+    event_type: str, size: int, *, seq: int | None, run_id: str | None
+) -> EngineDiagnostic:
+    """The ``engine_diagnostic`` that a reply holds in place of an event of ``event_type`` whose
+    JSON text of ``size`` bytes does not fit in one reply, even cut. It keeps the event's ``seq``
+    and ``run_id``."""
+    stand_in = EngineDiagnostic(
+        type="engine_diagnostic",
+        message=f"Event {event_type} of {size} bytes left out of this reply",
+        detail=f"The event did not fit in one events_since reply of at most {_MAX_REPLY_SIZE} bytes.",
+    )
+    if seq is not None:
+        stand_in["seq"] = seq
+    if run_id is not None:
+        stand_in["run_id"] = run_id
+    return stand_in
+
+
+# The longest `type` of a member of `OutputEvent`, which the largest stand-in names
+_LONGEST_EVENT_TYPE = "engine_state_changed"
+# The characters of a run id as `run_history.generate_run_id` makes it: YYYYMMDD_HHMMSS_<8 hex>
+_RUN_ID_LENGTH = 24
+
+
+def _stand_in_room() -> int:
+    """The room (``_events_room``) that a reply needs for the largest stand-in (``_stand_in``) at
+    the largest version: the one for the longest event type of ``OutputEvent``, a size of the
+    largest 64-bit count, the largest seq, and a run id of ``_RUN_ID_LENGTH`` characters. A
+    reply to a request id that leaves this room holds at least one event."""
+    largest = _stand_in(_LONGEST_EVENT_TYPE, 2**64 - 1, seq=2**63 - 1, run_id="0" * _RUN_ID_LENGTH)
+    return len(str(_MAX_VERSION)) + _held_size(_MAX_VERSION, _text_size(largest))
+
+
+# What `EventBuffer.events_since` fills by default: the room of a reply whose id is null
+_DEFAULT_ROOM = _events_room(None)
+# A request id that leaves an `events_since` reply less room than this is refused
+_STAND_IN_ROOM = _stand_in_room()
+
+
+def _add_long_texts(value: object, found: list[_LongText], kept: Collection[str] = ()) -> None:
+    """Add to ``found`` each string value inside ``value``, through its objects and lists, of
+    more than ``_CUT_FLOOR`` characters, which a cut can shorten; none of ``value``'s own keys in
+    ``kept``."""
+    if isinstance(value, dict):
+        mapping = cast("dict[str, object]", value)
+        for key, item in mapping.items():
+            if key not in kept:
+                _add_long_text(item, found, functools.partial(mapping.__setitem__, key))
+    elif isinstance(value, list):
+        items = cast("list[object]", value)
+        for index, item in enumerate(items):
+            _add_long_text(item, found, functools.partial(items.__setitem__, index))
+
+
+def _add_long_text(item: object, found: list[_LongText], replace: Callable[[str], None]) -> None:
+    """Add ``item``, a value inside an event that ``replace`` puts a text in place of, to
+    ``found`` when it is a string a cut can shorten (``_add_long_texts``); else each such string
+    inside it."""
+    if isinstance(item, str) and len(item) > _CUT_FLOOR:
+        found.append(_LongText(item, _text_size(item), replace))
+    else:
+        _add_long_texts(item, found)
+
+
+def _fitted_event(event: OutputEvent, text_size: int, room: int) -> OutputEvent:
+    """``event``, whose JSON text of ``text_size`` bytes is over ``room``, as one reply holds it
+    alone: its string values cut, the longest first, until its text fits in ``room``. A cut keeps
+    a value's first ``_CUT_FLOOR`` characters and ends with ``… [<n> characters cut]``, and is
+    made only when it shortens the value. An event still over ``room`` gives its place to an
+    ``engine_diagnostic`` (``_stand_in``). The cuts go to a copy: ``event`` stays whole for the
+    buffer and the other sinks."""
+    wire = _to_wire(event)
+    texts = list[_LongText]()
+    _add_long_texts(wire, texts, _KEPT_WHOLE)
+    size = text_size
+    for text in sorted(texts, key=lambda text: text.size, reverse=True):
+        if size <= room:
+            break
+        cut = f"{text.value[:_CUT_FLOOR]}… [{len(text.value) - _CUT_FLOOR} characters cut]"
+        cut_size = _text_size(cut)
+        if cut_size < text.size:
+            text.replace(cut)
+            size -= text.size - cut_size
+    if size <= room:
+        return cast("OutputEvent", wire)
+    return _stand_in(event["type"], text_size, seq=event.get("seq"), run_id=event.get("run_id"))
+
+
+def _held_events(waiting: list[tuple[int, OutputEvent]], room: int) -> list[VersionedEvent]:
+    """The oldest of the ``waiting`` events, each with its version, that one ``events_since``
+    reply holds whole in ``room`` (``_events_room``) beside the version of the last one held;
+    when the oldest alone does not fit, that one alone, cut or replaced (``_fitted_event``).
+    Each event is encoded once, and the reply's size is their sum."""
+    held = list[VersionedEvent]()
+    used = 0
+    for version, event in waiting:
+        digits = len(str(version))
+        text_size = _text_size(event)
+        size = (_HELD_EVENT_SEPARATOR if held else 0) + _held_size(version, text_size)
+        # The reply's version is the last held event's, so its digits take room too
+        if used + size + digits <= room:
+            held.append(VersionedEvent(version=version, event=event))
+            used += size
+            continue
+        if not held:
+            event_room = room - digits - _held_size(version, 0)
+            fitted = _fitted_event(event, text_size, event_room)
+            held.append(VersionedEvent(version=version, event=fitted))
+        break
+    return held
+
+
+# =============================================================================
+# The socket path: a new server takes it only where no server answers
+# =============================================================================
+
+# How long a new server waits for its connect to the socket path, in seconds: a listener with
+# room in its backlog takes a connect at once
+_CLAIM_TIMEOUT = 1
+
+
+def _shown_path(path: pathlib.Path) -> str:
+    """``path`` as a refusal names it: relative to the project root when inside it, else
+    absolute."""
+    absolute = path.absolute()
+    with contextlib.suppress(exceptions.ProjectNotInitializedError, ValueError):
+        return str(absolute.relative_to(project.get_project_root()))
+    return str(absolute)
+
+
+def _reason(error: OSError) -> str:
+    """The words of ``error``, without its number."""
+    return error.strerror or str(error)
+
+
+def _listening_refusal(path: pathlib.Path) -> exceptions.PivotError:
+    """The refusal of a new server while a server answers on its socket ``path``."""
+    shown = _shown_path(path)
+    return exceptions.PivotError(
+        f"A server already listens on {shown}. Stop it, or remove {shown} if no server runs."
+    )
+
+
+async def claim_socket(path: pathlib.Path) -> None:
+    """Return when a new server may bind its socket at ``path``; raise a ``PivotError`` naming
+    ``path`` to refuse.
+
+    It connects to ``path`` first, for at most ``_CLAIM_TIMEOUT`` seconds, then decides from the
+    outcome and ``lstat``, and never removes a path a server answers on. A connect that opens, or
+    that does not finish in time, is a server's: refused. With nothing at ``path``, the caller
+    may bind. A directory, a socket that refuses the connect for lack of access, a failed removal
+    and any other ``OSError`` are refused. A socket that refuses the connection (stale), a
+    regular file, a FIFO or a link is removed. Two servers that start in the same instant can
+    both find no server; the later bind takes the path.
+    """
+    try:
+        with anyio.fail_after(_CLAIM_TIMEOUT):
+            stream = await unix_socket.connect_unix(path)
+    except TimeoutError:
+        raise _listening_refusal(path) from None
+    except (FileNotFoundError, ConnectionRefusedError, PermissionError) as error:
+        refused = error
+    except OSError as error:
+        shown = _shown_path(path)
+        raise exceptions.PivotError(f"Cannot connect to {shown}: {_reason(error)}.") from error
+    else:
+        await stream.aclose()
+        raise _listening_refusal(path)
+
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        shown = _shown_path(path)
+        raise exceptions.PivotError(f"Cannot read {shown}: {_reason(error)}.") from error
+    if stat.S_ISDIR(mode):
+        shown = _shown_path(path)
+        raise exceptions.PivotError(
+            f"A directory stands at {shown}, where the server makes its socket. Remove it, then"
+            + " start the server again."
+        )
+    if stat.S_ISSOCK(mode):
+        if isinstance(refused, PermissionError):
+            shown = _shown_path(path)
+            raise exceptions.PivotError(
+                f"Cannot connect to {shown}: {_reason(refused)}. A server may listen on it: stop"
+                + f" it, or remove {shown} if no server runs."
+            ) from refused
+        if not isinstance(refused, ConnectionRefusedError):
+            # The connect found nothing, and a socket stands there now: a server just bound it
+            raise _listening_refusal(path)
+
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        shown = _shown_path(path)
+        raise exceptions.PivotError(
+            f"Cannot remove {shown}, where no server listens: {_reason(error)}."
+        ) from error
+
+
 class AgentRpcHandler:
     """Handles JSON-RPC queries that need engine/inspector access."""
 
     _engine: Engine
     _event_buffer: EventBuffer | None
-    _on_error: OnError | None
 
     def __init__(
         self,
@@ -291,7 +606,6 @@ class AgentRpcHandler:
     ) -> None:
         self._engine = engine
         self._event_buffer = event_buffer
-        self._on_error = None
 
     @property
     def starting(self) -> bool:
@@ -321,16 +635,34 @@ class AgentRpcHandler:
             return "No pipeline loaded"
         unknown = stage_queries.unknown_run_stages(pipeline, stages)
         if unknown:
-            return f"Unknown stages: {', '.join(unknown)}"
+            return _unknown_stages(unknown)
         return None
 
     def run_request(self, stages: list[str] | None, *, force: bool) -> RunRequested:
-        """The request an RPC ``run`` makes: the engine session's run options, with the error
-        mode `set_on_error` chose, if it was called."""
-        request = self._engine.session_request(stages, force=force, reason="agent")
-        if self._on_error is not None:
-            request["on_error"] = self._on_error
-        return request
+        """The request an RPC ``run`` makes: the engine session's run options. It leaves its
+        error mode to the session, so the engine gives it the mode ``set_on_error`` last set
+        when it takes the request (``Engine.session_request``)."""
+        return self._engine.session_request(stages, force=force, reason="agent")
+
+    def set_on_error(self, mode: OnError) -> None:
+        """Set the engine session's error mode, which each run that starts from now on takes, the
+        requests that wait to run and the RPC runs still in the engine's input stream included
+        (``Engine.set_on_error``)."""
+        self._engine.set_on_error(mode)
+
+    def events_since(self, version: object, *, room: int = _DEFAULT_ROOM) -> EventsResult:
+        """The events after ``version``, an integer between 0 and ``_MAX_VERSION``, that one reply
+        holds in ``room``: the bytes its line leaves for its version and its events
+        (``_events_room``; by default, those of a reply whose id is null). See
+        ``EventBuffer.events_since``."""
+        if self._event_buffer is None:
+            raise ValueError("Event buffer not configured")
+        # Note: isinstance(True, int) is True in Python, so check bool explicitly
+        if isinstance(version, bool) or not isinstance(version, int):
+            raise ValueError(f"version must be integer between 0 and {_MAX_VERSION}")
+        if version < 0 or version > _MAX_VERSION:
+            raise ValueError(f"version must be integer between 0 and {_MAX_VERSION}")
+        return self._event_buffer.events_since(version, room=room)
 
     def _stage_param(self, params: dict[str, object]) -> tuple[str, PipelineLike]:
         """The stage param and the engine's pipeline, both validated."""
@@ -351,20 +683,13 @@ class AgentRpcHandler:
 
         match method:
             case "events_since":
-                if self._event_buffer is None:
-                    raise ValueError("Event buffer not configured")
-                version = params.get("version", 0)
-                # Note: isinstance(True, int) is True in Python, so check bool explicitly
-                if isinstance(version, bool) or not isinstance(version, int):
-                    raise ValueError(f"version must be integer between 0 and {_MAX_VERSION}")
-                if version < 0 or version > _MAX_VERSION:
-                    raise ValueError(f"version must be integer between 0 and {_MAX_VERSION}")
-                return self._event_buffer.events_since(version)
+                return self.events_since(params.get("version", 0))
             case "status":
+                running, pending = self._engine.active_stages()
                 return QueryStatusResult(
                     state="idle" if self._engine.state == EngineState.IDLE else "active",
-                    running=list[str](),
-                    pending=list[str](),
+                    running=running,
+                    pending=pending,
                 )
             case "stages":
                 pipeline = self._engine._pipeline  # pyright: ignore[reportPrivateUsage]
@@ -498,11 +823,17 @@ class AgentRpcSource:
         self._ready = ready
 
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
-        """Listen for agent connections and process requests."""
-        # Clean up stale socket (suppress errors if file changed/removed)
-        with contextlib.suppress(OSError):
-            if self._socket_path.exists():
-                self._socket_path.unlink()
+        """Listen for agent connections and process requests.
+
+        Refuses to start, with a ``PivotError``, while a server answers on the socket path
+        (``claim_socket``). An ``accept`` that fails (EMFILE, ENFILE) does not stop it: anyio's
+        listener raises the ``OSError`` as a ``BrokenResourceError`` caused by it, and the source
+        accepts again ``_ACCEPT_RETRY_S`` later; a ``ClosedResourceError`` (the listener closed)
+        still ends it. The first failure of a run of them logs a warning that names the
+        ``OSError``, and the others, until an ``accept`` succeeds, log at debug level, so a lack
+        of file descriptors does not log ten lines a second.
+        """
+        await claim_socket(self._socket_path)
 
         listener = await self._listen()
         async with listener:
@@ -512,8 +843,22 @@ class AgentRpcSource:
                 if self._ready is not None:
                     self._ready.set()
                 async with anyio.create_task_group() as tg:
+                    failing = False
                     while True:
-                        conn = await listener.accept()
+                        try:
+                            conn = await listener.accept()
+                        except anyio.BrokenResourceError as err:
+                            # The listener comes from anyio.create_unix_listener (``_listen``):
+                            # both backends raise an accept's OSError as this error, from it
+                            _logger.log(
+                                logging.DEBUG if failing else logging.WARNING,
+                                "Could not accept an agent connection: %s",
+                                err.__cause__,
+                            )
+                            failing = True
+                            await anyio.sleep(_ACCEPT_RETRY_S)
+                            continue
+                        failing = False
                         tg.start_soon(self._handle_connection, conn, send)
             finally:
                 # A newer serve can take this pathname while this source still accepts clients.
@@ -540,25 +885,16 @@ class AgentRpcSource:
         conn: SocketStream,
         send: MemoryObjectSendStream[InputEvent],
     ) -> None:
-        """Handle a single agent connection."""
+        """Handle a single agent connection until its client closes it, a message breaks the
+        framing, or the server stops. A silent client keeps it: no deadline applies. A request
+        whose handling fails gets an error reply, and the connection stays open
+        (``_handle_request``)."""
         async with conn:
             try:
-                with anyio.move_on_after(_CLIENT_TIMEOUT) as cancel_scope:
-                    await self._process_requests(conn, send)
-
-                if cancel_scope.cancelled_caught:
-                    # Client timed out - send error before closing
-                    error_response = {
-                        "jsonrpc": "2.0",
-                        "error": {"code": -32000, "message": "Connection timeout"},
-                        "id": None,
-                    }
-                    with anyio.move_on_after(1.0):  # Brief timeout for error send
-                        await self._send_response(
-                            conn,
-                            _encode_wire(error_response),
-                        )
+                await self._process_requests(conn, send)
             except Exception:
+                # A fault outside the handling of a request, where no reply can be built, ends
+                # this connection alone; the other connections and the server go on
                 _logger.exception("Error handling agent connection")
 
     async def _send_response(self, conn: SocketStream, response: bytes) -> bool:
@@ -586,11 +922,7 @@ class AgentRpcSource:
                     "error": {"code": -32600, "message": "Request too large"},
                     "id": None,
                 }
-                if not await self._send_response(
-                    conn,
-                    _encode_wire(error_response),
-                ):
-                    return
+                await self._send_response(conn, _encode_wire(error_response))
                 return
 
             # Limit receive size to prevent single-chunk overflow
@@ -598,7 +930,9 @@ class AgentRpcSource:
 
             try:
                 chunk = await conn.receive(max_to_receive)
-            except anyio.EndOfStream:
+            except (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError):
+                # End of file, or a reset when the client closed with a reply unread: either way
+                # the client is gone
                 _logger.debug("Agent client disconnected")
                 return
             if not chunk:
@@ -613,25 +947,19 @@ class AgentRpcSource:
                     continue
 
                 try:
-                    request = json.loads(line.decode())
+                    request = _REQUEST_DECODER.decode(line.decode())
+                except (ValueError, RecursionError):
+                    # Any line the JSON reader cannot read: not JSON or not UTF-8 (a ValueError
+                    # each, ``NaN``, ``Infinity`` and ``-Infinity`` included), nested deeper than
+                    # its recursion limit, or an integer of more than 4,300 digits
+                    response = _json_rpc_error(-32700, "Parse error", None)
+                else:
                     response = await self._handle_request(request, send)
 
-                    if response is not None and not await self._send_response(
-                        conn, _encode_wire(response)
-                    ):
-                        return
-
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    error_response = {
-                        "jsonrpc": "2.0",
-                        "error": {"code": -32700, "message": "Parse error"},
-                        "id": None,
-                    }
-                    if not await self._send_response(
-                        conn,
-                        _encode_wire(error_response),
-                    ):
-                        return
+                if response is not None and not await self._send_response(
+                    conn, _encode_wire(response)
+                ):
+                    return
 
     async def _handle_request(
         self,
@@ -640,58 +968,38 @@ class AgentRpcSource:
     ) -> JsonRpcResponse | None:
         """Handle a single JSON-RPC request.
 
-        Returns response dict, or None for notifications.
+        Returns its reply, or None for a notification: a Request object with no ``id`` member,
+        whose reply is dropped here, at the one end of every path. A request whose ``id`` is null
+        gets its reply. A value that is no valid Request object gets -32600 with ``"id": null``.
+        An exception that no path of ``_answer`` answers (a query that fails, an engine input
+        stream that is closed) is logged, and the request gets -32603 "Internal error".
         """
-        # Validate and extract request fields
         validated = _validate_json_rpc_request(request)
         if validated is None:
             return _json_rpc_error(-32600, "Invalid Request", None)
+        method, params, request_id, notification = validated
+        try:
+            response = await self._answer(
+                method, params, request_id, send, notification=notification
+            )
+        except Exception:
+            _logger.exception("Internal error answering %.200r", method)
+            response = _json_rpc_error(_ERR_INTERNAL, "Internal error", request_id)
+        return None if notification else response
 
-        method, params, request_id = validated
-
+    async def _answer(
+        self,
+        method: str,
+        params: dict[str, object],
+        request_id: JsonRpcId,
+        send: MemoryObjectSendStream[InputEvent],
+        *,
+        notification: bool,
+    ) -> JsonRpcResponse:
+        """The reply to a valid request, which ``_handle_request`` drops for a notification."""
         # Commands become input events
         if method == "run":
-            # Validate stages param
-            stages = _validate_stages_param(params.get("stages"))
-            if isinstance(stages, str):
-                return _json_rpc_error(-32602, f"Invalid params: {stages}", request_id)
-
-            # Validate force param
-            force = params.get("force", False)
-            if not isinstance(force, bool):
-                return _json_rpc_error(-32602, "Invalid params: force must be boolean", request_id)
-
-            refusal = self._refuse_while_not_ready(request_id)
-            if refusal is not None:
-                return refusal
-
-            # Validate stage names exist (if handler available)
-            if self._handler is not None and stages is not None:
-                validation_error = self._handler.validate_stages(stages)
-                if validation_error:
-                    return _json_rpc_error(_ERR_STAGE_NOT_FOUND, validation_error, request_id)
-
-            event = (
-                self._handler.run_request(stages, force=force)
-                if self._handler is not None
-                else RunRequested(
-                    type="run_requested",
-                    stages=stages,
-                    force=force,
-                    reason="agent",
-                    single_stage=False,
-                    parallel=True,
-                    max_workers=None,
-                    resource_capacity={},
-                    no_commit=False,
-                    on_error=OnError.FAIL,
-                    cache_dir=None,
-                    allow_uncached_incremental=False,
-                    checkout_missing=False,
-                )
-            )
-            await send.send(event)
-            return _json_rpc_response("accepted", request_id)
+            return await self._answer_run(params, request_id, send, notification=notification)
 
         if method == "cancel":
             await send.send(CancelRequested(type="cancel_requested"))
@@ -708,9 +1016,8 @@ class AgentRpcSource:
                 return _json_rpc_error(
                     -32602, f"Invalid params: mode must be one of: {valid_modes}", request_id
                 )
-            # Store on handler for use in future runs
             if self._handler is not None:
-                self._handler._on_error = on_error  # pyright: ignore[reportPrivateUsage]
+                self._handler.set_on_error(on_error)
             return _json_rpc_response(True, request_id)
 
         # Commit records the workspace as the pipeline's current state, so it is refused when
@@ -723,7 +1030,16 @@ class AgentRpcSource:
         # Queries handled by handler (if available)
         if self._handler is not None:
             try:
-                result = await self._handler.handle_query(method, params)
+                if method == "events_since":
+                    room = _events_room(request_id)
+                    if room < _STAND_IN_ROOM:
+                        # A reply that repeats this id could not hold one event, so a client
+                        # polling with it would never move its version
+                        return _json_rpc_error(-32600, "Request id too long", None)
+                    version = params.get("version", 0)
+                    result: QueryResult = self._handler.events_since(version, room=room)
+                else:
+                    result = await self._handler.handle_query(method, params)
                 return _json_rpc_response(result, request_id)
             except ValueError as e:
                 # Distinguish "unknown method" from "invalid params" by checking message
@@ -739,6 +1055,84 @@ class AgentRpcSource:
 
         # Unknown method, no handler
         return _json_rpc_error(-32601, "Method not found", request_id)
+
+    async def _answer_run(
+        self,
+        params: dict[str, object],
+        request_id: JsonRpcId,
+        send: MemoryObjectSendStream[InputEvent],
+        *,
+        notification: bool,
+    ) -> JsonRpcResponse:
+        """The reply to ``run``: ``"accepted"``, sent before the engine reads the request; with
+        ``return_run_id: true``, the id of the run the engine starts or joins for it, -32003 when
+        the engine refuses it for an invalid pipeline, or -32001 when a reload removed each of
+        its stages after this check, before the engine took it. A notification has no one to name
+        a run to, so the server never waits for the engine on one."""
+        stages = _validate_stages_param(params.get("stages"))
+        if isinstance(stages, str):
+            return _json_rpc_error(-32602, f"Invalid params: {stages}", request_id)
+
+        force = params.get("force", False)
+        if not isinstance(force, bool):
+            return _json_rpc_error(-32602, "Invalid params: force must be boolean", request_id)
+
+        return_run_id = params.get("return_run_id", False)
+        if not isinstance(return_run_id, bool):
+            return _json_rpc_error(
+                -32602, "Invalid params: return_run_id must be boolean", request_id
+            )
+
+        refusal = self._refuse_while_not_ready(request_id)
+        if refusal is not None:
+            return refusal
+
+        # Validate stage names exist (if handler available)
+        if self._handler is not None and stages is not None:
+            validation_error = self._handler.validate_stages(stages)
+            if validation_error:
+                return _json_rpc_error(_ERR_STAGE_NOT_FOUND, validation_error, request_id)
+
+        event = (
+            self._handler.run_request(stages, force=force)
+            if self._handler is not None
+            else RunRequested(
+                type="run_requested",
+                stages=stages,
+                force=force,
+                reason="agent",
+                single_stage=False,
+                parallel=True,
+                max_workers=None,
+                resource_capacity={},
+                no_commit=False,
+                on_error=OnError.FAIL,
+                cache_dir=None,
+                allow_uncached_incremental=False,
+                checkout_missing=False,
+                run_id=None,
+                reply=None,
+            )
+        )
+        if not return_run_id or notification:
+            await send.send(event)
+            return _json_rpc_response("accepted", request_id)
+
+        # The engine sends its one answer on this stream when it takes the request, and the
+        # stream holds it, so the engine never waits on this connection. The next line of this
+        # connection is read only after the reply.
+        answer_send, answer_receive = anyio.create_memory_object_stream[RunReply](1)
+        event["reply"] = answer_send
+        with answer_send, answer_receive:
+            await send.send(event)
+            answer = await answer_receive.receive()
+        if answer["removed_stages"] is not None:
+            return _json_rpc_error(
+                _ERR_STAGE_NOT_FOUND, _unknown_stages(answer["removed_stages"]), request_id
+            )
+        if answer["error"] is not None:
+            return _pipeline_invalid(answer["error"], request_id)
+        return _json_rpc_response({"run_id": answer["run_id"]}, request_id)
 
     def _refuse_while_not_ready(self, request_id: JsonRpcId) -> JsonRpcErrorResponse | None:
         """Refuse at once while stages are fingerprinted, or while the pipeline is invalid.
@@ -761,92 +1155,8 @@ class AgentRpcSource:
                 request_id,
             )
         if self._handler.pipeline_error is not None:
-            return _json_rpc_error(
-                _ERR_PIPELINE_INVALID,
-                f"Pipeline invalid - waiting for fix: {self._handler.pipeline_error}",
-                request_id,
-            )
+            return _pipeline_invalid(self._handler.pipeline_error, request_id)
         return None
-
-
-class BroadcastEventSink:
-    """Async sink that broadcasts events to connected agents.
-
-    Thread safety: All subscriber dict operations are protected by a lock
-    to prevent race conditions between handle(), subscribe(), and unsubscribe().
-    """
-
-    _buffer_size: int
-    _subscribers: dict[str, MemoryObjectSendStream[OutputEvent]]
-    _lock: anyio.Lock
-
-    def __init__(self, buffer_size: int = 64) -> None:
-        self._buffer_size = buffer_size
-        self._subscribers = dict[str, MemoryObjectSendStream[OutputEvent]]()
-        self._lock = anyio.Lock()
-
-    async def subscribe(self, client_id: str) -> MemoryObjectReceiveStream[OutputEvent]:
-        """Subscribe a client to receive events. Returns receive channel."""
-        send, recv = anyio.create_memory_object_stream[OutputEvent](self._buffer_size)
-        async with self._lock:
-            self._subscribers[client_id] = send
-        return recv
-
-    async def unsubscribe(self, client_id: str) -> None:
-        """Unsubscribe a client and close its send channel."""
-        async with self._lock:
-            send = self._subscribers.pop(client_id, None)
-        if send is not None:
-            await send.aclose()
-
-    async def handle(self, event: OutputEvent) -> None:
-        """Broadcast event to all subscribers."""
-        to_remove = list[str]()
-        async with self._lock:
-            for client_id, send in list(self._subscribers.items()):
-                try:
-                    send.send_nowait(event)
-                except anyio.WouldBlock:
-                    # Client too slow, drop event
-                    _logger.debug("Dropping event for slow client %s", client_id)
-                except anyio.ClosedResourceError:
-                    # Client disconnected, mark for removal
-                    _logger.debug("Client %s disconnected, removing subscriber", client_id)
-                    to_remove.append(client_id)
-            # Clean up disconnected subscribers
-            for client_id in to_remove:
-                self._subscribers.pop(client_id, None)
-
-    async def close(self) -> None:
-        """Close all subscriber channels.
-
-        Errors closing individual channels are logged but do not prevent
-        other channels from being closed.
-        """
-        errors = list[tuple[str, Exception]]()
-        async with self._lock:
-            for client_id, send in list(self._subscribers.items()):
-                try:
-                    await send.aclose()
-                except Exception as e:
-                    errors.append((client_id, e))
-            self._subscribers.clear()
-        for client_id, error in errors:
-            _logger.warning("Error closing channel for client %s: %s", client_id, error)
-
-
-class VersionedEvent(TypedDict):
-    """Event with version number."""
-
-    version: int
-    event: OutputEvent
-
-
-class EventsResult(TypedDict):
-    """Result of events_since query."""
-
-    version: int
-    events: list[VersionedEvent]
 
 
 class EventBuffer:
@@ -870,13 +1180,13 @@ class EventBuffer:
     def handle_sync(self, event: OutputEvent) -> None:
         """Store event with version number (sync, thread-safe).
 
-        Version wraps at _MAX_VERSION to prevent overflow. Clients polling
-        with a version from before wrap will receive all buffered events.
+        The version wraps from _MAX_VERSION to 1 to prevent overflow; ``events_since`` pages
+        forward across the wrap.
         """
         stored = _shown_event(event)
         with self._lock:
             self._version += 1
-            # Wrap version to prevent overflow - clients will get all events on wrap
+            # Wrap version to prevent overflow
             if self._version > _MAX_VERSION:
                 self._version = 1
             self._events.append((self._version, stored))
@@ -885,23 +1195,34 @@ class EventBuffer:
         """Async wrapper for sink interface compatibility."""
         self.handle_sync(event)
 
-    def events_since(self, since_version: int) -> EventsResult:
-        """Return events after the given version.
+    def events_since(self, since_version: int, *, room: int = _DEFAULT_ROOM) -> EventsResult:
+        """Return the oldest events after the given version that one reply holds whole.
 
-        If since_version > current version (e.g., after version wrap), returns
-        all buffered events to ensure clients don't miss events. Clients should
-        dedupe by version since wraparound may return previously-seen events.
+        ``room`` is the bytes the reply line leaves for its version and its events
+        (``_events_room``; by default, those of a reply whose id is null), at least
+        ``_STAND_IN_ROOM``, which ``AgentRpcSource`` checks. The reply holds at least one event
+        when one waits: an event that alone does not fit goes alone, its string values cut, or
+        an ``engine_diagnostic`` in its place (``_held_events``). The buffer keeps each event
+        whole. The reply's version is the last held event's, or the buffer's when it holds none,
+        so a client that polls again from it gets the rest.
+
+        The events after ``since_version`` are those after the kept event of that version, in
+        the buffer's order, so a client pages forward across a version wrap. A version that no
+        kept event has gets the oldest kept events.
         """
         with self._lock:
-            # Handle version wrap: if client's version is higher than current,
-            # they're from before a wrap - return all events
-            if since_version > self._version:
-                result = [VersionedEvent(version=v, event=e) for v, e in self._events]
-            else:
-                result = [
-                    VersionedEvent(version=v, event=e) for v, e in self._events if v > since_version
-                ]
-            return EventsResult(version=self._version, events=result)
+            version = self._version
+            after = next(
+                (
+                    index + 1
+                    for index, (held_version, _) in enumerate(self._events)
+                    if held_version == since_version
+                ),
+                0,
+            )
+            waiting = list(itertools.islice(self._events, after, None))
+        held = _held_events(waiting, room)
+        return EventsResult(version=held[-1]["version"] if held else version, events=held)
 
     async def close(self) -> None:
         """No cleanup needed for EventBuffer."""

@@ -864,6 +864,8 @@ async def test_engine_cancel_during_active_execution() -> None:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            run_id=None,
+            reply=None,
         )
 
         # Provide a task group for spawning execution tasks
@@ -1131,6 +1133,8 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            run_id=None,
+            reply=None,
         )
         event2 = RunRequested(
             type="run_requested",
@@ -1146,6 +1150,8 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            run_id=None,
+            reply=None,
         )
 
         # Handle both events as the input loop would
@@ -1191,6 +1197,8 @@ def _helper_run_request(
         cache_dir=None,
         allow_uncached_incremental=False,
         checkout_missing=False,
+        run_id=None,
+        reply=None,
     )
 
 
@@ -1267,7 +1275,7 @@ async def test_engine_restart_after_deferred_reload_skips_removed_stages() -> No
             stage_list.remove("stage_gone")
             await engine._execute_affected_stages(list(stage_list))
             # As the real reload ends: the requests still waiting lose the removed stages
-            engine._drop_removed_stages_from_queue()
+            await engine._drop_removed_stages_from_queue()
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
         engine._handle_code_or_config_changed = mock_code_changed  # pyright: ignore[reportAttributeAccessIssue] - test mock
@@ -1517,7 +1525,7 @@ async def test_engine_deferred_reload_drops_removed_stages_from_every_queued_req
             if rerun:
                 await engine._execute_affected_stages(list(stage_list))
             # As the real reload ends: the requests still waiting lose the removed stages
-            engine._drop_removed_stages_from_queue()
+            await engine._drop_removed_stages_from_queue()
 
         engine._orchestrate_execution = mock_orchestrate  # pyright: ignore[reportAttributeAccessIssue] - test mock
         engine._handle_code_or_config_changed = mock_code_changed  # pyright: ignore[reportAttributeAccessIssue] - test mock

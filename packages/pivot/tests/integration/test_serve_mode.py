@@ -9,10 +9,9 @@ import anyio
 import pytest
 
 from pivot import config
-from pivot.engine.agent_rpc import AgentRpcHandler, AgentRpcSource, BroadcastEventSink
+from pivot.engine.agent_rpc import AgentRpcHandler, AgentRpcSource
 from pivot.engine.engine import Engine
 from pivot.engine.sources import OneShotSource
-from pivot.engine.types import StageStarted
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -74,65 +73,6 @@ async def test_socket_creation_and_permissions(
             assert mode & 0o777 == 0o600, f"Expected 0o600, got {oct(mode & 0o777)}"
 
             tg.cancel_scope.cancel()
-
-
-# =============================================================================
-# EventSink Integration Tests
-# =============================================================================
-
-
-@pytest.mark.anyio
-async def test_event_sink_broadcasts_to_multiple_subscribers() -> None:
-    """EventSink broadcasts events to all subscribers."""
-    sink = BroadcastEventSink()
-
-    recv1 = await sink.subscribe("client1")
-    recv2 = await sink.subscribe("client2")
-
-    # Emit an event
-    event: StageStarted = StageStarted(
-        type="stage_started",
-        seq=0,
-        stage="test",
-        index=0,
-        total=1,
-    )
-    await sink.handle(event)
-
-    # Both clients should receive it
-    event1 = recv1.receive_nowait()
-    event2 = recv2.receive_nowait()
-
-    # Type narrow using discriminated union on "type" field
-    assert event1["type"] == "stage_started" and event1["stage"] == "test"
-    assert event2["type"] == "stage_started" and event2["stage"] == "test"
-
-    await sink.close()
-
-
-@pytest.mark.anyio
-async def test_unsubscribe_stops_event_delivery() -> None:
-    """Unsubscribed clients stop receiving events."""
-    sink = BroadcastEventSink()
-
-    recv = await sink.subscribe("client")
-
-    # Unsubscribe
-    await sink.unsubscribe("client")
-
-    # Emit an event
-    event: StageStarted = StageStarted(
-        type="stage_started",
-        seq=0,
-        stage="test",
-        index=0,
-        total=1,
-    )
-    await sink.handle(event)
-
-    # Channel should be closed - raises EndOfStream on closed channels
-    with pytest.raises(anyio.EndOfStream):
-        recv.receive_nowait()
 
 
 # =============================================================================

@@ -80,7 +80,7 @@ class OneShotSource:
         max_workers: int | None = None,
         resource_capacity: dict[str, int] | None = None,
         no_commit: bool = False,
-        on_error: OnError = OnError.FAIL,
+        on_error: OnError | None = OnError.FAIL,
         cache_dir: Path | None = None,
         allow_uncached_incremental: bool = False,
         checkout_missing: bool = False,
@@ -96,7 +96,8 @@ class OneShotSource:
             max_workers: Maximum worker processes.
             resource_capacity: CLI resource capacity overrides.
             no_commit: If True, don't update lockfiles.
-            on_error: Error handling mode.
+            on_error: Error handling mode. None leaves the mode to the session, which the
+                engine gives the request when it takes it.
             cache_dir: Directory for lock files.
             allow_uncached_incremental: Allow incremental outputs without cache.
             checkout_missing: Checkout missing dependency files from cache.
@@ -115,6 +116,8 @@ class OneShotSource:
             cache_dir=cache_dir,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            run_id=None,
+            reply=None,
         )
 
     @classmethod

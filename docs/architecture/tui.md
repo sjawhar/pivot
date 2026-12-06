@@ -30,7 +30,7 @@ The TUI is a **pure RPC client** — it communicates with the engine exclusively
 
 The `run_tui_with_engine()` helper in `_run_common.py` coordinates three threads:
 
-1. **Main thread**: Runs the Textual TUI (`app.run()`). Required for signal handlers. Owns its own `RpcPivotClient` connected in `on_mount()` for UI commands (`run`, `cancel`, `commit`, `set_on_error`, `diff_output`). Before it starts the engine thread it enters `defer_console_logging()`, which attaches a filter to each root log handler that writes to stdout or stderr and wraps each handler's whole filter-and-emit cycle under one lock. Until `app.run()` starts, records print as usual and a warning is remembered only after its terminal write completes. Starting Textual takes those same locks before redirecting stderr. While the TUI runs, the handler prints nothing: the filter holds each distinct warning or error logged on any thread (same logger, level, message and exception), skipping those already printed, and prints them once `app.run()` returns. The engine's tracked-file and `Skipping:` warnings are among them. `Pipeline invalid` records carry the error they report; `pivot repro --watch --tui` supplies `Engine.pipeline_error` at release, which prints only a record the engine still reports. Records from `pivot_tui` describe the TUI itself and are dropped.
+1. **Main thread**: Runs the Textual TUI (`app.run()`). Required for signal handlers. Owns its own `RpcPivotClient` connected in `on_mount()` for UI commands (`stages`, `commit`, `run`, `cancel` and `set_on_error`, see [Message Flow](#message-flow)). Before it starts the engine thread it enters `defer_console_logging()`, which attaches a filter to each root log handler that writes to stdout or stderr and wraps each handler's whole filter-and-emit cycle under one lock. Until `app.run()` starts, a warning or error equal to one already printed is not printed again, other records print as usual, and a warning is remembered only after its terminal write completes. Starting Textual takes those same locks before redirecting stderr. While the TUI runs, the handler prints nothing: the filter holds each distinct warning or error logged on any thread (same logger, level, message and exception), skipping those already printed, and prints them once `app.run()` returns. The engine's tracked-file and `Skipping:` warnings are among them. `Pipeline invalid` records carry the error they report; `pivot repro --watch --tui` supplies `Engine.pipeline_error` at release, which prints only a record the engine still reports. Records from `pivot_tui` describe the TUI itself and are dropped.
 
 2. **Engine thread**: Runs `anyio.run(engine_fn)` with the pipeline engine and RPC socket server. Sets `socket_ready` after the Unix socket is listening.
 
@@ -42,9 +42,15 @@ Each thread has its own anyio event loop — socket connections are never shared
 
 1. **Engine emits events** (`stage_started`, `stage_completed`, `log_line`, `engine_state_changed`, `pipeline_reloaded`, `stages_expanded`) into an `EventBuffer` sink. The buffer is exposed via the RPC server's `events_since` method.
 
-2. **EventPoller** (in its own thread) polls `events_since(version)` every 100ms, converts raw events to typed TUI messages (`TuiStatusMessage`, `TuiLogMessage`, `TuiWatchMessage`, `TuiReloadMessage`, `TuiExpandedMessage`), and posts them to the TUI via `app.post_message()`.
+2. **EventPoller** (in its own thread) polls `events_since(version)` every 100ms, converts raw events to typed TUI messages (`TuiStatusMessage`, `TuiLogMessage`, `TuiWatchMessage`, `TuiReloadMessage`, `TuiExpandedMessage`), and posts them to the TUI via `app.post_message()`. Each `events_since` reply holds at most 1 MiB. The poller moves its version to each event that it reads, so its next poll gets the events that did not fit in the last reply. It ignores an `engine_diagnostic` event, so it does not show an event that a reply replaced with one (see [Agent Server](agent-server.md#events_since)).
 
-3. **TUI commands** (`run`, `cancel`, `commit`, `set_on_error`, `diff_output`) go directly from the TUI's main thread to the engine via its own RPC client connection.
+3. **TUI commands** go directly from the TUI's main thread to the engine via its own RPC client connection:
+    - `stages`, once the client connects and again after each reload that loads a good pipeline (a failed reload keeps the stage list and sends nothing)
+    - `commit` on `c`, and `run` on `r` and `R`, in watch mode
+    - `cancel` once, when the person confirms the quit prompt in run mode
+    - `set_on_error` on `g`, in watch mode
+
+    The TUI sends no `status` request. The poller's connection sends only `events_since`.
 
 ### Shutdown
 
@@ -53,6 +59,11 @@ Each thread has its own anyio event loop — socket connections are never shared
 - `run_tui_with_engine()` owns a second `threading.Event`, `poller_stop`. The engine thread sets it in its `finally` when the engine finishes, and the main thread sets it once `app.run()` returns. The poller's connect-retry loop waits on it between attempts and gives up as soon as it is set, so a one-shot engine that finishes and removes its socket before the poller connects does not leave the poller retrying. A connected poller is stopped by the same event.
 - Because `poller_stop` is always set by the time `app.run()` returns, `poller_thread.join()` waits with no timeout.
 - When the engine thread ends it posts `TuiShutdown(error=...)`. Run mode exits on it. Watch mode ignores a normal shutdown and keeps running until the user quits, but on an engine error it exits with return code 1, and `run_tui_with_engine()` re-raises the engine's exception so the command fails.
+- In run mode, `q` while stages run opens the prompt "Stages are still running. Kill them and quit?". When the person confirms, the TUI sends `cancel` once, so the engine starts no new stage, and then exits. When the person declines, the TUI sends nothing and stays open. `q` while no stage runs exits with no prompt and no request.
+- After a confirmed quit, `PivotApp.exit_message` is "Run cancelled: <n> running stage(s) stopped.", where `<n>` counts the stages in progress when the person confirmed. When the `cancel` call fails, the TUI still exits, and the message adds "The cancel request failed: <reason>." The read-only property `PivotApp.quit_requested` is true when the TUI exits on a quit: after a confirmed prompt, or on `q` while no stage runs. It stays false after a declined prompt.
+- In run mode (`pivot repro --tui`, `pivot run --tui`), once `app.run()` returns, `run_tui_with_engine()` joins the engine thread with no time limit, so no stage runs on after the command returns. It stops the engine first only after a person's quit (`exit_message` set, or `quit_requested` true), an exception from `app.run()`, or a `KeyboardInterrupt` while it waits. To stop the engine, it sets its `threading.Event` `stop_engine`, and the engine thread cancels `engine_fn`. The engine then stops its running stages as on Ctrl+C (`WorkerPool.hard_cancel`): each worker gets SIGTERM, so the stage's cleanup runs, and a worker still alive after `worker.TERMINATION_GRACE_S` (10 s) is killed. See [Stopping mid-stage](execution.md#stopping-mid-stage).
+- After a confirmed quit, the command prints `exit_message` on stderr. Then it raises the engine's own error, if the engine failed, or else `KeyboardInterrupt`, so the command ends as the same command without `--tui` ends on Ctrl+C. It never prints "No stages to run" for that run. After `q` while no stage runs, the command reports the run if the run ended before the stop. Otherwise it raises the engine's error, if the engine failed, or else `KeyboardInterrupt`.
+- A TUI that exits for another reason does not stop the run: it ended on `TuiShutdown`, it crashed, or it ended on its own. The command waits for the run to end.
 - Both engine and poller threads are daemon threads — killed on process exit as fallback
 
 ## Message Types
@@ -210,11 +221,11 @@ Change indicators: `[~]` modified, `[+]` added, `[-]` removed, `[ ]` unchanged
 | Key | Action |
 |-----|--------|
 | `c` | Commit pending changes (watch mode) |
-| `g` | Toggle keep-going mode (watch mode) |
+| `g` | Toggle keep-going mode (watch mode): sends `set_on_error` with the other mode, and the title starts with `[keep-going] ` once the engine accepts `keep_going` |
 | `~` | Toggle debug panel |
 | `?` | Show help screen |
 | `Escape` | Clear filter, collapse details, or cancel |
-| `q` | Quit (with confirmation if stages running or uncommitted changes) |
+| `q` | Quit. In run mode, while stages run, the TUI asks first and sends `cancel` when you confirm. In watch mode, it stops its event poller, closes its connection and exits, with no prompt |
 
 ## Error Display
 

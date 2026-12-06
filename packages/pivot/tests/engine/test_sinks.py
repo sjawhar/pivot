@@ -921,6 +921,26 @@ async def test_static_sink_reports_each_watch_run_separately() -> None:
 
 
 @pytest.mark.parametrize("sink_type", [sinks.StaticConsoleSink, sinks.LiveConsoleSink])
+async def test_console_prints_nothing_for_a_run_of_no_stage(
+    sink_type: type[sinks.StaticConsoleSink] | type[sinks.LiveConsoleSink],
+) -> None:
+    """A run that ends before any stage starts (its queued request emptied by a reload) sends
+    ``active`` then ``idle`` with its run id and no stage event between: the console prints
+    nothing for it."""
+    output = StringIO()
+    console = Console(file=output, force_terminal=False, no_color=True, width=200)
+    sink = sink_type(console=console)
+
+    for seq, state in enumerate((EngineState.ACTIVE, EngineState.IDLE), start=1):
+        await sink.handle(
+            EngineStateChanged(type="engine_state_changed", seq=seq, run_id="run-1", state=state)
+        )
+    await sink.close()
+
+    assert output.getvalue() == "", f"the console printed {output.getvalue()!r}"
+
+
+@pytest.mark.parametrize("sink_type", [sinks.StaticConsoleSink, sinks.LiveConsoleSink])
 async def test_sink_prints_one_line_when_a_template_expands(
     sink_type: type[sinks.StaticConsoleSink] | type[sinks.LiveConsoleSink],
 ) -> None:
