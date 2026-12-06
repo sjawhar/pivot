@@ -6,9 +6,7 @@ file by path at their top, before their first ``from pivot import`` (``pivot.met
 ``isolate_session_home`` and ``isolate_home`` into their own namespace so pytest applies them to
 their suite. Both load it under one name in ``sys.modules``, so in a run of both suites in one
 process the fixtures they bind share one ``_home_ids`` counter (a module that imports or loads this
-file for its constants gets another copy, whose fixtures nothing binds: ``tests.helpers`` and
-pivot's ``test_shell_isolation.py`` import it as ``tests.shell_isolation``, and pivot-tui's
-``test_shell_isolation.py`` loads it by path).
+file for its constants gets another copy, whose fixtures nothing binds).
 No conftest above both suites would do: CI runs pivot-tui's suite with ``packages/pivot-tui`` as
 its rootdir, which loads no conftest above it. This file imports nothing from Pivot or from either
 suite, and importing it changes nothing.
@@ -158,10 +156,10 @@ def isolate_session_home(tmp_path_factory: pytest.TempPathFactory) -> Generator[
     session-scoped one a test requests, sees, since pytest sets those up after the autouse
     session fixtures and before the function-scoped ``isolate_home``.
 
-    Every program that reads ``~`` sees this empty ``HOME``: git, boto3 and uv's own config lose
-    the shell's files there as Pivot does. The ``pointed_back`` variables are first set to their
-    paths under the shell's home, where their programs look by default. None of them is Pivot's
-    configuration.
+    This process, and every program started with its environment, sees this empty ``HOME`` until
+    a test's own replaces it, so git, boto3 and uv's own config lose the shell's files there as
+    Pivot does. The ``pointed_back`` variables are first set to their paths under the shell's home,
+    where their programs look by default. None of them is Pivot's configuration.
 
     All are set through a ``pytest.MonkeyPatch`` of this fixture's own and put back when the
     session ends.

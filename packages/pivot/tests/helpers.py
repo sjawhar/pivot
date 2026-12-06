@@ -493,10 +493,9 @@ def cli_env(home: pathlib.Path, **extra: str | None) -> dict[str, str]:
     This process's environment without any ``PIVOT*`` variable (a developer's
     ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command, nor do the
     suite inputs the test process keeps), without the names in
-    ``shell_isolation.SHELL_VARIABLES_REMOVED`` (``VIRTUAL_ENV``, and ``AWS_PROFILE`` and
-    ``AWS_DEFAULT_PROFILE``, so their AWS profile does not apply), and with ``HOME`` set to
-    ``home`` so the developer's global config does not apply. Then ``extra``: a string value sets
-    its variable, and ``None`` removes it (a variable already absent stays absent).
+    ``shell_isolation.SHELL_VARIABLES_REMOVED``, and with ``HOME`` set to ``home`` so the
+    developer's global config does not apply. Then ``extra``: a string value sets its variable, and
+    ``None`` removes it (a variable already absent stays absent).
     """
     env = {
         key: value
