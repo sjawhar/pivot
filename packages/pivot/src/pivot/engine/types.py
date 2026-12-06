@@ -105,7 +105,7 @@ class RunRequested(TypedDict):
     """
 
     type: Literal["run_requested"]
-    stages: list[str] | None  # None = all stages
+    stages: list[str] | None  # None or [] = all stages
     force: bool
     reason: str  # "cli", "agent:{run_id}", "watch:initial"
     single_stage: bool
