@@ -24,8 +24,9 @@ module's code loads, in a pool's child, into the one namespace that process keep
 version, and a module it sends with that version loads as that namespace's module, with its own
 values over the stale ones its functions carry, whichever of them one message loads first. In a
 worker, while a job runs, the function loads into the globals of the job's own code of that
-version, wherever the stage info the coordinator sent holds it, and the module as the job's own
-copy of it, else into a namespace and as a module made for the job, and the job's end drops them.
+version, found in the stage info the coordinator sent (``executor.core._code_reached``), and the
+module as the job's own copy of it, else into a namespace and as a module made for the job, and
+the job's end drops them.
 Those tests run in this process and start no other.
 """
 
@@ -50,7 +51,7 @@ import sys
 import types
 import weakref
 from multiprocessing import reduction
-from typing import TYPE_CHECKING, Any, AnyStr, ClassVar, TypeVar, cast, final, override
+from typing import TYPE_CHECKING, Any, AnyStr, ClassVar, NoReturn, TypeVar, cast, final, override
 
 import cloudpickle
 import pandas as pd
@@ -1199,7 +1200,7 @@ def test_a_stage_pool_sends_a_connection_a_copy_captures_as_the_standard_library
 
 
 # A project module that holds a `functools.partial` to which `functools.update_wrapper` gave its
-# base's name, which its function reads.
+# base's name, qualified name and attributes, and a function that returns it.
 _NAMED_PARTIAL = """\
 import functools
 
@@ -1208,27 +1209,34 @@ def scale(factor, value):
     return factor * value
 
 
+scale.unit = "metres"
 double = functools.update_wrapper(functools.partial(scale, 2), scale)
 
 
-def describe():
-    return double.__name__, double(3)
+def get_double():
+    return double
 """
 
 
 def test_a_stage_pool_sends_a_partial_a_copy_holds_with_its_attributes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A ``functools.partial`` that a copy of a project function holds as a global arrives inside
-    the copy with the attributes ``functools.update_wrapper`` set on it: inside what goes by value
-    a partial goes with pickle's own reduce, which keeps its ``__dict__``, not with the reducer
+    """Row 32: a ``functools.partial`` that ``functools.update_wrapper`` made a wrapper of a
+    function, held as a global by a copy of a project function, arrives inside the copy with its
+    ``__name__`` and the other entries ``update_wrapper`` put in its ``__dict__``, among them the
+    function's ``__qualname__`` and an attribute set on the function: inside what goes by value a
+    partial goes with pickle's own reduce, which keeps its ``__dict__``, not with the reducer
     ``multiprocessing.reduction`` registers on ``ForkingPickler`` for a partial, which drops it."""
-    describe = _helper_held_copies(monkeypatch, _NAMED_PARTIAL, "wp_partial")["describe"]
+    get_double = _helper_held_copies(monkeypatch, _NAMED_PARTIAL, "wp_partial")["get_double"]
     _helper_install_override(monkeypatch)
 
-    loaded = pickle.loads(reduction.ForkingPickler.dumps(describe))
+    double = pickle.loads(reduction.ForkingPickler.dumps(get_double))()
+    kept = {name: getattr(double, name, None) for name in ("__name__", "__qualname__", "unit")}
 
-    assert loaded() == ("scale", 6), "the partial should keep the name update_wrapper gave it"
+    assert kept == {"__name__": "scale", "__qualname__": "scale", "unit": "metres"}, (
+        "the partial should keep the entries update_wrapper put in its __dict__"
+    )
+    assert double(3) == 6, "the partial should call its function with its argument"
 
 
 # Each value reaches the override, whole or in part: the C pickler pickles an exact `int`, `str`,
@@ -1972,6 +1980,45 @@ def _helper_through_slot(step: Callable[..., object]) -> object:
     return Holder(step)
 
 
+def _helper_through_class_of_an_instance(step: Callable[..., object]) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose class
+    attribute is ``step``."""
+    return type("Holder", (), {"step": step})()
+
+
+def _helper_through_bound_object(step: Callable[..., object]) -> object:
+    """A function of this test module bound to an instance whose ``__dict__`` holds ``step``."""
+    return types.MethodType(_helper_returns, _helper_through_instance(step))
+
+
+def _helper_fail_to_load(proxy: object) -> NoReturn:
+    """What a lazy proxy (``lazy_object_proxy.Proxy``) whose target fails to load does where its
+    ``__class__`` is read, as ``isinstance`` reads it where the type does not match, or its
+    ``__dict__``: it loads its target there."""
+    raise RuntimeError("the proxy's target failed to load")
+
+
+@final
+class _ProxyWhoseClassReadRaises:
+    """An object whose ``__class__`` read raises (``_helper_fail_to_load``)."""
+
+    @property
+    @override
+    def __class__(self) -> type:  # pyright: ignore[reportIncompatibleMethodOverride] - read-only here
+        _helper_fail_to_load(self)
+
+
+def _helper_beside_an_object_whose_class_read_raises(step: Callable[..., object]) -> object:
+    """A list that holds ``step`` beside a ``_ProxyWhoseClassReadRaises``."""
+    return [_ProxyWhoseClassReadRaises(), step]
+
+
+def _helper_beside_an_instance_whose_dict_read_raises(step: Callable[..., object]) -> object:
+    """A list that holds ``step`` beside an instance of a class built at run time, which
+    cloudpickle sends by value, whose ``__dict__`` property raises (``_helper_fail_to_load``)."""
+    return [type("Proxy", (), {"__dict__": property(_helper_fail_to_load)})(), step]
+
+
 @pytest.mark.usefixtures("override_with_no_module_versions")
 @pytest.mark.parametrize(
     "hold",
@@ -1997,6 +2044,16 @@ def _helper_through_slot(step: Callable[..., object]) -> object:
         pytest.param(_helper_through_partial_keyword, id="partial-keyword"),
         pytest.param(_helper_through_instance, id="instance"),
         pytest.param(_helper_through_slot, id="slot"),
+        pytest.param(_helper_through_class_of_an_instance, id="class-of-an-instance"),
+        pytest.param(_helper_through_bound_object, id="bound-object"),
+        pytest.param(
+            _helper_beside_an_object_whose_class_read_raises,
+            id="beside-an-object-whose-class-read-raises",
+        ),
+        pytest.param(
+            _helper_beside_an_instance_whose_dict_read_raises,
+            id="beside-an-instance-whose-dict-read-raises",
+        ),
     ],
 )
 def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_any_way(
@@ -2004,11 +2061,14 @@ def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_an
 ) -> None:
     """During a job whose stage function reaches a copy of a function of a module version only
     through a class sent by value (a method, a static method, a class method, a property, a base),
-    a bound method, a closure, a default, ``__wrapped__``, a module copy, an item of a list, a
-    tuple, a set, a frozenset or a dict (a value or a key), a ``functools.partial`` (its function,
-    an argument or a keyword) or an instance of a class sent by value (its ``__dict__`` or a
-    slot), a function of that version that a pool's child sends back loads into that copy's
-    globals."""
+    a bound method (its function or the object it is bound to), a closure, a default,
+    ``__wrapped__``, a module copy, an item of a list, a tuple, a set, a frozenset or a dict (a
+    value or a key), a ``functools.partial`` (its function, an argument or a keyword) or an
+    instance of a class sent by value (its ``__dict__``, a slot or its class), a function of that
+    version that a pool's child sends back loads into that copy's globals: also where a list
+    holds the copy beside an object whose ``__class__`` read raises, or beside an instance of a
+    class sent by value whose ``__dict__`` read raises, as a lazy proxy's does where its target
+    fails to load."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(reached)
@@ -2481,16 +2541,17 @@ def test_a_stage_pool_sends_a_text_file_open_for_reading_with_its_newline_mode(
     assert [loaded.readline(), loaded.readline()] == sender_next, "the copy should read as the file"
 
 
+# The text of the row 25 test's file, whose lines end in `\n`, `\r` and `\r\n`.
+_MIXED_LINES = b"first\nsecond\rthird\r\nfourth\nfifth\r"
+
+
 @pytest.mark.parametrize(
     ("data", "newline", "read"),
     [
+        pytest.param(_MIXED_LINES, "\r", 6, id="mixed-cr-read-into-a-line"),
+        pytest.param(_MIXED_LINES, "\r\n", 6, id="mixed-crlf-read-into-a-line"),
         pytest.param(b"a\r\nb\r\nc\r\n", "\r\n", 2, id="crlf-read-into-a-line-ending"),
         pytest.param(b"", None, 0, id="empty"),
-        pytest.param(b"\r", None, 0, id="only-cr-universal"),
-        pytest.param(b"\r", "", 0, id="only-cr-untranslated"),
-        pytest.param(b"\r", "\n", 0, id="only-cr-lf"),
-        pytest.param(b"\r", "\r", 0, id="only-cr-cr"),
-        pytest.param(b"\r", "\r\n", 0, id="only-cr-crlf"),
     ],
 )
 def test_a_stage_pool_sends_a_text_file_whose_copy_reads_each_line_on_as_the_file_does(
@@ -2502,9 +2563,10 @@ def test_a_stage_pool_sends_a_text_file_whose_copy_reads_each_line_on_as_the_fil
 ) -> None:
     """Each ``readline()`` of the copy of a text file open for reading returns what the same
     ``readline()`` of the file returns, from where the sender had read to until the end: also
-    where the sender read into the middle of a ``\\r\\n`` under ``newline="\\r\\n"``, from where a
-    mode that splits the whole text as the file does (``"\\n"``) splits the rest otherwise; for an
-    empty file; and for a file of only ``\\r`` under each ``newline`` mode."""
+    where the sender read into a line, over text that mixes ``\\n``, ``\\r`` and ``\\r\\n``, under
+    ``newline="\\r"`` or ``"\\r\\n"``, where ``\\n`` alone ends no line; where it read into the
+    middle of a ``\\r\\n`` under ``newline="\\r\\n"``, from where a mode that splits the whole text
+    as the file does (``"\\n"``) splits the rest otherwise; and for an empty file."""
     path = tmp_path / "data.txt"
     path.write_bytes(data)
     _helper_install_override(monkeypatch)

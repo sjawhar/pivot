@@ -639,11 +639,14 @@ class _JobPickler(Pickler):
 # (``loaded_source.coordinator_record``).
 type _ModuleVersion = tuple[str, str]
 
-# The namespace and the module of each module version that a job's own code holds, by version
-# (``_code_reached``).
-type _Reached = tuple[
-    dict[_ModuleVersion, dict[str, object]], dict[_ModuleVersion, _stdlib_types.ModuleType]
-]
+
+class _Reached(TypedDict):
+    """The namespace and the module of each module version that a job's own code holds, by
+    version (``_code_reached``)."""
+
+    namespaces: dict[_ModuleVersion, dict[str, object]]
+    modules: dict[_ModuleVersion, _stdlib_types.ModuleType]
+
 
 # The module this process keeps for each module version where it is not a worker
 # (``_kept_module``), as in a pool's child: its dictionary is the namespace that the version's
@@ -677,9 +680,11 @@ class _Job:
     """The namespace and the module of each module version during one job of a worker
     (``_job_scope``), whose sent stage info is ``stage_info``: the globals dict that the job's own
     code of the version runs in and the job's own copy of the version's module, found in what the
-    coordinator sent the first time a load asks for either (``_code_reached``); else a module
-    made for the job, whose dictionary is the version's namespace where the job's code holds no
-    function of the version. cloudpickle loaded the job's code with two dictionaries for a module,
+    coordinator sent the first time a load asks for either (``_code_reached``, which says what it
+    does not find); else a module made for the job, whose dictionary is the version's namespace
+    where the job's code holds no function of the version. So what a stage's pool returns reads
+    the stage's current module values, and so does an instance the stage built once the methods
+    of its class load back. cloudpickle loaded the job's code with two dictionaries for a module,
     its copy's and its functions', and ``ModuleType.__dict__`` cannot be replaced, so the two stay
     apart."""
 
@@ -696,12 +701,12 @@ class _Job:
 
     def namespace(self, version: _ModuleVersion) -> dict[str, object]:
         """The namespace of ``version`` during the job."""
-        namespace = self._reached[0].get(version)
+        namespace = self._reached["namespaces"].get(version)
         return self._made_module(version).__dict__ if namespace is None else namespace
 
     def module(self, version: _ModuleVersion) -> _stdlib_types.ModuleType:
         """The module of ``version`` during the job."""
-        module = self._reached[1].get(version)
+        module = self._reached["modules"].get(version)
         return self._made_module(version) if module is None else module
 
     def _made_module(self, version: _ModuleVersion) -> _stdlib_types.ModuleType:
@@ -724,15 +729,8 @@ _job: _Job | None = None
 
 @contextlib.contextmanager
 def _job_scope(stage_info: Mapping[str, object]) -> Generator[None]:
-    """Run the block as a job of this process whose sent stage info is ``stage_info``, as a
-    worker runs each stage (``execute_stage_as_job``). While the block runs, a function of a
-    module version sent by value loads into the globals dict that the job's own code of that
-    version runs in, the one Pivot made when it sent the stage, found anywhere in
-    ``stage_info``, and a module of a version as the job's own copy of it, else into a namespace
-    and as a module made for the job (``_Job``). So what a stage's pool returns reads the stage's
-    current module values, and so does an instance the stage built once the methods of its class
-    load back. The block's end, however the block ends, drops every namespace and module found or
-    made for the job, so the next job starts with none."""
+    """Run the block as a job whose sent stage info is ``stage_info`` (``_Job``); the block's end,
+    however it ends, drops everything found or made for the job."""
     global _job
     _job = _Job(stage_info)
     try:
@@ -802,14 +800,18 @@ def _code_reached(sent: object) -> _Reached:
     (``_class_sent_by_value``, ``_instance_parts``); module copies' dictionaries; bound methods,
     static and class methods and properties; the items of an exact ``list``, ``tuple``, ``set``,
     ``frozenset`` and ``dict``, keys and values; and a ``functools.partial``'s function, arguments
-    and keywords. It visits each object once, and enters neither a module ``sys.modules`` holds by
-    its name nor the globals of a function of one (``_imported_namespace``), so it stays within
-    the code the worker got by value."""
+    and keywords. Nothing else, so job code that only the items of another container hold (an
+    ``OrderedDict``, a ``defaultdict``, a ``deque``, a subclass of ``list`` or ``dict``), or only
+    an object of a class sent by reference (a ``SimpleNamespace``, a ``functools.cache``
+    wrapper), is not found. It visits each object once, sorts it by its type alone, and enters
+    neither a module ``sys.modules`` holds by its name nor the globals of a function of one
+    (``_imported_namespace``), so it stays within the code the worker got by value."""
     namespaces = dict[_ModuleVersion, dict[str, object]]()
     modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()
     # By id, beside each object, which keeps that id from going to another object meanwhile.
     seen = dict[int, object]()
     verdicts = dict[type, bool]()
+    readers = dict[type, tuple[_InstanceReader, ...]]()
     pending: list[object] = [sent]
     while pending:
         obj = pending.pop()
@@ -818,51 +820,57 @@ def _code_reached(sent: object) -> _Reached:
             continue
         seen[id(obj)] = obj
         pending.append(cls)
-        match obj:
-            case _stdlib_types.FunctionType():
-                pending.extend(_function_parts(obj))
-                version = _module_version(obj.__globals__)
-                if version is not None:
-                    namespaces.setdefault(version, obj.__globals__)
-                pending.extend(_entered(obj.__globals__, seen))
-            case _stdlib_types.ModuleType():
-                version = _module_version(vars(obj))
-                if version is not None:
-                    modules.setdefault(version, obj)
-                pending.extend(_entered(vars(obj), seen))
-            case type():
-                if _class_sent_by_value(obj, verdicts):
-                    # A snapshot, as in ``_entered``.
-                    pending.extend(tuple(vars(obj).values()))
-                    pending.extend(obj.__bases__)
-            case _stdlib_types.MethodType():
-                pending.extend((obj.__func__, obj.__self__))
-            case staticmethod() | classmethod():
-                # The class pattern leaves typeshed's type parameters unknown.
-                wrapper = cast("staticmethod[..., object] | classmethod[Any, ..., object]", obj)
-                pending.append(wrapper.__func__)
-            case property():
-                pending.extend((obj.fget, obj.fset, obj.fdel))
-            case functools.partial():
-                partial = cast("functools.partial[object]", obj)
-                pending.append(partial.func)
-                pending.extend(partial.args)
-                pending.extend(tuple(partial.keywords.values()))
-            case dict() if cls is dict:
-                held = cast("dict[object, object]", obj)
-                pending.extend(tuple(held))
-                pending.extend(tuple(held.values()))
-            case _ if cls in _COLLECTIONS:
-                pending.extend(tuple(cast("Iterable[object]", obj)))
-            case _ if _class_sent_by_value(cls, verdicts):
-                pending.extend(_instance_parts(obj))
-            case _:
-                # An object of a builtin class, or of a class sent by reference (a library's,
-                # Pivot's own): its attributes are its library's, whose reads can run that
-                # library's code, so the search ends at it, and job code that only such an object
-                # holds loads as code the job's code lacks.
-                pass
-    return namespaces, modules
+        # By ``cls`` alone, never by ``isinstance`` (a class pattern of ``match``): where the type
+        # does not match, ``isinstance`` reads ``obj.__class__`` through the object's own
+        # ``__getattribute__``, which a lazy proxy (a ``lazy_object_proxy.Proxy``) answers by
+        # loading its target, and a target that fails to load would fail the pool's load.
+        if issubclass(cls, _stdlib_types.FunctionType):
+            function = cast("_stdlib_types.FunctionType", obj)
+            pending.extend(_function_parts(function))
+            version = _module_version(function.__globals__)
+            if version is not None:
+                namespaces.setdefault(version, function.__globals__)
+            pending.extend(_entered(function.__globals__, seen))
+        elif issubclass(cls, _stdlib_types.ModuleType):
+            module = cast("_stdlib_types.ModuleType", obj)
+            version = _module_version(vars(module))
+            if version is not None:
+                modules.setdefault(version, module)
+            pending.extend(_entered(vars(module), seen))
+        elif issubclass(cls, type):
+            held_class = cast("type", obj)
+            if _class_sent_by_value(held_class, verdicts):
+                # A snapshot, as in ``_entered``.
+                pending.extend(tuple(vars(held_class).values()))
+                pending.extend(held_class.__bases__)
+        elif issubclass(cls, _stdlib_types.MethodType):
+            method = cast("_stdlib_types.MethodType", obj)
+            pending.extend((method.__func__, method.__self__))
+        elif issubclass(cls, (staticmethod, classmethod)):
+            wrapper = cast("staticmethod[..., object] | classmethod[Any, ..., object]", obj)
+            pending.append(wrapper.__func__)
+        elif issubclass(cls, property):
+            held_property = cast("property", obj)
+            pending.extend((held_property.fget, held_property.fset, held_property.fdel))
+        elif issubclass(cls, functools.partial):
+            partial = cast("functools.partial[object]", obj)
+            pending.append(partial.func)
+            pending.extend(partial.args)
+            pending.extend(tuple(partial.keywords.values()))
+        elif cls is dict:
+            held = cast("dict[object, object]", obj)
+            pending.extend(tuple(held))
+            pending.extend(tuple(held.values()))
+        elif cls in _COLLECTIONS:
+            pending.extend(tuple(cast("Iterable[object]", obj)))
+        elif _class_sent_by_value(cls, verdicts):
+            pending.extend(_instance_parts(obj, readers))
+        else:
+            # An object of a builtin class, or of a class sent by reference (a library's,
+            # Pivot's own): its attributes are its library's, whose reads can run that library's
+            # code, so the search reads none of them and follows only its class.
+            pass
+    return _Reached(namespaces=namespaces, modules=modules)
 
 
 def _class_sent_by_value(cls: type, verdicts: dict[type, bool]) -> bool:
@@ -875,28 +883,67 @@ def _class_sent_by_value(cls: type, verdicts: dict[type, bool]) -> bool:
     return verdict
 
 
-def _instance_parts(obj: object) -> list[object]:
+# A C descriptor ``_instance_parts`` reads an instance through, which runs no Python code: the
+# getset or member descriptor of its ``__dict__``, or the member descriptor of one of its slots.
+type _InstanceReader = _stdlib_types.GetSetDescriptorType | _stdlib_types.MemberDescriptorType
+
+
+def _instance_parts(obj: object, readers: dict[type, tuple[_InstanceReader, ...]]) -> list[object]:
     """What ``_code_reached`` follows from ``obj``, an instance of a class cloudpickle sends by
     value, besides its class: the values of its ``__dict__`` and of the slots its classes declare,
-    read through ``object.__getattribute__`` and the slots' own descriptors, so no
-    ``__getattribute__`` or ``__getattr__`` of the class runs."""
+    read through the C descriptors its classes keep for them (``_instance_readers``), so neither a
+    ``__getattribute__`` or ``__getattr__`` of the class nor a ``__dict__`` property, which a lazy
+    proxy can define, runs; ``readers`` keeps each class's descriptors for the rest of one search."""
+    cls = type(obj)
+    descriptors = readers.get(cls)
+    if descriptors is None:
+        descriptors = readers[cls] = _instance_readers(cls)
     parts = list[object]()
-    try:
-        held: object = object.__getattribute__(obj, "__dict__")
-    except AttributeError:
-        held = None
-    if isinstance(held, dict):
-        # A snapshot, as in ``_entered``.
-        parts.extend(tuple(cast("dict[str, object]", held).values()))
-    for cls in type(obj).__mro__:
-        if "__slots__" not in vars(cls):
+    for descriptor in descriptors:
+        try:
+            held: object = descriptor.__get__(obj, cls)
+        except AttributeError:
+            # An empty slot.
             continue
-        for slot in tuple(vars(cls).values()):
-            if isinstance(slot, _stdlib_types.MemberDescriptorType) and slot.__objclass__ is cls:
-                # An empty slot raises ``AttributeError``.
-                with contextlib.suppress(AttributeError):
-                    parts.append(slot.__get__(obj, cls))
+        # No slot is named ``__dict__``: one declared so gives the class a ``__dict__`` instead.
+        if descriptor.__name__ != "__dict__":
+            parts.append(held)
+        elif issubclass(type(held), dict):
+            # A snapshot, as in ``_entered``.
+            parts.extend(tuple(cast("dict[str, object]", held).values()))
     return parts
+
+
+def _instance_readers(cls: type) -> tuple[_InstanceReader, ...]:
+    """The descriptors ``_instance_parts`` reads an instance of ``cls`` through: first, where a
+    class on its MRO holds one, the descriptor that the class that gave its instances a
+    ``__dict__`` keeps for it (a getset, or a member, as ``types.SimpleNamespace`` keeps), which
+    reads that ``__dict__`` also where a class before it defines a ``__dict__`` property; then the
+    member descriptor of each slot its classes declare. Each is taken only from the class it
+    belongs to (``__objclass__``): one copied into another class's dictionary raises
+    ``TypeError`` for that class's instances."""
+    dict_reader: _InstanceReader | None = None
+    slot_readers = list[_stdlib_types.MemberDescriptorType]()
+    for base in cls.__mro__:
+        namespace = vars(base)
+        held = namespace.get("__dict__")
+        if (
+            dict_reader is None
+            and (
+                type(held) is _stdlib_types.GetSetDescriptorType
+                or type(held) is _stdlib_types.MemberDescriptorType
+            )
+            and held.__objclass__ is base
+        ):
+            dict_reader = held
+        if "__slots__" in namespace:
+            # A snapshot, as in ``_entered``.
+            slot_readers.extend(
+                slot
+                for slot in tuple(namespace.values())
+                if type(slot) is _stdlib_types.MemberDescriptorType and slot.__objclass__ is base
+            )
+    return tuple(slot_readers) if dict_reader is None else (dict_reader, *slot_readers)
 
 
 def _entered(namespace: dict[str, object], seen: dict[int, object]) -> tuple[object, ...]:
@@ -1135,24 +1182,24 @@ def _file_copy(copy: io.StringIO) -> io.StringIO:
 
 
 def _lines_read(file: io.TextIOWrapper, cookie: int) -> tuple[str, list[int], list[int]]:
-    """The whole decoded text of ``file``, a text file open for reading at ``cookie``, its
-    ``tell()``, the lengths of the lines its ``readline()`` gives from its start and the lengths of
-    those it gives from ``cookie``, where the file is left. Only the text and the lengths outlast
-    the call: the file can be large. An ``OSError`` raises ``pickle.PicklingError`` naming the
-    file, as cloudpickle refuses a file that cannot be read."""
+    """The whole decoded text of ``file``, a text file open for reading at ``cookie`` (its
+    ``tell()``), the lengths of the lines its ``readline()`` gives from its start and the lengths
+    of those it gives from ``cookie``, where the file is left. Only the text and the lengths
+    outlast the call: the file can be large. An ``OSError`` raises ``pickle.PicklingError`` naming
+    the file, as cloudpickle refuses a file that cannot be read."""
     try:
         try:
             file.seek(0)
             lines = list(iter(file.readline, ""))
             file.seek(cookie)
-            rest = [len(line) for line in iter(file.readline, "")]
+            rest_lengths = [len(line) for line in iter(file.readline, "")]
         finally:
             file.seek(cookie)
     except OSError as error:
         raise pickle.PicklingError(
             f"Cannot pickle file {file.name} as it cannot be read"
         ) from error
-    return "".join(lines), [len(line) for line in lines], rest
+    return "".join(lines), [len(line) for line in lines], rest_lengths
 
 
 # The ``newline`` modes ``_copy_splitting_as`` tries, in order. A file opened with ``newline=None``
@@ -1160,18 +1207,21 @@ def _lines_read(file: io.TextIOWrapper, cookie: int) -> tuple[str, list[int], li
 _COPY_NEWLINES: Final = ("\n", "", "\r", "\r\n")
 
 
-def _copy_splitting_as(text: str, lines: list[int], rest: list[int]) -> io.StringIO | None:
+def _copy_splitting_as(
+    text: str, line_lengths: list[int], rest_lengths: list[int]
+) -> io.StringIO | None:
     """An ``io.StringIO`` of ``text``, a text file's whole decoded text, at the character where
-    the file's rest starts, whose ``readline()`` gives lines of the lengths ``lines`` from its
-    start and of the lengths ``rest`` from there, as the file's own ``readline()`` gave them from
-    its start and from where the sender had read to (``_lines_read``): with the first ``newline``
-    of ``_COPY_NEWLINES`` that splits ``text`` so both ways, since ``TextIOWrapper`` keeps its own
-    private. Lengths suffice while the file is unchanged: the lines ``readline()`` gives join into
-    the text it reads, so two splits of one text into lines of the same lengths are the same
-    lines, and the file's rest, read from the ``tell()`` the sender had, is the end of its text.
-    None where no mode splits it so."""
-    # Not before the copy's start where the file grew between the reads: no mode then splits it.
-    start = max(0, len(text) - sum(rest))
+    the file's rest starts, whose ``readline()`` gives lines of the lengths ``line_lengths`` from
+    its start and of the lengths ``rest_lengths`` from there, as the file's own ``readline()`` gave
+    them from its start and from where the sender had read to (``_lines_read``): with the first
+    ``newline`` of ``_COPY_NEWLINES`` that splits ``text`` so both ways, since ``TextIOWrapper``
+    keeps its own private. Lengths suffice while the file is unchanged: the lines ``readline()``
+    gives join into the text it reads, so two splits of one text into lines of the same lengths
+    are the same lines, and the file's rest, read from the ``tell()`` the sender had, is the end
+    of its text. None where no mode splits it so."""
+    # ``max`` keeps ``seek`` off a negative position. A file changed between the reads can still
+    # pass the checks below, so its copy can start elsewhere than where the sender had read to.
+    start = max(0, len(text) - sum(rest_lengths))
     for newline in _COPY_NEWLINES:
         if newline in {"\n", ""}:
             # Under these modes the constructor keeps ``text`` as it is, in one copy.
@@ -1182,9 +1232,9 @@ def _copy_splitting_as(text: str, lines: list[int], rest: list[int]) -> io.Strin
             # where the constructor turns its ``"\n"`` into ``"\r"`` or ``"\r\n"``, at the cost of
             # a second copy while it runs.
             copy.__setstate__((text, newline, 0, None))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType] - typeshed declares no StringIO.__setstate__
-        if all(len(copy.readline()) == length for length in lines):
+        if all(len(copy.readline()) == length for length in line_lengths):
             copy.seek(start)
-            if all(len(copy.readline()) == length for length in rest):
+            if all(len(copy.readline()) == length for length in rest_lengths):
                 copy.seek(start)
                 return copy
         # Closing frees its buffer before the next mode's copy is made: the text can be large.

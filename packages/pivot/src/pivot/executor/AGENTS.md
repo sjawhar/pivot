@@ -97,13 +97,15 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     `multiprocessing` program. In a worker, a version's namespace is the job's own for the length
     of the job (`core._job_scope`, which `core.execute_stage_as_job`, what the engine submits for
     each stage, enters around `worker.execute_stage`): the globals dict of the job's own code of
-    that version and its module the job's own copy, found anywhere in the stage info the
-    coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value
-    and their instances, exact lists, tuples, sets, frozensets and dicts, and partials), else ones
-    made for the job, all dropped when the job ends; outside a job the worker, a process that holds
-    the coordinator's records (`loaded_source.is_worker`), keeps none. Job code that only an object
-    of a class sent by reference holds is not found. So what a pool returns reads the stage's
-    current module values, and nothing a job loaded reaches the next.
+    that version and its module the job's own copy, found in the stage info the coordinator sent
+    (`core._code_reached`: through functions, module copies, classes sent by value and their
+    instances, exact lists, tuples, sets, frozensets and dicts, and partials), else ones made for
+    the job, all dropped when the job ends; outside a job the worker, a process that holds the
+    coordinator's records (`loaded_source.is_worker`), keeps none. Job code that only the items of
+    another container hold (an `OrderedDict`, a `defaultdict`, a `deque`, a subclass of `list` or
+    `dict`), or only an object of a class sent by reference (a `SimpleNamespace`, a
+    `functools.cache` wrapper), is not found. So what a pool returns reads the stage's current
+    module values, and nothing a job loaded reaches the next.
     The version is the one whose module's dictionary is the function's globals or the module's
     own, found by identity, so a child sends on the version it got, else the worker's coordinator
     record of the module (`loaded_source.coordinator_record`). With neither, and for code of a
