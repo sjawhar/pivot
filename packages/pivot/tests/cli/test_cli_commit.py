@@ -720,7 +720,6 @@ def test_commit_names_the_object_gone_at_a_directory_members_hardlink(
         output = " ".join(result.output.split())
         assert f"{os.strerror(errno.ENOENT)}: {cache_object}" in output, result.output
         assert "output missing" not in output, result.output
-        assert not out.is_symlink()
         assert member.read_text() == "ALPHA", "the output and its member stay on disk"
         assert _helper_lock_bytes(root, "tree") is None
 

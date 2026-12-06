@@ -64,7 +64,7 @@ def _summary_lines(
     ``.pvt`` files name objects exactly as a lock does and are counted with the locks. A run
     whose ``unfollowed`` count is not zero prints its unfollowed-link reason in place of the
     per-reason counts. A keep-everything run of a cache that holds no objects counts none as
-    unfollowed, so it prints the per-reason counts, all zero.
+    unfollowed, so it prints the per-reason counts, each reason keeping 0 objects.
     """
     kept = result["kept"]
     by = kept["by"]

@@ -1827,8 +1827,7 @@ def build_plan(
     now: float | None = None,
 ) -> Plan:
     """List every object in the cache, keeping under each prefix's lock each entry a record or
-    the grace keeps (every entry, when an unfollowed symlink may hide records); once every store
-    is listed, decide each other entry by the hardlink rule (``_decide``).
+    the grace keeps; once every store is listed, decide each other entry.
 
     Both stores are listed: the objects under ``files`` (a file's content, and a directory's
     listing) and the whole-directory trees under ``trees``, which a symlink checkout links to.
@@ -1847,13 +1846,14 @@ def build_plan(
     here or under another root of the store (which this collection does not list), counts as
     one outside the cache. ``files/`` is listed first, so each object is stat'd before any tree
     is walked. An entry, object or tree, that a record or the grace keeps is kept as it is
-    listed, as is every entry when an unfollowed symlink may hide records
-    (``Roots.outward_dirs``). Every other entry is a candidate (``_plan_prefix``). Each tree is
-    walked once (``_tree_size``), and only a candidate tree adds its members' links to each
-    object's count, so a tree kept by the grace alone keeps its member objects too, unless
-    ``--remove-linked``. Once every store is listed, each candidate is decided once by the
-    hardlink rule (``_decide``), with those links taken from its link count, which leaves an
-    object's own name and its names outside every tree the plan would remove.
+    listed. Every other entry is a candidate (``_plan_prefix``). Each tree is walked once
+    (``_tree_size``), and only a candidate tree adds its members' links to each object's count,
+    so a tree kept by the grace alone keeps its member objects too, unless ``--remove-linked``.
+    Once every store is listed, when an unfollowed symlink may hide records
+    (``Roots.outward_dirs``) the listed plan is replaced by ``keep_everything``; else each
+    candidate is decided once by the hardlink rule (``_decide``), with those links taken from
+    its link count, which leaves an object's own name and its names outside every tree the plan
+    would remove.
     That order is safe while commits run beside the plan: a link added to an object after its
     stat moves the object's change time and link count, which ``execute_plan`` checks, and a
     link removed after its stat only makes the subtraction smaller, which keeps more.
@@ -1898,6 +1898,10 @@ def build_plan(
                     )
             finally:
                 os.close(prefix_fd)
+    # An unfollowed symlink (``Roots.outward_dirs``) may hide records.
+    if roots["outward_dirs"]:
+        keep_everything(plan)
+        return plan
     for candidate in candidates:
         _decide(
             plan,
@@ -1923,8 +1927,7 @@ def _plan_prefix(
 ) -> None:
     """Count one prefix directory's ``entries`` (listed through its held descriptor
     ``prefix_fd``, whose identity is ``prefix``) in ``plan``: an entry a record or the grace
-    keeps is kept, as is every entry when an unfollowed symlink may hide records
-    (``Roots.outward_dirs``). Every other entry goes into ``candidates`` for ``build_plan``.
+    keeps is kept. Every other entry goes into ``candidates`` for ``build_plan``.
 
     ``object_store`` says whether the prefix directory is one of the object store, whose
     objects' inodes go into ``inodes.objects``, or of a tree store, whose trees are walked once
@@ -1941,12 +1944,7 @@ def _plan_prefix(
             is_dir = entry.is_dir(follow_symlinks=False)
         except OSError:
             continue
-        # An unfollowed symlink (``Roots.outward_dirs``) may hide records, so keep every object.
-        reason = (
-            "unfollowed"
-            if roots["outward_dirs"]
-            else _record_or_grace_reason(key, stats, roots, cutoff=cutoff)
-        )
+        reason = _record_or_grace_reason(key, stats, roots, cutoff=cutoff)
         if object_store:
             inodes.objects.add((stats.st_dev, stats.st_ino))
             # A directory in ``files/`` is a tree an old pivot wrote at the object's own path.
