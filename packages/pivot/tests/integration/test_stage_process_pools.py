@@ -689,13 +689,11 @@ def test_a_stage_run_again_on_a_warm_worker_reads_the_module_values_it_set(
     assert outputs == {"two": "T,T,F,F False", "three": "T,T,T,F True"}, out
 
 
-# Two stages on one warm worker (`core.max_workers` 1). The first sets a module global of
-# pipeline.py, `EXTRA`, and a class attribute of a pipeline.py class, then shuts its pool down
-# without waiting, while a task is still pending. That task waits for the second stage to start,
-# then returns a function of pipeline.py that reads `EXTRA` and an instance of the class, which the
-# worker loads while the second stage runs. The second stage's code names no `EXTRA`. It reads its
-# own namespace and the class attribute before it lets the task return, and again once the result
-# has loaded. `@GO@` and `@DONE@` are the paths of the files through which the two meet.
+# Two stages on one warm worker (`core.max_workers` 1). The first sets `EXTRA` and `Box.scale`
+# in pipeline.py, submits a slow task, then calls shutdown(wait=False) and returns. The task
+# waits for no other stage: it writes `@DONE@` before returning a function and a Box instance.
+# Pivot must wait for that work before starting the next stage. At entry, the next stage checks
+# the marker, its own namespace and Box.scale; its code names no EXTRA global.
 _LATE_RESULT_PIPELINE = """\
 import concurrent.futures
 import dataclasses
@@ -708,7 +706,6 @@ import typing
 from pivot import Pipeline, stage
 
 EXTRA = "module"
-GO = "@GO@"
 DONE = "@DONE@"
 
 
@@ -722,14 +719,8 @@ def read_extra() -> str:
     return EXTRA
 
 
-def _wait_for(path: str) -> None:
-    deadline = time.monotonic() + 120
-    while not os.path.exists(path) and time.monotonic() < deadline:
-        time.sleep(0.1)
-
-
 def late_result(x: int) -> tuple[typing.Callable[[], str], Box]:
-    _wait_for(GO)
+    time.sleep(1.5)
     result = (read_extra, Box(x))
     pathlib.Path(DONE).write_text("done")
     return result
@@ -754,13 +745,9 @@ def leaves_pool() -> str:
 
 @stage
 def runs_next(previous: str) -> str:
+    saw_done = os.path.exists(DONE)
     before = ("EXTRA" in _namespace(), Box.scale)
-    pathlib.Path(GO).write_text("go")
-    _wait_for(DONE)
-    # The result unpickles in the worker right after the task returns.
-    time.sleep(5)
-    after = ("EXTRA" in _namespace(), _namespace().get("EXTRA"), Box.scale)
-    return f"{before} {after}"
+    return f"{saw_done} {before}"
 
 
 with Pipeline("late") as pipeline:
@@ -771,22 +758,19 @@ with Pipeline("late") as pipeline:
 def test_a_result_of_a_pool_an_ended_stage_left_running_reaches_nothing_of_the_next_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Row 33 on the real surface: what a stage's pool returns after the stage ended, because the
-    stage shut it down without waiting, never reaches the next stage on the same warm worker. The
-    next stage's own namespace gains no global of the first stage that its code does not name, and
-    a class attribute the first stage set does not come back in place of the next stage's own."""
+    """Row 35: Pivot waits for the pool's pending task before starting the next stage, even after
+    shutdown(wait=False). Its result loads before that stage, whose namespace gains no EXTRA
+    global and whose Box.scale keeps its own value."""
     root, home = helpers.git_project(tmp_path)
     (root / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 1\n")
-    pipeline = _LATE_RESULT_PIPELINE.replace("@GO@", str(tmp_path / "go")).replace(
-        "@DONE@", str(tmp_path / "done")
-    )
+    pipeline = _LATE_RESULT_PIPELINE.replace("@DONE@", str(tmp_path / "done"))
     (root / "pipeline.py").write_text(pipeline)
 
     out = helpers.ok(helpers.run_pivot(root, home, "repro"))
 
     assert (tmp_path / "done").exists(), out
     output = (root / "data" / "late" / "runs_next.txt").read_text()
-    assert output == "(False, 1) (False, None, 1)", out
+    assert output == "True (False, 1)", out
 
 
 # A stage that reaches the functions and the class of the project's tools.py only through a

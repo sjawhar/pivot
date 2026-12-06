@@ -85,7 +85,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
     from multiprocessing import Queue
     from types import ModuleType, TracebackType
 
@@ -2164,6 +2164,262 @@ def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, 
         return func(**kwargs)
 
 
+# Recheck pool state while waiting: a terminated pool never finishes its pending results.
+_POOL_POLL_S = 0.05
+
+
+def _wait_for_stage_pools() -> None:
+    """Finish pool work and join unowned children before the job ends, leaving cached pools open.
+
+    Called before output handling while the stage counts as running, so stop handlers interrupt
+    the wait. Repeat after any work, since callbacks can create more. Only already-loaded
+    CPython and supported loky records are inspected; the child sweep reads only joblib's
+    LokyProcess class. The four limits are documented in docs/architecture/execution.md.
+    """
+    joined_pools = dict[int, Any]()
+    while _finish_stage_pools(joined_pools):
+        pass
+
+
+def _finish_stage_pools(joined_pools: dict[int, Any]) -> bool:
+    """Run one pass and report whether an executor, pool or child was waited on."""
+    executor_modules = (
+        sys.modules.get("concurrent.futures.process"),
+        sys.modules.get("loky.process_executor"),
+    )
+    util = sys.modules.get("multiprocessing.util")
+    pool_module = sys.modules.get("multiprocessing.pool")
+    waited = False
+    for module in executor_modules:
+        if module is not None:
+            waited = _drain_executors(module) or waited
+    if util is not None and pool_module is not None:
+        waited = _drain_pools(_live_pools(util, pool_module), pool_module, joined_pools) or waited
+    owned = _owned_children(executor_modules, util, pool_module)
+    return _sweep_children(owned) or waited
+
+
+def _snapshot(view: Callable[[], Iterable[Any]]) -> tuple[Any, ...]:
+    """Copy a dictionary view, retrying if another thread changes its size during iteration."""
+    while True:
+        try:
+            return tuple(view())
+        except RuntimeError:
+            continue
+
+
+def _drain_executors(module: ModuleType) -> bool:
+    """Join shutting-down managers without waiting on their futures; drain open executors.
+
+    Open executors must stay open for later jobs. Never set _global_shutdown: later submit()
+    calls would fail. A shutting-down manager handles cancellation itself.
+    """
+    waited = False
+    for manager, wakeup in _snapshot(module._threads_wakeups.items):
+        while manager.is_alive():
+            if manager.is_shutting_down():
+                _wake(wakeup)
+                manager.join()
+                waited = True
+                break
+            pending = [
+                item.future
+                for item in _snapshot(manager.pending_work_items.values)
+                if not item.future.done()
+            ]
+            if not pending:
+                break
+            waited = True
+            # A callback of these futures can submit more work, or shut the executor down.
+            _wait_until_done(pending)
+    return waited
+
+
+def _wake(wakeup: Any) -> None:
+    """Wake a manager, taking loky's external shutdown lock when its record supplies one."""
+    with contextlib.suppress(OSError, ValueError):
+        if isinstance(wakeup, tuple):
+            shutdown_lock, thread_wakeup = cast("tuple[Any, Any]", wakeup)
+            with shutdown_lock:
+                thread_wakeup.wakeup()
+        else:
+            wakeup.wakeup()
+
+
+def _wait_until_done(futures: Sequence[Any]) -> None:
+    """Wait through callbacks: futures.wait() can hang on a future left in CANCELLED."""
+    count_down = _CountDown(len(futures))
+    for future in futures:
+        future.add_done_callback(count_down)
+    count_down.finished.wait()
+
+
+class _CountDown:
+    """A done callback for ``count`` futures: ``finished`` is set once each has called it."""
+
+    _left: int
+    _lock: threading.Lock
+    finished: threading.Event
+
+    def __init__(self, count: int) -> None:
+        self._left = count
+        self._lock = threading.Lock()
+        self.finished = threading.Event()
+
+    def __call__(self, _future: object) -> None:
+        with self._lock:
+            self._left -= 1
+            if self._left == 0:
+                self.finished.set()
+
+
+def _finalized_objects(util: ModuleType) -> list[tuple[Any, Any]]:
+    """Pair live objects with their finalizers, without invoking any finalizer.
+
+    Snapshot keys then look up each entry, as util._run_finalizers does: GC or other threads
+    can remove entries meanwhile.
+    """
+    registry = util._finalizer_registry
+    found = list[tuple[Any, Any]]()
+    for key in list(registry):
+        finalizer = registry.get(key)
+        weak = getattr(finalizer, "_weakref", None)
+        referent = weak() if weak is not None else None
+        if referent is not None:
+            found.append((finalizer, referent))
+    return found
+
+
+def _is_pool_finalizer(finalizer: Any, pool_class: type) -> bool:
+    """Recognize _terminate_pool bound to Pool or a subclass, including inherited methods."""
+    callback = getattr(finalizer, "_callback", None)
+    if not isinstance(callback, _stdlib_types.MethodType):
+        return False
+    owner = callback.__self__
+    return (
+        isinstance(owner, type)
+        and issubclass(owner, pool_class)
+        and getattr(owner, "_terminate_pool", None) == callback
+    )
+
+
+def _live_pools(util: ModuleType, pool_module: ModuleType) -> list[Any]:
+    """Find live Pools and subclasses by their finalizers, which must never be run."""
+    return [
+        pool
+        for finalizer, pool in _finalized_objects(util)
+        if _is_pool_finalizer(finalizer, pool_module.Pool)
+    ]
+
+
+def _drain_pools(
+    pools: Sequence[Any], pool_module: ModuleType, joined_pools: dict[int, Any]
+) -> bool:
+    """Drain open pools without closing them, and join closed pools once per job-end wait."""
+    waited = False
+    for pool in pools:
+        if pool._state == pool_module.RUN:
+            waited = _finish_pool_tasks(pool, pool_module) or waited
+        if pool._state == pool_module.CLOSE and id(pool) not in joined_pools:
+            pool.join()
+            # A closed pool keeps its finalizer registered even after join().
+            joined_pools[id(pool)] = pool
+            waited = True
+    return waited
+
+
+def _finish_pool_tasks(pool: Any, pool_module: ModuleType) -> bool:
+    """Drain unfinished cache entries while the pool and its result handler keep running."""
+    waited = False
+    while _pool_running(pool, pool_module):
+        entries = [
+            entry
+            for entry in _snapshot(pool._cache.values)
+            if not (isinstance(entry, pool_module.ApplyResult) and entry.ready())
+        ]
+        if not entries:
+            break
+        waited = True
+        for entry in entries:
+            _wait_for_pool_entry(pool, pool_module, entry)
+    return waited
+
+
+def _pool_running(pool: Any, pool_module: ModuleType) -> bool:
+    """Whether ``pool`` is open and its result handler still delivers its results."""
+    return pool._state == pool_module.RUN and pool._result_handler.is_alive()
+
+
+def _wait_for_pool_entry(pool: Any, pool_module: ModuleType, entry: Any) -> None:
+    """Wait for ApplyResult readiness or IMapIterator cache removal, rechecking pool state."""
+    if isinstance(entry, pool_module.ApplyResult):
+        while not entry.ready() and _pool_running(pool, pool_module):
+            entry.wait(timeout=_POOL_POLL_S)
+    elif isinstance(entry, pool_module.IMapIterator):
+        with entry._cond:
+            while entry._job in pool._cache and _pool_running(pool, pool_module):
+                entry._cond.wait(timeout=_POOL_POLL_S)
+    else:
+        threading.Event().wait(0.01)
+
+
+def _owned_children(
+    executor_modules: Sequence[ModuleType | None],
+    util: ModuleType | None,
+    pool_module: ModuleType | None,
+) -> set[int]:
+    """Collect child identities from live executor managers, open pools and live BaseManagers.
+
+    A manager finalizer holds its server process as its first argument.
+    """
+    owned = set[int]()
+    for module in executor_modules:
+        if module is None:
+            continue
+        for manager in _snapshot(module._threads_wakeups.keys):
+            if manager.is_alive():
+                owned.update(id(child) for child in _snapshot(manager.processes.values))
+    if util is None:
+        return owned
+    finalized = _finalized_objects(util)
+    if pool_module is not None:
+        for finalizer, pool in finalized:
+            if _is_pool_finalizer(finalizer, pool_module.Pool) and pool._state == pool_module.RUN:
+                owned.update(id(child) for child in tuple(pool._pool))
+    base_manager = getattr(sys.modules.get("multiprocessing.managers"), "BaseManager", None)
+    if isinstance(base_manager, type):
+        for finalizer, manager in finalized:
+            args = getattr(finalizer, "_args", ())
+            if isinstance(manager, base_manager) and args:
+                owned.add(id(args[0]))
+    return owned
+
+
+def _sweep_children(owned: set[int]) -> bool:
+    """Terminate unowned daemon children, then join all unowned children.
+
+    Skip joblib's vendored LokyProcess by class; read no executor records from that copy.
+    """
+    multiprocessing_module = sys.modules.get("multiprocessing")
+    if multiprocessing_module is None:
+        return False
+    joblib_process = getattr(
+        sys.modules.get("joblib.externals.loky.backend.process"), "LokyProcess", None
+    )
+    children = [
+        child
+        for child in multiprocessing_module.active_children()
+        if id(child) not in owned
+        and not (isinstance(joblib_process, type) and isinstance(child, joblib_process))
+    ]
+    for child in children:
+        if child.daemon:
+            child.terminate()
+    for child in children:
+        child.join()
+    return bool(children)
+
+
 def _load_dep_from_path(ref: types.ArtifactRef, path: pathlib.Path) -> Any:
     """Load an artifact after the caller has resolved its workspace/cache path."""
     loader = cast("Any", ref.format)
@@ -2717,7 +2973,13 @@ def _run_stage_function_with_store(
 
         _set_deterministic_seeds()
 
-        result = _execute_with_joblib_protection(func, kwargs)
+        try:
+            result = _execute_with_joblib_protection(func, kwargs)
+        finally:
+            # A stage already stopped unwinds at once. Any other end waits for the stage's pools
+            # while the stage still counts as running, so a stop interrupts the wait.
+            if not _stop.stop_requested:
+                _wait_for_stage_pools()
         _raise_if_stopped()
 
         output_values = _resolve_output_values(result, outs, stage_name)

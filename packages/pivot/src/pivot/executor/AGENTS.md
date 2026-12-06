@@ -92,21 +92,12 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     one loads as that module (`core._reduce_module`); each message (all one `ForkingPickler` dump
     sends) sets only the names the dictionary did not hold before it (`core._names_not_held`), and
     a module's own values win over the possibly stale globals its functions add during the
-    message, whichever comes first (`core._MESSAGE`), so a pool's initializer and
+    message, whichever comes first (`core._HELD_BEFORE_MESSAGE`), so a pool's initializer and
     per-child state in module globals, `helpers.MODEL = m` included, work as in a plain
-    `multiprocessing` program. In a worker, a versioned function or module carries the running
-    job's id only when that job owns its namespace; otherwise it carries no job, even when a queue
-    feeder pickles an ended job's function while another job runs. A class sent by value carries
-    the running job's id when that job holds its module version or the class itself, else no job.
-    A child forwards the last job loaded for each version (`core._MODULE_JOBS`), or for each
-    versionless class (`core._CLASS_JOBS`). Known class versions (`core._CLASS_VERSIONS`) survive
-    an import of another module of the same name; without one, only the imported module's own
-    class is excluded from the coordinator's version. In a worker, a function or module with a
-    matching job tag loads into
-    the job's own namespace or module (`core._job_scope`, which `core.execute_stage_as_job`, what
-    the engine submits for each stage, enters around `worker.execute_stage`): the globals dict of
-    the job's own code of that version and its module the job's own copy, found in the stage info
-    the coordinator sent
+    `multiprocessing` program. In a worker, a version's namespace is the job's own for the length
+    of the job (`core._job_scope`, which `core.execute_stage_as_job`, what the engine submits for
+    each stage, enters around `worker.execute_stage`): the globals dict of the job's own code of
+    that version and its module the job's own copy, found in the stage info the coordinator sent
     (`core._code_reached`: through functions, module copies, classes sent by value and their
     instances, bound methods, static and class methods and properties, partials, and dict, list,
     tuple, set, frozenset and `collections.deque` containers and their subclasses).
@@ -114,11 +105,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     No subclass iteration method runs. This includes `OrderedDict`, `defaultdict` and
     list/dict subclasses.
     By-value container subclasses retain instance-state traversal too. Where the search finds
-    no namespace or module, the job makes one. All are dropped when the job
-    ends. Every other versioned namespace load, including a reply from an ended job or a load
-    outside a job, uses modules made for its message alone (`core._Message`), kept nowhere by the
-    worker. Every by-value class load without a matching job tag also uses a class made only for
-    its message, including a class or base with no module version.
+    no namespace or module, the job makes one. All are dropped when the job ends. Outside a job,
+    each versioned function or module the worker loads gets a new namespace or module, which
+    the worker keeps nowhere (`core._namespace_of_version`, `core._module_of_version`).
     The search does not follow elements of another container family, such as `array`
     or a library container outside these six families. A module-level captured value of
     such a type requires unsafe fingerprinting (`PIVOT_UNSAFE_FINGERPRINTING=1`).
@@ -127,15 +116,15 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     Nor is code held only in an instance's `__dict__` when its classes keep no C descriptor for it.
     Examples are a class defining `__dict__` without a base descriptor,
     or a class whose only base is `asyncio.Future`.
-    So what a pool returns to the same job reads the
-    stage's current module values, and nothing a job loaded reaches the next job's globals or classes.
+    So what a pool returns reads the stage's current module values. The job-end wait below
+    keeps those results within the job, subject to its four limits.
     The version is the one whose module's dictionary is the function's globals or the module's
     own, found by identity, so a child sends on the version it got, else the worker's coordinator
     record of the module (`loaded_source.coordinator_record`). With neither, and for code of a
     module `sys.modules` holds by its name (its globals are `sys.modules[name].__dict__`, made at
     run time or imported from a file that can be newer than the record), cloudpickle's own reduce
-    gives each load a new namespace. Class attributes stay a snapshot: each load of the same job
-    sets the sender's again, so a class attribute a task changes in a child is reset by the next load.
+    gives each load a new namespace. Class attributes stay a snapshot: each load sets the
+    sender's again, so a class attribute a task changes in a child is reset by the next load.
   - The override also sends with that pickler each object whose exact type is in
     `core._TYPES_ONLY_CLOUDPICKLE_PICKLES`: the types of cloudpickle's own dispatch table that
     plain `ForkingPickler` refuses (a module, a mapping proxy, a code object, ...). A text file
@@ -177,6 +166,28 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     with the same refusal as the class tracker.
     `test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads` fails on a
     release that changes the reduce value of a function.
+  - A job waits for its process pools and child processes immediately after the stage function
+    returns or raises, before outputs are read or written (`worker._wait_for_stage_pools`).
+    `_stop.stage_running` stays true so SIGINT and SIGTERM raise `WorkerTerminated` during the
+    wait. An already-stopped stage skips it. The wait never exits the worker on its own.
+    A shut-down or unreferenced `concurrent.futures` or already-imported `loky` executor has its
+    manager thread woken and joined, without waiting on its futures. An open executor finishes
+    pending futures, counts cancelled ones as done through callbacks, and stays open. Never set
+    `_global_shutdown`, which would refuse later submissions. An open `multiprocessing.Pool`
+    or subclass finishes pending work and stays open; a closed one is joined. Match its
+    `_terminate_pool` finalizer by the bound class so inherited methods count, and never run
+    any finalizer, which would abort pending work. The child sweep leaves open executors'
+    workers, open pools' workers and managers' servers alone; it terminates unowned daemon
+    children, then joins all unowned children. A direct `LokyProcess` of loky is unowned unless
+    an executor's manager thread holds it in `processes`. Repeat after a pass that waited.
+    `test_job_end_wait_private_records_match_cpython_and_loky` checks the CPython 3.13 and
+    supported loky records before their version bounds change.
+    Four limits remain: a thread that outlives its stage, including what it loads from pipes,
+    queues, manager proxies or subprocess output; module state in children of pools kept open
+    across jobs; messages children left in queues, pipes or connections that outlive the job;
+    and joblib's vendored `loky`, both pending tasks and processes. Never inspect that copy's
+    executor records or import joblib here. Read only the already-loaded
+    `joblib.externals.loky.backend.process.LokyProcess` class to leave its processes alone.
 
   Everything else pickles as the standard library pickles it, byte for byte. loky's own traffic
   does not use `ForkingPickler`: its queues and its process start use loky's pickler. Tests:

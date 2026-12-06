@@ -25,18 +25,26 @@ a ``functools.partial`` inside what goes by value keeps its attributes. A functi
 one version of its module's code loads, in a pool's child, into the one namespace that process
 keeps for that version, and a module it sends with that version loads as that namespace's module,
 with its own values over the stale ones its functions carry, whichever of them one message loads
-first. In a worker, only a matching job tag loads the function into the globals of the job's own
-code of that version, found in the stage info the coordinator sent (``executor.core._code_reached``),
-and the module as the job's own copy, else into ones made for the job, dropped when the job ends.
-Every other versioned namespace load and every unmatched by-value class load use copies made only
-for their message.
+first. In a worker, while a job runs, the function loads into the globals of the job's own code
+of that version, found in the stage info the coordinator sent (``executor.core._code_reached``),
+and the module as the job's own copy of it, else into a namespace and as a module made for the
+job, and the job's end drops them.
 Those tests run in this process and start no other.
+
+A job ends only once the process pools and child processes the worker can still hear from have
+finished their work (``executor.worker._wait_for_stage_pools``). The test of the private records
+that wait reads, and the tests of where a job runs it, start no process. Each
+``test_job_end_wait_process_*`` test starts real pools or processes, bounds each of its waits, and
+stops what it started when it ends.
 """
 
 from __future__ import annotations
 
 import abc
+import ast
 import collections
+import concurrent.futures
+import concurrent.futures.process
 import contextlib
 import dataclasses
 import fractions
@@ -45,21 +53,36 @@ import gc
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import logging
 import math
 import multiprocessing
 import multiprocessing.context
+import multiprocessing.managers
+import multiprocessing.pool
+import multiprocessing.process
+import multiprocessing.util
 import os
 import pickle
+import queue
+import signal
 import subprocess
 import sys
+import textwrap
+import threading
+import time
 import types
 import weakref
 from multiprocessing import reduction
 from typing import TYPE_CHECKING, Any, AnyStr, ClassVar, NoReturn, TypeVar, cast, final, override
 
 import cloudpickle
+import joblib
+import joblib.externals.loky as joblib_loky  # pyright: ignore[reportMissingImports] - joblib-stubs omits its vendored loky
+import loky
+import loky.backend.process as loky_process
+import loky.process_executor
 import pandas as pd
 import pydantic
 import pytest
@@ -68,11 +91,14 @@ from cloudpickle import cloudpickle as cloudpickle_module
 from pivot import loaded_source, stage_def
 from pivot import types as pivot_types
 from pivot.executor import core as executor_core
+from pivot.executor import worker
 from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable, Generator
+
+    from pytest_mock import MockerFixture
 
 _FIELD_VALIDATOR = """\
 import pydantic
@@ -1082,12 +1108,13 @@ def read_under_lock():
 def _helper_held_copies(
     monkeypatch: pytest.MonkeyPatch, source: str = _PROJECT_MODULE, name: str = "wp_project"
 ) -> dict[str, Any]:
-    """Run a second module copy whose dictionary keeps its module alive for child simulation."""
+    """The namespace of a second run of ``source`` as module ``name``, while that module is
+    imported: as in a worker, its functions and classes are copies that no module holds by their
+    qualified names."""
     _helper_imported_module(monkeypatch, source, name)
-    module = types.ModuleType(name)
-    exec(source, module.__dict__)  # noqa: S102 - a copy of that module's code
-    module.__dict__["__test_module__"] = module
-    return module.__dict__
+    copies: dict[str, Any] = {"__name__": name}
+    exec(source, copies)  # noqa: S102 - a copy of that module's code
+    return copies
 
 
 def _helper_install_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1402,11 +1429,6 @@ def override_with_no_module_versions(monkeypatch: pytest.MonkeyPatch) -> None:
     kept per module version (``executor_core._MODULES``) and no job running
     (``executor_core._job``), all restored when the test ends."""
     monkeypatch.setattr(executor_core, "_MODULES", {})
-    monkeypatch.setattr(executor_core, "_MODULE_JOBS", {})
-    monkeypatch.setattr(
-        executor_core, "_CLASS_VERSIONS", weakref.WeakKeyDictionary[type, tuple[str, str]]()
-    )
-    monkeypatch.setattr(executor_core, "_CLASS_JOBS", weakref.WeakKeyDictionary[type, str | None]())
     monkeypatch.setattr(executor_core, "_job", None)
     _helper_install_override(monkeypatch)
 
@@ -1418,30 +1440,15 @@ def _helper_send(
     *,
     in_worker: bool = False,
 ) -> Any:
-    """Send a worker's copy to a child, or send a child's kept copy back to its running job.
-    The child has no coordinator records; its kept modules carry the running job's id, or None
-    outside a job. Child state is restored before loading the reply in the worker."""
+    """``obj``, a function, a module or a tuple of them, sent through ``ForkingPickler`` by a
+    process that holds the coordinator's ``records``, as a worker does, and loaded in this
+    process: as a pool's ``spawn`` child loads it, without the coordinator's records, or, where
+    ``in_worker``, as the worker loads what a pool's child sends back, with them. The records are
+    restored when the test ends."""
     monkeypatch.setattr(loaded_source, "_coordinator", None)
     loaded_source.set_coordinator(records)
-    if in_worker:
-        reached = executor_core._code_reached(obj)
-        modules = reached["modules"].copy()
-        for version, namespace in reached["namespaces"].items():
-            if "__test_module__" in namespace:
-                modules[version] = cast("types.ModuleType", namespace["__test_module__"])
-        job = executor_core._job
-        with monkeypatch.context() as patch:
-            patch.setattr(loaded_source, "_coordinator", None)
-            patch.setattr(executor_core, "_job", None)
-            patch.setattr(executor_core, "_MODULES", modules)
-            patch.setattr(
-                executor_core,
-                "_MODULE_JOBS",
-                dict.fromkeys(modules, None if job is None else job.id),
-            )
-            data = reduction.ForkingPickler.dumps(obj)
-    else:
-        data = reduction.ForkingPickler.dumps(obj)
+    data = reduction.ForkingPickler.dumps(obj)
+    if not in_worker:
         monkeypatch.setattr(loaded_source, "_coordinator", None)
     return pickle.loads(data)
 
@@ -1862,319 +1869,6 @@ def test_the_next_job_on_a_worker_loads_into_its_own_globals_with_nothing_of_the
     assert second_get.__globals__ is second.__globals__, "it should load into the next stage's"
     assert second_get() == 3, "it should read the value the next job set"
     assert "EXTRA" not in second.__globals__, "nothing the first job's loads added should reach it"
-
-
-@contextlib.contextmanager
-def _helper_child_process(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
-    """Use a fresh child's modules, records and class tracker without starting a process."""
-    with monkeypatch.context() as patch:
-        patch.setattr(loaded_source, "_coordinator", None)
-        patch.setattr(executor_core, "_job", None)
-        patch.setattr(executor_core, "_MODULES", {})
-        patch.setattr(executor_core, "_MODULE_JOBS", {})
-        patch.setattr(
-            executor_core, "_CLASS_VERSIONS", weakref.WeakKeyDictionary[type, tuple[str, str]]()
-        )
-        patch.setattr(executor_core, "_CLASS_JOBS", weakref.WeakKeyDictionary[type, str | None]())
-        tracked = weakref.WeakValueDictionary[str, type]()
-        patch.setattr(executor_core, "_TRACKED_CLASSES", tracked)
-        patch.setattr(cloudpickle_module, "_DYNAMIC_CLASS_TRACKER_BY_ID", tracked)
-        patch.setattr(
-            cloudpickle_module,
-            "_DYNAMIC_CLASS_TRACKER_BY_CLASS",
-            weakref.WeakKeyDictionary[type, str](),
-        )
-        yield
-
-
-def _helper_child_reply(monkeypatch: pytest.MonkeyPatch, data: bytes | memoryview) -> bytes:
-    """Load and send a pool message in a fresh child's process state."""
-    with _helper_child_process(monkeypatch):
-        loaded = pickle.loads(data)
-        return bytes(reduction.ForkingPickler.dumps(loaded))
-
-
-def _helper_assert_late_function_isolated(
-    monkeypatch: pytest.MonkeyPatch, data: bytes | memoryview, second: Any
-) -> None:
-    """A child's late reply must neither use nor add globals to the next job's namespace."""
-    reply = _helper_child_reply(monkeypatch, data)
-    loaded = pickle.loads(reply)
-
-    assert "EXTRA" not in second.__globals__, "a late reply must not add EXTRA to job B"
-    assert loaded.__globals__ is not second.__globals__, "a late reply needs its own namespace"
-    assert loaded() == (0, "job-A-value"), "the late function must retain job A's EXTRA"
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_late_function_pickled_during_its_job_does_not_reach_the_next_job(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A pool reply tagged by its ended job cannot load into the next job's globals."""
-    first = _helper_job_function(monkeypatch, "get_both")
-    second = _helper_job_function(monkeypatch, "get_value")
-    loaded_source.set_coordinator({"wp_job": "v1"})
-
-    with executor_core._job_scope({"func": first}):
-        first.__globals__["EXTRA"] = "job-A-value"
-        data = bytes(reduction.ForkingPickler.dumps(first))
-    with executor_core._job_scope({"func": second}):
-        _helper_assert_late_function_isolated(monkeypatch, data, second)
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_late_function_pickled_during_the_next_job_does_not_reach_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A feeder pickling an ended job's function cannot tag it as the currently running job."""
-    first = _helper_job_function(monkeypatch, "get_both")
-    second = _helper_job_function(monkeypatch, "get_value")
-    loaded_source.set_coordinator({"wp_job": "v1"})
-
-    with executor_core._job_scope({"func": first}):
-        first.__globals__["EXTRA"] = "job-A-value"
-    with executor_core._job_scope({"func": second}):
-        data = bytes(reduction.ForkingPickler.dumps(first))
-        _helper_assert_late_function_isolated(monkeypatch, data, second)
-
-
-_LATE_CLASS = """\
-class Result:
-    scale = 1
-
-    def read(self):
-        return self.scale
-"""
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_late_class_reply_does_not_set_the_next_jobs_tracked_class_attributes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A late instance gets a message-local class instead of resetting the next job's class."""
-    module = _helper_held_module(monkeypatch, _LATE_CLASS, "wp_late_class")
-    cls = module.Result
-    loaded_source.set_coordinator({"wp_late_class": "v1"})
-
-    with executor_core._job_scope({"result": cls()}):
-        cls.scale = 5
-        data = bytes(reduction.ForkingPickler.dumps(cls()))
-    with executor_core._job_scope({"result": cls()}):
-        cls.scale = 1
-        reply = _helper_child_reply(monkeypatch, data)
-        loaded = pickle.loads(reply)
-
-        assert cls.scale == 1, "a late reply must not reset job B's class attribute"
-        assert type(loaded) is not cls, "a late reply needs its own class"
-        assert loaded.read() == 5, "the late instance must retain job A's class attribute"
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_same_job_class_without_user_methods_keeps_its_identity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A class alone in the job's code still identifies its module version as the job's."""
-    cls = _helper_held_module(monkeypatch, "class Result:\n    scale = 1\n", "wp_class").Result
-    loaded_source.set_coordinator({"wp_class": "v1"})
-
-    with executor_core._job_scope({"result": cls()}):
-        data = bytes(reduction.ForkingPickler.dumps(cls()))
-        reply = _helper_child_reply(monkeypatch, data)
-        loaded = pickle.loads(reply)
-
-        assert type(loaded) is cls, "a same-job class needs no user method to retain identity"
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_child_forwards_each_class_version_when_two_versions_share_a_module_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A methodless class keeps its own version's job even after a child loads another version."""
-    first = _helper_held_module(monkeypatch, "class Result:\n    scale = 1\n", "wp_class").Result
-    second = _helper_held_module(monkeypatch, "class Result:\n    scale = 2\n", "wp_class").Result
-    loaded_source.set_coordinator({"wp_class": "v2"})
-    with executor_core._job_scope({"result": second()}):
-        second_data = bytes(reduction.ForkingPickler.dumps(second()))
-
-    loaded_source.set_coordinator({"wp_class": "v1"})
-    with executor_core._job_scope({"result": first()}):
-        first_data = bytes(reduction.ForkingPickler.dumps(first()))
-        with _helper_child_process(monkeypatch):
-            child_first = pickle.loads(first_data)
-            child_second = pickle.loads(second_data)
-            reply = bytes(reduction.ForkingPickler.dumps((child_first, child_second)))
-        loaded_first, loaded_second = pickle.loads(reply)
-
-        assert type(loaded_first) is first, "the child must forward the first version's job"
-        assert type(loaded_second) is not second, "the other version's job is not running"
-        assert loaded_second.scale == 2, "the other version must retain its own class state"
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_late_module_reply_shares_only_its_messages_namespace(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A late module and its functions share a message-local dictionary, not the next job's."""
-    first = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
-    second = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
-    loaded_source.set_coordinator({"wp_shared": "v1"})
-
-    with executor_core._job_scope({"module": first}):
-        vars(first)["MODEL"] = 5
-        vars(first)["EXTRA"] = "job-A-value"
-        data = bytes(reduction.ForkingPickler.dumps(first))
-    with executor_core._job_scope({"module": second}):
-        reply = _helper_child_reply(monkeypatch, data)
-        loaded = pickle.loads(reply)
-
-        assert "EXTRA" not in vars(second), "a late module must not add globals to job B"
-        assert loaded is not second, "a late module needs its own copy"
-        assert loaded.get_model.__globals__ is vars(loaded), "one message must share one namespace"
-        assert loaded.get_model() == 5, "the module's own value must win over its function's"
-        assert loaded.EXTRA == "job-A-value", "the late module must retain job A's added global"
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_class_loads_between_jobs_share_identity_only_within_their_message(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Separate by-value pickles within one message share its untracked class, not another's."""
-    source = "class Result:\n    scale = 1\n\n\ndef get_class():\n    return Result\n"
-    module = _helper_held_module(monkeypatch, source, "wp_class")
-    loaded_source.set_coordinator({"wp_class": "v1"})
-    data = bytes(reduction.ForkingPickler.dumps((module.Result(), module.get_class)))
-
-    first, get_first = pickle.loads(data)
-    second, get_second = pickle.loads(data)
-
-    assert type(first) is get_first(), "objects of one message must share the isolated class"
-    assert type(second) is get_second(), "the next message must share its own isolated class"
-    assert type(second) is not type(first), "separate messages must not share their classes"
-    assert type(first) is not module.Result, "no-job loads must not reuse the tracked class"
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_late_shadowed_class_reply_does_not_reset_the_next_jobs_class(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A same-named imported module must not remove a by-value class's job provenance."""
-    cls = _helper_held_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class").Result
-    other = _helper_imported_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class")
-    loaded_source.set_coordinator({"wp_shadowed_class": "v1"})
-    assert other.Result is not cls, "the imported module must hold a different class"
-
-    with executor_core._job_scope({"result": cls()}):
-        cls.scale = 5
-        data = bytes(reduction.ForkingPickler.dumps(cls()))
-    with executor_core._job_scope({"result": cls()}):
-        cls.scale = 1
-        loaded = pickle.loads(_helper_child_reply(monkeypatch, data))
-
-        assert cls.scale == 1, "a shadowed late class must not reset job B"
-        assert type(loaded) is not cls, "a shadowed late class needs a message-local copy"
-        assert loaded.scale == 5, "the shadowed late class must retain the sender's state"
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_same_job_shadowed_class_keeps_its_identity(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A by-value class still belongs to its job when another module holds its name."""
-    cls = _helper_held_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class").Result
-    _helper_imported_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class")
-    loaded_source.set_coordinator({"wp_shadowed_class": "v1"})
-
-    with executor_core._job_scope({"result": cls()}):
-        data = bytes(reduction.ForkingPickler.dumps(cls()))
-        loaded = pickle.loads(_helper_child_reply(monkeypatch, data))
-
-        assert type(loaded) is cls, "a same-job shadowed class must retain identity"
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_shadowed_class_follows_its_versions_last_child_message(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Known class identity preserves version routing even after a child imports its name."""
-    cls = _helper_held_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class").Result
-    read = _helper_held_copies(monkeypatch, "def read():\n    return 1\n", "wp_shadowed_class")[
-        "read"
-    ]
-    _helper_imported_module(monkeypatch, _LATE_CLASS, "wp_shadowed_class")
-    loaded_source.set_coordinator({"wp_shadowed_class": "v1"})
-
-    with executor_core._job_scope({"result": cls()}):
-        first = bytes(reduction.ForkingPickler.dumps(cls()))
-    with executor_core._job_scope({"result": cls(), "read": read}):
-        second = bytes(reduction.ForkingPickler.dumps(read))
-        with _helper_child_process(monkeypatch):
-            child_result = pickle.loads(first)
-            pickle.loads(second)
-            reply = bytes(reduction.ForkingPickler.dumps(child_result))
-        loaded = pickle.loads(reply)
-
-        assert type(loaded) is cls, "the known version must forward its last loaded job"
-
-
-def _helper_versionless_class() -> tuple[Any, Any, dict[str, str]]:
-    cls = type("Result", (), {"__module__": "wp_no_record", "scale": 1})
-    tracked = pickle.loads(cloudpickle.dumps(cls))
-    return tracked, tracked, {}
-
-
-def _helper_class_with_versionless_base() -> tuple[Any, Any, dict[str, str]]:
-    base = type("Base", (), {"__module__": "wp_no_record", "scale": 1})
-    cls = type("Result", (base,), {"__module__": "wp_versioned_result"})
-    tracked = pickle.loads(cloudpickle.dumps(cls))
-    return tracked, tracked.__bases__[0], {"wp_versioned_result": "v1"}
-
-
-@pytest.mark.parametrize(
-    "make",
-    [
-        pytest.param(_helper_versionless_class, id="versionless-class"),
-        pytest.param(_helper_class_with_versionless_base, id="versionless-base"),
-    ],
-)
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_late_versionless_class_cannot_reset_the_next_jobs_class(
-    make: Callable[[], tuple[Any, Any, dict[str, str]]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Late classes and bases need message-local state even without a module version."""
-    cls, owner, records = make()
-    loaded_source.set_coordinator(records)
-
-    with executor_core._job_scope({"result": cls()}):
-        owner.scale = 5
-        data = bytes(reduction.ForkingPickler.dumps(cls()))
-    with executor_core._job_scope({"result": cls()}):
-        owner.scale = 1
-        loaded = pickle.loads(_helper_child_reply(monkeypatch, data))
-
-        assert owner.scale == 1, "a late versionless class must not reset job B"
-        assert type(loaded) is not cls, "a late versionless class needs its own identity"
-        assert loaded.scale == 5, "a late versionless class must retain the sender's state"
-
-
-@pytest.mark.parametrize(
-    "make",
-    [
-        pytest.param(_helper_versionless_class, id="versionless-class"),
-        pytest.param(_helper_class_with_versionless_base, id="versionless-base"),
-    ],
-)
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_same_job_versionless_class_keeps_class_and_base_identity(
-    make: Callable[[], tuple[Any, Any, dict[str, str]]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Versionless classes and bases retain their tracked identity within the same job."""
-    cls, owner, records = make()
-    loaded_source.set_coordinator(records)
-
-    with executor_core._job_scope({"result": cls()}):
-        data = bytes(reduction.ForkingPickler.dumps(cls()))
-        loaded = pickle.loads(_helper_child_reply(monkeypatch, data))
-
-        assert type(loaded) is cls, "a same-job versionless class must retain identity"
-        assert owner in type(loaded).__mro__, "a same-job versionless base must retain identity"
 
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
@@ -2766,8 +2460,11 @@ def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_nam
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
 def test_a_worker_between_jobs_keeps_nothing_it_loads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Outside a job, a worker loads each child's message into modules made only for that message.
-    Separate messages share nothing, including after a job whose end dropped its own copies."""
+    """In a worker, a process that holds the coordinator's records, outside a job, each function
+    and each module of a version that a pool's child sends back loads into a namespace and as a
+    module of its own, which the worker keeps nowhere, as where the sender holds no record of the
+    module: also after a job whose code held that version's function and module, whose end
+    dropped them."""
     copies = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     records = {"wp_versioned": "v1", "wp_shared": "v1"}
@@ -3498,3 +3195,1047 @@ def test_a_cloudpickle_without_the_class_tracker_is_refused_with_the_supported_r
     assert done.returncode != 0, "the import should fail without the tracker"
     assert "cloudpickle" in err, err
     assert "<3.2" in err, err
+
+
+# The job-end wait (`worker._wait_for_stage_pools`): the private records it reads, where a job
+# runs it, and what it does to process pools and child processes. Each
+# `test_job_end_wait_process_*` test starts real pools or processes, runs the wait in a thread it
+# joins within `_BOUND_S` (`_helper_bounded_wait`), and stops what it started when it ends
+# (`leftover_children_stopped`); the other tests start no process.
+
+# How long a task or a child that a job leaves running works: long enough to be still running
+# when the job-end wait starts.
+_TASK_S = 1.0
+# How long a test waits for anything, past which a wait that does not end fails the test.
+_BOUND_S = 60.0
+_SPAWN = multiprocessing.get_context("spawn")
+
+
+class _HelperSubPool(multiprocessing.pool.Pool):
+    """A subclass of ``Pool`` that inherits ``_terminate_pool``, as ``joblib.pool.MemmappingPool``
+    does: its finalizer calls that classmethod bound to this class."""
+
+
+def _helper_source_tree(function: Callable[..., object]) -> ast.Module:
+    return ast.parse(textwrap.dedent(inspect.getsource(function)))
+
+
+def _helper_self_attributes(function: Callable[..., object]) -> set[str]:
+    """The attributes that ``function``'s source sets on ``self``."""
+    return {
+        node.attr
+        for node in ast.walk(_helper_source_tree(function))
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.ctx, ast.Store)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    }
+
+
+def _helper_assignments(function: Callable[..., object]) -> set[str]:
+    """The assignments in ``function``'s source, as ``ast.unparse`` writes them."""
+    return {
+        ast.unparse(node)
+        for node in ast.walk(_helper_source_tree(function))
+        if isinstance(node, ast.Assign)
+    }
+
+
+def _helper_finalize_call(function: Callable[..., object]) -> ast.Call:
+    """The one ``util.Finalize(...)`` call in ``function``'s source."""
+    (call,) = [
+        node
+        for node in ast.walk(_helper_source_tree(function))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "util.Finalize"
+    ]
+    return call
+
+
+def test_job_end_wait_private_records_match_cpython_and_loky() -> None:
+    """Rule item 5: the job-end wait (``worker._wait_for_stage_pools``) reads private records of
+    CPython, which ``requires-python`` pins to 3.13, and of loky, which
+    ``packages/pivot/pyproject.toml`` caps below 3.8. Each has the form the wait reads in this
+    CPython and in the loky that ``uv.lock`` pins, and a release that changes one fails here, as
+    the tests of cloudpickle's private methods fail for cloudpickle."""
+    executors = (
+        (
+            "concurrent.futures",
+            vars(concurrent.futures.process),
+            set[str](),
+            "_threads_wakeups[self._executor_manager_thread] = self._executor_manager_thread_wakeup",
+        ),
+        (
+            "loky",
+            vars(loky.process_executor),
+            {"processes_management_lock"},
+            "_threads_wakeups[self._executor_manager_thread] = "
+            + "(self._shutdown_lock, self._executor_manager_thread_wakeup)",
+        ),
+    )
+    for name, records, more_attributes, wakeup_entry in executors:
+        manager_thread = records["_ExecutorManagerThread"]
+        assert isinstance(records["_threads_wakeups"], weakref.WeakKeyDictionary), name
+        assert issubclass(manager_thread, threading.Thread), f"{name}: is_alive() and join()"
+        assert callable(vars(manager_thread)["is_shutting_down"]), name
+        assert {
+            "executor_reference",
+            "pending_work_items",
+            "processes",
+            "shutdown_lock",
+            "thread_wakeup",
+            *more_attributes,
+        } <= _helper_self_attributes(manager_thread.__init__), f"{name}: the manager's attributes"
+        assert callable(records["_ThreadWakeup"].wakeup), name
+        assert "future" in _helper_self_attributes(records["_WorkItem"].__init__), name
+        assert wakeup_entry in _helper_assignments(
+            records["ProcessPoolExecutor"]._start_executor_manager_thread
+        ), f"{name}: what _threads_wakeups holds for each manager thread"
+
+    assert isinstance(vars(multiprocessing.util)["_finalizer_registry"], dict)
+    assert {"_callback", "_weakref", "_args"} <= _helper_self_attributes(
+        multiprocessing.util.Finalize.__init__
+    ), "a finalizer's callback, object and arguments"
+
+    pools = multiprocessing.pool
+    assert len({pools.RUN, pools.CLOSE, pools.TERMINATE}) == 3, "a pool's three states"
+    terminate_pool = vars(pools.Pool)["_terminate_pool"]
+    assert isinstance(terminate_pool, classmethod), "a pool's finalizer calls a classmethod"
+    for pool_class in (pools.Pool, _HelperSubPool, pools.ThreadPool):
+        bound = terminate_pool.__get__(None, pool_class)
+        assert isinstance(bound, types.MethodType), "a bound pool finalizer"
+        assert bound.__self__ is pool_class, "an inherited _terminate_pool binds to the subclass"
+    pool_finalize = _helper_finalize_call(pools.Pool.__init__)
+    assert [ast.unparse(argument) for argument in pool_finalize.args[:2]] == [
+        "self",
+        "self._terminate_pool",
+    ], "a pool's finalizer"
+    assert {"_state", "_cache", "_pool", "_result_handler"} <= _helper_self_attributes(
+        pools.Pool.__init__
+    ), "a pool's state, pending tasks, workers and result handler"
+    assert callable(vars(pools.ApplyResult)["wait"]), "an apply_async task's wait()"
+    assert callable(vars(pools.ApplyResult)["ready"]), "an apply_async task's ready()"
+    imap_init = vars(pools.IMapIterator)["__init__"]
+    assert {"_cond", "_job"} <= _helper_self_attributes(imap_init), "an imap's"
+    assert "self._cache[self._job] = self" in _helper_assignments(imap_init), (
+        "an imap stays in the pool's _cache by its job until it is done"
+    )
+
+    managers = multiprocessing.managers.BaseManager
+    assert isinstance(vars(managers)["_finalize_manager"], staticmethod), "a manager's finalizer"
+    manager_finalize = _helper_finalize_call(managers.start)
+    assert [ast.unparse(argument) for argument in manager_finalize.args[:2]] == [
+        "self",
+        "type(self)._finalize_manager",
+    ], "a manager's finalizer"
+    (arguments,) = [keyword.value for keyword in manager_finalize.keywords if keyword.arg == "args"]
+    assert isinstance(arguments, ast.Tuple), "a manager's finalizer arguments"
+    assert ast.unparse(arguments.elts[0]) == "self._process", "the server process comes first"
+
+    assert multiprocessing.active_children is multiprocessing.process.active_children
+
+
+def _helper_note(events: list[str], name: str) -> None:
+    """Note ``name`` in ``events``, with whether a stage counts as running then
+    (``worker._stop.stage_running``)."""
+    events.append(f"{name} running={worker._stop.stage_running}")
+
+
+def _helper_noted[**P, R](
+    events: list[str], name: str, function: Callable[P, R], *args: P.args, **kwargs: P.kwargs
+) -> R:
+    """Note ``name`` in ``events``, then call ``function``."""
+    events.append(name)
+    return function(*args, **kwargs)
+
+
+def _helper_fail(events: list[str]) -> None:
+    """A stage that raises an ordinary error."""
+    _helper_note(events, "stage")
+    raise ValueError("the stage failed")
+
+
+def _helper_interrupt(events: list[str], name: str) -> None:
+    """Note ``name``, then take Ctrl-C as the worker's SIGINT handler takes it
+    (``worker._interrupt_stage``), which raises ``WorkerTerminated`` only while a stage runs."""
+    _helper_note(events, name)
+    worker._interrupt_stage(signal.SIGINT, None)
+
+
+def _helper_sigterm(events: list[str], name: str) -> None:
+    _helper_note(events, name)
+    worker._stop_worker(signal.SIGTERM, None)
+
+
+def _helper_unwind_after_ctrl_c(events: list[str]) -> None:
+    """A stage that Ctrl-C interrupts and that unwinds."""
+    _helper_interrupt(events, "stage")
+
+
+def _helper_carry_on_after_ctrl_c(events: list[str]) -> None:
+    """A stage that Ctrl-C interrupts and that catches the ``WorkerTerminated`` and returns."""
+    with contextlib.suppress(worker.WorkerTerminated):
+        _helper_interrupt(events, "stage")
+
+
+def _helper_watch_job_end(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    wait: Callable[[], None],
+) -> None:
+    """Set up a worker's running stage that no stop has reached (``worker._begin_stage``), whose
+    job-end wait is ``wait``, and note in ``events`` where Pivot reads and writes its outputs."""
+    monkeypatch.setattr(worker, "_stop", worker._StopState(stage_running=True))
+    mocker.patch.object(worker, "_wait_for_stage_pools", autospec=True, side_effect=wait)
+    mocker.patch.object(
+        worker,
+        "_resolve_output_values",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_noted, events, "read outputs", worker._resolve_output_values
+        ),
+    )
+    mocker.patch.object(
+        worker,
+        "_write_outputs_with_store",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_noted, events, "write outputs", worker._write_outputs_with_store
+        ),
+    )
+
+
+def _helper_run_stage(
+    stage: Callable[[], object],
+    tmp_path: pathlib.Path,
+) -> worker.WrittenOutputs:
+    """Run ``stage``, a stage function with no params, dependencies or outputs, which reads no
+    store, as a worker runs a stage function (``worker._run_stage_function_with_store``)."""
+    return worker._run_stage_function_with_store(
+        stage,
+        "job_end",
+        cast("multiprocessing.Queue[pivot_types.OutputMessage]", cast("object", queue.Queue())),
+        worker._OutputRingBuffer(),
+        None,
+        {},
+        [],
+        cast("Any", None),
+        None,
+        {},
+        {},
+        None,
+        tmp_path,
+        tmp_path,
+        tmp_path,
+    )
+
+
+def test_job_end_wait_runs_after_the_stage_returns_before_its_outputs_are_read(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Rule item 5: right after the stage function returns, and before Pivot reads or writes the
+    stage's outputs, the job waits for its pools, while the stage still counts as running, so
+    Ctrl-C and ``WorkerTerminated`` stop the wait as they stop the stage."""
+    events = list[str]()
+    _helper_watch_job_end(
+        mocker, monkeypatch, events, functools.partial(_helper_note, events, "wait")
+    )
+
+    _helper_run_stage(functools.partial(_helper_note, events, "stage"), tmp_path)
+
+    assert events == [
+        "stage running=True",
+        "wait running=True",
+        "read outputs",
+        "write outputs",
+    ], events
+
+
+def test_job_end_wait_runs_when_the_stage_raises_and_the_stage_still_fails(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """A stage function that raises an ordinary error sets no stop, so the job still waits for its
+    pools, while the stage counts as running, and the stage then fails with its own error, its
+    outputs neither read nor written."""
+    events = list[str]()
+    _helper_watch_job_end(
+        mocker, monkeypatch, events, functools.partial(_helper_note, events, "wait")
+    )
+
+    with pytest.raises(ValueError, match="the stage failed"):
+        _helper_run_stage(functools.partial(_helper_fail, events), tmp_path)
+
+    assert events == ["stage running=True", "wait running=True"], events
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        pytest.param(_helper_unwind_after_ctrl_c, id="stage-unwinds"),
+        pytest.param(_helper_carry_on_after_ctrl_c, id="stage-carries-on"),
+    ],
+)
+def test_job_end_wait_is_skipped_for_a_stage_a_stop_reached(
+    stage: Callable[[list[str]], None],
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """A stage that a stop has reached (``worker._stop.stop_requested``), here Ctrl-C, unwinds at
+    once: the job does not wait for its pools, and the stage fails with ``WorkerTerminated``, its
+    outputs neither read nor written, whether it unwound or caught the interruption and
+    returned."""
+    events = list[str]()
+    _helper_watch_job_end(
+        mocker, monkeypatch, events, functools.partial(_helper_note, events, "wait")
+    )
+
+    with pytest.raises(worker.WorkerTerminated):
+        _helper_run_stage(functools.partial(stage, events), tmp_path)
+
+    assert events == ["stage running=True"], events
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [
+        pytest.param(_helper_interrupt, id="sigint"),
+        pytest.param(_helper_sigterm, id="sigterm"),
+    ],
+)
+def test_a_signal_during_the_job_end_wait_stops_it_and_fails_the_stage_unwritten(
+    interrupt: Callable[[list[str], str], None],
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Both stop handlers find the stage running during its wait and raise WorkerTerminated
+    before Pivot can read or write its outputs."""
+    events = list[str]()
+    mocker.patch.object(worker, "_start_exit_timer", autospec=True)
+    _helper_watch_job_end(mocker, monkeypatch, events, functools.partial(interrupt, events, "wait"))
+
+    with pytest.raises(worker.WorkerTerminated):
+        _helper_run_stage(functools.partial(_helper_note, events, "stage"), tmp_path)
+
+    assert events == ["stage running=True", "wait running=True"], events
+
+
+def _helper_record_errors(function: Callable[[], object], errors: list[Exception]) -> None:
+    """Call ``function``, adding to ``errors`` what it raises."""
+    try:
+        function()
+    except Exception as error:
+        errors.append(error)
+
+
+def _helper_bounded_wait(function: Callable[[], object]) -> float:
+    """Run a wait or cleanup call on a thread; fail rather than hang after _BOUND_S seconds."""
+    errors = list[Exception]()
+    waiter = threading.Thread(target=_helper_record_errors, args=(function, errors), daemon=True)
+    started = time.monotonic()
+    waiter.start()
+    waiter.join(_BOUND_S)
+    assert not waiter.is_alive(), f"{function!r} did not end within {_BOUND_S} s"
+    assert not errors, f"{function!r} raised {errors!r}"
+    return time.monotonic() - started
+
+
+@final
+class _HelperOpenManagerThread:
+    """Executor-manager records without starting any executor or process."""
+
+    def __init__(
+        self,
+        pending_work_items: dict[int, object],
+        processes: dict[int, object],
+        *,
+        closing: bool = False,
+    ) -> None:
+        self.pending_work_items = pending_work_items
+        self.processes = processes
+        self.checks = 0
+        self.joined = False
+        self.closing = closing
+
+    def is_alive(self) -> bool:
+        return not self.joined
+
+    def is_shutting_down(self) -> bool:
+        self.checks += 1
+        return self.closing
+
+    def join(self) -> None:
+        self.joined = True
+
+
+def _helper_job_end_records(
+    monkeypatch: pytest.MonkeyPatch,
+    managers: dict[object, object],
+    children: Callable[[], list[Any]],
+) -> None:
+    """Have the job-end wait find ``managers``, with their wakeups, as the executors' manager
+    threads and ``children()`` as this process's children, in place of this process's own."""
+    monkeypatch.setattr(
+        concurrent.futures.process, "_threads_wakeups", weakref.WeakKeyDictionary(managers)
+    )
+    monkeypatch.setattr(
+        loky.process_executor, "_threads_wakeups", weakref.WeakKeyDictionary[object, object]()
+    )
+    monkeypatch.setattr(multiprocessing, "active_children", children)
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        pytest.param(concurrent.futures.process, id="concurrent-futures"),
+        pytest.param(loky.process_executor, id="loky"),
+    ],
+)
+def test_job_end_wait_joins_a_shutting_down_executor_without_reading_its_futures(
+    module: types.ModuleType, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    manager = _HelperOpenManagerThread({0: object()}, {}, closing=True)
+    _helper_job_end_records(monkeypatch, {}, list)
+    lock = threading.Lock()
+    wakeup = mocker.Mock(spec=["wakeup"])
+    wakeup.wakeup.side_effect = functools.partial(_helper_assert_wakeup_lock, module, lock)
+    entry = (lock, wakeup) if module is loky.process_executor else wakeup
+    monkeypatch.setattr(module, "_threads_wakeups", weakref.WeakKeyDictionary({manager: entry}))
+
+    _helper_bounded_wait(worker._wait_for_stage_pools)
+
+    wakeup.wakeup.assert_called_once_with()
+    assert manager.joined, "shutdown must join the manager rather than wait for futures"
+
+
+def _helper_assert_wakeup_lock(module: types.ModuleType, lock: threading.Lock) -> None:
+    assert lock.locked() is (module is loky.process_executor), "loky wakes under its shutdown lock"
+
+
+@pytest.mark.parametrize(
+    "future_class",
+    [
+        pytest.param(concurrent.futures.Future, id="concurrent-futures"),
+        pytest.param(vars(loky.process_executor)["Future"], id="loky"),
+    ],
+)
+def test_job_end_wait_counts_a_cancelled_future_of_an_open_executor_as_finished(
+    monkeypatch: pytest.MonkeyPatch,
+    future_class: Callable[[], concurrent.futures.Future[str]],
+) -> None:
+    """The pending work of an open executor holds a future that ``cancel()`` left in
+    ``CANCELLED``, for which ``concurrent.futures.wait()`` never returns: the job-end wait waits
+    for the other pending future, counts the cancelled one as finished without spinning on it, and
+    leaves the executor open."""
+    cancelled = future_class()
+    assert cancelled.cancel(), "a pending future can be cancelled"
+    running = future_class()
+    assert running.set_running_or_notify_cancel(), "a pending future can start running"
+    manager = _HelperOpenManagerThread(
+        {
+            0: concurrent.futures.process._WorkItem(cancelled, str, (), {}),
+            1: concurrent.futures.process._WorkItem(running, str, (), {}),
+        },
+        {},
+    )
+    _helper_job_end_records(monkeypatch, {manager: None}, list)
+    finisher = threading.Timer(0.2, running.set_result, ("done",))
+    finisher.start()
+    try:
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+    finally:
+        finisher.cancel()
+        finisher.join(_BOUND_S)
+
+    assert running.done(), "the job should end only once the running task is done"
+    assert cancelled.cancelled(), "the cancelled future should stay cancelled"
+    assert manager.checks < 10, f"the wait should not spin: it asked {manager.checks} times"
+    assert not manager.joined, "an open executor's manager thread should not be joined"
+
+
+@final
+class _HelperPoolRecord:
+    """A pool's records without starting any process or pool."""
+
+    def __init__(self, state: str, handler: threading.Thread) -> None:
+        self._state = state
+        self._result_handler = handler
+        self._cache = dict[int, object]()
+        self._pool = list[object]()
+        self.joined = False
+
+    def join(self) -> None:
+        self._result_handler.join(_BOUND_S)
+        assert not self._result_handler.is_alive(), "the fake result handler should have finished"
+        self.joined = True
+
+
+def _helper_complete_pool_results(applied: Any, mapped: Any, finished: threading.Event) -> None:
+    applied._set(0, (True, "applied"))
+    mapped._set_length(1)
+    mapped._set(0, (True, "mapped"))
+    finished.set()
+
+
+def test_job_end_wait_drains_pool_records_without_starting_a_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real ApplyResult and IMapIterator records finish on a thread; fake open and closed pools
+    prove the drain leaves the open one running and joins the closed one without looping."""
+    _helper_job_end_records(monkeypatch, {}, list)
+    finished = threading.Event()
+    handler = threading.Thread(target=finished.wait, args=(_BOUND_S,))
+    open_pool = _HelperPoolRecord(multiprocessing.pool.RUN, handler)
+    closed_pool = _HelperPoolRecord(multiprocessing.pool.CLOSE, handler)
+    applied: multiprocessing.pool.ApplyResult[str] = multiprocessing.pool.ApplyResult(
+        cast("Any", open_pool), None, None
+    )
+    mapped: multiprocessing.pool.IMapIterator[str] = multiprocessing.pool.IMapIterator(
+        cast("Any", open_pool)
+    )
+    callback = vars(multiprocessing.pool.Pool)["_terminate_pool"].__get__(None, _HelperSubPool)
+    finalizers = [
+        multiprocessing.util.Finalize(pool, callback) for pool in (open_pool, closed_pool)
+    ]
+    finisher = threading.Timer(0.1, _helper_complete_pool_results, (applied, mapped, finished))
+    handler.start()
+    finisher.start()
+    try:
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert applied.ready(), "the apply_async record should be ready"
+        assert applied.get(timeout=0) == "applied"
+        assert mapped.next(timeout=0) == "mapped", "imap has no wait()"
+        assert open_pool._state == multiprocessing.pool.RUN, "an open pool stays open"
+        assert not open_pool.joined, "an open pool must never be joined"
+        assert closed_pool.joined, "a closed pool should be joined"
+    finally:
+        for finalizer in finalizers:
+            finalizer.cancel()
+        finisher.cancel()
+        finisher.join(_BOUND_S)
+        finished.set()
+        handler.join(_BOUND_S)
+
+
+@final
+class _HelperChild:
+    """A stand-in for a child process that notes what the job-end wait does to it."""
+
+    def __init__(self, *, daemon: bool) -> None:
+        self.daemon = daemon
+        self.calls = list[str]()
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+
+    def join(self) -> None:
+        self.calls.append("join")
+
+
+@final
+class _HelperChildren:
+    """``active_children()`` over ``children``: each but a ``_HelperChild`` that was joined."""
+
+    def __init__(self, children: list[object]) -> None:
+        self.children = children
+
+    def __call__(self) -> list[object]:
+        return [
+            child
+            for child in self.children
+            if not (isinstance(child, _HelperChild) and "join" in child.calls)
+        ]
+
+
+def _helper_never_called() -> NoReturn:
+    raise AssertionError("the job-end wait runs no finalizer")
+
+
+def test_job_end_wait_joins_each_child_that_no_open_executor_or_manager_owns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The child sweep terminates and joins a daemon child that nothing owns and joins a non-daemon
+    one. It leaves alone a worker of an open executor, read from its manager thread's
+    ``processes``, the server process of a live manager, the first argument of its finalizer, and
+    a ``LokyProcess`` of joblib's own copy of loky, told by its class (one never started here,
+    which raises if it is terminated or joined)."""
+    daemon_child = _HelperChild(daemon=True)
+    plain_child = _HelperChild(daemon=False)
+    executor_worker = _HelperChild(daemon=False)
+    manager_server = _HelperChild(daemon=False)
+    joblib_worker = joblib_loky.backend.process.LokyProcess(target=int)
+    executor_manager = _HelperOpenManagerThread({}, {1: executor_worker})
+    _helper_job_end_records(
+        monkeypatch,
+        {executor_manager: None},
+        _HelperChildren(
+            [daemon_child, plain_child, executor_worker, manager_server, joblib_worker]
+        ),
+    )
+    manager = multiprocessing.managers.BaseManager()
+    finalizer = multiprocessing.util.Finalize(manager, _helper_never_called, args=(manager_server,))
+    try:
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+    finally:
+        finalizer.cancel()
+
+    assert daemon_child.calls == ["terminate", "join"], "a daemon child is terminated, then joined"
+    assert plain_child.calls == ["join"], "a non-daemon child is joined"
+    assert executor_worker.calls == [], "an open executor's worker is left alone"
+    assert manager_server.calls == [], "a live manager's server process is left alone"
+
+
+@pytest.fixture
+def leftover_children_stopped() -> Generator[None]:
+    """Terminate, then join within ``_BOUND_S``, each child process that the test started and left
+    alive, so a failing test leaves no process behind."""
+    before = set(multiprocessing.active_children())
+    yield
+    leftover = _helper_children_since(before)
+    for child in leftover:
+        child.terminate()
+    for child in leftover:
+        child.join(_BOUND_S)
+        assert not child.is_alive(), "cleanup must leave no child running"
+
+
+def _helper_children_since(
+    before: set[multiprocessing.process.BaseProcess],
+) -> list[multiprocessing.process.BaseProcess]:
+    """The live child processes of this process that are not in ``before``."""
+    return [child for child in multiprocessing.active_children() if child not in before]
+
+
+def _helper_stop(child: multiprocessing.process.BaseProcess) -> None:
+    """Terminate ``child``, a started process, where it is still alive, and join it within
+    ``_BOUND_S``."""
+    if child.is_alive():
+        child.terminate()
+    child.join(_BOUND_S)
+    assert not child.is_alive(), "cleanup must leave no child running"
+
+
+def _helper_write_after(path: str, seconds: float) -> str:
+    """A task, or a child's target, still running when its job ends: it sleeps ``seconds``, then
+    writes ``path``."""
+    time.sleep(seconds)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("done")
+    return "done"
+
+
+def _helper_mark_then_write(started: str, path: str, seconds: float) -> str:
+    """``_helper_write_after``, which first writes ``started``, so the test knows it runs."""
+    with open(started, "w", encoding="utf-8") as handle:
+        handle.write("started")
+    return _helper_write_after(path, seconds)
+
+
+def _helper_wait_for(path: pathlib.Path) -> None:
+    """Return once ``path`` exists; fail the test after ``_BOUND_S``."""
+    deadline = time.monotonic() + _BOUND_S
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} did not appear within {_BOUND_S} s"
+        time.sleep(0.05)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_task_of_an_executor_shut_down_without_waiting(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: a ``concurrent.futures`` executor that the stage shut down with
+    ``wait=False`` while a task was pending has its manager thread joined, so the task is done
+    and its result loaded before the job ends."""
+    done = tmp_path / "done"
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
+    try:
+        future = pool.submit(_helper_write_after, str(done), _TASK_S)
+        pool.shutdown(wait=False)
+        assert not future.done(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert future.done(), "the job should end only once the task is done"
+        assert future.result(timeout=0) == "done", "the task's result should have loaded"
+        assert done.exists(), "the task should have run to its end"
+    finally:
+        _helper_bounded_wait(functools.partial(pool.shutdown, wait=True, cancel_futures=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_tasks_of_an_open_executor_past_a_cancelled_one(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: an open ``concurrent.futures`` executor finishes its pending tasks before
+    the job ends, past one that ``cancel()`` left in ``CANCELLED``, which counts as finished and
+    does not run, and stays open."""
+    first, second, third, cancelled_path = (
+        tmp_path / name for name in ("first", "second", "third", "cancelled")
+    )
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
+    try:
+        pending = [
+            pool.submit(_helper_write_after, str(path), _TASK_S) for path in (first, second, third)
+        ]
+        cancelled = pool.submit(_helper_write_after, str(cancelled_path), _TASK_S)
+        assert cancelled.cancel(), "a task beyond the full call queue should still be cancellable"
+        assert not pending[0].done(), "the executor must have pending work at job end"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert all(future.done() for future in pending), (
+            "the job should end once its tasks are done"
+        )
+        assert first.exists(), "the first task should have run to its end"
+        assert second.exists(), "the second task should have run to its end"
+        assert third.exists(), "the third task should have run to its end"
+        assert not cancelled_path.exists(), "the cancelled task should not run"
+        assert pool.submit(int).result(timeout=_BOUND_S) == 0, "the executor should stay open"
+    finally:
+        _helper_bounded_wait(functools.partial(pool.shutdown, wait=True, cancel_futures=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_task_of_an_executor_no_object_holds(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: a ``concurrent.futures`` executor that no object holds any more, with a
+    task pending, has its manager thread joined, so the task is done before the job ends."""
+    done = tmp_path / "done"
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
+    future = pool.submit(_helper_write_after, str(done), _TASK_S)
+    manager = cast("threading.Thread", cast("object", pool._executor_manager_thread))
+    del pool
+    try:
+        gc.collect()
+        assert not future.done(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert future.done(), "the job should end only once the task is done"
+        assert future.result(timeout=0) == "done", "the task's result should have loaded"
+        assert done.exists(), "the task should have run to its end"
+    finally:
+        manager.join(_BOUND_S)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_task_of_a_loky_executor_shut_down_without_waiting(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: the wait reads loky's records too. A ``loky`` executor shut down with
+    ``wait=False`` while a task was pending has its manager thread joined, so the task is done
+    before the job ends."""
+    done = tmp_path / "done"
+    executor = loky.ProcessPoolExecutor(max_workers=1)
+    try:
+        future = executor.submit(_helper_write_after, str(done), _TASK_S)
+        executor.shutdown(wait=False)
+        assert not future.done(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert future.done(), "the job should end only once the task is done"
+        assert future.result(timeout=0) == "done", "the task's result should have loaded"
+        assert done.exists(), "the task should have run to its end"
+    finally:
+        _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_task_of_an_open_loky_executor(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: an open ``loky`` executor finishes its pending task before the job ends
+    and stays open."""
+    done = tmp_path / "done"
+    executor = loky.ProcessPoolExecutor(max_workers=1)
+    try:
+        future = executor.submit(_helper_write_after, str(done), _TASK_S)
+        assert not future.done(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert future.done(), "the job should end only once the task is done"
+        assert done.exists(), "the task should have run to its end"
+        assert executor.submit(int).result(timeout=_BOUND_S) == 0, "the executor should stay open"
+    finally:
+        _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_apply_async_and_imap_tasks_of_an_open_pool(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: an open ``multiprocessing.Pool`` finishes its pending tasks before the
+    job ends, an ``imap`` among them, which has no ``wait()``, and stays open."""
+    applied_path, first, second = (tmp_path / name for name in ("applied", "first", "second"))
+    pool = _SPAWN.Pool(1)
+    try:
+        applied = pool.apply_async(_helper_write_after, (str(applied_path), _TASK_S))
+        mapped = pool.imap(
+            functools.partial(_helper_write_after, seconds=_TASK_S), [str(first), str(second)]
+        )
+        assert not applied.ready(), "the tasks should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert applied.ready(), "the job should end only once the apply_async task is done"
+        assert applied.get(timeout=0) == "done", "the task's result should have loaded"
+        assert [mapped.next(timeout=0), mapped.next(timeout=0)] == ["done", "done"], (
+            "the job should end only once the imap tasks are done"
+        )
+        assert applied_path.exists(), "the apply_async task should have run to its end"
+        assert first.exists(), "the first imap task should have run to its end"
+        assert second.exists(), "the second imap task should have run to its end"
+        assert pool.apply_async(int).get(timeout=_BOUND_S) == 0, "the pool should stay open"
+    finally:
+        _helper_bounded_wait(pool.terminate)
+        _helper_bounded_wait(pool.join)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_finishes_the_task_of_an_open_pool_subclass(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: an open subclass of ``Pool`` that inherits ``_terminate_pool``, as
+    ``joblib.pool.MemmappingPool`` does, finishes its pending task before the job ends and stays
+    open: its finalizer is told by the class the classmethod is bound to."""
+    done = tmp_path / "done"
+    pool = _HelperSubPool(1, context=_SPAWN)
+    try:
+        applied = pool.apply_async(_helper_write_after, (str(done), _TASK_S))
+        assert not applied.ready(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert applied.ready(), "the job should end only once the task is done"
+        assert applied.get(timeout=0) == "done", "the task's result should have loaded"
+        assert done.exists(), "the task should have run to its end"
+        assert pool.apply_async(int).get(timeout=_BOUND_S) == 0, "the pool should stay open"
+    finally:
+        _helper_bounded_wait(pool.terminate)
+        _helper_bounded_wait(pool.join)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_joins_a_closed_pool_so_its_task_finishes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, completion: a ``multiprocessing.Pool`` that the stage closed without joining, while
+    a task was pending, is joined: the task is done and the pool's workers have exited when the job
+    ends."""
+    done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
+    pool = _SPAWN.Pool(1)
+    try:
+        applied = pool.apply_async(_helper_write_after, (str(done), _TASK_S))
+        pool.close()
+        assert not applied.ready(), "the task should still be pending when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert applied.ready(), "the job should end only once the task is done"
+        assert applied.get(timeout=0) == "done", "the task's result should have loaded"
+        assert done.exists(), "the task should have run to its end"
+        assert _helper_children_since(before) == [], "the closed pool's workers should have exited"
+    finally:
+        _helper_bounded_wait(pool.terminate)
+        _helper_bounded_wait(pool.join)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        pytest.param(_SPAWN.Process, id="process"),
+        pytest.param(loky_process.LokyProcess, id="loky-process"),
+    ],
+)
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_joins_a_child_the_stage_started_once_it_finishes(
+    start: Callable[..., multiprocessing.process.BaseProcess], tmp_path: pathlib.Path
+) -> None:
+    """Row 33, completion: a non-daemon child process that the stage started and left running is
+    joined: it has done its work and exited when the job ends. That includes a ``LokyProcess`` of
+    loky that the stage started itself, which no executor's ``processes`` holds: the sweep tells
+    an executor's worker by its manager thread, never by the class ``LokyProcess``."""
+    done = tmp_path / "done"
+    child = start(target=_helper_write_after, args=(str(done), _TASK_S))
+    child.start()
+    try:
+        assert child.is_alive(), "the child should still be running when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert not child.is_alive(), "the child should have exited when the job ends"
+        assert child.exitcode == 0, "the child should have finished, not been stopped"
+        assert done.exists(), "the child should have done its work"
+    finally:
+        _helper_stop(child)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_skips_the_tasks_shutdown_cancelled_and_joins_the_executor(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33, cancellation: an executor shut down with ``wait=False, cancel_futures=True`` while a
+    task runs and others wait ends its job within the bound: the cancelled tasks do not run, the
+    running task finishes, and the executor's manager thread is joined."""
+    started, blocking_path = tmp_path / "started", tmp_path / "blocking"
+    queued_paths = [tmp_path / f"queued-{index}" for index in range(4)]
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
+    try:
+        blocking = pool.submit(_helper_mark_then_write, str(started), str(blocking_path), _TASK_S)
+        queued = [pool.submit(_helper_write_after, str(path), 0.0) for path in queued_paths]
+        manager = cast("threading.Thread", cast("object", pool._executor_manager_thread))
+        _helper_wait_for(started)
+        pool.shutdown(wait=False, cancel_futures=True)
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert blocking.done(), "the running task should have finished"
+        assert blocking_path.exists(), "the running task should have run to its end"
+        cancelled = [
+            path for path, future in zip(queued_paths, queued, strict=True) if future.cancelled()
+        ]
+        assert cancelled, "a task still waiting at the shutdown should be cancelled"
+        assert not any(path.exists() for path in cancelled), "a cancelled task should not run"
+        assert all(future.done() for future in queued), "each queued task should be done"
+        assert not manager.is_alive(), "the executor's manager thread should be joined"
+    finally:
+        _helper_bounded_wait(functools.partial(pool.shutdown, wait=True, cancel_futures=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_terminates_a_daemon_child_still_running() -> None:
+    """Row 33, termination: a daemon ``multiprocessing.Process`` still running is terminated and
+    joined before the job ends, as at process exit, rather than waited for."""
+    child = _SPAWN.Process(target=time.sleep, args=(2 * _BOUND_S,), daemon=True)
+    child.start()
+    try:
+        assert child.is_alive(), "the daemon child should still be running when the job ends"
+
+        elapsed = _helper_bounded_wait(worker._wait_for_stage_pools)
+        assert elapsed < _BOUND_S, "the wait must terminate the child, not wait out its sleep"
+
+        assert not child.is_alive(), "the daemon child should be stopped when the job ends"
+        assert child.exitcode == -signal.SIGTERM, "the daemon child should have been terminated"
+    finally:
+        _helper_stop(child)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_an_open_executor_with_its_worker() -> None:
+    """Row 33, preservation: an open ``concurrent.futures`` executor used in one job stays open
+    through the job-end wait: the next job's task runs on the same worker."""
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
+    try:
+        first_job = pool.submit(os.getpid).result(timeout=_BOUND_S)
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        next_job = pool.submit(os.getpid).result(timeout=_BOUND_S)
+        assert next_job == first_job, "the next job should run on the same worker"
+    finally:
+        _helper_bounded_wait(functools.partial(pool.shutdown, wait=True))
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_an_open_loky_executor_with_its_worker() -> None:
+    """Row 33, preservation: an open ``loky`` executor used in one job stays open through the
+    job-end wait, and its worker, which its manager thread's ``processes`` holds, is not swept:
+    the next job's task runs on the same worker."""
+    executor = loky.ProcessPoolExecutor(max_workers=1)
+    try:
+        first_job = executor.submit(os.getpid).result(timeout=_BOUND_S)
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        next_job = executor.submit(os.getpid).result(timeout=_BOUND_S)
+        assert next_job == first_job, "the next job should run on the same worker"
+    finally:
+        _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
+
+
+@pytest.mark.parametrize(
+    "pool_class",
+    [
+        pytest.param(multiprocessing.pool.Pool, id="pool"),
+        pytest.param(_HelperSubPool, id="pool-subclass"),
+    ],
+)
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_an_open_pool_with_its_worker(
+    pool_class: type[multiprocessing.pool.Pool],
+) -> None:
+    """Row 33, preservation: an open ``multiprocessing.Pool``, or a subclass that inherits
+    ``_terminate_pool``, used in one job stays open through the job-end wait, its finalizer not
+    run and its worker not swept: the next job's task runs on the same worker."""
+    pool = pool_class(1, context=_SPAWN)
+    try:
+        first_job = pool.apply_async(os.getpid).get(timeout=_BOUND_S)
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        next_job = pool.apply_async(os.getpid).get(timeout=_BOUND_S)
+        assert next_job == first_job, "the next job should run on the same worker"
+    finally:
+        _helper_bounded_wait(pool.terminate)
+        _helper_bounded_wait(pool.join)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_a_manager_with_its_server() -> None:
+    """Row 33, preservation: a ``SyncManager`` used in one job keeps its server process through the
+    job-end wait, which the child sweep leaves alone: the next job reads the proxy the last one
+    made."""
+    before = set(multiprocessing.active_children())
+    manager = _SPAWN.Manager()
+    try:
+        (server,) = _helper_children_since(before)
+        shared = manager.dict()
+        shared["job"] = 1
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert server.is_alive(), "the manager's server process should stay alive"
+        assert shared["job"] == 1, "the next job should read the proxy the last one made"
+    finally:
+        _helper_bounded_wait(manager.shutdown)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_the_workers_of_joblib_on_loky_alive() -> None:
+    """Row 33, preservation: ``joblib.Parallel`` on the ``loky`` backend runs on joblib's own copy
+    of loky, whose ``LokyProcess`` workers the child sweep leaves alone, told by their class: they
+    stay alive through the job-end wait, and the next job runs on them."""
+    executor: Any = None
+    try:
+        with joblib.Parallel(n_jobs=2, backend="loky", timeout=_BOUND_S) as parallel:
+            first_job = set(parallel(joblib.delayed(os.getpid)() for _ in range(4)))
+            # Joblib caches this executor after Parallel.__exit__; keep it for bounded cleanup.
+            executor = cast("Any", parallel)._backend._workers
+            joblib_workers = [
+                child
+                for child in multiprocessing.active_children()
+                if isinstance(child, joblib_loky.backend.process.LokyProcess)
+            ]
+            worker_pids = {joblib_worker.pid for joblib_worker in joblib_workers}
+            assert first_job and first_job <= worker_pids, "job 1 should use joblib's loky workers"
+
+            _helper_bounded_wait(worker._wait_for_stage_pools)
+
+            assert all(joblib_worker.is_alive() for joblib_worker in joblib_workers), (
+                "joblib's loky workers should stay alive"
+            )
+            next_job = set(parallel(joblib.delayed(os.getpid)() for _ in range(4)))
+            assert next_job and next_job <= worker_pids, "job 2 should use the same workers"
+    finally:
+        if executor is not None:
+            _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
