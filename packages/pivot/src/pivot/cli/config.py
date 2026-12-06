@@ -153,8 +153,9 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         click.echo("No configuration set")
         return
 
-    # `--global` and `--local` print the stored text as 0.5.2 does; the merged listing marks a
-    # value the state directory cannot use.
+    # A scoped listing (`--global`, `--local`) reads one file unvalidated, so it numbers a masked
+    # remote name by its place in that file; the merged listing has passed the model, which
+    # refuses such a name, and marks a value the state directory cannot use.
     merged_listing = not (use_global or use_local)
     # Inside a project, every `--global` row that comes from the file's `core.state_dir` entry,
     # whatever that value's type, is ignored: a mapping there flattens to several rows.

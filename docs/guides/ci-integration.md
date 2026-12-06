@@ -110,7 +110,7 @@ Notes such as "No remotes configured" and warnings go to standard error. An erro
 
 Every document is valid RFC 8259 JSON, so a strict parser (JavaScript's `JSON.parse`, Go's `encoding/json`, Rust's `serde_json`) reads it as Python's `json` module and jq do. A value that JSON has no number for is written as a string: a non-finite float (for example a stage parameter set to `float("inf")`) reads as `"Infinity"`, `"-Infinity"` or `"NaN"` — the same names Python used to write bare — in every `--json` document and every `--jsonl` line. A reader that expects a number for such a field must accept these three strings.
 
-A URL that Pivot prints has its credentials hidden: `https://user:token@host/repo.git` reads as `https://***@host/repo.git`, in JSON, in text and in warnings. The configured URL itself is unchanged, and a URL without credentials is printed byte for byte, unless an `@` follows its host before the next ASCII space or `/` (see [Output](../cli/index.md#global-options)).
+A URL that Pivot prints has its credentials hidden: `https://user:token@host/repo.git` reads as `https://***@host/repo.git`, in JSON, in text and in warnings. The configured URL itself is unchanged, and a URL without credentials is printed byte for byte (a refused remote URL excepted, below), unless an `@` follows its host before the next ASCII space or `/` (see [Output](../cli/index.md#global-options)).
 
 A remote URL's bucket part is the text between `://` and the first `/`, as written.
 Pivot refuses a bucket part with `@`, or with `:` unless it names an S3 access point ARN for `s3://`.
@@ -125,7 +125,8 @@ valid key and scoped `config list --local` or `--global` keeps the supported rem
 readable with exit 0, including with `--json`. Inspection does not rewrite the file, and
 `config set` or `config unset` can still repair values under valid keys. Invalid keys remain
 errors with exit 1; `Unknown config key` from get or unset masks an unsafe remote name as
-plain `remotes.***`, as do the model and setter refusals.
+plain `remotes.***`, as the merged-config refusal does; a `config set remotes.<name>` refusal
+shows it as `'***'`.
 
 Raw output keeps valid URLs whole and shows refused or unparsed URLs by their scheme and
 `***` alone. A name holding `@`, `:`, `/` or any control character shows as `***:<n>` in raw

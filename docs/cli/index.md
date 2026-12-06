@@ -48,11 +48,12 @@ All commands support:
   [agent RPC](../architecture/agent-server.md) (`events_since` events, an `explain` result's
   `reason`, and error replies), and in `pivot history` and `pivot show`, whenever the run was
   recorded. The stored URL is unchanged, a stored run keeps its reason as it was written, and a
-  URL without credentials prints byte for byte, unless an `@` follows its host before the next
-  ASCII space or `/` (as in `https://example.com,bob@example.com`, `https://host?x=a@b`, or a
-  host that ends one line before a word holding `@`), which hides the text up to the last such
-  `@`; a password that holds a raw `?` or `#` is hidden whole, and one that holds a raw `/` or
-  space is not, as no URL grammar can tell it from a path or the URL's end. A refused remote URL
+  URL without credentials prints byte for byte (a refused remote URL excepted, below), unless an
+  `@` follows its host before the next ASCII space or `/` (as in
+  `https://example.com,bob@example.com`, `https://host?x=a@b`, or a host that ends one line before
+  a word holding `@`), which hides the text up to the last such `@`; a password that holds a raw
+  `?` or `#` is hidden whole, and one that holds a raw `/` or space is not, as no URL grammar can
+  tell it from a path or the URL's end. A refused remote URL
   shows only `<scheme>://***`, or `***` when it has no `://` or the text before it is not a
   scheme, with no bucket or prefix, whatever the reason Pivot refuses it. These remote masks
   also apply to raw config inspection. Refused remote values that are neither text nor bytes
@@ -1116,10 +1117,11 @@ value, shows only its kind, never its contents: `null`, `a boolean`, `an integer
 `a value of type <type>`. Only an `s3://` bucket part in S3's access point ARN form allows `:`
 (see [Remote Storage](../guides/remote-storage.md#configure-a-remote)).
 A refused remote name shows as written only when it holds no `@`, `:`, `/` or control character
-(C0, DEL or C1). Any other refused name shows as `***`, both in the dotted key (`remotes.***`)
-and in the rule, including a `config set remotes.<name>` refusal. The `Unknown config key`
-errors from `config get` and `config unset` use the same plain `remotes.***` mask and still
-exit 1. Harmless invalid names such as `my.remote!`, `bad name` and `[key]` remain visible.
+(C0, DEL or C1). Any other refused name shows as `***`: in the dotted key (`remotes.***`) and the
+rule of a merged-config refusal, and as `'***'` in a `config set remotes.<name>` refusal. The
+`Unknown config key` errors from `config get` and `config unset` use the same plain `remotes.***`
+mask and still exit 1. Harmless invalid names such as `my.remote!`, `bad name` and `[key]` remain
+visible.
 A `cache.dir` that holds a NUL byte is a value the model refuses, since no command
 can use it. Pivot reads and writes each config file as UTF-8, whatever the
 codec of the locale. A config file that holds a byte that is not UTF-8 fails each command that

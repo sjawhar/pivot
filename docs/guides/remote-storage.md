@@ -56,13 +56,15 @@ For example, both `s3://user:secret@bucket/prefix` and `s3://key:se/cret@bucket/
 A URL whose text before `://` is not a scheme, or that has no `://`, shows as `***`.
 In these errors, a refused remote value that is neither text nor bytes, such as a list, a mapping, a YAML `!!set` or a YAML-tagged value, shows only its kind (`a list`, `a mapping`, `a set`, `a tagged value`), never its contents.
 Commands that read the merged configuration, such as `status`, `doctor`, `config list` and
-`remote list`, exit 1; the config error's key and file identify the remote.
+`remote list`, exit 1; the config error's key and file identify the remote, unless its name is
+masked as `remotes.***` (below), when only the file does.
 For a valid remote name, use `pivot config set remotes.<name> <url>` to replace the value, or
 `pivot config unset remotes.<name>` to remove it, even when the stored URL is refused.
 
-A refused remote name that holds `@`, `:`, `/` or any control character shows as `***`, in both
-the dotted key (`remotes.***`) and the rule. Other invalid names, such as `my.remote!`,
-`bad name` and `[key]`, stay visible. This also applies when `config set` refuses the name.
+A refused remote name that holds `@`, `:`, `/` or any control character shows as `***`: in a
+merged-config refusal, in both the dotted key (`remotes.***`) and the rule, and in a
+`config set remotes.<name>` refusal, as `'***'`. Other invalid names, such as `my.remote!`,
+`bad name` and `[key]`, stay visible.
 An invalid key still makes `config get`, `config get --json` or `config unset` exit 1;
 their `Unknown config key` error shows an unsafe remote name as plain `remotes.***`.
 
