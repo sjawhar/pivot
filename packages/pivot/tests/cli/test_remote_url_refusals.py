@@ -271,17 +271,18 @@ def _helper_refused(
             ("SEC", "RET", "host/x"),
             id="unsupported-scheme-password-space",
         ),
+        *_NOT_TEXT_REMOTES,
     ],
 )
-def test_a_refused_remote_url_is_named_without_its_credentials(
+def test_a_refused_remote_value_is_named_without_its_credentials(
     tmp_path: pathlib.Path,
     args: tuple[str, ...],
     project_config: bytes,
     clause: str,
     hidden: tuple[str, ...],
 ) -> None:
-    """A refused remote URL, one whose bucket part holds user-info or one Pivot's grammar does
-    not parse, shows its scheme alone, with no bucket or password fragment."""
+    """A refused remote value shows its URL by the scheme alone, or a value that is neither text
+    nor bytes by its kind alone, with its key, file and rule and no bucket or password fragment."""
     root, home, config_path = _helper_project(tmp_path, project_config)
     before = config_path.read_bytes()
 
@@ -474,28 +475,6 @@ def test_each_refused_remote_has_its_own_clause_in_mapping_order(
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
         ("h/x", "h/y"),
     )
-
-
-@pytest.mark.parametrize(("project_config", "clause", "hidden"), _NOT_TEXT_REMOTES)
-@pytest.mark.parametrize(
-    "args", [pytest.param(("status",), id="status"), pytest.param(("doctor",), id="doctor")]
-)
-def test_a_refused_remote_value_that_is_not_text_shows_only_its_kind(
-    tmp_path: pathlib.Path,
-    args: tuple[str, ...],
-    project_config: bytes,
-    clause: str,
-    hidden: tuple[str, ...],
-) -> None:
-    """A refused remote value, or a whole `remotes` field, that is neither text nor bytes shows
-    as its kind alone: no text of the value, its tag or the URL it holds shows."""
-    root, home, config_path = _helper_project(tmp_path, project_config)
-    before = config_path.read_bytes()
-
-    proc = helpers.run_pivot(root, home, *args)
-
-    _helper_refused(proc, "Error: " + clause.format(file=config_path), hidden)
-    assert config_path.read_bytes() == before, "Reading refused config must not rewrite it"
 
 
 @pytest.mark.parametrize("url", _ACCESS_POINT_URLS)

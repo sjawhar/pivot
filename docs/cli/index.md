@@ -53,8 +53,9 @@ All commands support:
   host that ends one line before a word holding `@`), which hides the text up to the last such
   `@`; a password that holds a raw `?` or `#` is hidden whole, and one that holds a raw `/` or
   space is not, as no URL grammar can tell it from a path or the URL's end. A refused remote URL
-  shows only `<scheme>://***`, with no bucket or prefix, whatever the reason Pivot refuses it,
-  and a refused remote value that is not text shows only its kind (see `config list`).
+  shows only `<scheme>://***`, or `***` when it has no `://` or the text before it is not a
+  scheme, with no bucket or prefix, whatever the reason Pivot refuses it, and a refused remote
+  value that is neither text nor bytes shows only its kind (see `config list`).
   An scp-like `git@host:path` is not a URL and prints as typed.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control

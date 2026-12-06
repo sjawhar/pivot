@@ -115,8 +115,8 @@ A URL that Pivot prints has its credentials hidden: `https://user:token@host/rep
 A remote URL's bucket part is the text between `://` and the first `/`, as written.
 Pivot refuses a bucket part with `@`, or with `:` unless it names an S3 access point ARN for `s3://`.
 The exception covers access point, Object Lambda, Multi-Region and Outposts ARN shapes, not any `arn:` prefix.
-A refused remote URL shows only `<scheme>://***`, with no bucket or prefix, whatever the reason, including a YAML `!!binary` value.
-A refused remote value that is not text, such as a list or a mapping, shows only its kind.
+A refused remote URL shows only `<scheme>://***`, or `***` when it has no `://` or the text before it is not a scheme, with no bucket or prefix, whatever the reason, including a YAML `!!binary` value.
+A refused remote value that is neither text nor bytes, such as a list or a mapping, shows only its kind.
 Pivot reads no credentials from a remote URL (see [Remote Storage](remote-storage.md#configure-a-remote)).
 
 ### Quiet Mode
