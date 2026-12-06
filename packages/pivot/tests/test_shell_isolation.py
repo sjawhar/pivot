@@ -251,6 +251,8 @@ _DEVELOPER = {"HOME": "/home/developer"}
         ),
         pytest.param({**_DEVELOPER, "DOCKER_CONFIG": ""}, None, _ALL, id="docker-empty"),
         pytest.param({**_DEVELOPER, "XDG_CACHE_HOME": ""}, None, _ALL, id="xdg-cache-empty"),
+        pytest.param({**_DEVELOPER, "DOCKER_CONFIG": "rel"}, None, _ALL, id="docker-relative"),
+        pytest.param({**_DEVELOPER, "XDG_DATA_HOME": "rel"}, None, _ALL, id="xdg-data-relative"),
         pytest.param(_DEVELOPER, "/elsewhere", _ALL, id="home-wins-over-the-database"),
         pytest.param({}, "/home/developer", _ALL, id="home-unset-takes-the-database"),
         pytest.param({"HOME": ""}, "/home/developer", _ALL, id="home-empty-takes-the-database"),
@@ -355,7 +357,7 @@ def test_a_pivot_command_in_the_test_process_reads_no_shell_setting(
                     "rootdir": str(request.config.rootpath),
                     "pointed_back": {
                         variable: os.environ.get(variable)
-                        for variable, _ in shell_isolation.POINTED_BACK
+                        for variable in shell_isolation.POINTED_BACK
                     },
                 }
             )
@@ -405,7 +407,7 @@ def test_a_suite_started_from_a_configured_shell_reads_and_writes_none_of_its_se
     env.pop("PYTEST_ADDOPTS", None)
     # A shell without the POINTED_BACK variables, whatever this process holds: the child's
     # isolate_session_home then points each at this shell's home.
-    for variable, _ in shell_isolation.POINTED_BACK:
+    for variable in shell_isolation.POINTED_BACK:
         env.pop(variable, None)
     env.setdefault("PIVOT_TEST_UV", "/pivot-test-shell/bin/uv")
     env.update(

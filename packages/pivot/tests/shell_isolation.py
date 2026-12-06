@@ -111,35 +111,38 @@ def _new_home(tmp_path_factory: pytest.TempPathFactory) -> str:
     return str(tmp_path_factory.mktemp(f"home-{next(_home_ids)}", numbered=False))
 
 
-# What the session points back at the shell's home, each a (variable, the path under the shell's
-# home the programs that read it use by default) row: docker's config, so fake_gcs_server's docker
-# keeps the developer's context and credential helpers, and the XDG cache and data directories, so
-# uv's cache ($XDG_CACHE_HOME/uv), its tools and Pythons (under $XDG_DATA_HOME/uv) and matplotlib's
-# font cache (under $XDG_CACHE_HOME) stay where they are. Pivot reads no XDG variable, so its
-# global config stays isolated.
-POINTED_BACK = (
-    ("DOCKER_CONFIG", ".docker"),
-    ("XDG_CACHE_HOME", ".cache"),
-    ("XDG_DATA_HOME", ".local/share"),
-)
+# What the session points back at the shell's home, each variable mapped to the path under the
+# shell's home the programs that read it use by default: docker's config, so fake_gcs_server's
+# docker keeps the developer's context and credential helpers, and the XDG cache and data
+# directories, so uv's cache ($XDG_CACHE_HOME/uv), its tools and Pythons (under $XDG_DATA_HOME/uv)
+# and matplotlib's font cache (under $XDG_CACHE_HOME) stay where they are. XDG_CONFIG_HOME is not
+# pointed back: where the shell leaves it unset, a tool's config (git's, uv's) is looked up under
+# the test's HOME.
+POINTED_BACK = {
+    "DOCKER_CONFIG": ".docker",
+    "XDG_CACHE_HOME": ".cache",
+    "XDG_DATA_HOME": ".local/share",
+}
 
 
 def pointed_back(environ: Mapping[str, str], database_home: str | None) -> dict[str, str]:
     """The variables of ``POINTED_BACK`` to set, each to its path under the shell's home: those
-    that ``environ`` leaves unset or empty, as docker and the XDG Base Directory Specification
-    read an empty one as unset.
+    to which ``environ`` gives no absolute path (unset, empty or relative). Docker and the XDG Base
+    Directory Specification read an empty value as unset, the specification and uv ignore a
+    relative ``XDG_*`` value, and a relative ``DOCKER_CONFIG`` names another directory once a test
+    changes its working directory.
 
     The shell's home is ``environ``'s ``HOME``, or, where that is unset or empty,
-    ``database_home``, the user database's, which docker and uv fall back to there. A home that is
-    missing or not an absolute path gives none.
+    ``database_home``, the home in the user database's entry. A home that is missing or not an
+    absolute path gives none.
     """
     home = environ.get("HOME") or database_home
     if home is None or not pathlib.Path(home).is_absolute():
         return {}
     return {
         variable: str(pathlib.Path(home) / default)
-        for variable, default in POINTED_BACK
-        if not environ.get(variable)
+        for variable, default in POINTED_BACK.items()
+        if not pathlib.Path(environ.get(variable, "")).is_absolute()
     }
 
 
