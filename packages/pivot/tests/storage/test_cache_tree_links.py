@@ -13,8 +13,6 @@ from __future__ import annotations
 import errno
 import os
 import pathlib
-import re
-import shlex
 import shutil
 import stat
 import subprocess
@@ -34,10 +32,6 @@ _RUN = b"#!/bin/sh\necho run\n"
 _DATA = b"data\n"
 # What an edit outside Pivot leaves in the object of ``sub/f.txt`` (``_helper_change_object``)
 _CHANGED = b"DATA\n"
-
-_CACHING_DOC = pathlib.Path(__file__).parents[4] / "docs" / "concepts" / "caching.md"
-_DELETE_HEADING = re.compile(r"^(#+) Deleting a project\n", re.MULTILINE)
-_SH_BLOCK = re.compile(r"^```sh\n(.*?)^```$", re.MULTILINE | re.DOTALL)
 
 
 def _helper_cache(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
@@ -1335,9 +1329,8 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     assert not cache._tree_layout_marker(tree).exists()
     assert _helper_written(second) == written, "a refusal leaves the output as the stage wrote it"
 
-    _helper_run_refusal_commands(message, tree)
+    helpers.run_refusal_commands(message, tree)
 
-    assert not os.path.lexists(tree)
     assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
 
     _helper_commit(second, second_hashed, cache_dir, state_dir)
@@ -1361,29 +1354,14 @@ def test_row25_a_tree_marked_for_another_listing_fails_the_commit_until_tree_and
     hashed = cache.hash_directory(first, cache_dir=cache_dir)
     _helper_commit(first, hashed, cache_dir, state_dir)
     tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
-    marker = cache._tree_layout_marker(tree)
-    other = listing.DirListing(
-        files=[
-            types.DirManifestEntry(
-                relpath="other.txt", hash="0123456789abcdef", size=6, isexec=False
-            )
-        ],
-        empty_dirs=[],
-    )
-    other_bytes = listing.encode(other)
-    assert other_bytes != hashed["data"]
-    cache._mark_tree(tree, other_bytes)
-    assert marker.read_bytes() == other_bytes
+    other = helpers.mark_for_another_listing(tree)
     second = _helper_output(tmp_path, "second")
     second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
 
     with pytest.raises(exceptions.CacheRestoreError) as refused:
         _helper_commit(second, second_hashed, cache_dir, state_dir)
 
-    _helper_run_refusal_commands(str(refused.value), tree)
-
-    assert not os.path.lexists(tree)
-    assert not os.path.lexists(marker)
+    helpers.run_refusal_commands(str(refused.value), tree)
 
     _helper_commit(second, second_hashed, cache_dir, state_dir)
 
@@ -1589,40 +1567,6 @@ def _helper_object_modes(files: pathlib.Path) -> dict[str, int]:
     }
 
 
-def _helper_delete_commands(path: pathlib.Path) -> list[str]:
-    """Each command of the one ``sh`` block in the section "Deleting a project" of
-    ``docs/concepts/caching.md``, in order, with ``<project>`` replaced by ``path`` quoted for
-    ``sh`` (``shlex.quote``)."""
-    text = _CACHING_DOC.read_text()
-    heading = _DELETE_HEADING.search(text)
-    assert heading is not None, f'{_CACHING_DOC} has no heading "Deleting a project"'
-    section = text[heading.end() :]
-    following = re.search(rf"^#{{1,{len(heading[1])}}} ", section, re.MULTILINE)
-    if following is not None:
-        section = section[: following.start()]
-    blocks = _SH_BLOCK.findall(section)
-    assert len(blocks) == 1, f'"Deleting a project" in {_CACHING_DOC} holds {len(blocks)} sh blocks'
-    quoted = shlex.quote(str(path))
-    return [line.replace("<project>", quoted) for line in blocks[0].splitlines() if line.strip()]
-
-
-def _helper_run_commands(commands: list[str]) -> None:
-    """Run each of ``commands`` with ``sh -c``, in order: each exits 0."""
-    for command in commands:
-        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, (command, proc.stderr)
-
-
-def _helper_run_refusal_commands(message: str, tree: pathlib.Path) -> None:
-    """Run (``_helper_run_commands``) the commands a commit refused at the tree ``tree`` gives,
-    which must be the first ``message`` gives in backticks: the commands of "Deleting a project"
-    given the tree (``_helper_delete_commands``), then an ``rm -f`` of its marker."""
-    marker = shlex.quote(str(cache._tree_layout_marker(tree)))
-    expected = [*_helper_delete_commands(tree), f"rm -f {marker}"]
-    assert re.findall(r"`([^`]+)`", message)[: len(expected)] == expected, message
-    _helper_run_commands(expected)
-
-
 @pytest.mark.skipif(os.geteuid() == 0, reason="root removes entries of a read-only directory")
 def test_row20_rm_rf_of_a_project_with_a_symlink_checkout_exits_1(tmp_path: pathlib.Path) -> None:
     """``rm -rf`` of a project whose output is linked to a tree in its own cache exits 1,
@@ -1649,7 +1593,7 @@ def test_row21_the_documented_commands_delete_the_project_and_keep_a_cp_al_copys
     its own cache; a ``cp -al`` copy of the project, which shares the objects' inodes, keeps
     each object's mode."""
     project = tmp_path / "project"
-    commands = _helper_delete_commands(project)
+    commands = helpers.delete_commands(project)
     assert len(commands) == 2, commands
     _helper_project(project)
     copy = tmp_path / "copy"
@@ -1657,7 +1601,7 @@ def test_row21_the_documented_commands_delete_the_project_and_keep_a_cp_al_copys
     modes = _helper_object_modes(project / ".pivot" / "cache" / "files")
     assert sorted(set(modes.values())) == [0o444, 0o555]
 
-    _helper_run_commands(commands)
+    helpers.run_commands(commands)
 
     assert not os.path.lexists(project)
     assert _helper_object_modes(copy / ".pivot" / "cache" / "files") == modes

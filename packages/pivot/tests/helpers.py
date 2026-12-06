@@ -6,8 +6,9 @@ repro --all --keep-going`, the CLI's logging set up in this process and put back
 that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
 swapped once its lookup found it, a copy that must not go through userspace, hard links to one
 cache object refused, failed or filled to the filesystem's limit, a directory made writable for a
-block, a tree member or every member of a tree made a private copy, and venvs that CI-only tests
-install with uv."""
+block, a tree member or every member of a tree made a private copy, a tree marked for another
+listing, the commands that delete a project or a tree a commit refused, and venvs that CI-only
+tests install with uv."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -23,6 +24,7 @@ import logging
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -36,9 +38,9 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import pytest
 
-from pivot import cli, compose, discovery, exceptions, project, stage_def
+from pivot import cli, compose, discovery, exceptions, project, stage_def, types
 from pivot import names as stage_names
-from pivot.storage import cache, naming, state, store, track
+from pivot.storage import cache, listing, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 
 if TYPE_CHECKING:
@@ -48,9 +50,8 @@ if TYPE_CHECKING:
 
     import click.testing
 
-    from pivot import types
     from pivot.registry import PipelineLike
-    from pivot.storage import listing, ownership
+    from pivot.storage import ownership
 
 DepValue = compose.ArtifactHandle | str | list[compose.ArtifactHandle]
 
@@ -496,12 +497,13 @@ def no_userspace_copy(*args: object, **kwargs: object) -> None:
 def refuse_links_to(
     monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path, link_errno: int
 ) -> None:
-    """Make os.link refuse, with link_errno, every new link to the cache object at cache_path."""
+    """Make os.link refuse, with link_errno, every new link to the cache object at cache_path,
+    naming that object and the link as os.link names them."""
     real_link = os.link
 
     def _link(source: str, dest: str, **kwargs: Any) -> None:
         if pathlib.Path(source) == cache_path:
-            raise OSError(link_errno, os.strerror(link_errno))
+            raise OSError(link_errno, os.strerror(link_errno), source, None, dest)
         real_link(source, dest, **kwargs)
 
     monkeypatch.setattr(os, "link", _link)
@@ -556,6 +558,69 @@ def copy_tree_members(tree: pathlib.Path, hashed: listing.HashedDirectory) -> No
     (``copy_tree_member``)."""
     for entry in hashed["listing"]["files"]:
         copy_tree_member(tree / entry["relpath"], 0o555 if entry["isexec"] else 0o444)
+
+
+def mark_for_another_listing(tree: pathlib.Path) -> listing.DirListing:
+    """Overwrite the marker of the marked whole-directory cache tree ``tree`` with the bytes of
+    another listing, as a listing whose hash is the same leaves it; return that listing."""
+    marker = cache._tree_layout_marker(tree)
+    other = listing.DirListing(
+        files=[
+            types.DirManifestEntry(
+                relpath="other.txt", hash="0123456789abcdef", size=6, isexec=False
+            )
+        ],
+        empty_dirs=[],
+    )
+    other_bytes = listing.encode(other)
+    assert other_bytes != marker.read_bytes()
+    cache._mark_tree(tree, other_bytes)
+    assert marker.read_bytes() == other_bytes
+    return other
+
+
+# The page, and the section of it, whose one ``sh`` block ``delete_commands`` reads
+_CACHING_DOC = pathlib.Path(__file__).parents[3] / "docs" / "concepts" / "caching.md"
+_DELETE_HEADING = re.compile(r"^(#+) Deleting a project\n", re.MULTILINE)
+_SH_BLOCK = re.compile(r"^```sh\n(.*?)^```$", re.MULTILINE | re.DOTALL)
+
+
+def delete_commands(path: pathlib.Path) -> list[str]:
+    """Each command of the one ``sh`` block in the section "Deleting a project" of
+    ``docs/concepts/caching.md``, in order, with ``<project>`` replaced by ``path`` quoted for
+    ``sh`` (``shlex.quote``)."""
+    text = _CACHING_DOC.read_text()
+    heading = _DELETE_HEADING.search(text)
+    assert heading is not None, f'{_CACHING_DOC} has no heading "Deleting a project"'
+    section = text[heading.end() :]
+    following = re.search(rf"^#{{1,{len(heading[1])}}} ", section, re.MULTILINE)
+    if following is not None:
+        section = section[: following.start()]
+    blocks = _SH_BLOCK.findall(section)
+    assert len(blocks) == 1, f'"Deleting a project" in {_CACHING_DOC} holds {len(blocks)} sh blocks'
+    quoted = shlex.quote(str(path))
+    return [line.replace("<project>", quoted) for line in blocks[0].splitlines() if line.strip()]
+
+
+def run_commands(commands: list[str]) -> None:
+    """Run each of ``commands`` with ``sh -c``, in order: each exits 0."""
+    for command in commands:
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, (command, proc.stderr)
+
+
+def run_refusal_commands(message: str, tree: pathlib.Path) -> None:
+    """Run (``run_commands``) the commands a commit refused at the tree ``tree`` gives, which
+    must be the first ``message`` gives in backticks once its whitespace is joined (the CLI's
+    output wraps): the commands of "Deleting a project" given the tree (``delete_commands``),
+    then an ``rm -f`` of its marker. The tree and its marker are then gone."""
+    marker = cache._tree_layout_marker(tree)
+    expected = [*delete_commands(tree), f"rm -f {shlex.quote(str(marker))}"]
+    spans = re.findall(r"`([^`]+)`", " ".join(message.split()))
+    assert spans[: len(expected)] == expected, message
+    run_commands(expected)
+    assert not os.path.lexists(tree)
+    assert not os.path.lexists(marker)
 
 
 def completed_stages(stdout: str) -> dict[str, dict[str, object]]:

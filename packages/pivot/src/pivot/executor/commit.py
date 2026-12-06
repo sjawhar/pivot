@@ -230,23 +230,12 @@ def _commit_stages(
                     )
                     outputs_missing = True
                     break
-                except exceptions.UnreadableLinkError as exc:
-                    logger.error("Stage '%s': %s — skipping", stage_name, exc)
-                    outputs_missing = True
-                    break
-                except OSError as exc:
-                    logger.error(
-                        "Stage '%s': cannot commit output %s: %s — skipping",
-                        stage_name,
-                        identity_key,
-                        exceptions.describe_error(exc),
-                    )
-                    outputs_missing = True
-                    break
-                except exceptions.OutputOwnershipError as exc:
-                    # This stage's failure alone: the stages before it stay committed, and the
-                    # ones after it are still tried
-                    logger.error("Stage '%s': %s", stage_name, exc)
+                except (
+                    exceptions.OutputOwnershipError,
+                    exceptions.UnreadableLinkError,
+                    OSError,
+                ) as exc:
+                    logger.error("Stage '%s': %s", stage_name, _output_failure(identity_key, exc))
                     outputs_missing = True
                     break
 
@@ -422,23 +411,14 @@ def _commit_stages(
                         )
                         outputs_missing = True
                         break
-                    except exceptions.UnreadableLinkError as exc:
-                        logger.error("Stage '%s': %s — skipping", stage_name, exc)
-                        outputs_missing = True
-                        break
-                    except OSError as exc:
+                    except (
+                        exceptions.OutputOwnershipError,
+                        exceptions.UnreadableLinkError,
+                        OSError,
+                    ) as exc:
                         logger.error(
-                            "Stage '%s': cannot commit output %s: %s — skipping",
-                            stage_name,
-                            identity_key,
-                            exceptions.describe_error(exc),
+                            "Stage '%s': %s", stage_name, _output_failure(identity_key, exc)
                         )
-                        outputs_missing = True
-                        break
-                    except exceptions.OutputOwnershipError as exc:
-                        # #538's swap check, at the link inside the unit: this stage's failure
-                        # alone, as at the check before the unit
-                        logger.error("Stage '%s': %s", stage_name, exc)
                         outputs_missing = True
                         break
                     try:
@@ -453,16 +433,9 @@ def _commit_stages(
                                 )
                             )
                         )
-                    except exceptions.UnreadableLinkError as exc:
-                        logger.error("Stage '%s': %s — skipping", stage_name, exc)
-                        outputs_missing = True
-                        break
-                    except OSError as exc:
+                    except (exceptions.UnreadableLinkError, OSError) as exc:
                         logger.error(
-                            "Stage '%s': cannot commit output %s: %s — skipping",
-                            stage_name,
-                            identity_key,
-                            exceptions.describe_error(exc),
+                            "Stage '%s': %s", stage_name, _output_failure(identity_key, exc)
                         )
                         outputs_missing = True
                         break
@@ -602,3 +575,18 @@ def _commit_stages(
             db.close()
 
     return committed, failed
+
+
+def _output_failure(
+    identity_key: str,
+    exc: exceptions.OutputOwnershipError | exceptions.UnreadableLinkError | OSError,
+) -> str:
+    """The message that skips a stage whose output ``identity_key`` cannot be committed with
+    ``exc``. An ownership refusal (at the check before the naming unit, or at the swap check of
+    the link inside it) fails this stage alone: the stages before it stay committed, and the ones
+    after it are still tried."""
+    if isinstance(exc, exceptions.OutputOwnershipError):
+        return str(exc)
+    if isinstance(exc, exceptions.UnreadableLinkError):
+        return f"{exc} — skipping"
+    return f"cannot commit output {identity_key}: {exceptions.describe_error(exc)} — skipping"
