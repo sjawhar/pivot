@@ -463,11 +463,17 @@ def _get_executor(
     worker never runs an edited module's previous code; loky replaces a live pool whose
     initializer arguments differ. loky pickles each call and result with ``Pickler``: its
     pickler is process-wide, and each call carries its name to the worker.
+
+    Before all this, while the session lasts, it refuses a project whose top-level file or
+    folder would replace a module the workers import (``discovery.refuse_hidden_dependencies``),
+    since each worker starts with the project root first on its import path.
     """
+    root = discovery.import_session_root()
+    if root is not None:
+        discovery.refuse_hidden_dependencies(root)
     _ensure_deterministic_environment()
     _ensure_cleanup_registered()
     loky.set_loky_pickler(__name__)
-    root = discovery.import_session_root()
     requested_kwargs = _requested_reusable_executor_kwargs(idle_timeout_s, root)
     return loky.get_reusable_executor(
         max_workers=_reusable_worker_target(

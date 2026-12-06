@@ -3,6 +3,7 @@ from __future__ import annotations
 import _imp
 import contextlib
 import dataclasses
+import functools
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -12,7 +13,9 @@ import logging
 import os
 import pathlib
 import py_compile
+import site
 import sys
+import sysconfig
 import types as _stdlib_types
 import zipimport
 from typing import TYPE_CHECKING, Final, NamedTuple, cast, override
@@ -26,7 +29,7 @@ from pivot.storage import ownership
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from importlib.abc import PathEntryFinder
 
 logger = logging.getLogger(__name__)
@@ -505,6 +508,183 @@ def has_explicit_project_selection(root: pathlib.Path, cwd: pathlib.Path) -> boo
     """Whether the live import session explicitly selected root from this cwd."""
     session = _import_session
     return session is not None and session.root == root and session.selected_from == cwd
+
+
+# Modules Pivot imports in a worker only when it first uses them, so the coordinator may not hold
+# them yet, or may hold the project's own module of that name: pandas and numpy at a loader's
+# first read of them (`loaders._ImportedAtFirstRead`), matplotlib when `loaders.MatplotlibFigure`
+# saves a figure, numpy before each stage (`worker._set_deterministic_seeds`) and joblib around
+# each stage (`worker._execute_with_joblib_protection`).
+_FIRST_USE_MODULES: Final = frozenset({"pandas", "numpy", "joblib", "matplotlib"})
+
+# Python never imports the main module by name, so no project file replaces it in a worker.
+_MAIN_MODULE_NAMES: Final = frozenset({"__main__", "__mp_main__"})
+
+
+class _HiddenDependency(NamedTuple):
+    """A top-level file or folder of a project (``entry``, a folder written ``name/``) that a
+    worker would import in place of module ``module``, which Pivot's workers import from
+    ``location`` (a file, or a namespace package's directory)."""
+
+    entry: str
+    module: str
+    location: str
+
+
+@functools.cache
+def _site_dirs() -> tuple[str, ...]:
+    """This interpreter's site-packages directories, the user's included."""
+    return (*site.getsitepackages(), site.getusersitepackages())
+
+
+@functools.cache
+def _library_dirs() -> tuple[pathlib.Path, ...]:
+    """The directories that hold libraries, resolved: the standard library's and the
+    site-packages directories (``_site_dirs``)."""
+    paths = sysconfig.get_paths()
+    names = (paths["stdlib"], paths["platstdlib"], *_site_dirs())
+    return tuple(dict.fromkeys(pathlib.Path(name).resolve() for name in names))
+
+
+def refuse_hidden_dependencies(root: pathlib.Path) -> None:
+    """Refuse project root ``root`` when a top-level file or folder in it would replace a module
+    Pivot's workers import: raise ``exceptions.HiddenDependencyError``, which names each one.
+
+    Discovery puts the project root first on the import path, and a worker starts with the
+    coordinator's import path (loky), then imports ``pivot.executor.core`` and what it needs.
+    So a root ``yaml/`` or ``random.py`` would replace PyYAML or the standard library's
+    ``random`` in the worker, which then fails at start with an error that does not name the
+    file. The coordinator imported those modules before discovery, so it never sees the
+    project's.
+
+    A top-level name ``N`` of the root is a candidate when the default path finder would import
+    it from there: a file named ``N`` plus an import suffix (``importlib.machinery.all_suffixes``:
+    source, bytecode or extension module), or a folder ``N`` holding a file ``__init__`` plus
+    such a suffix, symbolic links followed. A folder without one is only a namespace portion,
+    which Python passes over for the installed module, and nothing below the top level is a
+    candidate.
+
+    A candidate is refused when ``N`` names a module Pivot uses:
+
+    - a module this process holds under ``N`` from a library directory (``_library_dirs``: the
+      standard library's or a site-packages directory, one in the project's own ``.venv``
+      included), except a built-in or frozen one, whose finders run before the path finder (a
+      root ``time.py`` replaces nothing), and the main module, never imported by name;
+    - ``pivot`` itself, wherever it is installed;
+    - a module Pivot imports only at first use (``_FIRST_USE_MODULES``) that a site-packages
+      directory holds, whatever this process holds under that name.
+
+    An ``OSError`` from listing the root propagates: Pivot starts no worker it could not check.
+    """
+    hidden = _hidden_dependencies(root, sys.modules, _library_dirs(), _site_dirs())
+    if hidden:
+        raise exceptions.HiddenDependencyError(_hidden_dependency_message(root, hidden))
+
+
+def _hidden_dependencies(
+    root: pathlib.Path,
+    held: Mapping[str, object],
+    library_dirs: Sequence[pathlib.Path],
+    site_dirs: Sequence[str],
+) -> list[_HiddenDependency]:
+    """The top-level files and folders of ``root`` that ``refuse_hidden_dependencies`` refuses,
+    by entry name, for a process that holds the modules ``held`` and has the resolved library
+    directories ``library_dirs`` and the site-packages directories ``site_dirs``."""
+    suffixes = importlib.machinery.all_suffixes()
+    with os.scandir(root) as listing:
+        entries = sorted(listing, key=lambda entry: entry.name)
+    hidden = list[_HiddenDependency]()
+    for entry in entries:
+        module, is_file = _top_level_module_name(entry.name, suffixes)
+        if not module or "." in module:
+            continue
+        location = _used_module_location(module, held, library_dirs, site_dirs)
+        if location is None or not _is_importable(entry.path, is_file, suffixes):
+            continue
+        shown = entry.name if is_file else f"{entry.name}/"
+        hidden.append(_HiddenDependency(shown, module, location))
+    return hidden
+
+
+def _top_level_module_name(name: str, suffixes: Sequence[str]) -> tuple[str, bool]:
+    """The module name the path finder would import root entry ``name`` as, and whether as a
+    module file: ``name`` without the import suffix it ends with, else ``name`` itself, as a
+    package folder. Of two suffixes that end one name (``.so`` and
+    ``.cpython-313-x86_64-linux-gnu.so``), only the longer leaves a name without a dot."""
+    for suffix in suffixes:
+        module = name.removesuffix(suffix)
+        if module != name and module and "." not in module:
+            return module, True
+    return name, False
+
+
+def _is_importable(path: str, is_file: bool, suffixes: Sequence[str]) -> bool:
+    """Whether the path finder imports root entry ``path`` as a module (``is_file``) or as a
+    regular package; stat follows symbolic links, and an entry it cannot stat is neither."""
+    if is_file:
+        return os.path.isfile(path)
+    return any(os.path.isfile(os.path.join(path, f"__init__{suffix}")) for suffix in suffixes)
+
+
+def _used_module_location(
+    name: str,
+    held: Mapping[str, object],
+    library_dirs: Sequence[pathlib.Path],
+    site_dirs: Sequence[str],
+) -> str | None:
+    """The file, or namespace directory, of the module Pivot's workers import as top-level
+    module ``name``, or None when they import none by that name (``refuse_hidden_dependencies``).
+    """
+    if name in _MAIN_MODULE_NAMES:
+        return None
+    module = held.get(name)
+    if name == "pivot":
+        return cast("str | None", getattr(module, "__file__", None))
+    location = None if module is None else _library_location(module, library_dirs)
+    if location is not None or name not in _FIRST_USE_MODULES:
+        return location
+    # Not `importlib.util.find_spec`: it searches the import path, where the root comes first.
+    spec = importlib.machinery.PathFinder.find_spec(name, site_dirs)
+    if spec is None:
+        return None
+    return spec.origin or next(iter(spec.submodule_search_locations or ()), None)
+
+
+def _library_location(module: object, library_dirs: Sequence[pathlib.Path]) -> str | None:
+    """Where held module ``module`` lies in a library directory: its file, or the first
+    directory of a namespace package's path that does. None for a built-in or frozen module,
+    for one outside every library directory, and for one with neither a file nor a path
+    (Cython's ``cython_runtime``). A directory is judged resolved, a file by its directory: uv's
+    symlink link mode links each installed file into its cache."""
+    loader = getattr(getattr(module, "__spec__", None), "loader", None)
+    if loader in (importlib.machinery.BuiltinImporter, importlib.machinery.FrozenImporter):
+        return None
+    file = getattr(module, "__file__", None)
+    if isinstance(file, str):
+        places = [(file, pathlib.Path(file).parent)]
+    else:
+        path = cast("Iterable[object] | None", getattr(module, "__path__", None))
+        if path is None:
+            return None
+        places = [(entry, pathlib.Path(entry)) for entry in path if isinstance(entry, str)]
+    for shown, directory in places:
+        resolved = directory.resolve()
+        if any(resolved.is_relative_to(library) for library in library_dirs):
+            return shown
+    return None
+
+
+def _hidden_dependency_message(root: pathlib.Path, hidden: Sequence[_HiddenDependency]) -> str:
+    """The text of ``exceptions.HiddenDependencyError`` for ``hidden``, found in ``root``."""
+    replaced = "; ".join(
+        f"{item.entry} would replace module '{item.module}' ({item.location})" for item in hidden
+    )
+    return (
+        f"The project at {root} has files or folders at its top level named like modules "
+        + f"Pivot's workers import: {replaced}. Pivot's workers start with the project root "
+        + "first on their import path, so they would import the project's file or folder in "
+        + "place of each of these modules. Rename each of these files or folders."
+    )
 
 
 def install_user_code_loader(root: str) -> None:
