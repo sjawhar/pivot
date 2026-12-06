@@ -52,13 +52,20 @@ _CREDENTIALED_CLAUSE = (
     + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
 )
 
-# A gs:// remote whose bucket part holds user-info, which the bucket rule refuses, and its clause
+# A remote URL whose bucket part holds user-info, refused for gs:// and s3:// alike, and the clause
+# for the URL `{url}` (credentials hidden) whose bucket is `{bucket}` in the file `{file}`
+_BUCKET_USER_INFO_CLAUSE = (
+    "Invalid config remotes.origin in {file}: '{url}'; Remote 'origin': Invalid remote URL: "
+    + "'{url}'. A remote URL takes no user-info: its bucket part is '***@{bucket}'. "
+    + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
+)
 _CREDENTIALED_GS_REMOTE = b"remotes:\n  origin: 'gs://user:secret@Bad_B/x'\n"
-_CREDENTIALED_GS_CLAUSE = (
-    "Invalid config remotes.origin in {file}: 'gs://***@Bad_B/x'; "
-    + "Remote 'origin': Invalid remote URL: 'gs://***@Bad_B/x'. Bucket name '***@Bad_B' may "
-    + "contain only lowercase letters, digits, '.', '-' and '_', starting and ending with a "
-    + "letter or digit. Expected format: s3://bucket/prefix or gs://bucket/prefix"
+_CREDENTIALED_GS_CLAUSE = _BUCKET_USER_INFO_CLAUSE.replace("{url}", "gs://***@Bad_B/x").replace(
+    "{bucket}", "Bad_B"
+)
+_CREDENTIALED_S3_REMOTE = b"remotes:\n  origin: 's3://user:secret@bucket/x'\n"
+_CREDENTIALED_S3_CLAUSE = _BUCKET_USER_INFO_CLAUSE.replace("{url}", "s3://***@bucket/x").replace(
+    "{bucket}", "bucket"
 )
 
 _NO_REMOTES = "No remotes configured.\nUse 'pivot config set remotes.<name> <url>' to add one.\n"
@@ -394,26 +401,60 @@ def test_a_refused_value_is_named_by_its_key_value_and_rule(
 
 
 @pytest.mark.parametrize(
-    "args", [pytest.param(("status",), id="status"), pytest.param(("doctor",), id="doctor")]
+    "args",
+    [
+        pytest.param(("status",), id="status"),
+        pytest.param(("doctor",), id="doctor"),
+        pytest.param(("push",), id="push"),
+    ],
 )
 @pytest.mark.parametrize(
     ("project_config", "clause"),
     [
         pytest.param(_CREDENTIALED_REMOTE, _CREDENTIALED_CLAUSE, id="url"),
         pytest.param(_CREDENTIALED_GS_REMOTE, _CREDENTIALED_GS_CLAUSE, id="gs-bucket-part"),
+        pytest.param(_CREDENTIALED_S3_REMOTE, _CREDENTIALED_S3_CLAUSE, id="s3-bucket-part"),
     ],
 )
 def test_a_refused_remote_url_is_named_without_its_credentials(
     tmp_path: pathlib.Path, args: tuple[str, ...], project_config: bytes, clause: str
 ) -> None:
-    """A refused remote URL is named with its credentials hidden, also where the rule names the
-    gs:// bucket part that holds them, and the hidden password appears in no output."""
+    """A refused remote URL is named with its credentials hidden; a gs:// or s3:// URL whose
+    bucket part holds user-info is refused for it, the user-info shown as `***@`; and the hidden
+    password appears in no output."""
     root, home = _helper_project(tmp_path, project_config)
 
     proc = helpers.run_pivot(root, home, *args)
 
     _helper_fails_with(proc, "Error: " + clause.format(file=_helper_project_file(root)))
     assert "secret" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("url", "shown", "bucket"),
+    [
+        pytest.param("gs://user:secret@Bad_B/x", "gs://***@Bad_B/x", "Bad_B", id="gs"),
+        pytest.param("s3://user:secret@bucket/x", "s3://***@bucket/x", "bucket", id="s3"),
+    ],
+)
+def test_config_set_refuses_a_remote_url_whose_bucket_part_holds_user_info(
+    tmp_path: pathlib.Path, url: str, shown: str, bucket: str
+) -> None:
+    """`config set remotes.origin` refuses a URL whose bucket part holds user-info, shows it as
+    `***@`, prints the password nowhere, and leaves the file as it was."""
+    config_bytes = b"core:\n  max_workers: 2\n"
+    root, home = _helper_project(tmp_path, config_bytes)
+
+    proc = helpers.run_pivot(root, home, "config", "set", "remotes.origin", url)
+
+    _helper_fails_with(
+        proc,
+        f"Error: 'remotes.origin': Invalid remote URL: '{shown}'. A remote URL takes no "
+        + f"user-info: its bucket part is '***@{bucket}'. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+    )
+    assert "secret" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+    assert _helper_project_file(root).read_bytes() == config_bytes
 
 
 def test_the_merged_config_read_raises_the_error_without_credentials(
@@ -600,6 +641,57 @@ def test_config_set_refuses_a_value_the_model_refuses_in_pivot_s_words(
 
     _helper_fails_with(proc, line)
     assert _helper_project_file(root).read_bytes() == config_bytes
+
+
+# A stage whose params model has a field validator of its own, which refuses 0
+_VALIDATED_PARAMS_PIPELINE = """\
+import pydantic
+
+from pivot import Pipeline, StageParams, stage
+
+
+class ScaleParams(StageParams):
+    factor: int = 10
+
+    @pydantic.field_validator("factor")
+    @classmethod
+    def _positive(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("must be positive")
+        return value
+
+
+@stage
+def scale(value: str, params: ScaleParams) -> str:
+    return value * params.factor
+
+
+with Pipeline("test") as pipeline:
+    scale(pipeline.input("input.txt", t=str), params=ScaleParams())
+"""
+
+
+@pytest.mark.parametrize(
+    "args", [pytest.param(("status",), id="status"), pytest.param(("repro",), id="repro")]
+)
+def test_a_params_value_its_model_s_validator_refuses_is_named_in_the_validator_s_words(
+    tmp_path: pathlib.Path, args: tuple[str, ...]
+) -> None:
+    """A `params.yaml` value a stage's params model refuses in a validator of its own fails the
+    command in one line naming the field and the validator's message, without pydantic's
+    `Value error, `, before any stage runs."""
+    root, home = _helper_project(tmp_path, b"{}\n")
+    (root / "pipeline.py").write_text(_VALIDATED_PARAMS_PIPELINE)
+    (root / "params.yaml").write_text("test/scale:\n  factor: 0\n")
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_fails_with(
+        proc,
+        "Error: params.yaml key 'test/scale': field 'factor' value 0 is invalid for "
+        + "ScaleParams: must be positive",
+    )
+    assert not (root / ".pivot" / "stages" / "test" / "scale.lock").exists(), "test/scale ran"
 
 
 @pytest.mark.parametrize(

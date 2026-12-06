@@ -153,7 +153,8 @@ def _base_parse(url: str) -> tuple[str, str]:
     ],
 )
 def test_validate_remote_url_parses_s3_as_before(url: str) -> None:
-    """s3:// acceptance is unchanged: what the old grammar accepted parses to the same parts."""
+    """s3:// acceptance is unchanged for a bucket part with no user-info: what the old grammar
+    accepted parses to the same parts."""
     assert remote_config.validate_remote_url(url) == (
         remote_config.RemoteScheme.S3,
         *_base_parse(url),
@@ -163,10 +164,19 @@ def test_validate_remote_url_parses_s3_as_before(url: str) -> None:
 @hypothesis.settings(deadline=None)
 @hypothesis.given(url=st.from_regex(_BASE_S3_URL, fullmatch=True))
 def test_every_s3_url_the_old_grammar_accepted_parses_the_same(url: str) -> None:
-    assert remote_config.validate_remote_url(url) == (
-        remote_config.RemoteScheme.S3,
-        *_base_parse(url),
-    )
+    """What the old grammar accepted parses to the same parts, except a bucket part that holds
+    user-info (an `@`), which no S3 bucket name holds: that is refused, the user-info hidden."""
+    bucket, _ = _base_parse(url)
+    if "@" not in bucket:
+        assert remote_config.validate_remote_url(url) == (
+            remote_config.RemoteScheme.S3,
+            *_base_parse(url),
+        )
+        return
+    with pytest.raises(exceptions.InvalidRemoteURLError) as exc_info:
+        remote_config.validate_remote_url(url)
+    shown = "***@" + bucket.rpartition("@")[2]
+    assert f"A remote URL takes no user-info: its bucket part is {shown!r}." in str(exc_info.value)
 
 
 def test_invalid_remote_url_suggests_only_supported_schemes() -> None:

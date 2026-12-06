@@ -24,6 +24,7 @@ import yaml
 
 from pivot import exceptions, project, registry, yaml_config
 from pivot import state_dir as state_dir_mod
+from pivot.config import models as config_models
 
 if TYPE_CHECKING:
     import pathlib
@@ -195,7 +196,8 @@ def describe_validation_error(
 
 
 def _describe_error(params_cls: type[pydantic.BaseModel], error: pydantic_core.ErrorDetails) -> str:
-    """Describe a validation error of ``params_cls`` as ``field '<path>' ...``.
+    """Describe a validation error of ``params_cls`` as ``field '<path>' ...``, with the
+    message as ``config_models.error_message`` gives it.
 
     The value is shown as ``'**********'`` when the top-level field holds a secret anywhere
     (``_holds_secret``), so a sibling value inside the same field is masked too. A key that
@@ -208,7 +210,8 @@ def _describe_error(params_cls: type[pydantic.BaseModel], error: pydantic_core.E
     field = _field_named(params_cls, loc[0]) if loc else None
     secret = field is None or _holds_secret(field.annotation, set())
     shown = "'**********'" if secret else repr(error["input"])
-    return f"field '{path}' value {shown} is invalid for {params_cls.__name__}: {error['msg']}"
+    message = config_models.error_message(error)
+    return f"field '{path}' value {shown} is invalid for {params_cls.__name__}: {message}"
 
 
 def _field_named(

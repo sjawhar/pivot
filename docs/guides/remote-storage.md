@@ -32,7 +32,7 @@ Verify with:
 pivot config list
 ```
 
-The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`; any other scheme is rejected when the config is set or loaded. Pivot stores cached files under this prefix, organized by content hash (`<prefix>/files/ab/cdef…` for hash `abcdef…`), the same layout on both clouds.
+The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`; any other scheme is rejected when the config is set or loaded, and so is a URL with a user name or password before the bucket (`s3://user:secret@bucket/prefix`), which the error shows as `***@bucket`: credentials come from each cloud's own chain (see [Credentials](#credentials)). Pivot stores cached files under this prefix, organized by content hash (`<prefix>/files/ab/cdef…` for hash `abcdef…`), the same layout on both clouds.
 
 ## Push Outputs
 

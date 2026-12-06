@@ -41,12 +41,15 @@ _GCS_BUCKET_RULE = (
 def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     """Validate and parse an s3:// or gs:// remote URL. Returns (scheme, bucket, prefix).
 
-    A gs:// bucket must follow Cloud Storage's naming rules. An s3:// URL is accepted on the
-    grammar alone, leaving the bucket to botocore.
+    A remote URL takes no user-info: a bucket part that holds an ``@`` (``user:secret@bucket``)
+    is refused for either scheme, and no bucket name holds one (Cloud Storage's and S3's naming
+    rules), so the refusal turns away no URL that names a bucket. A gs:// bucket must also follow
+    Cloud Storage's naming rules. An s3:// URL is otherwise accepted on the grammar alone, leaving
+    the bucket to botocore.
 
     The URL in a refusal's message is hidden by ``display.redact_url_credentials`` wherever the
-    message is printed; the bucket it names is not a URL, so its user-info (``user:secret@``,
-    which the bucket rule refuses) is hidden here, in the same ``***@`` form.
+    message is printed; the bucket part it names is not a URL, so its user-info is hidden here, in
+    the same ``***@`` form.
     """
     match = _REMOTE_URL_PATTERN.match(url)
     if not match:
@@ -55,11 +58,15 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
         )
     scheme = RemoteScheme(match.group(1))
     bucket = match.group(2)
-    if scheme is RemoteScheme.GS and not _GCS_BUCKET_PATTERN.fullmatch(bucket):
-        _, at, host = bucket.rpartition("@")
-        shown = f"***@{host}" if at else bucket
+    if "@" in bucket:
+        shown = "***@" + bucket.rpartition("@")[2]
         raise exceptions.InvalidRemoteURLError(
-            f"Invalid remote URL: {url!r}. Bucket name {shown!r} may contain only "
+            f"Invalid remote URL: {url!r}. A remote URL takes no user-info: its bucket part is "
+            + f"{shown!r}. Expected format: {REMOTE_URL_FORMATS}"
+        )
+    if scheme is RemoteScheme.GS and not _GCS_BUCKET_PATTERN.fullmatch(bucket):
+        raise exceptions.InvalidRemoteURLError(
+            f"Invalid remote URL: {url!r}. Bucket name {bucket!r} may contain only "
             + f"{_GCS_BUCKET_RULE}. Expected format: {REMOTE_URL_FORMATS}"
         )
     prefix = (match.group(3) or "").lstrip("/")
