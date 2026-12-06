@@ -1176,8 +1176,10 @@ def test_gc_keeps_every_object_when_a_symlinked_directory_leaves_the_project(
     """The review's BLK-2 repro: `data -> /mnt/big`, with the project's only record of an object
     beneath it. The collection does not follow a link out of the project, so it cannot read that
     record, and it keeps every object and removes nothing, naming the link. A mutant that stops
-    detecting the outward link collects the object the hidden record names. A dry run reports
-    the plan as listed, with no re-read under the lock, so it shows the plan keeps everything."""
+    detecting the outward link collects the object the hidden record names. The confirmed run
+    calls ``keep_everything`` again after it re-reads under the naming lock (``cli/gc.py``), so
+    only a dry run, which reports the plan ``build_plan`` returns, shows that ``build_plan``
+    itself keeps everything."""
     tracked = gc_project.publish(workspace, "behind an outward link")
     dead = gc_project.publish(workspace, "named by nothing")
     outside = tmp_path_factory.mktemp("outside-the-project")

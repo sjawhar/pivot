@@ -531,13 +531,11 @@ def test_commit_refuses_a_no_commit_run_of_a_directory_output_whose_input_change
         assert _helper_lock_bytes(root, "tree") == lock_before
 
 
-def _helper_tree_output(root: pathlib.Path) -> pathlib.Path:
-    """demo/tree over the input "alpha", with ``symlink`` first, its output written by hand;
-    return the output."""
+def _helper_tree_output(root: pathlib.Path, modes: str = "symlink, hardlink, copy") -> pathlib.Path:
+    """demo/tree over the input "alpha", its output written by hand, with ``modes`` setting the
+    checkout order (``symlink`` first by default); return the output."""
     (root / "pipeline.py").write_text(_TREE_PIPELINE)
-    (root / ".pivot" / "config.yaml").write_text(
-        "cache:\n  checkout_mode: [symlink, hardlink, copy]\n"
-    )
+    (root / ".pivot" / "config.yaml").write_text(f"cache:\n  checkout_mode: [{modes}]\n")
     raw = root / "data" / "raw" / "input.txt"
     raw.parent.mkdir(parents=True)
     raw.write_text("alpha")
@@ -545,6 +543,13 @@ def _helper_tree_output(root: pathlib.Path) -> pathlib.Path:
     out.mkdir(parents=True)
     (out / "value.txt").write_text("ALPHA")
     return out
+
+
+def _helper_member_object(root: pathlib.Path, member: pathlib.Path) -> pathlib.Path:
+    """The cache object that holds ``member``'s bytes in ``root``'s project cache."""
+    return cache.get_cache_path(
+        (root / ".pivot" / "cache" / "files").resolve(), cache.hash_file(member)[0]
+    )
 
 
 def _helper_commit_tree(runner: click.testing.CliRunner, root: pathlib.Path) -> pathlib.Path:
@@ -656,8 +661,7 @@ def test_commit_names_the_link_error_that_fails_a_tree_publish(
     user must clear it. No tree is published and no lock is written."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         out = _helper_tree_output(root)
-        files = (root / ".pivot" / "cache" / "files").resolve()
-        cache_object = cache.get_cache_path(files, cache.hash_file(out / "value.txt")[0])
+        cache_object = _helper_member_object(root, out / "value.txt")
         helpers.refuse_links_to(monkeypatch, cache_object, errno.ENOSPC)
 
         result = runner.invoke(cli.cli, ["commit"])
@@ -682,8 +686,7 @@ def test_commit_names_the_object_gone_at_a_tree_repairs_link(
     output."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         tree = _helper_commit_tree(runner, root)
-        files = (root / ".pivot" / "cache" / "files").resolve()
-        cache_object = cache.get_cache_path(files, cache.hash_file(tree / "value.txt")[0])
+        cache_object = _helper_member_object(root, tree / "value.txt")
         cache._tree_layout_marker(tree).unlink()
         with helpers.writable_directory(tree):
             (tree / "value.txt").unlink()
@@ -706,11 +709,9 @@ def test_commit_names_the_object_gone_at_a_directory_members_hardlink(
     outside Pivot before that link. The output and its member are on disk, so the commit fails
     naming that error and the object, never a missing output, and writes no lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        out = _helper_tree_output(root)
-        (root / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink, copy]\n")
+        out = _helper_tree_output(root, "hardlink, copy")
         member = out / "value.txt"
-        files = (root / ".pivot" / "cache" / "files").resolve()
-        cache_object = cache.get_cache_path(files, cache.hash_file(member)[0])
+        cache_object = _helper_member_object(root, member)
         removed = helpers.remove_before(monkeypatch, os, "link", cache_object)
 
         result = runner.invoke(cli.cli, ["commit", "demo/tree"])
@@ -734,13 +735,9 @@ def test_commit_names_the_object_gone_at_a_directory_members_symlink_fallback(
     member are on disk, so the commit fails naming that error and the object, never a missing
     output, and writes no lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        out = _helper_tree_output(root)
-        (root / ".pivot" / "config.yaml").write_text(
-            "cache:\n  checkout_mode: [hardlink, symlink, copy]\n"
-        )
+        out = _helper_tree_output(root, "hardlink, symlink, copy")
         member = out / "value.txt"
-        files = (root / ".pivot" / "cache" / "files").resolve()
-        cache_object = cache.get_cache_path(files, cache.hash_file(member)[0])
+        cache_object = _helper_member_object(root, member)
         helpers.refuse_links_to(monkeypatch, cache_object, errno.EXDEV)
         removed = helpers.remove_before(monkeypatch, os, "symlink", cache_object)
 
@@ -764,13 +761,11 @@ def test_commit_reports_output_missing_when_a_members_directory_vanishes_at_its_
     directory is gone. The output's directory is on disk, but the commit reports the output
     missing, never the object, and writes no lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
-        out = _helper_tree_output(root)
-        (root / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink, copy]\n")
+        out = _helper_tree_output(root, "hardlink, copy")
         sub = out / "sub"
         sub.mkdir()
         member = (out / "value.txt").rename(sub / "value.txt")
-        files = (root / ".pivot" / "cache" / "files").resolve()
-        cache_object = cache.get_cache_path(files, cache.hash_file(member)[0])
+        cache_object = _helper_member_object(root, member)
         real_link = os.link
 
         def remove_sub_then_link(source: str, dest: str, **kwargs: Any) -> None:
@@ -802,8 +797,7 @@ def test_commit_refused_at_a_tree_it_cannot_repair_gives_the_commands_that_remov
     then links the output to the tree it publishes again, and the object keeps its bytes."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         tree = _helper_commit_tree(runner, root)
-        files = (root / ".pivot" / "cache" / "files").resolve()
-        cache_object = cache.get_cache_path(files, cache.hash_file(tree / "value.txt")[0])
+        cache_object = _helper_member_object(root, tree / "value.txt")
         cache._tree_layout_marker(tree).unlink()
         with helpers.writable_directory(tree):
             (tree / "value.txt").unlink()
