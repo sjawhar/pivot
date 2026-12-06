@@ -111,6 +111,42 @@ def test_redact_url_credentials_keeps_a_credential_whole_across_a_carriage_retur
 
 
 # =============================================================================
+# redact_remote_url
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        pytest.param(" s3://u:SEC RET@bucket/x", " s3://***", id="leading-space"),
+        pytest.param("\ts3://u:SEC RET@bucket/x", "\ts3://***", id="leading-tab"),
+        pytest.param("u:SEC RET@bucket/x", "***", id="no-scheme-separator"),
+        pytest.param("s3:/u:SEC RET@bucket/x", "***", id="one-slash-after-scheme"),
+        pytest.param("u:not-a-secret@bucket/s3://x", "***", id="at-before-separator"),
+    ],
+)
+def test_redact_remote_url_masks_a_malformed_url(url: str, shown: str) -> None:
+    assert display.redact_remote_url(url) == shown, "Malformed input must not expose a URL suffix"
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        pytest.param(
+            "s3://arn:aws:s3:us-west-2:123456789012:accesspoint:myap/x",
+            "s3://***",
+            id="accesspoint-arn",
+        ),
+        pytest.param("s3://bucket/prefix", "s3://bucket/prefix", id="plain-bucket"),
+    ],
+)
+def test_redact_remote_url_masks_bucket_markers_but_keeps_plain_buckets(
+    url: str, shown: str
+) -> None:
+    assert display.redact_remote_url(url) == shown, "Display masking must not decide URL acceptance"
+
+
+# =============================================================================
 # escape_control
 # =============================================================================
 

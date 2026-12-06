@@ -195,9 +195,9 @@ def test_every_s3_url_the_old_grammar_accepted_parses_the_same(url: str) -> None
 @pytest.mark.parametrize(
     ("url", "shown"),
     [
-        pytest.param("s3://u:p@b/x", "s3://***", id="user-and-password"),
-        pytest.param("s3://a@b@c/x", "s3://***", id="two-at-signs"),
-        pytest.param("gs://u:p@b/x", "gs://***", id="gs"),
+        pytest.param("s3://u:not-a-secret@b/x", "s3://***", id="user-and-password"),
+        pytest.param("s3://u:not-a-secret@@c/x", "s3://***", id="two-at-signs"),
+        pytest.param("gs://u:not-a-secret@b/x", "gs://***", id="gs"),
         pytest.param("s3://u:SEC RET@bucket/x", "s3://***", id="space"),
         pytest.param("s3://key:SEC/RET@bucket/x", "s3://***", id="slash-in-password"),
         pytest.param("gs://key:SEC/RET@bucket/x", "gs://***", id="gs-slash-in-password"),
@@ -240,6 +240,44 @@ def test_a_remote_url_with_user_info_is_refused_showing_only_its_scheme(
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
     ), message
     assert "SEC" not in message and "RET" not in message and "not-a-secret" not in message, message
+
+
+@pytest.mark.parametrize(
+    ("url", "refusal"),
+    [
+        pytest.param(
+            " s3://u:SEC RET@bucket/x",
+            "Invalid remote URL:  s3://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="leading-space",
+        ),
+        pytest.param(
+            "\ts3://u:SEC RET@bucket/x",
+            "Invalid remote URL: \ts3://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="leading-tab",
+        ),
+        pytest.param(
+            "u:SEC RET@bucket/x",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="no-scheme-separator",
+        ),
+        pytest.param(
+            "s3:/u:SEC RET@bucket/x",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="one-slash-after-scheme",
+        ),
+        pytest.param(
+            "u:not-a-secret@bucket/s3://x",
+            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            id="at-before-separator",
+        ),
+    ],
+)
+def test_validate_remote_url_masks_a_malformed_url(url: str, refusal: str) -> None:
+    with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
+        remote_config.validate_remote_url(url)
+    assert str(raised.value) == refusal, "The library refusal must not expose a URL suffix"
 
 
 def test_invalid_remote_url_suggests_only_supported_schemes() -> None:

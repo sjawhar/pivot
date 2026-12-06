@@ -36,7 +36,9 @@ The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`.
 Pivot rejects other schemes when the config is set or loaded.
 The bucket part is the text between `://` and the first `/`, as written.
 Pivot refuses a bucket part with `@`, or with `:` unless it names an S3 access point ARN.
-The ARN exception applies only to `s3://`, in these shapes with `:` before the resource name:
+The ARN exception applies only to `s3://`, to a bucket part of the form
+`arn:<aws partition>:s3[-object-lambda|-outposts]:<region or empty>:<12-digit account>:[outpost:<id>:]accesspoint:<name>`,
+such as:
 
 - Access point: `arn:aws:s3:us-west-2:123456789012:accesspoint:myap`
 - Object Lambda: `arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint:myap`

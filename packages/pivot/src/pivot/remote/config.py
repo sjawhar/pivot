@@ -37,14 +37,23 @@ _GCS_BUCKET_RULE = (
     "lowercase letters, digits, '.', '-' and '_', starting and ending with a letter or digit"
 )
 
+# S3 accepts the colon resource separator in these access point ARN shapes. Keep this check
+# structural: botocore owns the remaining ARN validation.
+# https://docs.aws.amazon.com/IAM/latest/UserGuide/reference-arns.html#arns-syntax
+_S3_ACCESS_POINT_ARN = re.compile(
+    r"arn:aws(?:-[a-z]+)*:s3(?:-object-lambda|-outposts)?:[a-z0-9-]*:[0-9]{12}:"
+    + r"(?:outpost:[a-z0-9-]+:)?accesspoint:[a-z0-9.-]+"
+)
+
 
 def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     """Validate and parse an s3:// or gs:// remote URL. Returns (scheme, bucket, prefix).
 
-    Refuse raw bucket markers using ``display.remote_bucket_holds_user_info``. A gs:// bucket
-    must also follow Cloud Storage's naming rules. An s3:// URL is otherwise accepted on the
-    grammar alone, leaving the bucket to botocore. Refusals use ``display.redact_remote_url``
-    for the URL's masking policy, including for library callers.
+    Refuse a raw bucket part holding ``@``, or ``:`` unless it is an S3 access point ARN for
+    ``s3://``. A gs:// bucket must also follow Cloud Storage's naming rules. An s3:// URL is
+    otherwise accepted on the grammar alone, leaving the bucket to botocore. Grammar and
+    user-info refusals show the URL as ``display.redact_remote_url`` gives it, including for
+    library callers.
     """
     match = _REMOTE_URL_PATTERN.match(url)
     if not match:
@@ -54,7 +63,10 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
         )
     scheme = RemoteScheme(match.group(1))
     bucket = match.group(2)
-    if display.remote_bucket_holds_user_info(scheme, bucket):
+    is_s3_access_point = (
+        scheme is RemoteScheme.S3 and _S3_ACCESS_POINT_ARN.fullmatch(bucket) is not None
+    )
+    if "@" in bucket or (":" in bucket and not is_s3_access_point):
         raise exceptions.InvalidRemoteURLError(
             f"Invalid remote URL: {display.redact_remote_url(url)!r}. A remote URL takes no "
             + "user-info: its bucket part holds an '@', or a ':' and is not an S3 access point "

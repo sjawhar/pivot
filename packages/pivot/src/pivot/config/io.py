@@ -252,15 +252,24 @@ def _model_rule(detail: "pydantic_core.ErrorDetails") -> str:
     return f"expected {detail['msg']}"
 
 
+def _shown_remote(value: object) -> object:
+    """Mask remote strings and bytes, preserving bytes through a surrogateescape round trip."""
+    if isinstance(value, str):
+        return display.redact_remote_url(value)
+    if isinstance(value, bytes):
+        text = display.redact_remote_url(value.decode("utf-8", errors="surrogateescape"))
+        return text.encode("utf-8", errors="surrogateescape")
+    return value
+
+
 def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal]:
     """Each refusal of an entry of the mapping field ``field`` the model validates alone, in
     mapping order, located at ``(field, <key>)`` with the entry's own key object; empty when the
     model refuses no entry alone (a rule over several entries, such as a resource declared twice).
 
     The value shown is the error's input, except for a field validator's error (located at
-    ``(field,)``), which shows the entry's value. Remote strings and bytes follow
-    ``display.redact_remote_url``'s masking policy. Bytes keep their type and invalid UTF-8
-    through a surrogateescape round trip. The rule is ``_model_rule``'s.
+    ``(field,)``), which shows the entry's value. A remote's value is shown as ``_shown_remote``
+    gives it. The rule is ``_model_rule``'s.
     """
     invalid = list[_Refusal]()
     for key, value in mapping.items():
@@ -271,11 +280,8 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
                 # A field validator's error is located at the field, and its input is the whole
                 # mapping: the entry's own value is shown instead
                 shown = value if detail["loc"] == (field,) else detail["input"]
-                if field == "remotes" and isinstance(shown, str):
-                    shown = display.redact_remote_url(shown)
-                elif field == "remotes" and isinstance(shown, bytes):
-                    text = display.redact_remote_url(shown.decode(errors="surrogateescape"))
-                    shown = text.encode(errors="surrogateescape")
+                if field == "remotes":
+                    shown = _shown_remote(shown)
                 invalid.append(_Refusal((field, key), shown, _model_rule(detail)))
     return invalid
 
@@ -327,9 +333,9 @@ def _format_config_validation_error(
     key and an entry at a key that is not a string by its mapping's key. The project file is
     named when ``project_data`` (the project file's data as its read returned it) holds the
     location, else the global file. Control characters in a key or a rule are escaped, so the
-    words stay on one line. Remote values and their rules follow ``display.redact_remote_url``'s
-    masking policy. Other URLs follow ``display.redact_url_credentials``'s policy. Both apply
-    to library callers too.
+    words stay on one line. A remote's value is shown as ``_shown_remote`` gives it, and its rule
+    follows ``display.redact_remote_url``'s masking policy. Other URLs follow
+    ``display.redact_url_credentials``'s policy. These apply to library callers too.
     """
     refusals = list[_Refusal]()
     # Each mapping field met, and whether the refusals of its entries stand for its errors

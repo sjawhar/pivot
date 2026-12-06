@@ -5,8 +5,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
-from pivot import config, display, exceptions, project
-from pivot.remote import config as remote_config
+from pivot import config, exceptions, project
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -26,34 +25,40 @@ with Pipeline("test") as pipeline:
     process(pipeline.input("input.txt", t=str))
 """
 
-_S3_REFUSAL = (
-    "Invalid remote URL: 's3://***'. A remote URL takes no user-info: its bucket part "
-    + "holds an '@', or a ':' and is not an S3 access point ARN. "
+# A remote whose URL the model refuses and holds user-info, and its clause for `{file}`.
+_CREDENTIALED_REMOTE = b"remotes:\n  origin: 'ftp://user:not-a-secret@host/x'\n"
+_CREDENTIALED_CLAUSE = (
+    "Invalid config remotes.origin in {file}: 'ftp://***'; "
+    + "Remote 'origin': Invalid remote URL: ftp://***. "
     + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
 )
-_GS_REFUSAL = (
-    "Invalid remote URL: 'gs://***'. A remote URL takes no user-info: its bucket part "
-    + "holds an '@', or a ':' and is not an S3 access point ARN. "
-    + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
+
+
+def _bucket_user_info_refusal(scheme: str) -> str:
+    """The shared refusal of a remote URL whose raw bucket part holds user-info."""
+    return (
+        f"Invalid remote URL: '{scheme}://***'. A remote URL takes no user-info: its bucket part "
+        + "holds an '@', or a ':' and is not an S3 access point ARN. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
+    )
+
+
+# Remote URLs whose bucket part holds user-info, and their clauses for `{file}`.
+_CREDENTIALED_GS_REMOTE = b"remotes:\n  origin: 'gs://user:not-a-secret@Bad_B/x'\n"
+_CREDENTIALED_GS_CLAUSE = "Invalid config remotes.origin in {file}: 'gs://***'; " + (
+    "Remote 'origin': " + _bucket_user_info_refusal("gs")
+)
+_CREDENTIALED_S3_REMOTE = b"remotes:\n  origin: 's3://user:not-a-secret@bucket/x'\n"
+_CREDENTIALED_S3_CLAUSE = "Invalid config remotes.origin in {file}: 's3://***'; " + (
+    "Remote 'origin': " + _bucket_user_info_refusal("s3")
+)
+# A password holding a raw "/", so the bucket part ends at it and holds a ":" and no "@".
+_SLASH_PASSWORD_REMOTE = (
+    b"remotes:\n  origin: 's3://AKIAEXAMPLE:wJalrXUtnFEMI/K7MDENG@bucket/prefix'\n"
 )
 _LEADING_SPACE_REFUSAL = (
     "Invalid remote URL:  s3://***. Expected format: s3://bucket/prefix or gs://bucket/prefix"
 )
-
-_REFUSED_URLS = [
-    pytest.param("s3://***@bucket/x", "'s3://***'", _S3_REFUSAL, id="already-masked"),
-    pytest.param(
-        "s3://u:not-a-secret@SEC/RET@bucket/x", "'s3://***'", _S3_REFUSAL, id="mixed-at-slash"
-    ),
-    pytest.param("s3://arn:SEC/RET@bucket/x", "'s3://***'", _S3_REFUSAL, id="malformed-s3-arn"),
-    pytest.param("gs://arn:SEC/RET@bucket/x", "'gs://***'", _GS_REFUSAL, id="malformed-gs-arn"),
-    pytest.param(
-        " s3://u:SEC RET@bucket/x",
-        "' s3://***'",
-        _LEADING_SPACE_REFUSAL,
-        id="leading-whitespace",
-    ),
-]
 
 _ACCESS_POINT_URLS = [
     pytest.param(
@@ -73,31 +78,32 @@ _ACCESS_POINT_URLS = [
 
 
 def _helper_project(
-    tmp_path: pathlib.Path, value: object
+    tmp_path: pathlib.Path, project_config: bytes
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_PIPELINE)
     (root / "input.txt").write_text("input\n")
     config_path = root / ".pivot" / "config.yaml"
-    config_path.write_text(yaml.safe_dump({"remotes": {"origin": value}}), encoding="utf-8")
+    config_path.write_bytes(project_config)
     return root, home, config_path
 
 
-def _helper_refused(proc: subprocess.CompletedProcess[str], line: str) -> None:
+def _helper_refused(
+    proc: subprocess.CompletedProcess[str], line: str, hidden: tuple[str, ...]
+) -> None:
     """`proc` exited 1, `line` is its one stderr line starting `Error`, and no output holds a
-    password fragment, the refused URL's suffix or pydantic's text."""
+    hidden URL fragment or pydantic's text."""
     output = proc.stdout + proc.stderr
     assert proc.returncode == 1, output
     errors = [found for found in proc.stderr.splitlines() if found.startswith("Error")]
     assert errors == [line], output
-    assert "not-a-secret" not in output, output
-    assert "SEC" not in output, output
-    assert "RET" not in output, output
-    assert "bucket/x" not in output, output
+    assert [part for part in hidden if part in output] == [], output
     assert "Traceback" not in output, output
     assert "Unexpected" not in output, output
     assert "Value error," not in output, output
     assert "errors.pydantic.dev" not in output, output
+    assert "validation error for" not in output, output
+    assert "[type=" not in output, output
 
 
 @pytest.mark.parametrize(
@@ -105,80 +111,244 @@ def _helper_refused(proc: subprocess.CompletedProcess[str], line: str) -> None:
     [
         pytest.param(("status",), id="status"),
         pytest.param(("doctor",), id="doctor"),
+        pytest.param(("doctor", "--remote"), id="doctor-remote"),
+        pytest.param(("push",), id="push"),
         pytest.param(("config", "list"), id="config-list"),
         pytest.param(("remote", "list"), id="remote-list"),
     ],
 )
-@pytest.mark.parametrize(("url", "shown", "refusal"), _REFUSED_URLS)
-def test_refused_remote_markers_never_show_a_url_suffix(
-    tmp_path: pathlib.Path, args: tuple[str, ...], url: str, shown: str, refusal: str
+@pytest.mark.parametrize(
+    ("project_config", "clause", "hidden"),
+    [
+        pytest.param(
+            _CREDENTIALED_REMOTE,
+            _CREDENTIALED_CLAUSE,
+            ("not-a-secret", "host/x"),
+            id="url",
+        ),
+        pytest.param(
+            _CREDENTIALED_GS_REMOTE,
+            _CREDENTIALED_GS_CLAUSE,
+            ("not-a-secret", "Bad_B/x"),
+            id="gs-bucket-part",
+        ),
+        pytest.param(
+            _CREDENTIALED_S3_REMOTE,
+            _CREDENTIALED_S3_CLAUSE,
+            ("not-a-secret", "bucket/x"),
+            id="s3-bucket-part",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: 's3://user:not-a-secret?x@bucket/x'\n",
+            _CREDENTIALED_S3_CLAUSE,
+            ("not-a-secret", "?x", "bucket/x"),
+            id="password-question-mark",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: 's3://user:not-a-secret#x@bucket/x'\n",
+            _CREDENTIALED_S3_CLAUSE,
+            ("not-a-secret", "#x", "bucket/x"),
+            id="password-hash",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: 's3://u:SEC RET@bucket/x'\n",
+            _CREDENTIALED_S3_CLAUSE,
+            ("SEC", "RET", "bucket/x"),
+            id="password-space",
+        ),
+        pytest.param(
+            _SLASH_PASSWORD_REMOTE,
+            _CREDENTIALED_S3_CLAUSE,
+            ("wJalr", "K7MDENG"),
+            id="password-slash",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: 's3://***@bucket/x'\n",
+            _CREDENTIALED_S3_CLAUSE,
+            ("***@", "bucket/x"),
+            id="already-masked",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: 's3://u:not-a-secret@SEC/RET@bucket/x'\n",
+            _CREDENTIALED_S3_CLAUSE,
+            ("not-a-secret", "SEC", "RET", "bucket/x"),
+            id="mixed-at-slash",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: 's3://arn:SEC/RET@bucket/x'\n",
+            _CREDENTIALED_S3_CLAUSE,
+            ("SEC", "RET", "bucket/x"),
+            id="malformed-s3-arn",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: 'gs://arn:SEC/RET@bucket/x'\n",
+            _CREDENTIALED_GS_CLAUSE,
+            ("SEC", "RET", "bucket/x"),
+            id="malformed-gs-arn",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: ' s3://u:SEC RET@bucket/x'\n",
+            "Invalid config remotes.origin in {file}: ' s3://***'; "
+            + "Remote 'origin': "
+            + _LEADING_SPACE_REFUSAL,
+            ("SEC", "RET", "bucket/x"),
+            id="leading-whitespace",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: !!binary czM6Ly91OlNFQyBSRVRAYnVja2V0L3g=\n",
+            "Invalid config remotes.origin in {file}: b's3://***'; "
+            + "Remote 'origin': "
+            + _bucket_user_info_refusal("s3"),
+            ("SEC", "RET", "bucket/x"),
+            id="yaml-binary",
+        ),
+    ],
+)
+def test_a_refused_remote_url_is_named_without_its_credentials(
+    tmp_path: pathlib.Path,
+    args: tuple[str, ...],
+    project_config: bytes,
+    clause: str,
+    hidden: tuple[str, ...],
 ) -> None:
-    root, home, config_path = _helper_project(tmp_path, url)
+    """Refused user-info URLs show only their scheme, with no bucket or password fragment."""
+    root, home, config_path = _helper_project(tmp_path, project_config)
     before = config_path.read_bytes()
 
     proc = helpers.run_pivot(root, home, *args)
 
-    _helper_refused(
-        proc,
-        f"Error: Invalid config remotes.origin in {config_path}: {shown}; "
-        + f"Remote 'origin': {refusal}",
-    )
+    _helper_refused(proc, "Error: " + clause.format(file=config_path), hidden)
     assert config_path.read_bytes() == before, "Reading refused config must not rewrite it"
 
 
-@pytest.mark.parametrize(("url", "shown", "refusal"), _REFUSED_URLS)
-def test_config_set_refuses_raw_remote_markers_without_changing_the_file(
-    tmp_path: pathlib.Path, url: str, shown: str, refusal: str
+@pytest.mark.parametrize(
+    ("url", "refusal", "hidden"),
+    [
+        pytest.param(
+            "ftp://user:not-a-secret@host/x",
+            "Invalid remote URL: ftp://***. "
+            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            ("not-a-secret", "host/x"),
+            id="unsupported-scheme",
+        ),
+        pytest.param(
+            "gs://user:not-a-secret@Bad_B/x",
+            _bucket_user_info_refusal("gs"),
+            ("not-a-secret", "Bad_B/x"),
+            id="gs",
+        ),
+        pytest.param(
+            "s3://user:not-a-secret@bucket/x",
+            _bucket_user_info_refusal("s3"),
+            ("not-a-secret", "bucket/x"),
+            id="s3",
+        ),
+        pytest.param(
+            "s3://user:not-a-secret?x@bucket/x",
+            _bucket_user_info_refusal("s3"),
+            ("not-a-secret", "?x", "bucket/x"),
+            id="password-question-mark",
+        ),
+        pytest.param(
+            "s3://user:not-a-secret#x@bucket/x",
+            _bucket_user_info_refusal("s3"),
+            ("not-a-secret", "#x", "bucket/x"),
+            id="password-hash",
+        ),
+        pytest.param(
+            "s3://u:SEC RET@bucket/x",
+            _bucket_user_info_refusal("s3"),
+            ("SEC", "RET", "bucket/x"),
+            id="s3-password-space",
+        ),
+        pytest.param(
+            "s3://AKIAEXAMPLE:wJalrXUtnFEMI/K7MDENG@bucket/prefix",
+            _bucket_user_info_refusal("s3"),
+            ("wJalr", "K7MDENG"),
+            id="s3-password-slash",
+        ),
+        pytest.param(
+            "s3://***@bucket/x",
+            _bucket_user_info_refusal("s3"),
+            ("***@", "bucket/x"),
+            id="already-masked",
+        ),
+        pytest.param(
+            "s3://u:not-a-secret@SEC/RET@bucket/x",
+            _bucket_user_info_refusal("s3"),
+            ("not-a-secret", "SEC", "RET", "bucket/x"),
+            id="mixed-at-slash",
+        ),
+        pytest.param(
+            "s3://arn:SEC/RET@bucket/x",
+            _bucket_user_info_refusal("s3"),
+            ("SEC", "RET", "bucket/x"),
+            id="malformed-s3-arn",
+        ),
+        pytest.param(
+            "gs://arn:SEC/RET@bucket/x",
+            _bucket_user_info_refusal("gs"),
+            ("SEC", "RET", "bucket/x"),
+            id="malformed-gs-arn",
+        ),
+        pytest.param(
+            " s3://u:SEC RET@bucket/x",
+            _LEADING_SPACE_REFUSAL,
+            ("SEC", "RET", "bucket/x"),
+            id="leading-whitespace",
+        ),
+    ],
+)
+def test_config_set_refuses_a_remote_url_whose_bucket_part_holds_user_info(
+    tmp_path: pathlib.Path, url: str, refusal: str, hidden: tuple[str, ...]
 ) -> None:
-    root, home, config_path = _helper_project(tmp_path, "s3://good/prefix")
-    before = config_path.read_bytes()
+    """`config set` hides the whole refused URL after its scheme and leaves the file unchanged."""
+    config_bytes = b"core:\n  max_workers: 2\n"
+    root, home, config_path = _helper_project(tmp_path, config_bytes)
 
     proc = helpers.run_pivot(root, home, "config", "set", "remotes.origin", url)
 
-    _helper_refused(proc, f"Error: 'remotes.origin': {refusal}")
-    assert config_path.read_bytes() == before, "Refused config set must leave the bytes unchanged"
+    _helper_refused(proc, "Error: 'remotes.origin': " + refusal, hidden)
+    assert config_path.read_bytes() == config_bytes, "config set wrote the file"
 
 
 @pytest.mark.parametrize(
-    "args", [pytest.param(("status",), id="status"), pytest.param(("doctor",), id="doctor")]
-)
-def test_binary_remote_url_hides_a_raw_space_password(
-    tmp_path: pathlib.Path, args: tuple[str, ...]
-) -> None:
-    root, home, config_path = _helper_project(tmp_path, b"s3://u:SEC RET@bucket/x")
-    before = config_path.read_bytes()
-    assert b"!!binary" in before, "The fixture must exercise YAML binary, not a string"
-
-    proc = helpers.run_pivot(root, home, *args)
-
-    _helper_refused(
-        proc,
-        f"Error: Invalid config remotes.origin in {config_path}: b's3://***'; "
-        + f"Remote 'origin': {_S3_REFUSAL}",
-    )
-    assert config_path.read_bytes() == before, "Reading a binary URL must not rewrite the file"
-
-
-@pytest.mark.parametrize(
-    ("value", "shown", "refusal"),
+    ("project_config", "clause", "hidden"),
     [
         pytest.param(
-            " s3://u:SEC RET@bucket/x",
-            "' s3://***'",
-            _LEADING_SPACE_REFUSAL,
+            _CREDENTIALED_REMOTE,
+            _CREDENTIALED_CLAUSE,
+            ("not-a-secret", "host/x"),
+            id="unsupported-scheme",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: ' s3://u:SEC RET@bucket/x'\n",
+            "Invalid config remotes.origin in {file}: ' s3://***'; "
+            + "Remote 'origin': "
+            + _LEADING_SPACE_REFUSAL,
+            ("SEC", "RET", "bucket/x"),
             id="leading-whitespace",
         ),
-        pytest.param(b"s3://u:SEC RET@bucket/x", "b's3://***'", _S3_REFUSAL, id="yaml-binary"),
+        pytest.param(
+            b"remotes:\n  origin: !!binary czM6Ly91OlNFQyBSRVRAYnVja2V0L3g=\n",
+            "Invalid config remotes.origin in {file}: b's3://***'; "
+            + "Remote 'origin': "
+            + _bucket_user_info_refusal("s3"),
+            ("SEC", "RET", "bucket/x"),
+            id="yaml-binary",
+        ),
     ],
 )
-def test_merged_remote_refusal_is_safe_without_the_cli(
+def test_the_merged_config_read_raises_the_error_without_credentials(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    value: str | bytes,
-    shown: str,
-    refusal: str,
+    project_config: bytes,
+    clause: str,
+    hidden: tuple[str, ...],
 ) -> None:
-    root, home, config_path = _helper_project(tmp_path, value)
+    """The merged config error hides credentials in its text and carries no pydantic error,
+    neither as its cause nor as its context."""
+    root, home, config_path = _helper_project(tmp_path, project_config)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(project, "_project_root_cache", root)
 
@@ -186,54 +356,32 @@ def test_merged_remote_refusal_is_safe_without_the_cli(
         config.get_merged_config()
 
     message = str(raised.value)
-    assert message == (
-        f"Invalid config remotes.origin in {config_path}: {shown}; Remote 'origin': {refusal}"
-    ), message
-    assert "SEC" not in message and "RET" not in message, message
-    assert raised.value.__cause__ is None, "The refusal must not retain a raw pydantic cause"
-    assert raised.value.__context__ is None, "The refusal must not retain raw pydantic context"
+    assert message == clause.format(file=config_path), message
+    assert [part for part in hidden if part in message] == [], message
+    assert raised.value.__cause__ is None, repr(raised.value.__cause__)
+    assert raised.value.__context__ is None, repr(raised.value.__context__)
 
 
-@pytest.mark.parametrize(
-    ("url", "shown", "refusal"),
-    [
-        pytest.param(
-            " s3://u:SEC RET@bucket/x", " s3://***", _LEADING_SPACE_REFUSAL, id="leading-space"
-        ),
-        pytest.param(
-            "\ts3://u:SEC RET@bucket/x",
-            "\ts3://***",
-            "Invalid remote URL: \ts3://***. "
-            + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
-            id="leading-tab",
-        ),
-        pytest.param(
-            "u:SEC RET@bucket/x",
-            "***",
-            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
-            id="no-scheme-separator",
-        ),
-        pytest.param(
-            "s3:/u:SEC RET@bucket/x",
-            "***",
-            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
-            id="one-slash-after-scheme",
-        ),
-        pytest.param(
-            "u:SEC@bucket/s3://x",
-            "***",
-            "Invalid remote URL: ***. Expected format: s3://bucket/prefix or gs://bucket/prefix",
-            id="at-before-separator",
-        ),
-    ],
-)
-def test_malformed_remote_url_masks_everything_after_the_separator(
-    url: str, shown: str, refusal: str
+def test_each_refused_remote_has_its_own_clause_in_mapping_order(
+    tmp_path: pathlib.Path,
 ) -> None:
-    assert display.redact_remote_url(url) == shown, "Malformed input must not use message redaction"
-    with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
-        remote_config.validate_remote_url(url)
-    assert str(raised.value) == refusal, "The library refusal must not expose a URL suffix"
+    """Each refused remote has a clause naming its URL and file, in the mapping's order."""
+    root, home, config_path = _helper_project(
+        tmp_path, b"remotes:\n  a: ftp://h/x\n  b: ftp://h/y\n"
+    )
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_refused(
+        proc,
+        f"Error: Invalid config remotes.a in {config_path}: 'ftp://h/x'; "
+        + "Remote 'a': Invalid remote URL: ftp://h/x. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix. "
+        + f"Invalid config remotes.b in {config_path}: 'ftp://h/y'; "
+        + "Remote 'b': Invalid remote URL: ftp://h/y. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+        (),
+    )
 
 
 @pytest.mark.parametrize("url", _ACCESS_POINT_URLS)
@@ -247,7 +395,7 @@ def test_malformed_remote_url_masks_everything_after_the_separator(
 def test_s3_access_point_arn_shapes_are_listed_whole(
     tmp_path: pathlib.Path, url: str, args: tuple[str, ...]
 ) -> None:
-    root, home, config_path = _helper_project(tmp_path, url)
+    root, home, config_path = _helper_project(tmp_path, f"remotes:\n  origin: '{url}'\n".encode())
     before = config_path.read_bytes()
 
     proc = helpers.run_pivot(root, home, *args)
@@ -259,7 +407,7 @@ def test_s3_access_point_arn_shapes_are_listed_whole(
 
 @pytest.mark.parametrize("url", _ACCESS_POINT_URLS)
 def test_status_accepts_s3_access_point_arn_shapes(tmp_path: pathlib.Path, url: str) -> None:
-    root, home, config_path = _helper_project(tmp_path, url)
+    root, home, config_path = _helper_project(tmp_path, f"remotes:\n  origin: '{url}'\n".encode())
     before = config_path.read_bytes()
 
     proc = helpers.run_pivot(root, home, "status")
@@ -271,7 +419,7 @@ def test_status_accepts_s3_access_point_arn_shapes(tmp_path: pathlib.Path, url: 
 
 @pytest.mark.parametrize("url", _ACCESS_POINT_URLS)
 def test_config_set_accepts_s3_access_point_arn_shapes(tmp_path: pathlib.Path, url: str) -> None:
-    root, home, config_path = _helper_project(tmp_path, "s3://good/prefix")
+    root, home, config_path = _helper_project(tmp_path, b"remotes:\n  origin: s3://good/prefix\n")
 
     proc = helpers.run_pivot(root, home, "config", "set", "remotes.origin", url)
 
@@ -282,38 +430,43 @@ def test_config_set_accepts_s3_access_point_arn_shapes(tmp_path: pathlib.Path, u
 
 
 @pytest.mark.parametrize(
-    ("value", "clause"),
+    ("value", "clause", "hidden"),
     [
         pytest.param(
             "",
             "''; Remote 'origin': Invalid remote URL: . "
             + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            (),
             id="empty-url",
         ),
-        pytest.param(None, "None; expected Input should be a valid string", id="missing-url"),
-        pytest.param(5, "5; expected Input should be a valid string", id="numeric-url"),
+        pytest.param(None, "None; expected Input should be a valid string", (), id="missing-url"),
+        pytest.param(5, "5; expected Input should be a valid string", (), id="numeric-url"),
         pytest.param(
             "not-a-remote",
             "'not-a-remote'; Remote 'origin': Invalid remote URL: not-a-remote. "
             + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            (),
             id="no-scheme",
         ),
         pytest.param(
             "https://bucket/prefix",
             "'https://bucket/prefix'; Remote 'origin': Invalid remote URL: https://bucket/prefix. "
             + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+            (),
             id="unsupported-scheme",
         ),
         pytest.param(
             b"\xff",
             "b'\\xff'; expected Input should be a valid string, "
             + "unable to parse raw data as a unicode string",
+            (),
             id="binary-invalid-utf8",
         ),
         pytest.param(
             b"s3://u:SEC RET@bucket/x\xff",
             "b's3://***'; expected Input should be a valid string, "
             + "unable to parse raw data as a unicode string",
+            ("SEC", "RET", "bucket/x"),
             id="binary-invalid-utf8-with-credentials",
         ),
     ],
@@ -322,19 +475,28 @@ def test_config_set_accepts_s3_access_point_arn_shapes(tmp_path: pathlib.Path, u
     "args", [pytest.param(("status",), id="status"), pytest.param(("doctor",), id="doctor")]
 )
 def test_remote_url_boundary_errors_keep_their_established_rule(
-    tmp_path: pathlib.Path, value: object, clause: str, args: tuple[str, ...]
+    tmp_path: pathlib.Path,
+    value: object,
+    clause: str,
+    hidden: tuple[str, ...],
+    args: tuple[str, ...],
 ) -> None:
-    root, home, config_path = _helper_project(tmp_path, value)
+    raw_config = yaml.safe_dump({"remotes": {"origin": value}}).encode()
+    root, home, config_path = _helper_project(tmp_path, raw_config)
     before = config_path.read_bytes()
 
     proc = helpers.run_pivot(root, home, *args)
 
-    _helper_refused(proc, f"Error: Invalid config remotes.origin in {config_path}: {clause}")
+    _helper_refused(
+        proc, f"Error: Invalid config remotes.origin in {config_path}: {clause}", hidden
+    )
     assert config_path.read_bytes() == before, "A boundary error must not rewrite the config"
 
 
 def test_config_commands_can_repair_a_refused_remote_url(tmp_path: pathlib.Path) -> None:
-    root, home, config_path = _helper_project(tmp_path, "s3://u:not-a-secret@SEC/RET@bucket/x")
+    root, home, config_path = _helper_project(
+        tmp_path, b"remotes:\n  origin: 's3://u:not-a-secret@SEC/RET@bucket/x'\n"
+    )
 
     replacement = helpers.run_pivot(
         root, home, "config", "set", "remotes.origin", "s3://good/prefix"

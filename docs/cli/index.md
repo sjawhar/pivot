@@ -53,7 +53,8 @@ All commands support:
   host that ends one line before a word holding `@`), which hides the text up to the last such
   `@`; a password that holds a raw `?` or `#` is hidden whole, and one that holds a raw `/` or
   space is not, as no URL grammar can tell it from a path or the URL's end. A refused remote URL
-  with user-info shows only `<scheme>://***`, with no bucket or prefix (see `config list`).
+  whose bucket part holds `@` or `:` shows only `<scheme>://***`, with no bucket or prefix
+  (see `config list`).
   An scp-like `git@host:path` is not a URL and prints as typed.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
@@ -1105,7 +1106,7 @@ it (the project file when it holds the key, else the global file), the value, an
 remote URL with a user name or password shows only `<scheme>://***`, with no bucket or prefix.
 This also applies to YAML `!!binary` URLs, literal `***@` user-info, and passwords with spaces
 or `/`. A refused remote value that holds an `@` before any `://`, or an `@` and no `://`, shows
-as `***`. Only genuine S3 access point ARN shapes allow `:` in the bucket part, for `s3://` alone
+as `***`. Only an `s3://` bucket part in S3's access point ARN form allows `:`
 (see [Remote Storage](../guides/remote-storage.md#configure-a-remote)).
 A `cache.dir` that holds a NUL byte is a value the model refuses, since no command
 can use it. Pivot reads and writes each config file as UTF-8, whatever the

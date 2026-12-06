@@ -41,14 +41,6 @@ _CONTROL_CHARACTER_BUT_NEWLINE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
 
-# S3 accepts the colon resource separator in these access point ARN shapes. Keep this check
-# structural: botocore owns the remaining ARN validation.
-# https://docs.aws.amazon.com/IAM/latest/UserGuide/reference-arns.html#arns-syntax
-_S3_ACCESS_POINT_ARN = re.compile(
-    r"arn:aws(?:-[a-z]+)*:s3(?:-object-lambda|-outposts)?:[a-z0-9-]*:[0-9]{12}:"
-    + r"(?:outpost:[a-z0-9-]+:)?accesspoint:[a-z0-9.-]+"
-)
-
 
 def redact_url_credentials(text: str) -> str:
     """Replace the user-info of every URL in ``text`` with ``***``.
@@ -61,18 +53,12 @@ def redact_url_credentials(text: str) -> str:
     return _URL_USER_INFO.sub(r"\1\2***@", text)
 
 
-def remote_bucket_holds_user_info(scheme: str, bucket: str) -> bool:
-    """Identify raw bucket markers whose remote URL must not be shown past its scheme."""
-    is_s3_access_point = scheme == "s3" and _S3_ACCESS_POINT_ARN.fullmatch(bucket) is not None
-    return "@" in bucket or (":" in bucket and not is_s3_access_point)
-
-
 def redact_remote_url(url: str) -> str:
     """Show a refused remote URL without any text after its scheme when it may hold user-info.
 
     The raw bucket part ends at the first ``/`` after ``://``. An ``@`` or ``:`` in it masks
-    the whole suffix as ``<scheme>://***``. Only an S3 access point ARN, for ``s3://`` alone,
-    exempts a colon. Never retain a bucket or prefix: either can hold part of a password.
+    the whole suffix as ``<scheme>://***``.
+    When it masks, it keeps no bucket or prefix: either can hold part of a password.
 
     A malformed scheme, including one with leading whitespace, also masks the whole suffix, and
     the text before ``://`` stays as written unless it holds an ``@``. Text with an ``@`` before
@@ -85,7 +71,8 @@ def redact_remote_url(url: str) -> str:
         return "***"
     if not separator:
         return url
-    if _SCHEME.fullmatch(head) and not remote_bucket_holds_user_info(head, tail.partition("/")[0]):
+    bucket = tail.partition("/")[0]
+    if _SCHEME.fullmatch(head) and "@" not in bucket and ":" not in bucket:
         return url
     return f"{head}://***"
 
