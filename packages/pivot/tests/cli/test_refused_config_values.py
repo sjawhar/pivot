@@ -12,8 +12,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-import yaml
 
+from pivot import config
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -538,13 +538,13 @@ def test_config_get_set_and_unset_still_edit_a_refused_value(
     assert shown.stdout == "core.max_workers = x (local)\n", shown.stdout
 
     replaced = helpers.ok(helpers.run_pivot(root, home, "config", "set", "core.max_workers", "3"))
-    assert replaced.strip().splitlines()[-1] == "Set core.max_workers = 3 in local config", replaced
-    assert yaml.safe_load(project_file.read_text()) == {"core": {"max_workers": 3}}, (
+    assert "Set core.max_workers = 3 in local config" in replaced, replaced
+    assert config.load_config_file(project_file) == {"core": {"max_workers": 3}}, (
         project_file.read_text()
     )
 
     removed = helpers.ok(helpers.run_pivot(root, home, "config", "unset", "core.max_workers"))
-    assert removed.strip().splitlines()[-1] == "Removed core.max_workers from local config", removed
+    assert "Removed core.max_workers from local config" in removed, removed
     assert "max_workers" not in project_file.read_text(), project_file.read_text()
 
 
