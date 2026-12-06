@@ -108,7 +108,8 @@ class _HoldWhileTuiRuns(logging.Filter):
 
     @override
     def filter(self, record: logging.LogRecord) -> bool:
-        """Pass through before/after the TUI; hold new warning-or-higher records during it."""
+        """Before and after the TUI, pass each record but a warning or error equal to one
+        already printed; during it, hold new warning-or-higher records."""
         printing = self._released or not self._tui_started.is_set()
         # A record with a traceback (--verbose logs a failed stage's at DEBUG) is held for after
         # the TUI like a warning; any other sub-warning record prints only outside the TUI.

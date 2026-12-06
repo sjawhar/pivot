@@ -141,7 +141,7 @@ What a client can rely on:
 - `status` names the running and pending stages of the run in progress.
 - `set_on_error` sets the error mode of each run that starts after its reply, the runs that file changes start included. The run in progress keeps its mode.
 - `events_since` sends at most 1 MiB in each reply. To get the next events, poll again from the reply's `version`. An event too large for one reply comes with its long text values shortened, or as an `engine_diagnostic` event in its place.
-- A line that is not JSON, or not a valid JSON-RPC 2.0 request object, gets an error reply with `"id": null`. A notification (a request without an `id` member) gets no reply.
+- A line that holds only white space gets no reply. Any other line that is not JSON, or not a valid JSON-RPC 2.0 request object, gets an error reply with `"id": null`. A notification (a request without an `id` member) gets no reply.
 
 [Agent Server](../architecture/agent-server.md) describes each method.
 

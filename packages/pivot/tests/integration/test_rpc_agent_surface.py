@@ -47,7 +47,10 @@ sandbox that forbids process signals included:
   test_cancelled_run_made_after_a_waiting_named_id_replays_after_it,
   test_runs_start_in_the_order_of_their_ids_across_two_cancels,
   test_emptied_request_ends_after_the_run_in_progress,
-  test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named;
+  test_cancelled_run_replays_at_its_end_when_a_reload_empties_its_restart,
+  test_explicit_cancel_drops_the_cancelled_run_when_a_reload_empties_its_restart,
+  test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named,
+  test_run_that_starts_as_a_run_ends_after_a_reload_that_starts_no_run_carries_its_id;
 - ``set_on_error`` and the requests that wait: test_set_on_error_reaches_a_queued_restart,
   test_set_on_error_reaches_a_held_request, test_set_on_error_merges_no_two_waiting_requests,
   test_set_on_error_during_a_run_reaches_its_restart,
@@ -120,7 +123,7 @@ if TYPE_CHECKING:
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
     from pytest_mock import MockerFixture
 
-    from pivot.registry import PipelineLike
+    from pivot.registry import PipelineLike, RegistryStageInfo
 
 # The longest one step of a test waits for the server, in seconds
 _TIMEOUT = 10
@@ -588,16 +591,24 @@ async def test_silent_connection_stays_open(tmp_path: pathlib.Path) -> None:
 class _ListenerOutOfDescriptors(anyio.abc.SocketListener):
     """The server's listener, whose ``accept`` fails as an ``accept`` does when the process has
     no file descriptor left (EMFILE) at each turn ``failing`` names (0: the first ``accept``);
-    each other ``accept`` is the listener's own. ``failures`` holds each error it raised."""
+    each other ``accept`` is the listener's own. A failed ``accept`` raises what ``raised`` makes
+    of its ``OSError``; ``failures`` holds each of those ``OSError`` values."""
 
     failures: list[OSError]
     _failing: frozenset[int]
+    _raised: Callable[[OSError], Exception]
     _turns: int
     _listener: anyio.abc.SocketListener
 
-    def __init__(self, listener: anyio.abc.SocketListener, failing: Collection[int]) -> None:
+    def __init__(
+        self,
+        listener: anyio.abc.SocketListener,
+        failing: Collection[int],
+        raised: Callable[[OSError], Exception],
+    ) -> None:
         self._listener = listener
         self._failing = frozenset(failing)
+        self._raised = raised
         self._turns = 0
         self.failures = list[OSError]()
 
@@ -613,7 +624,7 @@ class _ListenerOutOfDescriptors(anyio.abc.SocketListener):
         if turn in self._failing:
             failure = OSError(errno.EMFILE, os.strerror(errno.EMFILE))
             self.failures.append(failure)
-            raise failure
+            raise self._raised(failure)
         return await self._listener.accept()
 
     @override
@@ -621,19 +632,43 @@ class _ListenerOutOfDescriptors(anyio.abc.SocketListener):
         await self._listener.aclose()
 
 
+def _helper_raised_by_anyio(failure: OSError) -> Exception:
+    """What the server's real listener raises for ``failure``, the ``OSError`` of an ``accept``
+    while the listener is open: an ``anyio.BrokenResourceError`` caused by it, as
+    ``UNIXSocketListener.accept`` in anyio's asyncio backend raises it (anyio 4.12.1,
+    anyio/_backends/_asyncio.py line 1582: ``raise BrokenResourceError from exc``)."""
+    broken = anyio.BrokenResourceError()
+    broken.__cause__ = failure
+    return broken
+
+
+def _helper_raised_bare(failure: OSError) -> Exception:
+    """``failure`` itself, as a listener that does not wrap the ``OSError`` raises it."""
+    return failure
+
+
+# The two forms in which a failed ``accept`` reaches the server
+_ACCEPT_FAILURE_FORMS = [
+    pytest.param(_helper_raised_by_anyio, id="anyio-broken-resource"),
+    pytest.param(_helper_raised_bare, id="bare-oserror"),
+]
+
+
 def _helper_listening_out_of_descriptors(
-    monkeypatch: pytest.MonkeyPatch, failing: Collection[int]
+    monkeypatch: pytest.MonkeyPatch,
+    failing: Collection[int],
+    raised: Callable[[OSError], Exception],
 ) -> list[_ListenerOutOfDescriptors]:
     """Make each server from now on listen through a ``_ListenerOutOfDescriptors`` that fails
-    the turns ``failing`` names. Returns the list of those listeners, which each server that
-    starts adds its own to."""
+    the turns ``failing`` names, raising what ``raised`` makes of each failure. Returns the list
+    of those listeners, which each server that starts adds its own to."""
     listen = agent_rpc.AgentRpcSource._listen
     listeners = list[_ListenerOutOfDescriptors]()
 
     async def _listen_out_of_descriptors(
         source: agent_rpc.AgentRpcSource,
     ) -> anyio.abc.SocketListener:
-        listener = _ListenerOutOfDescriptors(await listen(source), failing)
+        listener = _ListenerOutOfDescriptors(await listen(source), failing, raised)
         listeners.append(listener)
         return listener
 
@@ -652,15 +687,21 @@ def _helper_accept_records(caplog: pytest.LogCaptureFixture) -> list[tuple[int, 
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("raised", _ACCEPT_FAILURE_FORMS)
 async def test_accept_error_does_not_stop_the_server(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    raised: Callable[[OSError], Exception],
 ) -> None:
     """An ``accept`` that fails with EMFILE, as when the process has no file descriptor left,
-    does not stop the server: it logs a warning, accepts again, and a client that connects gets
-    its reply. No limit of the process changes: a stand-in listener fails its first ``accept``."""
+    does not stop the server: it logs a warning that names the ``OSError``, accepts again, and a
+    client that connects gets its reply. The real listener raises the ``OSError`` as an
+    ``anyio.BrokenResourceError`` caused by it. No limit of the process changes: a stand-in
+    listener fails its first ``accept``."""
     socket_path = tmp_path / "agent.sock"
     caplog.set_level(logging.WARNING, logger=agent_rpc.__name__)
-    listeners = _helper_listening_out_of_descriptors(monkeypatch, {0})
+    listeners = _helper_listening_out_of_descriptors(monkeypatch, {0}, raised)
 
     async with (
         _helper_serving(socket_path) as engine_queue,
@@ -684,15 +725,20 @@ async def test_accept_error_does_not_stop_the_server(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("raised", _ACCEPT_FAILURE_FORMS)
 async def test_accept_failures_log_one_warning_until_an_accept_succeeds(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    raised: Callable[[OSError], Exception],
 ) -> None:
     """Two ``accept`` calls fail with EMFILE, then one succeeds, then one fails again: the
     first failure after a start or a success logs a warning, and each failure after it only a
-    debug line, so a lack of file descriptors does not log a line for each try."""
+    debug line, so a lack of file descriptors does not log a line for each try. Each line names
+    the ``OSError``, also when the listener raises it as an ``anyio.BrokenResourceError``."""
     socket_path = tmp_path / "agent.sock"
     caplog.set_level(logging.DEBUG, logger=agent_rpc.__name__)
-    listeners = _helper_listening_out_of_descriptors(monkeypatch, {0, 1, 3})
+    listeners = _helper_listening_out_of_descriptors(monkeypatch, {0, 1, 3}, raised)
 
     async with _helper_serving(socket_path), await _Connection.open(socket_path) as connection:
         replies = await connection.replies_before_probe()
@@ -2573,6 +2619,70 @@ async def test_emptied_request_ends_after_the_run_in_progress(
     ], f"A is {run_a}, B is {run_b}; the engine emitted {emitted}"
 
 
+async def _helper_restart_emptied_by_a_reload(queue: _QueueEngine) -> None:
+    """Run R of ``p/a`` and ``p/gone`` is in progress, as one is that started while a deferred
+    reload imported the edited code. A restart S of ``p/gone`` cancels R, so R's request waits
+    apart to replay. Then the reload, once its import ends, removes ``p/gone``: that empties S,
+    and the reload starts no re-run (``Engine._drop_removed_stages_from_queue``). R still runs,
+    and nothing waits in the queue."""
+    eng = queue.eng
+    await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a", "p/gone"], None))
+    await anyio.wait_all_tasks_blocked()
+    await eng._handle_run_requested(_helper_rpc_request(eng, ["p/gone"], None))
+    queue.pipeline.stages.remove("p/gone")
+    # The drop the reload makes once its import ends (`Engine._reload_and_rerun`)
+    await eng._drop_removed_stages_from_queue()
+
+
+@pytest.mark.anyio
+async def test_cancelled_run_replays_at_its_end_when_a_reload_empties_its_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R's request waits apart to replay after a restart S cancelled R, and a reload removed
+    every stage of S, so nothing waits in the queue when R ends. R's request still replays at
+    R's end, with no further input: its stage that the pipeline still has runs at once under a
+    new id, whose ``active`` ends R."""
+    async with _helper_queue_engine(monkeypatch) as queue:
+        await _helper_restart_emptied_by_a_reload(queue)
+        queue.release.set()
+        await anyio.wait_all_tasks_blocked()
+        emitted = _helper_emitted(queue.eng)
+
+    assert [run.stages for run in queue.runs] == [["p/a", "p/gone"], ["p/a"]], (
+        f"R's request did not replay at R's end: the runs were {queue.runs}"
+    )
+    run_r, replay = (run.run_id for run in queue.runs)
+    assert replay not in (run_r, None), f"R ran under {run_r}, its replay under {replay}"
+    assert emitted == [
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, run_r),
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, replay),
+        ("engine_state_changed", engine_types.EngineState.IDLE, replay),
+    ], f"R is {run_r}, its replay {replay}; the engine emitted {emitted}"
+
+
+@pytest.mark.anyio
+async def test_explicit_cancel_drops_the_cancelled_run_when_a_reload_empties_its_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same queue as in the test above, then an explicit ``cancel``: it drops R's request,
+    so nothing replays at R's end, and R's ``idle``, with R's id, ends R."""
+    async with _helper_queue_engine(monkeypatch) as queue:
+        await _helper_restart_emptied_by_a_reload(queue)
+        await queue.eng._handle_input_event(engine_types.CancelRequested(type="cancel_requested"))
+        queue.release.set()
+        await anyio.wait_all_tasks_blocked()
+        emitted = _helper_emitted(queue.eng)
+
+    assert [run.stages for run in queue.runs] == [["p/a", "p/gone"]], (
+        f"R's own stages replayed after an explicit cancel: the runs were {queue.runs}"
+    )
+    run_r = queue.runs[0].run_id
+    assert emitted == [
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, run_r),
+        ("engine_state_changed", engine_types.EngineState.IDLE, run_r),
+    ], f"R is {run_r}; the engine emitted {emitted}"
+
+
 async def _helper_run_that_starts_a_stage(
     queue: _QueueEngine, **options: object
 ) -> dict[str, object]:
@@ -2637,27 +2747,43 @@ def _helper_hold_the_idle_condition(
     return reached, release
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "hold",
-    [
-        pytest.param(_helper_hold_the_idle_send, id="idle-send"),
-        pytest.param(_helper_hold_the_idle_condition, id="idle-condition"),
-    ],
-)
-@pytest.mark.parametrize("failed_reload", [False, True], ids=["alone", "after-failed-reload"])
-async def test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named(
+class _ReloadThatStartsNoRun:
+    """A stand-in for ``Engine._handle_code_or_config_changed``: a valid reload that starts no
+    re-run (as when the edit leaves none of the session's targets). It records the paths of
+    each reload in ``paths``."""
+
+    paths: list[list[str]]
+
+    def __init__(self) -> None:
+        self.paths = list[list[str]]()
+
+    async def __call__(self, event: engine_types.CodeOrConfigChanged) -> None:
+        self.paths.append(event["paths"])
+
+
+class _RunEnd(NamedTuple):
+    """What the engine showed when a ``run`` C reached it while run A ended: A's id, the id C's
+    reply named, the id of each run in the order the runs started, each event the engine
+    emitted (``_helper_emitted``), and the paths of each reload that A's end made."""
+
+    run_a: str | None
+    run_c: str
+    started: list[str | None]
+    emitted: list[tuple[object, object, object]]
+    reloads: list[list[str]]
+
+
+async def _helper_run_ends_as_a_run_starts(
     monkeypatch: pytest.MonkeyPatch,
     hold: Callable[[engine.Engine, pytest.MonkeyPatch], tuple[anyio.Event, anyio.Event]],
-    failed_reload: bool,
-) -> None:
-    """A ``run`` C that asks for its id reaches the engine while run A ends: while A's ``idle``
-    is sent, or while A's end waits to notify the tasks that wait for the engine to be idle.
-    A's ``idle`` comes before C's ``active``, with A's id, or with none when A's end first
-    replayed a reload deferred to it that started no run (it failed). C runs under the id its
-    reply named, which its run-history record takes (``Engine._orchestrate_execution``), and
-    its stage event and its ``idle`` carry that id, with no ``engine_state_changed`` event
-    between C's ``active`` and its ``idle``."""
+    reload_pending: set[str] | None,
+) -> _RunEnd:
+    """Run A of ``p/a`` ends with ``reload_pending`` deferred to its end (None: no reload),
+    which A's end replays through ``_ReloadThatStartsNoRun``. While ``hold`` holds A's end, a
+    ``run`` C of ``p/b`` that asks for its id reaches the engine, as the input loop takes it.
+    Each run reports that its stage started (``_helper_run_that_starts_a_stage``). Returns what
+    the engine showed once C has ended."""
+    reloads = _ReloadThatStartsNoRun()
     send, answers = _helper_reply_stream()
     async with send, answers:
         async with _helper_queue_engine(monkeypatch) as queue:
@@ -2667,18 +2793,12 @@ async def test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named(
                 "_orchestrate_execution",
                 functools.partial(_helper_run_that_starts_a_stage, queue),
             )
-            reloads = list[engine_types.CodeOrConfigChanged]()
-
-            async def reload_that_starts_no_run(event: engine_types.CodeOrConfigChanged) -> None:
-                reloads.append(event)
-
-            monkeypatch.setattr(eng, "_handle_code_or_config_changed", reload_that_starts_no_run)
+            monkeypatch.setattr(eng, "_handle_code_or_config_changed", reloads)
             queue.holds[1] = anyio.Event()
             reached, release = hold(eng, monkeypatch)
             await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
             await anyio.wait_all_tasks_blocked()
-            if failed_reload:
-                eng._reload_pending = {"pipeline.py"}
+            monkeypatch.setattr(eng, "_reload_pending", reload_pending)
             queue.release.set()
             with anyio.fail_after(_TIMEOUT):
                 await reached.wait()
@@ -2692,19 +2812,74 @@ async def test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named(
             await anyio.wait_all_tasks_blocked()
             emitted = _helper_emitted(eng)
         run_c = _helper_named_id(answers)
+    return _RunEnd(
+        run_a=queue.runs[0].run_id,
+        run_c=run_c,
+        started=[run.run_id for run in queue.runs],
+        emitted=emitted,
+        reloads=reloads.paths,
+    )
 
-    run_a = queue.runs[0].run_id
-    assert [event["paths"] for event in reloads] == ([["pipeline.py"]] if failed_reload else [])
-    assert emitted == [
-        ("engine_state_changed", engine_types.EngineState.ACTIVE, run_a),
-        ("stage_started", None, run_a),
-        ("engine_state_changed", engine_types.EngineState.IDLE, "" if failed_reload else run_a),
-        ("engine_state_changed", engine_types.EngineState.ACTIVE, run_c),
-        ("stage_started", None, run_c),
-        ("engine_state_changed", engine_types.EngineState.IDLE, run_c),
-    ], f"A is {run_a}, C's reply named {run_c}; the engine emitted {emitted}"
-    assert [run.run_id for run in queue.runs] == [run_a, run_c], (
-        f"C's reply named {run_c}, but the runs started under {queue.runs}"
+
+# Where the end of run A waits while a ``run`` C reaches the engine
+_RUN_END_HOLDS = [
+    pytest.param(_helper_hold_the_idle_send, id="idle-send"),
+    pytest.param(_helper_hold_the_idle_condition, id="idle-condition"),
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("hold", _RUN_END_HOLDS)
+async def test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: Callable[[engine.Engine, pytest.MonkeyPatch], tuple[anyio.Event, anyio.Event]],
+) -> None:
+    """A ``run`` C that asks for its id reaches the engine while run A ends: while A's ``idle``
+    is sent, or while A's end waits to notify the tasks that wait for the engine to be idle.
+    A's ``idle`` comes before C's ``active``, with A's id. C runs under the id its reply named,
+    which its run-history record takes (``Engine._orchestrate_execution``), and its stage event
+    and its ``idle`` carry that id, with no ``engine_state_changed`` event between C's
+    ``active`` and its ``idle``."""
+    end = await _helper_run_ends_as_a_run_starts(monkeypatch, hold, None)
+
+    assert end.reloads == [], f"A's end reloaded {end.reloads} with no reload deferred to it"
+    assert end.emitted == [
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, end.run_a),
+        ("stage_started", None, end.run_a),
+        ("engine_state_changed", engine_types.EngineState.IDLE, end.run_a),
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, end.run_c),
+        ("stage_started", None, end.run_c),
+        ("engine_state_changed", engine_types.EngineState.IDLE, end.run_c),
+    ], f"A is {end.run_a}, C's reply named {end.run_c}; the engine emitted {end.emitted}"
+    assert end.started == [end.run_a, end.run_c], (
+        f"C's reply named {end.run_c}, but the runs started under {end.started}"
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("hold", _RUN_END_HOLDS)
+async def test_run_that_starts_as_a_run_ends_after_a_reload_that_starts_no_run_carries_its_id(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: Callable[[engine.Engine, pytest.MonkeyPatch], tuple[anyio.Event, anyio.Event]],
+) -> None:
+    """As in the test above, but a reload of pipeline.py was deferred to A's end, and A's end
+    replays it first: a valid reload that starts no re-run (as when the edit leaves none of the
+    session's targets). A's ``idle``, which comes after a replay, carries no id, and it still
+    comes before C's ``active``; C runs under the id its reply named, and its stage event and
+    its ``idle`` carry that id."""
+    end = await _helper_run_ends_as_a_run_starts(monkeypatch, hold, {"pipeline.py"})
+
+    assert end.reloads == [["pipeline.py"]], f"A's end reloaded {end.reloads}"
+    assert end.emitted == [
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, end.run_a),
+        ("stage_started", None, end.run_a),
+        ("engine_state_changed", engine_types.EngineState.IDLE, ""),
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, end.run_c),
+        ("stage_started", None, end.run_c),
+        ("engine_state_changed", engine_types.EngineState.IDLE, end.run_c),
+    ], f"A is {end.run_a}, C's reply named {end.run_c}; the engine emitted {end.emitted}"
+    assert end.started == [end.run_a, end.run_c], (
+        f"C's reply named {end.run_c}, but the runs started under {end.started}"
     )
 
 
@@ -4579,3 +4754,279 @@ async def test_cancel_over_the_socket_starts_no_new_stage(
         "demo/slow": types.StageStatus.RAN,
         "demo/after": types.StageStatus.CANCELLED,
     }
+
+
+# =============================================================================
+# Which `pipeline_reloaded` event gives the result of an edit's reload
+# =============================================================================
+
+# The error of a run that stops because data/raw/missing.txt, which demo/needs reads, is missing
+_MISSING_INPUT_ERROR = (
+    "Stage 'demo/needs' depends on input 'missing.txt' (path data/raw/missing.txt), "
+    + "which does not exist"
+)
+
+# What a `run` sent while the engine reloads edited code gets
+_RELOADING_REPLY: dict[str, object] = {
+    "jsonrpc": "2.0",
+    "error": {
+        "code": -32004,
+        "message": "Engine is reloading: fingerprinting edited stages; try again when it is ready",
+    },
+    "id": "run",
+}
+
+
+def _helper_edited_keep_going_source(tmp_path: pathlib.Path) -> str:
+    """``_KEEP_GOING_SOURCE`` with demo/needs, after an edit that changes what demo/downstream
+    returns: a reload of it finds demo/downstream modified and no stage added or removed."""
+    return _helper_keep_going_source(tmp_path, needs_call=_NEEDS_CALL).replace(
+        '"-downstream"', '"-edited"'
+    )
+
+
+def _helper_reload_changes(events: list[dict[str, object]]) -> list[tuple[object, ...]]:
+    """The type, the state, the run id and the error of each ``pipeline_reloaded`` and
+    ``engine_state_changed`` event among ``events``, in order."""
+    return [
+        (event["type"], event.get("state"), event["run_id"], event.get("error"))
+        for event in events
+        if event["type"] in ("pipeline_reloaded", "engine_state_changed")
+    ]
+
+
+def _helper_reload_diff(event: dict[str, object]) -> tuple[object, object, object]:
+    """The stages that a ``pipeline_reloaded`` event names as added, removed and modified."""
+    return (event["stages_added"], event["stages_removed"], event["stages_modified"])
+
+
+def _helper_hold_the_reload_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[anyio.Event, anyio.Event]:
+    """Hold the first reload of edited code before it imports the code
+    (``Engine._reload_registry``) until the test sets the second event; the first is set when
+    the reload gets there. The engine is reloading meanwhile (``Engine.is_reloading``)."""
+    reached, release = anyio.Event(), anyio.Event()
+    reload_registry = engine.Engine._reload_registry
+
+    async def _held(eng: engine.Engine) -> dict[str, RegistryStageInfo] | str:
+        if not reached.is_set():
+            reached.set()
+            await release.wait()
+        return await reload_registry(eng)
+
+    monkeypatch.setattr(engine.Engine, "_reload_registry", _held)
+    return reached, release
+
+
+def _helper_hold_the_reload_after_its_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[anyio.Event, anyio.Event]:
+    """Hold the first reload of edited code once it has imported the code
+    (``Engine._reload_registry``), before it sends its ``pipeline_reloaded``, until the test sets
+    the second event; the first is set when the reload gets there."""
+    reached, release = anyio.Event(), anyio.Event()
+    reload_registry = engine.Engine._reload_registry
+
+    async def _held(eng: engine.Engine) -> dict[str, RegistryStageInfo] | str:
+        result = await reload_registry(eng)
+        if not reached.is_set():
+            reached.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(engine.Engine, "_reload_registry", _held)
+    return reached, release
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_reload_event_of_an_edit_while_idle_has_an_empty_run_id(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit of pipeline.py while no run is in progress: the first ``pipeline_reloaded`` after
+    it has an empty run id and gives the reload's result (demo/downstream modified). The re-run
+    that the reload starts stops on the missing input of demo/needs and sends a
+    ``pipeline_reloaded`` of its own, with the re-run's id."""
+    pipeline = _helper_project(
+        tmp_path,
+        monkeypatch,
+        _helper_keep_going_source(tmp_path, needs_call=_NEEDS_CALL),
+        _KEEP_GOING_INPUTS,
+    )
+    pipeline_py = project.get_project_root() / "pipeline.py"
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        await events.poll()
+        edited = len(events.events)
+        pipeline_py.write_text(_helper_edited_keep_going_source(tmp_path))
+        reload = await events.wait_for(_helper_is("pipeline_reloaded"), start=edited)
+        rerun_start, rerun_end = await events.wait_for_run(start=reload)
+
+    rerun = events.events[rerun_start]["run_id"]
+    changes = _helper_reload_changes(events.events[edited : rerun_end + 1])
+    assert changes == [
+        ("pipeline_reloaded", None, "", None),
+        ("engine_state_changed", "active", rerun, None),
+        ("pipeline_reloaded", None, rerun, _MISSING_INPUT_ERROR),
+        ("engine_state_changed", "idle", rerun, None),
+    ], f"after the edit: {changes}"
+    assert _helper_reload_diff(events.events[reload]) == ([], [], ["demo/downstream"]), (
+        f"the first pipeline_reloaded after the edit is not the reload's: {events.events[reload]}"
+    )
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_reload_event_of_an_edit_during_a_run_has_an_empty_run_id_after_the_runs_own(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An edit of pipeline.py while run R is in progress: the reload waits for R's end. R then
+    stops on the missing input of demo/needs and sends a ``pipeline_reloaded`` of its own, with
+    R's id. The reload's ``pipeline_reloaded``, the first after the edit with an empty run id,
+    comes next and gives the reload's result (demo/downstream modified). The re-run that the
+    reload starts sends a ``pipeline_reloaded`` of its own, with the re-run's id."""
+    pipeline = _helper_project(
+        tmp_path,
+        monkeypatch,
+        _helper_keep_going_source(tmp_path, needs_call=_NEEDS_CALL),
+        _KEEP_GOING_INPUTS,
+    )
+    pipeline_py = project.get_project_root() / "pipeline.py"
+    caplog.set_level(logging.INFO, logger=engine.__name__)
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        # The run waits for each reader of the registry before it checks its inputs
+        async with served.eng.reading_registry():
+            await _helper_call(client, "run", {"stages": None})
+            run_start = await events.wait_for(_helper_is("engine_state_changed", state="active"))
+            pipeline_py.write_text(_helper_edited_keep_going_source(tmp_path))
+            await _helper_wait_deferred(caplog)
+        reload = await events.wait_for(_helper_is("pipeline_reloaded", run_id=""), start=run_start)
+        rerun_start, rerun_end = await events.wait_for_run(start=reload)
+
+    run_r = events.events[run_start]["run_id"]
+    rerun = events.events[rerun_start]["run_id"]
+    changes = _helper_reload_changes(events.events[run_start : rerun_end + 1])
+    assert changes == [
+        ("engine_state_changed", "active", run_r, None),
+        ("pipeline_reloaded", None, run_r, _MISSING_INPUT_ERROR),
+        ("pipeline_reloaded", None, "", None),
+        ("engine_state_changed", "active", rerun, None),
+        ("pipeline_reloaded", None, rerun, _MISSING_INPUT_ERROR),
+        ("engine_state_changed", "idle", rerun, None),
+    ], f"from R's start: {changes}"
+    assert _helper_reload_diff(events.events[reload]) == ([], [], ["demo/downstream"]), (
+        f"the first pipeline_reloaded with an empty run id is not the reload's: "
+        f"{events.events[reload]}"
+    )
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_reload_event_carries_the_id_of_a_run_that_starts_during_its_import(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Run R of demo/slow ends with a reload deferred to its end, of an edit that removes
+    demo/other; the test holds the reload before it imports the edited code. A ``run`` sent
+    now gets -32004, but the engine takes run C of demo/twin, which the server passed to it
+    before the reload began (the test puts C in the engine's input stream), and starts it.
+    While C is in progress, the reload's ``pipeline_reloaded`` carries C's id, as C's own
+    events do, and no ``pipeline_reloaded`` with an empty run id comes: its run id does not
+    tell a client that the event is the reload's. The test holds C before its stages until the
+    reload has started its re-run, which restarts the workers and cancels C."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+    pipeline_py = project.get_project_root() / "pipeline.py"
+    caplog.set_level(logging.INFO, logger=engine.__name__)
+    import_reached, import_release = _helper_hold_the_reload_import(monkeypatch)
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        input_send = served.eng._input_send
+        assert input_send is not None, "the engine has no input stream"
+        with _helper_holding(hold):
+            await _helper_call(client, "run", {"stages": ["demo/slow"]})
+            started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
+            pipeline_py.write_text(_helper_held_source(hold, other_call=""))
+            await _helper_wait_deferred(caplog)
+        with anyio.fail_after(_RUN_TIMEOUT):
+            await import_reached.wait()
+        refused = await _helper_call(client, "run", {"stages": ["demo/twin"]})
+        # C waits for each reader of the registry once it has started, before its stages
+        async with served.eng.reading_registry():
+            await input_send.send(
+                served.eng.session_request(["demo/twin"], force=False, reason="agent")
+            )
+            run_start = await events.wait_for(
+                _helper_is("engine_state_changed", state="active"), start=started
+            )
+            import_release.set()
+            reload = await events.wait_for(_helper_is("pipeline_reloaded"), start=started)
+            with anyio.fail_after(_RUN_TIMEOUT):
+                await served.eng.wait_for_fingerprints()
+        replay_start, replay_end = await events.wait_for_run(start=reload)
+
+    run_c = events.events[run_start]["run_id"]
+    replay = events.events[replay_start]["run_id"]
+    assert refused == _RELOADING_REPLY, f"a run sent during the reload got {refused}"
+    changes = _helper_reload_changes(events.events[started : replay_end + 1])
+    assert changes == [
+        ("engine_state_changed", "active", run_c, None),
+        ("pipeline_reloaded", None, run_c, None),
+        ("engine_state_changed", "active", replay, None),
+        ("engine_state_changed", "idle", replay, None),
+    ], f"after R's stage started: {changes}"
+    assert replay not in (run_c, ""), f"C ran under {run_c}, the replay after it under {replay}"
+    assert events.events[reload]["stages_removed"] == ["demo/other"], (
+        f"the pipeline_reloaded with C's id is not the reload's: {events.events[reload]}"
+    )
+
+
+# CI: a watch engine runs stages in worker processes
+@pytest.mark.anyio
+async def test_first_reload_event_after_an_edit_during_a_reload_can_be_the_earlier_reloads(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit E1 of pipeline.py removes demo/other. Once E1's reload has imported the edited
+    code, and before it sends its ``pipeline_reloaded`` (the test holds it there), an edit E2
+    brings demo/other back. The first ``pipeline_reloaded`` after E2, with an empty run id, is
+    E1's result, which misses E2."""
+    hold = tmp_path / "hold"
+    pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
+    pipeline_py = project.get_project_root() / "pipeline.py"
+    import_reached, import_release = _helper_hold_the_reload_after_its_import(monkeypatch)
+
+    async with (
+        _helper_served(pipeline, watch=True) as served,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        pipeline_py.write_text(_helper_held_source(hold, other_call=""))
+        with anyio.fail_after(_RUN_TIMEOUT):
+            await import_reached.wait()
+        await events.poll()
+        second_edit = len(events.events)
+        pipeline_py.write_text(_helper_held_source(hold))
+        import_release.set()
+        first = await events.wait_for(_helper_is("pipeline_reloaded"), start=second_edit)
+        await events.wait_for_run(start=first)
+
+    first_reload = events.events[first]
+    assert (first_reload["run_id"], first_reload["error"]) == ("", None), first_reload
+    assert _helper_reload_diff(first_reload) == ([], ["demo/other"], []), (
+        f"the first pipeline_reloaded after E2 is not E1's result: {first_reload}"
+    )

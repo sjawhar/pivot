@@ -806,10 +806,13 @@ class AgentRpcSource:
         """Listen for agent connections and process requests.
 
         Refuses to start, with a ``PivotError``, while a server answers on the socket path
-        (``claim_socket``). An ``accept`` that fails with an ``OSError`` does not stop it: it
-        accepts again ``_ACCEPT_RETRY_S`` later. The first failure of a run of them logs a
-        warning and the others, until an ``accept`` succeeds, log at debug level, so a lack of
-        file descriptors does not log ten lines a second.
+        (``claim_socket``). An ``accept`` that fails with an ``OSError`` (EMFILE, ENFILE) does not
+        stop it: it accepts again ``_ACCEPT_RETRY_S`` later. anyio's listener raises that
+        ``OSError`` as a ``BrokenResourceError`` caused by it, which the source takes the same
+        way; a ``ClosedResourceError`` (the listener closed) still ends it. The first failure of
+        a run of them logs a warning that names the ``OSError``, and the others, until an
+        ``accept`` succeeds, log at debug level, so a lack of file descriptors does not log ten
+        lines a second.
         """
         await claim_socket(self._socket_path)
 
@@ -825,11 +828,11 @@ class AgentRpcSource:
                     while True:
                         try:
                             conn = await listener.accept()
-                        except OSError as err:
+                        except (OSError, anyio.BrokenResourceError) as err:
                             _logger.log(
                                 logging.DEBUG if failing else logging.WARNING,
                                 "Could not accept an agent connection: %s",
-                                err,
+                                err.__cause__ or err,
                             )
                             failing = True
                             await anyio.sleep(_ACCEPT_RETRY_S)

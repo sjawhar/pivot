@@ -929,9 +929,11 @@ class Engine:
         engine's input stream included, and the mode of each request that waits to run: each
         queued restart, the request of a cancelled run that waits to replay, the request a
         missing input holds, and the kept copy of the running run's request, which a restart's
-        cancel or a missing input holds back. The run in progress keeps the mode it started
-        with. No two waiting requests merge and no id changes, so each id a reply named still
-        names its run.
+        cancel or a missing input holds back. A request with a mode of its own that the engine
+        takes later keeps that mode. The run in progress keeps the mode it started with. It
+        merges no two waiting requests itself and changes no id; two that it leaves with the
+        same options can merge when the first replays, unless replies named both (``_joins``),
+        so each id a reply named still names its run.
         """
         self._session_on_error = mode
         self._restart_pending = [_with_on_error(queued, mode) for queued in self._restart_pending]
@@ -1614,21 +1616,28 @@ class Engine:
                 )
         finally:
             self._running_request = None
-            replays = self._reload_pending is not None or bool(self._restart_pending)
+            replays = (
+                self._reload_pending is not None
+                or bool(self._restart_pending)
+                or self._cancelled_request is not None
+            )
             # The run's state and its id are cleared together, with no yield between, so a
             # ``run`` the input loop takes at any later yield starts its run under its own id,
             # which this end neither stamps on its ``idle`` nor clears. The ``idle`` carries the
-            # ended run's id when nothing waits to replay, and none after a replay. ``_emit_idle``
-            # takes a free ``_emit_lock`` without yielding (``fast_acquire``) and queues for a
-            # held one in order, so the ``idle`` goes out before a new run's ``active``. Its sends
-            # yield, and so does the condition's entry, which comes after the ``idle``.
+            # ended run's id when nothing waits to replay, and none when something does.
+            # ``_emit_idle`` takes a free ``_emit_lock`` without yielding (``fast_acquire``) and
+            # queues for a held one in order, so the ``idle`` goes out before a new run's
+            # ``active``. Its sends yield, and so does the condition's entry, which comes after
+            # the ``idle``.
             ended = "" if replays else (self._current_run_id or "")
             self._run_state = _RunState.IDLE
             self._state = EngineState.IDLE
             self._current_run_id = None
 
-            # Only when something waits: a replay that yields with nothing to do would let a run
-            # start before this run's ``idle``, which the check below would then never send
+            # The end replays only what waits: a deferred reload, a queued restart, or the
+            # request of a cancelled run held apart (``_queue_cancelled_request``), which replays
+            # even when a reload removed every stage of the restart that cancelled the run. With
+            # nothing waiting it replays nothing.
             if replays:
                 # Process deferred reload before restart (reload may change stage list)
                 reload_pending = self._reload_pending
@@ -1740,11 +1749,15 @@ class Engine:
         joins (``_joins``), if there is one. It goes right after the last waiting request whose
         id, a reply's or another cancelled run's, carries an earlier second than the id it runs
         under, or first when none does, so among the requests that carry an id while they wait,
-        runs start in the order of their ids. A waiting request with no id gets its id when its
-        run starts, so it can start before a request that waits under an earlier id. A run is
-        cancelled only for a restart, so its request replays even when a reload removed every
-        stage of the restarts that cancelled it. Its own id, which no reply named, needs no end
-        when a reload empties it.
+        runs start in the order of their ids, with one exception: a ``set_on_error`` can give a
+        library caller's request with a mode of its own the same options as the session's
+        requests, and a request whose client waits for an id can then join it at its earlier
+        place under a new id (``_name_queued``), so it starts before a request that waits under
+        an earlier id. A waiting request with no id gets its id when its run starts, so it can
+        start before a request that waits under an earlier id. A run is cancelled only for a
+        restart, so its request replays at the run's end (``_run_execution_task``) even when a
+        reload removed every stage of the restarts that cancelled it. Its own id, which no reply
+        named, needs no end when a reload empties it.
 
         The cancelled run's request is held apart until now so an explicit cancel made after the
         restart was queued can still drop it. It loses here the stages the loaded pipeline no

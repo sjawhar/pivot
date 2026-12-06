@@ -583,11 +583,10 @@ def test_tui_exit_after_the_run_ended_reports_the_run(tmp_path: pathlib.Path) ->
 
 
 def test_tui_that_ends_on_its_own_waits_for_the_run(tmp_path: pathlib.Path) -> None:
-    """A TUI that ends on its own while `slow` runs, as one with no terminal does: the stub app
-    waits on `slow.started` and returns 0 with no quit. The command is still waiting
-    ``_OUTLAST_S`` later, longer than 5 s, as its wait has no time limit; `slow` then ends with
-    "fail", and the command exits with the status of `pivot run slow` without --tui, whose stage
-    failed."""
+    """A TUI that ends on its own while `slow` runs: the stub app waits on `slow.started` and
+    returns 0 with no quit. The command is still waiting ``_OUTLAST_S`` later, longer than 5 s,
+    as its wait has no time limit; `slow` then ends with "fail", and the command exits with the
+    status of `pivot run slow` without --tui, whose stage failed."""
     plain = _helper_completed(tmp_path / "plain", _RUN, "fail")
     stub = tui_stub_runner.Stub(wait_for="slow.started")
 
