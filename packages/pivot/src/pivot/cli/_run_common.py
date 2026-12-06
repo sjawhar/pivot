@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import datetime
 import functools
 import logging
@@ -610,6 +611,62 @@ def convert_results(
 # ---------------------------------------------------------------------------
 
 
+@dataclasses.dataclass
+class _EngineRecord:
+    """What the engine thread records: the value ``engine_fn`` returned, or the exception that
+    ended the engine other than a stop's cancel, raised once the TUI has exited; and whether
+    ``engine_fn``'s task has ended, which ends the stop check."""
+
+    results: list[Any] = dataclasses.field(default_factory=list[Any])
+    errors: list[BaseException] = dataclasses.field(default_factory=list[BaseException])
+    ended: bool = False
+
+
+async def _run_engine_fn(
+    engine_fn: Callable[[threading.Event], Coroutine[Any, Any, Any]],
+    socket_ready: threading.Event,
+    record: _EngineRecord,
+) -> None:
+    """Record what ``engine_fn`` returns or raises, and that it has ended."""
+    try:
+        record.results.append(await engine_fn(socket_ready))
+    except Exception as e:
+        # Kept here, so the task group wraps no exception group around it
+        record.errors.append(e)
+    finally:
+        record.ended = True
+
+
+async def _cancel_on_stop(
+    stop_engine: threading.Event, record: _EngineRecord, scope: anyio.CancelScope
+) -> None:
+    """Cancel ``scope`` once ``stop_engine`` is set, unless ``engine_fn`` has ended first."""
+    # Started after engine_fn's task, and checks it before each sleep: an engine_fn that ends
+    # before this task first runs keeps no sleep waiting.
+    while not record.ended:
+        if stop_engine.is_set():
+            scope.cancel()
+            return
+        await anyio.sleep(_ENGINE_STOP_CHECK_S)
+
+
+async def _run_engine(
+    engine_fn: Callable[[threading.Event], Coroutine[Any, Any, Any]],
+    socket_ready: threading.Event,
+    stop_engine: threading.Event | None,
+    record: _EngineRecord,
+) -> None:
+    """Run ``engine_fn`` until it ends, or, in run mode (``stop_engine`` given), until
+    ``stop_engine`` is set, which cancels it."""
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_run_engine_fn, engine_fn, socket_ready, record)
+        if stop_engine is not None:
+            tg.start_soon(_cancel_on_stop, stop_engine, record, tg.cancel_scope)
+    if not (record.results or record.errors or tg.cancel_scope.cancelled_caught):
+        # A cancel that no stop asked for ended engine_fn, which left no result
+        raise RuntimeError("The engine was cancelled before its run ended")
+
+
 def run_tui_with_engine(
     app: Any,
     engine_fn: Callable[[threading.Event], Coroutine[Any, Any, Any]],
@@ -659,59 +716,25 @@ def run_tui_with_engine(
     poller_stop = threading.Event()
     # Set only in run mode, to stop the engine: the engine thread then cancels engine_fn.
     stop_engine = threading.Event()
-    # What the engine thread recorded: the value engine_fn returned, or the exception that ended
-    # the engine other than a stop's cancel, raised once the TUI has exited.
-    engine_results = list[Any]()
-    engine_errors = list[BaseException]()
-
-    async def run_engine() -> None:
-        """Run ``engine_fn`` until it ends, or, in run mode, until ``stop_engine`` is set, which
-        cancels it."""
-        ended = False
-
-        async def run_engine_fn() -> None:
-            nonlocal ended
-            try:
-                engine_results.append(await engine_fn(socket_ready))
-            except Exception as e:
-                # Kept here, so the task group wraps no exception group around it
-                engine_errors.append(e)
-            finally:
-                ended = True
-
-        async def cancel_on_stop() -> None:
-            # Started after engine_fn's task, and checks it before each sleep: an engine_fn that
-            # ends before this task first runs keeps no sleep waiting.
-            while not ended:
-                if stop_engine.is_set():
-                    tg.cancel_scope.cancel()
-                    return
-                await anyio.sleep(_ENGINE_STOP_CHECK_S)
-
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(run_engine_fn)
-            if result_future is not None:
-                # Only run mode sets stop_engine: watch mode keeps no check waking up
-                tg.start_soon(cancel_on_stop)
-        if not (engine_results or engine_errors or tg.cancel_scope.cancelled_caught):
-            # A cancel that no stop asked for ended engine_fn, which left no result
-            raise RuntimeError("The engine was cancelled before its run ended")
+    engine_record = _EngineRecord()
 
     def engine_thread_target() -> None:
         """Run the async Engine in a background thread with its own event loop."""
+        # Only run mode sets stop_engine: watch mode keeps no check waking up
+        run_mode_stop = None if result_future is None else stop_engine
         try:
-            anyio.run(run_engine)
+            anyio.run(_run_engine, engine_fn, socket_ready, run_mode_stop, engine_record)
         except BaseException as e:
-            engine_errors.append(e)
+            engine_record.errors.append(e)
         finally:
             if result_future is not None and not result_future.done():
-                if engine_errors:
-                    result_future.set_exception(engine_errors[0])
-                elif engine_results:
-                    result_future.set_result(engine_results[0])
+                if engine_record.errors:
+                    result_future.set_exception(engine_record.errors[0])
+                elif engine_record.results:
+                    result_future.set_result(engine_record.results[0])
             socket_ready.set()  # Unblock main thread even on failure
             poller_stop.set()
-            error = engine_errors[0] if engine_errors else None
+            error = engine_record.errors[0] if engine_record.errors else None
             error_text = None if error is None else f"{type(error).__name__}: {error}"
             # Signal TUI to exit when engine completes (success or failure)
             with contextlib.suppress(Exception):
@@ -835,13 +858,13 @@ def run_tui_with_engine(
             click.echo(exit_message, err=True)
         # A quit ends as Ctrl+C does, after a confirmed prompt whether or not the run ended first,
         # else when the quit's cancel stopped the run; the engine's error, raised below, wins
-        stopped_by_quit = exit_message is not None or (quit_requested and not engine_results)
-        if stopped_by_quit and not engine_errors:
+        stopped_by_quit = exit_message is not None or (quit_requested and not engine_record.results)
+        if stopped_by_quit and not engine_record.errors:
             raise KeyboardInterrupt
 
     # A crashed engine fails the command with its own error, not the TUI's return code.
-    if engine_errors:
-        raise engine_errors[0]
+    if engine_record.errors:
+        raise engine_record.errors[0]
 
     # Textual sets a non-zero return code when the app exits on an unhandled exception;
     # surface it so callers (scripts, agents) can tell the TUI died.
