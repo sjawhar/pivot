@@ -264,6 +264,20 @@ def joblib_parallel() -> str:
     return f"{squares} {where}"
 
 
+# R3 through joblib's multiprocessing backend, which the stage asks for by name: a `Pool` subclass
+# on the worker's default context whose queues pickle each task with joblib's own pickler, not
+# `ForkingPickler`
+@stage
+def joblib_multiprocessing() -> str:
+    results = joblib.Parallel(n_jobs=2, backend="multiprocessing", timeout=60)(
+        joblib.delayed(square_and_pid)(x) for x in range(4)
+    )
+    squares = sum(square for square, _ in results)
+    stage_pid = os.getpid()
+    where = "other-process" if all(pid != stage_pid for _, pid in results) else "same-process"
+    return f"{squares} {where}"
+
+
 # Row 10
 @stage
 def loky_executor() -> str:
@@ -513,6 +527,7 @@ with Pipeline("pools") as pipeline:
     spawn_threshold_helpers_first()
     default_nested_target_queue()
     spawn_limit()
+    joblib_multiprocessing()
 """
 
 # The project's own module helpers.py beside pipeline.py (rows 15, 22 and 26), not this test
@@ -586,6 +601,7 @@ def predict(x: int) -> int:
             id="row27-default_nested_target_queue",
         ),
         pytest.param("spawn_limit", "T,F,F False | T,T,F True", id="row30-spawn_limit"),
+        pytest.param("joblib_multiprocessing", "14 other-process", id="r3-joblib_multiprocessing"),
     ],
 )
 def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
@@ -606,8 +622,9 @@ def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
     instances that pool returned and on one it built before the first. A process the stage starts
     gets the module passed to it, and a text file open for reading at the line the stage had read
     to; a text file whose mode holds `+` is refused with an error that names it and says to pass
-    its path, and stays as it was. joblib's tasks run in the stage's own process; a stage that
-    starts no pool runs as before."""
+    its path, and stays as it was. joblib's tasks run in the stage's own process, but on joblib's
+    multiprocessing backend, which the stage asks for by name, they run in its pool's children; a
+    stage that starts no pool runs as before."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_PIPELINE)
     (root / "helpers.py").write_text(_HELPERS)
