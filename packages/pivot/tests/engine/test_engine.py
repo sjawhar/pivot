@@ -1577,7 +1577,7 @@ async def test_engine_good_reload_keeps_a_stopped_request_with_other_options(
         await engine._reload_registry()
 
         assert engine.pipeline_error is None, "the good reload should clear the stop"
-        assert engine._restart_pending == ([stopped] if queued else [])
+        assert engine._restart_pending == ([engine_mod._WaitingRequest(stopped)] if queued else [])
 
 
 @pytest.mark.anyio
@@ -1611,7 +1611,7 @@ async def test_engine_good_reload_in_a_targeted_session_keeps_a_stopped_request(
         await engine._reload_registry()
 
         assert engine.pipeline_error is None, "the good reload should clear the stop"
-        assert engine._restart_pending == [stopped]
+        assert engine._restart_pending == [engine_mod._WaitingRequest(stopped)]
 
 
 class _StopReloadError(Exception):
@@ -1628,8 +1628,10 @@ async def test_reload_prunes_the_queue_before_its_first_await() -> None:
     new.snapshot.return_value = {}
     async with Engine(pipeline=_helper_pipeline_of("stage_a", "stage_gone")) as engine:
         engine._load_pipeline = lambda _root: (new, [], set())  # pyright: ignore[reportAttributeAccessIssue] - test mock
-        engine._restart_pending = [_helper_run_request(["stage_gone"], no_commit=True)]
-        seen = list[list[RunRequested]]()
+        engine._restart_pending = [
+            engine_mod._WaitingRequest(_helper_run_request(["stage_gone"], no_commit=True))
+        ]
+        seen = list[list[engine_mod._WaitingRequest]]()
 
         async def emit_reload(_old: object) -> None:
             seen.append(list(engine._restart_pending))

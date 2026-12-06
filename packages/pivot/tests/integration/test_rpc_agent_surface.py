@@ -2180,7 +2180,7 @@ async def test_run_while_a_replay_waits_returns_its_id(monkeypatch: pytest.Monke
     async with send, answers:
         async with _helper_queue_engine(monkeypatch) as queue:
             waiting = _helper_waiting(queue.eng, ["p/a"])
-            monkeypatch.setattr(queue.eng, "_restart_pending", [waiting])
+            monkeypatch.setattr(queue.eng, "_restart_pending", [engine._WaitingRequest(waiting)])
             queue.release.set()
             await queue.eng._handle_run_requested(_helper_rpc_request(queue.eng, ["p/b"], send))
         received = _helper_answers(answers)
@@ -2281,7 +2281,8 @@ async def _helper_path_merge_into_a_waiting_request(
 ) -> None:
     """An idle engine with a request waiting to replay under its id: the request merges into
     it."""
-    monkeypatch.setattr(queue.eng, "_restart_pending", [_helper_waiting(queue.eng, ["p/c"])])
+    waiting = engine._WaitingRequest(_helper_waiting(queue.eng, ["p/c"]))
+    monkeypatch.setattr(queue.eng, "_restart_pending", [waiting])
     queue.release.set()
     await queue.eng._handle_run_requested(request)
 
@@ -2318,7 +2319,8 @@ async def _helper_path_reload_emptied(
 ) -> None:
     """A request waits under its id for a stage a reload removed since: the request's run
     start drops it."""
-    monkeypatch.setattr(queue.eng, "_restart_pending", [_helper_waiting(queue.eng, ["p/gone"])])
+    waiting = engine._WaitingRequest(_helper_waiting(queue.eng, ["p/gone"]))
+    monkeypatch.setattr(queue.eng, "_restart_pending", [waiting])
     queue.pipeline.stages.remove("p/gone")
     queue.release.set()
     await queue.eng._handle_run_requested(request)
@@ -2440,13 +2442,13 @@ async def test_only_a_request_with_a_reply_gets_an_id_in_the_queue(
             await eng._handle_run_requested(
                 eng.session_request(["p/b"], force=False, reason="watch:affected")
             )
-            after_watch = list(eng._restart_pending)
+            after_watch = [waiting.request for waiting in eng._restart_pending]
             library = eng.session_request(["p/c"], force=False, reason="library")
             library["no_commit"] = True
             await eng._handle_run_requested(library)
-            after_library = list(eng._restart_pending)
+            after_library = [waiting.request for waiting in eng._restart_pending]
             await eng._handle_run_requested(_helper_rpc_request(eng, ["p/d"], send))
-            after_reply = list(eng._restart_pending)
+            after_reply = [waiting.request for waiting in eng._restart_pending]
             queue.release.set()
         named = _helper_named_id(answers)
 
@@ -2655,7 +2657,7 @@ async def test_emptied_request_ends_after_the_run_in_progress(
         await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
         await anyio.wait_all_tasks_blocked()
         emptied = _helper_waiting(eng, ["p/gone"])
-        monkeypatch.setattr(eng, "_restart_pending", [emptied])
+        monkeypatch.setattr(eng, "_restart_pending", [engine._WaitingRequest(emptied)])
         queue.pipeline.stages.remove("p/gone")
         # The drop the reload makes once its import ends (`Engine._reload_and_rerun`)
         await eng._drop_removed_stages_from_queue()
@@ -4386,7 +4388,7 @@ async def test_run_start_that_drops_an_emptied_queued_request_ends_its_id(
         stale = _helper_waiting(served.eng, ["demo/gone"])
         stale_id = stale["run_id"]
         assert stale_id is not None, "the waiting request carries no id"
-        monkeypatch.setattr(served.eng, "_restart_pending", [stale])
+        monkeypatch.setattr(served.eng, "_restart_pending", [engine._WaitingRequest(stale)])
         reply = await _helper_call(client, "run", {"stages": ["demo/other"], "return_run_id": True})
         run_id = _helper_named_run(reply)
         run_start = await events.wait_for(
