@@ -116,10 +116,10 @@ def _helper_unknown_state_dir_warning(root: pathlib.Path) -> str:
 
 
 @pytest.mark.parametrize("args", _MERGED_READERS)
-def test_row_1_a_refused_project_value_fails_naming_the_project_file(
+def test_a_refused_project_value_fails_naming_the_project_file(
     tmp_path: pathlib.Path, args: tuple[str, ...]
 ) -> None:
-    """Row 1: a value the project file sets and the model refuses fails the command in one line
+    """A value the project file sets and the model refuses fails the command in one line
     naming its key, the project file, the value and the model's rule."""
     root, home = _helper_project(tmp_path, _REFUSED_WORKERS)
 
@@ -129,10 +129,10 @@ def test_row_1_a_refused_project_value_fails_naming_the_project_file(
 
 
 @pytest.mark.parametrize("args", _MERGED_READERS)
-def test_row_2_a_refused_global_value_fails_naming_the_global_file(
+def test_a_refused_global_value_fails_naming_the_global_file(
     tmp_path: pathlib.Path, args: tuple[str, ...]
 ) -> None:
-    """Row 2: a refused value only the global file sets is named in the global file."""
+    """A refused value only the global file sets is named in the global file."""
     root, home = _helper_project(tmp_path, b"core:\n  run_history_retention: 5\n", _REFUSED_WORKERS)
 
     proc = helpers.run_pivot(root, home, *args)
@@ -140,10 +140,10 @@ def test_row_2_a_refused_global_value_fails_naming_the_global_file(
     _helper_fails_with(proc, "Error: " + _WORKERS_CLAUSE.format(file=_helper_global_file(home)))
 
 
-def test_row_3_a_refused_value_both_files_set_is_named_in_the_project_file(
+def test_a_refused_value_both_files_set_is_named_in_the_project_file(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Row 3: when both files set the refused key, the project file's value is the one in effect,
+    """When both files set the refused key, the project file's value is the one in effect,
     so the line names the project file and never the global one."""
     root, home = _helper_project(tmp_path, _REFUSED_WORKERS, _REFUSED_WORKERS)
 
@@ -153,32 +153,49 @@ def test_row_3_a_refused_value_both_files_set_is_named_in_the_project_file(
     assert str(_helper_global_file(home)) not in proc.stderr, proc.stderr
 
 
+def test_a_refused_global_mapping_key_is_named_in_the_global_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A global integer mapping key is named in the global file, not its project's mapping."""
+    root, home = _helper_project(
+        tmp_path, b"remotes:\n  origin: s3://b/p\n", b"remotes:\n  1: s3://b/p\n"
+    )
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config remotes in {_helper_global_file(home)}: 1; "
+        + "expected Input should be a valid string",
+    )
+
+
 @pytest.mark.parametrize(
     ("project_config", "clause"),
     [
         pytest.param(
             b"remotes:\n  origin: 5\n",
             "Invalid config remotes.origin in {file}: 5; expected Input should be a valid string",
-            id="row-4a-remote-url-not-a-string",
+            id="remote-url-not-a-string",
         ),
         pytest.param(
             b"cache:\n  checkout_mode: [bogus]\n",
             "Invalid config cache.checkout_mode in {file}: 'bogus'; "
             + "expected Input should be 'hardlink', 'symlink' or 'copy'",
-            id="row-4b-list-item-named-by-its-list",
+            id="list-item-named-by-its-list",
         ),
         pytest.param(
             b"core: 5\n",
             "Invalid config core in {file}: 5; "
             + "expected Input should be a valid dictionary or instance of CoreConfig",
-            id="row-4c-section-not-a-mapping",
+            id="section-not-a-mapping",
         ),
     ],
 )
-def test_row_4_a_refused_value_is_named_by_its_key_value_and_rule(
+def test_a_refused_value_is_named_by_its_key_value_and_rule(
     tmp_path: pathlib.Path, project_config: bytes, clause: str
 ) -> None:
-    """Row 4: the key is the value's path up to its first list index (a list item is named by its
+    """The key is the value's path up to its first list index (a list item is named by its
     list's key), the value is the one refused, and the rule is the model's."""
     root, home = _helper_project(tmp_path, project_config)
 
@@ -190,10 +207,10 @@ def test_row_4_a_refused_value_is_named_by_its_key_value_and_rule(
 @pytest.mark.parametrize(
     "args", [pytest.param(("status",), id="status"), pytest.param(("doctor",), id="doctor")]
 )
-def test_row_5_a_refused_remote_url_is_named_without_its_credentials(
+def test_a_refused_remote_url_is_named_without_its_credentials(
     tmp_path: pathlib.Path, args: tuple[str, ...]
 ) -> None:
-    """Row 5: a refused remote URL is named with its credentials hidden, and the hidden password
+    """A refused remote URL is named with its credentials hidden, and the hidden password
     appears in no output."""
     root, home = _helper_project(tmp_path, _CREDENTIALED_REMOTE)
 
@@ -205,12 +222,10 @@ def test_row_5_a_refused_remote_url_is_named_without_its_credentials(
     assert "secret" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
 
 
-def test_row_5_the_merged_config_read_raises_the_error_without_credentials(
+def test_the_merged_config_read_raises_the_error_without_credentials(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Row 5, in process: the merged config read raises `ConfigValidationError` whose text is
-    already the line without `Error: `, so a library caller never sees the credentials either and
-    the CLI's own redaction is not what hides them."""
+    """The merged config error hides credentials in its text and suppresses pydantic's context."""
     root, home = _helper_project(tmp_path, _CREDENTIALED_REMOTE)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(project, "_project_root_cache", root)
@@ -219,12 +234,14 @@ def test_row_5_the_merged_config_read_raises_the_error_without_credentials(
         config.get_merged_config()
 
     assert str(raised.value) == _CREDENTIALED_CLAUSE.format(file=_helper_project_file(root))
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__
 
 
-def test_row_6_each_refused_value_has_its_own_clause_in_the_model_s_order(
+def test_each_refused_value_has_its_own_clause_in_the_model_s_order(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Row 6: two refused values give two clauses, in the model's field order, joined by `. `."""
+    """Two refused values give two clauses, in the model's field order, joined by `. `."""
     root, home = _helper_project(tmp_path, b"core:\n  max_workers: x\n  run_history_retention: 0\n")
     project_file = _helper_project_file(root)
 
@@ -236,6 +253,26 @@ def test_row_6_each_refused_value_has_its_own_clause_in_the_model_s_order(
         + _WORKERS_CLAUSE.format(file=project_file)
         + f". Invalid config core.run_history_retention in {project_file}: 0; "
         + "expected Input should be greater than 0",
+    )
+
+
+def test_each_refused_remote_has_its_own_clause_in_mapping_order(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Each refused remote has a clause naming its URL and file, in the mapping's order."""
+    root, home = _helper_project(tmp_path, b"remotes:\n  a: ftp://h/x\n  b: ftp://h/y\n")
+    project_file = _helper_project_file(root)
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config remotes.a in {project_file}: 'ftp://h/x'; "
+        + "Remote 'a': Invalid remote URL: ftp://h/x. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix. "
+        + f"Invalid config remotes.b in {project_file}: 'ftp://h/y'; "
+        + "Remote 'b': Invalid remote URL: ftp://h/y. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
     )
 
 
@@ -258,10 +295,10 @@ def test_a_refused_value_whose_key_holds_a_newline_stays_on_one_line(
     )
 
 
-def test_row_7_a_value_the_model_takes_leaves_each_command_as_it_was(
+def test_a_value_the_model_takes_leaves_each_command_as_it_was(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Row 7 (control): with a value the model takes, `config list` shows it, `status` and
+    """Control: with a value the model takes, `config list` shows it, `status` and
     `remote list` run, `push` refuses for want of a remote, and `doctor` passes."""
     root, home = _helper_project(tmp_path, b"core:\n  max_workers: 2\n")
 
@@ -281,8 +318,8 @@ def test_row_7_a_value_the_model_takes_leaves_each_command_as_it_was(
     assert "All checks passed." in doctor, doctor
 
 
-def test_row_7_repro_runs_with_a_value_the_model_takes(tmp_path: pathlib.Path) -> None:
-    """Row 7 (control): `repro` runs the stage and exits 0. It starts and stops worker processes."""
+def test_repro_runs_with_a_value_the_model_takes(tmp_path: pathlib.Path) -> None:
+    """Control: `repro` runs the stage and exits 0. It starts and stops worker processes."""
     root, home = _helper_project(tmp_path, b"core:\n  max_workers: 2\n")
 
     helpers.ok(helpers.run_pivot(root, home, "repro"))
@@ -290,8 +327,8 @@ def test_row_7_repro_runs_with_a_value_the_model_takes(tmp_path: pathlib.Path) -
     assert (root / ".pivot" / "stages" / "test" / "process.lock").is_file(), "test/process ran"
 
 
-def test_row_8_doctor_names_a_refused_value_in_the_shared_words(tmp_path: pathlib.Path) -> None:
-    """Row 8: `doctor` fails with the same line as every other command, naming the file."""
+def test_doctor_names_a_refused_value_in_the_shared_words(tmp_path: pathlib.Path) -> None:
+    """`doctor` fails with the same line as every other command, naming the file."""
     root, home = _helper_project(tmp_path, _REFUSED_WORKERS)
 
     proc = helpers.run_pivot(root, home, "doctor")
@@ -299,9 +336,9 @@ def test_row_8_doctor_names_a_refused_value_in_the_shared_words(tmp_path: pathli
     _helper_fails_with(proc, "Error: " + _WORKERS_CLAUSE.format(file=_helper_project_file(root)))
 
 
-def test_row_9_a_run_stops_at_a_refused_value_before_any_stage(tmp_path: pathlib.Path) -> None:
-    """Row 9: `pivot repro` fails with the row-1 line and runs no stage: `test/process` has no
-    lock and wrote no output."""
+def test_a_run_stops_at_a_refused_value_before_any_stage(tmp_path: pathlib.Path) -> None:
+    """`pivot repro` fails with the refused max_workers line and runs no stage: `test/process`
+    has no lock and wrote no output."""
     root, home = _helper_project(tmp_path, _REFUSED_WORKERS)
 
     proc = helpers.run_pivot(root, home, "repro")
@@ -312,10 +349,10 @@ def test_row_9_a_run_stops_at_a_refused_value_before_any_stage(tmp_path: pathlib
     assert written == [root / "data" / "raw" / "input.txt"], written
 
 
-def test_row_10_config_get_set_and_unset_still_edit_a_refused_value(
+def test_config_get_set_and_unset_still_edit_a_refused_value(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Row 10 (control): the commands that read or write one value of one file show, replace and
+    """Control: the commands that read or write one value of one file show, replace and
     remove a value the model refuses."""
     root, home = _helper_project(tmp_path, _REFUSED_WORKERS)
     project_file = _helper_project_file(root)
@@ -349,10 +386,10 @@ def test_row_10_config_get_set_and_unset_still_edit_a_refused_value(
         pytest.param(("config", "get", "core.state_dir"), id="config-get-state-dir"),
     ],
 )
-def test_row_11_a_project_file_that_is_not_utf8_is_named_and_left_as_it_was(
+def test_a_project_file_that_is_not_utf8_is_named_and_left_as_it_was(
     tmp_path: pathlib.Path, args: tuple[str, ...]
 ) -> None:
-    """Row 11: a project file holding a byte that is not UTF-8 fails each command that reads it in
+    """A project file holding a byte that is not UTF-8 fails each command that reads it in
     one line naming the file, and no command rewrites it."""
     root, home = _helper_project(tmp_path, _NOT_UTF8)
     project_file = _helper_project_file(root)
@@ -368,10 +405,10 @@ def test_row_11_a_project_file_that_is_not_utf8_is_named_and_left_as_it_was(
     "args",
     [pytest.param(("config", "list"), id="config-list"), pytest.param(("status",), id="status")],
 )
-def test_row_12_a_global_file_that_is_not_utf8_is_named(
+def test_a_global_file_that_is_not_utf8_is_named(
     tmp_path: pathlib.Path, args: tuple[str, ...]
 ) -> None:
-    """Row 12: a global file holding a byte that is not UTF-8 is named in the one line."""
+    """A global file holding a byte that is not UTF-8 is named in the one line."""
     root, home = _helper_project(tmp_path, b"core:\n  run_history_retention: 5\n", _NOT_UTF8)
 
     proc = helpers.run_pivot(root, home, *args)
@@ -379,10 +416,10 @@ def test_row_12_a_global_file_that_is_not_utf8_is_named(
     _helper_fails_with(proc, f"Error: {_helper_global_file(home)} is not valid UTF-8")
 
 
-def test_row_13_a_global_state_dir_set_refuses_a_project_file_that_is_not_utf8(
+def test_a_global_state_dir_set_refuses_a_project_file_that_is_not_utf8(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Row 13: `config set --global core.state_dir` reads the project file to tell whether it
+    """`config set --global core.state_dir` reads the project file to tell whether it
     shadows the global value; a project file that is not UTF-8 fails it in one line naming that
     file, and the global file is not created."""
     root, home = _helper_project(tmp_path, _NOT_UTF8)
@@ -396,10 +433,10 @@ def test_row_13_a_global_state_dir_set_refuses_a_project_file_that_is_not_utf8(
 @pytest.mark.parametrize(
     "args", [pytest.param(("list",), id="list"), pytest.param(("dag",), id="dag")]
 )
-def test_row_14_list_and_dag_warn_once_about_a_project_file_that_is_not_utf8(
+def test_list_and_dag_warn_once_about_a_project_file_that_is_not_utf8(
     tmp_path: pathlib.Path, args: tuple[str, ...]
 ) -> None:
-    """Row 14 (control): `list` and `dag` need no state directory; they exit 0 and print the state
+    """Control: `list` and `dag` need no state directory; they exit 0 and print the state
     directory's warning once, in its own words, with the codec's message for the file's bytes."""
     root, home = _helper_project(tmp_path, _NOT_UTF8)
 
@@ -410,10 +447,10 @@ def test_row_14_list_and_dag_warn_once_about_a_project_file_that_is_not_utf8(
     assert proc.stderr.splitlines().count(warning) == 1, proc.stderr
 
 
-def test_row_14_status_warns_then_fails_naming_a_project_file_that_is_not_utf8(
+def test_status_warns_then_fails_naming_a_project_file_that_is_not_utf8(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Row 14: `status` prints the state directory's warning, then fails in the one line naming
+    """`status` prints the state directory's warning, then fails in the one line naming
     the project file."""
     root, home = _helper_project(tmp_path, _NOT_UTF8)
     error = f"Error: {_helper_project_file(root)} is not valid UTF-8"

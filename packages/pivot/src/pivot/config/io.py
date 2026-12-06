@@ -6,7 +6,7 @@ import os
 import pathlib
 import secrets
 import stat
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import pydantic
@@ -64,11 +64,6 @@ def _read_config_file(path: pathlib.Path, *, as_dict: bool) -> Any:
         return config_files.load_yaml(path, as_dict=as_dict)
     except UnicodeDecodeError as e:
         raise config_files.not_utf8_error(path) from e
-
-
-def _load_config_raw(path: pathlib.Path) -> dict[str, Any]:
-    """Load YAML config as plain dict."""
-    return _read_config_file(path, as_dict=True)
 
 
 def _load_config_preserving_structure(path: pathlib.Path) -> dict[str, Any] | None:
@@ -162,7 +157,7 @@ def edit_config(
 
 def load_config_file(path: pathlib.Path) -> dict[str, Any]:
     """Load YAML config, returns empty dict if missing."""
-    return _load_config_raw(path)
+    return _read_config_file(path, as_dict=True)
 
 
 def set_nested(data: dict[str, Any], keys: list[str], value: Any) -> None:
@@ -229,17 +224,33 @@ def _default_cache_dir() -> str:
         return str(cache_dir)
 
 
-def _find_invalid_remote(
+def _invalid_remotes(
     remotes: dict[object, object],
-) -> tuple[object, object, str]:
-    """Return the first remote entry that fails the configuration validator."""
+) -> list[tuple[object, object, str]]:
+    """Return each remote entry that fails the configuration validator, in mapping order."""
+    invalid = list[tuple[object, object, str]]()
     for name, remote in remotes.items():
         try:
             models.PivotConfig.model_validate({"remotes": {name: remote}})
         except pydantic.ValidationError as error:
             detail = error.errors()[0]
-            return name, remote, detail["msg"].removeprefix("Value error, ")
-    raise AssertionError("invalid remotes mapping contains no invalid entry")
+            invalid.append((name, remote, detail["msg"].removeprefix("Value error, ")))
+    if not invalid:
+        raise AssertionError("invalid remotes mapping contains no invalid entry")
+    return invalid
+
+
+def _holds_location(data: object, location: tuple[str | int, ...]) -> bool:
+    """Whether the mapping holds the location, including a refused key or an item's container."""
+    current = data
+    for part in location:
+        if part == "[key]" or not isinstance(current, Mapping):
+            return True
+        mapping = cast("Mapping[object, object]", current)
+        if part not in mapping:
+            return False
+        current = mapping[part]
+    return True
 
 
 def _format_config_validation_error(
@@ -249,35 +260,41 @@ def _format_config_validation_error(
     global_path: pathlib.Path,
 ) -> str:
     """The words of a merged config the model refuses: one clause per error, in the model's
-    order, joined by ``". "``.
+    order, joined by ``". "``; each refused remote gets its own clause in mapping order.
 
     Each clause is ``Invalid config <key> in <file>: <value!r>; expected <rule>``. The key is the
     error's location up to its first part that is not a string, so a list item is named by its
     list's key. The project file is named when ``project_data`` (the project file's data as its
-    read returned it) holds the key, else the global file. The remotes validator's refusal of a
-    whole mapping is narrowed to the first remote the model refuses on its own, ``remotes.<name>``
-    with its URL, and the validator's message follows the value with no ``expected``. Control
-    characters in a key or a rule are escaped, so the words stay on one line, and the credentials
-    of every URL in them are hidden, for a library caller too.
+    read returned it) holds the full location, else the global file. The remotes validator's
+    refusal of a whole mapping is narrowed to each remote the model refuses on its own,
+    ``remotes.<name>`` with its URL, and the validator's message follows the value with no
+    ``expected``. Control characters in a key or a rule are escaped, so the words stay on one
+    line, and the credentials of every URL in them are hidden, for a library caller too.
     """
     clauses = list[str]()
     for detail in error.errors():
-        key_parts = list[str]()
-        for part in detail["loc"]:
-            if not isinstance(part, str):
-                break
-            key_parts.append(part)
+        location = detail["loc"]
         value = detail["input"]
-        if detail["loc"] == ("remotes",) and isinstance(value, dict) and value:
-            name, value, rule = _find_invalid_remote(cast("dict[object, object]", value))
-            key_parts = ["remotes", str(name)]
+        entries: list[tuple[tuple[str | int, ...], object, str]]
+        if location == ("remotes",) and isinstance(value, dict) and value:
+            entries = [
+                (("remotes", str(name)), remote, rule)
+                for name, remote, rule in _invalid_remotes(cast("dict[object, object]", value))
+            ]
         else:
             message = detail["msg"].removeprefix("Value error, ")
-            rule = f"expected {message}"
-        in_project = config_files.get_nested(project_data, key_parts) is not config_files.NOT_FOUND
-        path = project_path if in_project else global_path
-        key = display.escape_control(".".join(key_parts))
-        clauses.append(f"Invalid config {key} in {path}: {value!r}; {display.escape_control(rule)}")
+            entries = [(location, value, f"expected {message}")]
+        for location, value, rule in entries:
+            key_parts = list[str]()
+            for part in location:
+                if not isinstance(part, str):
+                    break
+                key_parts.append(part)
+            path = project_path if _holds_location(project_data, location) else global_path
+            key = display.escape_control(".".join(key_parts))
+            clauses.append(
+                f"Invalid config {key} in {path}: {value!r}; {display.escape_control(rule)}"
+            )
     return display.redact_url_credentials(". ".join(clauses))
 
 
@@ -296,7 +313,7 @@ def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
     except pydantic.ValidationError as e:
         raise exceptions.ConfigValidationError(
             _format_config_validation_error(e, project_path, project_data, global_path)
-        ) from e
+        ) from None
 
 
 def get_merged_config() -> models.PivotConfig:

@@ -1097,11 +1097,12 @@ and `checkout`; `config set` and `config unset` refuse it the same way and leave
 read of `core.state_dir` alone takes such a file as one that holds no key, so a command that reads
 nothing else from it, such as `list` or `dag`, still runs. A value that the config model refuses
 fails each command that reads the merged configuration, in one line with one clause for each
-refused value: the clause names the dotted key, the file that sets it (the project file when it
-holds the key, else the global file), the value with the credentials of a URL hidden, and the
-rule. A config file that holds a byte that is not UTF-8 fails each command that reads it, in one
-line naming the file; a command that reads it only to find the state directory, such as `list` or
-`dag`, warns and runs.
+refused value, including each refused remote: the clause names the dotted key, the file that sets
+it (the project file when it holds the key, else the global file), the value with the credentials
+of a URL hidden, and the rule. A config file that holds a byte that is not UTF-8 fails each command
+that reads its settings, in one line naming the file; a command that needs only the state
+directory, such as `list` or `dag`, still runs, and warns when the project file is the one that is
+not UTF-8.
 
 `--local` and `--global` show the values stored in that one file, as written, and exit 0 for any
 stored `core.state_dir`: `core.state_dir: 5` shows as `core.state_dir = 5 (local)`. Inside a
