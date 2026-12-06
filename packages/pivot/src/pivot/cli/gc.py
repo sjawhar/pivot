@@ -61,11 +61,18 @@ def _summary_lines(
 ) -> list[str]:
     """The two lines every collection prints before saying what it removed.
 
-    ``.pvt`` files name objects exactly as a lock does and are counted with the locks.
+    ``.pvt`` files name objects exactly as a lock does and are counted with the locks. The count
+    of objects kept because a symlink may hide records (``Roots.outward_dirs``) is printed only
+    when it is not zero.
     """
     kept = result["kept"]
     by = kept["by"]
     counts = roots["counts"]
+    outward = (
+        f", {by['outward']:,} kept because a symlink this run could not follow may hide records"
+        if by["outward"]
+        else ""
+    )
     return [
         f"Scanned {result['scanned']['objects']:,} objects "
         + f"({gc.format_bytes(result['scanned']['bytes'])}) in {object_root}.",
@@ -73,8 +80,8 @@ def _summary_lines(
         + f"{by['locks'] + by['run_cache']:,} named by {counts['locks']:,} locks and "
         + f"{counts['rows']:,} run-cache entries in {len(scopes)} projects,\n"
         + f"  {by['links']:,} by {counts['links']:,} workspace links, "
-        + f"{by['grace']:,} published in the last {_format_grace(grace_hours)}h, "
-        + f"{by['hardlinked']:,} still hardlinked elsewhere.",
+        + f"{by['grace']:,} by the {_format_grace(grace_hours)}h grace, "
+        + f"{by['hardlinked']:,} still hardlinked elsewhere{outward}.",
     ]
 
 
@@ -137,7 +144,10 @@ def _confirm(plan: Plan, object_root: pathlib.Path, *, assume_yes: bool) -> None
     type=click.FloatRange(min=0),
     default=gc.DEFAULT_GRACE_HOURS,
     show_default=True,
-    help="Keep every object published in the last N hours, named or not.",
+    help=(
+        "Keep every object published, or whose hard links changed, in the last N hours, named "
+        "or not."
+    ),
 )
 @click.option(
     "--remove-linked",
@@ -167,10 +177,10 @@ def gc_cmd(
 
     Pivot keeps every object named by a stage lock, a `.pvt` file, a run-cache row or a
     workspace link, in this project and in every project the cache records;
-    every object published in the last --grace-hours; and every object a directory entry
-    outside the cache, or a file of a tree this run keeps, still hardlinks. It removes the
-    rest, and first prunes this project's run history to core.run_history_retention, as every
-    pipeline run does.
+    every object published, or whose hard links changed, in the last --grace-hours; and every
+    object a directory entry outside the cache, or a file of a tree this run keeps, still
+    hardlinks. It removes the rest, and first prunes this project's run history to
+    core.run_history_retention, as every pipeline run does.
 
     A cache outside the project root may hold another project's outputs, whose records this
     project cannot read. Pivot records each project that uses a cache under <cache>/projects/
@@ -204,7 +214,7 @@ def gc_cmd(
             kept=gc.Kept(
                 objects=0,
                 bytes=0,
-                by=gc.KeptBy(locks=0, run_cache=0, links=0, grace=0, hardlinked=0),
+                by=gc.KeptBy(outward=0, locks=0, run_cache=0, links=0, grace=0, hardlinked=0),
             ),
             removed=gc.ObjectCount(objects=0, bytes=0),
             projects=[str(scope["root"]) for scope in scopes],
@@ -226,9 +236,10 @@ def gc_cmd(
     with gc.collection_lock(snapshot):
         # The plan and the prompt stay OUTSIDE the naming lock, so a dry run and a prompted
         # user do not block writers. The confirmed non-dry path takes the naming lock
-        # exclusively to re-read the register, prune, collect roots and delete — while it
-        # holds the lock, no writer can name a cache object, so the plan it builds is correct
-        # by construction and needs no re-read in execute_plan.
+        # exclusively to re-read the register, prune, collect roots and delete. The plan built
+        # before the lock only names candidates: execute_plan removes an entry only while its
+        # stat shows the change time and link count the plan read and no record collected under
+        # the lock names it.
         try:
             roots = gc.collect_roots(
                 scopes,

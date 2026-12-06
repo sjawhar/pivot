@@ -568,7 +568,7 @@ def test_gc_keeps_an_object_published_inside_the_grace(
 
     assert result.exit_code == 0, result.output
     assert gc_project.keys(workspace) == {fresh}, result.output
-    assert "1 published in the last 24.0h" in result.output, result.output
+    assert "1 by the 24.0h grace" in result.output, result.output
 
 
 def test_gc_keeps_an_object_published_from_an_old_source_file(
@@ -588,7 +588,7 @@ def test_gc_keeps_an_object_published_from_an_old_source_file(
 
     assert result.exit_code == 0, result.output
     assert gc_project.keys(workspace) == {key}, result.output
-    assert "1 published in the last 24.0h" in result.output, result.output
+    assert "1 by the 24.0h grace" in result.output, result.output
 
 
 def test_gc_keeps_an_object_hardlinked_outside_the_cache(
@@ -738,7 +738,8 @@ def test_gc_refuses_when_a_registered_project_cannot_be_read(
         result.output
     ), result.output
     assert f"  {other_root} (host " in result.output, result.output
-    assert "Is a directory" in result.output, result.output
+    lock_path = other["stages_dir"] / "other" / "build.lock"
+    assert f"Is a directory: {lock_path}" in " ".join(result.output.split()), result.output
     assert "That project may hold outputs this run would remove." in result.output
     assert "Restore access to it, then collect again." in result.output, result.output
     assert "register entry" not in result.output, "an unreadable record is not a gone project"
@@ -886,6 +887,7 @@ def test_gc_json_document_has_the_documented_shape(
     assert document["removed"]["objects"] == 1
     assert document["kept"]["objects"] == 1
     assert set(document["kept"]["by"]) == {
+        "outward",
         "locks",
         "run_cache",
         "links",
@@ -1184,11 +1186,18 @@ def test_gc_keeps_every_object_when_a_symlinked_directory_leaves_the_project(
     (workspace["root"] / "data").symlink_to(outside)
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
+    document = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
 
     assert result.exit_code == 0, result.output
     assert "symlinked directories that leave the project" in result.output, result.output
     assert str(workspace["root"] / "data") in result.output, result.output
     assert gc_project.keys(workspace) >= {tracked, dead}, "a collection removed an object"
+    assert document["kept"]["by"]["outward"] == document["scanned"]["objects"], document
+    assert document["kept"]["by"]["locks"] == 0, document
+    assert (
+        f"{document['scanned']['objects']:,} kept because a symlink this run could not follow "
+        + "may hide records"
+    ) in result.output, result.output
 
 
 def test_gc_keeps_every_object_when_a_symlink_cannot_be_classified(

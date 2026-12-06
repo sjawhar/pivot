@@ -1280,16 +1280,17 @@ pivot gc [OPTIONS]
 | `--dry-run` | Print the plan and remove nothing |
 | `--yes` / `-y` | Remove without asking. Required when stdin is not a terminal |
 | `--projects PATH` | Another project that shares this cache. Repeatable, and recorded in the cache's register |
-| `--grace-hours FLOAT` | Keep every object published in the last N hours (default 24) |
+| `--grace-hours FLOAT` | Keep every object published, or whose hard links changed, in the last N hours (default 24) |
 | `--remove-linked` | Also remove objects a directory entry outside the cache, or a tree this run keeps, still hardlinks |
 | `--json` | Write one JSON document to stdout; notes go to stderr |
 
 Pivot keeps every object named by a stage lock (`outs`, `deps` and `reads`, the objects its run
 read by hash), a `.pvt` file, a run-cache row (its outputs and `reads`), a `--no-commit` run's
 record of what it read by hash or a workspace link, in this project and in every
-project the cache records; every object published in the last `--grace-hours`; and every object
-some directory entry outside the cache, or a file of a tree the run keeps, still hardlinks. It
-removes the rest. See [Caching](../concepts/caching.md#what-keeps-a-cache-object-alive) for the
+project the cache records; every object published, or whose hard links changed, in the last
+`--grace-hours`; and every object some directory entry outside the cache, or a file of a tree the
+run keeps, still hardlinks. It removes the rest. See
+[Caching](../concepts/caching.md#what-keeps-a-cache-object-alive) for the
 whole rule (how a tree's files link their objects, and a link made or removed while the run
 collects), and for what `pivot gc` does with a cache several projects share. A `--projects` path
 must be a real pivot project (a directory with a readable `.pivot` marker); its records are read
@@ -1305,8 +1306,11 @@ a checkout; a link elsewhere under a broad cache root (such as `PIVOT_CACHE_DIR=
 outside the project and keeps everything.
 
 In the summary, `still hardlinked elsewhere` counts the objects kept only because a directory
-entry outside the cache, or a file of a tree the run keeps, still links them. Each inode's bytes
-count once in every total the run reports, however many names it has.
+entry outside the cache, or a file of a tree the run keeps, still links them. A run that keeps
+every object for a link that hides records counts them as `kept because a symlink this run could
+not follow may hide records`, a count the summary prints only then (`kept.by.outward` in the
+`--json` document). Each inode's bytes count once in every total the run reports, however many
+names it has.
 
 When it collects, the run also prunes this project's run history to
 `core.run_history_retention`, as every pipeline run does, and counts the run-cache rows that
@@ -1331,7 +1335,7 @@ pivot gc --yes
 # A cache two projects share, named once and recorded for later runs
 pivot gc --projects ../other-experiment
 
-# Nothing published in the last hour is kept
+# Keep objects no record names for one hour instead of 24
 pivot gc --yes --grace-hours 1
 ```
 
@@ -1339,7 +1343,7 @@ pivot gc --yes --grace-hours 1
 $ pivot gc --dry-run
 Scanned 163,692 objects (33.5 GB) in /data/pivot-cache/files.
 Kept 141,398 objects (29.1 GB): 137,204 named by 235 locks and 812 run-cache entries in 2 projects,
-  3,996 by 110,024 workspace links, 198 published in the last 24.0h, 1,204 still hardlinked elsewhere.
+  3,996 by 110,024 workspace links, 198 by the 24.0h grace, 1,204 still hardlinked elsewhere.
 Would remove 22,294 objects (4.4 GB). Nothing was removed (--dry-run).
 ```
 

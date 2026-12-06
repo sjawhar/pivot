@@ -2651,7 +2651,7 @@ def test_repair_tree_dir_isexec_rejects_path_traversal(tmp_path: pathlib.Path) -
         )
     ]
 
-    with pytest.raises(exceptions.SecurityValidationError, match="path traversal"):
+    with pytest.raises(exceptions.SecurityValidationError, match="leads outside itself at"):
         cache._repair_tree_dir_isexec(tree_path, malicious_members, cache_dir)
 
     assert victim.stat().st_mode & 0o777 == 0o644, "victim file must be untouched"
@@ -2693,7 +2693,7 @@ def test_restore_from_cache_symlink_fast_path_rejects_listing_traversal(
     )
 
     cache.remove_output(output)
-    with pytest.raises(exceptions.SecurityValidationError, match="path traversal"):
+    with pytest.raises(exceptions.SecurityValidationError, match="leads outside itself at"):
         cache.restore_from_cache(
             output, output_hash, cache_dir, checkout_modes=modes, members=tampered_members
         )

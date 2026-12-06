@@ -213,7 +213,8 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 - Every file object is published by `cache.publish_cache_object` and every temporary entry made
   by `cache.staged_cache_file` or `cache._staging_in`; the sweep of `.pivot_tmp_*` entries runs at
   most once per `_CACHE_SWEEP_INTERVAL` per prefix directory.
-- A whole-directory tree's files are hard links of their cache objects where a link can be made.
+- A whole-directory tree's files are hard links of their cache objects where the object's
+  executable bit is the listed one and a link can be made.
   `cache._place_tree_member` places each one, in a publish and in a repair: a hard link of the
   object when the object's executable bit is the one the listing records, else a private copy of
   it with mode 0o555 or 0o444. A link error in `cache._TREE_MEMBER_COPY_ERRNO` makes a copy too:

@@ -43,7 +43,7 @@ def commit_stages(
     """Commit current workspace state for stages.
 
     Hashes current deps and outputs on disk, writes lock files, caches outputs,
-    and updates StateDB (dep generations, output generations, run cache).
+    and updates StateDB (dep generations, run cache).
 
     Note: Commits are NOT atomic across stages. If a later stage fails, earlier
     stages' lock files and cache entries remain written.

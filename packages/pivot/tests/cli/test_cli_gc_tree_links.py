@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 _FIRST = {"shared.txt": "in both trees", "one.txt": "in the first tree only"}
 _SECOND = {"shared.txt": "in both trees", "two.txt": "in the second tree only"}
 
-_NO_REASON = gc.KeptBy(locks=0, run_cache=0, links=0, grace=0, hardlinked=0)
+_NO_REASON = gc.KeptBy(outward=0, locks=0, run_cache=0, links=0, grace=0, hardlinked=0)
 
 # The grace of the g9 runs, two seconds, and a wait longer than it
 _GRACE_HOURS = str(2 / 3600)
@@ -338,7 +338,7 @@ def test_pg10_a_link_into_a_tree_restarts_the_objects_grace(
 
     assert result.exit_code == 0, result.output
     assert key in gc_project.keys(workspace), result.output
-    assert "3 published in the last" in result.output, result.output
+    assert "3 by the " in result.output, result.output
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory at mode 0o000")
@@ -495,7 +495,7 @@ def test_g9a_a_tree_the_grace_keeps_keeps_its_member_objects(
 
     assert result.exit_code == 0, result.output
     assert gc_project.trees(workspace) == {tree["record"]["hash"]}, result.output
-    assert "1 published in the last" in result.output, result.output
+    assert "1 by the " in result.output, result.output
     assert "2 still hardlinked elsewhere" in result.output, result.output
     assert gc_project.keys(workspace) == gc_project.members(tree), result.output
     for entry in tree["listing"]["files"]:

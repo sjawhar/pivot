@@ -282,12 +282,12 @@ def test_gc_refuses_and_names_the_register_entry_whose_root_is_absent(
 def test_gc_summary_states_the_grace_it_applied(
     workspace: Workspace, runner: click.testing.CliRunner
 ) -> None:
-    """A grace under 0.05 h prints as "the last 0.0h", which reads as no grace at all."""
+    """A grace under 0.05 h prints as "the 0.0h grace", which reads as no grace at all."""
     _helper_publish(workspace, "young")
 
     result = _helper_run(runner, "--dry-run", "--grace-hours", "0.01")
 
-    assert "published in the last 0.01h" in result.output, result.output
+    assert "by the 0.01h grace" in result.output, result.output
 
 
 # =============================================================================
