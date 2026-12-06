@@ -8,6 +8,7 @@ stages with --no-commit or making manual edits.
 from __future__ import annotations
 
 import logging
+import os
 import pathlib
 
 from pivot import (
@@ -155,7 +156,6 @@ def _commit_stages(
             }
             stage_outs = stage_info["outs"]
 
-            # Compute normalized output paths once (used for skip check, lock data, and StateDB)
             out_paths = [types.identity_key(out.identity) for out in stage_outs]
             production_lock = lock.StageLock(stage_name, stages_dir)
             previous_lock = production_lock.read(cache_dir=worker.store_cache_dir(store))
@@ -189,7 +189,7 @@ def _commit_stages(
                 stage_lock=production_lock,
             )
 
-            # 5. If not force and committing stale stages only, check lock — skip if unchanged
+            # 4. If not force and committing stale stages only, check lock — skip if unchanged
             if not force and stale_only and previous_lock is not None and run_manifest is None:
                 decision = skip.check_stage(
                     lock_data=previous_lock,
@@ -201,7 +201,7 @@ def _commit_stages(
                 if not decision["changed"]:
                     continue
 
-            # 6. Hash and publish every output before the naming unit, so a large output's
+            # 5. Hash and publish every output before the naming unit, so a large output's
             # reading and copying holds no lock a waiting collection would turn into a stall for
             # every other commit on the cache.
             prepared = dict[
@@ -211,8 +211,8 @@ def _commit_stages(
             outputs_missing = False
             for out in stage_outs:
                 identity_key = types.identity_key(out.identity)
+                out_path = store.resolve_display_path(out)
                 try:
-                    out_path = store.resolve_display_path(out)
                     prepared[out.identity] = (
                         out_path,
                         store.prepare_commit(
@@ -224,18 +224,14 @@ def _commit_stages(
                             claims=claims,
                         ),
                     )
-                except FileNotFoundError:
-                    logger.error(
-                        "Stage '%s': output missing: %s — skipping", stage_name, identity_key
-                    )
-                    outputs_missing = True
-                    break
                 except (
                     exceptions.OutputOwnershipError,
                     exceptions.UnreadableLinkError,
                     OSError,
                 ) as exc:
-                    logger.error("Stage '%s': %s", stage_name, _output_failure(identity_key, exc))
+                    logger.error(
+                        "Stage '%s': %s", stage_name, _output_failure(identity_key, out_path, exc)
+                    )
                     outputs_missing = True
                     break
 
@@ -388,7 +384,7 @@ def _commit_stages(
             fetches = reads.Recording(worker.store_cache_dir(store))
             unfetched = reads.fetch_missing([*run_reads, *lock_reads], fetches)
 
-            # 7. Under the naming lock (shared), the naming step only: re-check and link each
+            # 6. Under the naming lock (shared), the naming step only: re-check and link each
             # output (an object a collection removed since is published again), record its
             # materialized file hash (#516), then write the lock and the listings that name them.
             with naming.naming_unit(
@@ -405,19 +401,15 @@ def _commit_stages(
                         hash_info = store.finish_commit(
                             out, out_path, hashed, state_dir=default_state_dir, claims=claims
                         )
-                    except FileNotFoundError:
-                        logger.error(
-                            "Stage '%s': output missing: %s — skipping", stage_name, identity_key
-                        )
-                        outputs_missing = True
-                        break
                     except (
                         exceptions.OutputOwnershipError,
                         exceptions.UnreadableLinkError,
                         OSError,
                     ) as exc:
                         logger.error(
-                            "Stage '%s': %s", stage_name, _output_failure(identity_key, exc)
+                            "Stage '%s': %s",
+                            stage_name,
+                            _output_failure(identity_key, out_path, exc),
                         )
                         outputs_missing = True
                         break
@@ -435,7 +427,9 @@ def _commit_stages(
                         )
                     except (exceptions.UnreadableLinkError, OSError) as exc:
                         logger.error(
-                            "Stage '%s': %s", stage_name, _output_failure(identity_key, exc)
+                            "Stage '%s': %s",
+                            stage_name,
+                            _output_failure(identity_key, out_path, exc),
                         )
                         outputs_missing = True
                         break
@@ -518,7 +512,7 @@ def _commit_stages(
                     failed.append(stage_name)
                     continue
 
-            # 8. Update StateDB: dep generations, output generations, run cache entry
+            # 8. Update StateDB: dep generations, run cache entry
             run_id = run_history.generate_run_id()
 
             dep_gen_map = worker.compute_dep_generation_map(stage_info["deps"], stage_db)
@@ -579,12 +573,19 @@ def _commit_stages(
 
 def _output_failure(
     identity_key: str,
+    out_path: pathlib.Path,
     exc: exceptions.OutputOwnershipError | exceptions.UnreadableLinkError | OSError,
 ) -> str:
-    """The message that skips a stage whose output ``identity_key`` cannot be committed with
-    ``exc``. An ownership refusal (at the check before the naming unit, or at the swap check of
-    the link inside it) fails this stage alone: the stages before it stay committed, and the ones
-    after it are still tried."""
+    """The message that skips a stage whose output ``identity_key``, at ``out_path``, cannot be
+    committed with ``exc``. A ``FileNotFoundError`` says the output is missing only where it
+    names ``out_path`` or a path under it; one that names another path, such as a cache object,
+    is described with that path."""
+    if (
+        isinstance(exc, FileNotFoundError)
+        and isinstance(exc.filename, str | bytes | os.PathLike)
+        and pathlib.Path(os.fsdecode(exc.filename)).is_relative_to(out_path)
+    ):
+        return f"output missing: {identity_key} — skipping"
     if isinstance(exc, exceptions.OutputOwnershipError):
         return str(exc)
     if isinstance(exc, exceptions.UnreadableLinkError):

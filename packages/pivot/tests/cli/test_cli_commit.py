@@ -6,7 +6,7 @@ import errno
 import os
 import pathlib
 import time
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import anyio
 import pytest
@@ -196,6 +196,7 @@ def test_commit_errors_on_missing_output(
 
     assert result.exit_code == 1, f"Expected exit code 1, got: {result.exit_code}\n{result.output}"
     assert "Failed 1 stage(s)" in result.output
+    assert "output missing: test/process" in " ".join(result.output.split()), result.output
 
     # Verify no lock was written
     assert not _process_lock(mock_discovery).path.exists(), (
@@ -526,78 +527,6 @@ def test_commit_refuses_a_no_commit_run_of_a_directory_output_whose_input_change
         assert _helper_lock_bytes(root, "tree") == lock_before
 
 
-def test_commit_names_the_fifo_it_refuses_in_a_directory_output_whose_tree_exists(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
-) -> None:
-    """With ``symlink`` first, `pivot commit` of demo/tree publishes its whole tree. The output is
-    then written again with the same file and a FIFO, which its listing leaves out, so its tree
-    exists: the commit refuses before it removes the output, and its message names the FIFO and
-    its kind, which is the one thing the user must remove. The output stays a directory holding
-    its FIFO, and the lock is not written again."""
-    with isolated_pivot_dir(runner, tmp_path) as root:
-        (root / "pipeline.py").write_text(_TREE_PIPELINE)
-        (root / ".pivot" / "config.yaml").write_text(
-            "cache:\n  checkout_mode: [symlink, hardlink, copy]\n"
-        )
-        raw = root / "data" / "raw" / "input.txt"
-        raw.parent.mkdir(parents=True)
-        raw.write_text("alpha")
-        out = root / "data" / "demo" / "tree"
-        out.mkdir(parents=True)
-        (out / "value.txt").write_text("ALPHA")
-        first = runner.invoke(cli.cli, ["commit"])
-        assert first.exit_code == 0, first.output
-        assert out.is_symlink(), "the first commit links the output to its published tree"
-        out.unlink()
-        out.mkdir()
-        (out / "value.txt").write_text("ALPHA")
-        os.mkfifo(out / "pipe")
-        lock_before = _helper_lock_bytes(root, "tree")
-
-        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
-
-        assert result.exit_code == 1, result.output
-        assert f"Is a FIFO, not a regular file: {out / 'pipe'}" in " ".join(
-            result.output.split()
-        ), result.output
-        assert not out.is_symlink()
-        assert (out / "pipe").is_fifo()
-        assert _helper_lock_bytes(root, "tree") == lock_before
-
-
-def test_commit_names_the_link_error_that_fails_a_tree_publish(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With ``symlink`` first, `pivot commit` of demo/tree publishes its whole tree, and the link
-    of value.txt to its cache object fails with ENOSPC, an errno outside the set that makes a
-    private copy: the commit fails, and its message names that error, which is what the user must
-    clear, rather than calling a readable output unreadable. No tree is published and no lock is
-    written."""
-    with isolated_pivot_dir(runner, tmp_path) as root:
-        (root / "pipeline.py").write_text(_TREE_PIPELINE)
-        (root / ".pivot" / "config.yaml").write_text(
-            "cache:\n  checkout_mode: [symlink, hardlink, copy]\n"
-        )
-        raw = root / "data" / "raw" / "input.txt"
-        raw.parent.mkdir(parents=True)
-        raw.write_text("alpha")
-        out = root / "data" / "demo" / "tree"
-        out.mkdir(parents=True)
-        (out / "value.txt").write_text("ALPHA")
-        files = (root / ".pivot" / "cache" / "files").resolve()
-        cache_object = cache.get_cache_path(files, cache.hash_file(out / "value.txt")[0])
-        helpers.refuse_links_to(monkeypatch, cache_object, errno.ENOSPC)
-
-        result = runner.invoke(cli.cli, ["commit"])
-
-        assert result.exit_code == 1, result.output
-        assert os.strerror(errno.ENOSPC) in " ".join(result.output.split()), result.output
-        assert not out.is_symlink()
-        trees = root / ".pivot" / "cache" / "trees"
-        assert [p for p in trees.glob("*/*") if cache.is_valid_hash(p.parent.name + p.name)] == []
-        assert _helper_lock_bytes(root, "tree") is None
-
-
 def _helper_tree_output(root: pathlib.Path) -> pathlib.Path:
     """demo/tree over the input "alpha", with ``symlink`` first, its output written by hand;
     return the output."""
@@ -634,12 +563,38 @@ def _helper_write_tree_output(root: pathlib.Path) -> pathlib.Path:
     return out
 
 
-def test_commit_names_the_object_whose_link_fails_a_tree_publish(
+def test_commit_names_the_fifo_it_refuses_in_a_directory_output_whose_tree_exists(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """With ``symlink`` first, `pivot commit` of demo/tree publishes its whole tree. The output is
+    then written again with the same file and a FIFO, which its listing leaves out, so its tree
+    exists: the commit refuses before it removes the output, and its message names the FIFO and
+    its kind, which is the one thing the user must remove. The output stays a directory holding
+    its FIFO, and the lock is not written again."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_commit_tree(runner, root)
+        out = _helper_write_tree_output(root)
+        os.mkfifo(out / "pipe")
+        lock_before = _helper_lock_bytes(root, "tree")
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert f"Is a FIFO, not a regular file: {out / 'pipe'}" in " ".join(
+            result.output.split()
+        ), result.output
+        assert not out.is_symlink()
+        assert (out / "pipe").is_fifo()
+        assert _helper_lock_bytes(root, "tree") == lock_before
+
+
+def test_commit_names_the_link_error_that_fails_a_tree_publish(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With ``symlink`` first, the link of value.txt to its cache object fails with ENOSPC,
-    naming the object and the link as ``os.link`` does: `pivot commit` fails, and its message
-    names the error and the object, where the user must clear it."""
+    """With ``symlink`` first, `pivot commit` of demo/tree publishes its whole tree, and the link
+    of value.txt to its cache object fails with ENOSPC, an errno outside the set that makes a
+    private copy: the commit fails, and its message names that error and the object, where the
+    user must clear it. No tree is published and no lock is written."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         out = _helper_tree_output(root)
         files = (root / ".pivot" / "cache" / "files").resolve()
@@ -652,6 +607,52 @@ def test_commit_names_the_object_whose_link_fails_a_tree_publish(
         output = " ".join(result.output.split())
         assert os.strerror(errno.ENOSPC) in output, result.output
         assert str(cache_object) in output, result.output
+        assert not out.is_symlink()
+        trees = root / ".pivot" / "cache" / "trees"
+        assert [p for p in trees.glob("*/*") if cache.is_valid_hash(p.parent.name + p.name)] == []
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def _helper_remove_at_link(monkeypatch: pytest.MonkeyPatch, cache_object: pathlib.Path) -> None:
+    """Wrap ``os.link`` so that its first call from the cache object at ``cache_object`` removes
+    the object, then makes the real call, which finds it gone: an object a collection removed
+    after the caller found it. Every other call is the real ``os.link``'s alone."""
+    real_link = os.link
+    removed = list[pathlib.Path]()
+
+    def _link(source: str, dest: str, **kwargs: Any) -> None:
+        if not removed and pathlib.Path(source) == cache_object:
+            removed.append(cache_object)
+            cache_object.unlink()
+        real_link(source, dest, **kwargs)
+
+    monkeypatch.setattr(os, "link", _link)
+
+
+def test_commit_names_the_object_gone_at_a_tree_repairs_link(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``symlink`` first, `pivot commit` of demo/tree publishes and marks its tree. The tree
+    then loses its mark and its member value.txt, and the output is written again: the commit's
+    repair finds value.txt's cache object, which is removed before its link (a collection). The
+    output is on disk, so the commit fails naming that error and the object, never a missing
+    output."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        tree = _helper_commit_tree(runner, root)
+        files = (root / ".pivot" / "cache" / "files").resolve()
+        cache_object = cache.get_cache_path(files, cache.hash_file(tree / "value.txt")[0])
+        cache._tree_layout_marker(tree).unlink()
+        with helpers.writable_directory(tree):
+            (tree / "value.txt").unlink()
+        _helper_write_tree_output(root)
+        _helper_remove_at_link(monkeypatch, cache_object)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        output = " ".join(result.output.split())
+        assert f"{os.strerror(errno.ENOENT)}: {cache_object}" in output, result.output
+        assert "output missing" not in output, result.output
 
 
 def test_commit_refused_at_a_tree_it_cannot_repair_gives_the_commands_that_remove_it(
