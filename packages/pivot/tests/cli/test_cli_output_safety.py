@@ -1213,19 +1213,20 @@ def _helper_absent_rpc_wire() -> list[dict[str, object]]:
     ]
 
 
-def _helper_events_reply(wire: list[dict[str, object]]) -> dict[str, object]:
-    """The reply to ``events_since`` from version 0 of a buffer that holds ``wire``'s events."""
-    events = [{"version": version, "event": event} for version, event in enumerate(wire, start=1)]
-    return {"jsonrpc": "2.0", "result": {"version": len(wire), "events": events}, "id": 1}
+def _helper_events_reply(wire: list[dict[str, object]]) -> list[dict[str, object]]:
+    """The events, each with its version, that a client polling from version 0 gets of a buffer
+    that holds ``wire``'s events."""
+    return [{"version": version, "event": event} for version, event in enumerate(wire, start=1)]
 
 
 def _drive_rpc_events(text: str | None, env: _Env) -> _Shown:
     """Buffer an event of each kind that holds ``text`` (with no text, events that leave out each
     optional reason, error and explanation) and read them back as a client polls: from version 0,
     then from the version of the last event each reply held, until a reply holds none (a reply
-    holds at most 1 MiB, so long texts come in more than one). The replies are joined into the one
-    reply a single poll would give. A stage's own output line is sent as the stage printed it, as
-    on the console, so no secret is looked for in it."""
+    holds at most 1 MiB, so long texts come in more than one). Each reply must move the version
+    forward, so a reply that repeats events fails instead of polling forever. A stage's own
+    output line is sent as the stage printed it, as on the console, so no secret is looked for
+    in it."""
     events = _helper_absent_rpc_events() if text is None else _helper_rpc_events(text)
     buffer = agent_rpc.EventBuffer()
     for event in events:
@@ -1244,13 +1245,16 @@ def _drive_rpc_events(text: str | None, env: _Env) -> _Shown:
         batch = cast("list[dict[str, object]]", _dig(reply.printed[0], "result", "events"))
         if not batch:
             break
+        last = batch[-1]["version"]
+        assert isinstance(last, int) and last > version, (
+            f"the reply from version {version} ends at version {last!r}, not after it"
+        )
         polled.extend(batch)
-        version = cast("int", batch[-1]["version"])
-    joined = {"jsonrpc": "2.0", "result": {"version": version, "events": polled}, "id": 1}
+        version = last
     reasons = [
         item for item in polled if cast("dict[str, object]", item["event"])["type"] != "log_line"
     ]
-    return _Shown(printed=[joined], inputs=[events], stream="", output=repr(reasons))
+    return _Shown(printed=[polled], inputs=[events], stream="", output=repr(reasons))
 
 
 def _want_rpc_events(shown: str | None, text: str | None) -> _Wanted:

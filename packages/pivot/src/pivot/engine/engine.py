@@ -662,7 +662,8 @@ class Engine:
     Thread safety: All state access occurs in the event loop task within run().
     Sources run in separate tasks but only send events to channels - they don't
     access engine state. This design provides implicit serialization through
-    the channel, so no explicit lock is needed.
+    the channel, so no explicit lock is needed. The one lock, ``_emit_lock``, orders the
+    engine's own tasks on the output stream: the events of one emit reach it together.
     """
 
     _pipeline: registry.PipelineLike | None
@@ -716,6 +717,12 @@ class Engine:
     _cancelled_run_ids: set[str]
     _reload_pending: set[str] | None
     _idle_condition: anyio.Condition
+    # Held by each emit while it sends to the output stream, so that the events of one emit, as
+    # the two of a request's end (``_send_run_end``), reach it with no other event between them
+    _emit_lock: anyio.Lock
+    # The ids of the requests a reload emptied while a run was in progress
+    # (``_end_unrun_request``), whose ends wait for the next ``idle`` or for the engine's end
+    _held_run_ends: list[str]
 
     # The session's run options: RPC runs and the runs the engine starts itself (a watched
     # change, a reload) take them (``session_request``); a request's own options never change
@@ -836,6 +843,8 @@ class Engine:
         self._cancelled_run_ids = set[str]()
         self._reload_pending = None
         self._idle_condition = anyio.Condition()
+        self._emit_lock = anyio.Lock(fast_acquire=True)
+        self._held_run_ends = list[str]()
 
         # Current run_id for stamping events (Task 12)
         self._current_run_id: str | None = None
@@ -891,7 +900,9 @@ class Engine:
         self, stages: list[str] | None, *, force: bool, reason: str
     ) -> RunRequested:
         """A request to run ``stages`` (None: all) with the session's run options, as RPC runs
-        and the runs the engine starts itself are made."""
+        and the runs the engine starts itself are made. It leaves its error mode to the session
+        (None): the engine gives it the session's mode when it takes the request
+        (``_handle_run_requested``), so a ``set_on_error`` accepted before then reaches it."""
         return RunRequested(
             type="run_requested",
             stages=stages,
@@ -902,7 +913,7 @@ class Engine:
             max_workers=self._session_max_workers,
             resource_capacity=dict(self._session_resource_capacity),
             no_commit=self._session_no_commit,
-            on_error=self._session_on_error,
+            on_error=None,
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
@@ -911,12 +922,14 @@ class Engine:
         )
 
     def set_on_error(self, mode: OnError) -> None:
-        """Set the session's error mode, which each request the session makes from now on takes
-        (``session_request``), and the mode of each request that waits to run: each queued
-        restart, the request of a cancelled run that waits to replay, the request a missing input
-        holds, and the kept copy of the running run's request, which a restart's cancel or a
-        missing input holds back. The run in progress keeps the mode it started with. No two
-        waiting requests merge and no id changes, so each id a reply named still names its run.
+        """Set the session's error mode, which each request that leaves its mode to the session
+        (``session_request``) takes when the engine takes it, an RPC ``run`` still in the
+        engine's input stream included, and the mode of each request that waits to run: each
+        queued restart, the request of a cancelled run that waits to replay, the request a
+        missing input holds, and the kept copy of the running run's request, which a restart's
+        cancel or a missing input holds back. The run in progress keeps the mode it started
+        with. No two waiting requests merge and no id changes, so each id a reply named still
+        names its run.
         """
         self._session_on_error = mode
         self._restart_pending = [_with_on_error(queued, mode) for queued in self._restart_pending]
@@ -1069,12 +1082,41 @@ class Engine:
 
         Silently drops events if the output channel is closed (during shutdown).
         """
-        await self._emit_stamped(event, self._current_run_id or "")
+        run_id = self._current_run_id or ""
+        async with self._emit_lock:
+            await self._send_stamped(event, run_id)
 
-    async def _emit_stamped(self, event: OutputEvent, run_id: str) -> None:
-        """Emit ``event`` stamped with ``run_id``, whatever run is in progress (``emit``): the end
-        of a request dropped before its run started carries the id its reply named
-        (``_end_unrun_request``). Changes neither the engine's state nor its run."""
+    async def _emit_idle(self) -> None:
+        """Emit ``engine_state_changed`` with state ``idle`` for the run that ended (``emit``),
+        then the end of each request a reload emptied while a run was in progress
+        (``_send_held_run_ends``), with no other event among them."""
+        run_id = self._current_run_id or ""
+        async with self._emit_lock:
+            await self._send_stamped(
+                EngineStateChanged(type="engine_state_changed", state=EngineState.IDLE), run_id
+            )
+            await self._send_held_run_ends()
+
+    async def _send_held_run_ends(self) -> None:
+        """Send the end of each request a reload emptied while a run was in progress
+        (``_end_unrun_request``), oldest first. The caller holds ``_emit_lock``."""
+        held, self._held_run_ends = self._held_run_ends, list[str]()
+        for run_id in held:
+            await self._send_run_end(run_id)
+
+    async def _send_run_end(self, run_id: str) -> None:
+        """Send the end of a request dropped before its run started (``_end_unrun_request``):
+        ``engine_state_changed`` with state ``active``, then with state ``idle``, both stamped
+        with ``run_id`` whatever run is in progress. The caller holds ``_emit_lock``, so no other
+        event comes between them. Changes neither the engine's state nor its run."""
+        for state in (EngineState.ACTIVE, EngineState.IDLE):
+            await self._send_stamped(
+                EngineStateChanged(type="engine_state_changed", state=state), run_id
+            )
+
+    async def _send_stamped(self, event: OutputEvent, run_id: str) -> None:
+        """Send ``event`` stamped with ``run_id`` to the output stream; the caller holds
+        ``_emit_lock``. Drops it if the output channel is closed (during shutdown)."""
         if self._output_send:
             with contextlib.suppress(anyio.ClosedResourceError):
                 event["seq"] = self._next_seq()
@@ -1167,8 +1209,11 @@ class Engine:
                 async for event in self._input_recv:
                     await self._handle_input_event(event)
 
-            # Close output channel to signal end-of-stream to dispatcher.
-            # This lets it drain remaining events before we cancel.
+            # The requests a reload emptied during a run that never reached its ``idle`` get
+            # their ends, after each emit in flight. Then close output channel to signal
+            # end-of-stream to dispatcher. This lets it drain remaining events before we cancel.
+            async with self._emit_lock:
+                await self._send_held_run_ends()
             if self._output_send:
                 await self._output_send.aclose()
 
@@ -1210,7 +1255,9 @@ class Engine:
     async def _emit_sink_state(self, event: SinkStateChanged) -> None:
         event["seq"] = self._next_seq()
         event["run_id"] = self._current_run_id or ""
-        if self._output_send:
+        # An emit that holds ``_emit_lock`` sends events that no other may come between: then
+        # the event goes to the sinks directly, as when the output stream is full
+        if self._output_send and not self._emit_lock.locked():
             try:
                 self._output_send.send_nowait(event)
                 return
@@ -1409,6 +1456,12 @@ class Engine:
     ) -> None:
         """Handle a RunRequested event: start, queue or refuse it (``_route_run_request``).
 
+        A request that leaves its error mode to the session (``session_request``) takes the
+        session's mode here, when the engine takes it, so a ``set_on_error`` accepted while the
+        request waited in the input stream reaches it; a request with its own mode keeps it.
+        Each request the engine keeps, queues, merges or runs carries a mode, which
+        ``set_on_error`` rewrites while the request waits.
+
         A request that carries a reply stream (an RPC ``run`` with ``return_run_id``) is answered
         here, once, whichever path it took (``_answer_run_request``): with the id of the run it
         starts, of the queued run it joins or of the waiting request it merges with, or with the
@@ -1420,6 +1473,8 @@ class Engine:
         reply = event["reply"]
         event = event.copy()
         event["reply"] = None
+        if event["on_error"] is None:
+            event["on_error"] = self._session_on_error
         answer = await self._route_run_request(
             event, wants_id=reply is not None, recover_missing=recover_missing
         )
@@ -1529,6 +1584,8 @@ class Engine:
         since the load, writes to ``core.state_dir``.
         """
         try:
+            on_error = event["on_error"]
+            assert on_error is not None, "_handle_run_requested gives each request a mode"
             pipeline_state_dirs = (
                 None if self._pipeline is None else self._pipeline.resolved_state_dirs
             )
@@ -1543,7 +1600,7 @@ class Engine:
                     max_workers=event["max_workers"],
                     resource_capacity=event["resource_capacity"],
                     no_commit=event["no_commit"],
-                    on_error=event["on_error"],
+                    on_error=on_error,
                     cache_dir=event["cache_dir"],
                     allow_uncached_incremental=event["allow_uncached_incremental"],
                     checkout_missing=event["checkout_missing"],
@@ -1575,17 +1632,13 @@ class Engine:
                 if self._run_state == _RunState.IDLE and not self._has_pending_work():
                     async with self._idle_condition:
                         self._idle_condition.notify_all()
-                    await self.emit(
-                        EngineStateChanged(type="engine_state_changed", state=EngineState.IDLE)
-                    )
+                    await self._emit_idle()
             else:
                 self._run_state = _RunState.IDLE
                 self._state = EngineState.IDLE
                 async with self._idle_condition:
                     self._idle_condition.notify_all()
-                await self.emit(
-                    EngineStateChanged(type="engine_state_changed", state=EngineState.IDLE)
-                )
+                await self._emit_idle()
                 self._current_run_id = None
 
     def _queue_restart(self, request: RunRequested) -> int:
@@ -1678,8 +1731,9 @@ class Engine:
         """Queue the cancelled run's request to replay, merged with the first queued request it
         joins (``_joins``), if there is one. It goes right after the last waiting request whose
         id, a reply's or another cancelled run's, carries an earlier second than the id it runs
-        under, or first when none does, so runs start in the order of their ids: the requests
-        behind it carry later ids, or no id yet, which they get when their runs start. A run is
+        under, or first when none does, so among the requests that carry an id while they wait,
+        runs start in the order of their ids. A waiting request with no id gets its id when its
+        run starts, so it can start before a request that waits under an earlier id. A run is
         cancelled only for a restart, so its request replays even when a reload removed every
         stage of the restarts that cancelled it. Its own id, which no reply named, needs no end
         when a reload empties it.
@@ -1736,16 +1790,21 @@ class Engine:
         """End the id of a queued request dropped before its run started, because a reload
         removed every stage it names, as a run of no stage when a reply named that id:
         ``engine_state_changed`` with state ``active``, then with state ``idle``, both carrying
-        the id and nothing between them, so a client that waits on it sees its end. The engine's
-        own state and run stay as they are. An id no reply named (a cancelled run's request) or
-        no id needs no end."""
+        the id and nothing between them (``_send_run_end``), so a client that waits on it sees
+        its end. While no run is in progress the end goes out at once. While one is (a run that
+        started during a deferred reload's import), it waits for the next ``idle``, which ends
+        that run, or for the engine's end (``_held_run_ends``): the run's own events and its end
+        come first, so a client that waits on that run sees no other id's end before its own.
+        The engine's own state and run stay as they are. An id no reply named (a cancelled run's
+        request) or no id needs no end."""
         run_id = request["run_id"]
         if not self._is_named(run_id):
             return
-        for state in (EngineState.ACTIVE, EngineState.IDLE):
-            await self._emit_stamped(
-                EngineStateChanged(type="engine_state_changed", state=state), run_id
-            )
+        if self._run_state != _RunState.IDLE:
+            self._held_run_ends.append(run_id)
+            return
+        async with self._emit_lock:
+            await self._send_run_end(run_id)
 
     def _current_targets(self, names: list[str]) -> list[str]:
         """The names of ``names`` the loaded pipeline still holds, in their order.
@@ -4258,13 +4317,14 @@ class Engine:
         # every stage covers the run a missing input stopped when their options match, so only a
         # run with other options waits to replay after it. A targeted re-run covers none of a
         # stopped run's other stages, so that run waits too: with the session's options it
-        # joins the re-run's request (``_take_queued``), with others it replays after it.
+        # joins the re-run's request (``_take_queued``), with others it replays after it. The
+        # re-run's request takes the session's error mode when the engine takes it.
         missing = self._missing_dependency_run
+        rerun = _with_on_error(
+            self.session_request(None, force=False, reason="reload"), self._session_on_error
+        )
         if missing is not None and (
-            self._session_targets is not None
-            or not _same_options(
-                missing.request, self.session_request(None, force=False, reason="reload")
-            )
+            self._session_targets is not None or not _same_options(missing.request, rerun)
         ):
             self._queue_restart(missing.request)
         self._missing_dependency_run = None

@@ -13,12 +13,15 @@ sandbox that forbids process signals included:
   test_half_line_then_end_of_file_ends_the_connection, test_line_just_under_1_mib_is_one_request,
   test_line_of_exactly_1_mib_is_refused, test_silent_connection_stays_open,
   test_accept_error_does_not_stop_the_server,
+  test_accept_failures_log_one_warning_until_an_accept_succeeds,
+  test_internal_error_gets_a_reply_and_keeps_the_connection,
   test_server_stop_closes_a_connection_that_waits_on_a_run;
 - malformed requests: test_unparseable_line_gets_parse_error_with_null_id,
   test_non_object_request_gets_invalid_request_with_null_id,
   test_invalid_request_object_gets_invalid_request_with_null_id,
   test_notification_with_bad_params_gets_no_reply,
   test_request_with_null_id_gets_a_reply_with_null_id, test_blank_line_gets_no_reply,
+  test_line_json_cannot_read_gets_parse_error_and_keeps_the_connection,
   test_every_method_answers_a_null_id_and_stays_silent_for_a_notification;
 - the socket path: test_server_binds_where_no_file_stands,
   test_server_replaces_a_stale_socket_file, test_socket_that_refuses_access_stops_the_new_server,
@@ -42,11 +45,12 @@ sandbox that forbids process signals included:
   test_only_a_request_with_a_reply_gets_an_id_in_the_queue,
   test_cancelled_run_with_other_options_replays_under_an_id_made_before_the_restart,
   test_cancelled_run_made_after_a_waiting_named_id_replays_after_it,
-  test_merged_cancelled_run_made_after_a_waiting_named_id_replays_after_it,
-  test_runs_start_in_the_order_of_their_ids_across_two_cancels;
+  test_runs_start_in_the_order_of_their_ids_across_two_cancels,
+  test_emptied_request_ends_after_the_run_in_progress;
 - ``set_on_error`` and the requests that wait: test_set_on_error_reaches_a_queued_restart,
   test_set_on_error_reaches_a_held_request, test_set_on_error_merges_no_two_waiting_requests,
-  test_set_on_error_during_a_run_reaches_its_restart.
+  test_set_on_error_during_a_run_reaches_its_restart,
+  test_set_on_error_reaches_a_run_request_still_in_the_input_stream.
 
 Each other test has a ``# CI:`` comment above it. It starts processes and stops them with
 signals, or runs commands that can start them, or runs stages in worker processes, so it runs
@@ -108,7 +112,7 @@ from tests.conftest import send_rpc
 from tests.integration import serve_test_support
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
     from unittest import mock
 
     import click.testing
@@ -580,16 +584,21 @@ async def test_silent_connection_stays_open(tmp_path: pathlib.Path) -> None:
     assert requests == ["cancel_requested"], f"the engine got {requests}"
 
 
-class _ListenerOutOfDescriptorsOnce(anyio.abc.SocketListener):
-    """The server's listener, whose first ``accept`` fails as an ``accept`` does when the process
-    has no file descriptor left (EMFILE); each later ``accept`` is the listener's own."""
+class _ListenerOutOfDescriptors(anyio.abc.SocketListener):
+    """The server's listener, whose ``accept`` fails as an ``accept`` does when the process has
+    no file descriptor left (EMFILE) at each turn ``failing`` names (0: the first ``accept``);
+    each other ``accept`` is the listener's own. ``failures`` holds each error it raised."""
 
-    failure: OSError | None
+    failures: list[OSError]
+    _failing: frozenset[int]
+    _turns: int
     _listener: anyio.abc.SocketListener
 
-    def __init__(self, listener: anyio.abc.SocketListener) -> None:
+    def __init__(self, listener: anyio.abc.SocketListener, failing: Collection[int]) -> None:
         self._listener = listener
-        self.failure = None
+        self._failing = frozenset(failing)
+        self._turns = 0
+        self.failures = list[OSError]()
 
     @property
     @override
@@ -598,14 +607,47 @@ class _ListenerOutOfDescriptorsOnce(anyio.abc.SocketListener):
 
     @override
     async def accept(self) -> anyio.abc.SocketStream:
-        if self.failure is None:
-            self.failure = OSError(errno.EMFILE, os.strerror(errno.EMFILE))
-            raise self.failure
+        turn = self._turns
+        self._turns += 1
+        if turn in self._failing:
+            failure = OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+            self.failures.append(failure)
+            raise failure
         return await self._listener.accept()
 
     @override
     async def aclose(self) -> None:
         await self._listener.aclose()
+
+
+def _helper_listening_out_of_descriptors(
+    monkeypatch: pytest.MonkeyPatch, failing: Collection[int]
+) -> list[_ListenerOutOfDescriptors]:
+    """Make each server from now on listen through a ``_ListenerOutOfDescriptors`` that fails
+    the turns ``failing`` names. Returns the list of those listeners, which each server that
+    starts adds its own to."""
+    listen = agent_rpc.AgentRpcSource._listen
+    listeners = list[_ListenerOutOfDescriptors]()
+
+    async def _listen_out_of_descriptors(
+        source: agent_rpc.AgentRpcSource,
+    ) -> anyio.abc.SocketListener:
+        listener = _ListenerOutOfDescriptors(await listen(source), failing)
+        listeners.append(listener)
+        return listener
+
+    monkeypatch.setattr(agent_rpc.AgentRpcSource, "_listen", _listen_out_of_descriptors)
+    return listeners
+
+
+def _helper_accept_records(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """The level and the message of each record the server logged of a failed ``accept``."""
+    return [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == agent_rpc.__name__
+        and record.getMessage().startswith("Could not accept an agent connection")
+    ]
 
 
 @pytest.mark.anyio
@@ -617,17 +659,7 @@ async def test_accept_error_does_not_stop_the_server(
     its reply. No limit of the process changes: a stand-in listener fails its first ``accept``."""
     socket_path = tmp_path / "agent.sock"
     caplog.set_level(logging.WARNING, logger=agent_rpc.__name__)
-    listen = agent_rpc.AgentRpcSource._listen
-    listeners = list[_ListenerOutOfDescriptorsOnce]()
-
-    async def _listen_out_of_descriptors_once(
-        source: agent_rpc.AgentRpcSource,
-    ) -> anyio.abc.SocketListener:
-        listener = _ListenerOutOfDescriptorsOnce(await listen(source))
-        listeners.append(listener)
-        return listener
-
-    monkeypatch.setattr(agent_rpc.AgentRpcSource, "_listen", _listen_out_of_descriptors_once)
+    listeners = _helper_listening_out_of_descriptors(monkeypatch, {0})
 
     async with (
         _helper_serving(socket_path) as engine_queue,
@@ -637,17 +669,100 @@ async def test_accept_error_does_not_stop_the_server(
         reply = await connection.reply()
         requests = _helper_received(engine_queue)
 
-    failures = [listener.failure for listener in listeners]
-    assert len(failures) == 1 and failures[0] is not None, f"the accepts failed with {failures}"
+    failures = [listener.failures for listener in listeners]
+    assert [len(failed) for failed in failures] == [1], f"the accepts failed with {failures}"
     assert [
         record.getMessage()
         for record in caplog.records
         if record.name == agent_rpc.__name__ and record.levelno >= logging.WARNING
-    ] == [f"Could not accept an agent connection: {failures[0]}"], caplog.text
+    ] == [f"Could not accept an agent connection: {failures[0][0]}"], caplog.text
     assert reply == {"jsonrpc": "2.0", "result": "accepted", "id": 8}, (
         f"the client got {reply} after a failed accept"
     )
     assert requests == ["cancel_requested"], f"the engine got {requests}"
+
+
+@pytest.mark.anyio
+async def test_accept_failures_log_one_warning_until_an_accept_succeeds(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two ``accept`` calls fail with EMFILE, then one succeeds, then one fails again: the
+    first failure after a start or a success logs a warning, and each failure after it only a
+    debug line, so a lack of file descriptors does not log a line for each try."""
+    socket_path = tmp_path / "agent.sock"
+    caplog.set_level(logging.DEBUG, logger=agent_rpc.__name__)
+    listeners = _helper_listening_out_of_descriptors(monkeypatch, {0, 1, 3})
+
+    async with _helper_serving(socket_path), await _Connection.open(socket_path) as connection:
+        replies = await connection.replies_before_probe()
+        # The accept after the one that took this connection fails too
+        with anyio.fail_after(_TIMEOUT):
+            while sum(len(listener.failures) for listener in listeners) < 3:
+                await anyio.sleep(0.01)
+        records = _helper_accept_records(caplog)
+
+    assert replies == [], f"the client got {replies} before its probe's reply"
+    message = f"Could not accept an agent connection: {listeners[0].failures[0]}"
+    assert records == [
+        (logging.WARNING, message),
+        (logging.DEBUG, message),
+        (logging.WARNING, message),
+    ], f"the server logged {records}"
+
+
+class _HandlerWhoseStatusFails(agent_rpc.AgentRpcHandler):
+    """A handler whose ``status`` query raises a ``RuntimeError``, as a fault of the server would;
+    every other query is the handler's own."""
+
+    @override
+    async def handle_query(
+        self, method: str, params: dict[str, object] | None = None
+    ) -> agent_rpc.QueryResult:
+        if method == "status":
+            raise RuntimeError("status failed")
+        return await super().handle_query(method, params)
+
+
+def _helper_internal_error(request_id: object) -> dict[str, object]:
+    """The reply to a request whose handling raised an error the server has no answer for."""
+    return {
+        "jsonrpc": "2.0",
+        "error": {"code": -32603, "message": "Internal error"},
+        "id": request_id,
+    }
+
+
+@pytest.mark.anyio
+async def test_internal_error_gets_a_reply_and_keeps_the_connection(
+    set_project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A request whose handling raises an error the server has no answer for (here a query that
+    raises ``RuntimeError``) gets -32603 "Internal error" with its id, an integer or null, and
+    the server logs the error; a notification of it gets no reply. The connection stays open: a
+    later request on it gets its reply, and no error of a closed connection is logged."""
+    socket_path = set_project_root / "agent.sock"
+    caplog.set_level(logging.ERROR, logger=agent_rpc.__name__)
+
+    async with _helper_engine(set_project_root) as eng:
+        handler = _HandlerWhoseStatusFails(engine=eng)
+        async with (
+            _helper_serving(socket_path, handler),
+            await _Connection.open(socket_path) as connection,
+        ):
+            for id_member in ({"id": 7}, {"id": None}, {}):
+                await connection.send({"jsonrpc": "2.0", "method": "status", **id_member})
+            await connection.send({"jsonrpc": "2.0", "method": "stages", "id": 8})
+            replies = await connection.replies_before_probe()
+
+    assert replies == [
+        _helper_internal_error(7),
+        _helper_internal_error(None),
+        {"jsonrpc": "2.0", "result": {"stages": [], "templates": {}}, "id": 8},
+    ], f"the requests on one connection got {replies}"
+    assert (
+        _helper_logged_errors(caplog)
+        == ["Internal error answering 'status': RuntimeError('status failed')"] * 3
+    ), f"the server logged {_helper_logged_errors(caplog)}"
 
 
 # CI: starts a pivot server and stops it with SIGTERM
@@ -889,6 +1004,45 @@ async def test_blank_line_gets_no_reply(tmp_path: pathlib.Path, line: bytes) -> 
         replies = await connection.replies_before_probe()
 
     assert replies == [], f"the blank line {line!r} got a reply"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(b"[" * 100_000 + b"]" * 100_000, id="nested-too-deep"),
+        pytest.param(b"[" * 10_000, id="unclosed-nested-too-deep"),
+        pytest.param(b"1" * 5_000, id="number-of-5000-digits"),
+        pytest.param(
+            b'{"jsonrpc": "2.0", "method": "cancel", "id": ' + b"1" * 5_000 + b"}",
+            id="id-of-5000-digits",
+        ),
+    ],
+)
+async def test_line_json_cannot_read_gets_parse_error_and_keeps_the_connection(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, line: bytes
+) -> None:
+    """A line that Python's JSON reader cannot read (nesting deeper than its recursion limit,
+    closed or not, an integer of more than 4,300 digits, as the whole line or as the ``id``) gets
+    -32700 with ``"id": null``, as a line that is not JSON does. The connection stays open: a
+    valid request sent after it gets its reply, and no error is logged."""
+    socket_path = tmp_path / "agent.sock"
+    caplog.set_level(logging.ERROR, logger=agent_rpc.__name__)
+
+    async with (
+        _helper_serving(socket_path) as engine_queue,
+        await _Connection.open(socket_path) as connection,
+    ):
+        await connection.send_bytes(line + b"\n")
+        await connection.send({"jsonrpc": "2.0", "method": "cancel", "id": 9})
+        replies = await connection.replies_before_probe()
+        requests = _helper_received(engine_queue)
+
+    assert replies == [_PARSE_ERROR, {"jsonrpc": "2.0", "result": "accepted", "id": 9}], (
+        f"the line and the request after it got {replies}"
+    )
+    assert requests == ["cancel_requested"], f"the engine got {requests}"
+    assert _helper_logged_errors(caplog) == [], f"the server logged {_helper_logged_errors(caplog)}"
 
 
 def _helper_idle(eng: engine.Engine, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1906,8 +2060,10 @@ def _helper_rpc_request(
 
 
 def _helper_waiting(eng: engine.Engine, stages: list[str]) -> engine_types.RunRequested:
-    """A request of ``stages`` that waits to replay under an id its reply already named."""
+    """A request of ``stages`` that waits to replay under an id its reply already named, as the
+    engine holds it: with the session's error mode, which it took when the engine took it."""
     request = eng.session_request(stages, force=False, reason="agent")
+    request["on_error"] = eng._session_on_error
     request["run_id"] = run_history.generate_run_id()
     return request
 
@@ -2254,85 +2410,77 @@ async def test_cancelled_run_with_other_options_replays_under_an_id_made_before_
     )
 
 
+async def _helper_replay_running(
+    queue: _QueueEngine, send: MemoryObjectSendStream[engine_types.RunReply]
+) -> anyio.Event:
+    """A one-shot run A of ``p/a`` made with ``--checkout-missing`` runs; a restart Q of ``p/b``,
+    whose client waits for its id on ``send``, cancels it. A ends, and the replay of A's
+    request, R1, starts and stays running while Q waits. Returns the event that ends R1."""
+    eng = queue.eng
+    replay_release = anyio.Event()
+    queue.holds[1] = replay_release
+    one_shot = eng.session_request(["p/a"], force=False, reason="cli")
+    one_shot["checkout_missing"] = True
+    await eng._handle_run_requested(one_shot)
+    await anyio.wait_all_tasks_blocked()
+    await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], send))
+    queue.release.set()
+    await anyio.wait_all_tasks_blocked()
+    assert len(queue.runs) == 2, f"the replay had not started: {queue.runs}"
+    return replay_release
+
+
+def _helper_assert_runs_in_id_order(queue: _QueueEngine) -> None:
+    """The runs started in the order of their ids, each under an id of its own."""
+    run_ids = [run.run_id or "" for run in queue.runs]
+    assert run_ids == sorted(set(run_ids)), f"the runs started out of their ids' order: {run_ids}"
+
+
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("reason", "checkout_missing", "runs"),
+    [
+        pytest.param(
+            "watch:affected",
+            False,
+            [["p/a"], ["p/a"], ["p/b", "p/c"], ["p/a"]],
+            id="alone",
+        ),
+        pytest.param(
+            "library",
+            True,
+            [["p/a"], ["p/a"], ["p/b"], ["p/a", "p/c"]],
+            id="merged",
+        ),
+    ],
+)
 async def test_cancelled_run_made_after_a_waiting_named_id_replays_after_it(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, reason: str, checkout_missing: bool, runs: list[list[str]]
 ) -> None:
     """A restart named Q cancels a one-shot run made with ``--checkout-missing``, whose request
-    replays first, as R1, while Q waits. A watched change then cancels R1: R1's request waits
-    again, under an id C2 made then, after Q. Its options differ from Q's, which the change
-    joins, so it replays alone, after Q: the runs start in the order of their ids. Each id the
-    engine makes carries a later second than the one before."""
+    replays first, as R1, while Q waits. A request of ``p/c`` then cancels R1: R1's request
+    waits again, under an id C2 made then, after Q. A watched change, whose options differ from
+    R1's, joins Q, and R1's request replays alone (``alone``); a library request with R1's
+    options cannot join Q and merges with R1's request under C2 (``merged``). Either way C2
+    runs after Q: the runs start in the order of their ids. Each id the engine makes carries a
+    later second than the one before."""
     _helper_increasing_run_ids(monkeypatch)
     send, answers = _helper_reply_stream()
     async with send, answers:
         async with _helper_queue_engine(monkeypatch) as queue:
             eng = queue.eng
-            replay_release = anyio.Event()
-            queue.holds[1] = replay_release
-            one_shot = eng.session_request(["p/a"], force=False, reason="cli")
-            one_shot["checkout_missing"] = True
-            await eng._handle_run_requested(one_shot)
-            await anyio.wait_all_tasks_blocked()
-            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], send))
-            queue.release.set()
-            # The first run ends, and the replay of its request, R1, starts and stays running
-            await anyio.wait_all_tasks_blocked()
-            replay_started = len(queue.runs)
-            await eng._handle_run_requested(
-                eng.session_request(["p/c"], force=False, reason="watch:affected")
-            )
+            replay_release = await _helper_replay_running(queue, send)
+            request = eng.session_request(["p/c"], force=False, reason=reason)
+            request["checkout_missing"] = checkout_missing
+            await eng._handle_run_requested(request)
             replay_release.set()
         restart_id = _helper_named_id(answers)
 
-    assert replay_started == 2, f"the replay had not started: {queue.runs}"
-    assert [run.stages for run in queue.runs] == [["p/a"], ["p/a"], ["p/b", "p/c"], ["p/a"]], (
+    assert [run.stages for run in queue.runs] == runs, (
         f"the cancelled replay did not wait for the restart named before it: {queue.runs}"
     )
     assert queue.runs[2].run_id == restart_id, "the restart ran under another id than its reply's"
-    run_ids = [run.run_id or "" for run in queue.runs]
-    assert run_ids == sorted(set(run_ids)), f"the runs started out of their ids' order: {run_ids}"
-
-
-@pytest.mark.anyio
-async def test_merged_cancelled_run_made_after_a_waiting_named_id_replays_after_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A restart named Q cancels a one-shot run made with ``--checkout-missing``, whose request
-    replays first, as R1, while Q waits. A library request with R1's options then cancels R1:
-    R1's request waits again, under an id C2 made then, after Q, and merges with the library
-    request, which cannot join Q. The merged request runs under C2, after Q: the runs start in
-    the order of their ids. Each id the engine makes carries a later second than the one
-    before."""
-    _helper_increasing_run_ids(monkeypatch)
-    send, answers = _helper_reply_stream()
-    async with send, answers:
-        async with _helper_queue_engine(monkeypatch) as queue:
-            eng = queue.eng
-            replay_release = anyio.Event()
-            queue.holds[1] = replay_release
-            one_shot = eng.session_request(["p/a"], force=False, reason="cli")
-            one_shot["checkout_missing"] = True
-            await eng._handle_run_requested(one_shot)
-            await anyio.wait_all_tasks_blocked()
-            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], send))
-            queue.release.set()
-            # The first run ends, and the replay of its request, R1, starts and stays running
-            await anyio.wait_all_tasks_blocked()
-            replay_started = len(queue.runs)
-            library = eng.session_request(["p/c"], force=False, reason="library")
-            library["checkout_missing"] = True
-            await eng._handle_run_requested(library)
-            replay_release.set()
-        restart_id = _helper_named_id(answers)
-
-    assert replay_started == 2, f"the replay had not started: {queue.runs}"
-    assert [run.stages for run in queue.runs] == [["p/a"], ["p/a"], ["p/b"], ["p/a", "p/c"]], (
-        f"the merged cancelled replay did not wait for the restart named before it: {queue.runs}"
-    )
-    assert queue.runs[2].run_id == restart_id, "the restart ran under another id than its reply's"
-    run_ids = [run.run_id or "" for run in queue.runs]
-    assert run_ids == sorted(set(run_ids)), f"the runs started out of their ids' order: {run_ids}"
+    _helper_assert_runs_in_id_order(queue)
 
 
 @pytest.mark.anyio
@@ -2352,19 +2500,9 @@ async def test_runs_start_in_the_order_of_their_ids_across_two_cancels(
     async with send, answers:
         async with _helper_queue_engine(monkeypatch) as queue:
             eng = queue.eng
-            replay_release = anyio.Event()
             restart_release = anyio.Event()
-            queue.holds[1] = replay_release
             queue.holds[2] = restart_release
-            one_shot = eng.session_request(["p/a"], force=False, reason="cli")
-            one_shot["checkout_missing"] = True
-            await eng._handle_run_requested(one_shot)
-            await anyio.wait_all_tasks_blocked()
-            await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], send))
-            queue.release.set()
-            # A ends, and the replay of its request, R1, starts and stays running
-            await anyio.wait_all_tasks_blocked()
-            replay_started = len(queue.runs)
+            replay_release = await _helper_replay_running(queue, send)
             await eng._handle_run_requested(
                 eng.session_request(["p/c"], force=False, reason="watch:affected")
             )
@@ -2378,7 +2516,7 @@ async def test_runs_start_in_the_order_of_their_ids_across_two_cancels(
             restart_release.set()
         restart_id = _helper_named_id(answers)
 
-    assert (replay_started, restart_started) == (2, 3), f"the runs were {queue.runs}"
+    assert restart_started == 3, f"the runs were {queue.runs}"
     assert [run.stages for run in queue.runs] == [
         ["p/a"],
         ["p/a"],
@@ -2387,8 +2525,51 @@ async def test_runs_start_in_the_order_of_their_ids_across_two_cancels(
         ["p/b", "p/c", "p/d"],
     ], f"a cancelled run's request did not wait for the earlier id before it: {queue.runs}"
     assert queue.runs[2].run_id == restart_id, "the restart ran under another id than its reply's"
-    run_ids = [run.run_id or "" for run in queue.runs]
-    assert run_ids == sorted(set(run_ids)), f"the runs started out of their ids' order: {run_ids}"
+    _helper_assert_runs_in_id_order(queue)
+
+
+def _helper_emitted(eng: engine.Engine) -> list[tuple[object, object, object]]:
+    """The type, the state (None for an event of no state) and the run id of each event ``eng``
+    has emitted that no one has read, oldest first."""
+    output = eng._output_recv
+    assert output is not None, "the engine has no output stream"
+    emitted = list[tuple[object, object, object]]()
+    with contextlib.suppress(anyio.WouldBlock):
+        while True:
+            event: dict[str, object] = dict(output.receive_nowait())
+            emitted.append((event["type"], event.get("state"), event["run_id"]))
+    return emitted
+
+
+@pytest.mark.anyio
+async def test_emptied_request_ends_after_the_run_in_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run A is in progress, as one is that started while a deferred reload imported the
+    edited code, when the reload drops a request that waits under B, a named id, because it
+    removed every stage of it. B's end, ``active`` then ``idle`` with B's id, comes right after
+    A's own ``idle``, with no event between B's two: a client that waits on A sees A's end, and
+    one that waits on B sees B's."""
+    async with _helper_queue_engine(monkeypatch) as queue:
+        eng = queue.eng
+        await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+        await anyio.wait_all_tasks_blocked()
+        emptied = _helper_waiting(eng, ["p/gone"])
+        monkeypatch.setattr(eng, "_restart_pending", [emptied])
+        queue.pipeline.stages.remove("p/gone")
+        # The drop the reload makes once its import ends (`Engine._reload_and_rerun`)
+        await eng._drop_removed_stages_from_queue()
+        queue.release.set()
+        await anyio.wait_all_tasks_blocked()
+        emitted = _helper_emitted(eng)
+
+    run_a, run_b = queue.runs[0].run_id, emptied["run_id"]
+    assert emitted == [
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, run_a),
+        ("engine_state_changed", engine_types.EngineState.IDLE, run_a),
+        ("engine_state_changed", engine_types.EngineState.ACTIVE, run_b),
+        ("engine_state_changed", engine_types.EngineState.IDLE, run_b),
+    ], f"A is {run_a}, B is {run_b}; the engine emitted {emitted}"
 
 
 # =============================================================================
@@ -2575,6 +2756,43 @@ async def test_set_on_error_during_a_run_reaches_its_restart(
     assert received == [{"run_id": queue.runs[1].run_id, "error": None}], (
         f"the restart ran under another id than its reply's: {received}"
     )
+
+
+@pytest.mark.anyio
+async def test_set_on_error_reaches_a_run_request_still_in_the_input_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An RPC ``run`` sent into the engine's input stream before a ``set_on_error`` with
+    ``keep_going`` is accepted, and taken by the engine after that reply, runs with
+    ``keep_going``. A one-shot run's request (``OneShotSource``), made with its own mode
+    ``fail`` and taken after the same reply, keeps ``fail``."""
+    async with _helper_queue_engine(monkeypatch) as queue:
+        eng = queue.eng
+        source = agent_rpc.AgentRpcSource(
+            socket_path=pathlib.Path("unused.sock"), handler=agent_rpc.AgentRpcHandler(engine=eng)
+        )
+        send, input_stream = anyio.create_memory_object_stream[engine_types.InputEvent](
+            _ENGINE_QUEUE
+        )
+        async with send, input_stream:
+            reply = await source._handle_request({"jsonrpc": "2.0", "method": "run", "id": 1}, send)
+            one_shot = sources.OneShotSource(
+                stages=["p/b"], force=False, reason="cli", on_error=types.OnError.FAIL
+            )
+            await one_shot.run(send)
+            await _helper_set_on_error(eng, types.OnError.KEEP_GOING)
+            queue.release.set()
+            # The engine takes each request after the reply, as its input loop does; each run
+            # ends before it takes the next
+            for _ in range(2):
+                await eng._handle_input_event(input_stream.receive_nowait())
+                await anyio.wait_all_tasks_blocked()
+
+    assert reply == {"jsonrpc": "2.0", "result": "accepted", "id": 1}, f"run got {reply}"
+    assert [(run.stages, run.on_error) for run in queue.runs] == [
+        (None, types.OnError.KEEP_GOING),
+        (["p/b"], types.OnError.FAIL),
+    ], f"the requests in the input stream ran with {queue.runs}"
 
 
 # =============================================================================

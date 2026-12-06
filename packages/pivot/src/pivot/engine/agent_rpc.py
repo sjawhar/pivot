@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import enum
 import functools
+import itertools
 import json
 import logging
 import pathlib
@@ -81,9 +82,16 @@ def _to_wire(value: object) -> object:
     return value
 
 
+def _wire_text(value: object) -> str:
+    """``value``'s JSON text as a client receives it, without the newline, each ArtifactIdentity
+    in its object form (``_to_wire``). The text is ASCII: ``display.to_json`` writes each
+    character outside ASCII as ``\\uXXXX``, so its length is its byte length."""
+    return display.to_json(_to_wire(value), default=_json_default)
+
+
 def _encode_wire(message: object) -> bytes:
     """Encode one JSON-RPC message as a newline-terminated line, as clients receive it."""
-    return display.to_json(_to_wire(message), default=_json_default).encode() + b"\n"
+    return _wire_text(message).encode() + b"\n"
 
 
 # JSON-RPC 2.0: an id is a string, a number or null; a notification has no id member
@@ -340,10 +348,9 @@ class _LongText(NamedTuple):
 
 
 def _text_size(value: object) -> int:
-    """The bytes of ``value``'s JSON text as ``_encode_wire`` writes it, without the newline:
-    ``display.to_json`` writes each character outside ASCII as ``\\uXXXX``, so the text's length
-    is its byte count."""
-    return len(display.to_json(_to_wire(value), default=_json_default))
+    """The bytes of ``value``'s JSON text as ``_encode_wire`` writes it, without the newline
+    (``_wire_text``)."""
+    return len(_wire_text(value))
 
 
 def _held_size(version: int, text_size: int) -> int:
@@ -612,13 +619,15 @@ class AgentRpcHandler:
         return None
 
     def run_request(self, stages: list[str] | None, *, force: bool) -> RunRequested:
-        """The request an RPC ``run`` makes: the engine session's run options, its error mode the
-        one ``set_on_error`` last set."""
+        """The request an RPC ``run`` makes: the engine session's run options. It leaves its
+        error mode to the session, so the engine gives it the mode ``set_on_error`` last set
+        when it takes the request (``Engine.session_request``)."""
         return self._engine.session_request(stages, force=force, reason="agent")
 
     def set_on_error(self, mode: OnError) -> None:
         """Set the engine session's error mode, which each run that starts from now on takes, the
-        requests that wait to run included (``Engine.set_on_error``)."""
+        requests that wait to run and the RPC runs still in the engine's input stream included
+        (``Engine.set_on_error``)."""
         self._engine.set_on_error(mode)
 
     def events_since(self, version: object, *, room: int = _DEFAULT_ROOM) -> EventsResult:
@@ -853,12 +862,15 @@ class AgentRpcSource:
         send: MemoryObjectSendStream[InputEvent],
     ) -> None:
         """Handle a single agent connection until its client closes it, a message breaks the
-        framing, handling a request raises an internal error, which is logged, or the server
-        stops. A silent client keeps it: no deadline applies."""
+        framing, or the server stops. A silent client keeps it: no deadline applies. A request
+        whose handling fails gets an error reply, and the connection stays open
+        (``_handle_request``)."""
         async with conn:
             try:
                 await self._process_requests(conn, send)
             except Exception:
+                # A fault outside the handling of a request, where no reply can be built, ends
+                # this connection alone; the other connections and the server go on
                 _logger.exception("Error handling agent connection")
 
     async def _send_response(self, conn: SocketStream, response: bytes) -> bool:
@@ -912,24 +924,18 @@ class AgentRpcSource:
 
                 try:
                     request = json.loads(line.decode())
+                except (ValueError, RecursionError):
+                    # Any line the JSON reader cannot read: not JSON or not UTF-8 (a ValueError
+                    # each), nested deeper than its recursion limit, or an integer of more than
+                    # 4,300 digits
+                    response = _json_rpc_error(-32700, "Parse error", None)
+                else:
                     response = await self._handle_request(request, send)
 
-                    if response is not None and not await self._send_response(
-                        conn, _encode_wire(response)
-                    ):
-                        return
-
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    error_response = {
-                        "jsonrpc": "2.0",
-                        "error": {"code": -32700, "message": "Parse error"},
-                        "id": None,
-                    }
-                    if not await self._send_response(
-                        conn,
-                        _encode_wire(error_response),
-                    ):
-                        return
+                if response is not None and not await self._send_response(
+                    conn, _encode_wire(response)
+                ):
+                    return
 
     async def _handle_request(
         self,
@@ -941,12 +947,20 @@ class AgentRpcSource:
         Returns its reply, or None for a notification: a Request object with no ``id`` member,
         whose reply is dropped here, at the one end of every path. A request whose ``id`` is null
         gets its reply. A value that is no valid Request object gets -32600 with ``"id": null``.
+        An exception that no path of ``_answer`` answers (a query that fails, an engine input
+        stream that is closed) is logged, and the request gets -32603 "Internal error".
         """
         validated = _validate_json_rpc_request(request)
         if validated is None:
             return _json_rpc_error(-32600, "Invalid Request", None)
         method, params, request_id, notification = validated
-        response = await self._answer(method, params, request_id, send, notification=notification)
+        try:
+            response = await self._answer(
+                method, params, request_id, send, notification=notification
+            )
+        except Exception:
+            _logger.exception("Internal error answering %.200r", method)
+            response = _json_rpc_error(_ERR_INTERNAL, "Internal error", request_id)
         return None if notification else response
 
     async def _answer(
@@ -1137,13 +1151,13 @@ class EventBuffer:
     def handle_sync(self, event: OutputEvent) -> None:
         """Store event with version number (sync, thread-safe).
 
-        Version wraps at _MAX_VERSION to prevent overflow. Clients polling
-        with a version from before wrap will receive all buffered events.
+        The version wraps from _MAX_VERSION to 1 to prevent overflow; ``events_since`` pages
+        forward across the wrap.
         """
         stored = _shown_event(event)
         with self._lock:
             self._version += 1
-            # Wrap version to prevent overflow - clients will get all events on wrap
+            # Wrap version to prevent overflow
             if self._version > _MAX_VERSION:
                 self._version = 1
             self._events.append((self._version, stored))
@@ -1163,15 +1177,25 @@ class EventBuffer:
         whole. The reply's version is the last held event's, or the buffer's when it holds none,
         so a client that polls again from it gets the rest.
 
-        If since_version > current version (e.g., after version wrap), the events come from the
-        oldest buffered one, to ensure clients don't miss events. Clients should dedupe by
-        version since wraparound may return previously-seen events.
+        The events after ``since_version`` are those after the buffered event of that version,
+        in the buffer's order, so a client pages forward across a version wrap. When no buffered
+        event has that version and it is above the buffer's version, it is from before a wrap,
+        and the events start at the oldest buffered one. Otherwise they are the buffered events
+        of a higher version.
         """
         with self._lock:
             version = self._version
-            # Handle version wrap: if client's version is higher than current,
-            # they're from before a wrap - return all events
-            if since_version > version:
+            after = next(
+                (
+                    index + 1
+                    for index, (held_version, _) in enumerate(self._events)
+                    if held_version == since_version
+                ),
+                None,
+            )
+            if after is not None:
+                waiting = list(itertools.islice(self._events, after, None))
+            elif since_version > version:
                 waiting = list(self._events)
             else:
                 waiting = [(v, e) for v, e in self._events if v > since_version]

@@ -331,10 +331,18 @@ async def test_agent_rpc_source_run_with_params(tmp_path: Path) -> None:
     ],
 )
 async def test_agent_rpc_run_takes_the_session_run_options(
-    set_on_error: str | None, on_error: OnError
+    monkeypatch: pytest.MonkeyPatch, set_on_error: str | None, on_error: OnError
 ) -> None:
     """An RPC run takes the run options of the engine's session (`repro --watch --serve
-    --no-commit --keep-going --resources gpu=2`), and the error mode `set_on_error` chose."""
+    --no-commit --keep-going --resources gpu=2`), and the error mode `set_on_error` chose: the
+    request leaves its error mode to the session, and the engine runs it with the session's
+    mode when it takes it."""
+    runs = list[dict[str, object]]()
+
+    async def _record_run(**options: object) -> dict[str, object]:
+        runs.append(options)
+        return {}
+
     async with Engine(
         parallel=False,
         max_workers=3,
@@ -342,6 +350,8 @@ async def test_agent_rpc_run_takes_the_session_run_options(
         no_commit=True,
         on_error=OnError.KEEP_GOING,
     ) as engine:
+        monkeypatch.setattr(engine, "_orchestrate_execution", _record_run)
+        monkeypatch.setattr(engine, "_require_pipeline", lambda: None)
         source = AgentRpcSource(
             socket_path=Path("/tmp/unused.sock"), handler=AgentRpcHandler(engine=engine)
         )
@@ -360,8 +370,13 @@ async def test_agent_rpc_run_takes_the_session_run_options(
         response = await source._handle_request({"jsonrpc": "2.0", "method": "run", "id": 2}, send)
         assert response is not None and response.get("result") == "accepted", response
         event = recv.receive_nowait()
+        assert event["type"] == "run_requested", event
+        sent = event.copy()
+        async with anyio.create_task_group() as tg:
+            monkeypatch.setattr(engine, "_run_task_group", tg)
+            await engine._handle_input_event(event)
 
-    assert event == RunRequested(
+    assert sent == RunRequested(
         type="run_requested",
         stages=None,
         force=False,
@@ -371,13 +386,18 @@ async def test_agent_rpc_run_takes_the_session_run_options(
         max_workers=3,
         resource_capacity={"gpu": 2},
         no_commit=True,
-        on_error=on_error,
+        on_error=None,
         cache_dir=None,
         allow_uncached_incremental=False,
         checkout_missing=False,
         run_id=None,
         reply=None,
     )
+    assert [
+        (run["parallel"], run["max_workers"], run["resource_capacity"], run["no_commit"])
+        for run in runs
+    ] == [(False, 3, {"gpu": 2}, True)], f"the engine ran {runs}"
+    assert [run["on_error"] for run in runs] == [on_error], f"the engine ran {runs}"
 
 
 @pytest.mark.anyio
@@ -2285,6 +2305,61 @@ async def test_events_since_after_a_version_wrap_returns_batches() -> None:
     )
 
 
+# A version wrap inside the buffer: with `_MAX_VERSION` at 1,500 and 1,700 events stored, the
+# buffer keeps the newest 1,000, at versions 701 to 1,500 and then 1 to 200
+_WRAP_MAX_VERSION = 1_500
+_WRAPPED_EVENTS = 1_700
+# A version a client saw before the wrap, of an event the buffer no longer holds
+_SEEN_BEFORE_THE_WRAP = 600
+# More polls than a client needs to read the buffer whole: one that repeats replies stops here
+_MOST_POLLS = 4
+
+
+@pytest.mark.anyio
+async def test_events_since_pages_forward_across_a_real_version_wrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The version wraps inside the buffer, which holds versions 701 to 1,500, then 1 to 200. A
+    client that last saw version 600, from before the wrap, polls as a client does, each time
+    from the last reply's version, until a reply holds no event. It gets each buffered event
+    once, in the buffer's order, in more than one reply, and reaches the newest."""
+    monkeypatch.setattr(agent_rpc, "_MAX_VERSION", _WRAP_MAX_VERSION)
+    buffer = EventBuffer(max_events=1000)
+    for seq in range(1, _WRAPPED_EVENTS + 1):
+        buffer.handle_sync(_helper_log_line(seq, f"{seq:04d} " + "x" * 1_600))
+    # Each buffered event's version and seq, in the buffer's order
+    buffered = list(
+        zip(
+            [*range(701, _WRAP_MAX_VERSION + 1), *range(1, 201)],
+            range(701, _WRAPPED_EVENTS + 1),
+            strict=True,
+        )
+    )
+    source = _helper_source(buffer)
+
+    polls = list[tuple[int, list[tuple[int, int]]]]()
+    since = _SEEN_BEFORE_THE_WRAP
+    for _ in range(_MOST_POLLS):
+        line, reply = await _helper_poll(source, since)
+        assert len(line) <= _REPLY_BOUND, f"the reply from {since} is {len(line)} bytes"
+        result = reply["result"]
+        held = [(event["version"], event["event"]["seq"]) for event in result["events"]]
+        polls.append((result["version"], held))
+        if not held:
+            break
+        since = result["version"]
+
+    seen = [event for _, held in polls for event in held]
+    _helper_assert_same(
+        seen,
+        buffered,
+        f"the client saw {len(seen)} events, {len(set(seen))} of them once, of the"
+        + f" {len(buffered)} buffered, in replies at versions {[version for version, _ in polls]}",
+    )
+    assert len(polls) >= 3, f"the events came in {len(polls) - 1} reply, not more than one"
+    assert polls[-1] == (200, []), f"the last poll got {polls[-1]}, not the newest version"
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("event_type", "character", "length", "cut"),
@@ -2318,6 +2393,10 @@ async def test_events_since_shortens_a_single_long_event(
     line, reply = await _helper_poll(_helper_source(buffer), 0)
 
     assert len(line) <= _REPLY_BOUND, f"the reply is {len(line)} bytes"
+    assert line.isascii(), (
+        "the reply line holds a byte outside ASCII: `_encode_wire` writes each character"
+        + " outside ASCII as \\uXXXX, so a text's length is its byte length"
+    )
     assert _helper_versions(reply) == (1, [1]), "the event goes alone, at its version"
     shown = reply["result"]["events"][0]["event"]
     assert _helper_cut_paths(_helper_wire(event), shown) == cut, "the values cut"
@@ -3171,7 +3250,9 @@ async def test_rpc_commit_propagates_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Commit query propagates errors from commit_stages — server closes connection."""
+    """An error of commit_stages that no reply names (a ``RuntimeError``) gets -32603
+    "Internal error" with the request's id, and the connection stays open: a later request on
+    it gets its reply."""
     socket_path = tmp_path / "agent.sock"
 
     def _raise(_pipeline: object) -> tuple[list[str], list[str]]:
@@ -3187,22 +3268,26 @@ async def test_rpc_commit_propagates_error(
         source = AgentRpcSource(socket_path=socket_path, handler=handler)
 
         send, recv = anyio.create_memory_object_stream[InputEvent](10)
+        replies = list[object]()
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(source.run, send)
             await helpers.wait_for_socket(socket_path)
 
             async with await anyio.connect_unix(str(socket_path)) as conn:
-                request = {"jsonrpc": "2.0", "method": "commit", "id": 1}
-                await conn.send(json.dumps(request).encode() + b"\n")
-
-                # RuntimeError propagates through handle_query → _handle_request →
-                # _handle_connection, which catches all exceptions and closes connection.
-                # Client sees EndOfStream.
-                with pytest.raises(anyio.EndOfStream):
-                    await conn.receive(4096)
+                for request in (
+                    {"jsonrpc": "2.0", "method": "commit", "id": 1},
+                    {"jsonrpc": "2.0", "method": "stages", "id": 2},
+                ):
+                    await conn.send(json.dumps(request).encode() + b"\n")
+                    replies.append(json.loads((await conn.receive(4096)).decode()))
 
             tg.cancel_scope.cancel()
+
+    assert replies == [
+        {"jsonrpc": "2.0", "error": {"code": -32603, "message": "Internal error"}, "id": 1},
+        {"jsonrpc": "2.0", "result": {"stages": [], "templates": {}}, "id": 2},
+    ], f"the commit and the request after it got {replies}"
 
 
 @pytest.mark.anyio

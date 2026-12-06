@@ -32,7 +32,8 @@ def test_watch_paths_include_project_root(mock_discovery: Pipeline) -> None:
 @pytest.mark.parametrize("force", [False, True], ids=["unforced", "forced"])
 def test_watch_sources_request_startup_run(force: bool) -> None:
     """Watch mode runs the pipeline once at startup, with the session's run options; skip
-    detection keeps cached stages cached."""
+    detection keeps cached stages cached. The request leaves its error mode to the session
+    (None), which the engine gives it when it takes the request."""
     eng = engine.Engine(resource_capacity={"gpu": 2}, no_commit=True, on_error=OnError.KEEP_GOING)
 
     repro._configure_watch_sources(
@@ -47,5 +48,5 @@ def test_watch_sources_request_startup_run(force: bool) -> None:
     assert (request["resource_capacity"], request["no_commit"], request["on_error"]) == (
         {"gpu": 2},
         True,
-        OnError.KEEP_GOING,
-    ), "the startup run should take the session's run options"
+        None,
+    ), "the startup run should take the session's run options and leave its mode to the session"

@@ -113,7 +113,10 @@ class RunRequested(TypedDict):
     max_workers: int | None
     resource_capacity: dict[str, int]
     no_commit: bool
-    on_error: OnError
+    # The error mode, or None: the session's (``Engine.session_request``), which the engine
+    # gives the request when it takes it from its input stream, so a ``set_on_error`` accepted
+    # before then reaches it. Each request the engine keeps, queues or runs carries a mode.
+    on_error: OnError | None
     cache_dir: pathlib.Path | None
     allow_uncached_incremental: bool
     checkout_missing: bool

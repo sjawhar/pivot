@@ -4,7 +4,6 @@ import logging
 from typing import TYPE_CHECKING
 
 import anyio
-import anyio.lowlevel
 import watchfiles
 
 from pivot.engine.types import CodeOrConfigChanged, DataArtifactChanged, RunRequested
@@ -130,9 +129,9 @@ class DeferredRequestSource:
     """Async source that emits one RunRequested event, built when the source runs, then exits.
 
     Used for a watch session's startup run, built with the session's run options
-    (``Engine.session_request``): the engine starts this source after its startup fingerprint
-    snapshot, so the run takes each option a client changed during the snapshot
-    (``Engine.set_on_error``).
+    (``Engine.session_request``). The request leaves its error mode to the session, and the
+    engine gives it the session's mode when it takes the request, so the run takes the mode a
+    client set during the startup snapshot (``Engine.set_on_error``).
     """
 
     _make_request: Callable[[], RunRequested]
@@ -142,18 +141,8 @@ class DeferredRequestSource:
         self._make_request = make_request
 
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
-        """Build the request and queue it with no scheduler turn between the two, then exit.
-
-        A ``set_on_error`` reply sent before the request is built reaches it. Once queued, a
-        request in the engine's input buffer keeps the mode it was built with, as any queued
-        RPC ``run`` does. Only a full input buffer makes the source wait to queue it.
-        """
-        await anyio.lowlevel.checkpoint()
-        request = self._make_request()
-        try:
-            send.send_nowait(request)
-        except anyio.WouldBlock:
-            await send.send(request)
+        """Build the request, queue it, then exit."""
+        await send.send(self._make_request())
 
 
 class FilesystemSource:

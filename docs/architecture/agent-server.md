@@ -14,12 +14,13 @@ When running in watch mode with the TUI, Pivot starts an Agent Server that expos
 
 **Security:** Socket permissions `0o600` (owner-only read/write)
 
-**Connections:** A client can keep a connection open for as long as it needs it. The server never closes a connection because its client is silent. It closes a connection only in these four cases:
+**Connections:** A client can keep a connection open for as long as it needs it. The server never closes a connection because its client is silent. It closes a connection only in these three cases:
 
 1. The client closes its end. A client process that dies closes its end too, because the kernel closes its socket.
 2. A message breaks the framing: 1 MiB (1,048,576 bytes) arrives with no newline. The server sends error `-32600` "Request too large" with `"id": null`, then closes the connection.
-3. An internal error occurs while the server handles a request: any exception but the `ValueError` or `PivotError` of a query, which gets an error reply. The server logs the error and closes that connection. The other connections stay open.
-4. The server stops.
+3. The server stops.
+
+A request that the server cannot answer because of an error inside the server gets error `-32603` "Internal error" with its `id`, and the server logs the error. A line that the server cannot read as JSON gets error `-32700` "Parse error". In both cases the connection stays open (see [Error Codes](#error-codes)).
 
 The server reads the lines of one connection one at a time, and it answers each line before it reads the next one. It serves all connections at the same time.
 
@@ -208,7 +209,7 @@ Set the error mode of the session that serves the socket.
 
 Each run that starts after the reply takes the new mode:
 
-- a run that a file change or a reload starts, and a run that `run` starts
+- a run that a file change or a reload starts, and a run that `run` starts, also a `run` sent before the reply that the engine takes after it
 - a restart that waits in the queue
 - the request of a cancelled run that waits to replay
 - a request that waits for a missing input
@@ -226,7 +227,7 @@ Poll for the events after a version.
 **Returns:**
 
 - `version`: the version of the last event in this reply. When the reply holds no event, the newest version.
-- `events`: the oldest events after `version`, in order, each as `{"version": <n>, "event": {...}}`. A `version` above the newest version (after the versions wrap at 2^63 - 1) gets the oldest kept events.
+- `events`: the oldest events after `version`, in order, each as `{"version": <n>, "event": {...}}`: the events after the kept event of that version, also when the versions wrapped from 2^63 - 1 back to 1 between them. A `version` that no kept event has and that is above the newest version (from before a wrap) gets the oldest kept events.
 
 Each reply, as one line with its newline, holds at most 1,048,576 bytes (1 MiB). The bound counts bytes as the server sends them, and the server writes each character outside ASCII as `\uXXXX`. A reply holds as many whole events as fit, and at least one event when one waits. To get the next events, poll again from the reply's `version`.
 
@@ -243,7 +244,7 @@ A request `id` so long that a reply which repeats it has no room for one event g
 
 A client that sends `run` with `return_run_id: true` gets the id of its run, X. Two rules tell the client when its wait ends:
 
-1. Run X ends at the first `engine_state_changed` event after the `engine_state_changed` event with state `active` and `run_id` X. Each id that a reply names gets these events. This includes the id of a queued request that a reload emptied. When a reload removes every stage of a queued request, the engine drops the request. It then emits `engine_state_changed` with state `active`, then with state `idle`, both with `run_id` X and with no stage event between them.
+1. Run X ends at the first `engine_state_changed` event after the `engine_state_changed` event with state `active` and `run_id` X. Each id that a reply names gets these events. This includes the id of a queued request that a reload emptied. When a reload removes every stage of a queued request, the engine drops the request. It then emits `engine_state_changed` with state `active`, then with state `idle`, both with `run_id` X and with no event between them. When another run is in progress then, the engine emits the two events right after the `engine_state_changed` event with state `idle` that ends the runs in progress, so a client that waits on that run sees its end first.
 2. After an edit of the pipeline's code, the next `pipeline_reloaded` event gives the result of the reload. When its `error` is set, no run starts, and the wait for the run of that edit ends with that error.
 
 To use these rules, do these three things:
@@ -271,11 +272,11 @@ A `run` request that arrives during execution cancels the running run, which rep
 
 | Code | Name | Description |
 |------|------|-------------|
-| `-32700` | Parse error | A line that is not JSON, or not UTF-8. The reply has `"id": null` |
+| `-32700` | Parse error | A line that the server cannot read as JSON: it is not JSON, it is not UTF-8, it nests too deep, or it holds an integer of more than 4,300 digits. The reply has `"id": null` |
 | `-32600` | Invalid request | A JSON value that is not a valid request object (see below). Also "Request too large", a message of 1 MiB with no newline, after which the server closes the connection, and "Request id too long" (see [events_since](#events_since)). The reply has `"id": null` |
 | `-32601` | Method not found | Unknown RPC method |
 | `-32602` | Invalid params | Method parameters invalid, for example a `return_run_id` that is not a boolean |
-| `-32603` | Internal error | Server-side exception; a query that raises a Pivot error (for example a stage that fails to fingerprint) gets this code with the error's message |
+| `-32603` | Internal error | An error inside the server while it handles a request, for example a query that fails with an unexpected exception. The reply has the request's `id`, the server logs the error, and the connection stays open. A query that raises a Pivot error (for example a stage that fails to fingerprint) gets this code with the error's message |
 | `-32001` | Stage not found | `run` names a stage the pipeline does not have (`Unknown stages: ...`) |
 | `-32003` | Pipeline invalid | `run` or `commit` refused because the watched pipeline is invalid (it fails to load, a stage fails to fingerprint, or `params.yaml` fails its checks, at startup or after an edit; or a run found a stage over its resource capacity, or an input missing that left it no stage to run); the message carries the error. Refused until an edit reloads a good pipeline, or a data change finds the missing input, so a commit never records outputs the current code did not produce. A `run` with `return_run_id: true` also gets this error when the pipeline becomes invalid before the engine reads the request |
 | `-32004` | Engine starting | `run` or `commit` refused because a watched engine is fingerprinting stages: its startup snapshot ("Engine is starting") or a code reload ("Engine is reloading"). The reply is immediate; retry once the engine is ready |

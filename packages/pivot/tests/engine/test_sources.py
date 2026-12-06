@@ -72,7 +72,9 @@ async def _helper_emitted(
 async def test_one_shot_source_request_carries_no_id_and_no_reply() -> None:
     """A one-shot run (``pivot run``, a watch session's startup run) carries no run id and no
     reply stream, whether built from its options or, when its source runs, from the session's
-    run options (``Engine.session_request``): the engine makes its id when it starts the run."""
+    run options (``Engine.session_request``): the engine makes its id when it starts the run.
+    The session's request leaves its error mode to the session (None); the one built from its
+    options carries its own."""
     request = types.RunRequested(
         type="run_requested",
         stages=["train"],
@@ -101,8 +103,11 @@ async def test_one_shot_source_request_carries_no_id_and_no_reply() -> None:
         sources.OneShotSource(stages=["train"], force=False, reason="cli")
     )
 
-    assert deferred == request, (
-        "the source sends the session's request, built when it runs, with no run id and no reply"
+    session_built = request.copy()
+    session_built["on_error"] = None
+    assert deferred == session_built, (
+        "the source sends the session's request, built when it runs, with no run id, no reply"
+        + " and its error mode left to the session"
     )
     assert built == request, "the source sends its options with no run id and no reply"
 
