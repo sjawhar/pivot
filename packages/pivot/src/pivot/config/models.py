@@ -7,6 +7,8 @@ import pydantic
 if TYPE_CHECKING:
     import pydantic_core
 
+    from pivot import exceptions
+
 _REMOTES_PREFIX = "remotes."
 
 # Valid remote name pattern (alphanumeric, hyphens, underscores) - public for completion module
@@ -246,6 +248,15 @@ def error_message(detail: "pydantic_core.ErrorDetails") -> str:
     return detail["msg"].removeprefix("Value error, ")
 
 
+def _refused(key: str, error: pydantic.ValidationError) -> "exceptions.ConfigValidationError":
+    """The refusal of a value for ``key``: ``'<key>': `` and each message ``error_message``
+    gives, joined by ``"; "``."""
+    from pivot import exceptions
+
+    msg = "; ".join(error_message(detail) for detail in error.errors())
+    return exceptions.ConfigValidationError(f"'{key}': {msg}")
+
+
 def _validate_int_field(
     key: str, value: Any, model_cls: type[pydantic.BaseModel], field: str, error_msg: str
 ) -> int:
@@ -300,25 +311,21 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
                 config = CacheConfig(checkout_mode=value)
                 return [str(m) for m in config.checkout_mode]
             except pydantic.ValidationError as e:
-                msg = "; ".join(error_message(err) for err in e.errors())
-                raise exceptions.ConfigValidationError(f"'{key}': {msg}") from None
+                raise _refused(key, e) from None
 
         case "core.max_workers":
             try:
                 config = CoreConfig(max_workers=value)
                 return config.max_workers
-            except (pydantic.ValidationError, TypeError) as e:
-                if isinstance(e, pydantic.ValidationError):
-                    msg = "; ".join(error_message(err) for err in e.errors())
-                else:
-                    msg = "must be an integer"
-                raise exceptions.ConfigValidationError(f"'{key}': {msg}") from None
+            except pydantic.ValidationError as e:
+                raise _refused(key, e) from None
+            except TypeError:
+                raise exceptions.ConfigValidationError(f"'{key}': must be an integer") from None
         case "resources":
             try:
                 return PivotConfig(resources=value).resources
             except pydantic.ValidationError as e:
-                msg = "; ".join(error_message(err) for err in e.errors())
-                raise exceptions.ConfigValidationError(f"'{key}': {msg}") from None
+                raise _refused(key, e) from None
 
         case "core.unsafe_fingerprinting":
             if isinstance(value, bool):
