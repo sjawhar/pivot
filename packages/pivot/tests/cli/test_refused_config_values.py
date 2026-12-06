@@ -4,7 +4,7 @@ text or `Unexpected <exception>`. A refused value's line names its key, the file
 (the project file when that file sets the key, else the global file), the value and the model's
 rule, one clause per refused value, never a remote URL's credentials. `config get`, `config set`
 and `config unset`, which work on one value of one file, keep working on a refused value, and
-each test names the row of the BET-2421 table it checks."""
+each test names the row of the BET-2421 table, or the part of its rule, it checks."""
 
 from __future__ import annotations
 
@@ -241,6 +241,25 @@ def test_row_6_each_refused_value_has_its_own_clause_in_the_model_s_order(
     )
 
 
+def test_a_refused_value_whose_key_holds_a_newline_stays_on_one_line(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The rule's escape: a remote whose YAML key holds a real newline is refused in one line,
+    the newline written as `display.escape_control` writes it in the key and in the model's rule.
+    The CLI's own `display.safe_message` escapes every control character but the newline, so the
+    formatter's escape is what keeps the line whole."""
+    root, home = _helper_project(tmp_path, b'remotes:\n  "bad\\nname": s3://b/p\n')
+    project_file = _helper_project_file(root)
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config remotes.bad\\x0aname in {project_file}: 's3://b/p'; "
+        + "Invalid remote name 'bad\\x0aname': must be alphanumeric, hyphens, or underscores",
+    )
+
+
 def test_row_7_a_value_the_model_takes_leaves_each_command_as_it_was(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -345,6 +364,7 @@ def test_row_11_a_project_file_that_is_not_utf8_is_named_and_left_as_it_was(
 
     _helper_fails_with(proc, f"Error: {project_file} is not valid UTF-8")
     assert project_file.read_bytes() == _NOT_UTF8, "the command rewrote the project file"
+    assert not (root / "y").exists(), "the command made the directory y"
 
 
 @pytest.mark.parametrize(
