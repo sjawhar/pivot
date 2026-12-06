@@ -1540,8 +1540,9 @@ def test_a_lock_write_passes_over_the_listing_of_another_record_beside_the_curre
     stage's current `.pivot` lock can belong to another record: it belongs to the lock this
     write supersedes, so the write passes over it and warns nothing. The write's own target in
     `.state/stages` holds the listing that hashes to the record, and the write takes it, whether
-    or not the cache holds a copy. After the write, the lock names its listing in `.state/stages`,
-    beside the lock it wrote, no longer beside the `.pivot` lock the read took."""
+    or not the cache holds a copy. After the write, `StageLock.output_listing_path` names the
+    listing in `.state/stages`, beside the lock the write wrote, no longer the one beside the
+    `.pivot` lock the read took."""
     root = moving_state_root
     _, older = _helper_plan_locks_in_both_stages_dirs(root)
     configured = root / ".state" / "stages"
@@ -1552,19 +1553,19 @@ def test_a_lock_write_passes_over_the_listing_of_another_record_beside_the_curre
     with _helper_run_that_wrote_the_plan_lock_in_pivot(root):
         stage_lock = lock.StageLock("p/plan", configured)
         stage_lock.read()
-        listing_after_read = stage_lock.output_listing_path(_id("p/plan"))
+        listing_path_after_read = stage_lock.output_listing_path(_id("p/plan"))
         stage_lock.write(_helper_plan_lock_data(older), hashed_dirs={}, cache_dir=cache_dir)
-        listing_after_write = stage_lock.output_listing_path(_id("p/plan"))
+        listing_path_after_write = stage_lock.output_listing_path(_id("p/plan"))
 
     assert {
         **_helper_written_listing(configured, caplog),
-        "listing_after_read": listing_after_read,
-        "listing_after_write": listing_after_write,
+        "listing_path_after_read": listing_path_after_read,
+        "listing_path_after_write": listing_path_after_write,
     } == {
         "listing": older["data"],
         "warnings": [],
-        "listing_after_read": root / ".pivot" / "stages" / "p" / "plan=.listing",
-        "listing_after_write": configured / "p" / "plan=.listing",
+        "listing_path_after_read": root / ".pivot" / "stages" / "p" / "plan=.listing",
+        "listing_path_after_write": configured / "p" / "plan=.listing",
     }
 
 
