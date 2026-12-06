@@ -180,10 +180,10 @@ immediately. The wait never exits the worker on its own.
   futures count as finished; the wait uses done callbacks, not `concurrent.futures.wait()`,
   which never returns for a future left in `CANCELLED`. A future's result can be available while
   its callbacks still run on the manager thread. Once no unfinished futures remain, the worker
-  sends a `_ThreadWakeup` and waits for the manager to clear its pipe on returning to its wait
-  for results. It then rechecks shutdown, pending futures and the executor's submission count,
-  so callbacks and work they submit finish before the job ends. It never sets `_global_shutdown`,
-  which would make every later `submit()` fail.
+  wakes the executor's `_ThreadWakeup` and waits for the manager to clear its pipe on returning
+  to its wait for results. It then rechecks shutdown, pending futures and the executor's
+  submission count, so callbacks and work they submit finish before the job ends. It never sets
+  `_global_shutdown`, which would make every later `submit()` fail.
 - An open `multiprocessing.Pool`, subclasses such as `joblib.pool.MemmappingPool` included,
   finishes its pending `apply_async`, `map_async` and `imap` work and stays open. A closed
   pool is joined. The worker finds pools through their `_terminate_pool` finalizers but never
@@ -194,14 +194,17 @@ immediately. The wait never exits the worker on its own.
   The worker reads candidate children before their owners. It snapshots an executor's workers
   under its worker-spawn lock (`shutdown_lock` in CPython, `processes_management_lock` in loky),
   and waits for an open pool's worker handler to append any replacements it has started.
-  While waiting for an unowned child's exit sentinel, it rechecks ownership and leaves a child
-  that has become owned alone. Each unowned child is joined only once per job-end wait, even if
-  another reaper collected it and `multiprocessing` still lists it as active.
+  While waiting for an unowned child's exit, `_join_unowned` stops waiting once `child.exitcode`
+  is set or its sentinel is ready, so a grandchild holding the sentinel pipe open does not block
+  exit. It rechecks ownership and leaves a child that has become owned alone. Each unowned child
+  is joined only once per job-end wait, even if another reaper collected it and
+  `multiprocessing` still lists it as active.
   A `LokyProcess` of loky started directly by a stage is not an executor worker and is joined.
 
 Within the four limits below, and unless the stage was stopped, results load before the job
 ends, not during the next stage. The worker repeats the checks after a pass that waited for
-work, since a callback can start more. With no pools or children it returns after one pass.
+work or changed the live executors or their submission counts, since a callback can submit to
+an executor checked earlier or create another. With no pools or children it returns after one pass.
 The records it reads are private to CPython 3.13 and loky below 3.8;
 `test_job_end_wait_private_records_match_cpython_and_loky` checks their form.
 Pivot has no stage timeout: work that never finishes holds its stage until Ctrl-C or the

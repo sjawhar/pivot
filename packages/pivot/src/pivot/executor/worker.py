@@ -2194,18 +2194,22 @@ def _wait_for_stage_pools() -> None:
     limits are documented in docs/architecture/execution.md.
     """
     joined_pools = dict[int, Any]()
-    swept_children = dict[int, Any]()
+    swept_children: dict[int, BaseProcess] = {}
     while _finish_stage_pools(joined_pools, swept_children):
         pass
 
 
-def _finish_stage_pools(joined_pools: dict[int, Any], swept_children: dict[int, Any]) -> bool:
-    """Run one pass and report whether an executor, pool or child was waited on."""
+def _finish_stage_pools(
+    joined_pools: dict[int, Any], swept_children: dict[int, BaseProcess]
+) -> bool:
+    """Run one pass and report whether work was awaited or executor submissions changed."""
+    before_executors = _executor_fingerprint()
     waited = False
     for module, _ in _EXECUTOR_MODULES:
         waited = _drain_executors(module) or waited
     waited = _drain_pools(_live_pools(), joined_pools) or waited
-    return _sweep_children(swept_children) or waited
+    waited = _sweep_children(swept_children) or waited
+    return _executor_fingerprint() != before_executors or waited
 
 
 def _snapshot(view: Callable[[], Iterable[Any]]) -> tuple[Any, ...]:
@@ -2215,6 +2219,16 @@ def _snapshot(view: Callable[[], Iterable[Any]]) -> tuple[Any, ...]:
             return tuple(view())
         except RuntimeError:
             continue
+
+
+def _executor_fingerprint() -> dict[int, int]:
+    """The submission count of each live executor, including ones created by done callbacks."""
+    return {
+        id(manager): _submitted(manager)
+        for module, _ in _EXECUTOR_MODULES
+        for manager in _snapshot(module._threads_wakeups.keys)
+        if manager.is_alive()
+    }
 
 
 def _drain_executors(module: ModuleType) -> bool:
@@ -2247,7 +2261,6 @@ def _drain_executors(module: ModuleType) -> bool:
                 _wait_until_done(pending)
             elif submitted != synced_at:
                 # Tasks submitted since the last sync are done, and their callbacks may still run.
-                waited = waited or synced_at is not None
                 _sync_manager_loop(manager, wakeup)
                 synced_at = submitted
             else:
@@ -2291,13 +2304,11 @@ def _wake(wakeup: Any) -> None:
 def _wakeup_pending(wakeup: Any) -> bool:
     """Whether a manager's wakeup pipe still holds a wakeup, read under the lock its closing
     takes: the wakeup's own in CPython, the executor's shutdown lock in loky."""
-    thread_wakeup = cast("tuple[Any, Any]", wakeup)[1] if isinstance(wakeup, tuple) else wakeup
-    reader = getattr(thread_wakeup, "_reader", None)
-    if reader is None:
-        return False
-    lock = cast("tuple[Any, Any]", wakeup)[0] if isinstance(wakeup, tuple) else wakeup._lock
+    lock, thread_wakeup = (
+        cast("tuple[Any, Any]", wakeup) if isinstance(wakeup, tuple) else (wakeup._lock, wakeup)
+    )
     with contextlib.suppress(OSError, ValueError), lock:
-        return not thread_wakeup._closed and bool(reader.poll())
+        return not thread_wakeup._closed and bool(thread_wakeup._reader.poll())
     return False
 
 
@@ -2463,7 +2474,7 @@ def _wait_for_pool_workers(pool: Any) -> None:
         pause.wait(_SYNC_POLL_S)
 
 
-def _sweep_children(swept_children: dict[int, Any]) -> bool:
+def _sweep_children(swept_children: dict[int, BaseProcess]) -> bool:
     """Terminate unowned daemon children, then join all unowned children, once per job-end wait.
 
     Read the children before their owners (``_owned_children``), so a worker that an executor
@@ -2496,11 +2507,13 @@ def _sweep_children(swept_children: dict[int, Any]) -> bool:
 def _join_unowned(child: BaseProcess) -> bool:
     """Join ``child`` once it exits and report True, or report False once an owner holds it.
 
-    Wait on its sentinel, not on ``is_alive()``: a child that another reaper collected, or that
-    exited while SIGCHLD was ignored, stays alive to ``multiprocessing``, whose ``Popen.poll()``
-    takes ECHILD for a child still running, but its sentinel is ready once it exits.
+    Poll its exit code as well as its sentinel: a grandchild may keep the sentinel pipe open.
+    A child that another reaper collected, or that exited while SIGCHLD was ignored, has no exit
+    code because ``Popen.poll()`` takes ECHILD for a child still running, but its sentinel is ready.
     """
-    while not multiprocessing.connection.wait([child.sentinel], timeout=_POOL_POLL_S):
+    while child.exitcode is None and not multiprocessing.connection.wait(
+        [child.sentinel], timeout=_POOL_POLL_S
+    ):
         if id(child) in _owned_children():
             return False
     if id(child) in _owned_children():
