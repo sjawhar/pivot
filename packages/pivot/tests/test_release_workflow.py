@@ -68,10 +68,15 @@ _PROBE = "packages/pivot/src/pivot/_release_probe.py"
 @pytest.fixture
 def git_env(tmp_path: pathlib.Path) -> dict[str, str]:
     """This process's environment without the developer's git config, any ``GIT_*`` variable,
-    any GitHub variable or any token, so semantic-release finds no GitHub repository to reach."""
+    any GitHub variable or any token, so semantic-release finds no GitHub repository to reach.
+
+    Dropping ``GIT_*`` drops the ``maintenance.auto`` entry the conftest adds through
+    ``GIT_CONFIG_COUNT``, so the config file turns it off itself: these tests commit, and git
+    2.47 and later start ``git maintenance run --auto`` in the background after a commit."""
     config = tmp_path / "gitconfig"
     config.write_text(
-        "[user]\n\tname = test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n",
+        "[user]\n\tname = test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n"
+        + "[maintenance]\n\tauto = false\n",
         encoding="utf-8",
     )
     env = {
