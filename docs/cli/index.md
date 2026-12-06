@@ -1141,9 +1141,11 @@ all entries in that file's `remotes` mapping, not just masked entries. Text and 
 same positions. A literal `***` name stays as written; a literal `***:2` contains `:` and is
 itself masked using its actual position. These placeholders cannot collide with each other or
 with a name shown as written, so masking loses no entries from the JSON object. A name that YAML
-reads as a number, a boolean, null, a date or a complex key shows as text. In JSON, a name whose
-text an earlier entry already holds (such as `7` and `'7'`) shows as `***:<n>`, so every entry
-keeps a key of its own; the text form lists both as written.
+reads as a number, a boolean, null, a date or a complex key shows as text. The text form shows a
+boolean, null or non-finite float name as Python prints it (`True`, `None`, `inf`); JSON writes
+it as JSON does (`true`, `null`, `Infinity`). In JSON, a name whose text an earlier entry already
+holds (such as `7` and `'7'`) shows as `***:<n>`, so every entry keeps a key of its own; the text
+form keeps both rows.
 
 A valid URL, including an S3 access point ARN, stays whole in raw inspection. A refused or
 unparsed URL shows only its scheme and `***`, or `***` if its text before `://` is not a scheme
