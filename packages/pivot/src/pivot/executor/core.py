@@ -751,12 +751,51 @@ def execute_stage_as_job(
         return worker.execute_stage(stage_name, stage_info, cache_dir, output_queue)
 
 
+def _of_type[T](obj: object, kind: type[T]) -> typing.TypeIs[T]:
+    """Whether ``obj``'s type is ``kind`` or a subclass of it, judged by its type alone, never by
+    ``isinstance`` (a class pattern of ``match``): where the type does not match, ``isinstance``
+    reads ``obj.__class__`` through the object's own ``__getattribute__``, which a lazy proxy (a
+    ``lazy_object_proxy.Proxy``) answers by loading its target, and a target that fails to load
+    would fail the pool's load."""
+    return issubclass(type(obj), kind)
+
+
+# A reader of a C member: the ``__get__`` of a ``member_descriptor``, which reads the member from
+# an object of the type that owns it (its ``__objclass__``) or of any subclass of it, in C.
+type _MemberRead = typing.Callable[[object], object]
+
+# The C members that ``_code_reached`` reads, each through the descriptor of the base type that
+# owns it: read through the object, an attribute would run a ``__getattribute__`` that a subclass
+# defines, as ``importlib.util._LazyModule``'s, which loads its module there.
+_MODULE_DICT: Final = cast(
+    "typing.Callable[[object], dict[str, object]]",
+    vars(_stdlib_types.ModuleType)["__dict__"].__get__,
+)
+_METHOD_FUNC: Final = cast("_MemberRead", vars(_stdlib_types.MethodType)["__func__"].__get__)
+_METHOD_SELF: Final = cast("_MemberRead", vars(_stdlib_types.MethodType)["__self__"].__get__)
+_STATICMETHOD_FUNC: Final = cast("_MemberRead", vars(staticmethod)["__func__"].__get__)
+_CLASSMETHOD_FUNC: Final = cast("_MemberRead", vars(classmethod)["__func__"].__get__)
+_PROPERTY_FGET: Final = cast("_MemberRead", vars(property)["fget"].__get__)
+_PROPERTY_FSET: Final = cast("_MemberRead", vars(property)["fset"].__get__)
+_PROPERTY_FDEL: Final = cast("_MemberRead", vars(property)["fdel"].__get__)
+_PARTIAL_FUNC: Final = cast("_MemberRead", vars(functools.partial)["func"].__get__)
+_PARTIAL_ARGS: Final = cast(
+    "typing.Callable[[object], tuple[object, ...]]", vars(functools.partial)["args"].__get__
+)
+_PARTIAL_KEYWORDS: Final = cast(
+    "typing.Callable[[object], dict[str, object]]", vars(functools.partial)["keywords"].__get__
+)
+# ``dict``'s own ``values``, typed for any receiver: the ``__dict__`` of an instance can be a
+# subclass of ``dict``, whose own ``values`` would run its code.
+_DICT_VALUES: Final = cast("typing.Callable[[object], Iterable[object]]", dict.values)
+
+
 def _imported_namespace(namespace: dict[str, object]) -> bool:
     """Whether ``namespace`` is the dictionary of the module ``sys.modules`` holds by its
     ``__name__``: one this process made at run time or imported from its file."""
     name = namespace.get("__name__")
     imported = sys.modules.get(name) if isinstance(name, str) else None
-    return isinstance(imported, _stdlib_types.ModuleType) and imported.__dict__ is namespace
+    return _of_type(imported, _stdlib_types.ModuleType) and _MODULE_DICT(imported) is namespace
 
 
 def _module_version(namespace: dict[str, object]) -> _ModuleVersion | None:
@@ -801,17 +840,21 @@ def _code_reached(sent: object) -> _Reached:
     static and class methods and properties; the items of an exact ``list``, ``tuple``, ``set``,
     ``frozenset`` and ``dict``, keys and values; and a ``functools.partial``'s function, arguments
     and keywords. Nothing else, so job code that only the items of another container hold (an
-    ``OrderedDict``, a ``defaultdict``, a ``deque``, a subclass of ``list`` or ``dict``), or only
-    an object of a class sent by reference (a ``SimpleNamespace``, a ``functools.cache``
-    wrapper), is not found. It visits each object once, sorts it by its type alone, and enters
-    neither a module ``sys.modules`` holds by its name nor the globals of a function of one
-    (``_imported_namespace``), so it stays within the code the worker got by value."""
+    ``OrderedDict``, a ``defaultdict``, a ``deque``, a subclass of ``list`` or ``dict``), only an
+    object of a class sent by reference (a ``SimpleNamespace``, a ``functools.cache`` wrapper), or
+    only the ``__dict__`` of an instance whose classes keep no C descriptor for it (a class that
+    defines ``__dict__`` itself, a subclass of ``asyncio.Future``), is not found. It visits each
+    object once, sorts it by its type alone (``_of_type``), reads a module, a bound method, a
+    static or class method, a property and a partial through C members of their base types
+    (``_MODULE_DICT`` to ``_PARTIAL_KEYWORDS``), and enters neither a module ``sys.modules`` holds
+    by its name nor the globals of a function of one (``_imported_namespace``), so it stays within
+    the code the worker got by value."""
     namespaces = dict[_ModuleVersion, dict[str, object]]()
     modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()
     # By id, beside each object, which keeps that id from going to another object meanwhile.
     seen = dict[int, object]()
     verdicts = dict[type, bool]()
-    readers = dict[type, tuple[_InstanceReader, ...]]()
+    readers = dict[type, fingerprint.InstanceReaders]()
     pending: list[object] = [sent]
     while pending:
         obj = pending.pop()
@@ -820,43 +863,39 @@ def _code_reached(sent: object) -> _Reached:
             continue
         seen[id(obj)] = obj
         pending.append(cls)
-        # By ``cls`` alone, never by ``isinstance`` (a class pattern of ``match``): where the type
-        # does not match, ``isinstance`` reads ``obj.__class__`` through the object's own
-        # ``__getattribute__``, which a lazy proxy (a ``lazy_object_proxy.Proxy``) answers by
-        # loading its target, and a target that fails to load would fail the pool's load.
-        if issubclass(cls, _stdlib_types.FunctionType):
-            function = cast("_stdlib_types.FunctionType", obj)
-            pending.extend(_function_parts(function))
-            version = _module_version(function.__globals__)
+        # Each object is sorted by its type alone: by ``_of_type`` where its branch reads it as
+        # that type, else by ``cls``, where its branch reads it as an exact type or only through
+        # C descriptors, which take any object (``_METHOD_FUNC`` to ``_PARTIAL_KEYWORDS``,
+        # ``_instance_parts``).
+        if _of_type(obj, _stdlib_types.FunctionType):
+            pending.extend(_function_parts(obj))
+            version = _module_version(obj.__globals__)
             if version is not None:
-                namespaces.setdefault(version, function.__globals__)
-            pending.extend(_entered(function.__globals__, seen))
-        elif issubclass(cls, _stdlib_types.ModuleType):
-            module = cast("_stdlib_types.ModuleType", obj)
-            version = _module_version(vars(module))
+                namespaces.setdefault(version, obj.__globals__)
+            pending.extend(_entered(obj.__globals__, seen))
+        elif _of_type(obj, _stdlib_types.ModuleType):
+            namespace = _MODULE_DICT(obj)
+            version = _module_version(namespace)
             if version is not None:
-                modules.setdefault(version, module)
-            pending.extend(_entered(vars(module), seen))
-        elif issubclass(cls, type):
-            held_class = cast("type", obj)
-            if _class_sent_by_value(held_class, verdicts):
+                modules.setdefault(version, obj)
+            pending.extend(_entered(namespace, seen))
+        elif _of_type(obj, type):
+            if _class_sent_by_value(obj, verdicts):
                 # A snapshot, as in ``_entered``.
-                pending.extend(tuple(vars(held_class).values()))
-                pending.extend(held_class.__bases__)
+                pending.extend(tuple(vars(obj).values()))
+                pending.extend(obj.__bases__)
         elif issubclass(cls, _stdlib_types.MethodType):
-            method = cast("_stdlib_types.MethodType", obj)
-            pending.extend((method.__func__, method.__self__))
-        elif issubclass(cls, (staticmethod, classmethod)):
-            wrapper = cast("staticmethod[..., object] | classmethod[Any, ..., object]", obj)
-            pending.append(wrapper.__func__)
+            pending.extend((_METHOD_FUNC(obj), _METHOD_SELF(obj)))
+        elif issubclass(cls, staticmethod):
+            pending.append(_STATICMETHOD_FUNC(obj))
+        elif issubclass(cls, classmethod):
+            pending.append(_CLASSMETHOD_FUNC(obj))
         elif issubclass(cls, property):
-            held_property = cast("property", obj)
-            pending.extend((held_property.fget, held_property.fset, held_property.fdel))
+            pending.extend((_PROPERTY_FGET(obj), _PROPERTY_FSET(obj), _PROPERTY_FDEL(obj)))
         elif issubclass(cls, functools.partial):
-            partial = cast("functools.partial[object]", obj)
-            pending.append(partial.func)
-            pending.extend(partial.args)
-            pending.extend(tuple(partial.keywords.values()))
+            pending.append(_PARTIAL_FUNC(obj))
+            pending.extend(_PARTIAL_ARGS(obj))
+            pending.extend(tuple(_PARTIAL_KEYWORDS(obj).values()))
         elif cls is dict:
             held = cast("dict[object, object]", obj)
             pending.extend(tuple(held))
@@ -883,67 +922,31 @@ def _class_sent_by_value(cls: type, verdicts: dict[type, bool]) -> bool:
     return verdict
 
 
-# A C descriptor ``_instance_parts`` reads an instance through, which runs no Python code: the
-# getset or member descriptor of its ``__dict__``, or the member descriptor of one of its slots.
-type _InstanceReader = _stdlib_types.GetSetDescriptorType | _stdlib_types.MemberDescriptorType
-
-
-def _instance_parts(obj: object, readers: dict[type, tuple[_InstanceReader, ...]]) -> list[object]:
+def _instance_parts(obj: object, readers: dict[type, fingerprint.InstanceReaders]) -> list[object]:
     """What ``_code_reached`` follows from ``obj``, an instance of a class cloudpickle sends by
     value, besides its class: the values of its ``__dict__`` and of the slots its classes declare,
-    read through the C descriptors its classes keep for them (``_instance_readers``), so neither a
-    ``__getattribute__`` or ``__getattr__`` of the class nor a ``__dict__`` property, which a lazy
-    proxy can define, runs; ``readers`` keeps each class's descriptors for the rest of one search."""
+    read through the C descriptors its classes keep for them (``fingerprint.instance_readers``),
+    so neither a ``__getattribute__`` or ``__getattr__`` of the class nor a ``__dict__`` property,
+    which a lazy proxy can define, runs; ``readers`` keeps each class's descriptors for the rest of
+    one search."""
     cls = type(obj)
-    descriptors = readers.get(cls)
-    if descriptors is None:
-        descriptors = readers[cls] = _instance_readers(cls)
+    found = readers.get(cls)
+    if found is None:
+        found = readers[cls] = fingerprint.instance_readers(cls)
+    dict_reader, slot_readers = found
     parts = list[object]()
-    for descriptor in descriptors:
+    if dict_reader is not None:
+        held: object = dict_reader.__get__(obj, cls)
+        if issubclass(type(held), dict):
+            # A snapshot, as in ``_entered``.
+            parts.extend(tuple(_DICT_VALUES(held)))
+    for slot_reader in slot_readers:
         try:
-            held: object = descriptor.__get__(obj, cls)
+            parts.append(slot_reader.__get__(obj, cls))
         except AttributeError:
             # An empty slot.
             continue
-        # No slot is named ``__dict__``: one declared so gives the class a ``__dict__`` instead.
-        if descriptor.__name__ != "__dict__":
-            parts.append(held)
-        elif issubclass(type(held), dict):
-            # A snapshot, as in ``_entered``.
-            parts.extend(tuple(cast("dict[str, object]", held).values()))
     return parts
-
-
-def _instance_readers(cls: type) -> tuple[_InstanceReader, ...]:
-    """The descriptors ``_instance_parts`` reads an instance of ``cls`` through: first, where a
-    class on its MRO holds one, the descriptor that the class that gave its instances a
-    ``__dict__`` keeps for it (a getset, or a member, as ``types.SimpleNamespace`` keeps), which
-    reads that ``__dict__`` also where a class before it defines a ``__dict__`` property; then the
-    member descriptor of each slot its classes declare. Each is taken only from the class it
-    belongs to (``__objclass__``): one copied into another class's dictionary raises
-    ``TypeError`` for that class's instances."""
-    dict_reader: _InstanceReader | None = None
-    slot_readers = list[_stdlib_types.MemberDescriptorType]()
-    for base in cls.__mro__:
-        namespace = vars(base)
-        held = namespace.get("__dict__")
-        if (
-            dict_reader is None
-            and (
-                type(held) is _stdlib_types.GetSetDescriptorType
-                or type(held) is _stdlib_types.MemberDescriptorType
-            )
-            and held.__objclass__ is base
-        ):
-            dict_reader = held
-        if "__slots__" in namespace:
-            # A snapshot, as in ``_entered``.
-            slot_readers.extend(
-                slot
-                for slot in tuple(namespace.values())
-                if type(slot) is _stdlib_types.MemberDescriptorType and slot.__objclass__ is base
-            )
-    return tuple(slot_readers) if dict_reader is None else (dict_reader, *slot_readers)
 
 
 def _entered(namespace: dict[str, object], seen: dict[int, object]) -> tuple[object, ...]:

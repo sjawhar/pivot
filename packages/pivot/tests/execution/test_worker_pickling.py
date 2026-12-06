@@ -39,6 +39,9 @@ import dataclasses
 import fractions
 import functools
 import gc
+import importlib.abc
+import importlib.machinery
+import importlib.util
 import io
 import logging
 import math
@@ -1862,7 +1865,7 @@ def test_a_function_of_a_version_the_jobs_code_lacks_loads_into_a_namespace_made
     assert next_get_value() == 0, "the next job's function should read the value it carried"
 
 
-def _helper_through_class(step: Callable[..., object]) -> object:
+def _helper_through_class(step: Callable[..., object]) -> type:
     """A class built at run time, which cloudpickle sends by value, whose method is ``step``."""
     return type("Holder", (), {"step": step})
 
@@ -1982,8 +1985,8 @@ def _helper_through_slot(step: Callable[..., object]) -> object:
 
 def _helper_through_class_of_an_instance(step: Callable[..., object]) -> object:
     """An instance of a class built at run time, which cloudpickle sends by value, whose class
-    attribute is ``step``."""
-    return type("Holder", (), {"step": step})()
+    attribute is ``step`` (``_helper_through_class``)."""
+    return _helper_through_class(step)()
 
 
 def _helper_through_bound_object(step: Callable[..., object]) -> object:
@@ -1993,8 +1996,8 @@ def _helper_through_bound_object(step: Callable[..., object]) -> object:
 
 def _helper_fail_to_load(proxy: object) -> NoReturn:
     """What a lazy proxy (``lazy_object_proxy.Proxy``) whose target fails to load does where its
-    ``__class__`` is read, as ``isinstance`` reads it where the type does not match, or its
-    ``__dict__``: it loads its target there."""
+    ``__class__`` is read, as ``isinstance`` reads it where the type does not match, its
+    ``__dict__``, or any other attribute: it loads its target there."""
     raise RuntimeError("the proxy's target failed to load")
 
 
@@ -2013,10 +2016,66 @@ def _helper_beside_an_object_whose_class_read_raises(step: Callable[..., object]
     return [_ProxyWhoseClassReadRaises(), step]
 
 
-def _helper_beside_an_instance_whose_dict_read_raises(step: Callable[..., object]) -> object:
-    """A list that holds ``step`` beside an instance of a class built at run time, which
-    cloudpickle sends by value, whose ``__dict__`` property raises (``_helper_fail_to_load``)."""
-    return [type("Proxy", (), {"__dict__": property(_helper_fail_to_load)})(), step]
+def _helper_through_an_instance_whose_dict_property_raises(step: Callable[..., object]) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose
+    ``__dict__`` property raises (``_helper_fail_to_load``), of a base built so too, which keeps
+    the C descriptor of the instance's real ``__dict__``; that dictionary holds ``step``."""
+    base = type("Base", (), {})
+    proxy = type("Proxy", (base,), {"__dict__": property(_helper_fail_to_load)})()
+    object.__setattr__(proxy, "step", step)
+    return proxy
+
+
+def _helper_through_an_instance_whose_metaclass_mro_read_raises(
+    step: Callable[..., object],
+) -> object:
+    """An instance of a class built at run time, which cloudpickle sends by value, whose
+    ``__dict__`` holds ``step``, and whose metaclass, built so too, has a ``__mro__`` property that
+    raises (``_helper_fail_to_load``)."""
+    meta = type("Meta", (type,), {"__mro__": property(_helper_fail_to_load)})
+    holder = meta("Holder", (), {})()
+    vars(holder)["step"] = step
+    return holder
+
+
+@final
+class _PartialWhoseAttributeReadsRaise(functools.partial[object]):
+    """A ``functools.partial`` whose every attribute read raises (``_helper_fail_to_load``)."""
+
+    @override
+    def __getattribute__(self, name: str) -> Any:
+        _helper_fail_to_load(self)
+
+
+def _helper_through_a_partial_whose_attribute_reads_raise(step: Callable[..., object]) -> object:
+    """A ``_PartialWhoseAttributeReadsRaise`` of ``step``."""
+    return _PartialWhoseAttributeReadsRaise(step)
+
+
+@final
+class _LoaderThatFails(importlib.abc.Loader):
+    """The loader of a module whose code raises as it runs."""
+
+    @override
+    def exec_module(self, module: types.ModuleType) -> NoReturn:
+        raise ImportError("the lazy module failed to load")
+
+
+def _helper_lazy_module(name: str, held: dict[str, object]) -> types.ModuleType:
+    """Module ``name``, holding ``held``, made lazy by ``importlib.util.LazyLoader`` over a
+    ``_LoaderThatFails``: it runs its code, which raises, where any attribute of it is read, its
+    ``__dict__`` among them."""
+    loader = importlib.util.LazyLoader(_LoaderThatFails())
+    module = importlib.util.module_from_spec(importlib.machinery.ModuleSpec(name, loader))
+    vars(module).update(held)
+    loader.exec_module(module)
+    return module
+
+
+def _helper_beside_a_lazy_module_that_fails_to_load(step: Callable[..., object]) -> object:
+    """A list that holds ``step`` beside a lazy module that ``sys.modules`` does not hold and
+    whose load raises (``_helper_lazy_module``)."""
+    return [_helper_lazy_module("wp_lazy_fails", {}), step]
 
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
@@ -2051,8 +2110,20 @@ def _helper_beside_an_instance_whose_dict_read_raises(step: Callable[..., object
             id="beside-an-object-whose-class-read-raises",
         ),
         pytest.param(
-            _helper_beside_an_instance_whose_dict_read_raises,
-            id="beside-an-instance-whose-dict-read-raises",
+            _helper_through_an_instance_whose_dict_property_raises,
+            id="instance-whose-dict-property-raises",
+        ),
+        pytest.param(
+            _helper_through_an_instance_whose_metaclass_mro_read_raises,
+            id="instance-whose-metaclass-mro-read-raises",
+        ),
+        pytest.param(
+            _helper_through_a_partial_whose_attribute_reads_raise,
+            id="partial-whose-attribute-reads-raise",
+        ),
+        pytest.param(
+            _helper_beside_a_lazy_module_that_fails_to_load,
+            id="beside-a-lazy-module-that-fails-to-load",
         ),
     ],
 )
@@ -2065,10 +2136,12 @@ def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_an
     ``__wrapped__``, a module copy, an item of a list, a tuple, a set, a frozenset or a dict (a
     value or a key), a ``functools.partial`` (its function, an argument or a keyword) or an
     instance of a class sent by value (its ``__dict__``, a slot or its class), a function of that
-    version that a pool's child sends back loads into that copy's globals: also where a list
-    holds the copy beside an object whose ``__class__`` read raises, or beside an instance of a
-    class sent by value whose ``__dict__`` read raises, as a lazy proxy's does where its target
-    fails to load."""
+    version that a pool's child sends back loads into that copy's globals. It does so too where a
+    list holds the copy beside an object whose ``__class__`` read raises or beside a lazy module
+    whose load raises, where a ``functools.partial`` whose attribute reads raise holds it, and
+    where the real ``__dict__`` of an instance of a class sent by value holds it while that
+    class's ``__dict__`` property or its metaclass's ``__mro__`` property raises, as reads of a
+    lazy proxy whose target fails to load raise."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(reached)
@@ -2107,6 +2180,16 @@ def _helper_imported_holding(
     return module
 
 
+def _helper_imported_lazy_module_holding(
+    monkeypatch: pytest.MonkeyPatch, step: Callable[..., object]
+) -> object:
+    """A lazy module that ``sys.modules`` holds by its name, holding ``step``, whose load raises
+    (``_helper_lazy_module``)."""
+    module = _helper_lazy_module("wp_lazy_fails", {"step": step})
+    monkeypatch.setitem(sys.modules, "wp_lazy_fails", module)
+    return module
+
+
 def _helper_imported_class_holding(
     monkeypatch: pytest.MonkeyPatch, step: Callable[..., object]
 ) -> object:
@@ -2123,6 +2206,7 @@ def _helper_imported_class_holding(
     [
         pytest.param(_helper_imported_holding, id="imported-module"),
         pytest.param(_helper_imported_class_holding, id="imported-class"),
+        pytest.param(_helper_imported_lazy_module_holding, id="imported-lazy-module"),
     ],
 )
 def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_name(
@@ -2131,8 +2215,9 @@ def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_nam
 ) -> None:
     """The search of a job's code stays within the code the worker got by value: a copy of a
     function that the stage function reaches only through a module ``sys.modules`` holds by its
-    name, or a class such a module holds, is not the job's own code, so a function of its version
-    that a pool's child sends back loads into a namespace made for the job."""
+    name, a lazy one whose load raises among them, which the search does not load, or a class such
+    a module holds, is not the job's own code, so a function of its version that a pool's child
+    sends back loads into a namespace made for the job."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(monkeypatch, reached)

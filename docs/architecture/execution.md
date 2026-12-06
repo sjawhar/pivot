@@ -138,13 +138,15 @@ own. In the worker, a version's namespace is the job's own for the length of the
 (`core.execute_stage_as_job`, which the engine submits for each stage): what a pool returns loads
 into the globals the stage's own code of that module runs in, found in the stage info the
 coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value and
-their instances, exact lists, tuples, sets, frozensets and dicts, and partials), so it, and an
-instance the stage built, read the stage's current module values, and the job's end drops it all,
-so nothing one stage sets that way reaches the next. Job code that only the items of another
-container hold (an `OrderedDict`, a `defaultdict`, a `deque`, a subclass of `list` or `dict`), or
-only an object of a class sent by reference (a `SimpleNamespace`, a `functools.cache` wrapper), is
-not found. A class sent by value gets the sender's class attributes on each load, undoing a task's
-change to one.
+their instances, bound methods, static and class methods and properties, exact lists, tuples, sets,
+frozensets and dicts, and partials), so it, and an instance the stage built, read the stage's
+current module values, and the job's end drops it all, so nothing one stage sets that way reaches
+the next. Job code that only the items of another container hold (an `OrderedDict`, a
+`defaultdict`, a `deque`, a subclass of `list` or `dict`), only an object of a class sent by
+reference (a `SimpleNamespace`, a `functools.cache` wrapper), or only the `__dict__` of an instance
+whose classes keep no C descriptor for it (a class that defines `__dict__` itself, a subclass of
+`asyncio.Future`), is not found. A class sent by value gets the sender's class attributes on each
+load, undoing a task's change to one.
 
 ### Pool Size
 
