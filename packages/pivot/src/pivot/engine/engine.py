@@ -718,7 +718,9 @@ class Engine:
     _reload_pending: set[str] | None
     _idle_condition: anyio.Condition
     # Held by each emit while it sends to the output stream, so that the events of one emit, as
-    # the two of a request's end (``_send_run_end``), reach it with no other event between them
+    # the two of a request's end (``_send_run_end``), reach it with no stage event and no other
+    # ``engine_state_changed`` event between them (a sink-state change, which the dispatcher
+    # sends without this lock, may come between)
     _emit_lock: anyio.Lock
     # The ids of the requests a reload emptied while a run was in progress
     # (``_end_unrun_request``), whose ends wait for the next ``idle`` or for the engine's end
@@ -1089,7 +1091,8 @@ class Engine:
     async def _emit_idle(self) -> None:
         """Emit ``engine_state_changed`` with state ``idle`` for the run that ended (``emit``),
         then the end of each request a reload emptied while a run was in progress
-        (``_send_held_run_ends``), with no other event among them."""
+        (``_send_held_run_ends``), with no stage event and no other ``engine_state_changed``
+        event among them."""
         run_id = self._current_run_id or ""
         async with self._emit_lock:
             await self._send_stamped(
@@ -1107,8 +1110,9 @@ class Engine:
     async def _send_run_end(self, run_id: str) -> None:
         """Send the end of a request dropped before its run started (``_end_unrun_request``):
         ``engine_state_changed`` with state ``active``, then with state ``idle``, both stamped
-        with ``run_id`` whatever run is in progress. The caller holds ``_emit_lock``, so no other
-        event comes between them. Changes neither the engine's state nor its run."""
+        with ``run_id`` whatever run is in progress. The caller holds ``_emit_lock``, so no stage
+        event and no other ``engine_state_changed`` event comes between them. Changes neither the
+        engine's state nor its run."""
         for state in (EngineState.ACTIVE, EngineState.IDLE):
             await self._send_stamped(
                 EngineStateChanged(type="engine_state_changed", state=state), run_id
@@ -1255,9 +1259,11 @@ class Engine:
     async def _emit_sink_state(self, event: SinkStateChanged) -> None:
         event["seq"] = self._next_seq()
         event["run_id"] = self._current_run_id or ""
-        # An emit that holds ``_emit_lock`` sends events that no other may come between: then
-        # the event goes to the sinks directly, as when the output stream is full
-        if self._output_send and not self._emit_lock.locked():
+        # Through the output stream, so the sinks get it in seq order; it may come between the two
+        # events of a dropped request's end (``_send_run_end``), which is no stage event and no
+        # other ``engine_state_changed`` event. It takes no ``_emit_lock``: the dispatcher, which
+        # drains the stream, emits it.
+        if self._output_send:
             try:
                 self._output_send.send_nowait(event)
                 return
@@ -1790,11 +1796,12 @@ class Engine:
         """End the id of a queued request dropped before its run started, because a reload
         removed every stage it names, as a run of no stage when a reply named that id:
         ``engine_state_changed`` with state ``active``, then with state ``idle``, both carrying
-        the id and nothing between them (``_send_run_end``), so a client that waits on it sees
-        its end. While no run is in progress the end goes out at once. While one is (a run that
-        started during a deferred reload's import), it waits for the next ``idle``, which ends
-        that run, or for the engine's end (``_held_run_ends``): the run's own events and its end
-        come first, so a client that waits on that run sees no other id's end before its own.
+        the id with no stage event and no other ``engine_state_changed`` event between them
+        (``_send_run_end``), so a client that waits on it sees its end. While no run is in
+        progress the end goes out at once. While one is (a run that started during a deferred
+        reload's import), it waits for the next ``idle``, which ends that run, or for the
+        engine's end (``_held_run_ends``): the run's own events and its end come first, so a
+        client that waits on that run sees no other id's end before its own.
         The engine's own state and run stay as they are. An id no reply named (a cancelled run's
         request) or no id needs no end."""
         run_id = request["run_id"]
