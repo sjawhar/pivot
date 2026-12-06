@@ -108,18 +108,26 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     the job's own code of that version and its module the job's own copy, found in the stage info
     the coordinator sent
     (`core._code_reached`: through functions, module copies, classes sent by value and their
-    instances, bound methods, static and class methods and properties, exact lists, tuples, sets,
-    frozensets and dicts, and partials), else ones made for the job, all dropped when the job
+    instances, bound methods, static and class methods and properties, partials, and dict, list,
+    tuple, set, frozenset and `collections.deque` containers and their subclasses).
+    The search reads elements through base implementations, including dict keys and values.
+    No subclass iteration method runs. This includes `OrderedDict`, `defaultdict` and
+    list/dict subclasses.
+    By-value container subclasses retain instance-state traversal too. Where the search finds
+    no namespace or module, the job makes one. All are dropped when the job
     ends. Every other versioned namespace load, including a reply from an ended job or a load
     outside a job, uses modules made for its message alone (`core._Message`), kept nowhere by the
     worker. Every by-value class load without a matching job tag also uses a class made only for
-    its message, including a class or base with no module version. Job code that only the items
-    of another container hold (an `OrderedDict`, a
-    `defaultdict`, a `deque`, a subclass of `list` or `dict`), only an
-    object of a class sent by reference (a `SimpleNamespace`, a `functools.cache` wrapper), or
-    only the `__dict__` of an instance whose classes keep no C descriptor for it (a class that
-    defines `__dict__` itself and has no base whose instances have a `__dict__`, or a class whose
-    only base is `asyncio.Future`), is not found. So what a pool returns to the same job reads the
+    its message, including a class or base with no module version.
+    The search does not follow elements of another container family, such as `array`
+    or a library container outside these six families. A module-level captured value of
+    such a type requires unsafe fingerprinting (`PIVOT_UNSAFE_FINGERPRINTING=1`).
+    Job code held only by an object of a class sent by reference
+    (a `SimpleNamespace`, a `functools.cache` wrapper) is not found.
+    Nor is code held only in an instance's `__dict__` when its classes keep no C descriptor for it.
+    Examples are a class defining `__dict__` without a base descriptor,
+    or a class whose only base is `asyncio.Future`.
+    So what a pool returns to the same job reads the
     stage's current module values, and nothing a job loaded reaches the next job's globals or classes.
     The version is the one whose module's dictionary is the function's globals or the module's
     own, found by identity, so a child sends on the version it got, else the worker's coordinator

@@ -851,6 +851,7 @@ _PARTIAL_KEYWORDS: Final = cast(
 # ``dict``'s own ``values``, typed for any receiver: the ``__dict__`` of an instance can be a
 # subclass of ``dict``, whose own ``values`` would run its code.
 _DICT_VALUES: Final = cast("typing.Callable[[object], Iterable[object]]", dict.values)
+_DICT_KEYS: Final = cast("typing.Callable[[object], Iterable[object]]", dict.__iter__)
 
 
 def _imported_namespace(namespace: dict[str, object]) -> bool:
@@ -953,29 +954,40 @@ _LEAVES: Final[frozenset[type]] = frozenset(
     {_stdlib_types.NoneType, bool, int, float, complex, str, bytes}
 )
 
-# The containers whose items ``_code_reached`` follows: these exact types, since iterating a
-# subclass can run its own code.
-_COLLECTIONS: Final[frozenset[type]] = frozenset({list, tuple, set, frozenset})
+# Base readers bypass Python iteration methods on container subclasses.
+_COLLECTION_READERS: Final = cast(
+    "tuple[tuple[type, typing.Callable[[object], Iterable[object]]], ...]",
+    (
+        (list, list.__iter__),
+        (tuple, tuple.__iter__),
+        (set, set.__iter__),
+        (frozenset, frozenset.__iter__),
+        (collections.deque, collections.deque.__iter__),
+    ),
+)
 
 
 def _code_reached(sent: object) -> _Reached:
-    """The namespace and the module of each module version that ``sent``, the stage info the
-    coordinator sent a job, reaches: each function's globals and each module copy, by its version
-    (``_module_version``), the first found for a version. It follows the class of each object;
-    functions' globals, closures, defaults and attributes (``_function_parts``); the attributes
-    and bases of classes cloudpickle sends by value and the attributes of their instances
-    (``_class_sent_by_value``, ``_instance_parts``); module copies' dictionaries; bound methods,
-    static and class methods and properties; the items of an exact ``list``, ``tuple``, ``set``,
-    ``frozenset`` and ``dict``, keys and values; and a ``functools.partial``'s function, arguments
-    and keywords. Nothing else, so job code that only the items of another container hold (an
-    ``OrderedDict``, a ``defaultdict``, a ``deque``, a subclass of ``list`` or ``dict``), only an
-    object of a class sent by reference (a ``SimpleNamespace``, a ``functools.cache`` wrapper), or
-    only the ``__dict__`` of an instance whose classes keep no C descriptor for it (a class that
-    defines ``__dict__`` itself and has no base whose instances have a ``__dict__``, or a class
-    whose only base is ``asyncio.Future``), is not found. It visits each object once and enters
-    neither a module ``sys.modules`` holds by its name nor the globals of a function of one
-    (``_imported_namespace``), though it follows the closure, defaults and attributes of each
-    function it meets."""
+    """Find the job-owned namespaces, module copies and classes in sent stage info.
+
+    Record the first namespace and module found for each version (``_module_version``).
+    Follow each object's class, function state (``_function_parts``), module copies'
+    dictionaries, method and property functions, and partials' functions, arguments and keywords.
+    Follow by-value classes' attributes and bases, and their instances' state
+    (``_class_sent_by_value``, ``_instance_parts``).
+
+    Read dict keys and values and list, tuple, set, frozenset and deque elements through base
+    implementations, including OrderedDict, defaultdict and other subclasses. No Python
+    iteration override runs.
+    Container subclasses sent by value keep instance-state traversal too. Elements of other
+    container families, such as array or library containers outside these six families, are not
+    followed. A module-level captured value of such a type requires unsafe fingerprinting.
+
+    Objects of by-reference classes, such as SimpleNamespace and functools.cache wrappers,
+    expose no instance state here. Nor does an instance whose classes keep no C descriptor for
+    its __dict__, such as a class defining __dict__ without a base descriptor, or a subclass of
+    asyncio.Future alone. Visit each object once. Enter neither imported modules nor their
+    functions' globals (``_imported_namespace``), but still follow those functions' other state."""
     namespaces = dict[_ModuleVersion, dict[str, object]]()
     modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()
     classes = set[type]()
@@ -1029,19 +1041,19 @@ def _code_reached(sent: object) -> _Reached:
             pending.append(_PARTIAL_FUNC(obj))
             pending.extend(_PARTIAL_ARGS(obj))
             pending.extend(tuple(_PARTIAL_KEYWORDS(obj).values()))
-        elif cls is dict:
-            held = cast("dict[object, object]", obj)
-            pending.extend(tuple(held))
-            pending.extend(tuple(held.values()))
-        elif cls in _COLLECTIONS:
-            pending.extend(tuple(cast("Iterable[object]", obj)))
-        elif _class_sent_by_value(cls, verdicts):
-            pending.extend(_instance_parts(obj, descriptors))
         else:
-            # An object of a builtin class, or of a class sent by reference (a library's,
-            # Pivot's own): its attributes are its library's, whose reads can run that library's
-            # code, so the search reads none of them and follows only its class.
-            pass
+            if issubclass(cls, dict):
+                pending.extend(tuple(_DICT_KEYS(obj)))
+                pending.extend(tuple(_DICT_VALUES(obj)))
+            else:
+                for base, read in _COLLECTION_READERS:
+                    if issubclass(cls, base):
+                        pending.extend(tuple(read(obj)))
+                        break
+            if _class_sent_by_value(cast("type", cls), verdicts):
+                pending.extend(_instance_parts(obj, descriptors))
+            # By-reference instances expose no state: reading their attributes can run
+            # library code. Container elements above use only their base implementations.
     return _Reached(
         namespaces=namespaces, modules=modules, class_versions=class_versions, classes=classes
     )

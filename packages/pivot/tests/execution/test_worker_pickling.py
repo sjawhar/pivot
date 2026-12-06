@@ -2338,6 +2338,39 @@ def _helper_fail_to_load(proxy: object) -> NoReturn:
     raise RuntimeError("the proxy's target failed to load")
 
 
+def _helper_through_deque(step: Callable[..., object]) -> object:
+    return collections.deque([step])
+
+
+def _helper_through_sequence_subclass(step: Callable[..., object], *, base: type) -> object:
+    """Store ``step`` in a container whose Python iterator must not run."""
+    holder = type("Holder", (base,), {"__iter__": _helper_fail_to_load})
+    return holder([step])
+
+
+def _helper_through_dict_subclass(step: Callable[..., object], *, as_key: bool) -> object:
+    """Store ``step`` in a dict whose Python readers must not run."""
+    holder = type(
+        "Holder",
+        (dict,),
+        {
+            "__iter__": _helper_fail_to_load,
+            "values": _helper_fail_to_load,
+            "keys": _helper_fail_to_load,
+            "items": _helper_fail_to_load,
+        },
+    )
+    entries: dict[object, object] = {step: "step"} if as_key else {"step": step}
+    return holder(entries)
+
+
+def _helper_through_container_subclass_state(step: Callable[..., object], *, base: type) -> object:
+    """Keep instance-state traversal for a by-value container subclass."""
+    holder = type("Holder", (base,), {"__iter__": _helper_fail_to_load})(())
+    vars(holder)["step"] = step
+    return holder
+
+
 @final
 class _ProxyWhoseClassReadRaises:
     """An object whose ``__class__`` read raises (``_helper_fail_to_load``)."""
@@ -2523,6 +2556,59 @@ def _helper_beside_a_lazy_module_that_fails_to_load(step: Callable[..., object])
         pytest.param(_helper_through_frozenset, id="frozenset"),
         pytest.param(_helper_through_dict_value, id="dict-value"),
         pytest.param(_helper_through_dict_key, id="dict-key"),
+        pytest.param(_helper_through_deque, id="deque"),
+        pytest.param(
+            functools.partial(_helper_through_dict_subclass, as_key=False),
+            id="dict-subclass-value",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_dict_subclass, as_key=True),
+            id="dict-subclass-key",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_sequence_subclass, base=list),
+            id="list-subclass",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_sequence_subclass, base=tuple),
+            id="tuple-subclass",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_sequence_subclass, base=set),
+            id="set-subclass",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_sequence_subclass, base=frozenset),
+            id="frozenset-subclass",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_sequence_subclass, base=collections.deque),
+            id="deque-subclass",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=dict),
+            id="dict-subclass-state",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=list),
+            id="list-subclass-state",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=tuple),
+            id="tuple-subclass-state",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=set),
+            id="set-subclass-state",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=frozenset),
+            id="frozenset-subclass-state",
+        ),
+        pytest.param(
+            functools.partial(_helper_through_container_subclass_state, base=collections.deque),
+            id="deque-subclass-state",
+        ),
         pytest.param(_helper_through_partial, id="partial"),
         pytest.param(_helper_through_partial_argument, id="partial-argument"),
         pytest.param(_helper_through_partial_keyword, id="partial-keyword"),
@@ -3109,6 +3195,32 @@ def test_a_stage_pool_sends_a_text_file_whose_copy_reads_each_line_on_as_the_fil
         sender_rest = list(iter(file.readline, ""))
 
     assert list(iter(loaded.readline, "")) == sender_rest, "the copy should read on as the file"
+
+
+@pytest.mark.parametrize(
+    "newline",
+    [
+        pytest.param(None, id="universal"),
+        pytest.param("", id="untranslated"),
+        pytest.param("\n", id="lf"),
+        pytest.param("\r", id="cr"),
+        pytest.param("\r\n", id="crlf"),
+    ],
+)
+def test_a_stage_pool_sends_a_text_file_after_a_bounded_readline_with_its_newline_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, newline: str | None
+) -> None:
+    """Row 34: a bounded read preserves the next two lines over distinguishable newline modes."""
+    path = tmp_path / "mixed.txt"
+    path.write_bytes(b"a\r\nb\rc\nd\r\ne\n")
+    _helper_install_override(monkeypatch)
+
+    with open(path, encoding="utf-8", newline=newline) as sender:
+        sender.readline(2)
+        loaded = pickle.loads(reduction.ForkingPickler.dumps(sender))
+        sender_next = [sender.readline(), sender.readline()]
+
+    assert [loaded.readline(), loaded.readline()] == sender_next, "the copy should read as the file"
 
 
 def test_a_stage_pool_leaves_a_text_file_where_it_was_when_its_rest_does_not_decode(

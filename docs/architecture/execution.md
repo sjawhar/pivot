@@ -124,10 +124,15 @@ Inside what goes by value, `ForkingPickler`'s own reducers still apply, so a `Qu
 that a nested process target captures passes its descriptors to the child, but for its reducer of a
 `functools.partial`, which drops the attributes `functools.update_wrapper` sets; a module copy
 that has a version goes by value even where `sys.modules` holds another module of its name; a text
-file open for reading arrives as a copy whose `readline()` splits its text as the file's own
-`readline()` does from its start and from where the sender had read to, so each `readline()` of it
-from there returns the file's; and `sys.stdin`, `sys.stdout` and `sys.stderr` keep cloudpickle's
-handling, while any other file open for update is refused.
+file open for reading arrives as a copy whose unbounded `readline()` calls return the sender's
+lines from its start and from where the sender had read to. `sys.stdin`, `sys.stdout` and
+`sys.stderr` keep cloudpickle's handling, while any other file open for update is refused.
+
+`TextIOWrapper` exposes no attribute for its `newline` argument. Pivot infers the copy's mode
+from how the sender splits its text. Some text, such as a file with only CRLF line endings,
+does not distinguish modes. A later bounded `read(n)` or `readline(n)` that ends between CR
+and LF can then make the copy's next `readline()` split differently from the sender's.
+Unbounded `readline()` sequences still match.
 
 ### Module globals in a stage's pool
 
@@ -146,18 +151,25 @@ loads into the job's own namespace or module (`core.execute_stage_as_job`, which
 for each stage): what a pool returns to the same job loads into the globals the stage's own code of
 that module runs in, found in the stage info the
 coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value and
-their instances, bound methods, static and class methods and properties, exact lists, tuples, sets,
-frozensets and dicts, and partials), so it, and an instance the stage built, read the stage's
+their instances, bound methods, static and class methods and properties, partials, and dict,
+list, tuple, set, frozenset and `collections.deque` containers and their subclasses).
+The search reads container elements through base implementations, including dict keys and
+values, without invoking subclass iteration methods. This includes `OrderedDict`, `defaultdict`
+and list/dict subclasses. By-value container subclasses also retain instance-state traversal.
+The returned code and an instance the stage built read the stage's
 current module values, and the job's end drops it all, so nothing one stage sets that way reaches
 the next. Every other versioned namespace load, including a reply from an ended job or a load outside
 a job, uses namespaces and modules made for its message alone, which the worker keeps nowhere.
 Every by-value class load without a matching job tag also uses a class made only for its message,
 including a class or base with no module version.
-Job code that only the items of another container hold (an `OrderedDict`, a
-`defaultdict`, a `deque`, a subclass of `list` or `dict`), only an object of a class sent by
-reference (a `SimpleNamespace`, a `functools.cache` wrapper), or only the `__dict__` of an instance
-whose classes keep no C descriptor for it (a class that defines `__dict__` itself and has no base
-whose instances have a `__dict__`, or a class whose only base is `asyncio.Future`), is not found.
+Job code held only in the elements of another container family, such as `array` or a library
+container that subclasses none of those six types, is not found through its elements.
+A module-level captured value of such a type requires unsafe fingerprinting
+(`PIVOT_UNSAFE_FINGERPRINTING=1`). Code held only by an object of a class sent by reference
+(a `SimpleNamespace`, a `functools.cache` wrapper), or only in the `__dict__` of an instance
+whose classes keep no C descriptor for it, is also not found. Examples of the latter are a class
+that defines `__dict__` itself without a base descriptor, or a class whose only base is
+`asyncio.Future`.
 A class sent by value gets the sender's class attributes on each load of the same job, undoing a
 task's change to one.
 
