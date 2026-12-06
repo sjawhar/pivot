@@ -4737,36 +4737,30 @@ def test_job_end_wait_process_leaves_an_open_executor_with_its_worker() -> None:
         _helper_bounded_wait(functools.partial(pool.shutdown, wait=True))
 
 
+@pytest.mark.parametrize(
+    ("context", "is_loky_process"),
+    [
+        pytest.param(None, True, id="loky"),
+        pytest.param(_SPAWN, False, id="spawn"),
+    ],
+)
 @pytest.mark.usefixtures("leftover_children_stopped")
-def test_job_end_wait_process_leaves_an_open_loky_executor_with_its_worker() -> None:
+def test_job_end_wait_process_leaves_an_open_loky_executor_with_its_worker(
+    context: multiprocessing.context.BaseContext | None,
+    is_loky_process: bool,
+) -> None:
     """Row 33, preservation: an open ``loky`` executor used in one job stays open through the
     job-end wait, and its worker, which its manager thread's ``processes`` holds, is not swept:
-    the next job's task runs on the same worker."""
-    executor = loky.ProcessPoolExecutor(max_workers=1)
-    try:
-        first_job = executor.submit(os.getpid).result(timeout=_BOUND_S)
-
-        _helper_bounded_wait(worker._wait_for_stage_pools)
-
-        next_job = executor.submit(os.getpid).result(timeout=_BOUND_S)
-        assert next_job == first_job, "the next job should run on the same worker"
-    finally:
-        _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
-
-
-@pytest.mark.usefixtures("leftover_children_stopped")
-def test_job_end_wait_process_leaves_an_open_loky_executor_on_spawn_with_its_worker() -> None:
-    """Row 33, preservation: an open ``loky`` executor on the ``spawn`` context starts
-    ``SpawnProcess`` workers, which the child sweep's ``LokyProcess`` class test misses. Used in
-    one job, it keeps its worker, which its manager thread's ``processes`` holds, through the
-    job-end wait: the worker stays alive, and the next job's task runs on it."""
+    the worker stays alive, and the next job's task runs on it. On loky's own context the worker
+    is a ``LokyProcess`` of either copy of loky; on the ``spawn`` context it is a
+    ``SpawnProcess``, which the child sweep's ``LokyProcess`` class test misses."""
     before = set(multiprocessing.active_children())
-    executor = loky.ProcessPoolExecutor(max_workers=1, context=_SPAWN)
+    executor = loky.ProcessPoolExecutor(max_workers=1, context=context)
     try:
         first_job = executor.submit(os.getpid).result(timeout=_BOUND_S)
         (executor_worker,) = _helper_children_since(before)
-        assert not isinstance(executor_worker, _LOKY_PROCESSES), (
-            "the executor's worker should not be a LokyProcess of either copy of loky"
+        assert isinstance(executor_worker, _LOKY_PROCESSES) == is_loky_process, (
+            "the worker should be a LokyProcess of either copy of loky only on loky's context"
         )
         assert executor_worker.pid == first_job, "job 1 should run on the executor's worker"
 

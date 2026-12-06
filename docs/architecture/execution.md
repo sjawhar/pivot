@@ -202,11 +202,10 @@ immediately. The wait never exits the worker on its own.
   is joined only once per job-end wait, even if another reaper collected it and
   `multiprocessing` still lists it as active.
   The sweep leaves every `LokyProcess` alone, of `loky` or of joblib's copy: both copies register
-  the `loky` start method, and joblib's workers carry the class of whichever registration stands
-  (in a worker, `loky.backend.process.LokyProcess`). It also leaves alone the workers that an
-  open executor's manager thread holds in `processes`, so an open `loky` executor on the `spawn`
-  context keeps its `SpawnProcess` workers. A shut-down `loky` executor's workers are joined
-  through its manager thread.
+  the `loky` start method, and joblib's workers carry the class of whichever registration stands.
+  It also leaves alone the workers that an open executor's manager thread holds in `processes`,
+  so an open `loky` executor on the `spawn` context keeps its `SpawnProcess` workers. A shut-down
+  `loky` executor's workers are joined through its manager thread.
 
 Within the four limits below, and unless the stage was stopped, results load before the job
 ends, not during the next stage. The worker repeats the checks after a pass that waited for

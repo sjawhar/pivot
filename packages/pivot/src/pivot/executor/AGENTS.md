@@ -190,7 +190,7 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     wait). Keep each swept child for this job-end wait so an already-reaped child still in
     `active_children()` is not joined again. Leave every `LokyProcess` alone, loky's or that of
     joblib's copy: both copies register the `loky` start method, and joblib's workers carry the
-    class of whichever registration stands (in a worker, `loky.backend.process.LokyProcess`).
+    class of whichever registration stands.
     An open executor's workers stay its own through its manager thread's `processes`, so an open
     `loky` executor on the `spawn` context keeps its `SpawnProcess` workers; a shut-down `loky`
     executor's manager thread joins its workers. Repeat after a pass that waited
