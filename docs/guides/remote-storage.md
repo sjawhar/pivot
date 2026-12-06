@@ -72,9 +72,11 @@ Raw inspection under a valid key with `config get`, or a file listing with `conf
 or `--global`, keeps the supported remote value forms readable with exit 0, including in JSON.
 It leaves the file unchanged. Raw listings show masked names as `***:<n>`, where `<n>` is the
 1-based position among all of that file's remote entries, accepted entries included. Text and
-JSON use the same name. A literal `***` stays literal; a literal `***:2` is unsafe because it
-contains `:` and is masked with its actual position. No entry is lost through name masking in
-the JSON object. Refusal lines continue to use plain `***`, not an ordinal.
+JSON use the same name, except that in JSON a name whose text an earlier entry already holds
+(such as a YAML integer `7` and a string `'7'`) shows as `***:<n>`. A literal `***` stays
+literal; a literal `***:2` is unsafe because it contains `:` and is masked with its actual
+position. No entry is lost in the JSON object. Refusal lines continue to use plain `***`, not an
+ordinal.
 
 Valid URLs stay whole in raw output; refused or unparsed URLs use the scheme-only mask.
 Bytes and YAML-tagged scalars are checked through their URL content; bytes keep their

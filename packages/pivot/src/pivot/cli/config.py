@@ -68,20 +68,24 @@ def _redact_remote_value(value: Any) -> Any:
 def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
     """Prepare remote JSON, numbering unsafe names only when listing a raw file.
 
-    A name `json.dumps` writes as a key (an integer, a float, a boolean, null) stays as YAML read
-    it; any other name gets the text the text form shows, after the same name rule.
+    Each name becomes text: an integer, a float, a boolean or null as `display.to_json` writes
+    it as a key; any other name as the text form shows it, after the remote name rule. A name
+    whose text an earlier entry already holds shows as `***:<n>`, its place among the entries,
+    so every entry keeps a key of its own.
     """
     if not isinstance(value, dict):
         return _redact(_redact_remote_value(value))
     remotes = cast("dict[object, Any]", value)
-    return {
-        (
-            name
-            if name is None or isinstance(name, (int, float))
-            else display.redact_remote_name(str(name), position=position if raw_listing else None)
-        ): _redact(_redact_remote_value(url))
-        for position, (name, url) in enumerate(remotes.items(), start=1)
-    }
+    shown = dict[str, Any]()
+    for position, (name, url) in enumerate(remotes.items(), start=1):
+        if name is None or isinstance(name, (int, float)):
+            key = display.to_json(name).strip('"')
+        else:
+            key = display.redact_remote_name(str(name), position=position if raw_listing else None)
+        if key in shown:
+            key = display.remote_name_placeholder(position)
+        shown[key] = _redact(_redact_remote_value(url))
+    return shown
 
 
 def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tuple[Any, ...], Any]:

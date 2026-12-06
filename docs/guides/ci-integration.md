@@ -133,7 +133,9 @@ Raw output keeps valid URLs whole and shows refused or unparsed URLs by their sc
 listings, where `<n>` is its 1-based position among all entries in that file's `remotes`
 mapping. Text and JSON use the same positions. Harmless names, including a literal `***`, stay
 visible. A literal `***:2` is itself masked with its actual position, so name masking cannot
-overwrite another entry in the JSON object. Refusal errors use plain `***` instead.
+overwrite another entry in the JSON object. In JSON, a name whose text an earlier entry already
+holds, such as a YAML integer `7` and a string `'7'`, also shows as `***:<n>`. Refusal errors
+use plain `***` instead.
 
 A remote list, mapping or YAML `!!set` shows only its kind, even for a whole `remotes` list or
 set, without parsing its contents. Sets show as `a set` in raw output and merged-config errors.

@@ -440,6 +440,12 @@ def test_raw_config_list_shows_a_whole_remotes_container_by_its_kind(
             id="float-name",
         ),
         pytest.param(
+            b"remotes:\n  .inf: s3://good/x\n",
+            {"remotes": {"Infinity": "s3://good/x"}},
+            "remotes.inf = s3://good/x (",
+            id="inf-name",
+        ),
+        pytest.param(
             b"remotes:\n  true: s3://good/x\n",
             {"remotes": {"true": "s3://good/x"}},
             "remotes.True = s3://good/x (",

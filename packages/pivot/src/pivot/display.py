@@ -67,10 +67,15 @@ def redact_remote_url(url: str) -> str:
     return "***"
 
 
+def remote_name_placeholder(position: int | None) -> str:
+    """The text a hidden remote name shows: ``***``, or ``***:<n>`` with its file position."""
+    return "***" if position is None else f"***:{position}"
+
+
 def redact_remote_name(name: str, *, position: int | None = None) -> str:
     """Hide an unsafe remote name, using its file position only for raw inspection."""
     if "@" in name or ":" in name or "/" in name or CONTROL_CHARACTER.search(name):
-        return "***" if position is None else f"***:{position}"
+        return remote_name_placeholder(position)
     return name
 
 
