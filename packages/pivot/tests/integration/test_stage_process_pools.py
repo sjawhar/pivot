@@ -671,11 +671,11 @@ with Pipeline("warm") as pipeline:
 def test_a_stage_run_again_on_a_warm_worker_reads_the_module_values_it_set(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A stage's output depends on its own inputs, never on what ran before it on its worker. Two
-    runs of one stage on one warm worker each set a module global, `LIMIT`, before their pools
-    return instances of a pipeline.py dataclass whose method reads it: each run's instances, and
-    an instance it builds after the pool, read the value that run set, 2 for variant `two` and 3
-    for variant `three`, whichever runs first, as each does when it runs alone."""
+    """What one run of a stage sets in a module of pipeline.py never reaches the next run on the
+    same warm worker. Two runs of one stage on one worker each set a module global of pipeline.py,
+    `LIMIT`, before their pools return instances of a pipeline.py dataclass whose method reads it:
+    each run's instances, and an instance it builds after the pool, read the value that run set, 2
+    for variant `two` and 3 for variant `three`, as each does when it runs alone."""
     root, home = helpers.git_project(tmp_path)
     (root / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 1\n")
     (root / "pipeline.py").write_text(_WARM_PIPELINE)
@@ -687,3 +687,179 @@ def test_a_stage_run_again_on_a_warm_worker_reads_the_module_values_it_set(
         for variant in ("two", "three")
     }
     assert outputs == {"two": "T,T,F,F False", "three": "T,T,T,F True"}, out
+
+
+# Two stages on one warm worker (`core.max_workers` 1). The first sets a module global of
+# pipeline.py, `EXTRA`, and a class attribute of a pipeline.py class, then shuts its pool down
+# without waiting, while a task is still pending. That task waits for the second stage to start,
+# then returns a function of pipeline.py that reads `EXTRA` and an instance of the class, which the
+# worker loads while the second stage runs. The second stage's code names no `EXTRA`. It reads its
+# own namespace and the class attribute before it lets the task return, and again once the result
+# has loaded. `@GO@` and `@DONE@` are the paths of the files through which the two meet.
+_LATE_RESULT_PIPELINE = """\
+import concurrent.futures
+import dataclasses
+import multiprocessing
+import os
+import pathlib
+import time
+import typing
+
+from pivot import Pipeline, stage
+
+EXTRA = "module"
+GO = "@GO@"
+DONE = "@DONE@"
+
+
+@dataclasses.dataclass(frozen=True)
+class Box:
+    v: int
+    scale: typing.ClassVar[int] = 1
+
+
+def read_extra() -> str:
+    return EXTRA
+
+
+def _wait_for(path: str) -> None:
+    deadline = time.monotonic() + 120
+    while not os.path.exists(path) and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+
+def late_result(x: int) -> tuple[typing.Callable[[], str], Box]:
+    _wait_for(GO)
+    result = (read_extra, Box(x))
+    pathlib.Path(DONE).write_text("done")
+    return result
+
+
+def _namespace() -> dict[str, object]:
+    return _namespace.__globals__
+
+
+@stage
+def leaves_pool() -> str:
+    global EXTRA
+    EXTRA = "first stage"
+    Box.scale = 5
+    pool = concurrent.futures.ProcessPoolExecutor(
+        1, mp_context=multiprocessing.get_context("spawn")
+    )
+    pool.submit(late_result, 50)
+    pool.shutdown(wait=False)
+    return "left"
+
+
+@stage
+def runs_next(previous: str) -> str:
+    before = ("EXTRA" in _namespace(), Box.scale)
+    pathlib.Path(GO).write_text("go")
+    _wait_for(DONE)
+    # The result unpickles in the worker right after the task returns.
+    time.sleep(5)
+    after = ("EXTRA" in _namespace(), _namespace().get("EXTRA"), Box.scale)
+    return f"{before} {after}"
+
+
+with Pipeline("late") as pipeline:
+    runs_next(leaves_pool())
+"""
+
+
+def test_a_result_of_a_pool_an_ended_stage_left_running_reaches_nothing_of_the_next_stage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33 on the real surface: what a stage's pool returns after the stage ended, because the
+    stage shut it down without waiting, never reaches the next stage on the same warm worker. The
+    next stage's own namespace gains no global of the first stage that its code does not name, and
+    a class attribute the first stage set does not come back in place of the next stage's own."""
+    root, home = helpers.git_project(tmp_path)
+    (root / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 1\n")
+    pipeline = _LATE_RESULT_PIPELINE.replace("@GO@", str(tmp_path / "go")).replace(
+        "@DONE@", str(tmp_path / "done")
+    )
+    (root / "pipeline.py").write_text(pipeline)
+
+    out = helpers.ok(helpers.run_pivot(root, home, "repro"))
+
+    assert (tmp_path / "done").exists(), out
+    output = (root / "data" / "late" / "runs_next.txt").read_text()
+    assert output == "(False, 1) (False, None, 1)", out
+
+
+# A stage that reaches the functions and the class of the project's tools.py only through a
+# module-level OrderedDict of pipeline.py, which Pivot fingerprints only with unsafe fingerprinting
+# on. It sets tools.py's `LIMIT` through a function of tools.py, builds an instance of its class,
+# runs a pool that returns instances of the class, sets `LIMIT` again, and reads the method of
+# each instance, which reads `LIMIT`.
+_REACHED_THROUGH_A_CONTAINER_PIPELINE = """\
+import collections
+import concurrent.futures
+import multiprocessing
+
+import tools
+from pivot import Pipeline, stage
+
+TOOLS = collections.OrderedDict(set_limit=tools.set_limit, make_box=tools.make_box, Box=tools.Box)
+
+
+@stage
+def through_container() -> str:
+    TOOLS["set_limit"](1)
+    built = TOOLS["Box"](2)
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        boxes = list(pool.map(TOOLS["make_box"], range(4), timeout=60))
+    TOOLS["set_limit"](3)
+    flags = ",".join("T" if box.ok() else "F" for box in boxes)
+    return f"{flags} {built.ok()}"
+
+
+with Pipeline("container") as pipeline:
+    through_container()
+"""
+
+_TOOLS = """\
+import dataclasses
+
+LIMIT = 10
+
+
+def set_limit(value: int) -> None:
+    global LIMIT
+    LIMIT = value
+
+
+@dataclasses.dataclass(frozen=True)
+class Box:
+    v: int
+
+    def ok(self) -> bool:
+        return self.v < LIMIT
+
+
+def make_box(x: int) -> Box:
+    return Box(x)
+"""
+
+
+def test_a_stage_that_reaches_a_module_only_through_a_container_reads_its_own_module_values(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The job's own code of a module version is the namespace what a pool returns loads into,
+    however the job's code holds that module's functions: here only through an OrderedDict. After
+    the pool returns, the instances it returned and an instance the stage built read the `LIMIT`
+    the stage set last, 3, as in a plain program."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(_REACHED_THROUGH_A_CONTAINER_PIPELINE)
+    (root / "tools.py").write_text(_TOOLS)
+
+    out = helpers.ok(
+        helpers.run_pivot(root, home, "repro", extra_env={"PIVOT_UNSAFE_FINGERPRINTING": "1"})
+    )
+
+    output = (root / "data" / "container" / "through_container.txt").read_text()
+    assert output == "T,T,T,F True", out
