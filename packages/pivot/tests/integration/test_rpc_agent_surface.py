@@ -37,7 +37,8 @@ sandbox that forbids process signals included:
   test_run_with_a_non_boolean_return_run_id_is_refused,
   test_run_notification_with_return_run_id_gets_no_reply_and_does_not_wait,
   test_request_after_a_waiting_run_on_one_connection_gets_its_reply_after_it,
-  test_run_the_engine_refuses_returns_the_pipeline_error;
+  test_run_the_engine_refuses_returns_the_pipeline_error,
+  test_run_drops_the_stages_a_reload_removed_while_it_waited_for_the_engine;
 - the restart queue: test_run_while_a_replay_waits_returns_its_id,
   test_cancel_after_a_queued_restart_still_runs_the_restart_under_its_id,
   test_two_runs_queued_during_one_run_share_one_id, test_every_run_request_path_answers_once,
@@ -50,7 +51,8 @@ sandbox that forbids process signals included:
   test_cancelled_run_replays_at_its_end_when_a_reload_empties_its_restart,
   test_explicit_cancel_drops_the_cancelled_run_when_a_reload_empties_its_restart,
   test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named,
-  test_run_that_starts_as_a_run_ends_after_a_reload_that_starts_no_run_carries_its_id;
+  test_run_that_starts_as_a_run_ends_after_a_reload_that_starts_no_run_carries_its_id,
+  test_cancelled_run_merged_with_a_queued_request_drops_the_stages_a_reload_removed;
 - ``set_on_error`` and the requests that wait: test_set_on_error_reaches_a_queued_restart,
   test_set_on_error_reaches_a_held_request, test_set_on_error_merges_no_two_waiting_requests,
   test_set_on_error_during_a_run_reaches_its_restart,
@@ -591,24 +593,20 @@ async def test_silent_connection_stays_open(tmp_path: pathlib.Path) -> None:
 class _ListenerOutOfDescriptors(anyio.abc.SocketListener):
     """The server's listener, whose ``accept`` fails as an ``accept`` does when the process has
     no file descriptor left (EMFILE) at each turn ``failing`` names (0: the first ``accept``);
-    each other ``accept`` is the listener's own. A failed ``accept`` raises what ``raised`` makes
-    of its ``OSError``; ``failures`` holds each of those ``OSError`` values."""
+    each other ``accept`` is the listener's own. A failed ``accept`` raises what anyio's listener
+    raises for that ``OSError``: an ``anyio.BrokenResourceError`` caused by it (anyio 4.12.1,
+    ``anyio/_backends/_asyncio.py`` lines 1578-1582, and ``anyio/_backends/_trio.py`` lines
+    377-378, which ``UNIXSocketListener.accept`` reaches at line 509). ``failures`` holds each
+    of those ``OSError`` values."""
 
     failures: list[OSError]
     _failing: frozenset[int]
-    _raised: Callable[[OSError], Exception]
     _turns: int
     _listener: anyio.abc.SocketListener
 
-    def __init__(
-        self,
-        listener: anyio.abc.SocketListener,
-        failing: Collection[int],
-        raised: Callable[[OSError], Exception],
-    ) -> None:
+    def __init__(self, listener: anyio.abc.SocketListener, failing: Collection[int]) -> None:
         self._listener = listener
         self._failing = frozenset(failing)
-        self._raised = raised
         self._turns = 0
         self.failures = list[OSError]()
 
@@ -624,7 +622,7 @@ class _ListenerOutOfDescriptors(anyio.abc.SocketListener):
         if turn in self._failing:
             failure = OSError(errno.EMFILE, os.strerror(errno.EMFILE))
             self.failures.append(failure)
-            raise self._raised(failure)
+            raise anyio.BrokenResourceError from failure
         return await self._listener.accept()
 
     @override
@@ -632,43 +630,19 @@ class _ListenerOutOfDescriptors(anyio.abc.SocketListener):
         await self._listener.aclose()
 
 
-def _helper_raised_by_anyio(failure: OSError) -> Exception:
-    """What the server's real listener raises for ``failure``, the ``OSError`` of an ``accept``
-    while the listener is open: an ``anyio.BrokenResourceError`` caused by it, as
-    ``UNIXSocketListener.accept`` in anyio's asyncio backend raises it (anyio 4.12.1,
-    anyio/_backends/_asyncio.py line 1582: ``raise BrokenResourceError from exc``)."""
-    broken = anyio.BrokenResourceError()
-    broken.__cause__ = failure
-    return broken
-
-
-def _helper_raised_bare(failure: OSError) -> Exception:
-    """``failure`` itself, as a listener that does not wrap the ``OSError`` raises it."""
-    return failure
-
-
-# The two forms in which a failed ``accept`` reaches the server
-_ACCEPT_FAILURE_FORMS = [
-    pytest.param(_helper_raised_by_anyio, id="anyio-broken-resource"),
-    pytest.param(_helper_raised_bare, id="bare-oserror"),
-]
-
-
 def _helper_listening_out_of_descriptors(
-    monkeypatch: pytest.MonkeyPatch,
-    failing: Collection[int],
-    raised: Callable[[OSError], Exception],
+    monkeypatch: pytest.MonkeyPatch, failing: Collection[int]
 ) -> list[_ListenerOutOfDescriptors]:
     """Make each server from now on listen through a ``_ListenerOutOfDescriptors`` that fails
-    the turns ``failing`` names, raising what ``raised`` makes of each failure. Returns the list
-    of those listeners, which each server that starts adds its own to."""
+    the turns ``failing`` names. Returns the list of those listeners, which each server that
+    starts adds its own to."""
     listen = agent_rpc.AgentRpcSource._listen
     listeners = list[_ListenerOutOfDescriptors]()
 
     async def _listen_out_of_descriptors(
         source: agent_rpc.AgentRpcSource,
     ) -> anyio.abc.SocketListener:
-        listener = _ListenerOutOfDescriptors(await listen(source), failing, raised)
+        listener = _ListenerOutOfDescriptors(await listen(source), failing)
         listeners.append(listener)
         return listener
 
@@ -687,12 +661,8 @@ def _helper_accept_records(caplog: pytest.LogCaptureFixture) -> list[tuple[int, 
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("raised", _ACCEPT_FAILURE_FORMS)
 async def test_accept_error_does_not_stop_the_server(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    raised: Callable[[OSError], Exception],
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An ``accept`` that fails with EMFILE, as when the process has no file descriptor left,
     does not stop the server: it logs a warning that names the ``OSError``, accepts again, and a
@@ -701,7 +671,7 @@ async def test_accept_error_does_not_stop_the_server(
     listener fails its first ``accept``."""
     socket_path = tmp_path / "agent.sock"
     caplog.set_level(logging.WARNING, logger=agent_rpc.__name__)
-    listeners = _helper_listening_out_of_descriptors(monkeypatch, {0}, raised)
+    listeners = _helper_listening_out_of_descriptors(monkeypatch, {0})
 
     async with (
         _helper_serving(socket_path) as engine_queue,
@@ -725,20 +695,16 @@ async def test_accept_error_does_not_stop_the_server(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("raised", _ACCEPT_FAILURE_FORMS)
 async def test_accept_failures_log_one_warning_until_an_accept_succeeds(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    raised: Callable[[OSError], Exception],
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Two ``accept`` calls fail with EMFILE, then one succeeds, then one fails again: the
     first failure after a start or a success logs a warning, and each failure after it only a
     debug line, so a lack of file descriptors does not log a line for each try. Each line names
-    the ``OSError``, also when the listener raises it as an ``anyio.BrokenResourceError``."""
+    the ``OSError``, which the listener raises as an ``anyio.BrokenResourceError`` caused by it."""
     socket_path = tmp_path / "agent.sock"
     caplog.set_level(logging.DEBUG, logger=agent_rpc.__name__)
-    listeners = _helper_listening_out_of_descriptors(monkeypatch, {0, 1, 3}, raised)
+    listeners = _helper_listening_out_of_descriptors(monkeypatch, {0, 1, 3})
 
     async with _helper_serving(socket_path), await _Connection.open(socket_path) as connection:
         replies = await connection.replies_before_probe()
@@ -1967,7 +1933,7 @@ async def test_request_after_a_waiting_run_on_one_connection_gets_its_reply_afte
             assert request["type"] == "run_requested", f"the engine got {request}"
             answers = request["reply"]
             assert answers is not None, "the server sent the run with no stream to answer on"
-            await answers.send({"run_id": run_id, "error": None})
+            await answers.send({"run_id": run_id, "error": None, "removed_stages": None})
             first = await connection.reply()
             second = await connection.reply()
 
@@ -2039,9 +2005,11 @@ class _StartedRun:
 
 class _StagesOnly:
     """A stand-in for the loaded pipeline that holds ``stages`` and no mapped stage: what the
-    restart queue reads to drop the stages a reload removed."""
+    restart queue reads to drop the stages a reload removed, and what the server reads to check
+    a ``run``'s stages. Like an engine with no pipeline, it resolved no state directory."""
 
     stages: list[str]
+    resolved_state_dirs: None = None
 
     def __init__(self, stages: list[str]) -> None:
         self.stages = stages
@@ -2058,7 +2026,9 @@ class _QueueEngine:
     """An engine whose runs only record that they started, driven as its input loop drives it,
     with no worker. The first run stays in progress until the test sets ``release``, as a run
     whose stage still runs does, and so does each later run that ``holds`` names by its index in
-    ``runs``, until the test sets its event; every other run ends at once."""
+    ``runs``, until the test sets its event; every other run ends at once. A run of a stage the
+    stand-in pipeline lacks raises ``StageNotFoundError`` before it starts, as the engine's own
+    run does (``Engine._orchestrate_execution``), and the error ends the engine."""
 
     eng: engine.Engine
     pipeline: _StagesOnly
@@ -2070,10 +2040,12 @@ class _QueueEngine:
         return self.pipeline
 
     async def orchestrate(self, **options: object) -> dict[str, object]:
+        stages = cast("list[str] | None", options["stages"])
+        unknown = [stage for stage in stages or [] if stage not in self.pipeline.stages]
+        if unknown:
+            raise exceptions.StageNotFoundError(unknown, available_stages=self.pipeline.stages)
         index = len(self.runs)
-        self.runs.append(
-            _StartedRun(self.eng._current_run_id, options["stages"], options["on_error"])
-        )
+        self.runs.append(_StartedRun(self.eng._current_run_id, stages, options["on_error"]))
         hold = self.release if index == 0 else self.holds.get(index)
         if hold is not None:
             with anyio.fail_after(_TIMEOUT):
@@ -2157,7 +2129,7 @@ async def test_run_while_a_replay_waits_returns_its_id(monkeypatch: pytest.Monke
             await queue.eng._handle_run_requested(_helper_rpc_request(queue.eng, ["p/b"], send))
         received = _helper_answers(answers)
 
-    assert received == [{"run_id": waiting["run_id"], "error": None}], (
+    assert received == [{"run_id": waiting["run_id"], "error": None, "removed_stages": None}], (
         f"the engine answered {received}, not with the waiting request's id"
     )
     assert queue.runs == [_StartedRun(waiting["run_id"], ["p/a", "p/b"], types.OnError.FAIL)]
@@ -2211,8 +2183,8 @@ async def test_two_runs_queued_during_one_run_share_one_id(monkeypatch: pytest.M
 class _PathCase(NamedTuple):
     """A path out of ``Engine._handle_run_requested``: ``drive`` takes the engine there with a
     ``run`` of ``p/b``. Then ``runs`` holds the stages of each run that started, and ``answer``
-    the one answer the request's reply stream gets: ``("run", <index of the run it names>)`` or
-    ``("error", <the pipeline error>)``."""
+    the one answer the request's reply stream gets: ``("run", <index of the run it names>)``,
+    ``("error", <the pipeline error>)`` or ``("removed", <the stages a reload removed>)``."""
 
     drive: Callable[[_QueueEngine, engine_types.RunRequested, pytest.MonkeyPatch], Awaitable[None]]
     runs: list[list[str]]
@@ -2296,11 +2268,32 @@ async def _helper_path_reload_emptied(
     await queue.eng._handle_run_requested(request)
 
 
+def _helper_watched(eng: engine.Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the engine a watched one, the only kind that reloads, whose startup snapshot has
+    ended."""
+    eng.add_source(sources.FilesystemSource(watch_paths=[pathlib.Path()]))
+    snapshot_taken = anyio.Event()
+    snapshot_taken.set()
+    monkeypatch.setattr(eng, "_startup_fingerprinted", snapshot_taken)
+
+
+async def _helper_path_stages_removed(
+    queue: _QueueEngine, request: engine_types.RunRequested, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reload removed the request's stage after the server checked it, before the watched
+    engine takes the request: the engine starts no run for it."""
+    _helper_watched(queue.eng, monkeypatch)
+    queue.pipeline.stages.remove("p/b")
+    await queue.eng._handle_run_requested(request)
+
+
 def _helper_answer_outcome(
     answer: engine_types.RunReply, runs: list[_StartedRun]
 ) -> tuple[str, object]:
     """``answer`` as ``_PathCase.answer`` gives it; a run id that names no started run gives
     ``("run", None)``."""
+    if answer["removed_stages"] is not None:
+        return "removed", answer["removed_stages"]
     if answer["error"] is not None:
         return "error", answer["error"]
     run_ids = [run.run_id for run in runs]
@@ -2335,6 +2328,10 @@ _PATH_CASES = [
     pytest.param(
         _PathCase(_helper_path_reload_emptied, [["p/b"]], ("run", 0)),
         id="request-a-reload-emptied",
+    ),
+    pytest.param(
+        _PathCase(_helper_path_stages_removed, [], ("removed", ["p/b"])),
+        id="stages-a-reload-removed",
     ),
 ]
 
@@ -2683,6 +2680,123 @@ async def test_explicit_cancel_drops_the_cancelled_run_when_a_reload_empties_its
     ], f"R is {run_r}; the engine emitted {emitted}"
 
 
+class _RemovedCase(NamedTuple):
+    """A ``run`` of ``stages``, with ``return_run_id``, of which a reload removes ``removed``
+    while it waits in the engine's input stream: ``runs`` holds the stages of each run that
+    starts, and ``reply`` the run's reply as ``_helper_run_reply_outcome`` gives it."""
+
+    stages: list[str]
+    removed: list[str]
+    return_run_id: bool
+    runs: list[list[str]]
+    reply: tuple[str, object]
+
+
+def _helper_run_reply_outcome(
+    reply: dict[str, object], runs: list[_StartedRun]
+) -> tuple[str, object]:
+    """A ``run`` reply as ``_RemovedCase.reply`` gives it: ``("accepted", None)``, ``("run",
+    <index of the run it names>)`` or ``("error", <its error>)``; a run id that names no started
+    run gives ``("run", None)``."""
+    if "error" in reply:
+        return "error", reply["error"]
+    if reply["result"] == "accepted":
+        return "accepted", None
+    run_id = _helper_named_run(reply)
+    run_ids = [run.run_id for run in runs]
+    return "run", run_ids.index(run_id) if run_id in run_ids else None
+
+
+_REMOVED_CASES = [
+    pytest.param(
+        _RemovedCase(["p/a", "p/gone"], ["p/gone"], False, [["p/a"]], ("accepted", None)),
+        id="some-left",
+    ),
+    pytest.param(
+        _RemovedCase(["p/a", "p/gone"], ["p/gone"], True, [["p/a"]], ("run", 0)),
+        id="some-left-with-return-run-id",
+    ),
+    pytest.param(
+        _RemovedCase(["p/d", "p/gone"], ["p/d", "p/gone"], False, [], ("accepted", None)),
+        id="none-left",
+    ),
+    pytest.param(
+        _RemovedCase(
+            ["p/d", "p/gone"],
+            ["p/d", "p/gone"],
+            True,
+            [],
+            ("error", {"code": -32001, "message": "Unknown stages: p/d, p/gone"}),
+        ),
+        id="none-left-with-return-run-id",
+    ),
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", _REMOVED_CASES)
+async def test_run_drops_the_stages_a_reload_removed_while_it_waited_for_the_engine(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: _RemovedCase
+) -> None:
+    """A ``run`` passes the server's stage check; then a reload removes some or all of its
+    stages while the request waits in the watched engine's input stream. The engine takes the
+    request without those stages: it runs the stages left, or, with none left, it starts no run
+    and a client that waits for an id gets -32001 naming the stages. The connection then
+    answers its next request. The reload is a change of the stand-in pipeline, as in the other
+    tests of the restart queue: the test drives the engine's input loop itself, so the engine
+    takes the request after the reload for certain, which a served engine's own loop does not
+    let a test arrange."""
+    socket_path = tmp_path / "agent.sock"
+    async with _helper_queue_engine(monkeypatch) as queue:
+        eng = queue.eng
+        _helper_watched(eng, monkeypatch)
+        # The server checks a run's stages against the engine's loaded pipeline
+        monkeypatch.setattr(eng, "_pipeline", queue.pipeline)
+        queue.release.set()
+        async with (
+            _helper_serving(socket_path, agent_rpc.AgentRpcHandler(engine=eng)) as engine_queue,
+            await _Connection.open(socket_path) as connection,
+        ):
+            params = {"stages": case.stages, "return_run_id": case.return_run_id}
+            await connection.send({"jsonrpc": "2.0", "method": "run", "params": params, "id": 1})
+            with anyio.fail_after(_TIMEOUT):
+                request = await engine_queue.receive()
+            for stage in case.removed:
+                queue.pipeline.stages.remove(stage)
+            # The drop the reload makes once its import ends (`Engine._reload_and_rerun`)
+            await eng._drop_removed_stages_from_queue()
+            await eng._handle_input_event(request)
+            reply = await connection.reply()
+            later = await connection.replies_before_probe()
+
+    assert [run.stages for run in queue.runs] == case.runs, f"the runs were {queue.runs}"
+    assert _helper_run_reply_outcome(reply, queue.runs) == case.reply, f"the run got {reply}"
+    assert later == [], f"the connection answered other lines before its next request: {later}"
+
+
+@pytest.mark.anyio
+async def test_cancelled_run_merged_with_a_queued_request_drops_the_stages_a_reload_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run R of ``p/a`` is in progress; a restart Q of ``p/b`` and ``p/gone`` cancels it, so R's
+    request waits apart to replay. Then ``p/gone`` leaves the pipeline while Q still names it in
+    the queue: the test removes it from the stand-in pipeline and leaves the queue as it is, and
+    the engine, which has no file watcher, takes each request as it comes. At R's end R's
+    request merges with Q (``Engine._queue_cancelled_request``), and the merged run runs ``p/a``
+    and ``p/b``: without ``p/gone``, whose ``StageNotFoundError`` would end the engine."""
+    async with _helper_queue_engine(monkeypatch) as queue:
+        eng = queue.eng
+        await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+        await anyio.wait_all_tasks_blocked()
+        await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b", "p/gone"], None))
+        queue.pipeline.stages.remove("p/gone")
+        queue.release.set()
+
+    assert [run.stages for run in queue.runs] == [["p/a"], ["p/a", "p/b"]], (
+        f"the merged replay kept a stage the pipeline lacks: the runs were {queue.runs}"
+    )
+
+
 async def _helper_run_that_starts_a_stage(
     queue: _QueueEngine, **options: object
 ) -> dict[str, object]:
@@ -2924,7 +3038,7 @@ async def test_set_on_error_reaches_a_queued_restart(monkeypatch: pytest.MonkeyP
         (["p/a"], types.OnError.FAIL),
         (["p/b"], types.OnError.KEEP_GOING),
     ], f"the queued restart did not take the new mode: {queue.runs}"
-    assert received == [{"run_id": queue.runs[1].run_id, "error": None}], (
+    assert received == [{"run_id": queue.runs[1].run_id, "error": None, "removed_stages": None}], (
         f"the restart ran under another id than its reply's: {received}"
     )
 
@@ -3035,9 +3149,9 @@ async def test_set_on_error_merges_no_two_waiting_requests(
     ], f"the waiting requests merged or kept their modes: {queue.runs}"
     first, second = (run.run_id for run in queue.runs[1:])
     assert received == [
-        [{"run_id": first, "error": None}],
-        [{"run_id": second, "error": None}],
-        [{"run_id": first, "error": None}],
+        [{"run_id": first, "error": None, "removed_stages": None}],
+        [{"run_id": second, "error": None, "removed_stages": None}],
+        [{"run_id": first, "error": None, "removed_stages": None}],
     ], f"the replies named {received}; the runs were {queue.runs}"
     assert first != second, "the two waiting requests ran under one id"
 
@@ -3064,7 +3178,7 @@ async def test_set_on_error_during_a_run_reaches_its_restart(
         (["p/a"], types.OnError.FAIL),
         (["p/a", "p/b"], types.OnError.KEEP_GOING),
     ], f"the restart did not take the new mode, or the running run changed: {queue.runs}"
-    assert received == [{"run_id": queue.runs[1].run_id, "error": None}], (
+    assert received == [{"run_id": queue.runs[1].run_id, "error": None, "removed_stages": None}], (
         f"the restart ran under another id than its reply's: {received}"
     )
 
@@ -4395,7 +4509,7 @@ async def test_request_queued_before_a_failed_reload_replays_after_the_fix(
 
 # demo/failing fails, once the file HOLD_FAILING is gone; demo/slow waits while the file HOLD
 # exists; demo/downstream reads demo/slow's output, so it runs after a failure only in
-# keep-going mode
+# keep-going mode; it appends the suffix the template is given to that output
 _KEEP_GOING_SOURCE = """\
 import os
 import time
@@ -4422,7 +4536,7 @@ def slow(text: str) -> str:
 
 @stage
 def downstream(text: str) -> str:
-    return text + "-downstream"
+    return text + {downstream_suffix!r}
 
 
 @stage
@@ -4444,12 +4558,17 @@ _KEEP_GOING_INPUTS = {"data/raw/data.txt": "1"}
 _KEEP_GOING_REPLY: dict[str, object] = {"jsonrpc": "2.0", "result": True, "id": "set_on_error"}
 
 
-def _helper_keep_going_source(tmp_path: pathlib.Path, *, needs_call: str = "") -> str:
-    """``_KEEP_GOING_SOURCE`` for the files ``tmp_path/hold`` and ``tmp_path/hold_failing``."""
+def _helper_keep_going_source(
+    tmp_path: pathlib.Path, *, needs_call: str = "", downstream_suffix: str = "-downstream"
+) -> str:
+    """``_KEEP_GOING_SOURCE`` for the files ``tmp_path/hold`` and ``tmp_path/hold_failing``. A
+    ``downstream_suffix`` other than the default is an edit that changes what demo/downstream
+    returns: a reload of it finds demo/downstream modified and no stage added or removed."""
     return _KEEP_GOING_SOURCE.format(
         hold=str(tmp_path / "hold"),
         hold_failing=str(tmp_path / "hold_failing"),
         needs_call=needs_call,
+        downstream_suffix=downstream_suffix,
     )
 
 
@@ -4777,14 +4896,6 @@ _RELOADING_REPLY: dict[str, object] = {
 }
 
 
-def _helper_edited_keep_going_source(tmp_path: pathlib.Path) -> str:
-    """``_KEEP_GOING_SOURCE`` with demo/needs, after an edit that changes what demo/downstream
-    returns: a reload of it finds demo/downstream modified and no stage added or removed."""
-    return _helper_keep_going_source(tmp_path, needs_call=_NEEDS_CALL).replace(
-        '"-downstream"', '"-edited"'
-    )
-
-
 def _helper_reload_changes(events: list[dict[str, object]]) -> list[tuple[object, ...]]:
     """The type, the state, the run id and the error of each ``pipeline_reloaded`` and
     ``engine_state_changed`` event among ``events``, in order."""
@@ -4863,7 +4974,9 @@ async def test_reload_event_of_an_edit_while_idle_has_an_empty_run_id(
         events = _Events(poller)
         await events.poll()
         edited = len(events.events)
-        pipeline_py.write_text(_helper_edited_keep_going_source(tmp_path))
+        pipeline_py.write_text(
+            _helper_keep_going_source(tmp_path, needs_call=_NEEDS_CALL, downstream_suffix="-edited")
+        )
         reload = await events.wait_for(_helper_is("pipeline_reloaded"), start=edited)
         rerun_start, rerun_end = await events.wait_for_run(start=reload)
 
@@ -4909,7 +5022,11 @@ async def test_reload_event_of_an_edit_during_a_run_has_an_empty_run_id_after_th
         async with served.eng.reading_registry():
             await _helper_call(client, "run", {"stages": None})
             run_start = await events.wait_for(_helper_is("engine_state_changed", state="active"))
-            pipeline_py.write_text(_helper_edited_keep_going_source(tmp_path))
+            pipeline_py.write_text(
+                _helper_keep_going_source(
+                    tmp_path, needs_call=_NEEDS_CALL, downstream_suffix="-edited"
+                )
+            )
             await _helper_wait_deferred(caplog)
         reload = await events.wait_for(_helper_is("pipeline_reloaded", run_id=""), start=run_start)
         rerun_start, rerun_end = await events.wait_for_run(start=reload)
@@ -5030,3 +5147,80 @@ async def test_first_reload_event_after_an_edit_during_a_reload_can_be_the_earli
     assert _helper_reload_diff(first_reload) == ([], ["demo/other"], []), (
         f"the first pipeline_reloaded after E2 is not E1's result: {first_reload}"
     )
+
+
+# A params.yaml key that names no stage of `_KEEP_GOING_SOURCE`'s pipeline: the startup snapshot
+# finds the pipeline invalid, and so does each reload until the key goes
+_BAD_PARAMS = "demo/zzz:\n  x: 1\n"
+
+_BAD_PARAMS_ERROR = (
+    "params.yaml key 'demo/zzz' names no stage in pipeline 'demo'; "
+    + "run 'pivot list' to see its stages"
+)
+
+# What a `run` sent while a watched engine takes its startup snapshot gets
+_STARTING_REPLY: dict[str, object] = {
+    "jsonrpc": "2.0",
+    "error": {
+        "code": -32004,
+        "message": "Engine is starting: fingerprinting stages; try again when it is ready",
+    },
+    "id": "run",
+}
+
+# How long a test waits for a reload that must not come, in seconds: forty times the file
+# watcher's debounce of 50 ms
+_NO_RELOAD_S = 2
+
+
+# CI: a watch engine, which runs stages in worker processes once its pipeline is valid
+@pytest.mark.anyio
+async def test_edit_during_the_startup_snapshot_gets_no_reload_and_the_snapshots_event_follows_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit of pipeline.py while a watch session takes its startup snapshot, which the test
+    holds and which finds params.yaml bad: ``run`` gets -32004 then. The file watcher starts
+    after the snapshot and reports only later changes, so the edit gets no reload. The first
+    ``pipeline_reloaded`` the client sees after the edit is the snapshot's, with an empty run id
+    and the snapshot's error, and no other comes within ``_NO_RELOAD_S``. An edit made once the
+    snapshot's event has arrived gets its reload."""
+    pipeline = _helper_project(
+        tmp_path,
+        monkeypatch,
+        _helper_keep_going_source(tmp_path),
+        {**_KEEP_GOING_INPUTS, "params.yaml": _BAD_PARAMS},
+    )
+    pipeline_py = project.get_project_root() / "pipeline.py"
+    snapshot_release = anyio.Event()
+    take_snapshot = engine.Engine._fingerprint_watched_stages
+
+    async def _held_snapshot(eng: engine.Engine) -> None:
+        await snapshot_release.wait()
+        await take_snapshot(eng)
+
+    monkeypatch.setattr(engine.Engine, "_fingerprint_watched_stages", _held_snapshot)
+
+    async with (
+        _helper_watch_session(pipeline) as served,
+        await _Connection.open(served.socket_path) as client,
+        await _Connection.open(served.socket_path) as poller,
+    ):
+        events = _Events(poller)
+        refused = await _helper_call(client, "run", {})
+        pipeline_py.write_text(_helper_keep_going_source(tmp_path, downstream_suffix="-edited"))
+        snapshot_release.set()
+        await events.wait_for(_helper_is("pipeline_reloaded"))
+        await anyio.sleep(_NO_RELOAD_S)
+        await events.poll()
+        quiet = len(events.events)
+        pipeline_py.write_text(_helper_keep_going_source(tmp_path, downstream_suffix="-again"))
+        later = await events.wait_for(_helper_is("pipeline_reloaded"), start=quiet)
+
+    assert refused == _STARTING_REPLY, f"a run sent during the startup snapshot got {refused}"
+    changes = _helper_reload_changes(events.events[:quiet])
+    assert changes == [("pipeline_reloaded", None, "", _BAD_PARAMS_ERROR)], (
+        f"until {_NO_RELOAD_S} s after the snapshot's event: {changes}"
+    )
+    assert _helper_reload_changes(events.events[later : later + 1]) == [
+        ("pipeline_reloaded", None, "", _BAD_PARAMS_ERROR)
+    ], f"the edit made after the snapshot's event got {events.events[later]}"

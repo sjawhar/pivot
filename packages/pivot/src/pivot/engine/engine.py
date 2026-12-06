@@ -1473,9 +1473,20 @@ class Engine:
 
         A request that carries a reply stream (an RPC ``run`` with ``return_run_id``) is answered
         here, once, whichever path it took (``_answer_run_request``): with the id of the run it
-        starts, of the queued run it joins or of the waiting request it merges with, or with the
-        pipeline error when the engine refuses it. The engine keeps each request without its
-        reply stream, so a replay, which comes back here, answers nothing.
+        starts, of the queued run it joins or of the waiting request it merges with, with the
+        pipeline error when the engine refuses it, or with its stages when a reload removed each
+        of them. The engine keeps each request without its reply stream, so a replay, which comes
+        back here, answers nothing.
+
+        A watched engine, the only one that reloads, first drops the stages the loaded pipeline
+        no longer has (``_drop_removed_stages``): a reload can remove a stage after the server
+        checked a ``run``, while the request waits in the input stream. The request then runs the
+        stages left. With none left the engine starts no run: it drops the request, ends the id
+        a reply named for it (``_end_unrun_request``), and answers a client that waits for an id
+        with the request's stages. So no run reaches ``_orchestrate_execution`` with a stage the
+        pipeline lacks, whose ``StageNotFoundError`` would end the engine. An engine with no
+        file watcher never reloads, so it routes each request as it comes, and a run of a stage
+        its pipeline never had fails with that error, as a one-shot caller expects.
         ``recover_missing`` is only set after a filesystem event was admitted as a
         missing-input recovery.
         """
@@ -1484,9 +1495,18 @@ class Engine:
         event["reply"] = None
         if event["on_error"] is None:
             event["on_error"] = self._session_on_error
-        answer = await self._route_run_request(
-            event, wants_id=reply is not None, recover_missing=recover_missing
-        )
+        kept = self._drop_removed_stages(event) if self._watches_filesystem() else event
+        if kept is None:
+            _logger.info(
+                "Run request dropped: a reload removed each stage it names (%s)",
+                ", ".join(event["stages"] or []),
+            )
+            await self._end_unrun_request(event)
+            answer = RunReply(run_id=None, error=None, removed_stages=event["stages"])
+        else:
+            answer = await self._route_run_request(
+                kept, wants_id=reply is not None, recover_missing=recover_missing
+            )
         if reply is not None:
             assert answer is not None, "each path answers a request whose client waits"
             await _answer_run_request(reply, answer)
@@ -1520,7 +1540,7 @@ class Engine:
             missing = self._missing_dependency_run
             if missing is None or not recover_missing:
                 _logger.debug("Pipeline invalid - ignoring run request until it is fixed")
-                return RunReply(run_id=None, error=self._pipeline_error)
+                return RunReply(run_id=None, error=self._pipeline_error, removed_stages=None)
             event = self._merge_run_requests(missing.request, event)
 
         if self._run_state == _RunState.RUNNING:
@@ -1533,14 +1553,22 @@ class Engine:
             cancelled["run_id"] = cancelled_id
             self._cancelled_request = cancelled
             index = self._queue_restart(event)
-            answer = RunReply(run_id=self._name_queued(index), error=None) if wants_id else None
+            answer = (
+                RunReply(run_id=self._name_queued(index), error=None, removed_stages=None)
+                if wants_id
+                else None
+            )
             await self._handle_cancel_requested()
             return answer
 
         if self._run_state == _RunState.CANCELLING:
             # Wait for the stopping run and join the restarts queued behind it
             index = self._queue_restart(event)
-            return RunReply(run_id=self._name_queued(index), error=None) if wants_id else None
+            return (
+                RunReply(run_id=self._name_queued(index), error=None, removed_stages=None)
+                if wants_id
+                else None
+            )
 
         self._queue_cancelled_request()
         pending = self._take_queued(event)
@@ -1580,7 +1608,7 @@ class Engine:
 
         assert self._run_task_group is not None
         self._run_task_group.start_soon(self._run_execution_task, running)
-        return RunReply(run_id=run_id, error=None)
+        return RunReply(run_id=run_id, error=None, removed_stages=None)
 
     async def _run_execution_task(self, event: RunRequested) -> None:
         """Execute a run in a background task within the run task group.
@@ -1634,24 +1662,20 @@ class Engine:
             self._state = EngineState.IDLE
             self._current_run_id = None
 
-            # The end replays only what waits: a deferred reload, a queued restart, or the
-            # request of a cancelled run held apart (``_queue_cancelled_request``), which replays
-            # even when a reload removed every stage of the restart that cancelled the run. With
-            # nothing waiting it replays nothing.
-            if replays:
-                # Process deferred reload before restart (reload may change stage list)
-                reload_pending = self._reload_pending
-                if reload_pending is not None:
-                    self._reload_pending = None
-                    reload_paths = sorted(reload_pending)
-                    # Its batches' data files were handled as data changes when they arrived
-                    await self._handle_code_or_config_changed(
-                        CodeOrConfigChanged(
-                            type="code_or_config_changed", paths=reload_paths, data_paths=[]
-                        )
+            # With nothing waiting this replays nothing and does not yield, so no run can start
+            # before this run's ``idle``.
+            # Process deferred reload before restart (reload may change stage list)
+            reload_pending = self._reload_pending
+            if reload_pending is not None:
+                self._reload_pending = None
+                reload_paths = sorted(reload_pending)
+                # Its batches' data files were handled as data changes when they arrived
+                await self._handle_code_or_config_changed(
+                    CodeOrConfigChanged(
+                        type="code_or_config_changed", paths=reload_paths, data_paths=[]
                     )
-
-                await self._replay_restarts()
+                )
+            await self._replay_restarts()
 
             if self._is_idle():
                 await self._emit_idle(ended)
@@ -1748,13 +1772,17 @@ class Engine:
         """Queue the cancelled run's request to replay, merged with the first queued request it
         joins (``_joins``), if there is one. It goes right after the last waiting request whose
         id, a reply's or another cancelled run's, carries an earlier second than the id it runs
-        under, or first when none does, so among the requests that carry an id while they wait,
-        runs start in the order of their ids, with one exception: a ``set_on_error`` can give a
-        library caller's request with a mode of its own the same options as the session's
-        requests, and a request whose client waits for an id can then join it at its earlier
-        place under a new id (``_name_queued``), so it starts before a request that waits under
-        an earlier id. A waiting request with no id gets its id when its run starts, so it can
-        start before a request that waits under an earlier id. A run is cancelled only for a
+        under, or first when none does. So a request that waits under an id starts no later than
+        one that waits under a later id, unless one of two things happens. A run that starts
+        while requests wait takes the first waiting request of its options with it, wherever that
+        request sits, and runs under its id (``_take_queued`` in ``_route_run_request``): a
+        reload's re-run, a missing-input recovery, and a ``run`` the engine takes during a
+        deferred reload's import. Or a library caller's request with options of its own waits: a
+        ``set_on_error`` can give it the session's options, or it can carry a reply stream of its
+        own, and a request whose client waits for an id can then join a waiting request that no
+        reply named at that request's earlier place, under a new id (``_queue_restart``,
+        ``_name_queued``). A waiting request with no id gets its id when its run starts, so it
+        can start before a request that waits under an earlier id. A run is cancelled only for a
         restart, so its request replays at the run's end (``_run_execution_task``) even when a
         reload removed every stage of the restarts that cancelled it. Its own id, which no reply
         named, needs no end when a reload empties it.
@@ -1762,7 +1790,8 @@ class Engine:
         The cancelled run's request is held apart until now so an explicit cancel made after the
         restart was queued can still drop it. It loses here the stages the loaded pipeline no
         longer has, whenever the reload that removed them ran: the run can have started during a
-        deferred reload's import, under the old pipeline, and been cancelled by its re-run.
+        deferred reload's import, under the old pipeline, and been cancelled by its re-run. The
+        merge with a queued request loses them too, so no stage the pipeline lacks reaches a run.
         """
         cancelled = self._cancelled_request
         self._cancelled_request = None
@@ -1772,7 +1801,11 @@ class Engine:
         if cancelled is None:
             return
         queued = self._take_queued(cancelled)
-        request = cancelled if queued is None else self._merge_run_requests(cancelled, queued)
+        request = cancelled
+        if queued is not None:
+            merged = self._drop_removed_stages(self._merge_run_requests(cancelled, queued))
+            assert merged is not None, "the cancelled run's request keeps a stage"
+            request = merged
         position = 0
         for index, waiting in enumerate(self._restart_pending):
             if _made_in_an_earlier_second(waiting["run_id"], request["run_id"]):

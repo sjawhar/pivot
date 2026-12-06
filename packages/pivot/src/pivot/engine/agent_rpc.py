@@ -265,6 +265,13 @@ def _pipeline_invalid(error: str, request_id: JsonRpcId) -> JsonRpcErrorResponse
     )
 
 
+def _unknown_stages(stages: list[str]) -> str:
+    """The message of error -32001 for a ``run`` of ``stages`` the pipeline does not have, as the
+    server's own check and the engine (a ``run`` with ``return_run_id: true`` whose every stage a
+    reload removed before the engine took it) answer it."""
+    return f"Unknown stages: {', '.join(stages)}"
+
+
 def _shown_event(event: OutputEvent) -> OutputEvent:
     """``event`` as a client polls it: each reason and error text with its URL user-info hidden
     (``display.redact_url_credentials``), in a copy: the other sinks get the same event and keep
@@ -615,7 +622,7 @@ class AgentRpcHandler:
             return "No pipeline loaded"
         unknown = stage_queries.unknown_run_stages(pipeline, stages)
         if unknown:
-            return f"Unknown stages: {', '.join(unknown)}"
+            return _unknown_stages(unknown)
         return None
 
     def run_request(self, stages: list[str] | None, *, force: bool) -> RunRequested:
@@ -806,13 +813,12 @@ class AgentRpcSource:
         """Listen for agent connections and process requests.
 
         Refuses to start, with a ``PivotError``, while a server answers on the socket path
-        (``claim_socket``). An ``accept`` that fails with an ``OSError`` (EMFILE, ENFILE) does not
-        stop it: it accepts again ``_ACCEPT_RETRY_S`` later. anyio's listener raises that
-        ``OSError`` as a ``BrokenResourceError`` caused by it, which the source takes the same
-        way; a ``ClosedResourceError`` (the listener closed) still ends it. The first failure of
-        a run of them logs a warning that names the ``OSError``, and the others, until an
-        ``accept`` succeeds, log at debug level, so a lack of file descriptors does not log ten
-        lines a second.
+        (``claim_socket``). An ``accept`` that fails (EMFILE, ENFILE) does not stop it: anyio's
+        listener raises the ``OSError`` as a ``BrokenResourceError`` caused by it, and the source
+        accepts again ``_ACCEPT_RETRY_S`` later; a ``ClosedResourceError`` (the listener closed)
+        still ends it. The first failure of a run of them logs a warning that names the
+        ``OSError``, and the others, until an ``accept`` succeeds, log at debug level, so a lack
+        of file descriptors does not log ten lines a second.
         """
         await claim_socket(self._socket_path)
 
@@ -828,11 +834,13 @@ class AgentRpcSource:
                     while True:
                         try:
                             conn = await listener.accept()
-                        except (OSError, anyio.BrokenResourceError) as err:
+                        except anyio.BrokenResourceError as err:
+                            # The listener comes from anyio.create_unix_listener (``_listen``):
+                            # both backends raise an accept's OSError as this error, from it
                             _logger.log(
                                 logging.DEBUG if failing else logging.WARNING,
                                 "Could not accept an agent connection: %s",
-                                err.__cause__ or err,
+                                err.__cause__,
                             )
                             failing = True
                             await anyio.sleep(_ACCEPT_RETRY_S)
@@ -1044,9 +1052,10 @@ class AgentRpcSource:
         notification: bool,
     ) -> JsonRpcResponse:
         """The reply to ``run``: ``"accepted"``, sent before the engine reads the request; with
-        ``return_run_id: true``, the id of the run the engine starts or joins for it, or -32003
-        when the engine refuses it for an invalid pipeline. A notification has no one to name a
-        run to, so the server never waits for the engine on one."""
+        ``return_run_id: true``, the id of the run the engine starts or joins for it, -32003 when
+        the engine refuses it for an invalid pipeline, or -32001 when a reload removed each of
+        its stages after this check, before the engine took it. A notification has no one to name
+        a run to, so the server never waits for the engine on one."""
         stages = _validate_stages_param(params.get("stages"))
         if isinstance(stages, str):
             return _json_rpc_error(-32602, f"Invalid params: {stages}", request_id)
@@ -1104,6 +1113,10 @@ class AgentRpcSource:
         with answer_send, answer_receive:
             await send.send(event)
             answer = await answer_receive.receive()
+        if answer["removed_stages"] is not None:
+            return _json_rpc_error(
+                _ERR_STAGE_NOT_FOUND, _unknown_stages(answer["removed_stages"]), request_id
+            )
         if answer["error"] is not None:
             return _pipeline_invalid(answer["error"], request_id)
         return _json_rpc_response({"run_id": answer["run_id"]}, request_id)

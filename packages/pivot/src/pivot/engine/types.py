@@ -132,11 +132,14 @@ class RunRequested(TypedDict):
 class RunReply(TypedDict):
     """The engine's one answer to a run request that carries a reply stream: the id of the run
     that runs it, the one it starts or the queued one it joins, or why the engine refused it.
-    Exactly one of the two is not None."""
+    Exactly one of the three is not None."""
 
     run_id: str | None
     # The pipeline error when the engine refuses the request because the pipeline is invalid
     error: str | None
+    # The stages the request names when a reload removed each of them after the server checked
+    # them, before the engine took the request: the engine starts no run for it
+    removed_stages: list[str] | None
 
 
 class CancelRequested(TypedDict):
