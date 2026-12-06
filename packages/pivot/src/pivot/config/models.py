@@ -1,8 +1,11 @@
 import enum
 import re
-from typing import Annotated, Any, Self, cast
+from typing import TYPE_CHECKING, Annotated, Any, Self, cast
 
 import pydantic
+
+if TYPE_CHECKING:
+    import pydantic_core
 
 _REMOTES_PREFIX = "remotes."
 
@@ -236,6 +239,13 @@ _INT_VALIDATION_SPECS: dict[str, tuple[type[pydantic.BaseModel], str, str]] = {
 }
 
 
+def error_message(detail: "pydantic_core.ErrorDetails") -> str:
+    """A pydantic error's message as Pivot shows it: a message one of Pivot's validators raises
+    (pydantic type ``value_error``) without the ``Value error, `` pydantic puts before it, and
+    pydantic's own message as it is."""
+    return detail["msg"].removeprefix("Value error, ")
+
+
 def _validate_int_field(
     key: str, value: Any, model_cls: type[pydantic.BaseModel], field: str, error_msg: str
 ) -> int:
@@ -290,7 +300,7 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
                 config = CacheConfig(checkout_mode=value)
                 return [str(m) for m in config.checkout_mode]
             except pydantic.ValidationError as e:
-                msg = "; ".join(err["msg"] for err in e.errors())
+                msg = "; ".join(error_message(err) for err in e.errors())
                 raise exceptions.ConfigValidationError(f"'{key}': {msg}") from None
 
         case "core.max_workers":
@@ -299,7 +309,7 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
                 return config.max_workers
             except (pydantic.ValidationError, TypeError) as e:
                 if isinstance(e, pydantic.ValidationError):
-                    msg = "; ".join(err["msg"] for err in e.errors())
+                    msg = "; ".join(error_message(err) for err in e.errors())
                 else:
                     msg = "must be an integer"
                 raise exceptions.ConfigValidationError(f"'{key}': {msg}") from None
@@ -307,7 +317,7 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
             try:
                 return PivotConfig(resources=value).resources
             except pydantic.ValidationError as e:
-                msg = "; ".join(err["msg"] for err in e.errors())
+                msg = "; ".join(error_message(err) for err in e.errors())
                 raise exceptions.ConfigValidationError(f"'{key}': {msg}") from None
 
         case "core.unsafe_fingerprinting":

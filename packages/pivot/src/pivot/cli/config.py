@@ -1,7 +1,6 @@
 from typing import Any, cast
 
 import click
-import pydantic
 
 from pivot import config, config_files, display, exceptions
 from pivot import state_dir as state_dir_mod
@@ -220,9 +219,6 @@ def config_set(key: str, value: str, use_global: bool) -> None:
         validated = config.validate_config_value(key, value)
     except exceptions.ConfigValidationError as e:
         raise click.ClickException(str(e)) from e
-    except pydantic.ValidationError as e:
-        errors = "; ".join(err["msg"] for err in e.errors())
-        raise click.ClickException(f"Invalid value for '{key}': {errors}") from e
 
     scope = config.ConfigScope.GLOBAL if use_global else config.ConfigScope.LOCAL
     try:

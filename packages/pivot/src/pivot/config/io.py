@@ -246,10 +246,10 @@ class _Refusal(NamedTuple):
 
 def _model_rule(detail: "pydantic_core.ErrorDetails") -> str:
     """The rule a pydantic error gives: a message one of Pivot's validators raises (pydantic type
-    ``value_error``) as the validator words it, without pydantic's ``Value error, ``; pydantic's
-    own message (``Input should be …``) after ``expected``."""
+    ``value_error``) as ``models.error_message`` gives it; pydantic's own message
+    (``Input should be …``) after ``expected``."""
     if detail["type"] == "value_error":
-        return detail["msg"].removeprefix("Value error, ")
+        return models.error_message(detail)
     return f"expected {detail['msg']}"
 
 

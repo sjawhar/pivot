@@ -64,8 +64,16 @@ _CREDENTIALED_GS_CLAUSE = (
 _NO_REMOTES = "No remotes configured.\nUse 'pivot config set remotes.<name> <url>' to add one.\n"
 
 # Text no failing command prints: the CLI's words for an exception it does not handle, and
-# pydantic's own wording of a refused value
-_LEAKS = ("Unexpected", "validation error for", "[type=", "errors.pydantic.dev", "Traceback")
+# pydantic's own wording of a refused value, the prefix it puts before a validator's message among
+# them
+_LEAKS = (
+    "Unexpected",
+    "validation error for",
+    "[type=",
+    "errors.pydantic.dev",
+    "Value error,",
+    "Traceback",
+)
 
 # Commands that read the merged config before they do anything else
 _MERGED_READERS = [
@@ -557,6 +565,41 @@ def test_config_get_set_and_unset_still_edit_a_refused_value(
     removed = helpers.ok(helpers.run_pivot(root, home, "config", "unset", "core.max_workers"))
     assert removed.strip().splitlines()[-1] == "Removed core.max_workers from local config", removed
     assert "max_workers" not in project_file.read_text(), project_file.read_text()
+
+
+@pytest.mark.parametrize(
+    ("args", "line"),
+    [
+        pytest.param(
+            ("core.max_workers", "0"),
+            "Error: 'core.max_workers': max_workers cannot be 0",
+            id="validator-message",
+        ),
+        pytest.param(
+            ("cache.checkout_mode", "bogus"),
+            "Error: 'cache.checkout_mode': Input should be 'hardlink', 'symlink' or 'copy'",
+            id="list-item",
+        ),
+        pytest.param(
+            ("core.max_workers", "x"),
+            "Error: 'core.max_workers': "
+            + "Input should be a valid integer, unable to parse string as an integer",
+            id="not-an-integer",
+        ),
+    ],
+)
+def test_config_set_refuses_a_value_the_model_refuses_in_pivot_s_words(
+    tmp_path: pathlib.Path, args: tuple[str, str], line: str
+) -> None:
+    """`config set` with a value the model refuses exits 1 with one line naming the key and the
+    model's message, without pydantic's `Value error, `, and leaves the file as it was."""
+    config_bytes = b"core:\n  max_workers: 2\n"
+    root, home = _helper_project(tmp_path, config_bytes)
+
+    proc = helpers.run_pivot(root, home, "config", "set", *args)
+
+    _helper_fails_with(proc, line)
+    assert _helper_project_file(root).read_bytes() == config_bytes
 
 
 @pytest.mark.parametrize(
