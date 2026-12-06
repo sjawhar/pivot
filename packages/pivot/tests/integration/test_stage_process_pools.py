@@ -847,3 +847,56 @@ def test_a_stage_that_reaches_a_module_only_through_a_container_reads_its_own_mo
 
     output = (root / "data" / "container" / "through_container.txt").read_text()
     assert output == "T,T,T,F True", out
+
+
+# Two stages on one warm worker (`core.max_workers` 1), each running joblib's `loky` backend, as
+# `PIVOT_NESTED_PARALLELISM=processes` makes joblib inside a stage run. The first reports the
+# processes of joblib's executor that the worker holds once its `Parallel` call is done; the
+# second reports whether its tasks ran on them.
+_JOBLIB_LOKY_PIPELINE = """\
+import multiprocessing
+import os
+
+import joblib
+
+from pivot import Pipeline, stage
+
+
+def pid(_: int) -> int:
+    return os.getpid()
+
+
+@stage
+def first() -> str:
+    joblib.Parallel(n_jobs=2)(joblib.delayed(pid)(x) for x in range(8))
+    return ",".join(str(child.pid) for child in multiprocessing.active_children())
+
+
+@stage
+def second(previous: str) -> str:
+    pids = set(joblib.Parallel(n_jobs=2)(joblib.delayed(pid)(x) for x in range(8)))
+    return str(bool(pids) and pids <= {int(p) for p in previous.split(",") if p})
+
+
+with Pipeline("nested") as pipeline:
+    second(first())
+"""
+
+
+def test_joblib_on_loky_inside_a_stage_keeps_its_workers_and_ends_with_its_stage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 33's joblib preservation on the real surface: a stage that runs joblib's `loky`
+    backend ends when its work is done, not when joblib's idle workers time out 300 s later, and
+    the next stage on the same worker runs on the same joblib workers."""
+    root, home = helpers.git_project(tmp_path)
+    (root / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 1\n")
+    (root / "pipeline.py").write_text(_JOBLIB_LOKY_PIPELINE)
+
+    out = helpers.ok(
+        helpers.run_pivot(
+            root, home, "repro", extra_env={"PIVOT_NESTED_PARALLELISM": "processes"}, timeout=150
+        )
+    )
+
+    assert (root / "data" / "nested" / "second.txt").read_text() == "True", out
