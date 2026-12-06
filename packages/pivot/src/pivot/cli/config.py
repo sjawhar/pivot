@@ -65,7 +65,8 @@ def refuse_non_string_state_dir() -> None:
     a value that is neither a string nor null.
 
     `pivot config list` and `pivot remote list` run this check before they read the merged
-    config, so both fail in one line where the merged read would end in a pydantic error.
+    config, so both fail in this one line where the merged read would refuse the value in its
+    own words.
 
     Raises:
         click.ClickException: The project file's ``core.state_dir`` is neither a string nor

@@ -1095,7 +1095,13 @@ or a scalar) fails, in one line naming the file, each command that reads the mer
 or one config file's settings, such as `config list`, `config get`, `remote list`, `status`, `push`
 and `checkout`; `config set` and `config unset` refuse it the same way and leave it as it is. The
 read of `core.state_dir` alone takes such a file as one that holds no key, so a command that reads
-nothing else from it, such as `list` or `dag`, still runs.
+nothing else from it, such as `list` or `dag`, still runs. A value that the config model refuses
+fails each command that reads the merged configuration, in one line with one clause for each
+refused value: the clause names the dotted key, the file that sets it (the project file when it
+holds the key, else the global file), the value with the credentials of a URL hidden, and the
+rule. A config file that holds a byte that is not UTF-8 fails each command that reads it, in one
+line naming the file; a command that reads only `core.state_dir` from it, such as `list` or `dag`,
+warns and runs.
 
 `--local` and `--global` show the values stored in that one file, as written, and exit 0 for any
 stored `core.state_dir`: `core.state_dir: 5` shows as `core.state_dir = 5 (local)`. Inside a
@@ -1261,7 +1267,8 @@ pivot doctor [OPTIONS]
 | `--json` | Output as JSONL |
 | `--remote` | Also check remote connectivity |
 
-Configuration errors identify the invalid key and value and state the required format.
+Configuration errors identify the invalid key, the file that sets it and the value, and state the
+required format.
 
 ---
 

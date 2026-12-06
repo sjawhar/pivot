@@ -977,10 +977,12 @@ def _has_runtime_state(state_dir: pathlib.Path) -> bool:
 
 
 def current_state_dir() -> pathlib.Path | None:
-    """The project's state directory, or None when the configured value cannot be used."""
+    """The project's state directory, or None when the configured value cannot be used or the
+    project file is not UTF-8 (the read of ``config.io`` that follows then refuses that file in
+    one line naming it)."""
     try:
         return get_state_dir()
-    except exceptions.ConfigError:
+    except (exceptions.ConfigError, UnicodeDecodeError):
         return None
 
 
@@ -1009,12 +1011,21 @@ def transition_local_state_dir(old_state_dir: pathlib.Path | None) -> list[str]:
 
 
 def global_state_dir_refusal() -> str:
-    """The refusal of a global ``core.state_dir`` write, worded as the ignored-value warning."""
+    """The refusal of a global ``core.state_dir`` write, worded as the ignored-value warning.
+
+    A project file that is not UTF-8 raises ``config_files.not_utf8_error`` naming it: whether
+    the project sets its own value cannot be read.
+    """
     try:
         root: pathlib.Path | None = project.get_project_root()
     except exceptions.ProjectNotInitializedError:
         root = None
-    shadowed = root is not None and state_dir_is_configured(root)
+    shadowed = False
+    if root is not None:
+        try:
+            shadowed = state_dir_is_configured(root)
+        except UnicodeDecodeError as e:
+            raise config_files.not_utf8_error(root / ".pivot" / "config.yaml") from e
     return ignored_global_state_dir_message(
         config_files.get_global_config_path(), root, shadowed=shadowed
     )

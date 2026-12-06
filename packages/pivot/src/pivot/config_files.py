@@ -69,6 +69,16 @@ def load_yaml(path: pathlib.Path, *, as_dict: bool) -> Any:
         return parse_yaml(f, path, as_dict=as_dict)
 
 
+def not_utf8_error(path: pathlib.Path) -> exceptions.ConfigError:
+    """The error for the config file at ``path`` that holds a byte that is not UTF-8.
+
+    ``load_yaml`` lets the ``UnicodeDecodeError`` through, because ``pivot.state_dir`` reports it
+    as its own case (a warning that names the codec's message). The reads of ``pivot.config.io``
+    and ``state_dir.global_state_dir_refusal`` raise this error in its place.
+    """
+    return exceptions.ConfigError(f"{path} is not valid UTF-8")
+
+
 def comment_lines(path: pathlib.Path) -> str:
     """The comment lines of the config file at ``path``, which parses to no document: its blank
     lines and the lines whose first non-blank character is ``#``, in order, the last ending in a

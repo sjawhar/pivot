@@ -9,9 +9,10 @@ import stat
 from collections.abc import Generator, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
+import pydantic
 import ruamel.yaml
 
-from pivot import config_files, exceptions, project
+from pivot import config_files, display, exceptions, project
 from pivot import state_dir as state_dir_mod
 from pivot.config import models
 
@@ -56,15 +57,24 @@ def control_paths(root: pathlib.Path) -> tuple[pathlib.Path, ...]:
     return path, _config_lock_path(path)
 
 
+def _read_config_file(path: pathlib.Path, *, as_dict: bool) -> Any:
+    """``config_files.load_yaml(path, as_dict=as_dict)``; a file that holds a byte that is not
+    UTF-8 is refused in one line naming it (``config_files.not_utf8_error``)."""
+    try:
+        return config_files.load_yaml(path, as_dict=as_dict)
+    except UnicodeDecodeError as e:
+        raise config_files.not_utf8_error(path) from e
+
+
 def _load_config_raw(path: pathlib.Path) -> dict[str, Any]:
     """Load YAML config as plain dict."""
-    return config_files.load_yaml(path, as_dict=True)
+    return _read_config_file(path, as_dict=True)
 
 
 def _load_config_preserving_structure(path: pathlib.Path) -> dict[str, Any] | None:
     """Load YAML config preserving ruamel structure for comments; None for an absent or empty
     file. A file whose top level is not a mapping is refused, so no edit rewrites it."""
-    data: object = config_files.load_yaml(path, as_dict=False)
+    data: object = _read_config_file(path, as_dict=False)
     return None if data is None else config_files.require_mapping(data, path)
 
 
@@ -219,25 +229,92 @@ def _default_cache_dir() -> str:
         return str(cache_dir)
 
 
+def _find_invalid_remote(
+    remotes: dict[object, object],
+) -> tuple[object, object, str]:
+    """Return the first remote entry that fails the configuration validator."""
+    for name, remote in remotes.items():
+        try:
+            models.PivotConfig.model_validate({"remotes": {name: remote}})
+        except pydantic.ValidationError as error:
+            detail = error.errors()[0]
+            return name, remote, detail["msg"].removeprefix("Value error, ")
+    raise AssertionError("invalid remotes mapping contains no invalid entry")
+
+
+def _format_config_validation_error(
+    error: pydantic.ValidationError,
+    project_file: tuple[pathlib.Path, dict[str, Any]],
+    global_file: tuple[pathlib.Path, dict[str, Any]],
+) -> str:
+    """The words of a merged config the model refuses: one clause per error, in the model's
+    order, joined by ``". "``.
+
+    Each clause is ``Invalid config <key> in <file>: <value!r>; expected <rule>``. The key is the
+    error's location up to its first part that is not a string, so a list item is named by its
+    list's key. Each file is a ``(path, data)`` pair, the data as its read returned it: the
+    project file is named when its data holds the key, else the global file. The remotes
+    validator's refusal of a whole mapping is narrowed to the first remote the model refuses on
+    its own, ``remotes.<name>`` with its URL, and the validator's message follows the value with
+    no ``expected``. Control characters in a key or a rule are escaped, so the words stay on one
+    line, and the credentials of every URL in them are hidden, for a library caller too.
+    """
+    project_path, project_data = project_file
+    global_path, _ = global_file
+    clauses = list[str]()
+    for detail in error.errors():
+        key_parts = list[str]()
+        for part in detail["loc"]:
+            if not isinstance(part, str):
+                break
+            key_parts.append(part)
+        value = detail["input"]
+        if detail["loc"] == ("remotes",) and isinstance(value, dict) and value:
+            name, value, message = _find_invalid_remote(cast("dict[object, object]", value))
+            key_parts = ["remotes", str(name)]
+            rule = display.escape_control(message)
+        else:
+            message = detail["msg"].removeprefix("Value error, ")
+            rule = f"expected {display.escape_control(message)}"
+        in_project = config_files.get_nested(project_data, key_parts) is not config_files.NOT_FOUND
+        path = project_path if in_project else global_path
+        key = display.escape_control(".".join(key_parts))
+        clauses.append(f"Invalid config {key} in {path}: {value!r}; {rule}")
+    return display.redact_url_credentials(". ".join(clauses))
+
+
 def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
     defaults = models.PivotConfig.get_default().model_dump()
     del defaults["cache"]["dir"]
-    global_data = load_config_file(config_files.get_global_config_path())
+    global_path = config_files.get_global_config_path()
+    global_data = load_config_file(global_path)
     unset_nested(global_data, ["core", "state_dir"])
     merged = deep_merge(defaults, global_data)
-    merged = deep_merge(merged, load_config_file(get_local_config_path(root)))
-    return models.PivotConfig.model_validate(merged)
+    project_path = get_local_config_path(root)
+    project_data = load_config_file(project_path)
+    merged = deep_merge(merged, project_data)
+    try:
+        return models.PivotConfig.model_validate(merged)
+    except pydantic.ValidationError as e:
+        raise exceptions.ConfigValidationError(
+            _format_config_validation_error(
+                e, (project_path, project_data), (global_path, global_data)
+            )
+        ) from e
 
 
 def get_merged_config() -> models.PivotConfig:
     """Load and merge configs: defaults < global < local.
 
-    A global ``core.state_dir`` is left out, so the merged config is the one in effect. Results
-    are cached to avoid repeated disk I/O within a single command. Call clear_config_cache() to
-    reset (e.g., in tests). The cache is process-wide, so it holds nothing derived from the state
-    directory: an unset ``cache.dir`` keeps the model default and stays out of
-    ``cache.model_fields_set``, and the cache in effect is then ``<state dir>/cache``, derived
-    from the current state-directory record where it is used (``locate_cache_dir``).
+    A global ``core.state_dir`` is left out, so the merged config is the one in effect. A value
+    the config model refuses raises ``ConfigValidationError`` naming its key, its file and the
+    rule (``_format_config_validation_error``), and a config file that is not UTF-8 raises a
+    ``ConfigError`` naming the file. Results are cached to avoid repeated disk I/O within a
+    single command. Call clear_config_cache() to reset (e.g., in tests). The cache is
+    process-wide, so it holds nothing derived from the state directory: an unset ``cache.dir``
+    keeps the model default and stays out of ``cache.model_fields_set``, and the cache in effect
+    is then ``<state dir>/cache``, derived from the current state-directory record where it is
+    used (``locate_cache_dir``).
     """
     global _merged_config_cache
     if _merged_config_cache is not None:
@@ -495,9 +572,9 @@ def get_cache_dir() -> pathlib.Path:
 
 def _located_cache_or_none(root: pathlib.Path, state_dir: pathlib.Path) -> pathlib.Path | None:
     """``locate_cache_dir(root)``, or None when the config names no cache this can use: it cannot
-    be read, or holds a value Pivot refuses (a ``ValueError``, as is a config that is not UTF-8
-    and a cache path holding a NUL byte). A command that needs the cache reports why where it
-    reads the config."""
+    be read or holds a value Pivot refuses (a ``ConfigError``, as is a config that is not UTF-8),
+    or the cache path holds a NUL byte (a ``ValueError``). A command that needs the cache reports
+    why where it reads the config."""
     try:
         return _effective_cache_dir(root, state_dir)[2]
     except (exceptions.ConfigError, ValueError, OSError):
