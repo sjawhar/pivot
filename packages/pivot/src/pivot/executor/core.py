@@ -302,9 +302,9 @@ except AttributeError as error:
 
 class Pickler(cloudpickle.Pickler):
     """loky's pickler for each call and its result (``_get_executor`` names this module to
-    ``loky.set_loky_pickler``): cloudpickle's, except for a class cloudpickle sends by value. The
-    worker builds such a class only where it does not hold it yet (``_make_class_once``), and sets
-    its state in two steps where its dictionary reaches a subclass cloudpickle also sends by value
+    ``loky.set_loky_pickler``): cloudpickle's reductions with type-only dispatch. A class sent by
+    value is built only where the worker does not hold it yet (``_make_class_once``), and gets
+    its state in two steps where its dictionary reaches a subclass also sent by value
     (``_class_state_in_two_steps``)."""
 
     @override

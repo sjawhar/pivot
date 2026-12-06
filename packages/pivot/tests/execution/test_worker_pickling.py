@@ -44,7 +44,6 @@ waits, and stops what it started when it ends.
 from __future__ import annotations
 
 import abc
-import ast
 import collections
 import concurrent.futures
 import concurrent.futures.process
@@ -56,7 +55,6 @@ import gc
 import importlib.abc
 import importlib.machinery
 import importlib.util
-import inspect
 import io
 import logging
 import math
@@ -74,7 +72,6 @@ import queue
 import signal
 import subprocess
 import sys
-import textwrap
 import threading
 import time
 import types
@@ -3500,10 +3497,9 @@ def test_a_cloudpickle_without_the_class_tracker_is_refused_with_the_supported_r
 
 
 # The job-end wait (`worker._wait_for_stage_pools`): the private records it reads, where a job
-# runs it, and what it does to process pools and child processes. Each
-# `test_job_end_wait_process_*` test starts real pools or processes, runs the wait in a thread it
-# joins within `_BOUND_S` (`_helper_bounded_wait`), and stops what it started when it ends
-# (`leftover_children_stopped`); the other tests start no process.
+# runs it, and what it does to process pools and child processes. Live-record tests inspect
+# native owners; process tests use bounded waits (`_helper_bounded_wait`) and stop what they
+# started (`leftover_children_stopped`).
 
 # How long a task or a child that a job leaves running works: long enough to be still running
 # when the job-end wait starts.
@@ -3524,152 +3520,286 @@ class _HelperSubPool(multiprocessing.pool.Pool):
     does: its finalizer calls that classmethod bound to this class."""
 
 
-def _helper_source_tree(function: Callable[..., object]) -> ast.Module:
-    return ast.parse(textwrap.dedent(inspect.getsource(function)))
+def _helper_write_when_released(
+    started: pathlib.Path, release: pathlib.Path, path: pathlib.Path
+) -> str:
+    """Mark a task started, wait for its file gate, then write and return its result."""
+    _helper_write_after(str(started), 0.0)
+    _helper_wait_for(release)
+    return _helper_write_after(str(path), 0.0)
 
 
-def _helper_self_attributes(function: Callable[..., object]) -> set[str]:
-    """The attributes that ``function``'s source sets on ``self``."""
-    return {
-        node.attr
-        for node in ast.walk(_helper_source_tree(function))
-        if isinstance(node, ast.Attribute)
-        and isinstance(node.ctx, ast.Store)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "self"
-    }
+def _helper_hold_done_callback(
+    entered: queue.SimpleQueue[threading.Thread], release: threading.Event, _future: object
+) -> None:
+    """Identify the callback's thread and hold it until the test releases it."""
+    entered.put(threading.current_thread())
+    assert release.wait(_BOUND_S), "the test should release the done callback"
 
 
-def _helper_assignments(function: Callable[..., object]) -> set[str]:
-    """The assignments in ``function``'s source, as ``ast.unparse`` writes them."""
-    return {
-        ast.unparse(node)
-        for node in ast.walk(_helper_source_tree(function))
-        if isinstance(node, ast.Assign)
-    }
-
-
-def _helper_calls(function: Callable[..., object]) -> set[str]:
-    """The calls in ``function``'s source, as ``ast.unparse`` writes them."""
-    return {
-        ast.unparse(node)
-        for node in ast.walk(_helper_source_tree(function))
-        if isinstance(node, ast.Call)
-    }
-
-
-def _helper_finalize_call(function: Callable[..., object]) -> ast.Call:
-    """The one ``util.Finalize(...)`` call in ``function``'s source."""
-    (call,) = [
-        node
-        for node in ast.walk(_helper_source_tree(function))
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == "util.Finalize"
-    ]
-    return call
-
-
-def test_job_end_wait_private_records_match_cpython_and_loky() -> None:
-    """Rule item 5: the job-end wait (``worker._wait_for_stage_pools``) reads private records of
-    CPython, which ``requires-python`` pins to 3.13, and of loky, which
-    ``packages/pivot/pyproject.toml`` caps below 3.8. Each has the form the wait reads in this
-    CPython and in the loky that ``uv.lock`` pins, and a release that changes one fails here, as
-    the tests of cloudpickle's private methods fail for cloudpickle."""
-    executors = (
-        (
+@pytest.mark.parametrize(
+    ("module", "create_executor", "lock_name", "executor_lock_name"),
+    [
+        pytest.param(
             concurrent.futures.process,
-            {"_closed", "_lock", "_reader"},
-            "_threads_wakeups[self._executor_manager_thread] = self._executor_manager_thread_wakeup",
+            functools.partial(concurrent.futures.ProcessPoolExecutor, 1, mp_context=_SPAWN),
+            "shutdown_lock",
+            "_shutdown_lock",
+            id="concurrent-futures",
         ),
-        (
+        pytest.param(
             loky.process_executor,
-            {"_closed", "_reader"},
-            "_threads_wakeups[self._executor_manager_thread] = "
-            + "(self._shutdown_lock, self._executor_manager_thread_wakeup)",
+            functools.partial(loky.ProcessPoolExecutor, max_workers=1, context=_SPAWN),
+            "processes_management_lock",
+            "_processes_management_lock",
+            id="loky",
         ),
-    )
-    worker_locks = dict(worker._EXECUTOR_MODULES)
-    assert worker_locks.keys() == {module for module, _, _ in executors}, "the executor modules"
-    for module, wakeup_attributes, wakeup_entry in executors:
-        name = module.__name__
-        records = vars(module)
-        manager_thread = records["_ExecutorManagerThread"]
-        assert isinstance(records["_threads_wakeups"], weakref.WeakKeyDictionary), name
-        assert issubclass(manager_thread, threading.Thread), f"{name}: is_alive() and join()"
-        assert callable(vars(manager_thread)["is_shutting_down"]), name
-        assert {
-            "executor_reference",
-            "pending_work_items",
-            "processes",
-            worker_locks[module],
-        } <= _helper_self_attributes(manager_thread.__init__), f"{name}: the manager's attributes"
-        assert "self.thread_wakeup = executor._executor_manager_thread_wakeup" in (
-            _helper_assignments(manager_thread.__init__)
-        ), f"{name}: the manager clears the wakeup that _threads_wakeups holds"
-        assert "self.thread_wakeup.clear()" in _helper_calls(
-            vars(manager_thread)["wait_result_broken_or_wakeup"]
-        ), f"{name}: the manager clears its wakeup as each wait for a result or a wakeup ends"
-        assert callable(records["_ThreadWakeup"].wakeup), name
-        assert wakeup_attributes <= _helper_self_attributes(records["_ThreadWakeup"].__init__), (
-            f"{name}: the wakeup's pipe, its closed flag and the lock its closing takes"
+    ],
+)
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_private_records_match_cpython_and_loky(
+    module: types.ModuleType,
+    create_executor: Callable[[], concurrent.futures.Executor],
+    lock_name: str,
+    executor_lock_name: str,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Live executors expose the ownership, future and wakeup records the job-end wait reads."""
+    started, release, done = (tmp_path / name for name in ("started", "release", "done"))
+    before = set(multiprocessing.active_children())
+    callback_entered = queue.SimpleQueue[threading.Thread]()
+    release_callback = threading.Event()
+    executor = cast("Any", create_executor())
+    try:
+        initial_count = executor._queue_count
+        first = executor.submit(_helper_write_when_released, started, release, done)
+        first_count = executor._queue_count
+        assert first_count > initial_count, "submit changes the count the wait compares"
+        second = executor.submit(_module_level_function, 21)
+        submitted_count = executor._queue_count
+        assert submitted_count > first_count, "each submission changes that count"
+        first.add_done_callback(
+            functools.partial(_helper_hold_done_callback, callback_entered, release_callback)
         )
-        assert "future" in _helper_self_attributes(records["_WorkItem"].__init__), name
-        executor = records["ProcessPoolExecutor"]
-        assert "_queue_count" in _helper_self_attributes(executor.__init__), name
-        assert "_queue_count" in _helper_self_attributes(executor.submit), (
-            f"{name}: submit() counts each task it takes"
+        _helper_wait_for(started)
+
+        manager = executor._executor_manager_thread
+        assert isinstance(manager, threading.Thread), "the executor owns a real manager thread"
+        manager_record = cast("Any", manager)
+        assert manager.is_alive(), "the manager should be running"
+        assert isinstance(manager_record.executor_reference, weakref.ReferenceType)
+        assert manager_record.executor_reference() is executor, "the manager refers to its executor"
+        assert not manager_record.is_shutting_down(), "the live executor is open"
+        assert worker._submitted(manager) == executor._queue_count == submitted_count
+        assert manager_record.pending_work_items is executor._pending_work_items
+        pending = tuple(manager_record.pending_work_items.values())
+        assert len(pending) == 2, "the file gate keeps both submitted tasks pending"
+        assert all(isinstance(item, vars(module)["_WorkItem"]) for item in pending)
+        assert {item.future for item in pending} == {first, second}
+        assert not first.done() and not second.done(), "neither task can pass the file gate"
+
+        process_lock = getattr(manager, lock_name)
+        assert process_lock is getattr(executor, executor_lock_name)
+        with process_lock:
+            assert manager_record.processes is executor._processes
+            (child,) = manager_record.processes.values()
+            assert manager_record.processes == {child.pid: child}, (
+                "workers are indexed by their pid"
+            )
+        assert _helper_children_since(before) == [child], "the recorded worker is our child"
+        assert child.is_alive(), "the executor's recorded worker is running"
+        assert id(child) in worker._owned_children(), "the wait recognizes the worker's owner"
+
+        wakeups = vars(module)["_threads_wakeups"]
+        assert isinstance(wakeups, weakref.WeakKeyDictionary)
+        entry = wakeups[manager]
+        wakeup = manager_record.thread_wakeup
+        assert wakeup is executor._executor_manager_thread_wakeup
+        match entry:
+            case tuple():
+                assert module is loky.process_executor, "only loky supplies an external lock"
+                assert entry == (executor._shutdown_lock, wakeup)
+                close_lock = executor._shutdown_lock
+            case _:
+                assert module is concurrent.futures.process, "CPython stores the wakeup itself"
+                assert entry is wakeup
+                close_lock = wakeup._lock
+        with close_lock:
+            assert not wakeup._closed, "the live wakeup's reader is still open"
+            assert isinstance(wakeup._reader, multiprocessing.connection.Connection)
+
+        release.touch()
+        assert callback_entered.get(timeout=_BOUND_S) is manager, (
+            "the actual manager must be held in the completed task's callback"
         )
-        assert wakeup_entry in _helper_assignments(executor._start_executor_manager_thread), (
-            f"{name}: what _threads_wakeups holds for each manager thread"
+        assert first.result(timeout=_BOUND_S) == "done", "the inspected task must finish correctly"
+        assert done.read_text() == "done"
+        assert not worker._wakeup_pending(entry), "the manager cleared earlier submission wakeups"
+        worker._wake(entry)
+        assert wakeup._reader.poll(_BOUND_S), "the real wakeup must make its reader ready"
+        assert worker._wakeup_pending(entry), "the held manager cannot clear the new wakeup"
+
+        release_callback.set()
+        _helper_bounded_wait(functools.partial(worker._drain_executors, module))
+        assert not worker._wakeup_pending(entry), "the manager loop must clear the wakeup"
+        assert second.result(timeout=_BOUND_S) == 42, "the other inspected future must finish"
+        assert manager_record.pending_work_items == {}, "both work items leave the pending map"
+        assert manager.is_alive() and not manager_record.is_shutting_down(), (
+            "draining leaves the executor open"
         )
+    finally:
+        release_callback.set()
+        release.touch()
+        _helper_bounded_wait(functools.partial(executor.shutdown, wait=True))
+    assert not manager.is_alive(), "cleanup must join the manager thread"
+    assert not child.is_alive(), "cleanup must join the executor's worker"
 
-    assert isinstance(vars(multiprocessing.util)["_finalizer_registry"], dict)
-    assert {"_callback", "_weakref", "_args"} <= _helper_self_attributes(
-        multiprocessing.util.Finalize.__init__
-    ), "a finalizer's callback, object and arguments"
 
-    pools = multiprocessing.pool
-    assert len({pools.RUN, pools.CLOSE, pools.TERMINATE}) == 3, "a pool's three states"
-    terminate_pool = vars(pools.Pool)["_terminate_pool"]
-    assert isinstance(terminate_pool, classmethod), "a pool's finalizer calls a classmethod"
-    for pool_class in (pools.Pool, _HelperSubPool, pools.ThreadPool):
-        bound = terminate_pool.__get__(None, pool_class)
-        assert isinstance(bound, types.MethodType), "a bound pool finalizer"
-        assert bound.__self__ is pool_class, "an inherited _terminate_pool binds to the subclass"
-    pool_finalize = _helper_finalize_call(pools.Pool.__init__)
-    assert [ast.unparse(argument) for argument in pool_finalize.args[:2]] == [
-        "self",
-        "self._terminate_pool",
-    ], "a pool's finalizer"
-    assert {
-        "_state",
-        "_cache",
-        "_pool",
-        "_processes",
-        "_result_handler",
-        "_worker_handler",
-    } <= _helper_self_attributes(pools.Pool.__init__), (
-        "a pool's state, pending tasks, workers, worker count, result handler and worker handler"
+@pytest.mark.parametrize(
+    "create_pool",
+    [
+        pytest.param(functools.partial(multiprocessing.pool.Pool, 1, context=_SPAWN), id="pool"),
+        pytest.param(functools.partial(_HelperSubPool, 1, context=_SPAWN), id="pool-subclass"),
+        pytest.param(functools.partial(multiprocessing.pool.ThreadPool, 1), id="thread-pool"),
+    ],
+)
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_pool_private_records_match_cpython(
+    create_pool: Callable[[], multiprocessing.pool.Pool], tmp_path: pathlib.Path
+) -> None:
+    """Live pools expose their bound finalizer, workers and gated apply_async and imap records."""
+    applied_started, release_applied, applied_done, mapped_started, release_mapped, mapped_done = (
+        tmp_path / name
+        for name in (
+            "applied-started",
+            "release-applied",
+            "applied-done",
+            "mapped-started",
+            "release-mapped",
+            "mapped-done",
+        )
     )
-    assert callable(vars(pools.ApplyResult)["wait"]), "an apply_async task's wait()"
-    assert callable(vars(pools.ApplyResult)["ready"]), "an apply_async task's ready()"
-    imap_init = vars(pools.IMapIterator)["__init__"]
-    assert {"_cond", "_job"} <= _helper_self_attributes(imap_init), "an imap's"
-    assert "self._cache[self._job] = self" in _helper_assignments(imap_init), (
-        "an imap stays in the pool's _cache by its job until it is done"
-    )
+    pool = create_pool()
+    records = cast("Any", pool)
+    try:
+        applied = records.apply_async(
+            _helper_write_when_released, (applied_started, release_applied, applied_done)
+        )
+        mapped = records.imap(
+            functools.partial(
+                _helper_write_when_released, release=release_mapped, path=mapped_done
+            ),
+            [mapped_started],
+        )
+        _helper_wait_for(applied_started)
 
-    managers = multiprocessing.managers.BaseManager
-    assert isinstance(vars(managers)["_finalize_manager"], staticmethod), "a manager's finalizer"
-    manager_finalize = _helper_finalize_call(managers.start)
-    assert [ast.unparse(argument) for argument in manager_finalize.args[:2]] == [
-        "self",
-        "type(self)._finalize_manager",
-    ], "a manager's finalizer"
-    (arguments,) = [keyword.value for keyword in manager_finalize.keywords if keyword.arg == "args"]
-    assert isinstance(arguments, ast.Tuple), "a manager's finalizer arguments"
-    assert ast.unparse(arguments.elts[0]) == "self._process", "the server process comes first"
+        registry: dict[object, object] = vars(multiprocessing.util)["_finalizer_registry"]
+        assert isinstance(registry, dict)
+        finalizer = records._terminate
+        assert isinstance(finalizer, multiprocessing.util.Finalize)
+        finalizer_fields = vars(finalizer)
+        assert any(record is finalizer for record in tuple(registry.values()))
+        assert finalizer_fields["_weakref"]() is pool, (
+            "the registered finalizer refers to this pool"
+        )
+        callback = finalizer_fields["_callback"]
+        assert isinstance(callback, types.MethodType)
+        assert callback.__self__ is type(pool), "inherited finalizers bind the actual pool class"
+        assert callback == records._terminate_pool
+        assert worker._is_pool_finalizer(finalizer, multiprocessing.pool.Pool)
+        assert any(
+            record is finalizer and owner is pool for record, owner in worker._finalized_objects()
+        )
+        assert any(owner is pool for owner in worker._live_pools())
 
-    assert multiprocessing.active_children is multiprocessing.process.active_children
+        assert records._state == multiprocessing.pool.RUN
+        assert records._processes == len(records._pool) == 1
+        (pool_worker,) = records._pool
+        assert pool_worker.is_alive(), "the pool's recorded worker is running"
+        assert isinstance(records._result_handler, threading.Thread)
+        assert records._result_handler.is_alive(), "the result handler can deliver results"
+        assert isinstance(records._worker_handler, threading.Thread)
+        assert records._worker_handler.is_alive(), "the worker handler owns replacements"
+        _helper_bounded_wait(functools.partial(worker._wait_for_pool_workers, pool))
+        assert id(pool_worker) in worker._owned_children()
+
+        assert isinstance(applied, multiprocessing.pool.ApplyResult)
+        assert not applied.ready(), "the file gate holds the ApplyResult in the cache"
+        applied_record = cast("Any", applied)
+        assert records._cache[applied_record._job] is applied
+        assert isinstance(mapped, multiprocessing.pool.IMapIterator)
+        mapped_record = cast("Any", mapped)
+        assert isinstance(mapped_record._cond, threading.Condition)
+        with mapped_record._cond:
+            assert records._cache[mapped_record._job] is mapped
+            assert applied_record._job != mapped_record._job
+            assert len(records._cache) == 2, "the cache holds exactly our two result records"
+
+        release_applied.touch()
+        _helper_wait_for(mapped_started)
+        _helper_bounded_wait(functools.partial(worker._wait_for_pool_entry, pool, applied))
+        assert applied.ready(), "ApplyResult.wait must observe the delivered result"
+        assert applied.get(timeout=0) == "done"
+        assert applied_done.read_text() == "done"
+        with mapped_record._cond:
+            assert records._cache[mapped_record._job] is mapped, (
+                "imap stays cached while its task is held at its own gate"
+            )
+
+        release_mapped.touch()
+        _helper_bounded_wait(functools.partial(worker._wait_for_pool_entry, pool, mapped))
+        with mapped_record._cond:
+            assert mapped_record._job not in records._cache, (
+                "the imap condition synchronizes removal of its completed job"
+            )
+        assert mapped.next(timeout=0) == "done"
+        with pytest.raises(StopIteration):
+            mapped.next(timeout=0)
+        assert mapped_done.read_text() == "done"
+        assert applied_record._job not in records._cache
+        assert records._cache == {}, "both completed native records leave the cache"
+        assert records._state == multiprocessing.pool.RUN, "inspecting records leaves the pool open"
+        assert finalizer.still_active(), "the check must not invoke the pool's finalizer"
+    finally:
+        release_applied.touch()
+        release_mapped.touch()
+        _helper_bounded_wait(pool.terminate)
+        _helper_bounded_wait(pool.join)
+    assert not pool_worker.is_alive(), "cleanup must join the pool's worker"
+    assert not records._result_handler.is_alive(), "cleanup must join the result handler"
+    assert not records._worker_handler.is_alive(), "cleanup must join the worker handler"
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_manager_private_records_match_cpython() -> None:
+    """A live BaseManager's registered finalizer identifies its owner and server process."""
+    before = set(multiprocessing.active_children())
+    manager = multiprocessing.managers.BaseManager(ctx=_SPAWN)
+    manager.start()
+    try:
+        registry: dict[object, object] = vars(multiprocessing.util)["_finalizer_registry"]
+        assert isinstance(registry, dict)
+        finalizer = cast("Any", manager).shutdown
+        assert isinstance(finalizer, multiprocessing.util.Finalize)
+        finalizer_fields = vars(finalizer)
+        assert any(record is finalizer for record in tuple(registry.values()))
+        assert finalizer_fields["_weakref"]() is manager, "the finalizer resolves to the manager"
+        assert finalizer_fields["_callback"] is cast("Any", manager)._finalize_manager
+        args = finalizer_fields["_args"]
+        assert isinstance(args, tuple)
+        (server,) = _helper_children_since(before)
+        assert args[0] is vars(manager)["_process"] is server, (
+            "the finalizer's first argument is this manager's actual server process"
+        )
+        assert server.is_alive(), "the registered server is running"
+        assert any(
+            record is finalizer and owner is manager
+            for record, owner in worker._finalized_objects()
+        )
+        assert id(server) in worker._owned_children(), "the wait recognizes the manager's server"
+    finally:
+        _helper_bounded_wait(manager.shutdown)
+    assert not server.is_alive(), "cleanup must stop and join the manager's server"
 
 
 def _helper_note(events: list[str], name: str) -> None:
