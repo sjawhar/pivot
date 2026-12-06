@@ -26,7 +26,9 @@ that a task sets is the one the child's next task reads, an attribute that a fun
 module sets through the module object is the global the module's own functions read, and one the
 stage set so before it started the pool is the value a task reads through the module, whichever
 of the module and a function of it the task's code names first. A process the stage starts gets a
-module passed to it as an argument.
+module passed to it as an argument. In the worker, a function a pool's child sends back loads
+into the globals of the stage's own code of its module, so what the pool returns, and an instance
+the stage built, read the module values the stage set last.
 
 Each row of ``_PIPELINE`` (numbered in its comments and in the test ids) is one stage of pipeline
 ``pools``, but row 26, which is two, one for each order of names. Each test case writes
@@ -159,6 +161,26 @@ def above_predict_first(x: int) -> bool:
 
 def above_helpers_first(x: int) -> bool:
     return helpers.THRESHOLD < predict(x)
+
+
+LIMIT = 10
+
+
+@dataclasses.dataclass(frozen=True)
+class Gauge:
+    v: int
+
+    def below(self) -> bool:
+        return self.v < LIMIT
+
+
+def make_gauge(x: int) -> Gauge:
+    return Gauge(x)
+
+
+def _readings(gauges: list[Gauge], built: Gauge) -> str:
+    flags = ",".join("T" if gauge.below() else "F" for gauge in gauges)
+    return f"{flags} {built.below()}"
 
 
 # Row 1
@@ -436,6 +458,29 @@ def default_nested_target_queue() -> str:
         process.join(timeout=60)
 
 
+# Row 30: the stage sets a module global of pipeline.py, builds an instance of a pipeline.py
+# dataclass whose method reads it, and runs a pool whose tasks return instances of that dataclass,
+# whose methods come back from the child with each; then it sets the global again and runs a
+# second pool. After each pool, the instances the pool returned and the one the stage built read
+# the value the stage set last only where those methods load into the globals of the stage's own
+# code of pipeline.py
+@stage
+def spawn_limit() -> str:
+    global LIMIT
+    LIMIT = 1
+    built = Gauge(1)
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        first = _readings(list(pool.map(make_gauge, range(3), timeout=60)), built)
+    LIMIT = 2
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        second = _readings(list(pool.map(make_gauge, range(3), timeout=60)), built)
+    return f"{first} | {second}"
+
+
 with Pipeline("pools") as pipeline:
     spawn_pool()
     spawn_mp_pool()
@@ -462,6 +507,7 @@ with Pipeline("pools") as pipeline:
     spawn_threshold_predict_first()
     spawn_threshold_helpers_first()
     default_nested_target_queue()
+    spawn_limit()
 """
 
 # The project's own module helpers.py beside pipeline.py (rows 15, 22 and 26), not this test
@@ -534,6 +580,7 @@ def predict(x: int) -> int:
             "from-child",
             id="row27-default_nested_target_queue",
         ),
+        pytest.param("spawn_limit", "T,F,F False | T,T,F True", id="row30-spawn_limit"),
     ],
 )
 def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
@@ -549,11 +596,13 @@ def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(
     instance a task returns equals the stage's own. A global that the pool's initializer sets
     reaches its tasks, as does an attribute it sets through helpers.py's module object, which a
     task of helpers.py reads as its own global, a global that a task sets reaches the next task of
-    the pool's one child, and a type variable the stage makes reaches its task. A process the
-    stage starts gets the module passed to it, and a text file open for reading at the line the
-    stage had read to; a text file whose mode holds `+` is refused with an error that names it and
-    says to pass its path, and stays as it was. joblib's tasks run in the stage's own process; a
-    stage that starts no pool runs as before."""
+    the pool's one child, and a type variable the stage makes reaches its task. A stage that sets
+    a module global before each of two pools reads, after each, the value it set last, on the
+    instances that pool returned and on one it built before the first. A process the stage starts
+    gets the module passed to it, and a text file open for reading at the line the stage had read
+    to; a text file whose mode holds `+` is refused with an error that names it and says to pass
+    its path, and stays as it was. joblib's tasks run in the stage's own process; a stage that
+    starts no pool runs as before."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_PIPELINE)
     (root / "helpers.py").write_text(_HELPERS)

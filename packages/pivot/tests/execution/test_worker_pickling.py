@@ -19,10 +19,12 @@ object, ...) but a text file, which it refuses where it is open for update and e
 cloudpickle copies it, sends at the character its sender had read to, alone or inside what it
 sends by value, and pickles everything else as it would alone
 (``executor.core._forking_reducer_override``). A function it sends with one version of its
-module's code loads, in each process, into the one namespace that process keeps for that version,
-and a module it sends with that version loads as that namespace's module, with its own values
-over the stale ones its functions carry, whichever of them one message loads first. Those tests
-run in this process and start no other.
+module's code loads, in a pool's child, into the one namespace that process keeps for that
+version, and a module it sends with that version loads as that namespace's module, with its own
+values over the stale ones its functions carry, whichever of them one message loads first. In a
+worker, while a job runs, the function loads into the globals of the job's own code of that
+version and the module as the job's own copy of it, else into a namespace and as a module made
+for the job, and the job's end drops them. Those tests run in this process and start no other.
 """
 
 from __future__ import annotations
@@ -32,6 +34,8 @@ import collections
 import contextlib
 import dataclasses
 import fractions
+import functools
+import gc
 import io
 import logging
 import math
@@ -1347,8 +1351,10 @@ square = make()
 @pytest.fixture
 def override_with_no_module_versions(monkeypatch: pytest.MonkeyPatch) -> None:
     """The override installed (``_helper_install_override``) with an empty registry of the modules
-    kept per module version (``executor_core._MODULES``), both restored when the test ends."""
+    kept per module version (``executor_core._MODULES``) and no job running
+    (``executor_core._job``), all restored when the test ends."""
     monkeypatch.setattr(executor_core, "_MODULES", {})
+    monkeypatch.setattr(executor_core, "_job", executor_core._Job())
     _helper_install_override(monkeypatch)
 
 
@@ -1670,6 +1676,292 @@ def test_a_project_module_goes_by_value_while_sys_modules_holds_another_of_its_n
     assert loaded.MODEL == 5, "the module should load with the copy's value"
     assert get_model.__globals__ is loaded.__dict__, "its function should load into the module"
     assert get_model() == 5, "its function should run the copy's code over the copy's value"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_project_module_a_pool_returns_loads_as_the_jobs_own_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 31: in a worker, during a job whose code holds a copy of a project module, a copy of
+    that module that a pool's child sends back, with the child's value of a global, loads as the
+    job's own copy, which keeps the value the job set; once the job ends, the worker holds
+    nothing of the job, so the job's copy goes once the job's code goes."""
+    pipe = _helper_held_copies(monkeypatch, _PIPE_MODULE, "wp_pipe")
+    pipe["wp_shared"] = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    sent = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    vars(sent)["MODEL"] = 9
+
+    with executor_core.job_scope(pipe["init"]):
+        pipe["init"](5)
+        loaded = _helper_send(monkeypatch, sent, {"wp_shared": "v1"})
+
+    assert loaded is pipe["wp_shared"], "the module should load as the job's own copy"
+    assert loaded.MODEL == 5, "the job's copy should keep the value the job set"
+    job_copy = weakref.ref(loaded)
+    del pipe, loaded
+    gc.collect()
+    assert job_copy() is None, "the worker should hold nothing of the job once it ends"
+
+
+# A project module, one of whose functions reads a global that the others do not read.
+_JOB_GLOBALS = """\
+VALUE = 0
+EXTRA = "sent"
+
+
+def set_value(value):
+    global VALUE
+    VALUE = value
+
+
+def get_value():
+    return VALUE
+
+
+def get_both():
+    return VALUE, EXTRA
+"""
+
+
+def _helper_job_function(monkeypatch: pytest.MonkeyPatch, name: str) -> Any:
+    """A copy of function ``name`` of module ``wp_job`` run from ``_JOB_GLOBALS``, as cloudpickle
+    hands a worker a job's code: its globals are a new dictionary that holds only the globals its
+    code reads."""
+    module = _helper_imported_module(monkeypatch, _JOB_GLOBALS, "wp_job")
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        return pickle.loads(cloudpickle.dumps(getattr(module, name)))
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_function_a_pool_returns_loads_into_the_globals_of_the_jobs_own_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 30: in a worker, during a job whose stage function is a copy of a project module's
+    function, a function of that module's version that a pool's child sends back loads into the
+    stage function's own globals: it reads the value the job set, not the one it carried, and adds
+    to them only the global they lacked."""
+    stage = _helper_job_function(monkeypatch, "set_value")
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+    sent["VALUE"] = 3
+    held = set(stage.__globals__)
+
+    with executor_core.job_scope(stage):
+        stage(7)
+        get_both = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"})
+
+    assert get_both.__globals__ is stage.__globals__, "it should load into the stage's globals"
+    assert get_both() == (7, "sent"), "it should read the job's value and the global it added"
+    assert set(stage.__globals__) - held == {"EXTRA"}, "it should add only the global they lacked"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_the_next_job_on_a_worker_loads_into_its_own_globals_with_nothing_of_the_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 29: after one job ends, the next job on the same worker, whose stage function is
+    another copy of the same function, loads a function of the same version into that stage
+    function's own globals, which read the value the next job set and hold nothing that the first
+    job's loads added."""
+    first = _helper_job_function(monkeypatch, "set_value")
+    second = _helper_job_function(monkeypatch, "set_value")
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+    records = {"wp_job": "v1"}
+
+    with executor_core.job_scope(first):
+        first(2)
+        first_get = _helper_send(monkeypatch, sent["get_both"], records)
+    with executor_core.job_scope(second):
+        second(3)
+        second_get = _helper_send(monkeypatch, sent["get_value"], records)
+
+    assert first_get() == (2, "sent"), "the first job's function should read the first job's value"
+    assert second_get.__globals__ is second.__globals__, "it should load into the next stage's"
+    assert second_get() == 3, "it should read the value the next job set"
+    assert "EXTRA" not in second.__globals__, "nothing the first job's loads added should reach it"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_function_of_a_version_the_jobs_code_lacks_loads_into_a_namespace_made_for_the_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a worker, during a job whose code holds no function of a module version, the functions
+    of that version that a pool's children send back load into one namespace made for the job, so
+    a global one sets is the one the next reads; the job's end drops it, so the next job loads
+    such a function into another, with the value the function carried."""
+    stage = _helper_held_copies(monkeypatch, "def run():\n    return 1\n", "wp_stage")["run"]
+    sent = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
+    records = {"wp_versioned": "v1"}
+
+    with executor_core.job_scope(stage):
+        set_value = _helper_send(monkeypatch, sent["set_value"], records)
+        set_value(7)
+        get_value = _helper_send(monkeypatch, sent["get_value"], records)
+    with executor_core.job_scope(stage):
+        next_get_value = _helper_send(monkeypatch, sent["get_value"], records)
+
+    assert get_value.__globals__ is set_value.__globals__, "both should load into one namespace"
+    assert get_value() == 7, "the second should read the global the first set"
+    assert next_get_value.__globals__ is not get_value.__globals__, "the job's end should drop it"
+    assert next_get_value() == 0, "the next job's function should read the value it carried"
+
+
+def _helper_through_class(step: Callable[..., object]) -> object:
+    """A class built at run time, which cloudpickle sends by value, whose method is ``step``."""
+    return type("Holder", (), {"step": step})
+
+
+def _helper_through_staticmethod(step: Callable[..., object]) -> object:
+    return type("Holder", (), {"step": staticmethod(step)})
+
+
+def _helper_through_classmethod(step: Callable[..., object]) -> object:
+    return type("Holder", (), {"step": classmethod(step)})
+
+
+def _helper_through_property(step: Callable[..., object]) -> object:
+    return type("Holder", (), {"step": property(step)})
+
+
+def _helper_through_base(step: Callable[..., object]) -> object:
+    return type("Holder", (type("Base", (), {"step": step}),), {})
+
+
+def _helper_through_bound_method(step: Callable[..., object]) -> object:
+    return types.MethodType(step, object())
+
+
+def _helper_through_closure(step: Callable[..., object]) -> object:
+    """A function of this test module, whose globals the search does not enter, that holds
+    ``step`` in its closure."""
+
+    def run() -> object:
+        return step()
+
+    return run
+
+
+def _helper_through_default(step: Callable[..., object]) -> object:
+    """A function of this test module whose default is ``step``."""
+    return types.FunctionType(_module_level_function.__code__, globals(), "run", (step,))
+
+
+def _helper_through_wrapped(step: Callable[..., object]) -> object:
+    """A function of this test module that ``functools.update_wrapper`` made a wrapper of
+    ``step``."""
+    wrapper = types.FunctionType(_module_level_function.__code__, globals())
+    return functools.update_wrapper(wrapper, step)
+
+
+def _helper_through_module_copy(step: Callable[..., object]) -> object:
+    """A module that ``sys.modules`` does not hold, as a worker's copy of a project module."""
+    module = types.ModuleType("wp_holder")
+    vars(module)["step"] = step
+    return module
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+@pytest.mark.parametrize(
+    "hold",
+    [
+        pytest.param(_helper_through_class, id="class-method"),
+        pytest.param(_helper_through_staticmethod, id="staticmethod"),
+        pytest.param(_helper_through_classmethod, id="classmethod"),
+        pytest.param(_helper_through_property, id="property"),
+        pytest.param(_helper_through_base, id="base-class"),
+        pytest.param(_helper_through_bound_method, id="bound-method"),
+        pytest.param(_helper_through_closure, id="closure"),
+        pytest.param(_helper_through_default, id="default"),
+        pytest.param(_helper_through_wrapped, id="wrapped"),
+        pytest.param(_helper_through_module_copy, id="module-copy"),
+    ],
+)
+def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_any_way(
+    monkeypatch: pytest.MonkeyPatch, hold: Callable[[Callable[..., object]], object]
+) -> None:
+    """During a job whose stage function reaches a copy of a function of a module version only
+    through a class sent by value (a method, a static method, a class method, a property, a base),
+    a bound method, a closure, a default, ``__wrapped__`` or a module copy, a function of that
+    version that a pool's child sends back loads into that copy's globals."""
+    reached = _helper_job_function(monkeypatch, "get_value")
+    stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
+    stage["held"] = hold(reached)
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+
+    with executor_core.job_scope(stage["run"]):
+        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"})
+
+    assert loaded.__globals__ is reached.__globals__, "it should load into the job's own globals"
+
+
+def _helper_imported_holding(
+    monkeypatch: pytest.MonkeyPatch, step: Callable[..., object]
+) -> object:
+    """A module that ``sys.modules`` holds by its name, holding ``step``."""
+    module = _helper_imported_module(monkeypatch, "", "wp_imported")
+    vars(module)["step"] = step
+    return module
+
+
+def _helper_imported_class_holding(
+    monkeypatch: pytest.MonkeyPatch, step: Callable[..., object]
+) -> object:
+    """A class that a module ``sys.modules`` holds by its name holds by its qualified name, which
+    cloudpickle sends by reference, whose method is ``step``."""
+    module = _helper_imported_module(monkeypatch, "class Holder:\n    pass\n", "wp_imported")
+    vars(module)["Holder"].step = step
+    return vars(module)["Holder"]
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+@pytest.mark.parametrize(
+    "hold",
+    [
+        pytest.param(_helper_imported_holding, id="imported-module"),
+        pytest.param(_helper_imported_class_holding, id="imported-class"),
+    ],
+)
+def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_name(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: Callable[[pytest.MonkeyPatch, Callable[..., object]], object],
+) -> None:
+    """The search of a job's code stays within the code the worker got by value: a copy of a
+    function that the stage function reaches only through a module ``sys.modules`` holds by its
+    name, or a class such a module holds, is not the job's own code, so a function of its version
+    that a pool's child sends back loads into a namespace made for the job."""
+    reached = _helper_job_function(monkeypatch, "get_value")
+    stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
+    stage["held"] = hold(monkeypatch, reached)
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+
+    with executor_core.job_scope(stage["run"]):
+        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"})
+
+    assert loaded.__globals__ is not reached.__globals__, "it should load into a made namespace"
+    assert loaded() == (0, "sent"), "it should read the values it carried"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_worker_between_jobs_keeps_nothing_it_loads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In a worker outside a job, each function and each module of a version that a pool's child
+    sends back loads into a namespace and as a module of its own, which the worker keeps nowhere,
+    as where the sender holds no record of the module."""
+    monkeypatch.setattr(executor_core, "_in_worker", True)
+    copies = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    records = {"wp_versioned": "v1", "wp_shared": "v1"}
+
+    set_value = _helper_send(monkeypatch, copies["set_value"], records)
+    set_value(7)
+    get_value = _helper_send(monkeypatch, copies["get_value"], records)
+    first = _helper_send(monkeypatch, shared, records)
+    second = _helper_send(monkeypatch, shared, records)
+
+    assert get_value.__globals__ is not set_value.__globals__, "each should get its own namespace"
+    assert get_value() == 0, "the second should read the value it carried"
+    assert first is not second, "each load should give its own module"
 
 
 def test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads(

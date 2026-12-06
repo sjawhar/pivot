@@ -86,15 +86,19 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   by name, and the pool's child imports it from its file. A pool's child unpickles a
   copy through `core._load_by_value`, which installs the override there too, so a pool the child
   starts sends its copies by value as well.
-  - Each process keeps one module per module version (`core._MODULES`, process state by nature,
+  - A pool's child keeps one module per module version (`core._MODULES`, process state by nature,
     as `sys.modules` is). A function sent by value whose module has a version loads into that
     module's dictionary (`core._make_function_in_namespace`), and a module sent by value that has
     one loads as that module (`core._reduce_module`); each message (all one `ForkingPickler` dump
-    sends) sets only the names the module did not hold before it (`core._names_not_held`), and a
-    module's own values win over the possibly stale globals its functions add during the message,
-    whichever comes first (`core._HELD_BEFORE_MESSAGE`), so a pool's initializer and per-child
-    state in module globals, `helpers.MODEL = m` included, work as in a plain `multiprocessing`
-    program.
+    sends) sets only the names the dictionary did not hold before it (`core._names_not_held`), and
+    a module's own values win over the possibly stale globals its functions add during the
+    message, whichever comes first (`core._HELD_BEFORE_MESSAGE`), so a pool's initializer and
+    per-child state in module globals, `helpers.MODEL = m` included, work as in a plain
+    `multiprocessing` program. In a worker, a version's namespace is the job's own for the length
+    of the job (`core.job_scope`, which `worker.execute_stage` enters): the globals dict of the
+    job's own code of that version, and its module the job's own copy, else ones made for the
+    job, all dropped when the job ends; outside a job the worker keeps none. So what a pool
+    returns reads the stage's current module values, and nothing a job loaded reaches the next.
     The version is the one whose module's dictionary is the function's globals or the module's
     own, found by identity, so a child sends on the version it got, else the worker's coordinator
     record of the module (`loaded_source.coordinator_record`). With neither, and for code of a
