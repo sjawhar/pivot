@@ -1827,9 +1827,8 @@ def build_plan(
     now: float | None = None,
 ) -> Plan:
     """List every object in the cache, keeping under each prefix's lock each entry a record or
-    the grace keeps. Once every store is listed, keep everything when an unfollowed symlink may
-    hide records (``keep_everything``), else decide each candidate by the hardlink rule
-    (``_decide``).
+    the grace keeps (every entry, when an unfollowed symlink may hide records); once every store
+    is listed, decide each other entry by the hardlink rule (``_decide``).
 
     Both stores are listed: the objects under ``files`` (a file's content, and a directory's
     listing) and the whole-directory trees under ``trees``, which a symlink checkout links to.
@@ -1850,12 +1849,11 @@ def build_plan(
     is walked. An entry, object or tree, that a record or the grace keeps is kept as it is
     listed, as is every entry when an unfollowed symlink may hide records
     (``Roots.outward_dirs``). Every other entry is a candidate (``_plan_prefix``). Each tree is
-    walked once (``_tree_size``), and only a candidate tree adds its members' links to each object's
-    count.
-    So a tree kept by the grace alone keeps its member objects too, unless ``--remove-linked``.
-    When no unfollowed symlink keeps everything, each candidate is decided once by the hardlink
-    rule (``_decide``), with those links taken from its link count,
-    which leaves an object's own name and its names outside every tree the plan would remove.
+    walked once (``_tree_size``), and only a candidate tree adds its members' links to each
+    object's count, so a tree kept by the grace alone keeps its member objects too, unless
+    ``--remove-linked``. Once every store is listed, each candidate is decided once by the
+    hardlink rule (``_decide``), with those links taken from its link count, which leaves an
+    object's own name and its names outside every tree the plan would remove.
     That order is safe while commits run beside the plan: a link added to an object after its
     stat moves the object's change time and link count, which ``execute_plan`` checks, and a
     link removed after its stat only makes the subtraction smaller, which keeps more.
@@ -1900,10 +1898,6 @@ def build_plan(
                     )
             finally:
                 os.close(prefix_fd)
-    # A symlink the collection could not follow (``Roots.outward_dirs``) may hide records.
-    if roots["outward_dirs"]:
-        keep_everything(plan)
-        return plan
     for candidate in candidates:
         _decide(
             plan,

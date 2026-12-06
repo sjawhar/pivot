@@ -61,8 +61,10 @@ def _summary_lines(
 ) -> list[str]:
     """The two lines every collection prints before saying what it removed.
 
-    ``.pvt`` files name objects exactly as a lock does and are counted with the locks.
-    A keep-everything run prints its unfollowed-link reason instead of the per-reason counts.
+    ``.pvt`` files name objects exactly as a lock does and are counted with the locks. A run
+    whose ``unfollowed`` count is not zero prints its unfollowed-link reason in place of the
+    per-reason counts. A keep-everything run of a cache that holds no objects counts none as
+    unfollowed, so it prints the per-reason counts, all zero.
     """
     kept = result["kept"]
     by = kept["by"]

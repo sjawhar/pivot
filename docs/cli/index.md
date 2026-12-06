@@ -1307,9 +1307,11 @@ outside the project and keeps everything.
 
 In the summary, `still hardlinked elsewhere` counts the objects kept only because a directory
 entry outside the cache, or a file of a tree the run keeps, still links them. A run that keeps
-every object because a symlink this run could not follow may hide records prints
+every object because a symlink this run could not follow may hide records counts them under
+`kept.by.unfollowed` in the `--json` document. When that count is not zero, the summary prints
 `every object was kept because a symlink this run could not follow may hide records` in place
-of the per-reason list. The `--json` document counts these objects under `kept.by.unfollowed`.
+of the per-reason list. A cache that exists but holds no objects counts none there, so its
+summary prints the per-reason list with every count zero.
 Each inode's bytes count once in every total the run reports, however many names it has.
 
 When it collects, the run also prunes this project's run history to

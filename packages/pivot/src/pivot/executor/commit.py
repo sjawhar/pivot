@@ -569,15 +569,16 @@ def _output_failure(
 ) -> str:
     """Describe why an output cannot be committed.
 
-    A ``FileNotFoundError`` means the output is missing if either error path names the output
-    or a path under it, or if nothing remains at ``out_path``. Otherwise it names the error
-    and its paths, such as a missing cache object.
+    A ``FileNotFoundError`` means the output is missing if its first path names the output or a
+    path under it, or if nothing remains at ``out_path``. Its second path decides nothing: a
+    link names its destination there, which can lie inside the output even when the missing path
+    is the cache object it links. Otherwise it names the error and its paths, such as a missing
+    cache object.
     """
     if isinstance(exc, FileNotFoundError) and (
-        any(
-            isinstance(path, str | bytes | os.PathLike)
-            and pathlib.Path(os.fsdecode(path)).is_relative_to(out_path)
-            for path in (exc.filename, exc.filename2)
+        (
+            isinstance(exc.filename, str | bytes | os.PathLike)
+            and pathlib.Path(os.fsdecode(exc.filename)).is_relative_to(out_path)
         )
         or not os.path.lexists(out_path)
     ):
