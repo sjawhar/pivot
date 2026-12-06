@@ -242,18 +242,25 @@ def test_params_diff_help(runner: click.testing.CliRunner) -> None:
     assert "--precision" in result.output
 
 
+@pytest.mark.parametrize(
+    "options",
+    [pytest.param((), id="plain"), pytest.param(("--md",), id="md")],
+)
 def test_params_diff_no_stages(
     mock_discovery: compose.Pipeline,
     runner: click.testing.CliRunner,
     monkeypatch: pytest.MonkeyPatch,
+    options: tuple[str, ...],
 ) -> None:
-    """Shows message when no stages registered."""
+    """With no stage registered, the text forms say no parameters were found. The --json form
+    prints the empty list of changes instead
+    (``test_params_diff_json_with_no_parameters_writes_an_empty_list``)."""
     monkeypatch.chdir(mock_discovery.root)
 
-    result = runner.invoke(cli.cli, ["params", "diff"])
+    result = runner.invoke(cli.cli, ["params", "diff", *options])
 
-    assert result.exit_code == 0
-    assert "No parameters found" in result.output
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "No parameters found in registered stages.\n", result.stdout
 
 
 def test_params_diff_no_changes(
@@ -323,6 +330,45 @@ def test_params_diff_json_format(
     parsed = json.loads(result.output)
     assert len(parsed) == 1
     assert parsed[0]["change_type"] == "modified"
+
+
+# A pipeline.py that registers no stage
+_EMPTY_PIPELINE = """\
+from pivot import Pipeline
+
+with Pipeline("p") as pipeline:
+    pass
+"""
+
+_NO_GIT_WARNING = "Warning: Not in a git repository or no commits yet.\n"
+
+
+@pytest.mark.parametrize(
+    ("pipeline_code", "stderr"),
+    [
+        pytest.param(_EMPTY_PIPELINE, "", id="no-stage"),
+        pytest.param(
+            helpers.one_stage_pipeline_code("p", "plan"),
+            _NO_GIT_WARNING,
+            id="stage-without-params",
+        ),
+    ],
+)
+def test_params_diff_json_with_no_parameters_writes_an_empty_list(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, pipeline_code: str, stderr: str
+) -> None:
+    """With no parameters to compare, `params diff --json` writes the empty list of changes it
+    writes when none changed, so stdout holds one JSON document. Stderr holds the discovery log,
+    and the warning that .git holds no commit once a stage's HEAD lock is looked up."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(pipeline_code)
+
+        result = runner.invoke(cli.cli, ["params", "diff", "--json"])
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert result.stdout == "[]\n", result.stdout
+    discovered = f"Discovered {cwd / 'pipeline.py'}\nLoaded pipeline: p\n"
+    assert result.stderr == discovered + stderr, result.stderr
 
 
 def test_params_diff_md_format(

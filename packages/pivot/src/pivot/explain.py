@@ -90,8 +90,19 @@ def read_locks(
 def stages_dir(
     stage_info: registry.RegistryStageInfo, default_state_dir: pathlib.Path
 ) -> pathlib.Path:
-    """The directory that holds a stage's lock and its outputs' listings."""
+    """The stage's configured stages directory, where its lock is written. During a
+    ``core.state_dir`` move its current lock, and the listings beside it, may be in the
+    project's other one (``lock.current_stages_dir``)."""
     return lock.get_stages_dir(registry.get_stage_state_dir(stage_info, default_state_dir))
+
+
+def _current_stage_lock(stage_name: str, state_dir: pathlib.Path) -> lock.StageLock:
+    """A ``StageLock`` on the stages directory of the stage's current lock in ``state_dir`` or
+    the project's other state directory (``lock.current_stages_dir``), for a caller that read
+    the lock already: its ``path``, listings and restart proof are those of that lock."""
+    return lock.StageLock(
+        stage_name, lock.current_stages_dir(lock.get_stages_dir(state_dir), stage_name)
+    )
 
 
 def producer_output_hashes(
@@ -104,9 +115,10 @@ def producer_output_hashes(
     """Merge the locked output hashes of already-read producer locks (by stage name).
 
     A dependency in ``deps`` on one file of a directory output finds that file's hash in the
-    directory's listing: its producer's committed listing file (in ``stages_dirs``), else the
-    cache's object. A listing is read only for such a dependency, once per directory, so a
-    fresh clone needs no pull. A directory whose listing neither holds, or whose committed
+    directory's listing: its producer's committed listing file, beside the producer's current
+    lock (``lock.current_stages_dir`` of its configured stages directory in ``stages_dirs``),
+    else the cache's object. A listing is read only for such a dependency, once per directory,
+    so a fresh clone needs no pull. A directory whose listing neither holds, or whose committed
     listing cannot be used (``listing.read``), leaves its files to be hashed on disk; for the
     latter, ``unreadable`` receives why, naming the file, by each file dependency on it: it is
     the consumer's problem, not every stage's.
@@ -123,7 +135,10 @@ def producer_output_hashes(
         record = hashes.get(directory)
         if record is None or not types.is_dir_hash(record) or directory.producer not in stages_dirs:
             continue
-        committed = listing.output_listing_path(stages_dirs[directory.producer], directory)
+        committed = listing.output_listing_path(
+            lock.current_stages_dir(stages_dirs[directory.producer], directory.producer),
+            directory,
+        )
         producer_lock = locks.get(directory.producer)
         if producer_lock is not None:
             committed = lock.committed_listing(producer_lock, committed)
@@ -259,8 +274,8 @@ def get_stage_explanation(
             dep_changes=[],
             upstream_stale=[],
         )
-    if not force:
-        stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(state_dir))
+    if not force and lock.may_hold_restart_proofs(lock_data, outs):
+        stage_lock = _current_stage_lock(stage_name, state_dir)
         restarted = lock.restart_proofs(stage_lock, lock_data, outs)
         if restarted:
             return StageExplanation(
@@ -402,6 +417,14 @@ def get_stage_explanation(
         unavailable = list[types.ArtifactRef]()
         empty_dirs_unrecorded = list[types.ArtifactRef]()
         if not allow_missing:
+            # Only a directory output's restore check reads a committed listing, beside the
+            # current lock; an older pivot's lock has none (``lock.committed_listing``).
+            listing_lock = (
+                _current_stage_lock(stage_name, state_dir)
+                if "older_format" not in lock_data
+                and any(types.is_dir_hash(record) for record in lock_data["output_hashes"].values())
+                else None
+            )
             try:
                 restoration = worker.restore_outputs_to_hashes(
                     store,
@@ -409,9 +432,7 @@ def get_stage_explanation(
                     lock_data["output_hashes"],
                     state_db,
                     state_dir=state_dir,
-                    listing_lock=None
-                    if "older_format" in lock_data
-                    else lock.StageLock(stage_name, lock.get_stages_dir(state_dir)),
+                    listing_lock=listing_lock,
                     restore=False,
                     report_changes=True,
                     file_hash_entries=file_hash_entries,

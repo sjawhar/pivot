@@ -249,6 +249,11 @@ class StageResult(TypedDict):
     output_lines: list[tuple[str, bool]]
     metrics: NotRequired[list[tuple[str, float]]]  # (name, duration_ms) for cross-process
     deferred_writes: NotRequired[DeferredWrites]
+    # True when the worker wrote the stage's lock in this run, which it does in two places: a
+    # `ran` result that commits and a restore from the run cache (neither under --no-commit).
+    # Absent otherwise. A restore and a kept stage are both `cached`, and a --no-commit restore
+    # has a restore's reason, so neither the status nor the reason tells it.
+    lock_written: NotRequired[bool]
     user_code_files: NotRequired[list[str]]  # Absolute source paths workers imported
 
 
@@ -661,13 +666,6 @@ class RemoteStatus(TypedDict):
     local_only: set[str]
     remote_only: set[str]
     common: set[str]
-
-
-class RawPivotConfig(TypedDict, total=False):
-    """Raw config file structure (.pivot/config.yaml)."""
-
-    remotes: dict[str, str]  # {remote_name: s3:// or gs:// url}
-    default_remote: str
 
 
 # =============================================================================

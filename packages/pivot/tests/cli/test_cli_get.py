@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import shutil
 from typing import TYPE_CHECKING, cast
 
 from pivot import cli, project, types
 from pivot.remote import sync as transfer
 from tests import helpers
+from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
     import pathlib
@@ -509,3 +511,45 @@ def test_get_file_in_subdirectory(
     assert "Restored" in result.output
     assert (repo_path / "subdir" / "nested.txt").exists()
     assert (repo_path / "subdir" / "nested.txt").read_text() == "nested content"
+
+
+# =============================================================================
+# A Revision Committed Before a State Directory Move
+# =============================================================================
+
+
+def test_get_rev_restores_a_directory_from_the_listing_beside_the_lock_it_read_there(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The mapped project is committed as a revision while `p/plan`'s only lock is in
+    `.pivot/stages`; then `core.state_dir` is set to `.state`, a run over keys a (now 10), b and
+    c writes `p/plan`'s next lock and listing in `.state/stages`, the cache loses the object of
+    the listing the revision's lock records, and `p/plan`'s output leaves the workspace.
+    `pivot get --rev <revision> p/plan` reads `p/plan`'s lock at the revision from
+    `.pivot/stages`, and its directory's members from the listing committed beside that lock
+    there: it restores a, b and c with the bytes they had at the revision, and nothing says that
+    a committed listing does not hash to its lock's record."""
+    root, home = map_removal_project.project(tmp_path, map_removal_project.ONE_FILE_MAPPED)
+    (root / ".gitignore").write_text("/data/p/\n")
+    helpers.ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, home, "git", "commit", "-qm", "before the move"))
+    revision = map_removal_project.stdout(
+        helpers.run_cli(root, home, "git", "rev-parse", "HEAD")
+    ).strip()
+    plan = root / "data" / "p" / "plan"
+    at_revision = map_removal_project.files_under(plan)
+    map_removal_project.move_state_dir(root, home)
+    map_removal_project.write_plan(root, {"a": 10, "b": 2, "c": 3})
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    # The run wrote its lock in `.state/stages`: the lock in `.pivot/stages` is the revision's
+    map_removal_project.drop_cached_listing(root)
+    shutil.rmtree(plan)
+
+    proc = helpers.run_pivot(root, home, "get", "--rev", revision, "p/plan")
+    out = proc.stdout + proc.stderr
+
+    assert {
+        "exit": proc.returncode,
+        "plan": map_removal_project.files_under(plan),
+        "stale_listing": map_removal_project.STALE_LISTING in out,
+    } == {"exit": 0, "plan": at_revision, "stale_listing": False}, out

@@ -60,10 +60,20 @@ def _render_key(path: tuple[Any, ...]) -> str:
     return ".".join(str(segment) for segment in path)
 
 
-def _raise_for_non_string_state_dir(data: dict[str, Any]) -> None:
-    """Keep config-list's release failure concise when its stored state value has the wrong type."""
-    value = _get_nested_value(data, "core.state_dir")
-    if value is not None and not isinstance(value, str):
+def refuse_non_string_state_dir() -> None:
+    """Refuse a project config file (``.pivot/config.yaml``) whose ``core.state_dir`` is set to
+    a value that is neither a string nor null.
+
+    `pivot config list` and `pivot remote list` run this check before they read the merged
+    config, so both fail in one line where the merged read would end in a pydantic error.
+
+    Raises:
+        click.ClickException: The project file's ``core.state_dir`` is neither a string nor
+            null.
+    """
+    data = config.load_config_file(config.get_local_config_path())
+    value = config_files.get_nested(data, list(_STATE_DIR_PATH))
+    if value is not config_files.NOT_FOUND and not isinstance(value, str | None):
         raise click.ClickException("core.state_dir must be a string")
 
 
@@ -85,7 +95,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     elif use_local:
         data = config.load_config_file(config.get_local_config_path())
     else:
-        _raise_for_non_string_state_dir(config.load_config_file(config.get_local_config_path()))
+        refuse_non_string_state_dir()
         merged = config.get_merged_config()
         data = merged.model_dump()
         # As `config get cache.dir` shows it: an unset value is this invocation's

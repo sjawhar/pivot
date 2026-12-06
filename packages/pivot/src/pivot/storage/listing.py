@@ -577,6 +577,25 @@ def read_bytes(
     return _read_located(committed, record, cache_dir, on_stale=on_stale)[0]
 
 
+def read_bytes_if_matching(
+    committed: pathlib.Path, record: DirHash, cache_dir: pathlib.Path | None
+) -> CheckedBytes | None:
+    """The bytes of the listing file at ``committed`` when they hash to ``record``, else None;
+    a file that cannot be read, or bytes that do not hash, is logged at debug level only.
+    Matching bytes still go through ``_resolve``: bytes that differ from the cache's object at
+    the same hash raise ``CorruptListingError`` (an XXH64 collision), and its cache lookup may
+    report the legacy state directory."""
+    try:
+        found = committed.read_bytes()
+    except OSError as e:
+        logger.debug("%s: cannot be read (%s); passed over", committed, e.strerror or e)
+        return None
+    if digest(found) != record["hash"]:
+        logger.debug("%s: does not hash to directory %s; passed over", committed, record["hash"])
+        return None
+    return _resolve(found, committed, record, cache_dir, on_stale=OnStale.WARN)[0]
+
+
 def decode_from(data: CheckedBytes, source: pathlib.Path | str) -> DirListing:
     """Decode checked listing bytes, naming ``source`` on error."""
     try:
