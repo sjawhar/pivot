@@ -237,10 +237,14 @@ _ACCEPT_RETRY_S = 0.1
 
 
 def _refuse_non_json_constant(name: str) -> NoReturn:
-    """``json.loads``'s ``parse_constant``: Python's reader takes ``NaN``, ``Infinity`` and
+    """The request decoder's ``parse_constant``: Python's reader takes ``NaN``, ``Infinity`` and
     ``-Infinity`` as numbers, but JSON has no such value (RFC 8259, section 6), so a line that
     holds one anywhere is no JSON and gets a parse error."""
     raise ValueError(f"{name} is not JSON")
+
+
+# Reads each request line; it keeps no state between calls, so one serves every connection
+_REQUEST_DECODER = json.JSONDecoder(parse_constant=_refuse_non_json_constant)
 
 
 # Custom error codes
@@ -943,7 +947,7 @@ class AgentRpcSource:
                     continue
 
                 try:
-                    request = json.loads(line.decode(), parse_constant=_refuse_non_json_constant)
+                    request = _REQUEST_DECODER.decode(line.decode())
                 except (ValueError, RecursionError):
                     # Any line the JSON reader cannot read: not JSON or not UTF-8 (a ValueError
                     # each, ``NaN``, ``Infinity`` and ``-Infinity`` included), nested deeper than

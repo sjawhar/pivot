@@ -282,7 +282,7 @@ A `run` request that arrives during execution cancels the running run, which rep
 
 | Code | Name | Description |
 |------|------|-------------|
-| `-32700` | Parse error | A line that the server cannot read as JSON: it is not JSON, it is not UTF-8, it nests too deep, or it holds an integer of more than 4,300 digits. `NaN`, `Infinity` and `-Infinity` are not JSON, so a line that holds one anywhere, as the whole line, in `params` or in a list, gets this error, and nothing reaches the engine. The reply has `"id": null`, also for a line that would be a notification, and the connection stays open |
+| `-32700` | Parse error | A line that the server cannot read as JSON: it is not JSON (a line that holds `NaN`, `Infinity` or `-Infinity` anywhere included: JSON has no such value), it is not UTF-8, it nests too deep, or it holds an integer of more than 4,300 digits. Nothing of the line reaches the engine, the reply has `"id": null`, and the connection stays open |
 | `-32600` | Invalid request | A JSON value that is not a valid request object (see below). Also "Request too large", a message of 1 MiB with no newline, after which the server closes the connection, and "Request id too long" (see [events_since](#events_since)). The reply has `"id": null` |
 | `-32601` | Method not found | Unknown RPC method |
 | `-32602` | Invalid params | Method parameters invalid, for example a `return_run_id` that is not a boolean |
