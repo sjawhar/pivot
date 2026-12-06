@@ -2,7 +2,8 @@
 
 A Pivot worker is a loky process, and CPython's process bootstrap makes ``"loky"`` the default
 start method of multiprocessing in it, a method no ``spawn`` or ``forkserver`` child can set, since
-such a child never imports loky; Pivot sets the worker's default start method to ``"spawn"``.
+such a child sets its start method before it has imported loky, whose import registers
+``"loky"``; Pivot sets the worker's default start method to ``"spawn"``.
 Discovery registers ``pipeline.py`` and ``helpers.py``, modules at the project root, with
 cloudpickle by value, so the worker holds each function and class of theirs that a stage reaches
 as a copy cloudpickle sent by value, which ``multiprocessing.reduction.ForkingPickler`` cannot
@@ -31,11 +32,15 @@ into the globals of the stage's own code of its module, so what the pool returns
 the stage built, read the module values the stage set last.
 
 Each row of ``_PIPELINE`` (numbered in its comments and in the test ids) is one stage of pipeline
-``pools``, but row 26, which is two, one for each order of names. Each test case writes
-``_PIPELINE`` as ``pipeline.py`` and ``_HELPERS`` as ``helpers.py`` in a fresh git project
-(``helpers.git_project``) and runs one row's stage alone with the installed ``pivot``
-(``helpers.run_pivot``), once with ``pivot repro`` and once with ``pivot run``. Every stage
-returns ``str``, which Pivot writes as text to ``data/pools/<stage>.txt``.
+``pools``, but row 26, which is two, one for each order of names. Each case of
+``test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned`` writes ``_PIPELINE`` as
+``pipeline.py`` and ``_HELPERS`` as ``helpers.py`` in a fresh git project (``helpers.git_project``)
+and runs one row's stage alone with the installed ``pivot`` (``helpers.run_pivot``), with
+``pivot repro`` or ``pivot run``: each stage has a case for each.
+``test_a_stage_run_again_on_a_warm_worker_reads_the_module_values_it_set`` writes
+``_WARM_PIPELINE`` as ``pipeline.py`` and no ``helpers.py``, sets ``core.max_workers`` to 1 and
+runs ``pivot repro`` on both its stages. Every stage returns ``str``, which Pivot writes as text to
+``data/<pipeline>/<stage>.txt``.
 """
 
 from __future__ import annotations
@@ -49,12 +54,12 @@ from tests import helpers
 if TYPE_CHECKING:
     import pathlib
 
-# A text constant, not helpers.create_pipeline_py: the stages share module-level tasks and a
-# dataclass of pipeline.py, read a function of the project's helpers.py, and belong to pipeline
+# A text constant, not helpers.create_pipeline_py: the stages share module-level tasks and
+# dataclasses of pipeline.py, read a function of the project's helpers.py, and belong to pipeline
 # `pools`. Both modules sit at the project root, so the worker holds each function and class of
 # theirs that a stage reaches as a copy cloudpickle sent by value, and a pool sends such a copy by
-# value into its children. Each wait for a process pool's task, and each wait of rows 19, 21 and
-# 24 for their processes, has a timeout. Leaving a pool's `with` block, and row 10's
+# value into its children. Each wait for a process pool's task, and each wait of rows 19, 21, 24
+# and 27 for their processes, has a timeout. Leaving a pool's `with` block, and row 10's
 # `executor.shutdown(wait=True)`, wait without one: `helpers.run_cli` stops `pivot` after 300 s,
 # so a hung pool fails the test rather than hanging it.
 _PIPELINE = """\
@@ -511,10 +516,10 @@ with Pipeline("pools") as pipeline:
 """
 
 # The project's own module helpers.py beside pipeline.py (rows 15, 22 and 26), not this test
-# package's `helpers`. Every test case writes it, so every row loads the same project. predict
-# names THRESHOLD, so cloudpickle sends THRESHOLD among predict's globals, but it returns x for
-# every non-None THRESHOLD, so row 26's tasks compare x with the THRESHOLD helpers.py's module
-# holds.
+# package's `helpers`. Each case of the next test writes it, so every row loads the same project.
+# predict names THRESHOLD, so cloudpickle sends THRESHOLD among predict's globals, but it returns
+# x for every non-None THRESHOLD, so row 26's tasks compare x with the THRESHOLD helpers.py's
+# module holds.
 _HELPERS = """\
 import multiprocessing
 

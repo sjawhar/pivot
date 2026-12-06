@@ -5908,7 +5908,7 @@ def _instance_dict(cls: type[Any], value: Any) -> dict[str, Any] | None:
     descriptor `instance_descriptors` picks for `cls` (`_layout`), so no code of `cls` runs; None
     when it picks none or what it reads is not a dict. A dict whose keys are not all exact strings
     is returned as it is: rebuilding it would hash and compare its keys, user code, and a form
-    takes such a dict as state it cannot read (`_FormBuilder.attributes`)."""
+    takes such a dict as state it cannot read (`_FormBuilder.attribute_rows`)."""
     descriptor = _layout(cls).dict_descriptor
     if descriptor is None:
         return None

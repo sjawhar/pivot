@@ -76,9 +76,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   stage's `concurrent.futures` and `multiprocessing` pools pickle: a class or a function outside
   module `builtins` that `core._sent_by_value` accepts goes as a pickle `core._JobPickler` makes
   of it, which holds it by value, and a failure to make that pickle raises `PicklingError` naming
-  it. The override leaves every builtin type to `ForkingPickler`, though
-  `_sent_by_value` accepts some that cloudpickle sends by name (`NoneType`). In a worker no
-  module is registered by value, so what goes by value is code no module holds by its qualified
+  it. The override leaves every builtin type to `ForkingPickler`, though `_sent_by_value`
+  accepts some (`NoneType`, which cloudpickle sends as `type(None)`). In a worker no module is
+  registered by value, so what goes by value is code no module holds by its qualified
   name, such as the copies the coordinator sent by value (among them the functions and classes of
   the root's modules whose dotted names map to their files, `discovery._track_root_modules`) and
   the lambdas and nested functions a stage makes. A function or a class that a module the worker
@@ -138,11 +138,11 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     descriptors to the child as the standard library does, but for its reducer of a
     `functools.partial`, which drops the attributes `functools.update_wrapper` sets, so a partial
     goes as pickle sends it; a module copy that has a version goes by value even where
-    `sys.modules` holds another module of its name (one a stage body imported); a read-only file's
-    copy keeps the sender's `newline` mode, so each `readline()` of it from where the sender had
-    read to returns the file's (`core._copy_splitting_as`); and `sys.stdin`, `sys.stdout` and
-    `sys.stderr` keep cloudpickle's handling whatever their mode, before the `+` refusal can reach
-    them.
+    `sys.modules` holds another module of its name (one a stage body imported); a read-only file
+    arrives as a copy whose `readline()` splits its text as the file's own `readline()` does, so
+    each `readline()` of it from where the sender had read to returns the file's
+    (`core._copy_splitting_as`); and `sys.stdin`, `sys.stdout` and `sys.stderr` keep cloudpickle's
+    handling whatever their mode, before the `+` refusal can reach them.
     Under loky's start method a stage's default-context `Queue`, `SimpleQueue` and `Process`
     pickled with loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`

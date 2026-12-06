@@ -15,9 +15,11 @@ its subclasses inherit (``executor.core.Pickler``).
 In a worker, ``ForkingPickler``, with which a stage's own process pools pickle, sends what
 cloudpickle sends by value as the coordinator does, a copy of a ``TypeVar`` among it, sends as
 cloudpickle does each object of a type only cloudpickle pickles (a module, a mapping proxy, a code
-object, ...) but a text file, which it refuses where it is open for update and else, where
-cloudpickle copies it, sends at the character its sender had read to, with its newline mode,
-alone or inside what it sends by value, and pickles everything else as it would alone, but a
+object, ...) but a module copy that has a version, which goes by value even where
+``sys.modules`` holds another module of its name, and a text file, which it refuses where it is
+open for update and else, where cloudpickle copies it, sends at the character its sender had read
+to, as a copy whose ``readline()`` splits its text as the file's own ``readline()`` does, alone or
+inside what it sends by value, and pickles everything else as it would alone, but a
 ``functools.partial`` inside what it sends by value, which keeps its attributes
 (``executor.core._forking_reducer_override``). A function it sends with one version of its
 module's code loads, in a pool's child, into the one namespace that process keeps for that
@@ -1528,9 +1530,9 @@ def test_a_function_of_a_module_the_sender_imported_by_name_loads_into_a_new_nam
 def test_a_function_goes_on_with_the_version_it_loaded_with(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pool's child holds no coordinator records: a function that it loaded goes on with the
-    version it came with when the child sends it to a pool of its own, so it loads into the
-    namespace it loaded into before."""
+    """A pool's ``spawn`` or ``forkserver`` child holds no coordinator records: a function that it
+    loaded goes on with the version it came with when the child sends it to a pool of its own, so
+    it loads into the namespace it loaded into before."""
     get_value = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")["get_value"]
     loaded = _helper_send(monkeypatch, get_value, {"wp_versioned": "v1"})
     monkeypatch.setattr(loaded_source, "_coordinator", None)
@@ -1556,7 +1558,8 @@ def test_a_module_global_an_initializer_sets_is_the_one_its_tasks_read(
     initializer sets on it before the task loads, as a pool's child runs its initializer before it
     loads its first task, is the one the task reads, though the task carries the module again with
     the sender's value of that global, and even where the two functions have no version, as a
-    program's ``__main__`` has none, and so load into two namespaces."""
+    function of a module the coordinator holds no record of has none, and so load into two
+    namespaces."""
     pipe = _helper_held_copies(monkeypatch, _PIPE_MODULE, "wp_pipe")
     pipe["wp_shared"] = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
 
@@ -1675,8 +1678,9 @@ def test_a_project_module_keeps_its_globals_while_a_module_it_holds_loads_inside
 def test_a_module_goes_on_with_the_version_it_loaded_with(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A module that a pool's child loaded, which holds no coordinator records, goes on with the
-    version it came with when the child sends it to a pool of its own, so it loads as itself."""
+    """A module that a pool's ``spawn`` or ``forkserver`` child loaded, which holds no coordinator
+    records, goes on with the version it came with when the child sends it to a pool of its own, so
+    it loads as itself."""
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     loaded = _helper_send(monkeypatch, shared, {"wp_shared": "v1"})
     monkeypatch.setattr(loaded_source, "_coordinator", None)
@@ -2323,11 +2327,13 @@ def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_nam
     monkeypatch: pytest.MonkeyPatch,
     hold: Callable[[pytest.MonkeyPatch, Callable[..., object]], object],
 ) -> None:
-    """The search of a job's code stays within the code the worker got by value: a copy of a
-    function that the stage function reaches only through a module ``sys.modules`` holds by its
-    name, a lazy one whose load raises among them, which the search does not load, or a class such
-    a module holds, is not the job's own code, so a function of its version that a pool's child
-    sends back loads into a namespace made for the job."""
+    """The search of a job's code enters neither a module ``sys.modules`` holds by its name nor the
+    globals of a function of one, though it follows the closure, defaults and attributes of each
+    function it meets, and it follows no attribute of a class cloudpickle sends by reference: a
+    copy of a function that the stage function reaches only through a module ``sys.modules`` holds
+    by its name, a lazy one whose load raises among them, which the search does not load, or a
+    class such a module holds, is not the job's own code, so a function of its version that a
+    pool's child sends back loads into a namespace made for the job."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(monkeypatch, reached)
@@ -2407,8 +2413,9 @@ def _class_name(cls: type[object]) -> str:
 
 
 def _marked_abstract(cls: type[object]) -> str:
-    """What the abstract samples below wrap: they mark it abstract, which a builtin function
-    refuses, so no other sample wraps it."""
+    """What the abstract samples below wrap: ``abc.abstractclassmethod`` and
+    ``abc.abstractstaticmethod`` mark it abstract (they set its ``__isabstractmethod__``), which a
+    builtin function refuses, so no other sample wraps it."""
     return cls.__name__
 
 
@@ -2518,8 +2525,9 @@ _ONLY_CLOUDPICKLE_PICKLES: list[
 
 
 def test_the_types_only_cloudpickle_pickles_are_those_of_the_samples() -> None:
-    """The override sends with the Pivot pickler exactly the types the samples have, so a type
-    added to its list without a sample, or a sample whose type it drops, fails here."""
+    """``executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES``, the override's list of the types only
+    cloudpickle pickles, holds exactly the samples' types, so a type added to it without a sample,
+    or a sample whose type it drops, fails here."""
     kinds = {kind for kind, _, _ in _ONLY_CLOUDPICKLE_PICKLES}
 
     assert kinds == executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES

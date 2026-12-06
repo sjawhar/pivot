@@ -165,11 +165,12 @@ def _sent_by_value(obj: type | _stdlib_types.FunctionType | typing.TypeVar) -> b
     another object by that name), or its module is registered by value (discovery registers the
     project's modules, ``discovery._track_root_modules``). Where ``obj.__module__`` is None, its
     module is the one ``_module_holding`` finds, as cloudpickle's ``_whichmodule`` finds it.
-    cloudpickle still sends a few builtin types this answers ``True`` for
-    (``types.FunctionType``, ``types.ModuleType``, ``NoneType``) by name. For
-    ``_reduce_bound_method``, nothing binds a method to ``None``, and a method bound to a function
-    or a module loads from the form it gives; ``_forking_reducer_override`` leaves every builtin
-    type to ``ForkingPickler`` without asking this."""
+    This answers ``True`` for some builtin types that cloudpickle does not send by value, such as
+    ``types.FunctionType`` and ``types.ModuleType``, which it sends by their names in ``types``,
+    and ``NoneType``, which cloudpickle sends as ``type(None)``. For ``_reduce_bound_method``,
+    nothing binds a method to ``None``, and a method bound to a function or a module loads from
+    the form it gives; ``_forking_reducer_override`` leaves every builtin type to
+    ``ForkingPickler`` without asking this."""
     name = obj.__name__ if isinstance(obj, typing.TypeVar) else obj.__qualname__
     # Typeshed declares ``str``, but a function made with globals that lack ``__name__`` has None.
     module_name = cast("str | None", obj.__module__)
@@ -523,7 +524,8 @@ def _forking_reducer_override(
     holds ``+``, other than a standard stream, raises ``TypeError``
     (``_refuse_file_open_for_update``). Anything else gets ``NotImplemented``, so
     ``ForkingPickler`` pickles it as it does without the override: a builtin type among them,
-    which cloudpickle sends by name though ``_sent_by_value`` accepts some (``NoneType``).
+    though ``_sent_by_value`` accepts some (``NoneType``, which cloudpickle sends as
+    ``type(None)``).
 
     The worker holds as copies what the coordinator sent it by value, among them the functions
     and classes of the root's modules whose dotted names map to their files
@@ -846,7 +848,8 @@ def _code_reached(sent: object) -> _Reached:
     defines ``__dict__`` itself and has no base whose instances have a ``__dict__``, or a class
     whose only base is ``asyncio.Future``), is not found. It visits each object once and enters
     neither a module ``sys.modules`` holds by its name nor the globals of a function of one
-    (``_imported_namespace``), so it stays within the code the worker got by value."""
+    (``_imported_namespace``), though it follows the closure, defaults and attributes of each
+    function it meets."""
     namespaces = dict[_ModuleVersion, dict[str, object]]()
     modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()
     # By id, beside each object, which keeps that id from going to another object meanwhile.
@@ -912,8 +915,10 @@ def _code_reached(sent: object) -> _Reached:
 
 def _class_sent_by_value(cls: type, verdicts: dict[type, bool]) -> bool:
     """Whether cloudpickle sends ``cls`` by value (``_sent_by_value``), never for a class of
-    module ``builtins``, which it sends by name, as ``_forking_reducer_override`` leaves them;
-    ``verdicts`` keeps each answer for the rest of one search (``_code_reached``)."""
+    module ``builtins``, as ``_forking_reducer_override`` leaves those to ``ForkingPickler``,
+    though ``_sent_by_value`` accepts some (``NoneType``, which cloudpickle sends as
+    ``type(None)``); ``verdicts`` keeps each answer for the rest of one search
+    (``_code_reached``)."""
     verdict = verdicts.get(cls)
     if verdict is None:
         verdict = verdicts[cls] = cls.__module__ != "builtins" and _sent_by_value(cls)
