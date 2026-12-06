@@ -18,8 +18,8 @@ cloudpickle does each object of a type only cloudpickle pickles (a module, a map
 object, ...), and pickles everything else as it would alone
 (``executor.core._forking_reducer_override``). The exceptions: a module copy that has a version
 goes by value even where ``sys.modules`` holds another module of its name; a text file open for
-update, but a standard stream, is refused, and one that cloudpickle copies arrives, alone or inside
-what goes by value, at the character its sender had read to, as a copy whose ``readline()``
+update, but a standard stream, is refused, and any other that cloudpickle copies arrives, alone or
+inside what goes by value, at the character its sender had read to, as a copy whose ``readline()``
 splits its text as the file's own ``readline()`` does from its start and from that character; and
 a ``functools.partial`` inside what goes by value keeps its attributes. A function it sends with
 one version of its module's code loads, in a pool's child, into the one namespace that process
