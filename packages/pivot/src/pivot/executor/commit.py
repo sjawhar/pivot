@@ -569,12 +569,13 @@ def _output_failure(
 ) -> str:
     """Describe why an output cannot be committed.
 
-    A ``FileNotFoundError`` means the output is missing if its first path names the output or a
-    path under it, or if nothing remains at ``out_path``. Its second path, a link's destination,
-    means the output is missing only when it lies under the output and the directory that would
-    hold it is gone; else the missing path is the link's source, such as a cache object. When
-    nothing remains at ``out_path`` the message names no path; else it names the path under the
-    output that is gone (``_missing_under``). Otherwise it names the error and its paths.
+    A ``FileNotFoundError`` means the output is missing if nothing remains at ``out_path``,
+    or its first path names the output or a path under it, except Pivot's staging source for a
+    rename over a member. Its second path, a link or rename's destination, means the output is
+    missing only when it lies under the output and the directory that would hold it is gone;
+    else the missing path is the source, such as a cache object or staging file. When nothing
+    remains at ``out_path`` the message names no path; else it names the path under the output
+    that is gone (``_missing_under``). Otherwise it names the error and its paths.
     """
     if isinstance(exc, FileNotFoundError):
         missing = _missing_under(exc, out_path)
@@ -591,11 +592,15 @@ def _output_failure(
 
 
 def _missing_under(exc: FileNotFoundError, out_path: pathlib.Path) -> pathlib.Path | None:
-    """The path at or under ``out_path`` that ``exc`` finds gone: its first path, or the
-    directory of its second path (a link's destination) when that directory is gone; else
-    None."""
+    """The missing output path: ``exc``'s first path under ``out_path``, except the staging
+    source returned by ``cache.restore_staging_path`` for its second path under the output;
+    else its second path's directory when under the output and gone; else None."""
     if _is_under(exc.filename, out_path):
-        return pathlib.Path(os.fsdecode(exc.filename))
+        source = pathlib.Path(os.fsdecode(exc.filename))
+        if not _is_under(exc.filename2, out_path) or source != cache.restore_staging_path(
+            pathlib.Path(os.fsdecode(exc.filename2))
+        ):
+            return source
     if _is_under(exc.filename2, out_path):
         directory = os.path.dirname(os.fsdecode(exc.filename2))
         if not os.path.lexists(directory):

@@ -729,6 +729,33 @@ def test_commit_names_the_object_gone_at_a_directory_members_hardlink(
         assert _helper_lock_bytes(root, "tree") is None
 
 
+def test_commit_names_the_staging_source_gone_at_a_directory_members_rename(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hardlink-first commit loses its staged source just before the real rename over a
+    directory member. The output and member remain, so the failure names the staging source
+    and member with the OS error, never a missing output, and writes no lock."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, copy")
+        member = out / "value.txt"
+        cache_object = _helper_member_object(root, member)
+        staging = cache.restore_staging_path(member)
+        removed = helpers.remove_before(monkeypatch, pathlib.Path, "replace", staging)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert removed == [staging], "the staging source was not removed at its rename"
+        output = " ".join(result.output.split())
+        error = f"{os.strerror(errno.ENOENT)}: {staging} -> {member}"
+        assert f"cannot commit output demo/tree: {error} — skipping" in output, result.output
+        assert "output missing" not in output, result.output
+        assert out.is_dir() and not out.is_symlink(), "the output stays a directory on disk"
+        assert member.read_bytes() == b"ALPHA", "the member keeps its bytes"
+        assert cache_object.read_bytes() == b"ALPHA", "the cache object keeps its bytes"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
 def test_commit_names_the_object_gone_at_a_directory_members_symlink_fallback(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
