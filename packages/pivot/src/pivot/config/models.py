@@ -4,10 +4,10 @@ from typing import TYPE_CHECKING, Annotated, Any, Self, cast
 
 import pydantic
 
+from pivot import exceptions
+
 if TYPE_CHECKING:
     import pydantic_core
-
-    from pivot import exceptions
 
 _REMOTES_PREFIX = "remotes."
 
@@ -49,6 +49,14 @@ class CacheConfig(pydantic.BaseModel):
     checkout_mode: list[CheckoutMode] = pydantic.Field(
         default=[CheckoutMode.HARDLINK, CheckoutMode.SYMLINK, CheckoutMode.COPY]
     )
+
+    @pydantic.field_validator("dir")
+    @classmethod
+    def refuse_nul_byte(cls, v: str) -> str:
+        """Refuse a path that holds a NUL byte: no command can use it."""
+        if "\0" in v:
+            raise ValueError("a path holds no NUL byte")
+        return v
 
     @pydantic.field_validator("checkout_mode", mode="before")
     @classmethod
@@ -104,7 +112,7 @@ class DiffConfig(pydantic.BaseModel):
 
 def _validate_remote_url(url: str) -> str:
     """Validate that a string is an s3:// or gs:// remote URL; the error says why it is not."""
-    from pivot import exceptions
+    # pivot.remote.config imports pivot.config.io, which imports this module: imported on use
     from pivot.remote import config as remote_config
 
     try:
@@ -248,11 +256,9 @@ def error_message(detail: "pydantic_core.ErrorDetails") -> str:
     return detail["msg"].removeprefix("Value error, ")
 
 
-def _refused(key: str, error: pydantic.ValidationError) -> "exceptions.ConfigValidationError":
+def _refused(key: str, error: pydantic.ValidationError) -> exceptions.ConfigValidationError:
     """The refusal of a value for ``key``: ``'<key>': `` and each message ``error_message``
     gives, joined by ``"; "``."""
-    from pivot import exceptions
-
     msg = "; ".join(error_message(detail) for detail in error.errors())
     return exceptions.ConfigValidationError(f"'{key}': {msg}")
 
@@ -261,8 +267,6 @@ def _validate_int_field(
     key: str, value: Any, model_cls: type[pydantic.BaseModel], field: str, error_msg: str
 ) -> int:
     """Validate an integer field using a Pydantic model."""
-    from pivot import exceptions
-
     try:
         instance = model_cls(**{field: value})
         result = getattr(instance, field)
@@ -273,8 +277,6 @@ def _validate_int_field(
 
 def validate_config_value(key: str, value: Any) -> ConfigValue:
     """Validate and coerce a config value based on key."""
-    from pivot import exceptions
-
     parts = key.split(".")
 
     if key.startswith(_REMOTES_PREFIX) and len(parts) == 2:

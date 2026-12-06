@@ -54,11 +54,21 @@ _CREDENTIALED_CLAUSE = (
 
 
 def _bucket_user_info_refusal(shown: str, bucket: str) -> str:
-    """`validate_remote_url`'s refusal of the URL `shown` (credentials hidden) whose bucket part
-    holds user-info before the bucket `bucket`, refused for gs:// and s3:// alike."""
+    """`validate_remote_url`'s refusal of the URL `shown` (built from its parsed parts) whose
+    bucket part holds user-info before the bucket `bucket`, refused for gs:// and s3:// alike."""
     return (
         f"Invalid remote URL: '{shown}'. A remote URL takes no user-info: its bucket part is "
         + f"'***@{bucket}'. Expected format: s3://bucket/prefix or gs://bucket/prefix"
+    )
+
+
+def _bucket_colon_refusal(scheme: str) -> str:
+    """`validate_remote_url`'s refusal of a `scheme` URL whose bucket part holds a `:` and no `@`
+    (a password holding a raw `/` ends the bucket part early): nothing after the scheme shows."""
+    return (
+        f"Invalid remote URL: '{scheme}://***'. A remote URL takes no user-info: its bucket part "
+        + "holds a ':' and does not start with 'arn:'. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
     )
 
 
@@ -70,6 +80,13 @@ _CREDENTIALED_GS_CLAUSE = "Invalid config remotes.origin in {file}: 'gs://***@Ba
 _CREDENTIALED_S3_REMOTE = b"remotes:\n  origin: 's3://user:secret@bucket/x'\n"
 _CREDENTIALED_S3_CLAUSE = "Invalid config remotes.origin in {file}: 's3://***@bucket/x'; " + (
     "Remote 'origin': " + _bucket_user_info_refusal("s3://***@bucket/x", "bucket")
+)
+# A password holding a raw "/", so the bucket part ends at it and holds a ":" and no "@"
+_SLASH_PASSWORD_REMOTE = (
+    b"remotes:\n  origin: 's3://AKIAEXAMPLE:wJalrXUtnFEMI/K7MDENG@bucket/prefix'\n"
+)
+_SLASH_PASSWORD_CLAUSE = "Invalid config remotes.origin in {file}: 's3://***'; " + (
+    "Remote 'origin': " + _bucket_colon_refusal("s3")
 )
 
 _NO_REMOTES = "No remotes configured.\nUse 'pivot config set remotes.<name> <url>' to add one.\n"
@@ -409,65 +426,178 @@ def test_a_refused_value_is_named_by_its_key_value_and_rule(
     [
         pytest.param(("status",), id="status"),
         pytest.param(("doctor",), id="doctor"),
+        pytest.param(("doctor", "--remote"), id="doctor-remote"),
         pytest.param(("push",), id="push"),
         pytest.param(("config", "list"), id="config-list"),
         pytest.param(("remote", "list"), id="remote-list"),
     ],
 )
 @pytest.mark.parametrize(
-    ("project_config", "clause"),
+    ("project_config", "clause", "hidden"),
     [
-        pytest.param(_CREDENTIALED_REMOTE, _CREDENTIALED_CLAUSE, id="url"),
-        pytest.param(_CREDENTIALED_GS_REMOTE, _CREDENTIALED_GS_CLAUSE, id="gs-bucket-part"),
-        pytest.param(_CREDENTIALED_S3_REMOTE, _CREDENTIALED_S3_CLAUSE, id="s3-bucket-part"),
-        # Passwords holding a raw "?" or "#", hidden whole since a URL's authority ends at the
-        # first "/" or space; "not-a-secret" is a placeholder to the push's public leak check
+        pytest.param(_CREDENTIALED_REMOTE, _CREDENTIALED_CLAUSE, ("secret",), id="url"),
+        pytest.param(
+            _CREDENTIALED_GS_REMOTE, _CREDENTIALED_GS_CLAUSE, ("secret",), id="gs-bucket-part"
+        ),
+        pytest.param(
+            _CREDENTIALED_S3_REMOTE, _CREDENTIALED_S3_CLAUSE, ("secret",), id="s3-bucket-part"
+        ),
+        # Passwords holding a raw "?", "#" or space: a refused remote URL is shown from its
+        # parsed parts, so no character of the user-info shows. "not-a-secret" is a placeholder
+        # to the push's public leak check.
         pytest.param(
             b"remotes:\n  origin: 's3://user:not-a-secret?x@bucket/x'\n",
             _CREDENTIALED_S3_CLAUSE,
+            ("secret",),
             id="password-question-mark",
         ),
         pytest.param(
             b"remotes:\n  origin: 's3://user:not-a-secret#x@bucket/x'\n",
             _CREDENTIALED_S3_CLAUSE,
+            ("secret",),
             id="password-hash",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: 's3://u:SEC RET@bucket/x'\n",
+            "Invalid config remotes.origin in {file}: 's3://***@bucket/x'; "
+            + "Remote 'origin': "
+            + _bucket_user_info_refusal("s3://***@bucket/x", "bucket"),
+            ("SEC", "RET"),
+            id="password-space",
+        ),
+        pytest.param(
+            _SLASH_PASSWORD_REMOTE,
+            _SLASH_PASSWORD_CLAUSE,
+            ("wJalr", "K7MDENG"),
+            id="password-slash",
         ),
     ],
 )
 def test_a_refused_remote_url_is_named_without_its_credentials(
-    tmp_path: pathlib.Path, args: tuple[str, ...], project_config: bytes, clause: str
+    tmp_path: pathlib.Path,
+    args: tuple[str, ...],
+    project_config: bytes,
+    clause: str,
+    hidden: tuple[str, ...],
 ) -> None:
     """A refused remote URL is named with its credentials hidden; a gs:// or s3:// URL whose
-    bucket part holds user-info is refused for it, the user-info shown as `***@`, a password
-    holding a raw `?` or `#` included; and no part of the password appears in any output."""
+    bucket part holds an `@` is refused, shown as `<scheme>://***@<bucket><prefix>`, whatever
+    the password holds; one whose bucket part holds a `:` and no `@` (a password holding a raw
+    `/`) is refused, shown as `<scheme>://***`; and no part of the password appears in any
+    output."""
     root, home = _helper_project(tmp_path, project_config)
 
     proc = helpers.run_pivot(root, home, *args)
 
     _helper_fails_with(proc, "Error: " + clause.format(file=_helper_project_file(root)))
-    assert "secret" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+    output = proc.stdout + proc.stderr
+    assert [part for part in hidden if part in output] == [], output
 
 
 @pytest.mark.parametrize(
-    ("url", "shown", "bucket"),
+    ("url", "refusal", "hidden"),
     [
-        pytest.param("gs://user:secret@Bad_B/x", "gs://***@Bad_B/x", "Bad_B", id="gs"),
-        pytest.param("s3://user:secret@bucket/x", "s3://***@bucket/x", "bucket", id="s3"),
+        pytest.param(
+            "gs://user:secret@Bad_B/x",
+            _bucket_user_info_refusal("gs://***@Bad_B/x", "Bad_B"),
+            ("secret",),
+            id="gs",
+        ),
+        pytest.param(
+            "s3://user:secret@bucket/x",
+            _bucket_user_info_refusal("s3://***@bucket/x", "bucket"),
+            ("secret",),
+            id="s3",
+        ),
+        pytest.param(
+            "s3://u:SEC RET@bucket/x",
+            _bucket_user_info_refusal("s3://***@bucket/x", "bucket"),
+            ("SEC", "RET"),
+            id="s3-password-space",
+        ),
+        pytest.param(
+            "s3://AKIAEXAMPLE:wJalrXUtnFEMI/K7MDENG@bucket/prefix",
+            _bucket_colon_refusal("s3"),
+            ("wJalr", "K7MDENG"),
+            id="s3-password-slash",
+        ),
     ],
 )
 def test_config_set_refuses_a_remote_url_whose_bucket_part_holds_user_info(
-    tmp_path: pathlib.Path, url: str, shown: str, bucket: str
+    tmp_path: pathlib.Path, url: str, refusal: str, hidden: tuple[str, ...]
 ) -> None:
-    """`config set remotes.origin` refuses a URL whose bucket part holds user-info, shows it as
-    `***@`, prints the password nowhere, and leaves the file as it was."""
+    """`config set remotes.origin` refuses a URL whose bucket part holds user-info, shows it
+    from its parsed parts, prints no part of the password, and leaves the file as it was."""
     config_bytes = b"core:\n  max_workers: 2\n"
     root, home = _helper_project(tmp_path, config_bytes)
 
     proc = helpers.run_pivot(root, home, "config", "set", "remotes.origin", url)
 
-    _helper_fails_with(proc, "Error: 'remotes.origin': " + _bucket_user_info_refusal(shown, bucket))
-    assert "secret" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
-    assert _helper_project_file(root).read_bytes() == config_bytes
+    _helper_fails_with(proc, "Error: 'remotes.origin': " + refusal)
+    output = proc.stdout + proc.stderr
+    assert [part for part in hidden if part in output] == [], output
+    assert _helper_project_file(root).read_bytes() == config_bytes, "config set wrote the file"
+
+
+_STATE_DIR_READERS = [
+    pytest.param(("config", "list"), id="config-list"),
+    pytest.param(("remote", "list"), id="remote-list"),
+    pytest.param(("status",), id="status"),
+    pytest.param(("doctor",), id="doctor"),
+]
+
+
+@pytest.mark.parametrize("args", _STATE_DIR_READERS)
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        pytest.param("5", "5", id="integer"),
+        pytest.param("True", "True", id="boolean"),
+        pytest.param("0x10", "16", id="hex"),
+    ],
+)
+def test_a_state_dir_that_is_not_a_string_reads_the_same_in_every_command(
+    tmp_path: pathlib.Path, args: tuple[str, ...], value: str, shown: str
+) -> None:
+    """A `core.state_dir` that is not a string is refused in the one shared line, naming the key,
+    the project file, the value and the rule, by `config list` and `remote list` as by `status`
+    and `doctor`."""
+    root, home = _helper_project(tmp_path, f"core:\n  state_dir: {value}\n".encode())
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config core.state_dir in {_helper_project_file(root)}: {shown}; "
+        + "expected Input should be a valid string",
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("status",), id="status"),
+        pytest.param(("push",), id="push"),
+        pytest.param(("checkout",), id="checkout"),
+        pytest.param(("gc", "--dry-run"), id="gc-dry-run"),
+        pytest.param(("doctor",), id="doctor"),
+        pytest.param(("config", "list"), id="config-list"),
+    ],
+)
+def test_a_cache_dir_holding_a_nul_byte_is_refused_naming_its_file(
+    tmp_path: pathlib.Path, args: tuple[str, ...]
+) -> None:
+    """A `cache.dir` that holds a NUL byte names no path any command can use, so the model
+    refuses it: one line naming `cache.dir`, the project file and the rule."""
+    root, home = _helper_project(tmp_path, b'cache:\n  dir: "a\\0b"\n')
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config cache.dir in {_helper_project_file(root)}: 'a\\x00b'; "
+        + "a path holds no NUL byte",
+    )
 
 
 def test_the_merged_config_read_raises_the_error_without_credentials(
@@ -482,9 +612,10 @@ def test_the_merged_config_read_raises_the_error_without_credentials(
     with pytest.raises(exceptions.ConfigValidationError) as raised:
         config.get_merged_config()
 
-    assert str(raised.value) == _CREDENTIALED_CLAUSE.format(file=_helper_project_file(root))
-    assert raised.value.__cause__ is None
-    assert raised.value.__context__ is None
+    message = str(raised.value)
+    assert message == _CREDENTIALED_CLAUSE.format(file=_helper_project_file(root)), message
+    assert raised.value.__cause__ is None, repr(raised.value.__cause__)
+    assert raised.value.__context__ is None, repr(raised.value.__context__)
 
 
 def test_each_refused_value_has_its_own_clause_in_the_model_s_order(
@@ -653,7 +784,7 @@ def test_config_set_refuses_a_value_the_model_refuses_in_pivot_s_words(
     proc = helpers.run_pivot(root, home, "config", "set", *args)
 
     _helper_fails_with(proc, line)
-    assert _helper_project_file(root).read_bytes() == config_bytes
+    assert _helper_project_file(root).read_bytes() == config_bytes, "config set wrote the file"
 
 
 @pytest.mark.parametrize(
@@ -797,4 +928,5 @@ def test_a_utf8_config_file_is_written_as_utf8_whatever_the_locale_s_codec(
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert project_file.read_bytes() == "core:\n  max_workers: 3\n# café\n".encode()
+    written = project_file.read_bytes()
+    assert written == "core:\n  max_workers: 3\n# café\n".encode(), written

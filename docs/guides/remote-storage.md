@@ -32,7 +32,7 @@ Verify with:
 pivot config list
 ```
 
-The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`; any other scheme is rejected when the config is set or loaded, and so is a URL whose part before the first `/` after the scheme holds an `@`, as a user name or password there does (`s3://user:secret@bucket/prefix`), which the error shows as `***@bucket`. Pivot reads no credentials from the URL, so put none in it: credentials come from each cloud's own chain (see [Credentials](#credentials)). Pivot stores cached files under this prefix, organized by content hash (`<prefix>/files/ab/cdef…` for hash `abcdef…`), the same layout on both clouds.
+The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`; any other scheme is rejected when the config is set or loaded, and so is a URL whose part before the first `/` after the scheme holds a user name or password: an `@` (`s3://user:secret@bucket/prefix`), which the error shows as `s3://***@bucket/prefix`, or a `:` in a part that does not start with `arn:`, as when the password holds a `/` (`s3://key:se/cret@bucket/prefix`), which the error shows as `s3://***`. No bucket name holds either character, and an S3 access point ARN starts with `arn:`. Pivot reads no credentials from the URL, so put none in it: credentials come from each cloud's own chain (see [Credentials](#credentials)). Pivot stores cached files under this prefix, organized by content hash (`<prefix>/files/ab/cdef…` for hash `abcdef…`), the same layout on both clouds.
 
 ## Push Outputs
 

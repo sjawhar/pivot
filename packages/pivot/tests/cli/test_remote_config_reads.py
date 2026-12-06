@@ -276,7 +276,8 @@ def test_remote_list_and_config_list_show_the_same_remotes(
         pytest.param(
             {_PROJECT: "core:\n  state_dir: 5\n"},
             0o644,
-            r"\AError: core\.state_dir must be a string$",
+            r"\AError: Invalid config core\.state_dir in {project_file}: 5; "
+            + r"expected Input should be a valid string$",
             exceptions.ConfigValidationError,
             r"^Invalid config core\.state_dir in {project_file}: 5; "
             + r"expected Input should be a valid string$",
@@ -285,7 +286,8 @@ def test_remote_list_and_config_list_show_the_same_remotes(
         pytest.param(
             {_PROJECT: "core:\n  state_dir: True\n"},
             0o644,
-            r"\AError: core\.state_dir must be a string$",
+            r"\AError: Invalid config core\.state_dir in {project_file}: True; "
+            + r"expected Input should be a valid string$",
             exceptions.ConfigValidationError,
             r"^Invalid config core\.state_dir in {project_file}: True; "
             + r"expected Input should be a valid string$",
@@ -294,7 +296,8 @@ def test_remote_list_and_config_list_show_the_same_remotes(
         pytest.param(
             {_PROJECT: "core:\n  state_dir: 0x10\n"},
             0o644,
-            r"\AError: core\.state_dir must be a string$",
+            r"\AError: Invalid config core\.state_dir in {project_file}: 16; "
+            + r"expected Input should be a valid string$",
             exceptions.ConfigValidationError,
             r"^Invalid config core\.state_dir in {project_file}: 16; "
             + r"expected Input should be a valid string$",

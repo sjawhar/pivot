@@ -6,9 +6,8 @@ import os
 import pathlib
 import secrets
 import stat
-import typing
 from collections.abc import Generator, Iterable
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin
 
 import pydantic
 import ruamel.yaml
@@ -39,7 +38,7 @@ _NEW_CONFIG_MODE = 0o600
 _MAPPING_FIELDS = tuple(
     name
     for name, info in models.PivotConfig.model_fields.items()
-    if typing.get_origin(info.annotation) is dict
+    if get_origin(info.annotation) is dict
 )
 
 
@@ -259,7 +258,8 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
     model refuses no entry alone (a rule over several entries, such as a resource declared twice).
 
     The value shown is the error's input, except for a field validator's error (located at
-    ``(field,)``), which shows the entry's value; the rule is ``_model_rule``'s.
+    ``(field,)``), which shows the entry's value; a remote's URL (a string entry of ``remotes``)
+    is shown from its parsed parts (``display.redact_remote_url``). The rule is ``_model_rule``'s.
     """
     invalid = list[_Refusal]()
     for key, value in mapping.items():
@@ -270,6 +270,8 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
                 # A field validator's error is located at the field, and its input is the whole
                 # mapping: the entry's own value is shown instead
                 shown = value if detail["loc"] == (field,) else detail["input"]
+                if field == "remotes" and isinstance(shown, str):
+                    shown = display.redact_remote_url(shown)
                 invalid.append(_Refusal((field, key), shown, _model_rule(detail)))
     return invalid
 
@@ -321,8 +323,11 @@ def _format_config_validation_error(
     key and an entry at a key that is not a string by its mapping's key. The project file is
     named when ``project_data`` (the project file's data as its read returned it) holds the
     location, else the global file. Control characters in a key or a rule are escaped, so the
-    words stay on one line, and the credentials of every URL in them are hidden, for a library
-    caller too.
+    words stay on one line. A remote's URL, in its value and in its rule, is shown from its
+    parsed parts, so no character of its user-info shows; the user-info of any other URL in the
+    words is hidden by ``display.redact_url_credentials``, but for a password that holds a raw
+    ``/`` or space, which no URL grammar can tell from a path or the URL's end. Both hold for a
+    library caller too.
     """
     refusals = list[_Refusal]()
     # Each mapping field met, and whether the refusals of its entries stand for its errors
@@ -640,9 +645,10 @@ def get_cache_dir() -> pathlib.Path:
 
 def _located_cache_or_none(root: pathlib.Path, state_dir: pathlib.Path) -> pathlib.Path | None:
     """``locate_cache_dir(root)``, or None when the config names no cache this can use: it cannot
-    be read or holds a value Pivot refuses (a ``ConfigError``, as is a config that is not UTF-8),
-    or the cache path holds a NUL byte (a ``ValueError``). A command that needs the cache reports
-    why where it reads the config."""
+    be read or holds a value Pivot refuses (a ``ConfigError``, as are a config that is not UTF-8
+    and a ``cache.dir`` that holds a NUL byte), or a path in it cannot be resolved (a
+    ``ValueError`` or an ``OSError``). A command that needs the cache reports why where it reads
+    the config."""
     try:
         return _effective_cache_dir(root, state_dir)[2]
     except (exceptions.ConfigError, ValueError, OSError):

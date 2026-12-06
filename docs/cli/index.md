@@ -52,8 +52,9 @@ All commands support:
   ASCII space or `/` (as in `https://example.com,bob@example.com`, `https://host?x=a@b`, or a
   host that ends one line before a word holding `@`), which hides the text up to the last such
   `@`; a password that holds a raw `?` or `#` is hidden whole, and one that holds a raw `/` or
-  space is not, as no URL grammar can tell it from a path or the URL's end. An scp-like
-  `git@host:path` is not a URL and prints as typed.
+  space is not, as no URL grammar can tell it from a path or the URL's end. A remote URL Pivot
+  refuses is shown from its parsed parts, so no character of its user-info shows (see
+  `config list`). An scp-like `git@host:path` is not a URL and prints as typed.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
   character as visible text (`\x1b`), tab and newline included, so one value stays on one line
@@ -1090,8 +1091,8 @@ pivot config list [OPTIONS]
 | `--json` | Output as JSON |
 
 Without `--global` or `--local`, `config list` shows the merged configuration after validation.
-It fails in one line when the local `core.state_dir` is not a string. It marks any other
-`core.state_dir` that is not a path, such as an empty value, with
+A local `core.state_dir` that is not a string is a value the config model refuses (below); a
+string `core.state_dir` that is not a path, such as an empty value, is marked with
 `invalid: core.state_dir must be a path`. A config file whose top level is not a mapping (a list
 or a scalar) fails, in one line naming the file, each command that reads the merged configuration
 or one config file's settings, such as `config list`, `config get`, `remote list`, `status`, `push`
@@ -1100,8 +1101,11 @@ read of `core.state_dir` alone takes such a file as one that holds no key, so a 
 nothing else from it, such as `list` or `dag`, still runs. A value that the config model refuses
 fails each command that reads the merged configuration, in one line with one clause for each
 refused value, including each refused remote: the clause names the dotted key, the file that sets
-it (the project file when it holds the key, else the global file), the value with the credentials
-of a URL hidden, and the rule. Pivot reads and writes each config file as UTF-8, whatever the
+it (the project file when it holds the key, else the global file), the value, and the rule. A
+remote URL with a user name or password shows as `<scheme>://***@<bucket><prefix>`, or as
+`<scheme>://***` when a `/` in the password ends the part before the bucket, whatever the
+password holds. A `cache.dir` that holds a NUL byte is a value the model refuses, since no command
+can use it. Pivot reads and writes each config file as UTF-8, whatever the
 codec of the locale. A config file that holds a byte that is not UTF-8 fails each command that
 reads its settings, in one line naming the file; a command that needs only the state directory,
 such as `list` or `dag`, still runs, and warns when the project file is the one that is not UTF-8.

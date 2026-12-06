@@ -1,6 +1,7 @@
 """Make values safe to show: hide URL credentials, escape control characters, write strict JSON.
 
-Every URL Pivot prints goes through ``redact_url_credentials``; every value read from a file
+Every URL Pivot prints goes through ``redact_url_credentials``, and a remote URL it refuses
+through ``redact_remote_url``; every value read from a file
 (``.pvt``, lock, config, remote listing) that text output prints goes through
 ``escape_control``, or ``escape_markup`` where Rich or Textual renders it; every log line and
 error message the CLI prints goes through ``safe_message``; every ``--json`` document, JSONL
@@ -38,6 +39,10 @@ _URL_USER_INFO = re.compile(r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CONTROL_CHARACTER_BUT_NEWLINE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
+# A URL read as a remote URL reads it: a scheme and "://", the bucket part up to the first "/",
+# and the rest
+_REMOTE_URL_PARTS = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^/]*)(.*)", re.DOTALL)
+
 
 def redact_url_credentials(text: str) -> str:
     """Replace the user-info of every URL in ``text`` with ``***``.
@@ -48,6 +53,32 @@ def redact_url_credentials(text: str) -> str:
     the SSH login, not a secret.
     """
     return _URL_USER_INFO.sub(r"\1\2***@", text)
+
+
+def redact_remote_url(url: str) -> str:
+    """The remote URL ``url`` as Pivot shows it, built from its parsed parts, so no character of
+    its user-info shows, whatever it holds (a space, ``/``, ``?`` or ``#``).
+
+    - A bucket part (the text between ``://`` and the first ``/``) that holds an ``@`` shows as
+      ``<scheme>://***@<text after its last @><rest>``.
+    - One that holds a ``:`` and no ``@``, and does not start with ``arn:``, shows as
+      ``<scheme>://***``: a password holding a raw ``/`` ends the bucket part early, so nothing
+      after the scheme can be known to be free of it. No bucket name or access point alias
+      holds a ``:``, and an S3 access point ARN starts with ``arn:``.
+    - Any other URL comes back unchanged, and text that is no URL goes through
+      ``redact_url_credentials``.
+
+    A remote URL holds user-info exactly when this changes it.
+    """
+    match = _REMOTE_URL_PARTS.fullmatch(url)
+    if match is None:
+        return redact_url_credentials(url)
+    scheme, bucket, rest = match.groups()
+    if "@" in bucket:
+        return f"{scheme}***@{bucket.rpartition('@')[2]}{rest}"
+    if ":" in bucket and not bucket.startswith("arn:"):
+        return f"{scheme}***"
+    return url
 
 
 def escape_control(text: str, *, keep_newlines: bool = False) -> str:

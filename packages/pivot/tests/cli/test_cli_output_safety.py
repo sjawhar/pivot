@@ -1860,9 +1860,8 @@ async def test_console_reason_still_hides_url_credentials(row: _Row) -> None:
 # =============================================================================
 
 
-# The pattern Pivot 0.12.8 redacted with, with its authority ending at the first "/" or space as
-# the helper's now does, copied here on purpose as the reference: the helper's lookbehind and
-# leading-digits group must change no match, so it hides exactly what this hides
+# The reference: the helper's pattern without its lookbehind and leading-digits group, which
+# exist only for speed and must change no match, so the helper hides exactly what this hides
 _REFERENCE_URL_USER_INFO = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)[^/ ]*@")
 
 # The reference takes time in the square of a run of scheme characters, so a long text is
@@ -1885,7 +1884,8 @@ def test_redaction_matches_the_reference_pattern(row: _Row, prefix: str, suffix:
     reference pattern hides, and keeps every other character."""
     text = prefix + row.text[-_COMPARED_LENGTH:] + suffix
 
-    assert display.redact_url_credentials(text) == _REFERENCE_URL_USER_INFO.sub(r"\1***@", text)
+    redacted = display.redact_url_credentials(text)
+    assert redacted == _REFERENCE_URL_USER_INFO.sub(r"\1***@", text), text
 
 
 # Beside the long rows, runs that mix letters with digits, "+", "." and "-": a lookbehind that

@@ -5,7 +5,7 @@ import logging
 import re
 from typing import TYPE_CHECKING
 
-from pivot import config_files, exceptions
+from pivot import config_files, display, exceptions
 from pivot.config import io as config_io
 from pivot.config import models as config_models
 
@@ -41,28 +41,35 @@ _GCS_BUCKET_RULE = (
 def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     """Validate and parse an s3:// or gs:// remote URL. Returns (scheme, bucket, prefix).
 
-    A remote URL takes no user-info: a bucket part that holds an ``@`` (``user:secret@bucket``)
-    is refused for either scheme, and no bucket name holds one (Cloud Storage's and S3's naming
-    rules), so the refusal turns away no URL that names a bucket. A gs:// bucket must also follow
-    Cloud Storage's naming rules. An s3:// URL is otherwise accepted on the grammar alone, leaving
-    the bucket to botocore.
+    A remote URL takes no user-info, for either scheme: a bucket part (the text between ``://``
+    and the first ``/``) that holds an ``@``, or a ``:`` and does not start with ``arn:`` (a
+    password holding a raw ``/`` ends the bucket part before its ``@``), is refused. No bucket
+    name or access point alias holds either character, and an S3 access point ARN starts with
+    ``arn:``, so the refusal turns away no URL that names a bucket. A gs:// bucket must also
+    follow Cloud Storage's naming rules. An s3:// URL is otherwise accepted on the grammar alone,
+    leaving the bucket to botocore.
 
-    The URL in a refusal's message is hidden by ``display.redact_url_credentials`` wherever the
-    message is printed; the bucket part it names is not a URL, so its user-info is hidden here, in
-    the same ``***@`` form.
+    A refusal's message shows the URL built from its parsed parts
+    (``display.redact_remote_url``), so no character of its user-info is in the message, for a
+    library caller too.
     """
     match = _REMOTE_URL_PATTERN.match(url)
     if not match:
         raise exceptions.InvalidRemoteURLError(
-            f"Invalid remote URL: {url}. Expected format: {REMOTE_URL_FORMATS}"
+            f"Invalid remote URL: {display.redact_remote_url(url)}. "
+            + f"Expected format: {REMOTE_URL_FORMATS}"
         )
     scheme = RemoteScheme(match.group(1))
     bucket = match.group(2)
-    if "@" in bucket:
-        shown = "***@" + bucket.rpartition("@")[2]
+    shown = display.redact_remote_url(url)
+    if shown != url:
+        if "@" in bucket:
+            held = f"is {'***@' + bucket.rpartition('@')[2]!r}"
+        else:
+            held = "holds a ':' and does not start with 'arn:'"
         raise exceptions.InvalidRemoteURLError(
-            f"Invalid remote URL: {url!r}. A remote URL takes no user-info: its bucket part is "
-            + f"{shown!r}. Expected format: {REMOTE_URL_FORMATS}"
+            f"Invalid remote URL: {shown!r}. A remote URL takes no user-info: its bucket part "
+            + f"{held}. Expected format: {REMOTE_URL_FORMATS}"
         )
     if scheme is RemoteScheme.GS and not _GCS_BUCKET_PATTERN.fullmatch(bucket):
         raise exceptions.InvalidRemoteURLError(
