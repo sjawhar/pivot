@@ -5,6 +5,9 @@ from __future__ import annotations
 import errno
 import os
 import pathlib
+import re
+import shlex
+import subprocess
 import time
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -15,7 +18,7 @@ from conftest import isolated_pivot_dir
 from pivot import cli, compose, executor, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
-from pivot.storage import cache, lock, state
+from pivot.storage import cache, listing, lock, state
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -596,6 +599,143 @@ def test_commit_names_the_link_error_that_fails_a_tree_publish(
         trees = root / ".pivot" / "cache" / "trees"
         assert [p for p in trees.glob("*/*") if cache.is_valid_hash(p.parent.name + p.name)] == []
         assert _helper_lock_bytes(root, "tree") is None
+
+
+def _helper_commit_tree(runner: click.testing.CliRunner, root: pathlib.Path) -> pathlib.Path:
+    """demo/tree over the input "alpha", its output written by hand, committed with ``symlink``
+    first, which publishes and marks its tree and links the output to it; return the tree."""
+    (root / "pipeline.py").write_text(_TREE_PIPELINE)
+    (root / ".pivot" / "config.yaml").write_text(
+        "cache:\n  checkout_mode: [symlink, hardlink, copy]\n"
+    )
+    raw = root / "data" / "raw" / "input.txt"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("alpha")
+    out = root / "data" / "demo" / "tree"
+    out.mkdir(parents=True)
+    (out / "value.txt").write_text("ALPHA")
+    first = runner.invoke(cli.cli, ["commit"])
+    assert first.exit_code == 0, first.output
+    assert out.is_symlink(), "the first commit links the output to its published tree"
+    return out.resolve()
+
+
+def _helper_write_tree_output(root: pathlib.Path) -> pathlib.Path:
+    """demo/tree's output, in place of its link to the tree, written again as a directory that
+    holds the bytes its listing records; return the output."""
+    out = root / "data" / "demo" / "tree"
+    out.unlink()
+    out.mkdir()
+    (out / "value.txt").write_text("ALPHA")
+    return out
+
+
+def _helper_remove_tree(output: str, tree: pathlib.Path) -> None:
+    """The first three commands ``output`` gives in backticks, its whitespace joined, are those
+    that remove the tree ``tree`` and its marker; each, run with ``sh -c``, exits 0, and the tree
+    and its marker are gone."""
+    quoted = shlex.quote(str(tree))
+    marker = cache._tree_layout_marker(tree)
+    expected = [
+        f"find {quoted} -type d -exec chmod u+w {{}} +",
+        f"rm -rf {quoted}",
+        f"rm -f {shlex.quote(str(marker))}",
+    ]
+    assert re.findall(r"`([^`]+)`", " ".join(output.split()))[:3] == expected, output
+    for command in expected:
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, (command, proc.stderr)
+    assert not os.path.lexists(tree)
+    assert not os.path.lexists(marker)
+
+
+def test_commit_refused_at_a_tree_it_cannot_repair_gives_the_commands_that_remove_it(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """With ``symlink`` first, `pivot commit` of demo/tree publishes and marks its tree. The
+    tree then loses its mark and its member value.txt, whose cache object then holds other bytes
+    of the same size (changed in place outside Pivot), and the output is written again with the
+    bytes its listing records: the commit's repair cannot make the tree whole, so the commit
+    fails, naming the tree, saying to remove it and giving the three commands that do, and
+    leaves the output as written and the lock as it was. Each command exits 0; the next commit
+    then links the output to the tree it publishes again, and the object keeps its bytes."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        tree = _helper_commit_tree(runner, root)
+        files = (root / ".pivot" / "cache" / "files").resolve()
+        cache_object = cache.get_cache_path(files, cache.hash_file(tree / "value.txt")[0])
+        cache._tree_layout_marker(tree).unlink()
+        with helpers.writable_directory(tree):
+            (tree / "value.txt").unlink()
+        cache_object.chmod(0o644)
+        cache_object.write_text("OMEGA")
+        cache_object.chmod(0o444)
+        out = _helper_write_tree_output(root)
+        lock_before = _helper_lock_bytes(root, "tree")
+
+        refused = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert refused.exit_code == 1, refused.output
+        refusal = " ".join(refused.output.split())
+        assert str(tree) in refusal, refused.output
+        assert "remove the tree" in refusal, refused.output
+        assert not out.is_symlink()
+        assert (out / "value.txt").read_text() == "ALPHA"
+        assert _helper_lock_bytes(root, "tree") == lock_before
+        _helper_remove_tree(refused.output, tree)
+        assert cache_object.read_text() == "OMEGA"
+
+        again = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert again.exit_code == 0, again.output
+        assert out.resolve() == tree
+        assert (out / "value.txt").read_text() == "ALPHA"
+        assert cache_object.read_text() == "OMEGA"
+
+
+def test_commit_refused_at_a_tree_marked_for_another_listing_gives_the_commands_that_remove_it(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """With ``symlink`` first, `pivot commit` of demo/tree publishes its tree and marks it with
+    its listing's bytes. The marker then holds another listing's bytes, as a listing whose hash
+    is the same leaves it, and the output is written again: the commit fails, naming the tree,
+    saying it is marked for another listing and giving the three commands that remove the tree
+    and its marker, and leaves the output as written and the lock as it was. Each command exits
+    0; the next commit then links the output to the tree it publishes again, marked with the
+    output's own listing's bytes."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        tree = _helper_commit_tree(runner, root)
+        marker = cache._tree_layout_marker(tree)
+        own = marker.read_bytes()
+        other = listing.DirListing(
+            files=[
+                types.DirManifestEntry(
+                    relpath="other.txt", hash="0123456789abcdef", size=6, isexec=False
+                )
+            ],
+            empty_dirs=[],
+        )
+        other_bytes = listing.encode(other)
+        assert other_bytes != own
+        cache._mark_tree(tree, other_bytes)
+        assert marker.read_bytes() == other_bytes
+        out = _helper_write_tree_output(root)
+        lock_before = _helper_lock_bytes(root, "tree")
+
+        refused = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert refused.exit_code == 1, refused.output
+        refusal = " ".join(refused.output.split())
+        assert str(tree) in refusal, refused.output
+        assert "marked for another listing" in refusal, refused.output
+        assert not out.is_symlink()
+        assert _helper_lock_bytes(root, "tree") == lock_before
+        _helper_remove_tree(refused.output, tree)
+
+        again = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert again.exit_code == 0, again.output
+        assert out.resolve() == tree
+        assert marker.read_bytes() == own
 
 
 _CHAIN_PIPELINE = """\

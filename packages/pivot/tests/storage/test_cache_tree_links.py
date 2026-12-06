@@ -1347,7 +1347,7 @@ def test_row23_a_repair_over_an_object_whose_bytes_changed_fails_until_the_tree_
     assert _helper_state(changed) == (stat.S_IFREG | 0o444, _CHANGED)
 
 
-def test_the_commands_a_refused_commit_gives_remove_a_marker_for_another_listing(
+def test_row25_a_tree_marked_for_another_listing_fails_the_commit_until_tree_and_marker_are_removed(
     tmp_path: pathlib.Path,
 ) -> None:
     """A marked tree whose marker then holds the bytes of another listing, as a listing whose

@@ -234,9 +234,12 @@ def _commit_stages(
                     logger.error("Stage '%s': %s — skipping", stage_name, exc)
                     outputs_missing = True
                     break
-                except OSError:
+                except OSError as exc:
                     logger.error(
-                        "Stage '%s': output unreadable: %s — skipping", stage_name, identity_key
+                        "Stage '%s': cannot commit output %s: %s — skipping",
+                        stage_name,
+                        identity_key,
+                        exceptions.describe_error(exc),
                     )
                     outputs_missing = True
                     break
@@ -423,11 +426,12 @@ def _commit_stages(
                         logger.error("Stage '%s': %s — skipping", stage_name, exc)
                         outputs_missing = True
                         break
-                    except OSError:
+                    except OSError as exc:
                         logger.error(
-                            "Stage '%s': output unreadable: %s — skipping",
+                            "Stage '%s': cannot commit output %s: %s — skipping",
                             stage_name,
                             identity_key,
+                            exceptions.describe_error(exc),
                         )
                         outputs_missing = True
                         break
@@ -453,11 +457,12 @@ def _commit_stages(
                         logger.error("Stage '%s': %s — skipping", stage_name, exc)
                         outputs_missing = True
                         break
-                    except OSError:
+                    except OSError as exc:
                         logger.error(
-                            "Stage '%s': output unreadable: %s — skipping",
+                            "Stage '%s': cannot commit output %s: %s — skipping",
                             stage_name,
                             identity_key,
+                            exceptions.describe_error(exc),
                         )
                         outputs_missing = True
                         break
