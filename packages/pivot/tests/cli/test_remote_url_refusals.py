@@ -703,7 +703,7 @@ def test_config_set_accepts_s3_access_point_arn_shapes(tmp_path: pathlib.Path, u
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert url in proc.stdout, "Config set must show the whole accepted ARN"
-    stored = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    stored = config.load_config_file(config_path)
     assert stored == {"remotes": {"origin": url}}, "Config set must store the whole accepted ARN"
 
 
@@ -786,5 +786,5 @@ def test_config_commands_can_repair_a_refused_remote_url(tmp_path: pathlib.Path)
     assert listing.returncode == 0, listing.stdout + listing.stderr
     assert "origin: s3://good/prefix" in listing.stdout, "The replacement must be usable"
     assert removal.returncode == 0, removal.stdout + removal.stderr
-    stored = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    stored = config.load_config_file(config_path)
     assert stored == {}, "Unsetting the repaired remote must remove the entry"

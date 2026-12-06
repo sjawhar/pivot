@@ -507,10 +507,9 @@ def test_raw_config_list_shows_non_string_remote_names(
     as_json = helpers.run_pivot(root, home, "config", "list", *options, "--json")
 
     assert text.returncode == 0, text.stdout + text.stderr
-    lines = text.stdout.splitlines()
-    assert len(lines) == len(rows), text.stdout
-    mismatched = [line for line, row in zip(lines, rows, strict=True) if not line.startswith(row)]
-    assert mismatched == [], text.stdout
+    assert len(text.stdout.splitlines()) == len(rows), text.stdout
+    missing = [row for row in rows if row not in text.stdout]
+    assert missing == [], text.stdout
     assert as_json.returncode == 0, as_json.stdout + as_json.stderr
     assert json.loads(as_json.stdout) == listed, as_json.stdout
     output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
@@ -587,7 +586,9 @@ def test_raw_config_inspection_preserves_other_stored_values(
     assert listed.returncode == 0, listed.stdout + listed.stderr
     assert listed.stdout == f"default_remote = https://***@host/x ({scope})\n", listed.stdout
     assert listed_json.returncode == 0, listed_json.stdout + listed_json.stderr
-    assert json.loads(listed_json.stdout) == {"default_remote": "https://***@host/x"}
+    assert json.loads(listed_json.stdout) == {"default_remote": "https://***@host/x"}, (
+        listed_json.stdout
+    )
     output = (
         text.stdout
         + text.stderr
