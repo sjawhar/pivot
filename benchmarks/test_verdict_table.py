@@ -28,9 +28,8 @@ _METRICS: tuple[tuple[_Metric, Literal["wall_pct", "cpu_pct"]], ...] = (
 
 _COLD = "multi/pipeline/cold"
 _COLD_CPU = f"{_COLD} cpu_s"
-# Run 40398791765 (sjawhar/pivot#526), job bench (multi): both attempts measured the same two
-# builds. Under the rule of e1d6d49, attempt 1 reported multi/pipeline/cold cpu_s and attempt 2
-# passed.
+# Run 40398791765, job bench (multi): both attempts measured the same two builds. Under the rule of
+# e1d6d49, attempt 1 reported multi/pipeline/cold cpu_s and attempt 2 passed.
 _RUN = 40398791765
 _ATTEMPT_1_JOB = 121839456956
 _ATTEMPT_2_JOB = 121873437875
@@ -301,9 +300,8 @@ _COLD_CPU_REGRESSED = _Verdicts(kind="verdicts", exit_code=1, regressed=(_COLD_C
             _ALL_OK,
             id="row-5",
         ),
-        # The spec allows either verdict at the limit itself. On this fixture the sample's own
-        # ratio is +0.075%, so at L = 2 the scaled ratio is +2.08%, above L, with the interval's
-        # low end at +1.66%: REGRESSION.
+        # The fixture's own median per-rep ratio is +0.075%, so a head scaled by 1 + L/100 has a
+        # ratio above L: at L = 2 it is +2.08%, with the interval's low end at +1.66%: REGRESSION.
         pytest.param(
             _SCALED_JOB,
             functools.partial(_helper_scale_cold_cpu, 1 + _LIMIT_PCT / 100),
