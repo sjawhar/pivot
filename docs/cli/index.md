@@ -1112,35 +1112,43 @@ which show as bytes, to literal `***@` user-info, and to passwords with spaces o
 whose text before its first `://` is not a scheme, or that has no `://`, shows as `***`. A
 refused remote value that is neither text nor bytes, whether one entry or the whole `remotes`
 value, shows only its kind, never its contents: `null`, `a boolean`, `an integer`, `a float`,
-`a list`, `a mapping`, `a tagged value` (a YAML scalar under a tag YAML does not define), or
+`a list`, `a mapping`, `a set`, `a tagged value` (a YAML scalar under a tag YAML does not define), or
 `a value of type <type>`. Only an `s3://` bucket part in S3's access point ARN form allows `:`
 (see [Remote Storage](../guides/remote-storage.md#configure-a-remote)).
 A refused remote name shows as written only when it holds no `@`, `:`, `/` or control character
 (C0, DEL or C1). Any other refused name shows as `***`, both in the dotted key (`remotes.***`)
-and in the rule, including a `config set remotes.<name>` refusal. Harmless invalid names such as
-`my.remote!`, `bad name` and `[key]` remain visible.
+and in the rule, including a `config set remotes.<name>` refusal. The `Unknown config key`
+errors from `config get` and `config unset` use the same plain `remotes.***` mask and still
+exit 1. Harmless invalid names such as `my.remote!`, `bad name` and `[key]` remain visible.
 A `cache.dir` that holds a NUL byte is a value the model refuses, since no command
 can use it. Pivot reads and writes each config file as UTF-8, whatever the
 codec of the locale. A config file that holds a byte that is not UTF-8 fails each command that
 reads its settings, in one line naming the file; a command that needs only the state directory,
 such as `list` or `dag`, still runs, and warns when the project file is the one that is not UTF-8.
 
-`--local` and `--global` inspect that one file without validating the merged configuration and
-exit 0 for readable refused values. For example, `core.state_dir: 5` shows as
-`core.state_dir = 5 (local)`. Inside a
+`--local` and `--global` inspect that one file without validating the merged configuration.
+The supported remote forms below remain readable with exit 0 even when the model refuses them.
+For example, `core.state_dir: 5` shows as `core.state_dir = 5 (local)`. Inside a
 project, the text forms label every row of a global `core.state_dir` `(global, ignored)`, whatever
 its type: a mapping shows one row for each nested key. Only the project's own
 `.pivot/config.yaml` sets the state directory. `--json` prints the values as JSON, with no source
 labels for any key.
 
-Raw listings apply the same remote name and URL masks in text and JSON. A valid URL, including an
-S3 access point ARN, stays whole; a refused or unparsed URL shows only its scheme and `***`, or
-`***` if it has no scheme. A list or mapping used as a remote value shows only its kind, including
-a whole `remotes` list; its contents are not parsed. Bytes and YAML-tagged scalars are checked
-through their URL text: valid URLs stay whole, and unsafe ones are masked. Bytes keep the
-`b'...'` text form, such as `b's3://good/x'` or `b's3://***'`. JSON writes bytes and tagged
-scalars as the same text that ordinary output shows. Other stored values keep the general
-free-text URL redaction described under [Global Options](#global-options).
+Raw listings show an unsafe remote name as `***:<n>`, where `<n>` is its 1-based position among
+all entries in that file's `remotes` mapping, not just masked entries. Text and JSON use the
+same positions. A literal `***` name stays as written; a literal `***:2` contains `:` and is
+itself masked using its actual position. These placeholders cannot collide with each other or
+with a name shown as written, so masking loses no entries from the JSON object.
+
+A valid URL, including an S3 access point ARN, stays whole in raw inspection. A refused or
+unparsed URL shows only its scheme and `***`, or `***` if its text before `://` is not a scheme
+or it has no `://`. A list, mapping or YAML `!!set` used as a remote value shows only its kind,
+including a whole `remotes` list or set; its contents are not parsed. A set shows as `a set`.
+Bytes and YAML-tagged scalars are checked through their URL text: valid URLs stay whole, and
+unsafe ones are masked. Bytes keep the `b'...'` text form, such as `b's3://good/x'` or
+`b's3://***'`. JSON writes bytes and tagged scalars as the same text that ordinary output
+shows. These conversions do not add general JSON support for every other YAML kind. Other
+stored values keep the free-text URL redaction described under [Global Options](#global-options).
 
 ---
 
@@ -1165,11 +1173,14 @@ pivot config get KEY [OPTIONS]
 | `--json` | Output as JSON |
 
 This command reads the stored value or its default without validating the merged configuration.
-A readable value the model refuses still exits 0, with the same remote name, URL and kind masks
-as a raw [config listing](#pivot-config-list). Inspection does not change the file, so
-`config set` and `config unset` can still repair it. A missing value stays `(not set)` in text
-and `null` in JSON. For bytes and YAML-tagged scalars, `--json` writes the exact text value that
-ordinary output shows, including the `b'...'` wrapper for bytes.
+For a valid key, a supported stored value can still be inspected with exit 0 when the model
+refuses it, using the remote URL and kind masks of a raw [config listing](#pivot-config-list).
+Inspection does not change the file. `config set` and `config unset` can still repair values
+under valid keys; invalid keys remain errors with exit 1. An unsafe remote name in an
+`Unknown config key` error shows as `remotes.***`, without an ordinal.
+A missing value stays `(not set)` in text and `null` in JSON. For bytes and YAML-tagged scalars,
+`--json` writes the exact text value that ordinary output shows, including the `b'...'`
+wrapper for bytes.
 
 ---
 

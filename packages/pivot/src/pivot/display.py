@@ -10,15 +10,13 @@ line and agent RPC message is encoded by ``to_json``.
 
 from __future__ import annotations
 
+import collections.abc
 import json
 import math
 import re
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import ruamel.yaml.comments
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 # A scheme and "://", then the authority up to its last "@": the user-info. The authority ends
 # at the first "/" or space, so an "@" in a path, or further along a message, is not user-info.
@@ -69,10 +67,10 @@ def redact_remote_url(url: str) -> str:
     return "***"
 
 
-def redact_remote_name(name: str) -> str:
-    """Hide a refused remote name holding ``@``, ``:``, ``/`` or a control character."""
+def redact_remote_name(name: str, *, position: int | None = None) -> str:
+    """Hide an unsafe remote name, using its file position only for raw inspection."""
     if "@" in name or ":" in name or "/" in name or CONTROL_CHARACTER.search(name):
-        return "***"
+        return "***" if position is None else f"***:{position}"
     return name
 
 
@@ -91,6 +89,8 @@ def remote_value_kind(value: object) -> str:
             return "a list"
         case dict():
             return "a mapping"
+        case collections.abc.Set():
+            return "a set"
         case ruamel.yaml.comments.TaggedScalar():
             return "a tagged value"
         case _:
@@ -138,7 +138,7 @@ def to_json(
     value: object,
     *,
     indent: int | None = None,
-    default: Callable[[object], object] | None = None,
+    default: collections.abc.Callable[[object], object] | None = None,
     sort_keys: bool = False,
 ) -> str:
     """Encode ``value`` as one RFC 8259 JSON text.
@@ -160,7 +160,9 @@ def to_json(
     )
 
 
-def _finite_default(default: Callable[[object], object]) -> Callable[[object], object]:
+def _finite_default(
+    default: collections.abc.Callable[[object], object],
+) -> collections.abc.Callable[[object], object]:
     return lambda obj: _finite(default(obj))
 
 

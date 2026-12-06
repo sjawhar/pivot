@@ -54,24 +54,34 @@ This also applies to YAML `!!binary` URLs and literal `***@` user-info.
 Nothing after the scheme appears, even when a password holds a space, `/`, or another `@`.
 For example, both `s3://user:secret@bucket/prefix` and `s3://key:se/cret@bucket/prefix` show as `s3://***`.
 A URL whose text before `://` is not a scheme, or that has no `://`, shows as `***`.
-In these errors, a refused remote value that is neither text nor bytes, such as a list, a mapping or a YAML-tagged value, shows only its kind (`a list`, `a mapping`, `a tagged value`), never its contents.
+In these errors, a refused remote value that is neither text nor bytes, such as a list, a mapping, a YAML `!!set` or a YAML-tagged value, shows only its kind (`a list`, `a mapping`, `a set`, `a tagged value`), never its contents.
 Commands that read the merged configuration, such as `status`, `doctor`, `config list` and
 `remote list`, exit 1; the config error's key and file identify the remote.
-Use `pivot config set remotes.<name> <url>` to replace it, or `pivot config unset remotes.<name>` to remove it.
-Those commands still work when the stored URL is refused.
+For a valid remote name, use `pivot config set remotes.<name> <url>` to replace the value, or
+`pivot config unset remotes.<name>` to remove it, even when the stored URL is refused.
 
 A refused remote name that holds `@`, `:`, `/` or any control character shows as `***`, in both
 the dotted key (`remotes.***`) and the rule. Other invalid names, such as `my.remote!`,
 `bad name` and `[key]`, stay visible. This also applies when `config set` refuses the name.
+An invalid key still makes `config get`, `config get --json` or `config unset` exit 1;
+their `Unknown config key` error shows an unsafe remote name as plain `remotes.***`.
 
-Raw inspection with `config get` or `config list --local` (also with `--global` or `--json`)
-still exits 0 for a readable refused value and leaves the file unchanged. It uses the same
-name and URL masks, but valid URLs stay whole. Bytes and YAML-tagged scalars are checked through
-their URL content; bytes keep their `b'...'` wrapper. For example, a valid binary URL shows as
-`b's3://good/x'`, and a refused one as `b's3://***'`. JSON writes the same text value as ordinary
-output for both bytes and tagged scalars. A remote list or mapping shows only its kind, without
-parsing its contents; this also covers a whole `remotes` list. Other stored values retain
-general free-text URL redaction.
+Raw inspection under a valid key with `config get`, or a file listing with `config list --local`
+or `--global`, keeps the supported remote value forms readable with exit 0, including in JSON.
+It leaves the file unchanged. Raw listings show masked names as `***:<n>`, where `<n>` is the
+1-based position among all of that file's remote entries, accepted entries included. Text and
+JSON use the same name. A literal `***` stays literal; a literal `***:2` is unsafe because it
+contains `:` and is masked with its actual position. No entry is lost through name masking in
+the JSON object. Refusal lines continue to use plain `***`, not an ordinal.
+
+Valid URLs stay whole in raw output; refused or unparsed URLs use the scheme-only mask.
+Bytes and YAML-tagged scalars are checked through their URL content; bytes keep their
+`b'...'` wrapper. For example, a valid binary URL shows as `b's3://good/x'`, and a refused one
+as `b's3://***'`. JSON writes the same text value as ordinary output for both bytes and tagged
+scalars. A remote list, mapping or YAML set shows only its kind, without parsing its contents;
+this also covers a whole `remotes` list or set. Sets show as `a set` in both raw output and
+merged-config errors. Other stored values retain general free-text URL redaction; this does
+not add JSON serialization for every YAML kind.
 
 Pivot reads no credentials from a remote URL.
 Use each cloud's standard credential chain (see [Credentials](#credentials)).

@@ -1,3 +1,4 @@
+import collections.abc
 from typing import Any, cast
 
 import click
@@ -42,8 +43,10 @@ def _redact(value: Any) -> Any:
 
 def _redact_remote_value(value: Any) -> Any:
     """Mask a raw remote value without changing whether the stored config can be read."""
-    if isinstance(value, (list, dict)):
-        return display.remote_value_kind(cast("list[Any] | dict[Any, Any]", value))
+    if isinstance(value, (list, dict, collections.abc.Set)):
+        return display.remote_value_kind(
+            cast("list[Any] | dict[Any, Any] | collections.abc.Set[Any]", value)
+        )
     if isinstance(value, bytes):
         text = value.decode("utf-8", errors="surrogateescape")
     elif isinstance(value, (str, ruamel.yaml.comments.TaggedScalar)):
@@ -62,16 +65,18 @@ def _redact_remote_value(value: Any) -> Any:
     return value
 
 
-def _redact_remotes(value: Any) -> Any:
-    """Prepare a structural remotes mapping, or a whole-field container, for JSON."""
+def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
+    """Prepare remote JSON, numbering unsafe names only when listing a raw file."""
     if not isinstance(value, dict):
         return _redact(_redact_remote_value(value))
     remotes = cast("dict[object, Any]", value)
     return {
-        (display.redact_remote_name(name) if isinstance(name, str) else name): _redact(
-            _redact_remote_value(url)
-        )
-        for name, url in remotes.items()
+        (
+            display.redact_remote_name(name, position=position if raw_listing else None)
+            if isinstance(name, str)
+            else name
+        ): _redact(_redact_remote_value(url))
+        for position, (name, url) in enumerate(remotes.items(), start=1)
     }
 
 
@@ -96,6 +101,14 @@ def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tu
 def _render_key(path: tuple[Any, ...]) -> str:
     """Render a key path as the dotted key a reader sees, segment by segment."""
     return ".".join(str(segment) for segment in path)
+
+
+def _redact_key(key: str) -> str:
+    """Mask an unsafe remote name in a displayed config key without changing the key itself."""
+    if key.startswith("remotes."):
+        name = key[len("remotes.") :]
+        return f"remotes.{display.redact_remote_name(name)}"
+    return key
 
 
 @click.group()
@@ -124,7 +137,11 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
 
     if output_json:
         shown = {
-            key: _redact_remotes(value) if key == "remotes" else _redact(value)
+            key: (
+                _redact_remotes(value, raw_listing=use_global or use_local)
+                if key == "remotes"
+                else _redact(value)
+            )
             for key, value in data.items()
         }
         click.echo(display.to_json(shown, indent=2))
@@ -153,12 +170,14 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             # YAML can read a remote's key as an integer, a boolean or null; the row renders it
             # as text, as `_render_key` renders every other segment, before the name rule applies
             remotes_dict = cast("dict[object, Any]", value)
-            for remote_name, remote_url in remotes_dict.items():
+            for position, (remote_name, remote_url) in enumerate(remotes_dict.items(), start=1):
                 if use_global:
                     source = config.ConfigSource.GLOBAL
                 else:
                     _, source = config.get_config_value(f"remotes.{remote_name}")
-                name = display.redact_remote_name(str(remote_name))
+                name = display.redact_remote_name(
+                    str(remote_name), position=None if merged_listing else position
+                )
                 shown_value = _format_value(_redact_remote_value(remote_url))
                 click.echo(f"remotes.{name} = {shown_value} ({source})")
         else:
@@ -212,7 +231,7 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
         raise click.ClickException("Cannot use both --global and --local")
 
     if not config.is_valid_key(key):
-        raise click.ClickException(f"Unknown config key: '{key}'")
+        raise click.ClickException(f"Unknown config key: '{_redact_key(key)}'")
 
     if use_global:
         data = config.load_config_file(config_files.get_global_config_path())
@@ -269,7 +288,7 @@ def config_set(key: str, value: str, use_global: bool) -> None:
 def config_unset(key: str, use_global: bool) -> None:
     """Remove a configuration value (reverts to default or inherited value)."""
     if not config.is_valid_key(key):
-        raise click.ClickException(f"Unknown config key: '{key}'")
+        raise click.ClickException(f"Unknown config key: '{_redact_key(key)}'")
 
     scope = config.ConfigScope.GLOBAL if use_global else config.ConfigScope.LOCAL
     removed, notices = config.unset_config_value(key, scope)

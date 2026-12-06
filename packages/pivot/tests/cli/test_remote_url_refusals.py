@@ -115,6 +115,19 @@ _NOT_TEXT_REMOTES = [
         _NOT_TEXT_HIDDEN,
         id="tagged-mapping",
     ),
+    pytest.param(
+        b"remotes:\n  origin: !!set {'s3://u:SEC RET@bucket/x': null}\n",
+        "Invalid config remotes.origin in {file}: a set; "
+        + "expected Input should be a valid string",
+        _NOT_TEXT_HIDDEN,
+        id="set-entry",
+    ),
+    pytest.param(
+        b"remotes: !!set {'s3://u:SEC RET@bucket/x': null}\n",
+        "Invalid config remotes in {file}: a set; expected Input should be a valid dictionary",
+        _NOT_TEXT_HIDDEN,
+        id="remotes-set",
+    ),
 ]
 
 _UNSAFE_REMOTE_NAME_CLAUSE = (
@@ -214,6 +227,31 @@ _ACCESS_POINT_URLS = [
         + ":accesspoint:myap/prefix",
         id="outposts",
     ),
+]
+
+
+_REFUSED_REMOTE_NAME_ARGUMENTS = [
+    pytest.param(
+        "s3://u:SEC RET@bucket/x",
+        "***",
+        ("SEC", "RET", "bucket/x"),
+        id="url-password-space",
+    ),
+    pytest.param(
+        "s3://u:SEC RET@bucket.example/x",
+        "***",
+        ("SEC", "RET", "bucket.example/x"),
+        id="url-periods",
+    ),
+    pytest.param("SEC@RET", "***", ("SEC", "RET"), id="at"),
+    pytest.param("SEC:RET", "***", ("SEC", "RET"), id="colon"),
+    pytest.param("SEC/RET", "***", ("SEC", "RET"), id="slash"),
+    pytest.param("SEC\tRET", "***", ("SEC", "RET"), id="c0-tab"),
+    pytest.param("SEC\nRET", "***", ("SEC", "RET"), id="c0-newline"),
+    pytest.param("SEC\x7fRET", "***", ("SEC", "RET"), id="del"),
+    pytest.param("SEC\x9bRET", "***", ("SEC", "RET"), id="c1"),
+    pytest.param("bad name", "bad name", (), id="harmless-space"),
+    pytest.param("[key]", "[key]", (), id="harmless-brackets"),
 ]
 
 
@@ -483,29 +521,7 @@ def test_config_set_refuses_a_remote_url_whose_bucket_part_holds_user_info(
 
 @pytest.mark.parametrize(
     ("name", "shown", "hidden"),
-    [
-        pytest.param(
-            "s3://u:SEC RET@bucket/x",
-            "***",
-            ("SEC", "RET", "bucket/x"),
-            id="url-password-space",
-        ),
-        pytest.param(
-            "s3://u:SEC RET@bucket.example/x",
-            "***",
-            ("SEC", "RET", "bucket.example/x"),
-            id="url-periods",
-        ),
-        pytest.param("SEC@RET", "***", ("SEC", "RET"), id="at"),
-        pytest.param("SEC:RET", "***", ("SEC", "RET"), id="colon"),
-        pytest.param("SEC/RET", "***", ("SEC", "RET"), id="slash"),
-        pytest.param("SEC\tRET", "***", ("SEC", "RET"), id="c0-tab"),
-        pytest.param("SEC\nRET", "***", ("SEC", "RET"), id="c0-newline"),
-        pytest.param("SEC\x7fRET", "***", ("SEC", "RET"), id="del"),
-        pytest.param("SEC\x9bRET", "***", ("SEC", "RET"), id="c1"),
-        pytest.param("bad name", "bad name", (), id="harmless-space"),
-        pytest.param("[key]", "[key]", (), id="harmless-brackets"),
-    ],
+    _REFUSED_REMOTE_NAME_ARGUMENTS,
 )
 def test_config_set_masks_unsafe_remote_names(
     tmp_path: pathlib.Path, name: str, shown: str, hidden: tuple[str, ...]
@@ -522,6 +538,48 @@ def test_config_set_masks_unsafe_remote_names(
         hidden,
     )
     assert config_path.read_bytes() == config_bytes, "A refused name must not rewrite the file"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("config", "get"), id="get-text-effective"),
+        pytest.param(("config", "get", "--local"), id="get-text-local"),
+        pytest.param(("config", "get", "--global"), id="get-text-global"),
+        pytest.param(("config", "get", "--json"), id="get-json-effective"),
+        pytest.param(("config", "get", "--local", "--json"), id="get-json-local"),
+        pytest.param(("config", "get", "--global", "--json"), id="get-json-global"),
+        pytest.param(("config", "unset"), id="unset-local"),
+        pytest.param(("config", "unset", "--global"), id="unset-global"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("name", "shown", "hidden"),
+    [
+        *_REFUSED_REMOTE_NAME_ARGUMENTS,
+        pytest.param("my.remote!", "my.remote!", (), id="harmless-period"),
+    ],
+)
+def test_unknown_remote_keys_hide_unsafe_names(
+    tmp_path: pathlib.Path,
+    args: tuple[str, ...],
+    name: str,
+    shown: str,
+    hidden: tuple[str, ...],
+) -> None:
+    """An unknown remote key is refused without showing an unsafe name or changing either file."""
+    config_bytes = b"core:\n  max_workers: 2\n"
+    global_bytes = b"core:\n  max_workers: 3\n"
+    root, home, config_path = _helper_project(tmp_path, config_bytes)
+    global_path = home / ".config" / "pivot" / "config.yaml"
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_bytes(global_bytes)
+
+    proc = helpers.run_pivot(root, home, *args, f"remotes.{name}")
+
+    _helper_refused(proc, f"Error: Unknown config key: 'remotes.{shown}'", hidden)
+    assert config_path.read_bytes() == config_bytes, "A refused key rewrote the project config"
+    assert global_path.read_bytes() == global_bytes, "A refused key rewrote the global config"
 
 
 @pytest.mark.parametrize(
