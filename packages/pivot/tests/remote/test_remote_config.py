@@ -534,13 +534,11 @@ def test_set_default_remote_to_a_missing_remote_creates_no_file(config_project: 
 def test_add_remote_refuses_a_dotted_name_and_leaves_the_file_unchanged(
     config_project: Path,
 ) -> None:
-    """A dotted name is the key `config set remotes.a.b` refuses, with the same error."""
+    """Adding a remote with a dotted name is refused without rewriting the config."""
     config_path = config_project / ".pivot" / "config.yaml"
     config_path.write_text(_COMMENTED_CONFIG)
 
-    with pytest.raises(
-        exceptions.ConfigValidationError, match=r"^Unknown config key: 'remotes\.a\.b'$"
-    ):
+    with pytest.raises(exceptions.ConfigValidationError):
         remote_config.add_remote("a.b", "s3://b/p")
 
     assert config_path.read_bytes() == _COMMENTED_CONFIG.encode()

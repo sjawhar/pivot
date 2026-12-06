@@ -458,10 +458,7 @@ def test_each_refused_value_has_its_own_clause_in_the_model_s_order(
 def test_a_refused_value_whose_key_holds_a_newline_stays_on_one_line(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The rule's escape: a remote whose YAML key holds a real newline is refused in one line,
-    the newline written as `display.escape_control` writes it in the key and in the model's rule.
-    The CLI's own `display.safe_message` escapes every control character but the newline, so the
-    formatter's escape is what keeps the line whole."""
+    """A refused remote name holding a newline is masked in both the dotted key and the rule."""
     root, home = _helper_project(tmp_path, b'remotes:\n  "bad\\nname": s3://b/p\n')
     project_file = _helper_project_file(root)
 
@@ -469,8 +466,8 @@ def test_a_refused_value_whose_key_holds_a_newline_stays_on_one_line(
 
     _helper_fails_with(
         proc,
-        f"Error: Invalid config remotes.bad\\x0aname in {project_file}: 's3://***'; "
-        + "Invalid remote name 'bad\\x0aname': must be alphanumeric, hyphens, or underscores",
+        f"Error: Invalid config remotes.*** in {project_file}: 's3://***'; "
+        + "Invalid remote name '***': must be alphanumeric, hyphens, or underscores",
     )
 
 

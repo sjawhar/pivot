@@ -15,6 +15,8 @@ import math
 import re
 from typing import TYPE_CHECKING, cast
 
+import ruamel.yaml.comments
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -65,6 +67,34 @@ def redact_remote_url(url: str) -> str:
     if separator and _SCHEME.fullmatch(head):
         return f"{head}://***"
     return "***"
+
+
+def redact_remote_name(name: str) -> str:
+    """Hide a refused remote name holding ``@``, ``:``, ``/`` or a control character."""
+    if "@" in name or ":" in name or "/" in name or CONTROL_CHARACTER.search(name):
+        return "***"
+    return name
+
+
+def remote_value_kind(value: object) -> str:
+    """Describe a refused remote value without showing or parsing its contents."""
+    match value:
+        case None:
+            return "null"
+        case bool():
+            return "a boolean"
+        case int():
+            return "an integer"
+        case float():
+            return "a float"
+        case list():
+            return "a list"
+        case dict():
+            return "a mapping"
+        case ruamel.yaml.comments.TaggedScalar():
+            return "a tagged value"
+        case _:
+            return f"a value of type {type(value).__name__}"
 
 
 def escape_control(text: str, *, keep_newlines: bool = False) -> str:

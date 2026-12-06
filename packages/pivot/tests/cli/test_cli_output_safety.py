@@ -194,14 +194,14 @@ def test_a_credentialed_remote_url_is_refused_without_its_credential(
     """A remote URL takes no user-info, so a command that reads the merged config refuses a
     credentialed one, naming it with its credential hidden, in either format."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _write_remote_config(cwd, f"s3://key:{_SECRET}@bucket/prefix")
+        _write_remote_config(cwd, f"s3://key:{_SECRET}@hidden-bucket/hidden-prefix")
 
         result = runner.invoke(cli.cli, argv)
 
     assert result.exit_code == 1, result.output
     assert _SECRET not in result.output, result.output
     assert "s3://***" in result.output, result.output
-    assert "bucket/prefix" not in result.output, result.output
+    assert "hidden-bucket" not in result.output, result.output
 
 
 @pytest.mark.parametrize(
@@ -214,16 +214,16 @@ def test_a_credentialed_remote_url_is_refused_without_its_credential(
 def test_config_get_hides_the_credential_of_a_remote_url(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, argv: list[str]
 ) -> None:
-    """`pivot config get`, which reads one value of one file, shows a stored credentialed URL
-    with its credential hidden."""
+    """Raw inspection exits 0 while showing a refused remote URL by its scheme alone."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _write_remote_config(cwd, f"s3://key:{_SECRET}@bucket/prefix")
+        _write_remote_config(cwd, f"s3://key:{_SECRET}@hidden-bucket/hidden-prefix")
 
         result = runner.invoke(cli.cli, argv)
 
     assert result.exit_code == 0, result.output
     assert _SECRET not in result.output, result.output
-    assert "s3://***@bucket/prefix" in result.stdout, result.stdout
+    assert "s3://***" in result.stdout, result.stdout
+    assert "hidden-bucket" not in result.stdout, result.stdout
 
 
 @pytest.mark.parametrize(
@@ -273,7 +273,7 @@ def test_doctor_refuses_a_credentialed_remote_url_without_its_credential(
     """`pivot doctor --remote` refuses a credentialed remote URL, in text and in its JSONL
     stream, with the credential hidden."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _write_remote_config(cwd, f"s3://key:{_SECRET}@bucket/prefix")
+        _write_remote_config(cwd, f"s3://key:{_SECRET}@hidden-bucket/hidden-prefix")
 
         text = runner.invoke(cli.cli, ["doctor", "--remote"])
         jsonl = runner.invoke(cli.cli, ["doctor", "--remote", "--json"])
@@ -282,7 +282,7 @@ def test_doctor_refuses_a_credentialed_remote_url_without_its_credential(
         assert result.exit_code == 1, result.output
         assert _SECRET not in result.output, result.output
         assert "s3://***" in result.output, result.output
-        assert "bucket/prefix" not in result.output, result.output
+        assert "hidden-bucket" not in result.output, result.output
 
 
 # =============================================================================
@@ -352,7 +352,7 @@ def test_remote_list_escapes_a_control_character_in_a_remote_name(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """A remote name with a control character is not a valid name, so `remote list` fails as
-    `config list` does; the error names it escaped, never raw."""
+    `config list` does; the error shows the refused name as `***`, never raw or escaped."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / ".pivot" / "config.yaml").write_text(
             yaml.safe_dump({"remotes": {"ori\x1b[31mgin": "s3://bucket/prefix"}})
@@ -362,7 +362,9 @@ def test_remote_list_escapes_a_control_character_in_a_remote_name(
 
     assert result.exit_code == 1, result.output
     assert _CONTROL.search(result.output) is None, repr(result.output)
-    assert "ori\\x1b[31mgin" in result.output, result.output
+    assert "remotes.***" in result.output, result.output
+    assert "Invalid remote name '***'" in result.output, result.output
+    assert "31mgin" not in result.output, result.output
 
 
 def test_config_list_escapes_a_control_character_in_a_remote_url(

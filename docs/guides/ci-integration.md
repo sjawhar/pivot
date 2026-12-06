@@ -116,8 +116,21 @@ A remote URL's bucket part is the text between `://` and the first `/`, as writt
 Pivot refuses a bucket part with `@`, or with `:` unless it names an S3 access point ARN for `s3://`.
 The exception covers access point, Object Lambda, Multi-Region and Outposts ARN shapes, not any `arn:` prefix.
 A refused remote URL shows only `<scheme>://***`, or `***` when it has no `://` or the text before it is not a scheme, with no bucket or prefix, whatever the reason, including a YAML `!!binary` value.
-A refused remote value that is neither text nor bytes, such as a list or a mapping, shows only its kind.
+In merged-config errors, a refused remote value that is neither text nor bytes, such as a list, a mapping or a YAML-tagged scalar, shows only its kind.
 Pivot reads no credentials from a remote URL (see [Remote Storage](remote-storage.md#configure-a-remote)).
+
+Merged-configuration readers such as `status`, `doctor`, `config list` and `remote list` exit 1
+for a refused value, naming its key, file and rule. Raw inspection with `config get` and scoped
+`config list --local` or `--global` still exits 0 for readable values, including with `--json`;
+it does not rewrite the file, and `config set` or `config unset` can still repair it.
+Raw output applies the same remote masks: valid URLs stay whole, while refused or unparsed
+URLs show only their scheme and `***`. A remote name holding `@`, `:`, `/` or any control
+character shows as `***` (`remotes.***` in a dotted key); other invalid names remain visible.
+A remote list or mapping shows only its kind, even for a whole `remotes` list, without
+parsing its contents. Bytes and YAML-tagged scalars are checked through their URL text and
+written in JSON as the text that ordinary output shows: for example, `b's3://good/x'` for
+valid binary data, `b's3://***'` for refused binary data, or `s3://***` for a tagged scalar
+holding a refused URL. Other stored values retain general free-text URL redaction.
 
 ### Quiet Mode
 

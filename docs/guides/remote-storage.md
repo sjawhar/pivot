@@ -33,7 +33,7 @@ pivot config list
 ```
 
 The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`.
-Pivot rejects other schemes when the config is set or loaded.
+Pivot rejects other schemes when setting a URL or validating the merged configuration.
 The bucket part is the text between `://` and the first `/`, as written.
 Pivot refuses a bucket part with `@`, or with `:` unless it names an S3 access point ARN.
 The ARN exception applies only to `s3://`, to a bucket part of the form
@@ -49,15 +49,29 @@ Other AWS partitions, such as `aws-cn` and `aws-us-gov`, also work.
 An `arn:` prefix alone does not exempt a colon.
 No bucket name or access point alias holds `@` or `:`.
 
-A refused remote URL shows only `<scheme>://***`, with no bucket or prefix, whatever the reason: user-info, an empty bucket part, another scheme, a `gs://` bucket name that Cloud Storage does not allow, or the remote's name.
+In a merged-config refusal, a remote URL shows only `<scheme>://***`, with no bucket or prefix, whatever the reason: user-info, an empty bucket part, another scheme, a `gs://` bucket name that Cloud Storage does not allow, or the remote's name.
 This also applies to YAML `!!binary` URLs and literal `***@` user-info.
 Nothing after the scheme appears, even when a password holds a space, `/`, or another `@`.
 For example, both `s3://user:secret@bucket/prefix` and `s3://key:se/cret@bucket/prefix` show as `s3://***`.
 A URL whose text before `://` is not a scheme, or that has no `://`, shows as `***`.
-A refused remote value that is neither text nor bytes, such as a list, a mapping or a YAML-tagged value, shows only its kind (`a list`, `a mapping`, `a tagged value`), never its contents.
-The config error's key and file identify the remote.
+In these errors, a refused remote value that is neither text nor bytes, such as a list, a mapping or a YAML-tagged value, shows only its kind (`a list`, `a mapping`, `a tagged value`), never its contents.
+Commands that read the merged configuration, such as `status`, `doctor`, `config list` and
+`remote list`, exit 1; the config error's key and file identify the remote.
 Use `pivot config set remotes.<name> <url>` to replace it, or `pivot config unset remotes.<name>` to remove it.
 Those commands still work when the stored URL is refused.
+
+A refused remote name that holds `@`, `:`, `/` or any control character shows as `***`, in both
+the dotted key (`remotes.***`) and the rule. Other invalid names, such as `my.remote!`,
+`bad name` and `[key]`, stay visible. This also applies when `config set` refuses the name.
+
+Raw inspection with `config get` or `config list --local` (also with `--global` or `--json`)
+still exits 0 for a readable refused value and leaves the file unchanged. It uses the same
+name and URL masks, but valid URLs stay whole. Bytes and YAML-tagged scalars are checked through
+their URL content; bytes keep their `b'...'` wrapper. For example, a valid binary URL shows as
+`b's3://good/x'`, and a refused one as `b's3://***'`. JSON writes the same text value as ordinary
+output for both bytes and tagged scalars. A remote list or mapping shows only its kind, without
+parsing its contents; this also covers a whole `remotes` list. Other stored values retain
+general free-text URL redaction.
 
 Pivot reads no credentials from a remote URL.
 Use each cloud's standard credential chain (see [Credentials](#credentials)).

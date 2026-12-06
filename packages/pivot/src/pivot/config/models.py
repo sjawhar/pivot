@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Self, cast
 
 import pydantic
 
-from pivot import exceptions
+from pivot import display, exceptions
 
 if TYPE_CHECKING:
     import pydantic_core
@@ -143,8 +143,10 @@ class PivotConfig(pydantic.BaseModel):
         """Validate remote names and URLs."""
         for name, url in v.items():
             if not VALID_REMOTE_NAME.match(name):
+                shown_name = display.redact_remote_name(name)
                 raise ValueError(
-                    f"Invalid remote name '{name}': must be alphanumeric, hyphens, or underscores"
+                    f"Invalid remote name '{shown_name}': "
+                    + "must be alphanumeric, hyphens, or underscores"
                 )
             try:
                 _validate_remote_url(url)
@@ -277,13 +279,13 @@ def _validate_int_field(
 
 def validate_config_value(key: str, value: Any) -> ConfigValue:
     """Validate and coerce a config value based on key."""
-    parts = key.split(".")
-
-    if key.startswith(_REMOTES_PREFIX) and len(parts) == 2:
-        remote_name = parts[1]
+    if key.startswith(_REMOTES_PREFIX):
+        remote_name = key[len(_REMOTES_PREFIX) :]
         if not VALID_REMOTE_NAME.match(remote_name):
+            shown_name = display.redact_remote_name(remote_name)
             raise exceptions.ConfigValidationError(
-                f"Invalid remote name '{remote_name}': must be alphanumeric, hyphens, or underscores"
+                f"Invalid remote name '{shown_name}': "
+                + "must be alphanumeric, hyphens, or underscores"
             )
         if not isinstance(value, str):
             raise exceptions.ConfigValidationError(f"'{key}' must be a string")

@@ -84,7 +84,7 @@ _RAW_REMOTE_VALUES = [
     ),
     pytest.param(
         b"remotes:\n  origin: "
-        b"s3://arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint:myap/prefix\n",
+        + b"s3://arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint:myap/prefix\n",
         "origin",
         "s3://arn:aws:s3-object-lambda:us-west-2:123456789012:accesspoint:myap/prefix",
         (),
@@ -99,8 +99,8 @@ _RAW_REMOTE_VALUES = [
     ),
     pytest.param(
         b"remotes:\n  origin: "
-        b"s3://arn:aws:s3-outposts:us-west-2:123456789012:outpost:op-01ac5d28a6a232904"
-        b":accesspoint:myap/prefix\n",
+        + b"s3://arn:aws:s3-outposts:us-west-2:123456789012:outpost:op-01ac5d28a6a232904"
+        + b":accesspoint:myap/prefix\n",
         "origin",
         "s3://arn:aws:s3-outposts:us-west-2:123456789012:outpost:op-01ac5d28a6a232904"
         + ":accesspoint:myap/prefix",
@@ -459,6 +459,54 @@ def test_raw_config_list_shows_a_remote_list_field_by_its_kind(
     assert json.loads(as_json.stdout) == {"remotes": "a list"}, as_json.stdout
     output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
     assert [part for part in ("SEC", "RET", "bucket/x") if part in output] == [], output
+    assert "Unexpected" not in output, output
+    assert {path: path.read_bytes() for path in before} == before, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize(
+    ("scope", "options"),
+    [
+        pytest.param("local", ("--local",), id="local"),
+        pytest.param("global", ("--global",), id="global"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("raw_config", "listed", "row_start"),
+    [
+        pytest.param(
+            b"remotes:\n  7: s3://good/x\n",
+            {"remotes": {"7": "s3://good/x"}},
+            "remotes.7 = s3://good/x (",
+            id="integer-name",
+        ),
+        pytest.param(
+            b"remotes:\n  true: s3://good/x\n",
+            {"remotes": {"true": "s3://good/x"}},
+            "remotes.True = s3://good/x (",
+            id="boolean-name",
+        ),
+    ],
+)
+def test_raw_config_list_shows_non_string_remote_names(
+    tmp_path: pathlib.Path,
+    scope: str,
+    options: tuple[str, ...],
+    raw_config: bytes,
+    listed: dict[str, dict[str, str]],
+    row_start: str,
+) -> None:
+    """Raw listings show integer and boolean YAML remote names: the text form renders the key as
+    text, as other rows render their key segments, and JSON keeps it as JSON writes it."""
+    root, home, before = _helper_raw_config_project(tmp_path, raw_config, scope)
+
+    text = helpers.run_pivot(root, home, "config", "list", *options)
+    as_json = helpers.run_pivot(root, home, "config", "list", *options, "--json")
+
+    assert text.returncode == 0, text.stdout + text.stderr
+    assert text.stdout.startswith(row_start), text.stdout
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert json.loads(as_json.stdout) == listed, as_json.stdout
+    output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
     assert "Unexpected" not in output, output
     assert {path: path.read_bytes() for path in before} == before, "Inspection rewrote config"
 

@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin
 
 import pydantic
 import ruamel.yaml
-import ruamel.yaml.comments
 
 from pivot import config_files, display, exceptions, project
 from pivot import state_dir as state_dir_mod
@@ -253,34 +252,11 @@ def _model_rule(detail: "pydantic_core.ErrorDetails") -> str:
     return f"expected {detail['msg']}"
 
 
-def _value_kind(value: object) -> str:
-    """The kind of a value that is neither text nor bytes, as a refusal shows a remote value in
-    place of its contents: one of a closed set of labels, else the name of the value's type."""
-    match value:
-        case None:
-            return "null"
-        case bool():
-            return "a boolean"
-        case int():
-            return "an integer"
-        case float():
-            return "a float"
-        case list():
-            return "a list"
-        case dict():
-            return "a mapping"
-        # The round-trip YAML loader reads a scalar under a tag it does not know as this type
-        case ruamel.yaml.comments.TaggedScalar():
-            return "a tagged value"
-        case _:
-            return f"a value of type {type(value).__name__}"
-
-
 def _shown_remote(value: object) -> str:
     """A refused value under ``remotes`` as its clause shows it. Text shows as
     ``display.redact_remote_url`` gives it, and bytes the same after a surrogateescape decode,
-    as bytes. Any other value shows by its kind alone (``_value_kind``): a list, a mapping or a
-    tagged value can hold a URL whose credentials no redaction of its text finds."""
+    as bytes. Any other value shows by its kind alone (``display.remote_value_kind``): a list,
+    mapping or tagged value can hold a URL whose credentials no redaction of its text finds."""
     match value:
         case str():
             return repr(display.redact_remote_url(value))
@@ -288,7 +264,7 @@ def _shown_remote(value: object) -> str:
             shown = display.redact_remote_url(value.decode("utf-8", errors="surrogateescape"))
             return repr(shown.encode())
         case _:
-            return _value_kind(value)
+            return display.remote_value_kind(value)
 
 
 def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal]:
@@ -328,13 +304,14 @@ def _holds_location(data: object, location: tuple[object, ...]) -> bool:
 
 
 def _config_key(location: tuple[object, ...]) -> str:
-    """The key a location names, as a clause displays it: its parts up to the first that is not a
-    string (a list item is named by its list's key), joined with ``.``, control characters
-    escaped."""
+    """The dotted key up to its first non-string part, with unsafe remote names masked and
+    control characters escaped."""
     key_parts = list[str]()
-    for part in location:
+    for index, part in enumerate(location):
         if not isinstance(part, str):
             break
+        if index == 1 and location[0] == "remotes":
+            part = display.redact_remote_name(part)
         key_parts.append(part)
     return display.escape_control(".".join(key_parts))
 
