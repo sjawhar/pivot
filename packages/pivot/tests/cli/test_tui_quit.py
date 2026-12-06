@@ -1,24 +1,3 @@
-"""What `pivot run --tui` and `pivot repro --tui` do once the TUI exits in run mode.
-
-Each test runs the command in a subprocess, through ``tui_stub_runner``, which puts a stub app in
-place of ``pivot_tui.run.PivotApp``: the command's engine, its socket, its event poller and its
-worker are real, and the stub app quits, crashes or raises as the test's ``Stub`` says. Each
-command runs in a project of its own with one stage, `slow`, which records its worker's pid,
-writes `slow.started`, waits until the test or the stub writes ``tui_stub_runner.RELEASE`` (for
-at most ``_STAGE_BOUND_S``), ends with the outcome written there, and in its ``finally`` block,
-which a stop by SIGTERM also runs, takes ``_CLEANUP_S`` and then writes `slow.cleaned`. One test
-adds a stage `after`, which reads `slow`'s output and writes `after.ran`.
-
-The Ctrl+C ending a test compares with is measured in the same test: the same command without
-``--tui``, stopped by SIGINT while `slow` runs. Its ending is what it prints after that SIGINT,
-and its exit status. The ending of a ``--tui`` command is what it prints after the stub app's
-``run()`` ended; its stdout must equal the other's, and its stderr must end with the other's,
-since a warning that the event poller logs while the command stops may come first. Neither
-ending holds the warnings loky's resource tracker prints about the resources in its registry
-(``_TRACKER_WARNING``): the tracker is a process of its own that shares the command's stderr, and
-it can print them after the command's last line.
-"""
-
 from __future__ import annotations
 
 import contextlib
@@ -78,6 +57,7 @@ _APART_S = 0.5  # between two SIGINTs, inside the stop's cleanup
 # then the source line, indented by two spaces. The messages are "There appear to be <n> leaked
 # <type> objects to clean up at shutdown" (at its exit) and "<name>: <the error its unlink
 # raised>" (whenever an unlink fails: at its exit, or when a resource's last user releases it).
+# The tracker is a separate process sharing stderr, so its warnings can land after the last line.
 _TRACKER_WARNING = re.compile(
     r"^.*/loky/backend/resource_tracker\.py:\d+: UserWarning: resource_tracker: "
     + r"(?:There appear to be \d+ leaked \w+ objects to clean up at shutdown|\S+: \w+\(.*\))\n"
@@ -202,7 +182,9 @@ class _Finished:
         return self.report
 
     def after_tui(self) -> _Ending:
-        """What the command printed after the stub app's run() ended."""
+        """What the command printed after the stub app's run() ended; callers compare stderr with
+        ``endswith`` because a shutdown warning from the event poller may precede the plain
+        ending."""
         report = self.tui_report()
         return self.after(report["stdout_offset"], report["stderr_offset"])
 

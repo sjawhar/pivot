@@ -1,10 +1,3 @@
-"""The TUI's quit in run mode and its keep-going toggle in watch mode.
-
-Each test drives the real ``PivotApp`` through Textual's pilot. The app talks to a client that
-follows the ``PivotClient`` protocol, records every call, and ends each call as the test scripts
-it: a reply, an error, or a hold until the test releases the call.
-"""
-
 from __future__ import annotations
 
 import collections

@@ -1,14 +1,3 @@
-"""``Engine.active_stages``: the stages of the run in progress that the RPC ``status`` lists.
-
-Each test drives the engine's record of its run through the methods the engine itself calls
-when a run builds its schedule (``_initialize_orchestration``), adds a template's instances
-(``Scheduler.extend``), sets a stage's state (``_set_stage_state``) and emits a stage's result
-(``_handle_stage_completion``, ``_emit_terminal_stage``, ``_apply_fail_fast``,
-``_finalize_cancelled_stages``), with no worker. A run starts and ends as
-``Engine._handle_run_requested`` and ``Engine._run_execution_task`` set it: the engine's state
-and its run id.
-"""
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, NamedTuple

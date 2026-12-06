@@ -1,38 +1,3 @@
-"""Run the `pivot` command line with a stub app in place of ``pivot_tui.run.PivotApp``, so a test
-can drive `pivot run --tui` and `pivot repro --tui` in a subprocess, with real workers, and read
-the command's exit status, its output and what the stand-in TUI saw.
-
-Usage: <venv>/bin/python tui_stub_runner.py <config.json> <pivot arguments...>
-
-The test writes the config with ``write_config``: a ``Stub`` (what the stub app does), the
-directory of the project's markers, and the path of the report. The runner then calls
-``pivot.cli.main()`` with the pivot arguments, as an application that embeds pivot's command
-line does, and exits as that call exits.
-
-When its ``run()`` is called the stub app:
-
-1. waits until the marker ``Stub.wait_for`` exists, when one is named; when the engine thread
-   posts ``TuiShutdown`` first, it raises ``RuntimeError`` naming the engine's error;
-2. sends ``Stub.request`` over a real ``RpcPivotClient`` connected to the command's socket, as
-   the TUI's client is: ``cancel``, or ``cancel`` on a connection it has closed first, which
-   fails, so no cancel reaches the engine; with ``none`` it sends nothing and connects no
-   client, so a run that ends at once cannot race its connection;
-3. writes ``Stub.release`` into the marker ``RELEASE``, when given, which lets the project's
-   stage end with that outcome;
-4. waits until the engine thread posts ``TuiShutdown``, when ``Stub.wait_for_shutdown``;
-5. sets ``exit_message``, ``quit_requested`` and ``return_code`` as the stub says, writes the
-   report (``Report``), and returns, or raises ``Stub.raises``.
-
-With ``Stub.hold_poller``, the first update the event poller posts holds the poller's thread
-until the marker ``POLLER_RELEASE`` exists (it writes ``POLLER_HELD`` when it starts to hold),
-and ``run()`` returns only once the hold has started. With ``Stub.engine_error``, the engine
-raises a ``PivotError`` with that message each time it leaves its ``async with`` block, after
-it has stopped its workers.
-
-Pivot's workers start by spawning, which imports this script again as ``__mp_main__`` in each
-worker: only ``main()``, under the ``__main__`` guard, acts.
-"""
-
 from __future__ import annotations
 
 import contextlib
@@ -72,7 +37,7 @@ _POLL_S = 0.05
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Stub:
-    """What the stub app does; each field's step is in the module docstring."""
+    """Scripted steps for ``_StubApp.run()``: wait, RPC request, release, shutdown, hold, exit."""
 
     wait_for: str | None = None
     request: Request = "none"
@@ -153,8 +118,7 @@ def _wait_for(path: pathlib.Path) -> None:
 
 
 class _StubApp:
-    """Stands for ``pivot_tui.run.PivotApp`` in run and watch mode, as the module docstring
-    says. It shows nothing and reads no terminal."""
+    """Stands for ``pivot_tui.run.PivotApp`` in run and watch mode without a terminal."""
 
     exit_message: str | None
     quit_requested: bool
@@ -211,6 +175,7 @@ class _StubApp:
         stub = self._stub
         if stub.wait_for is not None:
             self._wait_for_marker(stub.wait_for)
+        # "none" skips connecting so a fast-ending run cannot race the client.
         request = None if stub.request == "none" else anyio.run(self._send)
         if stub.release is not None:
             release(self._markers, stub.release)
@@ -293,6 +258,7 @@ def _read_config(path: pathlib.Path) -> tuple[Stub, pathlib.Path, pathlib.Path]:
 
 
 def main() -> None:
+    """Run ``pivot.cli.main()`` with ``PivotApp`` patched from ``<config.json> <pivot args...>``."""
     config_path, *pivot_args = sys.argv[1:]
     stub, markers, report = _read_config(pathlib.Path(config_path))
     sys.argv = ["pivot", *pivot_args]
@@ -307,5 +273,6 @@ def main() -> None:
         cli.main()
 
 
+# Spawned workers re-import this script as __mp_main__, so only __main__ acts.
 if __name__ == "__main__":
     main()
