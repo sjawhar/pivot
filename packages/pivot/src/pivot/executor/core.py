@@ -843,9 +843,9 @@ def _code_reached(sent: object) -> _Reached:
     ``OrderedDict``, a ``defaultdict``, a ``deque``, a subclass of ``list`` or ``dict``), only an
     object of a class sent by reference (a ``SimpleNamespace``, a ``functools.cache`` wrapper), or
     only the ``__dict__`` of an instance whose classes keep no C descriptor for it (a class that
-    defines ``__dict__`` itself and has no base whose instances have a ``__dict__``, or a subclass
-    of ``asyncio.Future``), is not found. It visits each object once and enters neither a module
-    ``sys.modules`` holds by its name nor the globals of a function of one
+    defines ``__dict__`` itself and has no base whose instances have a ``__dict__``, or a class
+    whose only base is ``asyncio.Future``), is not found. It visits each object once and enters
+    neither a module ``sys.modules`` holds by its name nor the globals of a function of one
     (``_imported_namespace``), so it stays within the code the worker got by value."""
     namespaces = dict[_ModuleVersion, dict[str, object]]()
     modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()

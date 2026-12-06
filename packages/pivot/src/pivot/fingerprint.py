@@ -5857,8 +5857,8 @@ def _read_layout(cls: type[Any]) -> _Layout:
     known = solid is object or id(solid) in _SOLID_READERS or _on_mro(solid, BaseException)
     descriptor = instance_descriptors(cls).dict_descriptor
     # An instance dict no C descriptor reads (that of a class that defines `__dict__` itself and
-    # has no base whose instances have a `__dict__`, or a subclass of `asyncio.Future`) is state
-    # no form can show without running that class's code.
+    # has no base whose instances have a `__dict__`, or of a class whose only base is
+    # `asyncio.Future`) is state no form can show without running that class's code.
     shown = descriptor is not None or _class_dictoffset(cls) == 0
     return _Layout(
         known and shown and size == _class_basicsize(cls), solid, tuple(slots), descriptor
@@ -5875,10 +5875,10 @@ class InstanceDescriptors(typing.NamedTuple):
 def instance_descriptors(cls: type[Any]) -> InstanceDescriptors:
     """The C descriptors that read an instance of `cls` without running code of it or its
     classes: the `__dict__` getset or member descriptor kept by the first class on its real MRO
-    whose namespace holds one (a member for `types.SimpleNamespace`), which reads that `__dict__`
-    also where a class before it shadows it with a `__dict__` property, or None where no class
-    keeps one; and the member descriptor of each slot its classes declare. Each is taken only
-    from the class it belongs to (`__objclass__`): one copied into another class's namespace
+    whose namespace holds its own (a member for `types.SimpleNamespace`), which reads that
+    `__dict__` also where a class before it shadows it with a `__dict__` property, or None where
+    no class keeps one; and the member descriptor of each slot its classes declare. Each is taken
+    only from the class it belongs to (`__objclass__`): one copied into another class's namespace
     raises `TypeError` for that class's instances. The MRO and the namespaces are read through
     `type`'s own descriptors (`_class_mro`, `_class_namespace`), so no metaclass code runs."""
     dict_descriptor: types.GetSetDescriptorType | types.MemberDescriptorType | None = None
@@ -5904,11 +5904,11 @@ def instance_descriptors(cls: type[Any]) -> InstanceDescriptors:
 
 
 def _instance_dict(cls: type[Any], value: Any) -> dict[str, Any] | None:
-    """`value`'s instance `__dict__`, without the by-name mark, read through the C descriptor
-    the class on `cls`'s real MRO that introduced it keeps for it (`_layout`), so no code of `cls`
-    runs; None when it has none. A dict whose keys are not all exact strings is returned as it
-    is: rebuilding it would hash and compare its keys, user code, and a form takes such a dict
-    as state it cannot read (`_FormBuilder.attributes`)."""
+    """`value`'s instance `__dict__`, without the by-name mark, read through the first `__dict__` C
+    descriptor a class on `cls`'s real MRO keeps (`_layout`), so no code of `cls` runs; None when
+    no class keeps one. A dict whose keys are not all exact strings is returned as it is:
+    rebuilding it would hash and compare its keys, user code, and a form takes such a dict as
+    state it cannot read (`_FormBuilder.attributes`)."""
     descriptor = _layout(cls).dict_descriptor
     if descriptor is None:
         return None

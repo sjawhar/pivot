@@ -145,8 +145,9 @@ the next. Job code that only the items of another container hold (an `OrderedDic
 `defaultdict`, a `deque`, a subclass of `list` or `dict`), only an object of a class sent by
 reference (a `SimpleNamespace`, a `functools.cache` wrapper), or only the `__dict__` of an instance
 whose classes keep no C descriptor for it (a class that defines `__dict__` itself and has no base
-whose instances have a `__dict__`, or a subclass of `asyncio.Future`), is not found. A class sent
-by value gets the sender's class attributes on each load, undoing a task's change to one.
+whose instances have a `__dict__`, or a class whose only base is `asyncio.Future`), is not found.
+A class sent by value gets the sender's class attributes on each load, undoing a task's change to
+one.
 
 ### Pool Size
 
