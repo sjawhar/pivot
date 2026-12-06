@@ -1,5 +1,7 @@
 import json
+import os
 import pathlib
+import stat
 
 import click.testing
 import pytest
@@ -7,6 +9,7 @@ import pytest
 from conftest import isolated_pivot_dir
 from pivot import cli
 from pivot import state_dir as state_dir_mod
+from tests import helpers
 
 # --- config list tests ---
 
@@ -364,6 +367,77 @@ def test_config_unset_global_flag(
 
         content = global_config.read_text()
         assert "precision" not in content
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("set", "remotes.origin", "s3://b/p"), id="set"),
+        pytest.param(("unset", "remotes.origin"), id="unset"),
+    ],
+)
+def test_config_edit_refuses_a_config_that_is_not_a_mapping(
+    tmp_path: pathlib.Path, args: tuple[str, ...]
+) -> None:
+    """`config set` and `config unset` on a file whose top level is a list fail with one error
+    that names the file, and leave the file as it is."""
+    root, home = helpers.git_project(tmp_path)
+    config_path = root / ".pivot" / "config.yaml"
+    config_path.write_text("- ab\n")
+
+    result = helpers.run_pivot(root, home, "config", *args)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    errors = [line for line in result.stderr.splitlines() if line.startswith("Error:")]
+    assert len(errors) == 1, result.stderr
+    assert str(config_path) in errors[0], result.stderr
+    assert "not a mapping" in errors[0], result.stderr
+    assert config_path.read_text() == "- ab\n"
+
+
+def test_config_set_keeps_a_file_of_only_comments(tmp_path: pathlib.Path) -> None:
+    """`config set` on a project file that holds only a comment keeps the comment."""
+    root, home = helpers.git_project(tmp_path)
+    config_path = root / ".pivot" / "config.yaml"
+    config_path.write_text("# keep me\n")
+
+    helpers.ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://b/p"))
+
+    assert config_path.read_text() == "# keep me\nremotes:\n  origin: s3://b/p\n"
+
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param(0o644, id="mode-644"), pytest.param(0o604, id="mode-604")]
+)
+def test_config_set_keeps_the_mode_of_the_project_file(tmp_path: pathlib.Path, mode: int) -> None:
+    """`config set` leaves the project file's mode as it was, one no common umask gives a new
+    file (0o604) included."""
+    root, home = helpers.git_project(tmp_path)
+    config_path = root / ".pivot" / "config.yaml"
+    config_path.write_text("core:\n  max_workers: 4\n")
+    config_path.chmod(mode)
+
+    helpers.ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://b/p"))
+
+    assert stat.S_IMODE(config_path.stat().st_mode) == mode
+
+
+def test_config_set_global_writes_through_a_linked_global_file(tmp_path: pathlib.Path) -> None:
+    """`config set --global` on a global file that is a link edits the file it names and
+    leaves the link in place."""
+    root, home = helpers.git_project(tmp_path)
+    target = tmp_path / "elsewhere" / "global.yaml"
+    target.parent.mkdir()
+    target.write_text("# mine\ncore:\n  max_workers: 2\n")
+    global_link = home / ".config" / "pivot" / "config.yaml"
+    global_link.parent.mkdir(parents=True)
+    global_link.symlink_to(target)
+
+    helpers.ok(helpers.run_pivot(root, home, "config", "set", "--global", "remotes.g", "s3://g/p"))
+
+    assert global_link.is_symlink(), "the global file is no longer a link"
+    assert os.readlink(global_link) == str(target)
+    assert target.read_text() == "# mine\ncore:\n  max_workers: 2\nremotes:\n  g: s3://g/p\n"
 
 
 # --- config help tests ---

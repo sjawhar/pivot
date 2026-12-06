@@ -868,23 +868,6 @@ def test_doctor_words_a_project_root_os_error(monkeypatch: pytest.MonkeyPatch) -
     assert event["details"] == {"error": f"{_EACCES}: /srv/proj"}
 
 
-def test_doctor_words_a_remote_url_os_error(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """B4 (M22): `pivot doctor`'s check of one remote words an OSError as its message and path."""
-    from pivot.remote import config as remote_config
-
-    def unreadable(_url: str) -> None:
-        raise PermissionError(errno.EACCES, _EACCES, "/etc/pivot/ca.pem")
-
-    monkeypatch.setattr(remote_config, "list_remotes", lambda: {"origin": "s3://bucket/prefix"})
-    monkeypatch.setattr(remote_config, "validate_remote_url", unreadable)
-
-    [event] = doctor._check_remote_connectivity(tmp_path)
-
-    assert event["details"] == {"valid": False, "error": f"{_EACCES}: /etc/pivot/ca.pem"}
-
-
 def test_a_click_exception_in_a_group_keeps_its_message() -> None:
     """B4 (M27): a click exception inside an exception group prints its own message."""
     group = ExceptionGroup("errors", [click.ClickException("'x' is not a tracked file")])

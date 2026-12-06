@@ -8,6 +8,7 @@ import click
 
 from pivot import config, display, names, project, types
 from pivot.cli import completion
+from pivot.cli import config as cli_config
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.remote import config as remote_config
@@ -38,6 +39,7 @@ def remote() -> None:
 @cli_decorators.with_error_handling
 def remote_list() -> None:
     """List configured remote storage locations."""
+    cli_config.refuse_non_string_state_dir()
     remotes = remote_config.list_remotes()
     default = remote_config.get_default_remote()
 
