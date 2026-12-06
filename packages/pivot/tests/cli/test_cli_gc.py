@@ -1176,7 +1176,8 @@ def test_gc_keeps_every_object_when_a_symlinked_directory_leaves_the_project(
     """The review's BLK-2 repro: `data -> /mnt/big`, with the project's only record of an object
     beneath it. The collection does not follow a link out of the project, so it cannot read that
     record, and it keeps every object and removes nothing, naming the link. A mutant that stops
-    detecting the outward link collects the object the hidden record names."""
+    detecting the outward link collects the object the hidden record names. A dry run reports
+    the plan as listed, with no re-read under the lock, so it shows the plan keeps everything."""
     tracked = gc_project.publish(workspace, "behind an outward link")
     dead = gc_project.publish(workspace, "named by nothing")
     outside = tmp_path_factory.mktemp("outside-the-project")
@@ -1186,9 +1187,17 @@ def test_gc_keeps_every_object_when_a_symlinked_directory_leaves_the_project(
     )
     (workspace["root"] / "data").symlink_to(outside)
 
+    dry = gc_project.run(runner, "--dry-run", "--grace-hours", "0")
+    dry_document = gc_project.run_json(runner, "--dry-run", "--grace-hours", "0")
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
     document = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
 
+    assert dry.exit_code == 0, dry.output
+    assert "Would remove 0 objects" in dry.output, dry.output
+    assert dry_document["removed"] == {"objects": 0, "bytes": 0}, dry_document
+    assert dry_document["kept"]["by"]["unfollowed"] == dry_document["scanned"]["objects"], (
+        dry_document
+    )
     assert result.exit_code == 0, result.output
     assert "symlinked directories that leave the project" in result.output, result.output
     assert str(workspace["root"] / "data") in result.output, result.output
