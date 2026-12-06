@@ -286,12 +286,7 @@ def gc_cmd(
                             )
                             gc.reread_run_cache(roots, scopes, snapshot)
                         if plan["doomed"]:
-                            removed = gc.execute_plan(
-                                plan,
-                                snapshot=snapshot,
-                                roots=roots,
-                                grace_hours=grace_hours,
-                            )
+                            removed = gc.execute_plan(plan, snapshot=snapshot, roots=roots)
         except gc.ProjectUnreadableError as e:
             raise exceptions.CacheCollectionRefusedError(
                 gc.refusal_unreadable(

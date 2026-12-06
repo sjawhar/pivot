@@ -589,7 +589,7 @@ def test_g8_a_linked_tree_whose_listing_is_gone_refuses_the_collection(
 ) -> None:
     """A tree that only a workspace symlink names, whose listing is neither in the cache nor
     committed beside a record: its members are unknown, so the run refuses, naming the link and
-    how to bring the listing back, and removes nothing."""
+    saying to remove it or restore the listing, and removes nothing."""
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
     out = gc_project.link_tree(workspace, tree)
@@ -601,7 +601,7 @@ def test_g8_a_linked_tree_whose_listing_is_gone_refuses_the_collection(
     assert result.exit_code != 0, result.output
     flat = " ".join(result.output.split())
     assert str(out) in flat, result.output
-    assert " ".join(gc.REMEDY_LISTING.split()) in flat, result.output
+    assert " ".join(gc.REMEDY_TREE_LINK.split()) in flat, result.output
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
 
 
@@ -610,11 +610,11 @@ def test_pg16_a_linked_tree_whose_listing_cannot_be_read_refuses_the_collection(
     workspace: gc_project.Workspace, runner: click.testing.CliRunner
 ) -> None:
     """A tree that only a workspace symlink names, whose listing object cannot be read (mode
-    0o000): the run refuses as for a lock whose listing cannot be read, naming the project and
-    the error and asking for access back, and removes nothing."""
+    0o000): the run refuses, naming the project, the link and the error and saying to remove the
+    link or restore the listing, and removes nothing."""
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
-    gc_project.link_tree(workspace, tree)
+    out = gc_project.link_tree(workspace, tree)
     cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]).chmod(0o000)
     before = (gc_project.keys(workspace), gc_project.trees(workspace))
 
@@ -624,7 +624,8 @@ def test_pg16_a_linked_tree_whose_listing_cannot_be_read_refuses_the_collection(
     flat = " ".join(result.output.split())
     assert f"{workspace['root']} (host " in flat, result.output
     assert os.strerror(errno.EACCES) in flat, result.output
-    assert " ".join(gc.REMEDY_ACCESS.split()) in flat, result.output
+    assert str(out) in flat, result.output
+    assert " ".join(gc.REMEDY_TREE_LINK.split()) in flat, result.output
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
 
 
@@ -658,11 +659,11 @@ def test_pg17_a_linked_tree_whose_listing_is_corrupt_refuses_the_collection(
     corrupt: Callable[[listing.HashedDirectory], bytes],
 ) -> None:
     """A tree that only a workspace symlink names, whose listing object holds bytes that do not
-    hash to its key, or that hash to it and decode as no listing: the run refuses, saying how to
-    bring the listing back, and removes nothing."""
+    hash to its key, or that hash to it and decode as no listing: the run refuses, naming the
+    link and saying to remove it or restore the listing, and removes nothing."""
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
-    gc_project.link_tree(workspace, tree)
+    out = gc_project.link_tree(workspace, tree)
     _helper_rewrite(
         cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]), corrupt(tree)
     )
@@ -672,7 +673,8 @@ def test_pg17_a_linked_tree_whose_listing_is_corrupt_refuses_the_collection(
 
     assert result.exit_code != 0, result.output
     flat = " ".join(result.output.split())
-    assert " ".join(gc.REMEDY_LISTING.split()) in flat, result.output
+    assert str(out) in flat, result.output
+    assert " ".join(gc.REMEDY_TREE_LINK.split()) in flat, result.output
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
 
 

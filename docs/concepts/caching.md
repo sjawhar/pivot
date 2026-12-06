@@ -140,10 +140,10 @@ Two more rules cover objects no record names yet:
   of a dead tree that links an object that stays. A link added or removed between the plan and
   the removal keeps the object, with `--remove-linked` too: the removal compares each object's
   change time and link count with the plan's. On a filesystem with whole-second change times,
-  one link added and another removed in the same second as the plan's read leave both
-  unchanged. Then only the grace, which that change restarted, keeps the object, so a run with
-  `--grace-hours 0` (or a grace shorter than the wait between its plan and its removal) can
-  remove it.
+  one link added and another removed after the plan's read but in the same second as the
+  object's last change leave both unchanged. A collection removes only an object whose last
+  change is older than its grace, so only a run whose grace is shorter than one second,
+  `--grace-hours 0` for one, can remove an object so changed.
 
 A collection is safe to run while pipelines use the same cache, by mutual exclusion rather
 than timing. Every pivot command that names a cache object — a stage committing its outputs
