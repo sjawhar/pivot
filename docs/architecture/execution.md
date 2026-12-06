@@ -125,9 +125,9 @@ that a nested process target captures passes its descriptors to the child, but f
 `functools.partial`, which drops the attributes `functools.update_wrapper` sets; a module copy
 that has a version goes by value even where `sys.modules` holds another module of its name; a text
 file open for reading arrives as a copy whose `readline()` splits its text as the file's own
-`readline()` does, so each `readline()` of it from where the sender had read to returns the file's;
-and `sys.stdin`, `sys.stdout` and `sys.stderr` keep cloudpickle's handling, while any other file
-open for update is refused.
+`readline()` does from its start and from where the sender had read to, so each `readline()` of it
+from there returns the file's; and `sys.stdin`, `sys.stdout` and `sys.stderr` keep cloudpickle's
+handling, while any other file open for update is refused.
 
 ### Module globals in a stage's pool
 

@@ -39,8 +39,8 @@ and runs one row's stage alone with the installed ``pivot`` (``helpers.run_pivot
 ``pivot repro`` or ``pivot run``: each stage has a case for each.
 ``test_a_stage_run_again_on_a_warm_worker_reads_the_module_values_it_set`` writes
 ``_WARM_PIPELINE`` as ``pipeline.py`` and no ``helpers.py``, sets ``core.max_workers`` to 1 and
-runs ``pivot repro`` on both its stages. Every stage returns ``str``, which Pivot writes as text to
-``data/<pipeline>/<stage>.txt``.
+runs ``pivot repro`` on both variants of its stage, ``warm@two`` and ``warm@three``. Every stage
+returns ``str``, which Pivot writes as text to ``data/<pipeline>/<stage>.txt``.
 """
 
 from __future__ import annotations
@@ -516,7 +516,7 @@ with Pipeline("pools") as pipeline:
 """
 
 # The project's own module helpers.py beside pipeline.py (rows 15, 22 and 26), not this test
-# package's `helpers`. Each case of the next test writes it, so every row loads the same project.
+# package's `helpers`. Each row's cases write it, so every row loads the same project.
 # predict names THRESHOLD, so cloudpickle sends THRESHOLD among predict's globals, but it returns
 # x for every non-None THRESHOLD, so row 26's tasks compare x with the THRESHOLD helpers.py's
 # module holds.

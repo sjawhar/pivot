@@ -139,10 +139,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     `functools.partial`, which drops the attributes `functools.update_wrapper` sets, so a partial
     goes as pickle sends it; a module copy that has a version goes by value even where
     `sys.modules` holds another module of its name (one a stage body imported); a read-only file
-    arrives as a copy whose `readline()` splits its text as the file's own `readline()` does, so
-    each `readline()` of it from where the sender had read to returns the file's
-    (`core._copy_splitting_as`); and `sys.stdin`, `sys.stdout` and `sys.stderr` keep cloudpickle's
-    handling whatever their mode, before the `+` refusal can reach them.
+    arrives as a copy whose `readline()` splits its text as the file's own `readline()` does from
+    its start and from where the sender had read to, so each `readline()` of it from there returns
+    the file's (`core._copy_splitting_as`); and `sys.stdin`, `sys.stdout` and `sys.stderr` keep
+    cloudpickle's handling whatever their mode, before the `+` refusal can reach them.
     Under loky's start method a stage's default-context `Queue`, `SimpleQueue` and `Process`
     pickled with loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`

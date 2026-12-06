@@ -15,20 +15,20 @@ its subclasses inherit (``executor.core.Pickler``).
 In a worker, ``ForkingPickler``, with which a stage's own process pools pickle, sends what
 cloudpickle sends by value as the coordinator does, a copy of a ``TypeVar`` among it, sends as
 cloudpickle does each object of a type only cloudpickle pickles (a module, a mapping proxy, a code
-object, ...) but a module copy that has a version, which goes by value even where
-``sys.modules`` holds another module of its name, and a text file, which it refuses where it is
-open for update and else, where cloudpickle copies it, sends at the character its sender had read
-to, as a copy whose ``readline()`` splits its text as the file's own ``readline()`` does, alone or
-inside what it sends by value, and pickles everything else as it would alone, but a
-``functools.partial`` inside what it sends by value, which keeps its attributes
-(``executor.core._forking_reducer_override``). A function it sends with one version of its
-module's code loads, in a pool's child, into the one namespace that process keeps for that
-version, and a module it sends with that version loads as that namespace's module, with its own
-values over the stale ones its functions carry, whichever of them one message loads first. In a
-worker, while a job runs, the function loads into the globals of the job's own code of that
-version, found in the stage info the coordinator sent (``executor.core._code_reached``), and the
-module as the job's own copy of it, else into a namespace and as a module made for the job, and
-the job's end drops them.
+object, ...), and pickles everything else as it would alone
+(``executor.core._forking_reducer_override``). The exceptions: a module copy that has a version
+goes by value even where ``sys.modules`` holds another module of its name; a text file open for
+update, but a standard stream, is refused, and one that cloudpickle copies arrives, alone or inside
+what goes by value, at the character its sender had read to, as a copy whose ``readline()``
+splits its text as the file's own ``readline()`` does from its start and from that character; and
+a ``functools.partial`` inside what goes by value keeps its attributes. A function it sends with
+one version of its module's code loads, in a pool's child, into the one namespace that process
+keeps for that version, and a module it sends with that version loads as that namespace's module,
+with its own values over the stale ones its functions carry, whichever of them one message loads
+first. In a worker, while a job runs, the function loads into the globals of the job's own code
+of that version, found in the stage info the coordinator sent (``executor.core._code_reached``),
+and the module as the job's own copy of it, else into a namespace and as a module made for the
+job, and the job's end drops them.
 Those tests run in this process and start no other.
 """
 
@@ -1557,8 +1557,8 @@ def test_a_module_global_an_initializer_sets_is_the_one_its_tasks_read(
     one module in the loading process, the one that module's version has: a global the
     initializer sets on it before the task loads, as a pool's child runs its initializer before it
     loads its first task, is the one the task reads, though the task carries the module again with
-    the sender's value of that global, and even where the two functions have no version, as a
-    function of a module the coordinator holds no record of has none, and so load into two
+    the sender's value of that global, and even where the two functions have no version, as the
+    functions of a module the coordinator holds no record for have none, and so load into two
     namespaces."""
     pipe = _helper_held_copies(monkeypatch, _PIPE_MODULE, "wp_pipe")
     pipe["wp_shared"] = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
@@ -2328,12 +2328,11 @@ def test_the_search_of_a_jobs_code_enters_no_module_sys_modules_holds_by_its_nam
     hold: Callable[[pytest.MonkeyPatch, Callable[..., object]], object],
 ) -> None:
     """The search of a job's code enters neither a module ``sys.modules`` holds by its name nor the
-    globals of a function of one, though it follows the closure, defaults and attributes of each
-    function it meets, and it follows no attribute of a class cloudpickle sends by reference: a
-    copy of a function that the stage function reaches only through a module ``sys.modules`` holds
-    by its name, a lazy one whose load raises among them, which the search does not load, or a
-    class such a module holds, is not the job's own code, so a function of its version that a
-    pool's child sends back loads into a namespace made for the job."""
+    globals of a function of one, and follows no attribute of a class cloudpickle sends by
+    reference: a copy of a function that the stage function reaches only through a module
+    ``sys.modules`` holds by its name, a lazy one whose load raises among them, which the search
+    does not load, or a class such a module holds, is not the job's own code, so a function of its
+    version that a pool's child sends back loads into a namespace made for the job."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(monkeypatch, reached)

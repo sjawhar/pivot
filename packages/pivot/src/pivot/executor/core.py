@@ -915,10 +915,8 @@ def _code_reached(sent: object) -> _Reached:
 
 def _class_sent_by_value(cls: type, verdicts: dict[type, bool]) -> bool:
     """Whether cloudpickle sends ``cls`` by value (``_sent_by_value``), never for a class of
-    module ``builtins``, as ``_forking_reducer_override`` leaves those to ``ForkingPickler``,
-    though ``_sent_by_value`` accepts some (``NoneType``, which cloudpickle sends as
-    ``type(None)``); ``verdicts`` keeps each answer for the rest of one search
-    (``_code_reached``)."""
+    module ``builtins``, which ``_forking_reducer_override`` leaves to ``ForkingPickler`` too;
+    ``verdicts`` keeps each answer for the rest of one search (``_code_reached``)."""
     verdict = verdicts.get(cls)
     if verdict is None:
         verdict = verdicts[cls] = cls.__module__ != "builtins" and _sent_by_value(cls)
