@@ -386,7 +386,7 @@ def _commit_stages(
 
             # 6. Under the naming lock (shared), the naming step only: re-check and link each
             # output (an object a collection removed since is published again), record its
-            # materialized file hash (#516), then write the lock and the listings that name them.
+            # materialized file hash, then write the lock and the listings that name them.
             with naming.naming_unit(
                 config.get_cache_dir(), project=(project_root, config.get_state_dir())
             ):
@@ -572,23 +572,35 @@ def _output_failure(
     A ``FileNotFoundError`` means the output is missing if its first path names the output or a
     path under it, or if nothing remains at ``out_path``. Its second path, a link's destination,
     means the output is missing only when it lies under the output and the directory that would
-    hold it is gone; else the missing path is the link's source, such as a cache object.
-    Otherwise it names the error and its paths.
+    hold it is gone; else the missing path is the link's source, such as a cache object. When
+    nothing remains at ``out_path`` the message names no path; else it names the path under the
+    output that is gone (``_missing_under``). Otherwise it names the error and its paths.
     """
-    if isinstance(exc, FileNotFoundError) and (
-        _is_under(exc.filename, out_path)
-        or (
-            _is_under(exc.filename2, out_path)
-            and not os.path.lexists(os.path.dirname(os.fsdecode(exc.filename2)))
-        )
-        or not os.path.lexists(out_path)
-    ):
-        return f"output missing: {identity_key} — skipping"
+    if isinstance(exc, FileNotFoundError):
+        missing = _missing_under(exc, out_path)
+        output_stands = os.path.lexists(out_path)
+        if missing is not None and missing != out_path and output_stands:
+            return f"output missing: {identity_key} ({missing} is gone) — skipping"
+        if missing is not None or not output_stands:
+            return f"output missing: {identity_key} — skipping"
     if isinstance(exc, exceptions.OutputOwnershipError):
         return str(exc)
     if isinstance(exc, exceptions.UnreadableLinkError):
         return f"{exc} — skipping"
     return f"cannot commit output {identity_key}: {exceptions.describe_error(exc)} — skipping"
+
+
+def _missing_under(exc: FileNotFoundError, out_path: pathlib.Path) -> pathlib.Path | None:
+    """The path at or under ``out_path`` that ``exc`` finds gone: its first path, or the
+    directory of its second path (a link's destination) when that directory is gone; else
+    None."""
+    if _is_under(exc.filename, out_path):
+        return pathlib.Path(os.fsdecode(exc.filename))
+    if _is_under(exc.filename2, out_path):
+        directory = os.path.dirname(os.fsdecode(exc.filename2))
+        if not os.path.lexists(directory):
+            return pathlib.Path(directory)
+    return None
 
 
 def _is_under(name: object, out_path: pathlib.Path) -> bool:

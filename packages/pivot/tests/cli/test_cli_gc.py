@@ -21,9 +21,11 @@ from tests.cli import gc_project
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     import click.testing
+
+    from pivot.storage import listing
 
 
 @pytest.fixture
@@ -537,6 +539,61 @@ def test_gc_keeps_a_trees_members_while_the_tree_lives(
         result.output
     )
     assert gc_project.trees(workspace) == {tree["record"]["hash"]}, "the tree a lock names went"
+
+
+def _helper_lock_names_directory(space: gc_project.Workspace, tree: listing.HashedDirectory) -> str:
+    """Write a stage lock whose output is ``tree``'s directory, with its listing beside it, and
+    return the lock's path, as a refusal names the lock."""
+    gc_project.write_lock(
+        space, outs={None: tree["record"]}, hashed_dirs={tree["record"]["hash"]: tree}
+    )
+    return str(space["stages_dir"] / f"{gc_project.STAGE}.lock")
+
+
+def _helper_row_names_directory(space: gc_project.Workspace, tree: listing.HashedDirectory) -> str:
+    """Write a run-cache row whose output is ``tree``'s directory, and return the row's key, as
+    a refusal names the row."""
+    _helper_write_run_cache_row(space, tree["record"])
+    with state.StateDB(space["state_dir"], readonly=True) as db:
+        ((name, _),) = db.list_run_cache_rows()
+    return name
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file at mode 0o000")
+@pytest.mark.parametrize(
+    "name_directory",
+    [
+        pytest.param(_helper_lock_names_directory, id="lock"),
+        pytest.param(_helper_row_names_directory, id="run-cache-row"),
+    ],
+)
+def test_gc_refuses_a_record_whose_directory_listing_cannot_be_read(
+    workspace: gc_project.Workspace,
+    runner: click.testing.CliRunner,
+    name_directory: Callable[[gc_project.Workspace, listing.HashedDirectory], str],
+) -> None:
+    """A stage lock or a run-cache row names a directory whose listing object in the cache
+    cannot be read (mode 0o000), so the directory's members are unknown: the run refuses,
+    naming the record, the error and the listing object, and says to make that listing
+    readable, not to restore access to the project, which can be read. It removes nothing."""
+    tree = gc_project.publish_tree(workspace, "unreadable-listing")
+    gc_project.publish(workspace, "unnamed")
+    record = name_directory(workspace, tree)
+    unreadable = cache.get_cache_path(workspace["object_root"], tree["record"]["hash"])
+    unreadable.chmod(0o000)
+    before = (gc_project.keys(workspace), gc_project.trees(workspace))
+
+    result = gc_project.run(runner, "--yes", "--grace-hours", "0")
+
+    assert result.exit_code == 1, result.output
+    flat = " ".join(result.output.split())
+    assert record in flat, result.output
+    assert f"{os.strerror(errno.EACCES)}: {unreadable}" in flat, result.output
+    assert "give access back to the path named above (the file, or a directory above it)" in flat, (
+        result.output
+    )
+    assert " ".join(gc.REMEDY_ACCESS.split()) not in flat, "a readable project's remedy is named"
+    assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
 
 
 def test_gc_removes_a_tree_with_its_marker_and_leaves_its_lock_file(
@@ -1140,7 +1197,7 @@ def test_gc_keeps_a_republished_object_hardlinked_after_the_plan(
 
 
 # =============================================================================
-# BLK-2: a symlinked directory inside the project must be walked
+# A symlinked directory inside the project must be walked
 # =============================================================================
 
 
@@ -1173,13 +1230,12 @@ def test_gc_keeps_every_object_when_a_symlinked_directory_leaves_the_project(
     runner: click.testing.CliRunner,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
-    """The review's BLK-2 repro: `data -> /mnt/big`, with the project's only record of an object
-    beneath it. The collection does not follow a link out of the project, so it cannot read that
-    record, and it keeps every object and removes nothing, naming the link. A mutant that stops
-    detecting the outward link collects the object the hidden record names. The confirmed run
-    calls ``keep_everything`` again after it re-reads under the naming lock (``cli/gc.py``), so
-    only a dry run, which reports the plan ``build_plan`` returns, shows that ``build_plan``
-    itself keeps everything."""
+    """`data -> /mnt/big`, with the project's only record of an object beneath it. The collection
+    does not follow a link out of the project, so it cannot read that record, and it keeps every
+    object and removes nothing, naming the link. A mutant that stops detecting the outward link
+    collects the object the hidden record names. The confirmed run calls ``keep_everything``
+    again after it re-reads under the naming lock (``cli/gc.py``), so only a dry run, which
+    reports the plan ``build_plan`` returns, shows that ``build_plan`` itself keeps everything."""
     tracked = gc_project.publish(workspace, "behind an outward link")
     dead = gc_project.publish(workspace, "named by nothing")
     outside = tmp_path_factory.mktemp("outside-the-project")

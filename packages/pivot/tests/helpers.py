@@ -4,12 +4,11 @@ trees and a cache register on a read-only mount, git projects that the installed
 the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
 repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
 that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
-swapped once its lookup found it or removed before a call reads it, a copy that must not go through
-userspace, hard links to one cache object refused, failed or filled to the filesystem's limit,
-and a directory made writable for a block, a tree member or every member of a tree made a private
-copy, a tree marked for another
-listing, the commands that delete a project or a tree a commit refused, and venvs that CI-only
-tests install with uv."""
+swapped once its lookup found it, a path removed before a call reads it, a copy that must not go
+through userspace, hard links to one cache object refused, failed or filled to the filesystem's
+limit, a directory made writable for a block, a tree member or every member of a tree made a
+private copy, a tree marked for another listing, the commands that delete a project or a tree a
+commit refused, and venvs that CI-only tests install with uv."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -514,7 +513,7 @@ def remove_before(
     monkeypatch: pytest.MonkeyPatch, owner: object, name: str, path: pathlib.Path
 ) -> list[pathlib.Path]:
     """Wrap ``owner.name`` so its first call whose first argument is ``path`` records and
-    removes it, then makes the real call: an object removed after the caller found it.
+    removes it, then makes the real call: a path removed after the caller found it.
     Every other call, a later one with ``path`` included, is the real function's alone.
     Return the record."""
     real = getattr(owner, name)

@@ -575,7 +575,9 @@ def _helper_write_tree_output(root: pathlib.Path) -> pathlib.Path:
 def test_commit_reports_a_missing_member_of_a_directory_output(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A member removed before its copy into the cache makes the directory output missing."""
+    """A member removed before its copy into the cache fails the commit of its directory output,
+    whose directory stays on disk: the commit reports the output missing, naming the member that
+    is gone, and writes no lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         out = _helper_tree_output(root)
         member = out / "value.txt"
@@ -586,7 +588,9 @@ def test_commit_reports_a_missing_member_of_a_directory_output(
         assert result.exit_code == 1, result.output
         assert removed == [member], "the member was not removed at its copy"
         assert out.is_dir(), "the directory itself remains on disk"
-        assert "output missing: demo/tree" in " ".join(result.output.split()), result.output
+        output = " ".join(result.output.split())
+        assert "output missing: demo/tree" in output, result.output
+        assert f"output missing: demo/tree ({member} is gone) — skipping" in output, result.output
         assert _helper_lock_bytes(root, "tree") is None
 
 
@@ -758,8 +762,8 @@ def test_commit_reports_output_missing_when_a_members_directory_vanishes_at_its_
     """With ``hardlink`` first, `pivot commit` of demo/tree publishes sub/value.txt's cache
     object, then links the member to it through a staging name in sub, which is removed before
     that link: the link fails naming the object, which is there, and the staging name, whose
-    directory is gone. The output's directory is on disk, but the commit reports the output
-    missing, never the object, and writes no lock."""
+    directory is gone. The output's directory is on disk, so the commit reports the output
+    missing, naming sub as the directory that is gone, never the object, and writes no lock."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         out = _helper_tree_output(root, "hardlink, copy")
         sub = out / "sub"
@@ -781,7 +785,9 @@ def test_commit_reports_output_missing_when_a_members_directory_vanishes_at_its_
         assert not sub.exists(), "sub was not removed at its member's link"
         assert out.is_dir(), "the output's directory stays on disk"
         assert cache_object.exists(), "the object the link names is there"
-        assert "output missing: demo/tree" in " ".join(result.output.split()), result.output
+        output = " ".join(result.output.split())
+        assert "output missing: demo/tree" in output, result.output
+        assert f"output missing: demo/tree ({sub} is gone) — skipping" in output, result.output
         assert _helper_lock_bytes(root, "tree") is None
 
 

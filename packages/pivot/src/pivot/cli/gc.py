@@ -223,8 +223,8 @@ def gc_cmd(
         naming.register_project(cache_dir, project_root, state_dir, layout=snapshot.layout)
 
     if not cache_dir.is_dir():
-        # N4: a cache that has never stored anything has nothing to collect. Pivot does not
-        # create it just to lock it; it reports nothing to remove and exits 0.
+        # A cache that has never stored anything has nothing to collect. Pivot does not create
+        # it just to lock it; it reports nothing to remove and exits 0.
         empty = gc.result_document(
             cache_dir,
             gc.empty_plan(),
@@ -288,7 +288,7 @@ def gc_cmd(
                     if roots["outward_dirs"]:
                         if not keep_all:
                             _warn_unfollowed(roots)
-                        gc.keep_everything(plan)
+                        plan = gc.keep_everything(plan["scanned"])
                     else:
                         pruned = _apply_prune(state_dir, retention)
                         if pruned:

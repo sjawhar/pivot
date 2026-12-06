@@ -200,8 +200,10 @@ REMEDY_RECORD = (
     + "collect with the\npivot that wrote it."
 )
 REMEDY_LISTING = (
-    "That directory's files are unknown until its listing is back. Restore the listing from "
-    + "git, or\ncheck the directory out or track it again, then collect again."
+    "That directory's files are unknown until its listing is back. For a listing that cannot "
+    + "be\nread, give access back to the path named above (the file, or a directory above it). "
+    + "For a\nmissing or corrupt listing, restore it from git and remove a corrupt copy from the "
+    + "cache, which\nis read first. Then collect again."
 )
 REMEDY_TREE_LINK = (
     "That directory's files are unknown until its listing can be read. Remove the workspace "
@@ -868,16 +870,22 @@ class _Listings:
             exceptions.ListingMissingError: neither holds it; a committed file that cannot be
                 read is passed over. Its message starts with ``recorder``, the phrase that
                 names who records the directory.
-            OSError: the cache object cannot be looked up or read, or the committed file found
-                cannot be read.
+            exceptions.CorruptListingError: the cache object cannot be looked up or read, or
+                the committed file found cannot be read. Its message starts with ``recorder``
+                and names the path the error names.
         """
-        cached = cache.resolve_cache_object_path(self._object_root, key)
-        if cached is not None:
-            with contextlib.suppress(FileNotFoundError):
-                return cached.read_bytes(), cached
-        committed = self._by_digest().get(key)
-        if committed is not None:
-            return committed.read_bytes(), committed
+        try:
+            cached = cache.resolve_cache_object_path(self._object_root, key)
+            if cached is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    return cached.read_bytes(), cached
+            committed = self._by_digest().get(key)
+            if committed is not None:
+                return committed.read_bytes(), committed
+        except OSError as e:
+            raise exceptions.CorruptListingError(
+                f"{recorder}, whose listing cannot be read: {exceptions.describe_error(e)}"
+            ) from e
         raise exceptions.ListingMissingError(
             f"{recorder}, and no readable listing of it is in the cache "
             + f"({cache.get_cache_path(self._object_root, key)}) or committed in this project; "
@@ -890,8 +898,8 @@ class _Listings:
         Raises:
             exceptions.ListingMissingError: no listing of it is in the cache or in a committed
                 file that can be read (``_find``).
-            exceptions.CorruptListingError: the listing found does not hold what ``record`` says.
-            OSError: the listing cannot be looked up or read (``_find``).
+            exceptions.CorruptListingError: the listing cannot be looked up or read (``_find``),
+                or the listing found does not hold what ``record`` says.
         """
         data, where = self._find(record["hash"], f"{source} records the directory {record['hash']}")
         return listing.parse(listing.check(data, record, where), record, where)
@@ -908,16 +916,10 @@ class _Listings:
         Raises:
             exceptions.ListingMissingError: no listing of it is in the cache or in a committed
                 file that can be read (``_find``).
-            exceptions.CorruptListingError: the listing cannot be looked up or read (naming
-                the path the error names), does not hash to ``key``, or does not decode.
+            exceptions.CorruptListingError: the listing cannot be looked up or read (``_find``),
+                does not hash to ``key``, or does not decode.
         """
-        recorder = f"the workspace link {link} names the directory tree {key}"
-        try:
-            data, where = self._find(key, recorder)
-        except OSError as e:
-            raise exceptions.CorruptListingError(
-                f"{recorder}, whose listing cannot be read: {exceptions.describe_error(e)}"
-            ) from e
+        data, where = self._find(key, f"the workspace link {link} names the directory tree {key}")
         checked = listing.check_hash(
             data,
             key,
@@ -1523,9 +1525,9 @@ def collect_roots(
         ProjectUnreadableError: a project in scope cannot be read, so what it names is
             unknown and nothing may be removed: a record it cannot open, a stage lock, ``.pvt``
             or run-cache row it cannot fully interpret (each named), a directory record whose
-            listing is neither in the cache nor committed, or a tree a workspace link names whose
-            listing is neither there, cannot be read, or does not hash to the tree's key or
-            decode.
+            listing is neither in the cache nor committed or cannot be read (naming the record
+            and the path), or a tree a workspace link names whose listing is neither there,
+            cannot be read, or does not hash to the tree's key or decode.
     """
     cache_dir = snapshot.cache_dir
     object_root = snapshot.object_root
@@ -1804,18 +1806,15 @@ def empty_plan() -> Plan:
     )
 
 
-def keep_everything(plan: Plan) -> None:
-    """Keep every scanned object because an unfollowed symlink may hide records."""
-    kept = plan["kept"]
-    kept["objects"] = plan["scanned"]["objects"]
-    kept["bytes"] = plan["scanned"]["bytes"]
-    for reason in cast("Iterable[_KeepReason]", kept["by"]):
-        kept["by"][reason] = 0
-    kept["by"]["unfollowed"] = kept["objects"]
-    plan["doomed"].clear()
-    plan["doomed_bytes"] = 0
-    plan["linked"]["objects"] = 0
-    plan["linked"]["bytes"] = 0
+def keep_everything(scanned: ObjectCount) -> Plan:
+    """A plan that keeps each of the ``scanned`` objects and removes none, because an unfollowed
+    symlink may hide records."""
+    plan = empty_plan()
+    plan["scanned"] = scanned
+    plan["kept"]["objects"] = scanned["objects"]
+    plan["kept"]["bytes"] = scanned["bytes"]
+    plan["kept"]["by"]["unfollowed"] = scanned["objects"]
+    return plan
 
 
 def build_plan(
@@ -1900,8 +1899,7 @@ def build_plan(
                 os.close(prefix_fd)
     # An unfollowed symlink (``Roots.outward_dirs``) may hide records.
     if roots["outward_dirs"]:
-        keep_everything(plan)
-        return plan
+        return keep_everything(plan["scanned"])
     for candidate in candidates:
         _decide(
             plan,
@@ -2004,7 +2002,7 @@ def _tree_size(prefix_fd: int, name: str, inodes: _Inodes, *, count_links: bool)
     return total
 
 
-_KeepReason = Literal["unfollowed", "locks", "run_cache", "links", "grace", "hardlinked"]
+_KeepReason = Literal["locks", "run_cache", "links", "grace", "hardlinked"]
 
 
 def _keep(plan: Plan, reason: _KeepReason, size: int) -> None:
@@ -2150,8 +2148,8 @@ def execute_plan(plan: Plan, *, snapshot: StoreSnapshot, roots: Roots) -> Object
             key = path.parent.name + name
             if _record_reason(key, roots) is not None:
                 continue
-            # M5: unlink markers before the tree, so a partial removal never leaves a marker on
-            # a truncated tree that a later checkout would trust.
+            # Unlink markers before the tree, so a partial removal never leaves a marker on a
+            # truncated tree that a later checkout would trust.
             if doomed["is_dir"]:
                 for suffix in _TREE_MARKER_SUFFIXES:
                     with contextlib.suppress(OSError):
