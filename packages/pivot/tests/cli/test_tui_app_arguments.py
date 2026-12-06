@@ -40,17 +40,18 @@ _PARAMETERS = frozenset(
 _REPORT_S = 120.0  # bounds the wait for the stub app's run() to end
 _EXIT_S = 60.0  # bounds the wait for the command to end once the stub app returned
 
+# MARKERS is a str: Pivot fingerprints a stage's module-level values, and it refuses a Path
 _PIPELINE = """\
 import pathlib
 
 from pivot import Pipeline, stage
 
-MARKERS = pathlib.Path({markers!r})
+MARKERS = {markers!r}
 
 
 @stage
 def mark() -> str:
-    (MARKERS / "mark.ran").write_text("ran")
+    (pathlib.Path(MARKERS) / "mark.ran").write_text("ran")
     return "mark"
 
 

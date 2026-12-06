@@ -6,7 +6,8 @@ worker are real, and the stub app quits, crashes or raises as the test's ``Stub`
 command runs in a project of its own with one stage, `slow`, which records its worker's pid,
 writes `slow.started`, waits until the test or the stub writes ``tui_stub_runner.RELEASE`` (for
 at most ``_STAGE_BOUND_S``), ends with the outcome written there, and in its ``finally`` block,
-which a stop by SIGTERM also runs, takes ``_CLEANUP_S`` and then writes `slow.cleaned`.
+which a stop by SIGTERM also runs, takes ``_CLEANUP_S`` and then writes `slow.cleaned`. One test
+adds a stage `after`, which reads `slow`'s output and writes `after.ran`.
 
 The Ctrl+C ending a test compares with is measured in the same test: the same command without
 ``--tui``, stopped by SIGINT while `slow` runs. Its ending is what it prints after that SIGINT,
@@ -69,6 +70,8 @@ _OUTLAST_S = 7.0  # longer than the 5 s the command waited for the engine before
 _SETTLE_S = 2.0  # lets a command whose TUI exited reach its wait (under 5 s, for the old wait)
 _APART_S = 0.5  # between two SIGINTs, inside the stop's cleanup
 
+# The project's paths are str globals: Pivot fingerprints a stage's module-level values, and it
+# refuses a Path
 _PIPELINE = """\
 import os
 import pathlib
@@ -76,14 +79,19 @@ import time
 
 from pivot import Pipeline, stage
 
-MARKERS = pathlib.Path({markers!r})
-RELEASE = MARKERS / {release!r}
+MARKERS = {markers!r}
+RELEASE = {release!r}
+WITH_AFTER = {with_after!r}
+
+
+def _path(name):
+    return pathlib.Path(MARKERS) / name
 
 
 def _mark(name, text=""):
-    staged = MARKERS / (name + ".partial")
+    staged = _path(name + ".partial")
     staged.write_text(text)
-    os.replace(staged, MARKERS / name)
+    os.replace(staged, _path(name))
 
 
 @stage
@@ -92,10 +100,11 @@ def slow() -> str:
     _mark("slow.pid", f"{{os.getpid()}} {{start}}")
     try:
         _mark("slow.started")
+        release = _path(RELEASE)
         deadline = time.monotonic() + {bound_s}
-        while not RELEASE.exists() and time.monotonic() < deadline:
+        while not release.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
-        outcome = RELEASE.read_text() if RELEASE.exists() else "no release"
+        outcome = release.read_text() if release.exists() else "no release"
         _mark("slow.ended", outcome)
         if outcome != "ok":
             raise RuntimeError(f"slow ended with {{outcome}}")
@@ -106,8 +115,16 @@ def slow() -> str:
         _mark("slow.cleaned")
 
 
+@stage
+def after(value: str) -> str:
+    _mark("after.ran", value)
+    return value
+
+
 with Pipeline("t") as pipeline:
-    slow()
+    done = slow()
+    if WITH_AFTER:
+        after(done)
 """
 
 
@@ -261,7 +278,10 @@ class _Command:
         try:
             self.proc.wait(timeout=_EXIT_S)
         except subprocess.TimeoutExpired:
-            pytest.fail(f"the command did not exit within {_EXIT_S:g} s:\n{self.output()}")
+            pytest.fail(
+                f"the command did not exit within {_EXIT_S:g} s ({self.trace()}, live workers "
+                + f"{self.live_workers()}):\n{self.output()}"
+            )
         trace = self.trace()
         live_workers = self.live_workers()
         report = self.base / "report.json"
@@ -286,10 +306,11 @@ class _Command:
 
 @contextlib.contextmanager
 def _helper_command(
-    base: pathlib.Path, command: list[str], stub: tui_stub_runner.Stub
+    base: pathlib.Path, command: list[str], stub: tui_stub_runner.Stub, *, with_after: bool = False
 ) -> Iterator[_Command]:
     """Start ``command`` through the stub runner, with ``stub``, in a new project under ``base``,
-    and kill whatever of it is left on exit."""
+    and kill whatever of it is left on exit. With ``with_after``, the project also has the stage
+    `after`, which reads `slow`'s output and writes `after.ran`."""
     base.mkdir()
     root, home = helpers.git_project(base)
     markers = base / "markers"
@@ -298,6 +319,7 @@ def _helper_command(
         _PIPELINE.format(
             markers=str(markers),
             release=tui_stub_runner.RELEASE,
+            with_after=with_after,
             bound_s=_STAGE_BOUND_S,
             cleanup_s=_CLEANUP_S,
         )
@@ -580,21 +602,26 @@ def test_tui_that_ends_on_its_own_waits_for_the_run(tmp_path: pathlib.Path) -> N
 def test_tui_crash_during_a_run_waits_for_the_run_and_exits_with_its_code(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A TUI that crashes while `slow` runs: the stub app waits on `slow.started` and returns with
-    the return code Textual gives an app that died on an unhandled exception. The command is
-    still waiting ``_OUTLAST_S`` later; `slow` then ends with "ok", and the command exits with
-    the TUI's return code."""
+    """A TUI that crashes while `slow` runs, in a `pivot repro --tui` of `slow` and of `after`,
+    which reads `slow`'s output: the stub app waits on `slow.started` and returns with the return
+    code Textual gives an app that died on an unhandled exception. The command is still running
+    ``_OUTLAST_S`` later; `slow` then ends with "ok", `after` runs, and the command exits with
+    the TUI's return code. `after` tells a command that waited for its run from one that gave
+    up on it and only lingers while Python's exit waits for the running stage, since that exit
+    lets no new stage start."""
     stub = tui_stub_runner.Stub(wait_for="slow.started", return_code=_CRASH_RETURN_CODE)
 
-    with _helper_command(tmp_path / "tui", [*_RUN, _TUI], stub) as tui:
+    with _helper_command(tmp_path / "tui", [*_REPRO, _TUI], stub, with_after=True) as tui:
         tui.wait_for_tui_exit()
         time.sleep(_OUTLAST_S)
         waited = tui.alive()
         tui.release("ok")
         done = tui.finish()
+        after_ran = (tui.markers / "after.ran").exists()
 
     assert waited, f"the command exited while `slow` ran:\n{done.text()}"
     assert done.trace == _Trace(started=True, ended="ok", cleaned=True), done.text()
+    assert after_ran, f"the command exited before its run's last stage ran:\n{done.text()}"
     assert done.returncode == _CRASH_RETURN_CODE, done.text()
 
 

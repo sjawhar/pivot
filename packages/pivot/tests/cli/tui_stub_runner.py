@@ -9,12 +9,14 @@ directory of the project's markers, and the path of the report. The runner then 
 ``pivot.cli.main()`` with the pivot arguments, as an application that embeds pivot's command
 line does, and exits as that call exits.
 
-The stub app connects a real ``RpcPivotClient`` to the command's socket, as the TUI does when it
-starts. When its ``run()`` is called it:
+When its ``run()`` is called the stub app:
 
-1. waits until the marker ``Stub.wait_for`` exists, when one is named;
-2. sends ``Stub.request``: ``cancel``, or ``cancel`` on a connection it has closed first, which
-   fails, so no cancel reaches the engine, or nothing; then closes its connection;
+1. waits until the marker ``Stub.wait_for`` exists, when one is named; when the engine thread
+   posts ``TuiShutdown`` first, it raises ``RuntimeError`` naming the engine's error;
+2. sends ``Stub.request`` over a real ``RpcPivotClient`` connected to the command's socket, as
+   the TUI's client is: ``cancel``, or ``cancel`` on a connection it has closed first, which
+   fails, so no cancel reaches the engine; with ``none`` it sends nothing and connects no
+   client, so a run that ends at once cannot race its connection;
 3. writes ``Stub.release`` into the marker ``RELEASE``, when given, which lets the project's
    stage end with that outcome;
 4. waits until the engine thread posts ``TuiShutdown``, when ``Stub.wait_for_shutdown``;
@@ -150,12 +152,6 @@ def _wait_for(path: pathlib.Path) -> None:
         time.sleep(_POLL_S)
 
 
-async def _wait_for_async(path: pathlib.Path) -> None:
-    with anyio.fail_after(_WAIT_S):
-        while not path.exists():
-            await anyio.sleep(_POLL_S)
-
-
 class _StubApp:
     """Stands for ``pivot_tui.run.PivotApp`` in run and watch mode, as the module docstring
     says. It shows nothing and reads no terminal."""
@@ -213,7 +209,11 @@ class _StubApp:
 
     def run(self) -> None:
         stub = self._stub
-        request = anyio.run(self._session)
+        if stub.wait_for is not None:
+            self._wait_for_marker(stub.wait_for)
+        request = None if stub.request == "none" else anyio.run(self._send)
+        if stub.release is not None:
+            release(self._markers, stub.release)
         shutdown_error = None
         if stub.wait_for_shutdown:
             if not self._shutdown.wait(_WAIT_S):
@@ -241,30 +241,31 @@ class _StubApp:
         if stub.raises == "RuntimeError":
             raise RuntimeError(stub.raise_message)
 
-    async def _session(self) -> RequestOutcome | None:
+    def _wait_for_marker(self, name: str) -> None:
+        """Wait until the marker ``name`` exists; raise once the engine has ended without it."""
+        path = self._markers / name
+        deadline = time.monotonic() + _WAIT_S
+        while not path.exists():
+            if self._shutdown.is_set():
+                raise RuntimeError(
+                    f"the engine ended before {name} appeared, with error {self._shutdown_error}"
+                )
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{path} did not appear within {_WAIT_S:g} s")
+            time.sleep(_POLL_S)
+
+    async def _send(self) -> RequestOutcome:
         client = pivot_tui.rpc_client_impl.RpcPivotClient()
         await client.connect(self._socket_path)
         try:
-            if self._stub.wait_for is not None:
-                await _wait_for_async(self._markers / self._stub.wait_for)
-            request = await self._send(client)
+            if self._stub.request == "cancel-on-a-closed-connection":
+                await client.disconnect()
+            try:
+                accepted = await client.cancel()
+            except Exception as error:  # noqa: BLE001 - the report names whatever the call raised
+                return RequestOutcome(outcome="failed", detail=f"{type(error).__name__}: {error}")
         finally:
             await client.disconnect()
-        if self._stub.release is not None:
-            release(self._markers, self._stub.release)
-        return request
-
-    async def _send(
-        self, client: pivot_tui.rpc_client_impl.RpcPivotClient
-    ) -> RequestOutcome | None:
-        if self._stub.request == "none":
-            return None
-        if self._stub.request == "cancel-on-a-closed-connection":
-            await client.disconnect()
-        try:
-            accepted = await client.cancel()
-        except Exception as error:  # noqa: BLE001 - the report names whatever the call raised
-            return RequestOutcome(outcome="failed", detail=f"{type(error).__name__}: {error}")
         return RequestOutcome(outcome="accepted" if accepted else "refused", detail=str(accepted))
 
 
