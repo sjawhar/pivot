@@ -51,8 +51,9 @@ All commands support:
   URL without credentials prints byte for byte, unless an `@` follows its host before the next
   ASCII space or `/` (as in `https://example.com,bob@example.com`, `https://host?x=a@b`, or a
   host that ends one line before a word holding `@`), which hides the text up to the last such
-  `@`; a password that holds a raw `?` or `#` is hidden whole. An scp-like `git@host:path` is not
-  a URL and prints as typed.
+  `@`; a password that holds a raw `?` or `#` is hidden whole, and one that holds a raw `/` or
+  space is not, as no URL grammar can tell it from a path or the URL's end. An scp-like
+  `git@host:path` is not a URL and prints as typed.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
   character as visible text (`\x1b`), tab and newline included, so one value stays on one line

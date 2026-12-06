@@ -410,6 +410,8 @@ def test_a_refused_value_is_named_by_its_key_value_and_rule(
         pytest.param(("status",), id="status"),
         pytest.param(("doctor",), id="doctor"),
         pytest.param(("push",), id="push"),
+        pytest.param(("config", "list"), id="config-list"),
+        pytest.param(("remote", "list"), id="remote-list"),
     ],
 )
 @pytest.mark.parametrize(
@@ -418,14 +420,26 @@ def test_a_refused_value_is_named_by_its_key_value_and_rule(
         pytest.param(_CREDENTIALED_REMOTE, _CREDENTIALED_CLAUSE, id="url"),
         pytest.param(_CREDENTIALED_GS_REMOTE, _CREDENTIALED_GS_CLAUSE, id="gs-bucket-part"),
         pytest.param(_CREDENTIALED_S3_REMOTE, _CREDENTIALED_S3_CLAUSE, id="s3-bucket-part"),
+        # Passwords holding a raw "?" or "#", hidden whole since a URL's authority ends at the
+        # first "/" or space; "not-a-secret" is a placeholder to the push's public leak check
+        pytest.param(
+            b"remotes:\n  origin: 's3://user:not-a-secret?x@bucket/x'\n",
+            _CREDENTIALED_S3_CLAUSE,
+            id="password-question-mark",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: 's3://user:not-a-secret#x@bucket/x'\n",
+            _CREDENTIALED_S3_CLAUSE,
+            id="password-hash",
+        ),
     ],
 )
 def test_a_refused_remote_url_is_named_without_its_credentials(
     tmp_path: pathlib.Path, args: tuple[str, ...], project_config: bytes, clause: str
 ) -> None:
     """A refused remote URL is named with its credentials hidden; a gs:// or s3:// URL whose
-    bucket part holds user-info is refused for it, the user-info shown as `***@`; and the hidden
-    password appears in no output."""
+    bucket part holds user-info is refused for it, the user-info shown as `***@`, a password
+    holding a raw `?` or `#` included; and no part of the password appears in any output."""
     root, home = _helper_project(tmp_path, project_config)
 
     proc = helpers.run_pivot(root, home, *args)
@@ -454,35 +468,6 @@ def test_config_set_refuses_a_remote_url_whose_bucket_part_holds_user_info(
     _helper_fails_with(proc, "Error: 'remotes.origin': " + _bucket_user_info_refusal(shown, bucket))
     assert "secret" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
     assert _helper_project_file(root).read_bytes() == config_bytes
-
-
-@pytest.mark.parametrize(
-    "mark", [pytest.param("?", id="question-mark"), pytest.param("#", id="hash")]
-)
-@pytest.mark.parametrize(
-    "args",
-    [
-        pytest.param(("status",), id="status"),
-        pytest.param(("doctor",), id="doctor"),
-        pytest.param(("config", "list"), id="config-list"),
-        pytest.param(("remote", "list"), id="remote-list"),
-    ],
-)
-def test_a_password_holding_a_raw_query_or_fragment_mark_is_hidden_whole(
-    tmp_path: pathlib.Path, args: tuple[str, ...], mark: str
-) -> None:
-    """A URL's authority ends at the first `/` or space, so a password holding a raw `?` or `#`
-    is hidden whole: the URL is refused for its user-info, and no part of the password prints."""
-    root, home = _helper_project(
-        tmp_path, f"remotes:\n  origin: 's3://user:se{mark}cret@bucket/x'\n".encode()
-    )
-
-    proc = helpers.run_pivot(root, home, *args)
-
-    _helper_fails_with(
-        proc, "Error: " + _CREDENTIALED_S3_CLAUSE.format(file=_helper_project_file(root))
-    )
-    assert "cret" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
 
 
 def test_the_merged_config_read_raises_the_error_without_credentials(
