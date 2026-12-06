@@ -244,23 +244,22 @@ def _find_invalid_remote(
 
 def _format_config_validation_error(
     error: pydantic.ValidationError,
-    project_file: tuple[pathlib.Path, dict[str, Any]],
-    global_file: tuple[pathlib.Path, dict[str, Any]],
+    project_path: pathlib.Path,
+    project_data: dict[str, Any],
+    global_path: pathlib.Path,
 ) -> str:
     """The words of a merged config the model refuses: one clause per error, in the model's
     order, joined by ``". "``.
 
     Each clause is ``Invalid config <key> in <file>: <value!r>; expected <rule>``. The key is the
     error's location up to its first part that is not a string, so a list item is named by its
-    list's key. Each file is a ``(path, data)`` pair, the data as its read returned it: the
-    project file is named when its data holds the key, else the global file. The remotes
-    validator's refusal of a whole mapping is narrowed to the first remote the model refuses on
-    its own, ``remotes.<name>`` with its URL, and the validator's message follows the value with
-    no ``expected``. Control characters in a key or a rule are escaped, so the words stay on one
-    line, and the credentials of every URL in them are hidden, for a library caller too.
+    list's key. The project file is named when ``project_data`` (the project file's data as its
+    read returned it) holds the key, else the global file. The remotes validator's refusal of a
+    whole mapping is narrowed to the first remote the model refuses on its own, ``remotes.<name>``
+    with its URL, and the validator's message follows the value with no ``expected``. Control
+    characters in a key or a rule are escaped, so the words stay on one line, and the credentials
+    of every URL in them are hidden, for a library caller too.
     """
-    project_path, project_data = project_file
-    global_path, _ = global_file
     clauses = list[str]()
     for detail in error.errors():
         key_parts = list[str]()
@@ -270,16 +269,15 @@ def _format_config_validation_error(
             key_parts.append(part)
         value = detail["input"]
         if detail["loc"] == ("remotes",) and isinstance(value, dict) and value:
-            name, value, message = _find_invalid_remote(cast("dict[object, object]", value))
+            name, value, rule = _find_invalid_remote(cast("dict[object, object]", value))
             key_parts = ["remotes", str(name)]
-            rule = display.escape_control(message)
         else:
             message = detail["msg"].removeprefix("Value error, ")
-            rule = f"expected {display.escape_control(message)}"
+            rule = f"expected {message}"
         in_project = config_files.get_nested(project_data, key_parts) is not config_files.NOT_FOUND
         path = project_path if in_project else global_path
         key = display.escape_control(".".join(key_parts))
-        clauses.append(f"Invalid config {key} in {path}: {value!r}; {rule}")
+        clauses.append(f"Invalid config {key} in {path}: {value!r}; {display.escape_control(rule)}")
     return display.redact_url_credentials(". ".join(clauses))
 
 
@@ -297,9 +295,7 @@ def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
         return models.PivotConfig.model_validate(merged)
     except pydantic.ValidationError as e:
         raise exceptions.ConfigValidationError(
-            _format_config_validation_error(
-                e, (project_path, project_data), (global_path, global_data)
-            )
+            _format_config_validation_error(e, project_path, project_data, global_path)
         ) from e
 
 

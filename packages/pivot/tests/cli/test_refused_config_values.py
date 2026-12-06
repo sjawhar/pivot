@@ -4,7 +4,7 @@ text or `Unexpected <exception>`. A refused value's line names its key, the file
 (the project file when that file sets the key, else the global file), the value and the model's
 rule, one clause per refused value, never a remote URL's credentials. `config get`, `config set`
 and `config unset`, which work on one value of one file, keep working on a refused value, and
-each test names the row of the BET-2421 table, or the part of its rule, it checks."""
+each test names the case it checks."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import pytest
 import yaml
 
 from pivot import config, exceptions, project
-from pivot.config import io as config_io
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -215,7 +214,6 @@ def test_row_5_the_merged_config_read_raises_the_error_without_credentials(
     root, home = _helper_project(tmp_path, _CREDENTIALED_REMOTE)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(project, "_project_root_cache", root)
-    config_io.clear_config_cache()
 
     with pytest.raises(exceptions.ConfigValidationError) as raised:
         config.get_merged_config()
@@ -264,7 +262,7 @@ def test_row_7_a_value_the_model_takes_leaves_each_command_as_it_was(
     tmp_path: pathlib.Path,
 ) -> None:
     """Row 7 (control): with a value the model takes, `config list` shows it, `status` and
-    `remote list` run, `push` refuses for want of a remote, and `doctor` passes, as at d610dc4."""
+    `remote list` run, `push` refuses for want of a remote, and `doctor` passes."""
     root, home = _helper_project(tmp_path, b"core:\n  max_workers: 2\n")
 
     listing = helpers.ok(helpers.run_pivot(root, home, "config", "list"))
@@ -284,8 +282,7 @@ def test_row_7_a_value_the_model_takes_leaves_each_command_as_it_was(
 
 
 def test_row_7_repro_runs_with_a_value_the_model_takes(tmp_path: pathlib.Path) -> None:
-    """Row 7 (control): `repro` runs the stage and exits 0, as at d610dc4. It starts and stops
-    worker processes, so an issue pod deselects it (`-k 'not repro'`) and CI runs it."""
+    """Row 7 (control): `repro` runs the stage and exits 0. It starts and stops worker processes."""
     root, home = _helper_project(tmp_path, b"core:\n  max_workers: 2\n")
 
     helpers.ok(helpers.run_pivot(root, home, "repro"))
@@ -319,7 +316,7 @@ def test_row_10_config_get_set_and_unset_still_edit_a_refused_value(
     tmp_path: pathlib.Path,
 ) -> None:
     """Row 10 (control): the commands that read or write one value of one file show, replace and
-    remove a value the model refuses, as at d610dc4."""
+    remove a value the model refuses."""
     root, home = _helper_project(tmp_path, _REFUSED_WORKERS)
     project_file = _helper_project_file(root)
 
