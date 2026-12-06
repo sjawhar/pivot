@@ -52,6 +52,7 @@ from typing import (
     override,
 )
 
+import loky.backend.process
 import loky.process_executor
 import psutil
 import pydantic
@@ -2190,8 +2191,9 @@ def _wait_for_stage_pools() -> None:
 
     Called before output handling while the stage counts as running, so stop handlers interrupt
     the wait. Repeat after any work, since callbacks can create more. Only CPython and supported
-    loky records are inspected; the child sweep reads only joblib's LokyProcess class. The four
-    limits are documented in docs/architecture/execution.md.
+    loky records are inspected; the child sweep leaves every LokyProcess alone, and of joblib's
+    vendored loky reads only that class. The four limits are documented in
+    docs/architecture/execution.md.
     """
     joined_pools = dict[int, Any]()
     swept_children: dict[int, BaseProcess] = {}
@@ -2479,17 +2481,23 @@ def _sweep_children(swept_children: dict[int, BaseProcess]) -> bool:
 
     Read the children before their owners (``_owned_children``), so a worker that an executor
     or a pool starts in between is found owned. Skip each child swept before in this wait: a
-    child another reaper collected stays in ``active_children()``. Skip joblib's vendored
-    LokyProcess by class; read no executor records from that copy.
+    child another reaper collected stays in ``active_children()``. Skip every ``LokyProcess`` by
+    class, loky's and, where it is already loaded, that of joblib's vendored copy: both copies
+    register the ``loky`` start method, and joblib's workers carry the class of whichever
+    registration stands. Read nothing else of that copy, and never import joblib.
     """
     joblib_process = getattr(
         sys.modules.get("joblib.externals.loky.backend.process"), "LokyProcess", None
     )
+    loky_processes: tuple[type, ...] = (
+        (loky.backend.process.LokyProcess, joblib_process)
+        if isinstance(joblib_process, type)
+        else (loky.backend.process.LokyProcess,)
+    )
     candidates = [
         child
         for child in multiprocessing.active_children()
-        if id(child) not in swept_children
-        and not (isinstance(joblib_process, type) and isinstance(child, joblib_process))
+        if id(child) not in swept_children and not isinstance(child, loky_processes)
     ]
     if not candidates:
         return False

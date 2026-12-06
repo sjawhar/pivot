@@ -188,17 +188,23 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     holding the sentinel pipe open does not hold the wait unless another reaper collected the
     child (then only the sentinel ends the wait, and a grandchild holding it open holds the
     wait). Keep each swept child for this job-end wait so an already-reaped child still in
-    `active_children()` is not joined again. A direct `LokyProcess` of loky is unowned
-    unless an executor's manager thread holds it in `processes`. Repeat after a pass that waited
+    `active_children()` is not joined again. Leave every `LokyProcess` alone, loky's or that of
+    joblib's copy: both copies register the `loky` start method, and joblib's workers carry the
+    class of whichever registration stands (in a worker, `loky.backend.process.LokyProcess`).
+    An open executor's workers stay its own through its manager thread's `processes`, so an open
+    `loky` executor on the `spawn` context keeps its `SpawnProcess` workers; a shut-down `loky`
+    executor's manager thread joins its workers. Repeat after a pass that waited
     or changed live executors or their submission counts, including work a callback submits to
     another or new executor. `test_job_end_wait_private_records_match_cpython_and_loky` checks the
     CPython 3.13 and supported loky records before their version bounds change.
     Four limits remain: a thread that outlives its stage, including what it loads from pipes,
     queues, manager proxies or subprocess output; module state in children of pools kept open
     across jobs; messages children left in queues, pipes or connections that outlive the job;
-    and joblib's vendored `loky`, both pending tasks and processes. Never inspect that copy's
-    executor records or import joblib here. Read only the already-loaded
-    `joblib.externals.loky.backend.process.LokyProcess` class to leave its processes alone.
+    and loky processes outside a `loky` executor the stage shut down: a task pending in an
+    executor of joblib's vendored `loky`, and a `LokyProcess` the stage started itself outside
+    any executor or pool, which the sweep leaves alone. Never import joblib here, and read
+    nothing of its copy but the already-loaded `joblib.externals.loky.backend.process.LokyProcess`
+    class.
 
   Everything else pickles as the standard library pickles it, byte for byte. loky's own traffic
   does not use `ForkingPickler`: its queues and its process start use loky's pickler. Tests:

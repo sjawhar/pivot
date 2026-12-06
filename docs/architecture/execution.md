@@ -201,7 +201,12 @@ immediately. The wait never exits the worker on its own.
   It rechecks ownership and leaves a child that has become owned alone. Each unowned child
   is joined only once per job-end wait, even if another reaper collected it and
   `multiprocessing` still lists it as active.
-  A `LokyProcess` of loky started directly by a stage is not an executor worker and is joined.
+  The sweep leaves every `LokyProcess` alone, of `loky` or of joblib's copy: both copies register
+  the `loky` start method, and joblib's workers carry the class of whichever registration stands
+  (in a worker, `loky.backend.process.LokyProcess`). It also leaves alone the workers that an
+  open executor's manager thread holds in `processes`, so an open `loky` executor on the `spawn`
+  context keeps its `SpawnProcess` workers. A shut-down `loky` executor's workers are joined
+  through its manager thread.
 
 Within the four limits below, and unless the stage was stopped, results load before the job
 ends, not during the next stage. The worker repeats the checks after a pass that waited for
@@ -222,12 +227,13 @@ This wait has four limits:
    job reads it, its values fill names that job's namespace does not yet hold. Fingerprinting
    refuses a project's module-level channel unless `PIVOT_UNSAFE_FINGERPRINTING=1`; a library
    can still keep such a channel.
-4. Joblib's own vendored copy of loky (`joblib.externals.loky`): tasks still pending in its
-   executors, and its processes, whether executor workers or processes started directly.
-   Pivot does not inspect that copy's executor records, since joblib is not a Pivot dependency
-   and bounds no version of the copy it vendors. The child sweep reads only its `LokyProcess`
-   class and leaves those processes alone. This includes joblib's `loky` backend under
-   `PIVOT_NESTED_PARALLELISM=processes`.
+4. Loky processes outside a `loky` executor that the stage shut down. That is a task still
+   pending in an executor of joblib's own copy of loky (`joblib.externals.loky`, joblib's `loky`
+   backend under `PIVOT_NESTED_PARALLELISM=processes`), whose records Pivot does not read, since
+   joblib is not a Pivot dependency and bounds no version of the copy it vendors; and a
+   `LokyProcess` that the stage started itself, outside any executor or pool, through
+   `multiprocessing.get_context("loky")` or loky's backend, which the sweep leaves alone with
+   every other `LokyProcess`.
 
 ### Pool Size
 

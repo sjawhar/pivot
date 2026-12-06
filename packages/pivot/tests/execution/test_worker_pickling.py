@@ -3217,6 +3217,9 @@ _BOUND_S = 60.0
 # owner takes to add a worker it started to its records.
 _SETTLE_S = 0.2
 _SPAWN = multiprocessing.get_context("spawn")
+# The ``LokyProcess`` class of each copy of loky: both register the ``loky`` start method, and the
+# workers of an executor on it carry the class of the copy that registered it last.
+_LOKY_PROCESSES = (loky_process.LokyProcess, joblib_loky.backend.process.LokyProcess)
 
 
 class _HelperSubPool(multiprocessing.pool.Pool):
@@ -3837,19 +3840,20 @@ def test_job_end_wait_joins_each_child_that_no_open_executor_or_manager_owns(
     """The child sweep terminates and joins a daemon child that nothing owns and joins a non-daemon
     one. It leaves alone a worker of an open executor, read from its manager thread's
     ``processes``, the server process of a live manager, the first argument of its finalizer, and
-    a ``LokyProcess`` of joblib's own copy of loky, told by its class (one never started here,
-    which raises if it is terminated or joined)."""
+    every ``LokyProcess``, told by its class, whether loky's or that of joblib's own copy of loky
+    (each never started here, so it raises if it is terminated or joined)."""
     daemon_child = _HelperChild(daemon=True)
     plain_child = _HelperChild(daemon=False)
     executor_worker = _HelperChild(daemon=False)
     manager_server = _HelperChild(daemon=False)
+    loky_child = loky_process.LokyProcess(target=int)
     joblib_worker = joblib_loky.backend.process.LokyProcess(target=int)
     executor_manager = _HelperOpenManagerThread({}, {1: executor_worker})
     _helper_job_end_records(
         monkeypatch,
         {executor_manager: _HelperWakeup()},
         _HelperChildren(
-            [daemon_child, plain_child, executor_worker, manager_server, joblib_worker]
+            [daemon_child, plain_child, executor_worker, manager_server, loky_child, joblib_worker]
         ),
     )
     manager = multiprocessing.managers.BaseManager()
@@ -4413,11 +4417,13 @@ def test_job_end_wait_process_finishes_the_task_of_an_executor_shut_down_without
 ) -> None:
     """Row 33, completion: a ``concurrent.futures`` executor that the stage shut down with
     ``wait=False`` while a task was pending has its manager thread joined, so the task is done
-    and its result loaded before the job ends."""
+    and its result loaded, and the executor's worker has exited, before the job ends."""
     done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
     pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
     try:
         future = pool.submit(_helper_write_after, str(done), _TASK_S)
+        (executor_worker,) = _helper_children_since(before)
         pool.shutdown(wait=False)
         assert not future.done(), "the task should still be pending when the job ends"
 
@@ -4426,6 +4432,7 @@ def test_job_end_wait_process_finishes_the_task_of_an_executor_shut_down_without
         assert future.done(), "the job should end only once the task is done"
         assert future.result(timeout=0) == "done", "the task's result should have loaded"
         assert done.exists(), "the task should have run to its end"
+        assert not executor_worker.is_alive(), "the executor's worker should have exited"
     finally:
         _helper_bounded_wait(functools.partial(pool.shutdown, wait=True, cancel_futures=True))
 
@@ -4436,15 +4443,17 @@ def test_job_end_wait_process_finishes_the_tasks_of_an_open_executor_past_a_canc
 ) -> None:
     """Row 33, completion: an open ``concurrent.futures`` executor finishes its pending tasks before
     the job ends, past one that ``cancel()`` left in ``CANCELLED``, which counts as finished and
-    does not run, and stays open."""
+    does not run, and stays open with its worker alive: the next task runs on that worker."""
     first, second, third, cancelled_path = (
         tmp_path / name for name in ("first", "second", "third", "cancelled")
     )
+    before = set(multiprocessing.active_children())
     pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
     try:
         pending = [
             pool.submit(_helper_write_after, str(path), _TASK_S) for path in (first, second, third)
         ]
+        (executor_worker,) = _helper_children_since(before)
         cancelled = pool.submit(_helper_write_after, str(cancelled_path), _TASK_S)
         assert cancelled.cancel(), "a task beyond the full call queue should still be cancellable"
         assert not pending[0].done(), "the executor must have pending work at job end"
@@ -4458,7 +4467,10 @@ def test_job_end_wait_process_finishes_the_tasks_of_an_open_executor_past_a_canc
         assert second.exists(), "the second task should have run to its end"
         assert third.exists(), "the third task should have run to its end"
         assert not cancelled_path.exists(), "the cancelled task should not run"
-        assert pool.submit(int).result(timeout=_BOUND_S) == 0, "the executor should stay open"
+        assert executor_worker.is_alive(), "the executor's worker should stay alive"
+        assert pool.submit(os.getpid).result(timeout=_BOUND_S) == executor_worker.pid, (
+            "the executor should stay open and run the next task on the same worker"
+        )
     finally:
         _helper_bounded_wait(functools.partial(pool.shutdown, wait=True, cancel_futures=True))
 
@@ -4468,10 +4480,13 @@ def test_job_end_wait_process_finishes_the_task_of_an_executor_no_object_holds(
     tmp_path: pathlib.Path,
 ) -> None:
     """Row 33, completion: a ``concurrent.futures`` executor that no object holds any more, with a
-    task pending, has its manager thread joined, so the task is done before the job ends."""
+    task pending, has its manager thread joined, so the task is done, and the executor's worker
+    has exited, before the job ends."""
     done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
     pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=_SPAWN)
     future = pool.submit(_helper_write_after, str(done), _TASK_S)
+    (executor_worker,) = _helper_children_since(before)
     manager = cast("threading.Thread", cast("object", pool._executor_manager_thread))
     del pool
     try:
@@ -4483,6 +4498,7 @@ def test_job_end_wait_process_finishes_the_task_of_an_executor_no_object_holds(
         assert future.done(), "the job should end only once the task is done"
         assert future.result(timeout=0) == "done", "the task's result should have loaded"
         assert done.exists(), "the task should have run to its end"
+        assert not executor_worker.is_alive(), "the executor's worker should have exited"
     finally:
         manager.join(_BOUND_S)
 
@@ -4492,12 +4508,14 @@ def test_job_end_wait_process_finishes_the_task_of_a_loky_executor_shut_down_wit
     tmp_path: pathlib.Path,
 ) -> None:
     """Row 33, completion: the wait reads loky's records too. A ``loky`` executor shut down with
-    ``wait=False`` while a task was pending has its manager thread joined, so the task is done
-    before the job ends."""
+    ``wait=False`` while a task was pending has its manager thread joined, which joins the
+    executor's worker, so the task is done and the worker has exited before the job ends."""
     done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
     executor = loky.ProcessPoolExecutor(max_workers=1)
     try:
         future = executor.submit(_helper_write_after, str(done), _TASK_S)
+        (executor_worker,) = _helper_children_since(before)
         executor.shutdown(wait=False)
         assert not future.done(), "the task should still be pending when the job ends"
 
@@ -4506,6 +4524,9 @@ def test_job_end_wait_process_finishes_the_task_of_a_loky_executor_shut_down_wit
         assert future.done(), "the job should end only once the task is done"
         assert future.result(timeout=0) == "done", "the task's result should have loaded"
         assert done.exists(), "the task should have run to its end"
+        assert not executor_worker.is_alive(), (
+            "the executor's worker should have exited: its manager thread joins it"
+        )
     finally:
         _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
 
@@ -4515,18 +4536,23 @@ def test_job_end_wait_process_finishes_the_task_of_an_open_loky_executor(
     tmp_path: pathlib.Path,
 ) -> None:
     """Row 33, completion: an open ``loky`` executor finishes its pending task before the job ends
-    and stays open."""
+    and stays open with its worker alive: the next task runs on that worker."""
     done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
     executor = loky.ProcessPoolExecutor(max_workers=1)
     try:
         future = executor.submit(_helper_write_after, str(done), _TASK_S)
+        (executor_worker,) = _helper_children_since(before)
         assert not future.done(), "the task should still be pending when the job ends"
 
         _helper_bounded_wait(worker._wait_for_stage_pools)
 
         assert future.done(), "the job should end only once the task is done"
         assert done.exists(), "the task should have run to its end"
-        assert executor.submit(int).result(timeout=_BOUND_S) == 0, "the executor should stay open"
+        assert executor_worker.is_alive(), "the executor's worker should stay alive"
+        assert executor.submit(os.getpid).result(timeout=_BOUND_S) == executor_worker.pid, (
+            "the executor should stay open and run the next task on the same worker"
+        )
     finally:
         _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
 
@@ -4536,10 +4562,13 @@ def test_job_end_wait_process_finishes_the_apply_async_and_imap_tasks_of_an_open
     tmp_path: pathlib.Path,
 ) -> None:
     """Row 33, completion: an open ``multiprocessing.Pool`` finishes its pending tasks before the
-    job ends, an ``imap`` among them, which has no ``wait()``, and stays open."""
+    job ends, an ``imap`` among them, which has no ``wait()``, and stays open with its worker
+    alive: the next task runs on that worker."""
     applied_path, first, second = (tmp_path / name for name in ("applied", "first", "second"))
+    before = set(multiprocessing.active_children())
     pool = _SPAWN.Pool(1)
     try:
+        (pool_worker,) = _helper_children_since(before)
         applied = pool.apply_async(_helper_write_after, (str(applied_path), _TASK_S))
         mapped = pool.imap(
             functools.partial(_helper_write_after, seconds=_TASK_S), [str(first), str(second)]
@@ -4556,7 +4585,10 @@ def test_job_end_wait_process_finishes_the_apply_async_and_imap_tasks_of_an_open
         assert applied_path.exists(), "the apply_async task should have run to its end"
         assert first.exists(), "the first imap task should have run to its end"
         assert second.exists(), "the second imap task should have run to its end"
-        assert pool.apply_async(int).get(timeout=_BOUND_S) == 0, "the pool should stay open"
+        assert pool_worker.is_alive(), "the pool's worker should stay alive"
+        assert pool.apply_async(os.getpid).get(timeout=_BOUND_S) == pool_worker.pid, (
+            "the pool should stay open and run the next task on the same worker"
+        )
     finally:
         _helper_bounded_wait(pool.terminate)
         _helper_bounded_wait(pool.join)
@@ -4568,10 +4600,13 @@ def test_job_end_wait_process_finishes_the_task_of_an_open_pool_subclass(
 ) -> None:
     """Row 33, completion: an open subclass of ``Pool`` that inherits ``_terminate_pool``, as
     ``joblib.pool.MemmappingPool`` does, finishes its pending task before the job ends and stays
-    open: its finalizer is told by the class the classmethod is bound to."""
+    open with its worker alive, the next task running on that worker: its finalizer is told by
+    the class the classmethod is bound to."""
     done = tmp_path / "done"
+    before = set(multiprocessing.active_children())
     pool = _HelperSubPool(1, context=_SPAWN)
     try:
+        (pool_worker,) = _helper_children_since(before)
         applied = pool.apply_async(_helper_write_after, (str(done), _TASK_S))
         assert not applied.ready(), "the task should still be pending when the job ends"
 
@@ -4580,7 +4615,10 @@ def test_job_end_wait_process_finishes_the_task_of_an_open_pool_subclass(
         assert applied.ready(), "the job should end only once the task is done"
         assert applied.get(timeout=0) == "done", "the task's result should have loaded"
         assert done.exists(), "the task should have run to its end"
-        assert pool.apply_async(int).get(timeout=_BOUND_S) == 0, "the pool should stay open"
+        assert pool_worker.is_alive(), "the pool's worker should stay alive"
+        assert pool.apply_async(os.getpid).get(timeout=_BOUND_S) == pool_worker.pid, (
+            "the pool should stay open and run the next task on the same worker"
+        )
     finally:
         _helper_bounded_wait(pool.terminate)
         _helper_bounded_wait(pool.join)
@@ -4612,23 +4650,14 @@ def test_job_end_wait_process_joins_a_closed_pool_so_its_task_finishes(
         _helper_bounded_wait(pool.join)
 
 
-@pytest.mark.parametrize(
-    "start",
-    [
-        pytest.param(_SPAWN.Process, id="process"),
-        pytest.param(loky_process.LokyProcess, id="loky-process"),
-    ],
-)
 @pytest.mark.usefixtures("leftover_children_stopped")
 def test_job_end_wait_process_joins_a_child_the_stage_started_once_it_finishes(
-    start: Callable[..., multiprocessing.process.BaseProcess], tmp_path: pathlib.Path
+    tmp_path: pathlib.Path,
 ) -> None:
-    """Row 33, completion: a non-daemon child process that the stage started and left running is
-    joined: it has done its work and exited when the job ends. That includes a ``LokyProcess`` of
-    loky that the stage started itself, which no executor's ``processes`` holds: the sweep tells
-    an executor's worker by its manager thread, never by the class ``LokyProcess``."""
+    """Row 33, completion: a non-daemon ``multiprocessing.Process`` that the stage started and left
+    running is joined: it has done its work and exited when the job ends."""
     done = tmp_path / "done"
-    child = start(target=_helper_write_after, args=(str(done), _TASK_S))
+    child = _SPAWN.Process(target=_helper_write_after, args=(str(done), _TASK_S))
     child.start()
     try:
         assert child.is_alive(), "the child should still be running when the job ends"
@@ -4725,6 +4754,31 @@ def test_job_end_wait_process_leaves_an_open_loky_executor_with_its_worker() -> 
         _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
 
 
+@pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_an_open_loky_executor_on_spawn_with_its_worker() -> None:
+    """Row 33, preservation: an open ``loky`` executor on the ``spawn`` context starts
+    ``SpawnProcess`` workers, which the child sweep's ``LokyProcess`` class test misses. Used in
+    one job, it keeps its worker, which its manager thread's ``processes`` holds, through the
+    job-end wait: the worker stays alive, and the next job's task runs on it."""
+    before = set(multiprocessing.active_children())
+    executor = loky.ProcessPoolExecutor(max_workers=1, context=_SPAWN)
+    try:
+        first_job = executor.submit(os.getpid).result(timeout=_BOUND_S)
+        (executor_worker,) = _helper_children_since(before)
+        assert not isinstance(executor_worker, _LOKY_PROCESSES), (
+            "the executor's worker should not be a LokyProcess of either copy of loky"
+        )
+        assert executor_worker.pid == first_job, "job 1 should run on the executor's worker"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert executor_worker.is_alive(), "the executor's worker should stay alive"
+        next_job = executor.submit(os.getpid).result(timeout=_BOUND_S)
+        assert next_job == first_job, "the next job should run on the same worker"
+    finally:
+        _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
+
+
 @pytest.mark.parametrize(
     "pool_class",
     [
@@ -4773,21 +4827,48 @@ def test_job_end_wait_process_leaves_a_manager_with_its_server() -> None:
 
 
 @pytest.mark.usefixtures("leftover_children_stopped")
+def test_job_end_wait_process_leaves_a_loky_process_the_stage_started_alive(
+    mocker: MockerFixture,
+) -> None:
+    """Row 33, preservation: a non-daemon ``LokyProcess`` of loky that the stage started itself,
+    outside any executor, and left running is left alone, as the child sweep leaves every
+    ``LokyProcess``, of either copy's class: the wait ends within the bound, and the process is
+    still running, neither terminated nor joined."""
+    child = loky_process.LokyProcess(target=time.sleep, args=(2 * _BOUND_S,))
+    child.start()
+    try:
+        terminate = mocker.spy(child, "terminate")
+        join = mocker.spy(child, "join")
+        assert child.is_alive(), "the process should still be running when the job ends"
+
+        _helper_bounded_wait(worker._wait_for_stage_pools)
+
+        assert child.is_alive(), "the process should still be running after the job ends"
+        assert child.exitcode is None, "the process should have no exit code"
+        assert terminate.call_count == 0, "the child sweep should not terminate the process"
+        assert join.call_count == 0, "the child sweep should not join the process"
+    finally:
+        _helper_stop(child)
+
+
+@pytest.mark.usefixtures("leftover_children_stopped")
 def test_job_end_wait_process_leaves_the_workers_of_joblib_on_loky_alive() -> None:
     """Row 33, preservation: ``joblib.Parallel`` on the ``loky`` backend runs on joblib's own copy
-    of loky, whose ``LokyProcess`` workers the child sweep leaves alone, told by their class: they
-    stay alive through the job-end wait, and the next job runs on them."""
+    of loky, whose records the wait does not read. Its workers carry the ``LokyProcess`` class of
+    the copy that registered the ``loky`` start method last, and the child sweep leaves every
+    ``LokyProcess`` alone: they stay alive through the job-end wait, and the next job runs on
+    them. The test takes the workers from joblib's executor, whichever class they carry."""
     executor: Any = None
     try:
         with joblib.Parallel(n_jobs=2, backend="loky", timeout=_BOUND_S) as parallel:
             first_job = set(parallel(joblib.delayed(os.getpid)() for _ in range(4)))
             # Joblib caches this executor after Parallel.__exit__; keep it for bounded cleanup.
             executor = cast("Any", parallel)._backend._workers
-            joblib_workers = [
-                child
-                for child in multiprocessing.active_children()
-                if isinstance(child, joblib_loky.backend.process.LokyProcess)
-            ]
+            joblib_workers = list(executor._processes.values())
+            assert joblib_workers, "joblib's executor should have started its workers"
+            assert all(
+                isinstance(joblib_worker, _LOKY_PROCESSES) for joblib_worker in joblib_workers
+            ), "joblib's workers should be a LokyProcess of either copy of loky"
             worker_pids = {joblib_worker.pid for joblib_worker in joblib_workers}
             assert first_job and first_job <= worker_pids, "job 1 should use joblib's loky workers"
 
