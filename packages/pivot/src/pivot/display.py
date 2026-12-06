@@ -18,10 +18,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 # A scheme and "://", then the authority up to its last "@": the user-info. The authority ends
-# at the first "/", "?", "#" or space, so an "@" in a path, query or fragment, or further
-# along a message, is not user-info. Every other character, a control character included,
-# stays inside the authority, so a carriage return in a credential cannot end it early and
-# leave the rest of the secret shown. Text without URL user-info comes back unchanged.
+# at the first "/" or space, so an "@" in a path, or further along a message, is not user-info.
+# A "?" or "#" does not end it, as git reads a URL ("@ past the first slash does not count",
+# git's transport.c, transport_anonymize_url): a password holding a raw "?" or "#" is hidden
+# whole, and an "@" in a query or fragment before any "/" hides the text up to it, more than
+# needed but never less. Every other character, a control character included, stays inside the
+# authority, so a carriage return in a credential cannot end it early and leave the rest of the
+# secret shown. Text without URL user-info comes back unchanged.
 #
 # A scheme is a letter, then letters, digits, "+", "." and "-": without the lookbehind, a search
 # tries a scheme at each letter of a run of those characters, and each try reads to the end of
@@ -29,9 +32,7 @@ if TYPE_CHECKING:
 # end of a run, so the run's first letter is the only start that can match. The lookbehind
 # tries a scheme only where a run starts, and the first group keeps the run's leading digits,
 # "+", "." and "-", which cannot start a scheme.
-_URL_USER_INFO = re.compile(
-    r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-9+.\-]*://)[^/?# ]*@"
-)
+_URL_USER_INFO = re.compile(r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-9+.\-]*://)[^/ ]*@")
 
 # Unicode category Cc is exactly these code points: C0 controls, DEL and C1 controls.
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")

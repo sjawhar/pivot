@@ -49,9 +49,10 @@ All commands support:
   `reason`, and error replies), and in `pivot history` and `pivot show`, whenever the run was
   recorded. The stored URL is unchanged, a stored run keeps its reason as it was written, and a
   URL without credentials prints byte for byte, unless an `@` follows its host before the next
-  ASCII space, `/`, `?` or `#` (as in `https://example.com,bob@example.com`, or a host that ends
-  one line before a word holding `@`), which hides the text up to the last such `@`. An scp-like
-  `git@host:path` is not a URL and prints as typed.
+  ASCII space or `/` (as in `https://example.com,bob@example.com`, `https://host?x=a@b`, or a
+  host that ends one line before a word holding `@`), which hides the text up to the last such
+  `@`; a password that holds a raw `?` or `#` is hidden whole. An scp-like `git@host:path` is not
+  a URL and prints as typed.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
   character as visible text (`\x1b`), tab and newline included, so one value stays on one line

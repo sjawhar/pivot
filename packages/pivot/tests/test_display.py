@@ -59,6 +59,19 @@ if TYPE_CHECKING:
             "ssh://***@github.com/org/repo.git",
             id="ssh-url-user-info",
         ),
+        # The passwords hold "not-a-secret", which the push's public leak check takes as a
+        # placeholder; the "?" or "#" after it is inside the password all the same
+        pytest.param(
+            "s3://user:not-a-secret?x@bucket/x",
+            "s3://***@bucket/x",
+            id="question-mark-in-password",
+        ),
+        pytest.param(
+            "s3://user:not-a-secret#x@bucket/x", "s3://***@bucket/x", id="hash-in-password"
+        ),
+        pytest.param(
+            "https://host?x=a@b", "https://***@b", id="at-in-query-before-any-slash-hidden"
+        ),
     ],
 )
 def test_redact_url_credentials_replaces_user_info(text: str, expected: str) -> None:

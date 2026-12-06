@@ -456,6 +456,35 @@ def test_config_set_refuses_a_remote_url_whose_bucket_part_holds_user_info(
     assert _helper_project_file(root).read_bytes() == config_bytes
 
 
+@pytest.mark.parametrize(
+    "mark", [pytest.param("?", id="question-mark"), pytest.param("#", id="hash")]
+)
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("status",), id="status"),
+        pytest.param(("doctor",), id="doctor"),
+        pytest.param(("config", "list"), id="config-list"),
+        pytest.param(("remote", "list"), id="remote-list"),
+    ],
+)
+def test_a_password_holding_a_raw_query_or_fragment_mark_is_hidden_whole(
+    tmp_path: pathlib.Path, args: tuple[str, ...], mark: str
+) -> None:
+    """A URL's authority ends at the first `/` or space, so a password holding a raw `?` or `#`
+    is hidden whole: the URL is refused for its user-info, and no part of the password prints."""
+    root, home = _helper_project(
+        tmp_path, f"remotes:\n  origin: 's3://user:se{mark}cret@bucket/x'\n".encode()
+    )
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_fails_with(
+        proc, "Error: " + _CREDENTIALED_S3_CLAUSE.format(file=_helper_project_file(root))
+    )
+    assert "cret" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+
+
 def test_the_merged_config_read_raises_the_error_without_credentials(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
