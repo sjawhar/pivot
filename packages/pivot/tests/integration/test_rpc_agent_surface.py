@@ -22,6 +22,7 @@ sandbox that forbids process signals included:
   test_notification_with_bad_params_gets_no_reply,
   test_request_with_null_id_gets_a_reply_with_null_id, test_blank_line_gets_no_reply,
   test_line_json_cannot_read_gets_parse_error_and_keeps_the_connection,
+  test_non_finite_number_is_not_json_and_gets_parse_error,
   test_every_method_answers_a_null_id_and_stays_silent_for_a_notification;
 - the socket path: test_server_binds_where_no_file_stands,
   test_server_replaces_a_stale_socket_file, test_socket_that_refuses_access_stops_the_new_server,
@@ -1057,6 +1058,59 @@ async def test_line_json_cannot_read_gets_parse_error_and_keeps_the_connection(
         f"the line and the request after it got {replies}"
     )
     assert requests == ["cancel_requested"], f"the engine got {requests}"
+    assert _helper_logged_errors(caplog) == [], f"the server logged {_helper_logged_errors(caplog)}"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        pytest.param(b"%s", id="whole-line"),
+        pytest.param(
+            b'{"jsonrpc": "2.0", "method": "cancel", "params": {"x": %s}, "id": 3}',
+            id="param-of-a-request",
+        ),
+        pytest.param(
+            b'{"jsonrpc": "2.0", "method": "cancel", "params": {"x": [%s]}, "id": 3}',
+            id="list-item-of-a-request",
+        ),
+        pytest.param(
+            b'{"jsonrpc": "2.0", "method": "cancel", "params": {"x": %s}}',
+            id="param-of-a-notification",
+        ),
+    ],
+)
+async def test_non_finite_number_is_not_json_and_gets_parse_error(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    constant: bytes,
+    template: bytes,
+) -> None:
+    """``NaN``, ``Infinity`` and ``-Infinity`` are no JSON (RFC 8259, section 6), though
+    Python's JSON reader takes them by default. A line that holds one, as the whole line or
+    inside a request or a notification, is no JSON text: it gets -32700 with ``"id": null``, and
+    nothing of it reaches the engine. The connection stays open: a valid request sent after it
+    gets its reply, and no error is logged."""
+    socket_path = tmp_path / "agent.sock"
+    caplog.set_level(logging.ERROR, logger=agent_rpc.__name__)
+    line = template.replace(b"%s", constant)
+
+    async with (
+        _helper_serving(socket_path) as engine_queue,
+        await _Connection.open(socket_path) as connection,
+    ):
+        await connection.send_bytes(line + b"\n")
+        await connection.send({"jsonrpc": "2.0", "method": "cancel", "id": 9})
+        replies = await connection.replies_before_probe()
+        requests = _helper_received(engine_queue)
+
+    assert replies == [_PARSE_ERROR, {"jsonrpc": "2.0", "result": "accepted", "id": 9}], (
+        f"the line {line!r} and the request after it got {replies}"
+    )
+    assert requests == ["cancel_requested"], (
+        f"the line {line!r} reached the engine: the engine got {requests}"
+    )
     assert _helper_logged_errors(caplog) == [], f"the server logged {_helper_logged_errors(caplog)}"
 
 
