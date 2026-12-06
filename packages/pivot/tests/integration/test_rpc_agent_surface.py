@@ -592,6 +592,10 @@ async def test_server_stop_closes_a_connection_that_waits_on_a_run(
             )
             with anyio.fail_after(_TIMEOUT):
                 request = await engine_queue.receive()
+            # A round trip on another connection gives the server time to answer the run, as a
+            # server that does not wait for the engine does at once
+            async with await _Connection.open(socket_path) as other:
+                assert await other.replies_before_probe() == []
         async with waiting:
             received = await waiting.read_to_close()
 
@@ -992,10 +996,11 @@ async def test_server_binds_where_no_file_stands(set_project_root: pathlib.Path)
 @pytest.mark.anyio
 async def test_server_replaces_a_stale_socket_file(set_project_root: pathlib.Path) -> None:
     """A socket file on which nothing listens: the new server removes it, binds its own socket
-    and answers."""
+    and answers. Nothing listens on the stale file, so a connection the probe answers reached
+    the new socket (a new socket can take the stale one's inode number, so the test does not
+    compare them)."""
     socket_path = set_project_root / _SOCKET
     helpers.occupy(socket_path, "socket")
-    stale = socket_path.lstat().st_ino
 
     async with _helper_serving(socket_path), await _Connection.open(socket_path) as connection:
         replies = await connection.replies_before_probe()
@@ -1003,7 +1008,6 @@ async def test_server_replaces_a_stale_socket_file(set_project_root: pathlib.Pat
 
     assert replies == [], f"the new server answered the probe with {replies} first"
     assert stat.S_ISSOCK(bound.st_mode), "the new server bound no socket at the path"
-    assert bound.st_ino != stale, "the new server answered on the stale socket file"
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root passes the socket's access check")
@@ -1189,6 +1193,8 @@ with pipeline:
 
 # Runs `pivot repro --watch --serve` in the project argv[1], as the console script does. When the
 # command builds its engine, after its own check of the socket path, a listener takes the path.
+# The worker processes import this file as `__mp_main__` (multiprocessing's spawn), so only the
+# main process runs the command.
 _LATE_LISTENER = """\
 import os
 import socket
@@ -1210,10 +1216,11 @@ def _build_after_a_listener_takes_the_path(self, *args, **kwargs):
     _build(self, *args, **kwargs)
 
 
-engine.Engine.__init__ = _build_after_a_listener_takes_the_path
-os.chdir(sys.argv[1])
-sys.argv = ["pivot", "repro", "--watch", "--serve"]
-cli._console_main()
+if __name__ == "__main__":
+    engine.Engine.__init__ = _build_after_a_listener_takes_the_path
+    os.chdir(sys.argv[1])
+    sys.argv = ["pivot", "repro", "--watch", "--serve"]
+    cli._console_main()
 """
 
 
