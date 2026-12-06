@@ -887,7 +887,7 @@ def test_gc_json_document_has_the_documented_shape(
     assert document["removed"]["objects"] == 1
     assert document["kept"]["objects"] == 1
     assert set(document["kept"]["by"]) == {
-        "outward",
+        "unfollowed",
         "locks",
         "run_cache",
         "links",
@@ -916,6 +916,7 @@ def test_gc_summary_counts_every_class_of_record(
     assert "2 named by 1 locks and 1 run-cache entries in 1 projects" in result.output
     assert "1 by 1 workspace links" in result.output, result.output
     assert "Removed 0 objects" in result.output, result.output
+    assert "may hide records" not in result.output, result.output
 
 
 # =============================================================================
@@ -1192,12 +1193,66 @@ def test_gc_keeps_every_object_when_a_symlinked_directory_leaves_the_project(
     assert "symlinked directories that leave the project" in result.output, result.output
     assert str(workspace["root"] / "data") in result.output, result.output
     assert gc_project.keys(workspace) >= {tracked, dead}, "a collection removed an object"
-    assert document["kept"]["by"]["outward"] == document["scanned"]["objects"], document
+    assert document["kept"]["by"]["unfollowed"] == document["scanned"]["objects"], document
     assert document["kept"]["by"]["locks"] == 0, document
     assert (
-        f"{document['scanned']['objects']:,} kept because a symlink this run could not follow "
-        + "may hide records"
+        "every object was kept because a symlink this run could not follow may hide records"
     ) in result.output, result.output
+    assert "named by" not in result.output, result.output
+    assert "workspace links" not in result.output, result.output
+    assert "still hardlinked elsewhere" not in result.output, result.output
+
+
+def test_gc_keeps_every_object_when_only_the_locked_walk_finds_an_unfollowed_link(
+    workspace: gc_project.Workspace,
+    runner: click.testing.CliRunner,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A link found after confirmation keeps every scanned object and explains why."""
+    dead = gc_project.publish(workspace, "named by nothing")
+    named = gc_project.publish(workspace, "named by a lock")
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
+    outside = tmp_path_factory.mktemp("outside-the-project")
+    link = workspace["root"] / "data"
+    naming_exclusive = gc.naming_exclusive
+
+    @contextlib.contextmanager
+    def link_under_lock(snapshot: gc.StoreSnapshot) -> Iterator[None]:
+        with naming_exclusive(snapshot):
+            link.symlink_to(outside)
+            try:
+                yield
+            finally:
+                link.unlink()
+
+    monkeypatch.setattr(gc, "naming_exclusive", link_under_lock)
+
+    result = gc_project.run(runner, "--yes", "--grace-hours", "0")
+    json_result = gc_project.run(runner, "--json", "--yes", "--grace-hours", "0")
+
+    assert result.exit_code == 0, result.output
+    assert json_result.exit_code == 0, json_result.output
+    assert gc_project.keys(workspace) == {dead, named}, "a collection removed an object"
+    assert "symlinked directories that leave the project" in result.stderr, result.output
+    assert str(link) in result.stderr, result.output
+    assert "symlinked directories that leave the project" in json_result.stderr, json_result.output
+    assert "every object was kept because" in result.stdout, result.output
+    assert "may hide records" in result.stdout, result.output
+    assert "named by" not in result.stdout, result.output
+    assert "Removed 0 objects" in result.stdout, result.output
+    document = json.loads(json_result.stdout)
+    assert document["kept"]["by"] == {
+        "unfollowed": document["scanned"]["objects"],
+        "locks": 0,
+        "run_cache": 0,
+        "links": 0,
+        "grace": 0,
+        "hardlinked": 0,
+    }, document
+    assert document["kept"]["objects"] == document["scanned"]["objects"], document
+    assert document["kept"]["bytes"] == document["scanned"]["bytes"], document
+    assert document["removed"] == {"objects": 0, "bytes": 0}, document
 
 
 def test_gc_keeps_every_object_when_a_symlink_cannot_be_classified(

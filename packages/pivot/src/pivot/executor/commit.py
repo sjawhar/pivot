@@ -43,7 +43,7 @@ def commit_stages(
     """Commit current workspace state for stages.
 
     Hashes current deps and outputs on disk, writes lock files, caches outputs,
-    and updates StateDB (dep generations, run cache).
+    and updates StateDB.
 
     Note: Commits are NOT atomic across stages. If a later stage fails, earlier
     stages' lock files and cache entries remain written.
@@ -208,7 +208,7 @@ def _commit_stages(
                 types.ArtifactIdentity,
                 tuple[pathlib.Path, types.FileHash | listing.HashedDirectory],
             ]()
-            outputs_missing = False
+            output_failed = False
             for out in stage_outs:
                 identity_key = types.identity_key(out.identity)
                 out_path = store.resolve_display_path(out)
@@ -232,10 +232,10 @@ def _commit_stages(
                     logger.error(
                         "Stage '%s': %s", stage_name, _output_failure(identity_key, out_path, exc)
                     )
-                    outputs_missing = True
+                    output_failed = True
                     break
 
-            if outputs_missing:
+            if output_failed:
                 failed.append(stage_name)
                 continue
 
@@ -401,19 +401,6 @@ def _commit_stages(
                         hash_info = store.finish_commit(
                             out, out_path, hashed, state_dir=default_state_dir, claims=claims
                         )
-                    except (
-                        exceptions.OutputOwnershipError,
-                        exceptions.UnreadableLinkError,
-                        OSError,
-                    ) as exc:
-                        logger.error(
-                            "Stage '%s': %s",
-                            stage_name,
-                            _output_failure(identity_key, out_path, exc),
-                        )
-                        outputs_missing = True
-                        break
-                    try:
                         file_hash_entries.extend(
                             cache.deferred_file_hash_entries(
                                 cache.known_file_hashes(
@@ -425,13 +412,17 @@ def _commit_stages(
                                 )
                             )
                         )
-                    except (exceptions.UnreadableLinkError, OSError) as exc:
+                    except (
+                        exceptions.OutputOwnershipError,
+                        exceptions.UnreadableLinkError,
+                        OSError,
+                    ) as exc:
                         logger.error(
                             "Stage '%s': %s",
                             stage_name,
                             _output_failure(identity_key, out_path, exc),
                         )
-                        outputs_missing = True
+                        output_failed = True
                         break
                     output_hashes_by_key[identity_key] = hash_info
                     output_hashes_by_identity[out.identity] = hash_info
@@ -439,7 +430,7 @@ def _commit_stages(
                         project_root
                     ).as_posix()
 
-                if outputs_missing:
+                if output_failed:
                     failed.append(stage_name)
                     continue
 
@@ -512,7 +503,7 @@ def _commit_stages(
                     failed.append(stage_name)
                     continue
 
-            # 8. Update StateDB: dep generations, run cache entry
+            # 8. Update StateDB
             run_id = run_history.generate_run_id()
 
             dep_gen_map = worker.compute_dep_generation_map(stage_info["deps"], stage_db)
@@ -576,14 +567,19 @@ def _output_failure(
     out_path: pathlib.Path,
     exc: exceptions.OutputOwnershipError | exceptions.UnreadableLinkError | OSError,
 ) -> str:
-    """The message that skips a stage whose output ``identity_key``, at ``out_path``, cannot be
-    committed with ``exc``. A ``FileNotFoundError`` says the output is missing only where it
-    names ``out_path`` or a path under it; one that names another path, such as a cache object,
-    is described with that path."""
-    if (
-        isinstance(exc, FileNotFoundError)
-        and isinstance(exc.filename, str | bytes | os.PathLike)
-        and pathlib.Path(os.fsdecode(exc.filename)).is_relative_to(out_path)
+    """Describe why an output cannot be committed.
+
+    A ``FileNotFoundError`` means the output is missing if either error path names the output
+    or a path under it, or if nothing remains at ``out_path``. Otherwise it names the error
+    and its paths, such as a missing cache object.
+    """
+    if isinstance(exc, FileNotFoundError) and (
+        any(
+            isinstance(path, str | bytes | os.PathLike)
+            and pathlib.Path(os.fsdecode(path)).is_relative_to(out_path)
+            for path in (exc.filename, exc.filename2)
+        )
+        or not os.path.lexists(out_path)
     ):
         return f"output missing: {identity_key} — skipping"
     if isinstance(exc, exceptions.OutputOwnershipError):

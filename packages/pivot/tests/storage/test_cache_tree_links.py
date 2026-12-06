@@ -52,26 +52,6 @@ def _helper_output(root: pathlib.Path, name: str = "out") -> pathlib.Path:
     return out
 
 
-def _helper_remove_before(
-    monkeypatch: pytest.MonkeyPatch, owner: object, name: str, cache_path: pathlib.Path
-) -> list[pathlib.Path]:
-    """Wrap ``owner.name`` so that its first call whose first argument is the cache object at
-    ``cache_path`` records the object, removes it, then makes the real call, which finds it
-    gone: an object a collection removed after the caller found it. Every other call, a later
-    one with ``cache_path`` included, is the real function's alone. Return the record."""
-    real = getattr(owner, name)
-    removed = list[pathlib.Path]()
-
-    def _remove_then_call(first: str | os.PathLike[str], *args: Any, **kwargs: Any) -> Any:
-        if not removed and pathlib.Path(first) == cache_path:
-            removed.append(cache_path)
-            cache_path.unlink()
-        return real(first, *args, **kwargs)
-
-    monkeypatch.setattr(owner, name, _remove_then_call)
-    return removed
-
-
 def _helper_store_again_at_link(
     monkeypatch: pytest.MonkeyPatch, cache_object: pathlib.Path, source: pathlib.Path
 ) -> list[pathlib.Path]:
@@ -408,7 +388,7 @@ def test_row09_an_object_removed_before_its_link_is_copied_from_the_output(
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     before = _helper_states(objects.values())
-    _helper_remove_before(monkeypatch, os, "link", objects["sub/f.txt"])
+    helpers.remove_before(monkeypatch, os, "link", objects["sub/f.txt"])
 
     _helper_commit(out, hashed, cache_dir, state_dir)
 
@@ -431,7 +411,7 @@ def test_row09_an_object_removed_before_it_is_read_is_copied_from_the_output(
     hashed = cache.hash_directory(out, cache_dir=cache_dir)
     objects = _helper_objects(cache_dir, hashed)
     _helper_store_objects(out, hashed, cache_dir, state_dir)
-    removed = _helper_remove_before(monkeypatch, cache, "hash_file", objects["sub/f.txt"])
+    removed = helpers.remove_before(monkeypatch, cache, "hash_file", objects["sub/f.txt"])
 
     _helper_commit(out, hashed, cache_dir, state_dir)
 
@@ -457,7 +437,7 @@ def test_row09_an_object_removed_before_it_is_copied_is_copied_from_the_output(
     _helper_store_pulled_run(tmp_path, objects["run.sh"])
     _helper_store_objects(out, hashed, cache_dir, state_dir)
     assert _helper_mode(objects["run.sh"]) == 0o444
-    removed = _helper_remove_before(
+    removed = helpers.remove_before(
         monkeypatch, regular_file, "copy_regular_file", objects["run.sh"]
     )
 
@@ -573,7 +553,7 @@ def test_an_object_gone_between_a_repairs_check_and_its_link_fails_the_commit(
     second_hashed = cache.hash_directory(second, cache_dir=cache_dir)
     kept = [objects["run.sh"]]
     before = _helper_states(kept)
-    _helper_remove_before(monkeypatch, os, "link", objects["sub/f.txt"])
+    helpers.remove_before(monkeypatch, os, "link", objects["sub/f.txt"])
 
     with pytest.raises(FileNotFoundError):
         _helper_commit(second, second_hashed, cache_dir, state_dir)

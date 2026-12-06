@@ -213,21 +213,21 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 - Every file object is published by `cache.publish_cache_object` and every temporary entry made
   by `cache.staged_cache_file` or `cache._staging_in`; the sweep of `.pivot_tmp_*` entries runs at
   most once per `_CACHE_SWEEP_INTERVAL` per prefix directory.
-- A whole-directory tree's files are hard links of their cache objects where the object's
-  executable bit is the listed one and a link can be made.
-  `cache._place_tree_member` places each one, in a publish and in a repair: a hard link of the
-  object when the object's executable bit is the one the listing records, else a private copy of
-  it with mode 0o555 or 0o444. A link error in `cache._TREE_MEMBER_COPY_ERRNO` makes a copy too:
+- `cache._place_tree_member` places each file of a whole-directory tree, in a publish and in a
+  repair: a hard link of the object when the object's executable bit is the one the listing
+  records, else a private copy of it with mode 0o555 or 0o444. A link error in
+  `cache._TREE_MEMBER_COPY_ERRNO` makes a copy too:
   a filesystem without hard links, or another user's object where the kernel protects hard links
   (`_NO_HARDLINK_ERRNO`), a tree on another filesystem than the object (`EXDEV`), or an object at
   its filesystem's link limit (`EMLINK`). An object that is absent, or gone at its read, its link
-  or its copy (a collection removed it), makes a copy of the source: the output's file in a
-  publish, the member itself in the executable-bit repair. A publish passes the member's listed hash
-  (`expected_hash`), and an object whose bytes differ from it (changed outside Pivot) is not used:
-  the member is a copy of the output's file. A repair does not check, so a repair over such an
-  object fails its tree's hash check, and the commit says to remove the tree and its
-  `.content-checked` marker, which removing the tree leaves. Any other link error is raised,
-  `EACCES` included, and so is anything but a regular file at the object's path
+  or its copy, makes a copy of the source: the output's file in a publish, the member itself in
+  the executable-bit repair. The file repair (`_repair_tree_dir_files`) has no source: an object
+  gone at its link fails the commit with `FileNotFoundError` naming the object. A publish passes
+  the member's listed hash (`expected_hash`), and an object whose bytes differ from it (changed
+  outside Pivot) is not used: the member is a copy of the output's file. A repair does not check,
+  so a repair over such an object fails its tree's hash check, and the commit says to remove
+  the tree and its `.content-checked` marker, which removing the tree leaves. Any other link
+  error is raised, `EACCES` included, and so is anything but a regular file at the object's path
   (`CacheError`). It never changes the object, nor the mode of a name it linked: that name is the
   object.
 - `cache._publish_tree` (from `_store_directory` and `publish_hashed_output`) builds a tree under

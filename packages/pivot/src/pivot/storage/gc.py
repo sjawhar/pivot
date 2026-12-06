@@ -61,11 +61,10 @@ logger = logging.getLogger(__name__)
 # object store (``naming.store_layout``), so no cache scan sees it (``remote/sync.py`` descends
 # two-character prefix directories only).
 # Whole-directory trees a symlink checkout links to, one per directory hash
-# (``cache.tree_path``), under each cache root. Each member of a tree is a hard link of its
-# object where the object carries the member's listed executable bit and the link can be made (a
-# copy elsewhere), and how those links count is ``build_plan``'s rule. A tree is collected on
-# its own; the record that names the directory keeps the tree, the listing object and each
-# member object.
+# (``cache.tree_path``), under each cache root. A tree's members may be hard links of their
+# objects (``cache._place_tree_member``); how those links count is ``build_plan``'s rule.
+# A tree is collected on its own; the record that names the directory keeps the tree, the
+# listing object and each member object.
 TREES_DIR = "trees"
 # Every marker file beside a whole-directory tree object, removed with the tree.
 _TREE_MARKER_SUFFIXES = cache.TREE_MARKER_SUFFIXES
@@ -128,7 +127,7 @@ class KeptBy(TypedDict):
 
     # Every object, when a symlink the collection could not follow may hide records
     # (``Roots.outward_dirs``)
-    outward: int
+    unfollowed: int
     locks: int
     run_cache: int
     links: int
@@ -828,11 +827,8 @@ class _Listings:
     the record that names it (``storage/listing.py``). This takes the cache's object first,
     because it is the one every reader falls back to and the one pivot itself wrote; a
     committed file is used only when the cache has none, and only when its bytes hash to the
-    directory's hash. A directory whose listing neither holds raises ``ListingMissingError``; a
-    listing found that does not hold what names the directory raises ``CorruptListingError``;
-    and a listing that cannot be looked up or read raises its ``OSError`` (``members``) or
-    ``CorruptListingError`` (``members_by_key``). Each refuses the collection: the directory's
-    members are unknown.
+    directory's hash. ``members`` and ``members_by_key`` name what each raises. Every error
+    refuses the collection: the directory's members are unknown.
 
     ``add`` takes each committed listing file a walk found; they are hashed only when the cache
     has no listing for a directory a record or a workspace link's tree names (a fresh clone,
@@ -1627,7 +1623,7 @@ def reread_run_cache(roots: Roots, scopes: Iterable[ProjectScope], snapshot: Sto
                 rows += scope_rows
         except (OSError, lmdb.Error, state.StateDBError) as e:
             raise ProjectUnreadableError(
-                scope, e.strerror if isinstance(e, OSError) and e.strerror else str(e)
+                scope, exceptions.describe_error(e) if isinstance(e, OSError) else str(e)
             ) from e
         except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
             raise ProjectUnreadableError(scope, str(e), REMEDY_LISTING) from e
@@ -1793,6 +1789,35 @@ class _Candidate(NamedTuple):
     is_dir: bool
 
 
+def empty_plan() -> Plan:
+    """A collection plan with no scanned, kept or condemned objects."""
+    return Plan(
+        scanned=ObjectCount(objects=0, bytes=0),
+        kept=Kept(
+            objects=0,
+            bytes=0,
+            by=KeptBy(unfollowed=0, locks=0, run_cache=0, links=0, grace=0, hardlinked=0),
+        ),
+        doomed=list[Doomed](),
+        doomed_bytes=0,
+        linked=ObjectCount(objects=0, bytes=0),
+    )
+
+
+def keep_everything(plan: Plan) -> None:
+    """Keep every scanned object because an unfollowed symlink may hide records."""
+    kept = plan["kept"]
+    kept["objects"] = plan["scanned"]["objects"]
+    kept["bytes"] = plan["scanned"]["bytes"]
+    for reason in cast("Iterable[_KeepReason]", kept["by"]):
+        kept["by"][reason] = 0
+    kept["by"]["unfollowed"] = kept["objects"]
+    plan["doomed"].clear()
+    plan["doomed_bytes"] = 0
+    plan["linked"]["objects"] = 0
+    plan["linked"]["bytes"] = 0
+
+
 def build_plan(
     snapshot: StoreSnapshot,
     roots: Roots,
@@ -1802,8 +1827,9 @@ def build_plan(
     now: float | None = None,
 ) -> Plan:
     """List every object in the cache, keeping under each prefix's lock each entry a record or
-    the grace keeps (every entry, when a symlink may hide records); once every store is listed,
-    decide each other entry by the hardlink rule (``_decide``).
+    the grace keeps. Once every store is listed, keep everything when an unfollowed symlink may
+    hide records (``keep_everything``), else decide each candidate by the hardlink rule
+    (``_decide``).
 
     Both stores are listed: the objects under ``files`` (a file's content, and a directory's
     listing) and the whole-directory trees under ``trees``, which a symlink checkout links to.
@@ -1816,20 +1842,19 @@ def build_plan(
     collection needs a fixed number of descriptors whatever ``ulimit -n`` allows. The plan's
     paths only name what it lists.
 
-    Each member of a tree is a hard link of its object where the object carries the member's
-    listed executable bit and the link can be made, else a private copy. Unless
-    ``--remove-linked``, the hardlink rule keeps an object no record and no grace keeps while
-    another directory entry still links it (``_decide``): a link a member of a tree this
+    Unless ``--remove-linked``, the hardlink rule keeps an object no record and no grace keeps
+    while another directory entry still links it (``_decide``): a link a member of a tree this
     collection would remove holds keeps no object, and one a member of a tree it keeps holds,
     here or under another root of the store (which this collection does not list), counts as
     one outside the cache. ``files/`` is listed first, so each object is stat'd before any tree
     is walked. An entry, object or tree, that a record or the grace keeps is kept as it is
-    listed, as is every entry when a symlink the collection could not follow may hide records
-    (``Roots.outward_dirs``), and every other entry is a candidate (``_plan_prefix``). Each tree
-    is walked once (``_tree_size``), and only a candidate tree, which the plan removes, adds its
-    members' links to each object's count, so a tree kept by the grace alone keeps its member
-    objects too, unless ``--remove-linked``. Once every store is listed, each candidate is
-    decided once by the hardlink rule (``_decide``), with those links taken from its link count,
+    listed, as is every entry when an unfollowed symlink may hide records
+    (``Roots.outward_dirs``). Every other entry is a candidate (``_plan_prefix``). Each tree is
+    walked once (``_tree_size``), and only a candidate tree adds its members' links to each object's
+    count.
+    So a tree kept by the grace alone keeps its member objects too, unless ``--remove-linked``.
+    When no unfollowed symlink keeps everything, each candidate is decided once by the hardlink
+    rule (``_decide``), with those links taken from its link count,
     which leaves an object's own name and its names outside every tree the plan would remove.
     That order is safe while commits run beside the plan: a link added to an object after its
     stat moves the object's change time and link count, which ``execute_plan`` checks, and a
@@ -1841,17 +1866,7 @@ def build_plan(
     its inode.
     """
     cutoff = (time.time() if now is None else now) - grace_hours * 3600
-    plan = Plan(
-        scanned=ObjectCount(objects=0, bytes=0),
-        kept=Kept(
-            objects=0,
-            bytes=0,
-            by=KeptBy(outward=0, locks=0, run_cache=0, links=0, grace=0, hardlinked=0),
-        ),
-        doomed=list[Doomed](),
-        doomed_bytes=0,
-        linked=ObjectCount(objects=0, bytes=0),
-    )
+    plan = empty_plan()
     inodes = _Inodes(
         objects=set[tuple[int, int]](),
         tree_links=collections.Counter[tuple[int, int]](),
@@ -1885,6 +1900,10 @@ def build_plan(
                     )
             finally:
                 os.close(prefix_fd)
+    # A symlink the collection could not follow (``Roots.outward_dirs``) may hide records.
+    if roots["outward_dirs"]:
+        keep_everything(plan)
+        return plan
     for candidate in candidates:
         _decide(
             plan,
@@ -1910,8 +1929,8 @@ def _plan_prefix(
 ) -> None:
     """Count one prefix directory's ``entries`` (listed through its held descriptor
     ``prefix_fd``, whose identity is ``prefix``) in ``plan``: an entry a record or the grace
-    keeps is kept, as is every entry when a symlink may hide records (``Roots.outward_dirs``),
-    and every other entry goes into ``candidates`` for ``build_plan`` to decide.
+    keeps is kept, as is every entry when an unfollowed symlink may hide records
+    (``Roots.outward_dirs``). Every other entry goes into ``candidates`` for ``build_plan``.
 
     ``object_store`` says whether the prefix directory is one of the object store, whose
     objects' inodes go into ``inodes.objects``, or of a tree store, whose trees are walked once
@@ -1928,13 +1947,9 @@ def _plan_prefix(
             is_dir = entry.is_dir(follow_symlinks=False)
         except OSError:
             continue
-        # A symlink the collection could not follow (``Roots.outward_dirs``: a symlinked
-        # directory that leaves a project, a link it cannot classify, or one whose target is
-        # missing) may hide records, so a collection that met one keeps every object and
-        # removes none (``collect_roots``). Otherwise an entry stays only when a record, the
-        # grace or the hardlink rule holds it. A record pivot cannot read refuses before this.
+        # An unfollowed symlink (``Roots.outward_dirs``) may hide records, so keep every object.
         reason = (
-            "outward"
+            "unfollowed"
             if roots["outward_dirs"]
             else _record_or_grace_reason(key, stats, roots, cutoff=cutoff)
         )
@@ -1997,7 +2012,7 @@ def _tree_size(prefix_fd: int, name: str, inodes: _Inodes, *, count_links: bool)
     return total
 
 
-_KeepReason = Literal["outward", "locks", "run_cache", "links", "grace", "hardlinked"]
+_KeepReason = Literal["unfollowed", "locks", "run_cache", "links", "grace", "hardlinked"]
 
 
 def _keep(plan: Plan, reason: _KeepReason, size: int) -> None:

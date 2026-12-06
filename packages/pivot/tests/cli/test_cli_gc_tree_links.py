@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 _FIRST = {"shared.txt": "in both trees", "one.txt": "in the first tree only"}
 _SECOND = {"shared.txt": "in both trees", "two.txt": "in the second tree only"}
 
-_NO_REASON = gc.KeptBy(outward=0, locks=0, run_cache=0, links=0, grace=0, hardlinked=0)
+_NO_REASON = gc.KeptBy(unfollowed=0, locks=0, run_cache=0, links=0, grace=0, hardlinked=0)
 
 # The grace of the g9 runs, two seconds, and a wait longer than it
 _GRACE_HOURS = str(2 / 3600)

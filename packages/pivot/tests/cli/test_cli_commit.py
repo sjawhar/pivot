@@ -5,8 +5,9 @@ from __future__ import annotations
 import errno
 import os
 import pathlib
+import shutil
 import time
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import anyio
 import pytest
@@ -16,10 +17,13 @@ from pivot import cli, compose, executor, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
 from pivot.storage import cache, lock, state
+from pivot.storage import store as store_mod
 from tests import helpers
 
 if TYPE_CHECKING:
     import click.testing
+
+    from pivot.storage import listing, ownership
 
 
 # =============================================================================
@@ -563,6 +567,61 @@ def _helper_write_tree_output(root: pathlib.Path) -> pathlib.Path:
     return out
 
 
+def test_commit_reports_a_missing_member_of_a_directory_output(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member removed before its copy into the cache makes the directory output missing."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root)
+        member = out / "value.txt"
+        removed = helpers.remove_before(monkeypatch, cache, "copy_to_cache", member)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert removed == [member], "the member was not removed at its copy"
+        assert out.is_dir(), "the directory itself remains on disk"
+        assert "output missing: demo/tree" in " ".join(result.output.split()), result.output
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_reports_an_output_whose_parent_disappears_between_commit_phases(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A checkout cannot place its link when the output's parent directory is gone."""
+    _register_process(mock_discovery)
+    output = mock_discovery.root / _OUTPUT_REL
+    output.parent.mkdir(parents=True)
+    output.write_text("done")
+    finish_commit = store_mod.WorkspaceStore.finish_commit
+
+    def remove_parent_then_finish(
+        self: store_mod.WorkspaceStore,
+        ref: types.ArtifactRef,
+        path: pathlib.Path,
+        hashed: types.FileHash | listing.HashedDirectory,
+        *,
+        state_dir: pathlib.Path | None = None,
+        claims: ownership.StageClaims | None = None,
+        written: ownership.StageMembers | None = None,
+    ) -> types.HashInfo:
+        shutil.rmtree(output.parent)
+        return finish_commit(
+            self, ref, path, hashed, state_dir=state_dir, claims=claims, written=written
+        )
+
+    monkeypatch.setattr(store_mod.WorkspaceStore, "finish_commit", remove_parent_then_finish)
+
+    result = runner.invoke(cli.cli, ["commit", "test/process"])
+
+    assert result.exit_code == 1, result.output
+    assert not output.parent.exists(), "the parent directory was not removed"
+    assert "output missing: test/process" in " ".join(result.output.split()), result.output
+    assert not _process_lock(mock_discovery).path.exists()
+
+
 def test_commit_names_the_fifo_it_refuses_in_a_directory_output_whose_tree_exists(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
@@ -613,28 +672,12 @@ def test_commit_names_the_link_error_that_fails_a_tree_publish(
         assert _helper_lock_bytes(root, "tree") is None
 
 
-def _helper_remove_at_link(monkeypatch: pytest.MonkeyPatch, cache_object: pathlib.Path) -> None:
-    """Wrap ``os.link`` so that its first call from the cache object at ``cache_object`` removes
-    the object, then makes the real call, which finds it gone: an object a collection removed
-    after the caller found it. Every other call is the real ``os.link``'s alone."""
-    real_link = os.link
-    removed = list[pathlib.Path]()
-
-    def _link(source: str, dest: str, **kwargs: Any) -> None:
-        if not removed and pathlib.Path(source) == cache_object:
-            removed.append(cache_object)
-            cache_object.unlink()
-        real_link(source, dest, **kwargs)
-
-    monkeypatch.setattr(os, "link", _link)
-
-
 def test_commit_names_the_object_gone_at_a_tree_repairs_link(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With ``symlink`` first, `pivot commit` of demo/tree publishes and marks its tree. The tree
     then loses its mark and its member value.txt, and the output is written again: the commit's
-    repair finds value.txt's cache object, which is removed before its link (a collection). The
+    repair finds value.txt's cache object, which is removed outside Pivot before its link. The
     output is on disk, so the commit fails naming that error and the object, never a missing
     output."""
     with isolated_pivot_dir(runner, tmp_path) as root:
@@ -645,7 +688,7 @@ def test_commit_names_the_object_gone_at_a_tree_repairs_link(
         with helpers.writable_directory(tree):
             (tree / "value.txt").unlink()
         _helper_write_tree_output(root)
-        _helper_remove_at_link(monkeypatch, cache_object)
+        helpers.remove_before(monkeypatch, os, "link", cache_object)
 
         result = runner.invoke(cli.cli, ["commit", "demo/tree"])
 

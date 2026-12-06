@@ -23,6 +23,8 @@ from pivot.types import DirHash, FileHash, HashInfo, is_dir_hash
 from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pytest_mock import MockerFixture
 
 
@@ -2624,9 +2626,8 @@ def test_save_to_cache_symlink_repairs_legacy_tree_isexec(tmp_path: pathlib.Path
 
 
 def test_repair_tree_dir_isexec_rejects_path_traversal(tmp_path: pathlib.Path) -> None:
-    """_repair_tree_dir_isexec must not chmod outside the tree cache directory: a listing
-    entry with a relpath outside the tree must raise instead of reaching through to a file
-    outside the tree, exactly like the file-by-file restore branch."""
+    """The executable-bit repair refuses a listing entry that resolves outside the cache tree
+    before it can replace the file there."""
     from pivot import exceptions
     from pivot.types import DirManifestEntry
 
@@ -2651,7 +2652,7 @@ def test_repair_tree_dir_isexec_rejects_path_traversal(tmp_path: pathlib.Path) -
         )
     ]
 
-    with pytest.raises(exceptions.SecurityValidationError, match="leads outside itself at"):
+    with pytest.raises(exceptions.SecurityValidationError, match="which resolves outside the tree"):
         cache._repair_tree_dir_isexec(tree_path, malicious_members, cache_dir)
 
     assert victim.stat().st_mode & 0o777 == 0o644, "victim file must be untouched"
@@ -2660,8 +2661,8 @@ def test_repair_tree_dir_isexec_rejects_path_traversal(tmp_path: pathlib.Path) -
 def test_restore_from_cache_symlink_fast_path_rejects_listing_traversal(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The symlink fast path rejects an invalid listing member before it checks or repairs an
-    unmarked tree, the same way the file-by-file branch rejects it."""
+    """The symlink fast path names a listing member that resolves outside an unmarked tree
+    before it checks or repairs that tree."""
     from pivot import exceptions
     from pivot.types import DirManifestEntry
 
@@ -2693,12 +2694,34 @@ def test_restore_from_cache_symlink_fast_path_rejects_listing_traversal(
     )
 
     cache.remove_output(output)
-    with pytest.raises(exceptions.SecurityValidationError, match="leads outside itself at"):
+    with pytest.raises(exceptions.SecurityValidationError, match="which resolves outside the tree"):
         cache.restore_from_cache(
             output, output_hash, cache_dir, checkout_modes=modes, members=tampered_members
         )
 
     assert victim.stat().st_mode & 0o777 == 0o644, "victim file must be untouched"
+
+
+@pytest.mark.parametrize("check", [cache._tree_matches, cache._repair_tree_dir_layout])
+def test_tree_checks_name_an_empty_directory_that_resolves_outside_the_tree(
+    tmp_path: pathlib.Path,
+    check: Callable[[pathlib.Path, listing.DirListing, tuple[list[str], list[str]]], object],
+) -> None:
+    """A listed empty directory reached through a symlink gets the cache-tree refusal."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tree / "escape").symlink_to(outside)
+    members = listing.DirListing(files=[], empty_dirs=["escape"])
+
+    with pytest.raises(exceptions.SecurityValidationError) as error:
+        check(tree, members, ([], []))
+
+    assert str(error.value) == (
+        f"The listing of cache tree {tree} names 'escape', which resolves outside the tree"
+    )
+    assert outside.is_dir()
 
 
 def test_directory_output_restore_isexec_mismatch_without_copy_fallback_raises(

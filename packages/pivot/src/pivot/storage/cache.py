@@ -1447,8 +1447,9 @@ def _cache_object_isexec(cache_path: pathlib.Path) -> bool | None:
 # what protected hard links give for another user's object), the tree is on another device than
 # the object (EXDEV), or the object has as many links as its filesystem allows (EMLINK). ENOENT
 # while the member's directory stands is the object gone since its lstat: the member is then a
-# copy of its source where the caller gives one, and the publish or the repair fails where it
-# gives none (_place_tree_member). Any other errno fails the publish or the repair, EACCES
+# copy of its source (the output's file in a publish, the member itself in an executable-bit
+# repair). Only _repair_tree_dir_files gives no source: it fails with FileNotFoundError naming
+# the object (_place_tree_member). Any other errno fails the publish or the repair, EACCES
 # included, on which FALLBACK_ERRNO lets a checkout copy.
 _TREE_MEMBER_COPY_ERRNO = _NO_HARDLINK_ERRNO | {errno.EXDEV, errno.EMLINK}
 
@@ -1594,29 +1595,35 @@ def _make_writable(directory: pathlib.Path, modes: dict[pathlib.Path, int]) -> N
         os.chmod(directory, modes[directory] | stat.S_IWUSR)
 
 
+def _listed_tree_path(
+    root: pathlib.Path, resolved_root: pathlib.Path, relpath: str
+) -> pathlib.Path:
+    """Join a listed path to its cache tree, refusing one that resolves outside the tree."""
+    target = root / relpath
+    if not target.resolve().is_relative_to(resolved_root):
+        raise exceptions.SecurityValidationError(
+            f"The listing of cache tree {root} names {relpath!r}, which resolves outside the tree"
+        )
+    return target
+
+
 def _repair_tree_dir_isexec(
     cache_dir_path: pathlib.Path, files: list[DirManifestEntry], cache_dir: pathlib.Path
 ) -> None:
     """Replace each file of a whole-directory SYMLINK cache tree whose executable bit is not the
-    one its listing records by one with that bit (``_replace_tree_member``): a hard link of its
-    cache object where the object carries the bit and the link can be made, else a private copy
-    of the object, or of the file itself where the object is absent.
+    one its listing records (``_replace_tree_member``, ``_place_tree_member``). The file itself
+    is the source where its cache object is absent.
 
     No file is chmod'ed in place: a member may be a hard link of its cache object, which the
     chmod would change too. A member that is missing, or not a regular file, is left to
     ``_repair_tree_dir_files``. The caller holds the tree's lock (``_ensure_tree_complete``).
 
-    Each relpath is checked to resolve inside the tree, so neither a symbolic link in the tree
-    nor a ``..`` in a relpath can make the repair replace a file outside it.
+    ``_listed_tree_path`` refuses a listed path that resolves outside the cache tree.
     """
     resolved_tree = cache_dir_path.resolve()
     with _writable_directories() as modes:
         for entry in files:
-            member = cache_dir_path / entry["relpath"]
-            if not member.resolve().is_relative_to(resolved_tree):
-                raise exceptions.SecurityValidationError(
-                    f"Cache tree {cache_dir_path} leads outside itself at {entry['relpath']!r}"
-                )
+            member = _listed_tree_path(cache_dir_path, resolved_tree, entry["relpath"])
             try:
                 member_mode = os.lstat(member).st_mode
             except FileNotFoundError:  # _repair_tree_dir_files puts it back
@@ -1718,18 +1725,15 @@ def _tree_matches(
 ) -> bool:
     """Whether a whole-directory SYMLINK cache tree holds exactly the files (each regular,
     matching its recorded hash, size and executable bit) and the directories ``members``
-    records. ``scanned`` is ``_scan_entries(cache_dir_path)``. A listed path that resolves
-    outside the tree (through a symbolic link in it, or a ``..``) raises."""
+    records. ``scanned`` is ``_scan_entries(cache_dir_path)``. ``_listed_tree_path`` refuses
+    a listed file or empty directory that resolves outside the cache tree."""
     files = members["files"]
     resolved_tree = cache_dir_path.resolve()
     for entry in files:
-        if not (cache_dir_path / entry["relpath"]).resolve().is_relative_to(resolved_tree):
-            raise exceptions.SecurityValidationError(
-                f"Cache tree {cache_dir_path} leads outside itself at {entry['relpath']!r}"
-            )
+        _listed_tree_path(cache_dir_path, resolved_tree, entry["relpath"])
     empty_dirs = members["empty_dirs"]
     for relpath in empty_dirs:
-        _ = _empty_dir_path(cache_dir_path, relpath)
+        _listed_tree_path(cache_dir_path, resolved_tree, relpath)
     found_files, found = scanned
     found_dirs = set(found)
     if set(found_files) != {entry["relpath"] for entry in files}:
@@ -1818,10 +1822,10 @@ def _repair_tree_dir_files(
     cache_dir_path: pathlib.Path, files: list[DirManifestEntry], cache_dir: pathlib.Path
 ) -> bool:
     """Give a whole-directory SYMLINK cache tree every file its listing records, each placed
-    from its own cache object (``_place_tree_member``): a hard link of it where it carries the
-    file's listed executable bit and the link can be made, else a private copy of it. Return
-    False, changing nothing, when a file is missing or holds the wrong content and its own cache
-    object is absent; an object removed after that check raises ``FileNotFoundError``.
+    from its own cache object (``_place_tree_member``). Return False, changing nothing, when a
+    file is missing or holds the wrong content and its own cache object is absent. This repair
+    has no source: an object removed after that check raises ``FileNotFoundError`` naming it.
+    ``_listed_tree_path`` refuses a listed path that resolves outside the cache tree.
 
     Each repaired file is placed beside its name and renamed in (``_replace_tree_member``), so a
     reader of the tree never sees part of one. No file is changed in place: a member may be a
@@ -1830,11 +1834,7 @@ def _repair_tree_dir_files(
     resolved_tree = cache_dir_path.resolve()
     wrong = list[tuple[DirManifestEntry, pathlib.Path]]()
     for entry in files:
-        target = cache_dir_path / entry["relpath"]
-        if not target.resolve().is_relative_to(resolved_tree):
-            raise exceptions.SecurityValidationError(
-                f"Cache tree {cache_dir_path} leads outside itself at {entry['relpath']!r}"
-            )
+        target = _listed_tree_path(cache_dir_path, resolved_tree, entry["relpath"])
         try:
             target_stat = os.lstat(target)
         except FileNotFoundError:
@@ -1874,14 +1874,16 @@ def _repair_tree_dir_layout(
     the tree (``_restore_directory_from_cache``) would otherwise revisit it, and an output
     restored through it would not hash to the hash it was restored for. It only removes and
     makes entries, and never writes or chmods a file, which may be a hard link of its cache
-    object; the caller holds the tree's lock.
+    object. ``_listed_tree_path`` refuses a listed empty directory that resolves outside the
+    cache tree. The caller holds the tree's lock.
     """
     found_files, found = scanned
     found_dirs = set(found)
     unlisted = set(found_files) - {entry["relpath"] for entry in members["files"]}
     extra_dirs = found_dirs - _restored_dirs(members)
+    resolved_tree = cache_dir_path.resolve()
     missing = [
-        _empty_dir_path(cache_dir_path, relpath)
+        _listed_tree_path(cache_dir_path, resolved_tree, relpath)
         for relpath in members["empty_dirs"]
         if relpath not in found_dirs
     ]
@@ -2302,14 +2304,13 @@ def _publish_tree(
 ) -> None:
     """Build the whole-directory SYMLINK tree ``cache_dir_path`` of directory output ``path``
     from its listing ``members``: each directory the listing implies, and each file placed from
-    its cache object (``_place_tree_member``, given the file's listed hash), a hard link of the
-    object where the object carries the file's listed executable bit and the link can be made,
-    else a private copy. The object is read first: where it is absent, or its bytes no longer
-    hash to the listed hash (changed outside Pivot), the member is a copy of the output's file
-    with its listed mode, and the object is left as it is. No member's mode is changed once it
-    is placed: a linked member is its cache object. A user symlink is not in the listing, so the
-    tree does not hold it. The output is walked first (``_refuse_unstored_special_files``): a
-    FIFO, a socket or a device in it fails the publish.
+    its cache object (``_place_tree_member``, given the file's listed hash). The object is read
+    first: where it is absent, or its bytes no longer hash to the listed hash (changed outside
+    Pivot), the member is a copy of the output's file with its listed mode, and the object is
+    left as it is. No member's mode is changed once it is placed: a linked member is its cache
+    object. A user symlink is not in the listing, so the tree does not hold it. The output is
+    walked first (``_refuse_unstored_special_files``): a FIFO, a socket or a device in it fails
+    the publish.
 
     Each directory below the root takes the permission bits of the output's directory at its
     relpath once every member is in place. Where the output no longer has a directory there (it

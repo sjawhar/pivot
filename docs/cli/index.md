@@ -1300,17 +1300,17 @@ when its root, `.pivot`, state directory and project id are visible; on the host
 registered it, every recorded mount below it must also be mounted. Otherwise the run refuses,
 names the entry, and removes nothing. A symlinked directory in a project that leads outside it
 (`data -> /mnt/big/data`, or a plain `.venv -> /opt/venvs/x`), a symlink whose target is
-missing, or a link Pivot cannot classify as a cache object hides records. `pivot gc` keeps every
+missing, or a link Pivot cannot classify as a cache object may hide records. `pivot gc` keeps every
 object, removes nothing, and names the link. A link into the cache's own `files/` or `trees/` is
 a checkout; a link elsewhere under a broad cache root (such as `PIVOT_CACHE_DIR=/scratch`) is
 outside the project and keeps everything.
 
 In the summary, `still hardlinked elsewhere` counts the objects kept only because a directory
 entry outside the cache, or a file of a tree the run keeps, still links them. A run that keeps
-every object for a link that hides records counts them as `kept because a symlink this run could
-not follow may hide records`, a count the summary prints only then (`kept.by.outward` in the
-`--json` document). Each inode's bytes count once in every total the run reports, however many
-names it has.
+every object because a symlink this run could not follow may hide records prints
+`every object was kept because a symlink this run could not follow may hide records` in place
+of the per-reason list. The `--json` document counts these objects under `kept.by.unfollowed`.
+Each inode's bytes count once in every total the run reports, however many names it has.
 
 When it collects, the run also prunes this project's run history to
 `core.run_history_retention`, as every pipeline run does, and counts the run-cache rows that
