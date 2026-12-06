@@ -126,6 +126,20 @@ def test_each_scenario_is_held_to_its_own_threshold(
     assert len(regressions) == 1 and _WARM in regressions[0], regressions
 
 
+def test_each_metric_is_held_to_its_own_limit(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Both metrics rise 20% in every rep; only the CPU limit is below that. A verdict that read
+    # one metric's limit for the other would report both metrics or neither.
+    base = _helper_rows([1.0] * 6, [2.0] * 6)
+    head = _helper_rows([1.2] * 6, [2.4] * 6)
+    limits = {_SCENARIO: {"wall_pct": 30, "cpu_pct": 5}}
+
+    assert _helper_compare(tmp_path, base, head, limits=limits) == 1
+    regressions = [line for line in capsys.readouterr().out.splitlines() if "REGRESSION" in line]
+    assert len(regressions) == 1 and f"{_SCENARIO} cpu_s:" in regressions[0], regressions
+
+
 @pytest.mark.parametrize(
     ("head_wall", "head_cpu"),
     [
