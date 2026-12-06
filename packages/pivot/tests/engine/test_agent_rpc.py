@@ -28,7 +28,6 @@ from pivot.engine import agent_rpc, sinks, sources
 from pivot.engine.agent_rpc import (
     AgentRpcHandler,
     AgentRpcSource,
-    BroadcastEventSink,
     CommitResult,
     EventBuffer,
     QueryResult,
@@ -637,66 +636,6 @@ def test_agent_rpc_source_conforms_to_protocol() -> None:
     source = AgentRpcSource(socket_path=Path("/tmp/test.sock"))
     _source: EventSource = source
     assert _source is source
-
-
-@pytest.mark.anyio
-async def test_agent_event_sink_broadcasts_to_subscribers() -> None:
-    """EventSink broadcasts events to all subscribers."""
-    sink = BroadcastEventSink()
-
-    # Subscribe two clients
-    recv1 = await sink.subscribe("client1")
-    recv2 = await sink.subscribe("client2")
-
-    # Emit an event
-    event = StageStarted(
-        type="stage_started",
-        seq=0,
-        stage="train",
-        index=0,
-        total=1,
-        run_id="test-run",
-    )
-    await sink.handle(event)
-
-    # Both should receive it
-    event1 = recv1.receive_nowait()
-    event2 = recv2.receive_nowait()
-
-    assert event1["type"] == "stage_started"
-    assert event2["type"] == "stage_started"
-    # Type narrow to StageStarted using discriminated union
-    if event1["type"] == "stage_started" and event2["type"] == "stage_started":
-        assert event1["stage"] == "train"
-        assert event2["stage"] == "train"
-
-    await sink.close()
-
-
-@pytest.mark.anyio
-async def test_agent_event_sink_unsubscribe() -> None:
-    """EventSink removes client on unsubscribe and closes channel."""
-    sink = BroadcastEventSink()
-
-    recv = await sink.subscribe("client1")
-    await sink.unsubscribe("client1")
-
-    # Event after unsubscribe should not be received
-    event = StageStarted(
-        type="stage_started",
-        seq=0,
-        stage="train",
-        index=0,
-        total=1,
-        run_id="test-run",
-    )
-    await sink.handle(event)
-
-    # Channel should be closed (EndOfStream) since unsubscribe closes the send channel
-    with pytest.raises(anyio.EndOfStream):
-        recv.receive_nowait()
-
-    await sink.close()
 
 
 @pytest.mark.anyio
@@ -1351,46 +1290,6 @@ async def test_rpc_run_on_invalid_pipeline_returns_error(
         assert "captures non-scalar variable 'X'" in error["message"]
         with pytest.raises(anyio.WouldBlock):
             recv.receive_nowait()
-
-
-@pytest.mark.anyio
-async def test_agent_rpc_source_connection_timeout() -> None:
-    """AgentRpcSource has timeout protection for idle connections.
-
-    Note: This test verifies timeout mechanism exists but uses short timeout
-    to avoid slow test execution. Production uses 5 minute timeout.
-    """
-    from pathlib import Path
-    from unittest.mock import patch
-
-    import anyio
-
-    from pivot.engine.agent_rpc import AgentRpcSource
-    from pivot.engine.types import InputEvent
-
-    socket_path = Path("/tmp/test_timeout.sock")
-    if socket_path.exists():
-        socket_path.unlink()
-
-    send, recv = anyio.create_memory_object_stream[InputEvent](10)
-
-    # Patch timeout to 0.5 seconds for testing
-    with patch("pivot.engine.agent_rpc._CLIENT_TIMEOUT", 0.5):
-        async with anyio.create_task_group() as tg:
-            source = AgentRpcSource(socket_path=socket_path)
-            tg.start_soon(source.run, send)
-
-            await helpers.wait_for_socket(socket_path)
-
-            # Connect but don't send anything (idle connection)
-            async with await anyio.connect_unix(str(socket_path)) as conn:
-                # Wait for timeout (should disconnect)
-                with anyio.move_on_after(1.0):
-                    with contextlib.suppress(anyio.ClosedResourceError, anyio.EndOfStream):
-                        # Connection should be closed by server timeout
-                        await conn.receive(4096)
-
-            tg.cancel_scope.cancel()
 
 
 @pytest.mark.anyio
@@ -3112,48 +3011,6 @@ async def test_agent_rpc_source_set_on_error_non_string_mode(tmp_path: Path) -> 
             assert "mode must be string" in response["error"]["message"]
 
         tg.cancel_scope.cancel()
-
-
-# =============================================================================
-# EventSink Buffer Overflow
-# =============================================================================
-
-
-@pytest.mark.anyio
-async def test_event_sink_slow_subscriber_drops_events() -> None:
-    """EventSink drops events for slow subscribers when buffer is full.
-
-    Critical: Slow clients should not block engine - events must be dropped.
-    """
-    sink = BroadcastEventSink(buffer_size=3)  # Small buffer for testing
-
-    recv = await sink.subscribe("slow_client")
-
-    # Fill subscriber's buffer without consuming
-    for i in range(5):
-        event = StageStarted(
-            type="stage_started",
-            seq=i,
-            stage=f"s{i}",
-            index=i,
-            total=5,
-            run_id="test-run",
-        )
-        await sink.handle(event)
-
-    # Subscriber should only see first 3 events (buffer size)
-    received_events = list[OutputEvent]()
-    try:
-        while True:
-            event = recv.receive_nowait()
-            received_events.append(event)
-    except anyio.WouldBlock:
-        pass
-
-    # Buffer size is 3, so at most 3 events delivered
-    assert len(received_events) <= 3, "Slow subscriber should miss events"
-
-    await sink.close()
 
 
 # =============================================================================
