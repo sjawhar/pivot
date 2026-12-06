@@ -10,7 +10,7 @@ import pathlib
 import stat
 import threading
 from collections import deque
-from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, TypedDict, cast
 
 import anyio
 from pydantic import BaseModel, ValidationError, field_validator
@@ -231,8 +231,17 @@ def _validate_json_rpc_request(
 # Limits for security
 _MAX_MESSAGE_SIZE = 1024 * 1024  # 1MB
 # After an `accept` that fails (no file descriptor left: EMFILE, ENFILE), the server waits this
-# many seconds and accepts again; the connection waits in the listener's backlog meanwhile
+# many seconds and accepts again; later connections wait in the listener's backlog meanwhile,
+# and the one whose accept failed can be reset, depending on the kernel
 _ACCEPT_RETRY_S = 0.1
+
+
+def _refuse_non_json_constant(name: str) -> NoReturn:
+    """``json.loads``'s ``parse_constant``: Python's reader takes ``NaN``, ``Infinity`` and
+    ``-Infinity`` as numbers, but JSON has no such value (RFC 8259, section 6), so a line that
+    holds one anywhere is no JSON and gets a parse error."""
+    raise ValueError(f"{name} is not JSON")
+
 
 # Custom error codes
 _ERR_STAGE_NOT_FOUND = -32001
@@ -934,11 +943,11 @@ class AgentRpcSource:
                     continue
 
                 try:
-                    request = json.loads(line.decode())
+                    request = json.loads(line.decode(), parse_constant=_refuse_non_json_constant)
                 except (ValueError, RecursionError):
                     # Any line the JSON reader cannot read: not JSON or not UTF-8 (a ValueError
-                    # each), nested deeper than its recursion limit, or an integer of more than
-                    # 4,300 digits
+                    # each, ``NaN``, ``Infinity`` and ``-Infinity`` included), nested deeper than
+                    # its recursion limit, or an integer of more than 4,300 digits
                     response = _json_rpc_error(-32700, "Parse error", None)
                 else:
                     response = await self._handle_request(request, send)

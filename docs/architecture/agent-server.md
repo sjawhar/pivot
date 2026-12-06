@@ -282,7 +282,7 @@ A `run` request that arrives during execution cancels the running run, which rep
 
 | Code | Name | Description |
 |------|------|-------------|
-| `-32700` | Parse error | A line that the server cannot read as JSON: it is not JSON, it is not UTF-8, it nests too deep, or it holds an integer of more than 4,300 digits. The reply has `"id": null` |
+| `-32700` | Parse error | A line that the server cannot read as JSON: it is not JSON, it is not UTF-8, it nests too deep, or it holds an integer of more than 4,300 digits. `NaN`, `Infinity` and `-Infinity` are not JSON, so a line that holds one anywhere, as the whole line, in `params` or in a list, gets this error, and nothing reaches the engine. The reply has `"id": null`, also for a line that would be a notification, and the connection stays open |
 | `-32600` | Invalid request | A JSON value that is not a valid request object (see below). Also "Request too large", a message of 1 MiB with no newline, after which the server closes the connection, and "Request id too long" (see [events_since](#events_since)). The reply has `"id": null` |
 | `-32601` | Method not found | Unknown RPC method |
 | `-32602` | Invalid params | Method parameters invalid, for example a `return_run_id` that is not a boolean |
@@ -296,7 +296,7 @@ A `run` request that arrives during execution cancels the running run, which rep
 - an array, empty or not (the server takes no batch), a number, a string, `true`, `false` or `null`
 - an object without `method`, without `"jsonrpc": "2.0"`, with `params` that is not an object, or with an `id` that is not a string, an integer or `null`
 
-**Notifications:** a request object without an `id` member is a notification. It gets no reply, also when its method is unknown or its parameters are bad. A request whose `id` is `null` is not a notification: it gets its reply, with `"id": null`. A line that holds only white space gets no reply.
+**Notifications:** a request object without an `id` member is a notification. It gets no reply, also when its method is unknown or its parameters are bad. A line that is not JSON is no notification: it gets `-32700`. A request whose `id` is `null` is not a notification: it gets its reply, with `"id": null`. A line that holds only white space gets no reply.
 
 ## Client Example
 
