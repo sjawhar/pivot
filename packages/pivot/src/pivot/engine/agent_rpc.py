@@ -688,6 +688,8 @@ class AgentRpcSource:
                     cache_dir=None,
                     allow_uncached_incremental=False,
                     checkout_missing=False,
+                    run_id=None,
+                    reply=None,
                 )
             )
             await send.send(event)

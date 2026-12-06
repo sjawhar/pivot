@@ -115,12 +115,15 @@ class OneShotSource:
             cache_dir=cache_dir,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            run_id=None,
+            reply=None,
         )
 
     @classmethod
     def from_request(cls, request: RunRequested) -> OneShotSource:
-        """A source that emits ``request`` as it is, such as a watch session's startup run
-        built with the session's run options (``Engine.session_request``)."""
+        """A source that emits ``request``'s run, such as a watch session's startup run built with
+        the session's run options (``Engine.session_request``), with no run id and no reply
+        stream: the engine makes the run's id when it starts it."""
         return cls(
             stages=request["stages"],
             force=request["force"],

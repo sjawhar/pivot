@@ -13,7 +13,7 @@ import pathlib
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Self
 
@@ -32,6 +32,7 @@ from pivot import (
     parameters,
     project,
     registry,
+    run_history,
     types,
 )
 from pivot import state_dir as state_dir_mod
@@ -55,6 +56,7 @@ from pivot.engine.types import (
     OutputChangeSummary,
     OutputEvent,
     PipelineReloaded,
+    RunReply,
     RunRequested,
     SinkState,
     SinkStateChanged,
@@ -88,7 +90,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
 
     import networkx as nx
-    from anyio.abc import TaskGroup
+    from anyio.abc import ObjectSendStream, TaskGroup
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
     from pivot.registry import RegistryStageInfo
@@ -213,6 +215,39 @@ class _MapRun:
     fail_fast: bool
 
 
+# The states of a stage that ``Engine.active_stages`` lists as running, and as pending
+_RUNNING_STATES = frozenset(
+    {
+        StageExecutionState.PREPARING,
+        StageExecutionState.WAITING_ON_LOCK,
+        StageExecutionState.RUNNING,
+    }
+)
+_PENDING_STATES = frozenset(
+    {StageExecutionState.PENDING, StageExecutionState.BLOCKED, StageExecutionState.READY}
+)
+
+
+@dataclass(slots=True)
+class _RunRecord:
+    """A run whose schedule is built, as ``Engine.active_stages`` reads it.
+
+    The scheduler keeps a run's states after the run ends, until the next run builds its
+    schedule, and it keeps a stage that this run blocked in state ``BLOCKED`` after the stage's
+    ``stage_completed``. The record says which run the states belong to, and which stages have
+    their result.
+    """
+
+    # The run's id: the record is the running run's only while this is ``_current_run_id``
+    run_id: str | None
+    # The run's templates (``Pipeline.map``), nodes of its schedule that are no stage; kept here
+    # because the run clears ``_map_run`` before it ends
+    templates: frozenset[str]
+    # Each stage that has a ``stage_completed`` in this run: ran, cached, failed, blocked or
+    # cancelled
+    completed: set[str] = field(default_factory=set[str])
+
+
 def _file_identity(path: pathlib.Path) -> tuple[int, int, int] | None:
     """``path``'s (inode, mtime, size), or None when it does not exist."""
     try:
@@ -237,7 +272,9 @@ def _same_options(first: RunRequested, second: RunRequested) -> bool:
     )
 
 
-def _merge_run_requests(earlier: RunRequested, later: RunRequested) -> RunRequested:
+def _merge_run_requests(
+    earlier: RunRequested, later: RunRequested, *, unnamed: Collection[str]
+) -> RunRequested:
     """One request that runs everything ``earlier`` and ``later`` would run, for two requests
     with the same options (``_same_options``): requests whose options differ run apart.
 
@@ -245,12 +282,23 @@ def _merge_run_requests(earlier: RunRequested, later: RunRequested) -> RunReques
     the stages are the union (None, all stages, wins), the merged run is forced if either was, and
     dependencies are resolved unless both ran single stages. The reason and the options come from
     ``later``, the newest request.
+
+    The id that a reply named wins, ``later``'s first, so the run it names runs both requests:
+    every id but those in ``unnamed``, which the engine made for the request of a run a restart
+    cancelled. Otherwise ``earlier``'s id wins, else ``later``'s. No caller merges two requests
+    whose ids a reply named (``Engine._joins``). Each request is answered when the engine first
+    takes it, so the merge carries no reply stream.
     """
     stages = (
         None
         if earlier["stages"] is None or later["stages"] is None
         else list(dict.fromkeys([*earlier["stages"], *later["stages"]]))
     )
+    named = [
+        run_id
+        for run_id in (later["run_id"], earlier["run_id"])
+        if run_id is not None and run_id not in unnamed
+    ]
     return RunRequested(
         type="run_requested",
         stages=stages,
@@ -265,7 +313,27 @@ def _merge_run_requests(earlier: RunRequested, later: RunRequested) -> RunReques
         cache_dir=later["cache_dir"],
         allow_uncached_incremental=later["allow_uncached_incremental"],
         checkout_missing=later["checkout_missing"],
+        run_id=named[0] if named else earlier["run_id"] or later["run_id"],
+        reply=None,
     )
+
+
+def _with_on_error(request: RunRequested, mode: OnError) -> RunRequested:
+    """``request`` with error mode ``mode`` (``Engine.set_on_error``)."""
+    changed = request.copy()
+    changed["on_error"] = mode
+    return changed
+
+
+async def _answer_run_request(reply: ObjectSendStream[RunReply] | None, answer: RunReply) -> None:
+    """Send a run request's one answer on its reply stream, then close the stream; nothing for a
+    request without one. A client that left before the answer (its receiver closed) loses it,
+    and its request still starts or joins its run."""
+    if reply is None:
+        return
+    with contextlib.suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
+        await reply.send(answer)
+    await reply.aclose()
 
 
 async def _run_in_daemon_thread[T](func: Callable[[], T]) -> T:
@@ -671,13 +739,21 @@ class Engine:
     _run_state: _RunState
     _run_task_group: TaskGroup | None
     # Requests made since the running run began, oldest first: one request for each set of run
-    # options (``_same_options``), each replayed in its own run once the run before it ends
+    # options (``_same_options``), each replayed in its own run once the run before it ends. A
+    # request whose id a reply named keeps it, and two such requests never merge (``_joins``)
     _restart_pending: list[RunRequested]
-    # The request of the run in progress; a restart that cancels it replays its stages too
+    # The request of the run in progress, with no id and no reply stream: a restart that cancels
+    # the run replays its stages too, and a missing input holds it back
     _running_request: RunRequested | None
     # The request of a run a restart cancelled, merged into the restart only when it replays;
     # an explicit cancel clears it, so that run's own stages stay cancelled
     _cancelled_request: RunRequested | None
+    # The ids made for the request of a run a restart cancelled (made then, before the
+    # restart's, so its replay never sorts after the restart), which no reply named: such an id
+    # wins no merge over a named one and needs no end when a reload empties its request. Every
+    # other id that a waiting request carries is one a reply named. Holds at most the ids of
+    # the waiting requests once a run starts.
+    _cancelled_run_ids: set[str]
     _reload_pending: set[str] | None
     _idle_condition: anyio.Condition
 
@@ -710,6 +786,8 @@ class Engine:
     _reload_done: anyio.Event
     # The running run's templates, or None when it has none
     _map_run: _MapRun | None
+    # The run in progress, or the latest one, once its schedule is built (``active_stages``)
+    _run_record: _RunRecord | None
     # Each source directory's (key, file key) pairs that the running or latest run read to
     # expand its templates (Pipeline.map); emptied when a run starts
     _expansion_keys: dict[types.ArtifactIdentity, list[tuple[str, str]]]
@@ -795,6 +873,7 @@ class Engine:
         self._restart_pending = list[RunRequested]()
         self._running_request = None
         self._cancelled_request = None
+        self._cancelled_run_ids = set[str]()
         self._reload_pending = None
         self._idle_condition = anyio.Condition()
 
@@ -820,6 +899,7 @@ class Engine:
         self._reload_done = anyio.Event()
         self._reload_done.set()
         self._map_run = None
+        self._run_record = None
         self._expansion_keys = dict[types.ArtifactIdentity, list[tuple[str, str]]]()
         self._expansion_failures = dict[str, str]()
         self._left_out_targets = dict[str, exceptions.DependencyNotFoundError]()
@@ -866,7 +946,53 @@ class Engine:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            run_id=None,
+            reply=None,
         )
+
+    def set_on_error(self, mode: OnError) -> None:
+        """Set the session's error mode, which each request the session makes from now on takes
+        (``session_request``), and the mode of each request that waits to run: each queued
+        restart, the request of a cancelled run that waits to replay, the request a missing input
+        holds, and the kept copy of the running run's request, which a restart's cancel or a
+        missing input holds back. The run in progress keeps the mode it started with. No two
+        waiting requests merge and no id changes, so each id a reply named still names its run.
+        """
+        self._session_on_error = mode
+        self._restart_pending = [_with_on_error(queued, mode) for queued in self._restart_pending]
+        if self._cancelled_request is not None:
+            self._cancelled_request = _with_on_error(self._cancelled_request, mode)
+        if self._running_request is not None:
+            self._running_request = _with_on_error(self._running_request, mode)
+        missing = self._missing_dependency_run
+        if missing is not None:
+            self._missing_dependency_run = replace(
+                missing, request=_with_on_error(missing.request, mode)
+            )
+
+    def active_stages(self) -> tuple[list[str], list[str]]:
+        """The stages of the run in progress that have no result yet, as ``(running, pending)``,
+        each in the schedule's order (``Scheduler.stage_states``): ``running`` holds those that
+        prepare, wait on an artifact lock or run, ``pending`` those that are pending, blocked or
+        ready. A template (``Pipeline.map``) is in neither; an instance it added is listed by its
+        state. Both are empty while no run is in progress, and until the run in progress builds
+        its schedule: the scheduler still holds an earlier run's states then."""
+        running, pending = list[str](), list[str]()
+        record = self._run_record
+        if (
+            self._state != EngineState.ACTIVE
+            or record is None
+            or record.run_id != self._current_run_id
+        ):
+            return running, pending
+        for name, state in self._scheduler.stage_states.items():
+            if name in record.templates or name in record.completed:
+                continue
+            if state in _RUNNING_STATES:
+                running.append(name)
+            elif state in _PENDING_STATES:
+                pending.append(name)
+        return running, pending
 
     def expansion_keys(self, template: str) -> frozenset[str] | None:
         """The keys of the files of template ``template``'s source directory (``Pipeline.map``)
@@ -978,15 +1104,21 @@ class Engine:
             await self._output_recv.aclose()
 
     async def emit(self, event: OutputEvent) -> None:
-        """Emit an output event to all sinks.
+        """Emit an output event to all sinks, stamped with the id of the run in progress (``""``
+        between runs).
 
         Silently drops events if the output channel is closed (during shutdown).
         """
+        await self._emit_stamped(event, self._current_run_id or "")
+
+    async def _emit_stamped(self, event: OutputEvent, run_id: str) -> None:
+        """Emit ``event`` stamped with ``run_id``, whatever run is in progress (``emit``): the end
+        of a request dropped before its run started carries the id its reply named
+        (``_end_unrun_request``). Changes neither the engine's state nor its run."""
         if self._output_send:
             with contextlib.suppress(anyio.ClosedResourceError):
-                seq = self._next_seq()
-                event["seq"] = seq
-                event["run_id"] = self._current_run_id or ""
+                event["seq"] = self._next_seq()
+                event["run_id"] = run_id
                 await self._output_send.send(event)
 
     def _next_seq(self) -> int:
@@ -1327,25 +1459,45 @@ class Engine:
         the cancelled run's stages out of the replay.
         ``recover_missing`` is only set after a filesystem event was admitted as a
         missing-input recovery.
+
+        A request that carries a reply stream (an RPC ``run`` with ``return_run_id``) is answered
+        here, once, on every path (``_answer_run_request``): with the id of the run it starts, of
+        the queued run it joins or of the waiting request it merges with, or with the pipeline
+        error when the engine refuses it. Only such a request gets its id when it is queued, as
+        does the request of a run a restart cancels, whose id is made before the restart's; every
+        other request gets its id when its run starts, and a run's id names no later run. The
+        engine keeps each request without its reply stream, so a replay, which comes back here,
+        answers nothing.
         """
+        reply = event["reply"]
+        event = event.copy()
+        event["reply"] = None
         if self._pipeline_error is not None:
             missing = self._missing_dependency_run
             if missing is None or not recover_missing:
                 _logger.debug("Pipeline invalid - ignoring run request until it is fixed")
+                await _answer_run_request(reply, RunReply(run_id=None, error=self._pipeline_error))
                 return
-            event = _merge_run_requests(missing.request, event)
+            event = _merge_run_requests(missing.request, event, unnamed=self._cancelled_run_ids)
 
         if self._run_state == _RunState.RUNNING:
-            # Coalesce: hold the cancelled run's request apart, queued only at replay
+            # Coalesce: hold the cancelled run's request apart, queued only at replay, under an
+            # id made now, before the restart's, so its replay never sorts after the restart
             assert self._running_request is not None
-            self._cancelled_request = self._running_request
-            self._queue_restart(event)
+            cancelled_id = run_history.generate_run_id()
+            self._cancelled_run_ids.add(cancelled_id)
+            cancelled = self._running_request.copy()
+            cancelled["run_id"] = cancelled_id
+            self._cancelled_request = cancelled
+            run_id = self._queue_restart(event, name=reply is not None)
             await self._handle_cancel_requested()
+            await _answer_run_request(reply, RunReply(run_id=run_id, error=None))
             return
 
         if self._run_state == _RunState.CANCELLING:
             # Wait for the stopping run and join the restarts queued behind it
-            self._queue_restart(event)
+            run_id = self._queue_restart(event, name=reply is not None)
+            await _answer_run_request(reply, RunReply(run_id=run_id, error=None))
             return
 
         self._queue_cancelled_request()
@@ -1354,12 +1506,22 @@ class Engine:
             # A run starts while restarts wait when a reload's re-run or a missing-input
             # recovery starts, or when a request arrives while a reload deferred to a run's end
             # imports the edited code; it runs those with its options too
-            pending = self._drop_removed_stages(pending)
-            if pending is not None:
-                event = _merge_run_requests(pending, event)
+            kept = self._drop_removed_stages(pending)
+            if kept is None:
+                await self._end_unrun_request(pending)
+            else:
+                event = _merge_run_requests(kept, event, unnamed=self._cancelled_run_ids)
 
+        # The run spends its id: the copy kept for a replay (a restart's cancel, a missing
+        # input) has none, and of the cancelled runs' ids only those still waiting stay
+        run_id = event["run_id"] or run_history.generate_run_id()
+        running = event.copy()
+        running["run_id"] = None
+        self._cancelled_run_ids.intersection_update(
+            queued["run_id"] for queued in self._restart_pending
+        )
         self._run_state = _RunState.RUNNING
-        self._running_request = event
+        self._running_request = running
 
         # Clear cancel event before starting new execution
         self._cancel_event = anyio.Event()  # Reset by creating new event
@@ -1367,17 +1529,16 @@ class Engine:
         # Reset stage indices for this run
         self._stage_indices.clear()
 
-        # Generate run_id before ACTIVE event so it's stamped on all run events
-        from pivot import run_history
-
-        self._current_run_id = run_history.generate_run_id()
+        # Set run_id before ACTIVE event so it's stamped on all run events
+        self._current_run_id = run_id
 
         # Emit state transition: IDLE -> ACTIVE
         self._state = EngineState.ACTIVE
         await self.emit(EngineStateChanged(type="engine_state_changed", state=EngineState.ACTIVE))
 
         assert self._run_task_group is not None
-        self._run_task_group.start_soon(self._run_execution_task, event)
+        self._run_task_group.start_soon(self._run_execution_task, running)
+        await _answer_run_request(reply, RunReply(run_id=run_id, error=None))
 
     async def _run_execution_task(self, event: RunRequested) -> None:
         """Execute a run in a background task within the run task group.
@@ -1449,26 +1610,60 @@ class Engine:
                 )
                 self._current_run_id = None
 
-    def _queue_restart(self, request: RunRequested) -> None:
-        """Queue ``request`` to replay once the runs before it end, merged into the queued
-        request with the same options, if there is one."""
+    def _queue_restart(self, request: RunRequested, *, name: bool = False) -> str | None:
+        """Queue ``request`` to replay once the runs before it end, merged into the first queued
+        request it joins (``_joins``), if there is one.
+
+        With ``name``, for a request whose client waits for its id, returns the id of the queued
+        request it ends in: that request's id when a reply named it already, else a new id, which
+        the queued request takes. Returns None without ``name``.
+        """
         for index, queued in enumerate(self._restart_pending):
-            if _same_options(queued, request):
-                self._restart_pending[index] = _merge_run_requests(queued, request)
-                return
-        self._restart_pending.append(request)
+            if self._joins(queued, request):
+                self._restart_pending[index] = _merge_run_requests(
+                    queued, request, unnamed=self._cancelled_run_ids
+                )
+                break
+        else:
+            index = len(self._restart_pending)
+            self._restart_pending.append(request)
+        if not name:
+            return None
+        queued = self._restart_pending[index]
+        run_id = queued["run_id"]
+        if run_id is None or run_id in self._cancelled_run_ids:
+            run_id = run_history.generate_run_id()
+            named = queued.copy()
+            named["run_id"] = run_id
+            self._restart_pending[index] = named
+        return run_id
 
     def _take_queued(self, request: RunRequested) -> RunRequested | None:
-        """Remove and return the queued request with ``request``'s options, if there is one."""
+        """Remove and return the first queued request that ``request`` joins (``_joins``), if
+        there is one."""
         for index, queued in enumerate(self._restart_pending):
-            if _same_options(queued, request):
+            if self._joins(queued, request):
                 return self._restart_pending.pop(index)
         return None
 
+    def _is_named(self, run_id: str | None) -> bool:
+        """Whether ``run_id``, a waiting request's id, is one a reply named: every id but those
+        made for the request of a run a restart cancelled (``_cancelled_run_ids``)."""
+        return run_id is not None and run_id not in self._cancelled_run_ids
+
+    def _joins(self, queued: RunRequested, request: RunRequested) -> bool:
+        """Whether ``request`` merges into ``queued``: their options match (``_same_options``),
+        and not both wait under an id a reply named. ``set_on_error`` can make the options of two
+        such requests equal, and a merge would make the two runs that the replies named one."""
+        return _same_options(queued, request) and not (
+            self._is_named(queued["run_id"]) and self._is_named(request["run_id"])
+        )
+
     def _queue_cancelled_request(self) -> None:
-        """Put the cancelled run's request first in the queue, merged with the queued request
-        with its options, if there is one. A run is cancelled only for a restart, so its request
-        replays even when a reload removed every stage of the restarts that cancelled it.
+        """Put the cancelled run's request first in the queue, merged with the first queued
+        request it joins (``_joins``), if there is one. A run is cancelled only for a restart, so
+        its request replays even when a reload removed every stage of the restarts that cancelled
+        it. Its own id, which no reply named, needs no end when a reload empties it.
 
         The cancelled run's request is held apart until now so an explicit cancel made after the
         restart was queued can still drop it. It loses here the stages the loaded pipeline no
@@ -1484,7 +1679,10 @@ class Engine:
             return
         queued = self._take_queued(cancelled)
         self._restart_pending.insert(
-            0, cancelled if queued is None else _merge_run_requests(cancelled, queued)
+            0,
+            cancelled
+            if queued is None
+            else _merge_run_requests(cancelled, queued, unnamed=self._cancelled_run_ids),
         )
 
     async def _replay_restarts(self) -> None:
@@ -1496,15 +1694,38 @@ class Engine:
             if self._restart_pending:
                 await self._handle_run_requested(self._restart_pending.pop(0))
 
-    def _drop_removed_stages_from_queue(self) -> None:
+    async def _drop_removed_stages_from_queue(self) -> None:
         """Take the stages a reload removed out of every request queued to replay; drop a
-        request left with none. The cancelled run's request stays apart, so an explicit cancel
-        can still drop it, and loses them when it is queued (``_queue_cancelled_request``)."""
-        self._restart_pending = [
-            kept
-            for request in self._restart_pending
-            if (kept := self._drop_removed_stages(request)) is not None
-        ]
+        request left with none, and end the id a reply named for it (``_end_unrun_request``).
+        The queue changes before the first await, so a run that ends meanwhile replays none of
+        those stages. The cancelled run's request stays apart, so an explicit cancel can still
+        drop it, and loses them when it is queued (``_queue_cancelled_request``)."""
+        kept_requests = list[RunRequested]()
+        emptied = list[RunRequested]()
+        for request in self._restart_pending:
+            kept = self._drop_removed_stages(request)
+            if kept is None:
+                emptied.append(request)
+            else:
+                kept_requests.append(kept)
+        self._restart_pending = kept_requests
+        for request in emptied:
+            await self._end_unrun_request(request)
+
+    async def _end_unrun_request(self, request: RunRequested) -> None:
+        """End the id of a queued request dropped before its run started, because a reload
+        removed every stage it names, as a run of no stage when a reply named that id:
+        ``engine_state_changed`` with state ``active``, then with state ``idle``, both carrying
+        the id and nothing between them, so a client that waits on it sees its end. The engine's
+        own state and run stay as they are. An id no reply named (a cancelled run's request) or
+        no id needs no end."""
+        run_id = request["run_id"]
+        if run_id is None or run_id in self._cancelled_run_ids:
+            return
+        for state in (EngineState.ACTIVE, EngineState.IDLE):
+            await self._emit_stamped(
+                EngineStateChanged(type="engine_state_changed", state=state), run_id
+            )
 
     def _current_targets(self, names: list[str]) -> list[str]:
         """The names of ``names`` the loaded pipeline still holds, in their order.
@@ -1675,7 +1896,7 @@ class Engine:
         """Orchestrate parallel stage execution with the async event loop."""
         import datetime
 
-        from pivot import discovery, run_history
+        from pivot import discovery
         from pivot import exceptions as pivot_exceptions
 
         self._left_out_targets = dict[str, exceptions.DependencyNotFoundError]()
@@ -1958,6 +2179,7 @@ class Engine:
             effective_max_workers,
             stage_resources=stage_resources,
             resource_capacity=capacities,
+            templates=run_templates,
         )
 
         # Worker pool is created lazily on first worker dispatch (see _ensure_worker_pool).
@@ -2430,8 +2652,11 @@ class Engine:
         *,
         stage_resources: dict[str, dict[str, int]] | None = None,
         resource_capacity: dict[str, int] | None = None,
+        templates: Collection[str] = (),
     ) -> None:
-        """Initialize orchestration state for a new execution."""
+        """Initialize orchestration state for a new execution: the run's schedule, and the record
+        of the run that ``active_stages`` reads from then on, with the run's ``templates``
+        (``Pipeline.map``)."""
         self._futures.clear()
         self._deferred_events.clear()
 
@@ -2445,6 +2670,8 @@ class Engine:
             stage_resources=stage_resources,
             resource_capacity=resource_capacity,
         )
+        # The scheduler holds this run's states from here on
+        self._run_record = _RunRecord(run_id=self._current_run_id, templates=frozenset(templates))
         self._effective_max_workers = max_workers
         self._first_submission_workers = self._scheduler.resource_width(limit=max_workers)
 
@@ -2902,7 +3129,7 @@ class Engine:
         artifact locks it was decided under, so a skip takes no thread hop more than it did
         before. None, for a run that commits nothing, writes neither.
         """
-        from pivot import reads, run_history
+        from pivot import reads
         from pivot import skip as skip_mod
 
         deps = stage_info["deps"]
@@ -3261,7 +3488,7 @@ class Engine:
         )
         if "display_reason" in result:
             completed["display_reason"] = result["display_reason"]
-        await self.emit(completed)
+        await self._emit_stage_completed(completed)
 
         # Release scheduler-held resources before downstream stages are considered.
         try:
@@ -3344,7 +3571,7 @@ class Engine:
             input_hash=None,
         )
         stage_index, total_stages = self._get_stage_index(stage_name)
-        await self.emit(
+        await self._emit_stage_completed(
             StageCompleted(
                 type="stage_completed",
                 stage=stage_name,
@@ -3358,6 +3585,14 @@ class Engine:
                 output_summary=None,
             )
         )
+
+    async def _emit_stage_completed(self, completed: StageCompleted) -> None:
+        """Emit ``completed``, a stage's result in this run, and record that the stage has it:
+        the scheduler keeps a stage this run blocked in state ``BLOCKED`` after its result
+        (``active_stages``)."""
+        if self._run_record is not None:
+            self._run_record.completed.add(completed["stage"])
+        await self.emit(completed)
 
     def _write_run_history(
         self,
@@ -3377,8 +3612,6 @@ class Engine:
         outlive an edit of ``core.state_dir``, so the manifest of a finished run is never sent
         to a directory the next run would use.
         """
-        from pivot import run_history
-
         stages_records = dict[str, run_history.StageRunRecord]()
         for name, summary in results.items():
             input_hash = summary["input_hash"]
@@ -3741,11 +3974,12 @@ class Engine:
 
         # Reload registry - returns the old stages on success, the error message on failure
         reload_result = await self._reload_registry()
-        # Before any await and before the re-run starts: the requests queued to replay lose the
-        # stages the reload removed. The cancelled run's request loses them when it is queued,
-        # since the re-run can cancel a run that started during the import and so is cancelled
-        # only after this. A rejected reload keeps the old pipeline, so nothing changes then.
-        self._drop_removed_stages_from_queue()
+        # Before any other await and before the re-run starts: the requests queued to replay lose
+        # the stages the reload removed, and a request left with none ends the id a reply named
+        # for it. The cancelled run's request loses them when it is queued, since the re-run can
+        # cancel a run that started during the import and so is cancelled only after this. A
+        # rejected reload keeps the old pipeline, so nothing changes then.
+        await self._drop_removed_stages_from_queue()
 
         if isinstance(reload_result, str):
             _logger.error(

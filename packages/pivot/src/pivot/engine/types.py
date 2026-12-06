@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict
 if TYPE_CHECKING:
     import pathlib
 
+    from anyio.abc import ObjectSendStream
     from anyio.streams.memory import MemoryObjectSendStream
 
     from pivot.types import ArtifactIdentity, CompletionType, OnError, StageExplanation
@@ -18,6 +19,7 @@ __all__ = [
     "DataArtifactChanged",
     "CodeOrConfigChanged",
     "RunRequested",
+    "RunReply",
     "CancelRequested",
     "InputEvent",
     # Output events
@@ -115,6 +117,23 @@ class RunRequested(TypedDict):
     cache_dir: pathlib.Path | None
     allow_uncached_incremental: bool
     checkout_missing: bool
+    # The id the run of this request runs under, once one is set while the request waits: the
+    # one the engine named on its reply stream, or the one it made for the request of a run a
+    # restart cancelled. None until then: the engine makes the id when the run starts.
+    run_id: str | None
+    # Where the engine sends its one answer to this request (``RunReply``), or None: an RPC
+    # ``run`` with ``return_run_id: true`` carries one. The stream needs room for that answer.
+    reply: ObjectSendStream[RunReply] | None
+
+
+class RunReply(TypedDict):
+    """The engine's one answer to a run request that carries a reply stream: the id of the run
+    that runs it, the one it starts or the queued one it joins, or why the engine refused it.
+    Exactly one of the two is not None."""
+
+    run_id: str | None
+    # The pipeline error when the engine refuses the request because the pipeline is invalid
+    error: str | None
 
 
 class CancelRequested(TypedDict):
