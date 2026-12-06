@@ -52,7 +52,8 @@ sandbox that forbids process signals included:
   test_explicit_cancel_drops_the_cancelled_run_when_a_reload_empties_its_restart,
   test_run_that_starts_as_a_run_ends_carries_the_id_its_reply_named,
   test_run_that_starts_as_a_run_ends_after_a_reload_that_starts_no_run_carries_its_id,
-  test_cancelled_run_merged_with_a_queued_request_drops_the_stages_a_reload_removed;
+  test_cancelled_run_merged_with_a_queued_request_drops_the_stages_a_reload_removed,
+  test_queued_empty_stage_list_stays_every_stage_when_a_request_joins_it;
 - ``set_on_error`` and the requests that wait: test_set_on_error_reaches_a_queued_restart,
   test_set_on_error_reaches_a_held_request, test_set_on_error_merges_no_two_waiting_requests,
   test_set_on_error_during_a_run_reaches_its_restart,
@@ -2800,6 +2801,27 @@ async def test_cancelled_run_merged_with_a_queued_request_drops_the_stages_a_rel
 
     assert [run.stages for run in queue.runs] == [["p/a"], ["p/a", "p/b"]], (
         f"the merged replay kept a stage the pipeline lacks: the runs were {queue.runs}"
+    )
+
+
+@pytest.mark.anyio
+async def test_queued_empty_stage_list_stays_every_stage_when_a_request_joins_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run R of ``p/a`` is in progress; a restart Q with ``stages`` ``[]``, which names every
+    stage as no list does, cancels it, and a later request of ``p/b`` joins Q in the queue. The
+    merge keeps every stage (``Engine._merge_run_requests``), and so does R's request merged into
+    it at R's end: the replay runs every stage, not ``p/a`` and ``p/b`` alone."""
+    async with _helper_queue_engine(monkeypatch) as queue:
+        eng = queue.eng
+        await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
+        await anyio.wait_all_tasks_blocked()
+        await eng._handle_run_requested(_helper_rpc_request(eng, [], None))
+        await eng._handle_run_requested(_helper_rpc_request(eng, ["p/b"], None))
+        queue.release.set()
+
+    assert [run.stages for run in queue.runs] == [["p/a"], None], (
+        f"the replay of a request for every stage ran fewer: the runs were {queue.runs}"
     )
 
 

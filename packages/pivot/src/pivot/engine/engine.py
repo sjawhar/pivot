@@ -1733,9 +1733,9 @@ class Engine:
         with the same options (``_same_options``): requests whose options differ run apart.
 
         A restart replays this instead of ``later`` alone, so it never narrows what was going to
-        run: the stages are the union (None, all stages, wins), the merged run is forced if
-        either was, and dependencies are resolved unless both ran single stages. The reason and
-        the options come from ``later``, the newest request.
+        run: the stages are the union (no list or an empty list, all stages, wins), the merged
+        run is forced if either was, and dependencies are resolved unless both ran single
+        stages. The reason and the options come from ``later``, the newest request.
 
         The id is the one a reply named (``_is_named``) when either request has one, so the run
         it names runs both requests; else ``earlier``'s id, else ``later``'s. Two ids a reply
@@ -1744,7 +1744,7 @@ class Engine:
         """
         stages = (
             None
-            if earlier["stages"] is None or later["stages"] is None
+            if not earlier["stages"] or not later["stages"]
             else list(dict.fromkeys([*earlier["stages"], *later["stages"]]))
         )
         return RunRequested(
