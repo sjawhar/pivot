@@ -194,33 +194,65 @@ def test_a_refused_mapping_key_neither_string_nor_integer_is_named_in_its_file(
     )
 
 
+def test_a_refused_nan_key_is_named_in_the_project_file(tmp_path: pathlib.Path) -> None:
+    """A project resource key YAML reads as NaN, which equals no value, itself included, is
+    named in the project file that holds it, not taken for a key no file holds and named in the
+    global file; no global file exists."""
+    root, home = _helper_project(tmp_path, b"resources:\n  .nan: 1\n")
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config resources in {_helper_project_file(root)}: nan; "
+        + "expected Input should be a valid string",
+    )
+
+
 @pytest.mark.parametrize(
-    ("project_config", "clause"),
+    ("project_config", "global_config", "clause"),
     [
         pytest.param(
             b'remotes:\n  "[key]": s3://b/p\n',
-            "Invalid config remotes.[key] in {file}: 's3://b/p'; "
+            None,
+            "Invalid config remotes.[key] in {project_file}: 's3://b/p'; "
             + "Invalid remote name '[key]': must be alphanumeric, hyphens, or underscores",
             id="remote",
         ),
         pytest.param(
             b'resources:\n  "[key]": 0\n',
-            "Invalid config resources.[key] in {file}: 0; expected Input should be greater than 0",
+            None,
+            "Invalid config resources.[key] in {project_file}: 0; "
+            + "expected Input should be greater than 0",
             id="resource",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: s3://b/p\n",
+            b'remotes:\n  "[key]": s3://b/p\n',
+            "Invalid config remotes.[key] in {global_file}: 's3://b/p'; "
+            + "Invalid remote name '[key]': must be alphanumeric, hyphens, or underscores",
+            id="global-remote",
         ),
     ],
 )
 def test_a_refused_value_at_a_key_named_like_pydantic_s_key_marker_is_named_by_its_key(
-    tmp_path: pathlib.Path, project_config: bytes, clause: str
+    tmp_path: pathlib.Path, project_config: bytes, global_config: bytes | None, clause: str
 ) -> None:
     """A remote or a resource literally named `[key]`, the part pydantic's location gives a
     refused mapping key, is a refused value, not a refused key: it is named by its own key in
-    the project file; no global file exists."""
-    root, home = _helper_project(tmp_path, project_config)
+    the file that holds it, the project file when no global file exists, the global file when
+    only the global file holds it."""
+    root, home = _helper_project(tmp_path, project_config, global_config)
 
     proc = helpers.run_pivot(root, home, "status")
 
-    _helper_fails_with(proc, "Error: " + clause.format(file=_helper_project_file(root)))
+    _helper_fails_with(
+        proc,
+        "Error: "
+        + clause.format(
+            project_file=_helper_project_file(root), global_file=_helper_global_file(home)
+        ),
+    )
 
 
 def test_a_refused_global_null_key_is_not_taken_for_a_project_string_key(
@@ -239,6 +271,51 @@ def test_a_refused_global_null_key_is_not_taken_for_a_project_string_key(
         proc,
         f"Error: Invalid config remotes in {_helper_global_file(home)}: None; "
         + "expected Input should be a valid string",
+    )
+
+
+@pytest.mark.parametrize(
+    ("project_config", "global_config", "clause"),
+    [
+        pytest.param(
+            b'resources:\n  "None": 1\n',
+            b"resources:\n  ~: 0\n",
+            "Invalid config resources in {global_file}: None; "
+            + "expected Input should be a valid string. "
+            + "Invalid config resources in {global_file}: 0; "
+            + "expected Input should be greater than 0",
+            id="global-null-key-beside-project-string-key-None",
+        ),
+        pytest.param(
+            b"resources:\n  1: 2\n",
+            b'resources:\n  "1": 0\n',
+            "Invalid config resources.1 in {global_file}: 0; "
+            + "expected Input should be greater than 0. "
+            + "Invalid config resources in {project_file}: 1; "
+            + "expected Input should be a valid string",
+            id="global-string-key-1-beside-project-integer-key-1",
+        ),
+    ],
+)
+def test_a_refused_value_is_named_in_the_file_that_holds_its_own_key(
+    tmp_path: pathlib.Path, project_config: bytes, global_config: bytes, clause: str
+) -> None:
+    """A refused value is named in the file that holds its own key, never in a file that holds
+    a key of another type pydantic's location writes the same way: the value 0 at the global
+    null key is the global file's, though the project file holds the string key `"None"`, and
+    the value 0 at the global string key `"1"` is the global file's, though the project file
+    holds the integer key 1. The clauses follow the merged mapping's order, the global file's
+    keys first."""
+    root, home = _helper_project(tmp_path, project_config, global_config)
+
+    proc = helpers.run_pivot(root, home, "status")
+
+    _helper_fails_with(
+        proc,
+        "Error: "
+        + clause.format(
+            project_file=_helper_project_file(root), global_file=_helper_global_file(home)
+        ),
     )
 
 
