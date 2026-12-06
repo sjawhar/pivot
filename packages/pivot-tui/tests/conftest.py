@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import importlib.util
 import linecache
 import logging
 import multiprocessing as mp
+import os
 import pathlib
 import subprocess
 import sys
@@ -17,11 +19,28 @@ from typing import TYPE_CHECKING, cast
 import click.testing
 import pytest
 
-from pivot import project
-from pivot.compose import Pipeline
-from pivot.config import io as config_io
-from pivot.executor import core as executor_core
-from pivot.registry import PipelineLike, StageRegistry
+# pivot's tests/shell_isolation.py runs before the first `from pivot` below: pivot.metrics reads
+# PIVOT_METRICS when it is imported. It is loaded by path, which keeps pivot's tests directory off
+# sys.path, under the name pivot's conftest uses, so in a run of both suites both conftests bind
+# the fixtures of one module.
+_SHELL_ISOLATION = "pivot_tests_shell_isolation"
+if _SHELL_ISOLATION not in sys.modules:
+    _spec = importlib.util.spec_from_file_location(
+        _SHELL_ISOLATION,
+        pathlib.Path(__file__).resolve().parents[2] / "pivot" / "tests" / "shell_isolation.py",
+    )
+    assert _spec is not None and _spec.loader is not None
+    sys.modules[_SHELL_ISOLATION] = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(sys.modules[_SHELL_ISOLATION])
+sys.modules[_SHELL_ISOLATION].isolate_from_shell(os.environ)
+isolate_session_home = sys.modules[_SHELL_ISOLATION].isolate_session_home
+isolate_home = sys.modules[_SHELL_ISOLATION].isolate_home
+
+from pivot import project  # noqa: E402
+from pivot.compose import Pipeline  # noqa: E402
+from pivot.config import io as config_io  # noqa: E402
+from pivot.executor import core as executor_core  # noqa: E402
+from pivot.registry import PipelineLike, StageRegistry  # noqa: E402
 
 # Add tests directory to sys.path so pivot_tui_test_helpers.py can be imported. Its name is unique:
 # a full-suite run imports pivot's tests in the same process, and their projects have `helpers.py`.
