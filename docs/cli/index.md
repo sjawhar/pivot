@@ -60,10 +60,10 @@ All commands support:
   also apply to raw config inspection. Refused remote values that are neither text nor bytes
   show only their kind in validation errors (see `config list`). An scp-like `git@host:path` is
   not a URL: the URL rule leaves it as typed, but as a remote URL or a remote name it shows as
-  `***` (`***:<n>` for a name in a raw listing). A remote name that no remote has, given to
-  `--remote` or read from `default_remote` (in this project, or in the source repository of
-  `pivot import`), shows as `***` in the error when it holds `@`, `:`, `/` or a control
-  character, and as written otherwise:
+  `***` (`***:<n>` for the name of a `remotes` entry in a raw listing). A remote name that no
+  remote has, given to `--remote` or read from `default_remote` (in this project, or in the
+  source repository of `pivot import`), shows as `***` in the error when it holds `@`, `:`, `/`
+  or a control character, and as written otherwise:
   `pivot push --remote 's3://u:pw@bucket/x'` prints `Error: Remote '***' not found`.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
