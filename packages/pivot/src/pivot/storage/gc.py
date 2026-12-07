@@ -202,8 +202,6 @@ REMEDY_RECORD = (
     + "record\n(finish the merge that left it, or restore it from git), then collect again; or "
     + "collect with the\npivot that wrote it."
 )
-# The two openings of a listing remedy: when no copy of the listing that fits can be read, and
-# when the cache's copy holds other bytes. The steps for the kind of record follow either.
 _LISTING_BACK = (
     "That directory's files are unknown until its listing is back. For a listing that cannot\nbe "
     + "read, give access back to the path named above (the file, or a directory above it).\n"
@@ -307,7 +305,6 @@ REMEDY_TREE_LINK_MISMATCH = (
     + "workspace link named above (a killed run's backup, .pivot_backup_<token>.*, can leave\n"
     + "one). Then collect again."
 )
-# For two copies of a `.pvt`'s listing that both hash to the directory and differ
 REMEDY_PVT_COLLISION = (
     "Two copies of that directory's listing, the committed `.pvt.listing` and the cache's\n"
     + "copy named above, hash to the directory hash but hold other bytes (an XXH64 collision,\n"
@@ -337,8 +334,6 @@ class _ListingCause(enum.Enum):
     another file count or size than the record holds."""
 
 
-# The kind of record whose read finds a directory's listing it cannot use: a stage lock, a
-# run-cache row, a `.pvt`, or a workspace link to a whole-directory tree
 _RecordKind = Literal["lock", "row", "pvt", "link"]
 
 # Only a `.pvt`'s read compares a committed copy with the cache's, so only it meets a collision

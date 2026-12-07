@@ -402,8 +402,7 @@ class CorruptListingError(CacheError):
 
     Each subclass names one kind of refusal. Every handler of this class catches them all, and
     the plain CLI prints only the message: only ``repro --tui``'s shutdown text, which names the
-    error's class (``cli._run_common.run_tui_with_engine``), shows a subclass's name where a
-    pivot from before that subclass showed ``CorruptListingError``."""
+    error's class (``cli._run_common.run_tui_with_engine``), shows a subclass's name."""
 
     REMEDY: ClassVar[str] = (
         "`pivot repro --force <stage>` rewrites a stage's listing and `pivot track --force "

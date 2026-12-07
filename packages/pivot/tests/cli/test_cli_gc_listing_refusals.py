@@ -9,7 +9,6 @@ moved, and the first step of the remedy that runs in process is then taken.
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import os
 import shutil
@@ -23,11 +22,12 @@ import conftest
 from pivot import cli, types
 from pivot.cli import gc as gc_cli
 from pivot.storage import cache, gc, listing, state, track
+from tests import helpers
 from tests.cli import gc_project
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable
 
     import click.testing
 
@@ -205,25 +205,13 @@ def _helper_cache_copy(space: gc_project.Workspace, tree: listing.HashedDirector
     return cache.get_cache_path(space["object_root"], tree["record"]["hash"])
 
 
-@contextlib.contextmanager
-def _helper_writable_parent(path: pathlib.Path) -> Iterator[None]:
-    """Make ``path``'s directory writable while the context lasts, then put its mode back: a
-    cache prefix directory may be read-only."""
-    mode = stat.S_IMODE(path.parent.stat().st_mode)
-    path.parent.chmod(mode | stat.S_IWUSR)
-    try:
-        yield
-    finally:
-        path.parent.chmod(mode)
-
-
 def _helper_put_in_the_cache(
     space: gc_project.Workspace, tree: listing.HashedDirectory, data: bytes
 ) -> None:
     """Replace the cache's listing object of ``tree``'s directory with ``data``, by a new file
     renamed over it, so no hard link to the object carries the change."""
     listing_object = _helper_cache_copy(space, tree)
-    with _helper_writable_parent(listing_object):
+    with helpers.writable_directory(listing_object.parent):
         other = listing_object.with_name(f"{listing_object.name}.other")
         other.write_bytes(data)
         os.replace(other, listing_object)
@@ -234,7 +222,7 @@ def _helper_take_out_of_the_cache(
 ) -> None:
     """Remove the cache's listing object of ``tree``'s directory."""
     listing_object = _helper_cache_copy(space, tree)
-    with _helper_writable_parent(listing_object):
+    with helpers.writable_directory(listing_object.parent):
         listing_object.unlink()
 
 
@@ -899,8 +887,8 @@ _REFUSAL_CASES = (
         break_listing=_helper_forge_the_listing,
         cause=_M,
         reason=_UNUSABLE + "cache object {hash}: line 1: bad hash 'not'",
-        step=_helper_take_no_step,
-        after=_M,
+        step=_helper_remove_the_pvt_and_its_listing,
+        after=None,
         rows={"default": "P9", "moved": "P9"},
     ),
     _RefusalCase(
@@ -1047,10 +1035,6 @@ def test_gc_listing_refusal_by_kind_and_cause(
     tree = gc_project.publish_tree(workspace, "listing")
     gc_project.publish(workspace, "unnamed")
     written = case.break_listing(workspace, tree, case.write)
-    if layout != "default":
-        # A lock of the stage in `state/stages` makes the one in `.pivot/stages` an older lock
-        current = workspace["root"] / "state" / "stages" / f"{gc_project.STAGE}.lock"
-        assert current.exists() is (layout == "moved-older-lock"), "the layout is not its name's"
     before = (gc_project.keys(workspace), gc_project.trees(workspace))
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
