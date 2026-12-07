@@ -1693,6 +1693,45 @@ def test_a_function_goes_on_with_its_version_beside_a_kept_module_whose_dict_rea
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
 @pytest.mark.parametrize(
+    "in_worker",
+    [
+        pytest.param(False, id="kept-by-a-pool-child"),
+        pytest.param(True, id="made-for-a-job"),
+    ],
+)
+def test_a_module_whose_dict_read_raises_takes_what_its_version_loads_next(
+    monkeypatch: pytest.MonkeyPatch, in_worker: bool
+) -> None:
+    """A module of a version that a pool's ``spawn`` or ``forkserver`` child keeps
+    (``executor_core._MODULES``), or that a worker made for its job, loads back to the task or the
+    stage, which can make it an instance of a ``ModuleType`` subclass whose ``__dict__`` read
+    raises (``_helper_make_dict_read_raise``): that module of the version and a function of the
+    version, sent again in one message, load as the same module and into its dictionary, so each
+    reads the value the task set, and nothing reads the module's ``__dict__``."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    records = {"wp_shared": "v1"}
+    reads = list[str]()
+    with contextlib.ExitStack() as stack:
+        if in_worker:
+            stage = _helper_held_copies(monkeypatch, "def run():\n    return 1\n", "wp_stage")
+            stack.enter_context(executor_core._job_scope({"func": stage["run"]}))
+        module = _helper_send(monkeypatch, shared, records, in_worker=in_worker)
+        _helper_make_dict_read_raise(module, reads)
+        module.MODEL = 3
+
+        loaded_module, get_model = _helper_send(
+            monkeypatch, (shared, shared.get_model), records, in_worker=in_worker
+        )
+
+        assert get_model() == 3, "the function should read the value the task set"
+
+    assert loaded_module is module, "the module should load as the same module"
+    assert module.MODEL == 3, "the module should keep the value the task set"
+    assert reads == [], "nothing should read the module's __dict__"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+@pytest.mark.parametrize(
     "records",
     [
         pytest.param({"wp_shared": "v1"}, id="functions-without-a-version"),
