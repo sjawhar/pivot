@@ -66,6 +66,11 @@ def restore_staging_path(path: pathlib.Path, token: str | None = None) -> pathli
     return path.parent / f"{_RESTORE_TEMP_PREFIX}{token or _restore_target_token(path)}.file"
 
 
+def is_restore_staging_name(name: str) -> bool:
+    """Whether ``name`` starts with Pivot's restore-staging prefix."""
+    return name.startswith(_RESTORE_TEMP_PREFIX)
+
+
 def _get_lock_path_from_token(token: str, state_dir: pathlib.Path) -> pathlib.Path:
     """Get a restore lock path from a previously resolved target token."""
     lock_dir = state_dir / "locks"
@@ -915,7 +920,7 @@ def _cleanup_stale_restore_temps(parent_dir: pathlib.Path) -> None:
     for entry in os.scandir(parent_dir):
         if entry.name.startswith(_RESTORE_LOCK_PREFIX):
             continue
-        if not entry.name.startswith(_RESTORE_TEMP_PREFIX):
+        if not is_restore_staging_name(entry.name):
             continue
         try:
             entry_stat = entry.stat(follow_symlinks=False)
@@ -2427,8 +2432,8 @@ def _store_directory(
                     f"Cache tree {cache_dir_path} differs from what its listing records, or "
                     + "cannot be read, and cannot be repaired (a file's cache object is missing "
                     + "or holds other bytes than its key (changed outside Pivot), or this user "
-                    + "cannot write the tree or its prefix directory: another user owns them, or "
-                    + "the cache is read-only, or the filesystem refuses the tree's file lock), "
+                    + "cannot write the tree or its prefix directory (another user owns them, or "
+                    + "the cache is read-only), or the filesystem refuses the tree's file lock), "
                     + "or it is marked for another listing whose hash is "
                     + "the same; remove the tree and its marker, or have their owner remove them, "
                     + "to let this commit publish the tree again: run "

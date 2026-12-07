@@ -202,8 +202,13 @@ REMEDY_RECORD = (
 REMEDY_LISTING = (
     "That directory's files are unknown until its listing is back. For a listing that cannot "
     + "be\nread, give access back to the path named above (the file, or a directory above it). "
-    + "For a\nmissing or corrupt listing, restore it from git and remove a corrupt copy from the "
-    + "cache, which\nis read first. Then collect again."
+    + "For a\nmissing or corrupt listing, remove the cache's copy if it is corrupt. Restore the "
+    + "listing\nwith `git checkout <revision> -- <file>` from a revision that holds it. If git "
+    + "has no copy,\n`pivot repro --force <stage>` rewrites a stage's current listing. For a "
+    + "tracked directory,\n`pivot track --force <path>` writes its current listing again. A "
+    + "run-cache row may name an\nolder listing: restore that listing from a backup, or run its "
+    + "stage with code, inputs and\nparameters that reproduce the recorded directory. Then "
+    + "collect again."
 )
 REMEDY_TREE_LINK = (
     "That directory's files are unknown until its listing can be read. Remove the workspace "
@@ -1042,9 +1047,15 @@ def _pvt_keys(
     if is_dir_hash(record):
         try:
             members = track.tracked_members(track.get_data_path(path), data, object_root)
-        except (exceptions.ListingMissingError, exceptions.CorruptListingError):
+        except OSError as e:
+            raise exceptions.CorruptListingError(
+                f"{path} records the directory {record['hash']}, whose listing cannot be read: "
+                + exceptions.describe_error(e)
+            ) from e
+        except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
             if stage_member(path, data):
                 return keys
+            e.args = (f"{path} records the directory {record['hash']}: {e}",)
             raise
         keys.update(entry["hash"] for entry in members["files"])
     return keys
@@ -1525,9 +1536,10 @@ def collect_roots(
         ProjectUnreadableError: a project in scope cannot be read, so what it names is
             unknown and nothing may be removed: a record it cannot open, a stage lock, ``.pvt``
             or run-cache row it cannot fully interpret (each named), a directory record whose
-            listing is neither in the cache nor committed or cannot be read (naming the record
-            and the path), or a tree a workspace link names whose listing is neither there,
-            cannot be read, or does not hash to the tree's key or decode.
+            listing is missing, corrupt or cannot be looked up or read, or a tree a workspace
+            link names whose listing is missing, unreadable, does not hash to the tree's key
+            or does not decode. A directory record's listing lookup or read refusal names
+            the record and any path the error names.
     """
     cache_dir = snapshot.cache_dir
     object_root = snapshot.object_root

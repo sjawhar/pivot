@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import functools
 import os
 import pathlib
 import shutil
@@ -21,6 +22,8 @@ from pivot.storage import store as store_mod
 from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import click.testing
 
     from pivot.storage import listing, ownership
@@ -756,6 +759,31 @@ def test_commit_names_the_staging_source_gone_at_a_directory_members_rename(
         assert _helper_lock_bytes(root, "tree") is None
 
 
+def test_commit_names_the_staging_file_gone_before_a_directory_members_stat(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A staged hard link lost before its stat is not a missing output or member."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, copy")
+        member = out / "value.txt"
+        cache_object = _helper_member_object(root, member)
+        staging = cache.restore_staging_path(member)
+        removed = helpers.remove_before(monkeypatch, cache, "_fstat_staged", staging)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert removed == [staging], "the staged hard link was not removed before its stat"
+        output = " ".join(result.output.split())
+        error = f"{os.strerror(errno.ENOENT)}: {staging}"
+        assert f"cannot commit output demo/tree: {error} — skipping" in output, result.output
+        assert "output missing" not in output, result.output
+        assert out.is_dir() and not out.is_symlink(), "the output stays a directory on disk"
+        assert member.read_bytes() == b"ALPHA", "the member keeps its bytes"
+        assert cache_object.read_bytes() == b"ALPHA", "the cache object keeps its bytes"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
 def test_commit_names_the_object_gone_at_a_directory_members_symlink_fallback(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -815,6 +843,52 @@ def test_commit_reports_output_missing_when_a_members_directory_vanishes_at_its_
         output = " ".join(result.output.split())
         assert "output missing: demo/tree" in output, result.output
         assert f"output missing: demo/tree ({sub} is gone) — skipping" in output, result.output
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def _helper_remove_directory_then_stat(
+    directory: pathlib.Path,
+    staging: pathlib.Path,
+    real_stat: Callable[[pathlib.Path], os.stat_result],
+    path: pathlib.Path,
+) -> os.stat_result:
+    if path == staging:
+        assert path.is_file(), "the hard link must be staged before its directory is removed"
+        shutil.rmtree(directory)
+    return real_stat(path)
+
+
+def test_commit_reports_output_missing_when_a_members_directory_vanishes_before_its_stat(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member's directory lost after its staged hard link is missing, not the staging name."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, copy")
+        sub = out / "sub"
+        sub.mkdir()
+        member = (out / "value.txt").rename(sub / "value.txt")
+        standing = out / "standing.txt"
+        standing.write_bytes(b"kept")
+        cache_object = _helper_member_object(root, member)
+        staging = cache.restore_staging_path(member)
+        monkeypatch.setattr(
+            cache,
+            "_fstat_staged",
+            functools.partial(
+                _helper_remove_directory_then_stat, sub, staging, cache._fstat_staged
+            ),
+        )
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert not sub.exists(), "sub was not removed before its staged member's stat"
+        output = " ".join(result.output.split())
+        assert f"output missing: demo/tree ({sub} is gone) — skipping" in output, result.output
+        assert ".pivot_restore_" not in output, result.output
+        assert out.is_dir() and not out.is_symlink(), "the output stays a directory on disk"
+        assert standing.read_bytes() == b"kept", "the surviving member keeps its bytes"
+        assert cache_object.read_bytes() == b"ALPHA", "the removed member's cache bytes remain"
         assert _helper_lock_bytes(root, "tree") is None
 
 

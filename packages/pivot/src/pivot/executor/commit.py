@@ -569,13 +569,12 @@ def _output_failure(
 ) -> str:
     """Describe why an output cannot be committed.
 
-    A ``FileNotFoundError`` means the output is missing if nothing remains at ``out_path``,
-    or its first path names the output or a path under it, except Pivot's staging source for a
-    rename over a member. Its second path, a link or rename's destination, means the output is
-    missing only when it lies under the output and the directory that would hold it is gone;
-    else the missing path is the source, such as a cache object or staging file. When nothing
-    remains at ``out_path`` the message names no path; else it names the path under the output
-    that is gone (``_missing_under``). Otherwise it names the error and its paths.
+    A ``FileNotFoundError`` reports an output as missing if nothing stands at ``out_path`` or
+    ``_missing_under`` identifies a missing path. The message names that path only when
+    something stands at ``out_path`` and the path differs from ``out_path`` itself. A first
+    path with Pivot's restore-staging prefix is not named as a missing member: its gone
+    directory may be named instead. Other ``FileNotFoundError`` cases report the error and
+    its paths.
     """
     if isinstance(exc, FileNotFoundError):
         missing = _missing_under(exc, out_path)
@@ -592,15 +591,20 @@ def _output_failure(
 
 
 def _missing_under(exc: FileNotFoundError, out_path: pathlib.Path) -> pathlib.Path | None:
-    """The missing output path: ``exc``'s first path under ``out_path``, except the staging
-    source returned by ``cache.restore_staging_path`` for its second path under the output;
-    else its second path's directory when under the output and gone; else None."""
+    """Identify the missing output path from ``exc``, or return None.
+
+    Use the first path when it is at or under ``out_path`` and is not a restore staging name.
+    For a restore staging name there, use its directory only when that directory is at or
+    under ``out_path`` and gone. Otherwise use the second path's directory only when the
+    second path is at or under ``out_path`` and that directory is gone.
+    """
     if _is_under(exc.filename, out_path):
         source = pathlib.Path(os.fsdecode(exc.filename))
-        if not _is_under(exc.filename2, out_path) or source != cache.restore_staging_path(
-            pathlib.Path(os.fsdecode(exc.filename2))
-        ):
+        if not cache.is_restore_staging_name(source.name):
             return source
+        parent = source.parent
+        if parent.is_relative_to(out_path) and not os.path.lexists(parent):
+            return parent
     if _is_under(exc.filename2, out_path):
         directory = os.path.dirname(os.fsdecode(exc.filename2))
         if not os.path.lexists(directory):

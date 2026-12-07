@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import shutil
+import stat
 import threading
 import time
 from typing import TYPE_CHECKING, cast
@@ -16,7 +17,7 @@ import pytest
 import yaml
 
 from pivot import exceptions, project, run_history, types
-from pivot.storage import cache, gc, lock, naming, state, track
+from pivot.storage import cache, gc, listing, lock, naming, state, track
 from tests.cli import gc_project
 
 if TYPE_CHECKING:
@@ -24,8 +25,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     import click.testing
-
-    from pivot.storage import listing
 
 
 @pytest.fixture
@@ -592,7 +591,59 @@ def test_gc_refuses_a_record_whose_directory_listing_cannot_be_read(
     assert "give access back to the path named above (the file, or a directory above it)" in flat, (
         result.output
     )
+    assert " ".join(gc.REMEDY_LISTING.split()) in flat, "a listing refusal names the wrong remedy"
     assert " ".join(gc.REMEDY_ACCESS.split()) not in flat, "a readable project's remedy is named"
+    assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads files and directories at mode 0o000")
+@pytest.mark.parametrize(
+    ("blocked_part", "error_template"),
+    [
+        pytest.param("prefix", "{error}: {path}", id="prefix-directory"),
+        pytest.param("object", "{error}: '{path}'", id="listing-object"),
+    ],
+)
+def test_gc_refuses_a_pvt_whose_directory_listing_cannot_be_looked_up_or_read(
+    workspace: gc_project.Workspace,
+    runner: click.testing.CliRunner,
+    blocked_part: str,
+    error_template: str,
+) -> None:
+    """An unreadable cached listing refuses even with a committed copy, naming its .pvt."""
+    tree = gc_project.publish_tree(workspace, "unreadable-tracked-listing")
+    gc_project.publish(workspace, "unnamed")
+    record = tree["record"]
+    pvt = workspace["root"] / "data.pvt"
+    track.write_pvt_file(
+        pvt,
+        track.PvtData(
+            path="data", hash=record["hash"], size=record["size"], nfiles=record["nfiles"]
+        ),
+    )
+    listing.tracked_listing_path(pvt).write_bytes(tree["data"])
+    listing_object = cache.get_cache_path(workspace["object_root"], record["hash"])
+    unreadable = {"prefix": listing_object.parent, "object": listing_object}[blocked_part]
+    mode = stat.S_IMODE(unreadable.stat().st_mode)
+    before = (gc_project.keys(workspace), gc_project.trees(workspace))
+    unreadable.chmod(0o000)
+    try:
+        result = gc_project.run(runner, "--yes", "--grace-hours", "0")
+    finally:
+        unreadable.chmod(mode)
+
+    assert result.exit_code == 1, result.output
+    flat = " ".join(result.output.split())
+    assert f"{pvt} records the directory {record['hash']}" in flat, result.output
+    assert error_template.format(error=os.strerror(errno.EACCES), path=listing_object) in flat, (
+        result.output
+    )
+    assert " ".join(gc.REMEDY_LISTING.split()) in flat, "a listing refusal names the wrong remedy"
+    assert "the cache's copy" in flat, result.output
+    assert "pivot repro --force <stage>" in flat, result.output
+    assert "pivot track --force <path>" in flat, result.output
+    assert " ".join(gc.REMEDY_ACCESS.split()) not in flat, "a readable project's remedy is named"
+    assert " ".join(gc.REMEDY_TREE_LINK.split()) not in flat, "a .pvt is not a workspace tree link"
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
 
 
