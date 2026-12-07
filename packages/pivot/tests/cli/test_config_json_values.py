@@ -104,7 +104,7 @@ def test_scoped_config_list_json_writes_a_value_json_cannot_hold_as_its_plain_te
             "cache.dir",
             "2026-01-01T00:00:00+00:00",
             "local",
-            id="row-9b-timestamp-cache-dir",
+            id="row-9-timestamp-cache-dir",
         ),
         pytest.param(
             "global",
@@ -207,17 +207,17 @@ def test_merged_config_list_json_refuses_a_value_the_model_refuses(
             id="row-14-date-resource-name",
         ),
         pytest.param(
-            {"local": b"2026-01-01: x\n"}, {"2026-01-01": "x"}, id="row-15c-top-level-date-key"
+            {"local": b"resources:\n  a: [2026-01-01, {2026-01-02: 1}]\n"},
+            {"resources": {"a": ["2026-01-01", {"2026-01-02": 1}]}},
+            id="row-14c-date-and-date-key-in-a-list",
         ),
         pytest.param(
-            {"local": b"foo: [{2026-01-01: 1}]\n"},
-            {"foo": [{"2026-01-01": 1}]},
-            id="row-15c-date-key-in-a-list",
+            {"local": b"2026-01-01: x\n"}, {"2026-01-01": "x"}, id="row-14a-top-level-date-key"
         ),
         pytest.param(
             {"local": b"foo:\n  ? [a, b]\n  : 1\n"},
             {"foo": {"('a', 'b')": 1}},
-            id="row-15c-complex-key",
+            id="row-14-complex-key",
         ),
         pytest.param({}, {}, id="row-16-no-project-file"),
         pytest.param({"local": b""}, {}, id="row-16-empty-project-file"),
@@ -242,13 +242,25 @@ def test_local_config_list_json_writes_every_value_and_key_of_the_project_file(
 
 
 @pytest.mark.parametrize(
-    "raw_config", [pytest.param(b"resources:\n  2026-01-01: 1\n", id="row-14-date-resource-name")]
+    ("raw_config", "value"),
+    [
+        pytest.param(
+            b"resources:\n  2026-01-01: 1\n",
+            {"2026-01-01": 1},
+            id="row-14-date-resource-name",
+        ),
+        pytest.param(
+            b"resources:\n  a: [2026-01-01, {2026-01-02: 1}]\n",
+            {"a": ["2026-01-01", {"2026-01-02": 1}]},
+            id="row-14c-date-and-date-key-in-a-list",
+        ),
+    ],
 )
-def test_config_get_json_writes_a_mapping_key_that_is_not_text_as_text(
-    tmp_path: pathlib.Path, raw_config: bytes
+def test_config_get_json_writes_every_value_and_key_inside_a_value(
+    tmp_path: pathlib.Path, raw_config: bytes, value: dict[str, object]
 ) -> None:
-    """`config get --json` writes a mapping whose key YAML reads as a date with that key as its
-    text, and exits 0."""
+    """`config get --json` writes a key YAML reads as a date, and a date inside a list, as their
+    text, through every mapping and list of the value, and exits 0."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {"local": raw_config})
 
     as_json = helpers.run_pivot(root, home, "config", "get", "--json", "resources")
@@ -256,7 +268,7 @@ def test_config_get_json_writes_a_mapping_key_that_is_not_text_as_text(
     assert as_json.returncode == 0, as_json.stdout + as_json.stderr
     assert json.loads(as_json.stdout) == {
         "key": "resources",
-        "value": {"2026-01-01": 1},
+        "value": value,
         "source": "local",
     }, as_json.stdout
     assert "Unexpected" not in as_json.stdout + as_json.stderr, as_json.stdout + as_json.stderr
@@ -266,6 +278,16 @@ def test_config_get_json_writes_a_mapping_key_that_is_not_text_as_text(
 @pytest.mark.parametrize(
     ("raw_config", "pairs"),
     [
+        pytest.param(
+            b"2026-01-01: 1\n'2026-01-01': 2\n",
+            [("2026-01-01:1", 1), ("2026-01-01", 2)],
+            id="row-14a-top-level-date-and-text",
+        ),
+        pytest.param(
+            b"5: 1\n'5': 2\n",
+            [("5:1", 1), ("5", 2)],
+            id="row-14b-top-level-integer-and-text",
+        ),
         pytest.param(
             b"resources:\n  2026-01-01: 1\n  '2026-01-01': 2\n",
             [("resources", [("2026-01-01:1", 1), ("2026-01-01", 2)])],
@@ -292,9 +314,19 @@ def test_config_get_json_writes_a_mapping_key_that_is_not_text_as_text(
             id="row-15a-null-and-text",
         ),
         pytest.param(
+            b"remotes:\n  '5': s3://good/a\n  5: s3://good/b\n",
+            [("remotes", [("5", "s3://good/a"), ("***:2", "s3://good/b")])],
+            id="row-15b-remote-text-and-integer",
+        ),
+        pytest.param(
             b"remotes:\n  7: s3://a/x\n  '7': s3://b/x\n",
             [("remotes", [("7", "s3://a/x"), ("***:2", "s3://b/x")])],
             id="row-15b-remote-integer-and-text",
+        ),
+        pytest.param(
+            b"remotes:\n  'my.remote!': s3://good/x\n  'bad:name': s3://good/y\n",
+            [("remotes", [("my.remote!", "s3://good/x"), ("***:2", "s3://good/y")])],
+            id="row-15c-refused-names",
         ),
     ],
 )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import pytest
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
         ),
         pytest.param(
             "local",
-            b"remotes:\n  'a@b': s3://good/x\n",
+            b"remotes:\n  'bad:name': s3://good/x\n",
             "remotes.***:1 = s3://good/x (local)\n",
             id="row-6-masked-name",
         ),
@@ -56,10 +57,31 @@ if TYPE_CHECKING:
             id="row-7-boolean-name",
         ),
         pytest.param(
-            "local", b"extra:\n  2: x\n", "extra.2 = x (local)\n", id="row-7a-integer-key"
+            "local",
+            b"resources:\n  a.b: 1\n",
+            "resources.a.b = 1 (local)\n",
+            id="row-7a-resources-period-key",
         ),
         pytest.param(
-            "local", b"extra:\n  a.b: y\n", "extra.a.b = y (local)\n", id="row-7a-period-key"
+            "local",
+            b"resources:\n  5: 1\n",
+            "resources.5 = 1 (local)\n",
+            id="row-7a-resources-integer-key",
+        ),
+        pytest.param(
+            "local",
+            b"resources:\n  true: 1\n",
+            "resources.True = 1 (local)\n",
+            id="row-7a-resources-boolean-key",
+        ),
+        pytest.param(
+            "local", b"foo:\n  a.b: x\n", "foo.a.b = x (local)\n", id="row-7a-foo-period-key"
+        ),
+        pytest.param(
+            "local", b"foo:\n  5: x\n", "foo.5 = x (local)\n", id="row-7a-foo-integer-key"
+        ),
+        pytest.param(
+            "local", b"foo:\n  true: x\n", "foo.True = x (local)\n", id="row-7a-foo-boolean-key"
         ),
         pytest.param(
             "local", b"2026-01-01: x\n", "2026-01-01 = x (local)\n", id="row-7a-top-level-date-key"
@@ -68,7 +90,7 @@ if TYPE_CHECKING:
             "local",
             b"resources:\n  2026-01-01: 1\n",
             "resources.2026-01-01 = 1 (local)\n",
-            id="row-7a-date-resource-key",
+            id="row-7a-resources-date-key",
         ),
     ],
 )
@@ -135,28 +157,22 @@ def test_merged_config_list_refuses_a_remote_name_the_model_refuses(
             id="row-5-remote-in-each-file",
         ),
         pytest.param(
-            {"local": b"resources:\n  GPU: 2\n"},
+            {"local": b"resources:\n  a.b: 1\n", "global": b"resources:\n  g.h: 2\n"},
             "resources.",
-            ["resources.gpu = 2 (local)"],
-            id="row-7b-uppercase-resource",
+            ["resources.a.b = 1 (local)", "resources.g.h = 2 (global)"],
+            id="row-7b-period-resource-in-each-file",
         ),
         pytest.param(
-            {"local": b"resources:\n  a.b: 1\n"},
+            {"local": b"resources:\n  GPU: 2\n", "global": b"resources:\n  ' Disk ': 1\n"},
             "resources.",
-            ["resources.a.b = 1 (local)"],
-            id="row-7c-period-resource",
-        ),
-        pytest.param(
-            {"global": b"resources:\n  Disk: 3\n", "local": b"resources:\n  gpu: 2\n"},
-            "resources.",
-            ["resources.disk = 3 (global)", "resources.gpu = 2 (local)"],
-            id="row-7d-resource-in-each-file",
+            ["resources.disk = 1 (global)", "resources.gpu = 2 (local)"],
+            id="row-7d-resource-name-the-model-changes",
         ),
         pytest.param(
             {"global": b"resources:\n  gpu: 1\n", "local": b"resources:\n  gpu: 2\n"},
             "resources.",
             ["resources.gpu = 2 (local)"],
-            id="row-7d-resource-in-both-files",
+            id="row-7e-resource-in-both-files",
         ),
     ],
 )
@@ -164,8 +180,8 @@ def test_merged_config_list_labels_each_row_with_the_file_in_effect(
     tmp_path: pathlib.Path, files: dict[str, bytes], prefix: str, rows: list[str]
 ) -> None:
     """The merged listing labels a remote with the file that holds its whole name, the project
-    file first, and a resource with the file that holds a key naming it after `strip()` and
-    `casefold()`, the project file first."""
+    file first, and a resource with the file that holds a key naming it after the model's
+    resource-name rule (`strip()`, then `casefold()`), the project file first."""
     root, home, paths = helpers.git_project_with_config(tmp_path, files)
 
     text = helpers.run_pivot(root, home, "config", "list")
@@ -174,6 +190,85 @@ def test_merged_config_list_labels_each_row_with_the_file_in_effect(
     shown = sorted(line for line in text.stdout.splitlines() if line.startswith(prefix))
     assert shown == rows, text.stdout
     assert "Unexpected" not in text.stdout + text.stderr, text.stdout + text.stderr
+    assert {scope: paths[scope].read_bytes() for scope in files} == files, (
+        "Inspection rewrote config"
+    )
+
+
+def test_merged_config_list_labels_rows_of_plain_keys_as_before(tmp_path: pathlib.Path) -> None:
+    """Row 7c: a project resource is `(local)`, a global `cache.dir` `(global)`, a global
+    `core.state_dir` `(global, ignored)` with its own value, and every row neither file sets
+    `(default)`, as at the base."""
+    state_dir = tmp_path / "sd"
+    cache_dir = tmp_path / "gc"
+    files = {
+        "local": b"resources:\n  c: 3\n",
+        "global": f"core:\n  state_dir: {state_dir}\ncache:\n  dir: {cache_dir}\n".encode(),
+    }
+    root, home, paths = helpers.git_project_with_config(tmp_path, files)
+
+    text = helpers.run_pivot(root, home, "config", "list")
+
+    assert text.returncode == 0, text.stdout + text.stderr
+    assert text.stdout == (
+        "cache.checkout_mode = hardlink, symlink, copy (default)\n"
+        + f"cache.dir = {cache_dir} (global)\n"
+        + "core.max_workers = -2 (default)\n"
+        + "core.run_history_retention = 100 (default)\n"
+        + f"core.state_dir = {state_dir} (global, ignored)\n"
+        + "core.unsafe_fingerprinting = False (default)\n"
+        + "default_remote =  (default)\n"
+        + "diff.max_rows = 10000 (default)\n"
+        + "display.precision = 5 (default)\n"
+        + "remote.connect_timeout = 30 (default)\n"
+        + "remote.jobs = 20 (default)\n"
+        + "remote.retries = 10 (default)\n"
+        + "resources.c = 3 (local)\n"
+        + "watch.debounce = 300 (default)\n"
+    ), text.stdout
+    assert "Unexpected" not in text.stdout + text.stderr, text.stdout + text.stderr
+    assert {scope: paths[scope].read_bytes() for scope in files} == files, (
+        "Inspection rewrote config"
+    )
+
+
+def test_merged_config_reads_the_project_file_before_the_global_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 7e: where both files set a remote, a resource and `cache.dir`, the merged listing and
+    `config get --json cache.dir` show the project file's value with `(local)`."""
+    files = {
+        "local": b"remotes:\n  origin: s3://good/local\n"
+        + b"resources:\n  a.b: 1\n"
+        + b"cache:\n  dir: local-cache\n",
+        "global": b"remotes:\n  origin: s3://good/global\n"
+        + b"resources:\n  a.b: 2\n"
+        + b"cache:\n  dir: global-cache\n",
+    }
+    root, home, paths = helpers.git_project_with_config(tmp_path, files)
+
+    text = helpers.run_pivot(root, home, "config", "list")
+    as_json = helpers.run_pivot(root, home, "config", "get", "--json", "cache.dir")
+
+    assert text.returncode == 0, text.stdout + text.stderr
+    shown = [
+        line
+        for line in text.stdout.splitlines()
+        if line.startswith(("remotes.", "resources.", "cache.dir "))
+    ]
+    assert shown == [
+        "cache.dir = local-cache (local)",
+        "remotes.origin = s3://good/local (local)",
+        "resources.a.b = 1 (local)",
+    ], text.stdout
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert json.loads(as_json.stdout) == {
+        "key": "cache.dir",
+        "value": "local-cache",
+        "source": "local",
+    }, as_json.stdout
+    output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
+    assert "Unexpected" not in output, output
     assert {scope: paths[scope].read_bytes() for scope in files} == files, (
         "Inspection rewrote config"
     )
