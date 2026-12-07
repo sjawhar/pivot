@@ -760,10 +760,13 @@ async def test_a_watch_message_shows_in_the_title_as_given(
 @pytest.mark.parametrize(
     ("refusal", "text", "notified"),
     [
+        # Row 1's empty text is the same input and the same notification as row 25 below, which
+        # runs it for both rows.
         *(
             pytest.param(refusal, row.text, row.notified, id=f"{refusal_id}-{row.row}")
             for refusal_id, refusal in pivot_tui_test_helpers.REFUSALS.items()
             for row in markup_rows.AT_THE_END
+            if row.row != "1"
         ),
         *(
             pytest.param(
