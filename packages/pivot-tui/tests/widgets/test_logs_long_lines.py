@@ -1,10 +1,10 @@
 """The stage log writes a long stage line in linear time.
 
 Each long line shows whole in under a second, and the search highlight, the log-level colours and
-the dim timestamp, which come from the log's own markup, stay. The log writes with no Rich
-highlighter, whose time grows with the square of a run of word characters, and its log-level
-pattern reads a run of spaces once; ``pivot.rich_patterns`` says why the markup escape, parse and
-line wrap are linear. A stdout line that ends with a run of backslashes shows as at 0.12.8.
+the dim timestamp, which use the log's own styles, stay. The log writes literal ``Text`` with
+no Rich highlighter, whose time grows with the square of a run of word characters, and its
+log-level pattern reads a run of spaces once. ``pivot.rich_patterns`` keeps Rich's line wrap
+linear.
 
 Each test runs ``StageLogPanel`` in a headless Textual app, through the calls the app makes: a
 line that arrives (``add_log``), a stage the person selects (``set_stage``) and a search
@@ -190,29 +190,3 @@ async def test_a_short_line_keeps_its_timestamp_and_level_colour(line: str, colo
 
         shown = _helper_segments(panel, f"{_STAMP} {line}")
     assert shown == [(_STAMP, "dim"), (" ", "none"), (line, colour)], shown
-
-
-@pytest.mark.parametrize(
-    ("line", "expected"),
-    [
-        # 0.12.8's text, shown with Rich's own escape: no tag follows a stdout line with no log
-        # level, so the backslash the escape adds after a single trailing one shows, and a
-        # longer run shows as it is
-        pytest.param("x\\", "x\\\\", id="one-backslash"),
-        pytest.param("x\\\\", "x\\\\", id="two-backslashes"),
-        pytest.param("x\\\\\\", "x\\\\\\", id="three-backslashes"),
-    ],
-)
-async def test_a_line_that_ends_with_backslashes_shows_as_in_0_12_8(
-    line: str, expected: str
-) -> None:
-    app = _LogApp()
-    async with app.run_test(size=(120, 40)) as pilot:
-        await pilot.pause()
-        panel = app.query_one(StageLogPanel)
-
-        panel.add_log(line, False, _TIMESTAMP)
-        await pilot.pause()
-
-        shown = [strip.text for strip in panel.lines]
-    assert f"{_STAMP} {expected}" in shown, f"{expected!r} not shown as in 0.12.8: {shown!r}"

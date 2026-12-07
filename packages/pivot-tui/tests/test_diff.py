@@ -246,17 +246,6 @@ def test_data_diff_app_multiple_results() -> None:
 
 
 # =============================================================================
-# run_diff_app Tests
-# =============================================================================
-
-
-def test_run_diff_app_callable() -> None:
-    """run_diff_app should be callable."""
-    # Just verify the function exists and has correct signature
-    assert callable(data_tui.run_diff_app)
-
-
-# =============================================================================
 # The data's own text in the two tables
 # =============================================================================
 
