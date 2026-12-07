@@ -10,23 +10,25 @@ if TYPE_CHECKING:
     import pathlib
 
 
-@pytest.mark.parametrize(
-    "commands",
-    [
-        pytest.param(
-            {"local": ("config", "list", "--local"), "global": ("config", "list", "--global")},
-            id="scoped-config-list",
-        ),
-        pytest.param(
-            {
-                "local": ("config", "list", "--local", "--json"),
-                "global": ("config", "list", "--global", "--json"),
-            },
-            id="scoped-config-list-json",
-        ),
-        pytest.param({"local": ("status",), "global": ("status",)}, id="status"),
-    ],
-)
+def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str, tuple[str, ...]]:
+    """Each command that reads the config file of ``scope``, by name: the scoped listing and
+    `config get` of ``key`` with that scope, plain and `--json`, then the readers of the merged
+    configuration."""
+    flag = f"--{scope}"
+    return {
+        "scoped-config-list": ("config", "list", flag),
+        "scoped-config-list-json": ("config", "list", flag, "--json"),
+        "scoped-config-get": ("config", "get", flag, key),
+        "scoped-config-get-json": ("config", "get", flag, "--json", key),
+        "merged-config-get": ("config", "get", key),
+        "merged-config-get-json": ("config", "get", "--json", key),
+        "merged-config-list": ("config", "list"),
+        "merged-config-list-json": ("config", "list", "--json"),
+        "status": ("status",),
+    }
+
+
+@pytest.mark.parametrize("reader", ["scoped-config-list", "scoped-config-list-json", "status"])
 @pytest.mark.parametrize(
     ("scope", "raw_config", "words", "hidden"),
     [
@@ -57,6 +59,20 @@ if TYPE_CHECKING:
             'duplicate key "***" at lines 2 and 3',
             ("pw",),
             id="masked-remote-name-under-a-tagged-remotes-key",
+        ),
+        pytest.param(
+            "local",
+            b"!!foo remotes:\n  'user:hunter2@h': s3://good/x\n  'user:hunter2@h': s3://good/y\n",
+            'duplicate key "***" at lines 2 and 3',
+            ("hunter2",),
+            id="masked-remote-name-under-a-remotes-key-under-an-undefined-yaml-tag",
+        ),
+        pytest.param(
+            "local",
+            b"<<: &m {'u:pw@h': s3://a/x, 'u:pw@h': s3://b/y}\n!!value remotes: *m\n",
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-a-mapping-a-value-tagged-remotes-key-shares",
         ),
         pytest.param(
             "local",
@@ -96,6 +112,20 @@ if TYPE_CHECKING:
             "found undefined alias 's3://***'\n" + '  in "<file>", line 1, column 6',
             ("wJalr", "K7MDENG", "bucket/x"),
             id="undefined-alias-holding-a-url-by-the-key-rule-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
+            b"foo: *s3://someuser@bucket/x\n",
+            "found undefined alias 's3://***'\n" + '  in "<file>", line 1, column 6',
+            ("someuser", "bucket/x"),
+            id="undefined-alias-holding-user-info-by-the-key-rule",
+        ),
+        pytest.param(
+            "local",
+            b"foo: *a'b\n",
+            'found undefined alias "a\'b"\n' + '  in "<file>", line 1, column 6',
+            (),
+            id="undefined-alias-holding-a-quote-quoted-as-python-quotes-it",
         ),
         pytest.param(
             "local",
@@ -276,11 +306,25 @@ if TYPE_CHECKING:
             id="bool-tagged-text-holding-a-password",
         ),
         pytest.param(
+            "global",
+            b"foo: !!bool 's3://u:SEC RET@b/x'\n",
+            "cannot build the value at line 1",
+            ("SEC", "RET", "b/x", "KeyError"),
+            id="bool-tagged-text-holding-a-password-in-the-global-file",
+        ),
+        pytest.param(
             "local",
             b"foo: !!timestamp 's3://u:SEC RET@b/x'\n",
             "cannot build the value at line 1",
             ("SEC", "RET", "b/x", "timestamp"),
             id="timestamp-tagged-text-holding-a-password",
+        ),
+        pytest.param(
+            "global",
+            b"foo: !!timestamp 's3://u:SEC RET@b/x'\n",
+            "cannot build the value at line 1",
+            ("SEC", "RET", "b/x", "timestamp"),
+            id="timestamp-tagged-text-holding-a-password-in-the-global-file",
         ),
         pytest.param(
             "local",
@@ -290,11 +334,25 @@ if TYPE_CHECKING:
             id="timestamp-tagged-key-holding-a-password",
         ),
         pytest.param(
+            "global",
+            b"!!timestamp 's3://u:SEC RET@b/x': 1\n",
+            "cannot build the value at line 1",
+            ("SEC", "RET", "b/x", "timestamp"),
+            id="timestamp-tagged-key-holding-a-password-in-the-global-file",
+        ),
+        pytest.param(
             "local",
             b"foo: !!int []\n",
             "cannot build the value at line 1",
             ("scalar",),
             id="int-tagged-list",
+        ),
+        pytest.param(
+            "global",
+            b"foo: !!int []\n",
+            "cannot build the value at line 1",
+            ("scalar",),
+            id="int-tagged-list-in-the-global-file",
         ),
         pytest.param(
             "local",
@@ -324,11 +382,32 @@ if TYPE_CHECKING:
             ("nope",),
             id="value-that-cannot-be-built-two-levels-down",
         ),
+        pytest.param(
+            "local",
+            b"foo: !custom {'s3://u:SEC RET@b/x': 1, 's3://u:SEC RET@b/x': 2}\n",
+            'duplicate key "s3://***" at line 1',
+            ("SEC", "RET", "b/x", "!custom"),
+            id="key-twice-in-a-tagged-mapping",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !custom\n  a: 1\n  b: !!int nope\n",
+            "cannot build the value at line 3",
+            ("nope", "!custom"),
+            id="value-that-cannot-be-built-in-a-tagged-mapping",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !custom\n  - 1\n  - !!int nope\n",
+            "cannot build the value at line 3",
+            ("nope", "!custom"),
+            id="value-that-cannot-be-built-in-a-tagged-list",
+        ),
     ],
 )
 def test_a_duplicate_key_or_a_value_that_cannot_be_built_fails_each_read_naming_its_lines(
     tmp_path: pathlib.Path,
-    commands: dict[str, tuple[str, ...]],
+    reader: str,
     scope: str,
     raw_config: bytes,
     words: str,
@@ -339,19 +418,22 @@ def test_a_duplicate_key_or_a_value_that_cannot_be_built_fails_each_read_naming_
     line `Invalid YAML in <file>: duplicate key "<key>" at lines <a> and <b>`: the lines of the
     first entry and of the duplicate, from 1 (`at line <a>` when both are on one line, an alias
     key at its anchor), the key as a row shows it (a remote name, under a `remotes` key matched
-    by its text, by the remote name rule, any other key by the config key rule), and no value,
-    at any depth, in a mapping that is itself a key included. A key tagged `!!str`, and a key
-    YAML reads as `=` or tagged `!!value`, is the same key as its text, and a second merge key
-    is a duplicate whatever the first one merges. A value or key YAML cannot build, whatever the
-    failure (a text its tag does not fit, a list under a scalar's tag, an ordered map that holds
-    a key twice, a key that cannot be hashed), fails the same reads with `cannot build the value
-    at line <n>`, the line of that node, and neither the value nor the failure's text. A
-    scanner, parser or composer error keeps its words, but the name of an undefined alias shows
-    by the config key rule."""
+    by its text, a key tagged `!!str` or under a tag the loader has no constructor for, such as
+    `!custom`, `!!foo` or `!!value`, by the remote name rule, any other key by the config key
+    rule), and no value, at any depth, in a mapping that is itself a key included. A key tagged
+    `!!str`, and a key YAML reads as `=` or tagged `!!value`, is the same key as its text, and a
+    second merge key is a duplicate whatever the first one merges. A value or key YAML cannot
+    build, whatever the failure (a text its tag does not fit, a list under a scalar's tag, an
+    ordered map that holds a key twice, a key that cannot be hashed), fails the same reads with
+    `cannot build the value at line <n>`, the line of that node, and neither the value nor the
+    failure's text; inside a mapping or list under a tag the loader has no constructor for, a
+    key held twice and a value that cannot be built keep these words. A scanner, parser or
+    composer error keeps its words, but the name of an undefined alias shows by the config key
+    rule, quoted as Python quotes text."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     path = paths[scope]
 
-    proc = helpers.run_pivot(root, home, *commands[scope])
+    proc = helpers.run_pivot(root, home, *_helper_config_readers(scope)[reader])
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert proc.stdout == "", proc.stdout
@@ -363,63 +445,42 @@ def test_a_duplicate_key_or_a_value_that_cannot_be_built_fails_each_read_naming_
 
 
 _URL_ANCHOR_TWICE = b"a: &s3://u:wJalr/K7MDENG@bucket/x 1\nb: &s3://u:wJalr/K7MDENG@bucket/x 2\n"
+_URL_ANCHOR_THREE_TIMES = _URL_ANCHOR_TWICE + b"c: &s3://u:wJalr/K7MDENG@bucket/x 3\n"
 _PLAIN_ANCHOR_TWICE = b"a: &plain 1\nb: &plain 2\n"
-# The same values under two anchors of their own
+# The same values under anchors of their own
 _DISTINCT_ANCHORS = b"a: &first 1\nb: &second 2\n"
+_THREE_DISTINCT_ANCHORS = _DISTINCT_ANCHORS + b"c: &third 3\n"
+_URL_ANCHOR_HIDDEN = ("wJalr", "K7MDENG", "bucket/x")
 
 
-def _helper_anchor_warning(name: str, path: pathlib.Path, first: int, second: int) -> str:
-    """The words of the warning for the anchor ``name`` that the file at ``path`` gives again at
-    line ``second`` after line ``first``, after the line Python adds before them."""
+def _helper_anchor_warning(shown: str, path: pathlib.Path, first: int, second: int) -> str:
+    """The words of the warning for the anchor whose quoted name is ``shown`` that the file at
+    ``path`` gives again at line ``second`` after line ``first``, after the line Python adds
+    before them."""
     return (
-        f"found duplicate anchor '{name}'\n"
+        f"found duplicate anchor {shown}\n"
         + f'first occurrence   in "{path}", line {first}, column 4\n'
         + f'second occurrence   in "{path}", line {second}, column 4\n'
     )
 
 
+@pytest.mark.parametrize("reader", ["scoped-config-list", "merged-config-list", "status"])
+@pytest.mark.parametrize("scope", ["local", "global"])
 @pytest.mark.parametrize(
-    "commands",
+    ("raw_config", "shown", "hidden"),
     [
         pytest.param(
-            {"local": ("config", "list", "--local"), "global": ("config", "list", "--global")},
-            id="scoped-config-list",
+            _URL_ANCHOR_TWICE, "'s3://***'", _URL_ANCHOR_HIDDEN, id="anchor-holding-a-url"
         ),
-        pytest.param(
-            {"local": ("config", "list"), "global": ("config", "list")}, id="merged-config-list"
-        ),
-        pytest.param({"local": ("status",), "global": ("status",)}, id="status"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("scope", "raw_config", "name", "hidden"),
-    [
-        pytest.param(
-            "local",
-            _URL_ANCHOR_TWICE,
-            "s3://***",
-            ("wJalr", "K7MDENG", "bucket/x"),
-            id="anchor-holding-a-url",
-        ),
-        pytest.param(
-            "global",
-            _URL_ANCHOR_TWICE,
-            "s3://***",
-            ("wJalr", "K7MDENG", "bucket/x"),
-            id="anchor-holding-a-url-in-the-global-file",
-        ),
-        pytest.param("local", _PLAIN_ANCHOR_TWICE, "plain", (), id="plain-anchor"),
-        pytest.param(
-            "global", _PLAIN_ANCHOR_TWICE, "plain", (), id="plain-anchor-in-the-global-file"
-        ),
+        pytest.param(_PLAIN_ANCHOR_TWICE, "'plain'", (), id="plain-anchor"),
     ],
 )
 def test_an_anchor_given_twice_warns_once_naming_it_by_the_key_rule(
     tmp_path: pathlib.Path,
-    commands: dict[str, tuple[str, ...]],
+    reader: str,
     scope: str,
     raw_config: bytes,
-    name: str,
+    shown: str,
     hidden: tuple[str, ...],
 ) -> None:
     """A config file that gives one anchor twice reads as the same file with two anchors, exit 0,
@@ -427,50 +488,167 @@ def test_an_anchor_given_twice_warns_once_naming_it_by_the_key_rule(
     with the lines of both anchors, the anchor's name shown by the config key rule."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     path = paths[scope]
+    command = _helper_config_readers(scope)[reader]
 
-    warned = helpers.run_pivot(root, home, *commands[scope])
+    warned = helpers.run_pivot(root, home, *command)
     assert path.read_bytes() == raw_config, "The read rewrote config"
     path.write_bytes(_DISTINCT_ANCHORS)
-    unwarned = helpers.run_pivot(root, home, *commands[scope])
+    unwarned = helpers.run_pivot(root, home, *command)
 
     assert warned.returncode == 0, warned.stdout + warned.stderr
     assert unwarned.returncode == 0, unwarned.stdout + unwarned.stderr
     assert warned.stdout == unwarned.stdout, warned.stdout
     assert unwarned.stderr == "", unwarned.stderr
-    assert _helper_anchor_warning(name, path, 1, 2) in warned.stderr, warned.stderr
+    assert _helper_anchor_warning(shown, path, 1, 2) in warned.stderr, warned.stderr
     assert warned.stderr.count("found duplicate anchor") == 1, warned.stderr
     output = warned.stdout + warned.stderr
     assert [part for part in hidden if part in output] == [], output
 
 
 @pytest.mark.parametrize(
-    ("files", "repeats"),
+    ("command", "files", "distinct", "shown", "repeats", "hidden"),
     [
         pytest.param(
+            ("status",),
             {"local": _PLAIN_ANCHOR_TWICE, "global": _PLAIN_ANCHOR_TWICE},
+            {"local": _DISTINCT_ANCHORS, "global": _DISTINCT_ANCHORS},
+            "'plain'",
             [("global", 1, 2), ("local", 1, 2)],
-            id="anchor-twice-in-each-file",
+            (),
+            id="status-anchor-twice-in-each-file",
         ),
         pytest.param(
+            ("status",),
             {"local": b"a: &plain 1\nb: &plain 2\nc: &plain 3\n"},
+            {"local": _THREE_DISTINCT_ANCHORS},
+            "'plain'",
             [("local", 1, 2), ("local", 2, 3)],
-            id="anchor-three-times-in-one-file",
+            (),
+            id="status-anchor-three-times-in-one-file",
+        ),
+        pytest.param(
+            ("status",),
+            {"local": _URL_ANCHOR_TWICE, "global": _URL_ANCHOR_TWICE},
+            {"local": _DISTINCT_ANCHORS, "global": _DISTINCT_ANCHORS},
+            "'s3://***'",
+            [("global", 1, 2), ("local", 1, 2)],
+            _URL_ANCHOR_HIDDEN,
+            id="status-anchor-holding-a-url-twice-in-each-file",
+        ),
+        pytest.param(
+            ("config", "list", "--local"),
+            {"local": _URL_ANCHOR_THREE_TIMES},
+            {"local": _THREE_DISTINCT_ANCHORS},
+            "'s3://***'",
+            [("local", 1, 2), ("local", 2, 3)],
+            _URL_ANCHOR_HIDDEN,
+            id="scoped-config-list-anchor-holding-a-url-three-times-in-one-file",
+        ),
+        pytest.param(
+            ("config", "list", "--local"),
+            {"local": b"a: &a'b 1\nb: &a'b 2\n"},
+            {"local": _DISTINCT_ANCHORS},
+            '"a\'b"',
+            [("local", 1, 2)],
+            (),
+            id="scoped-config-list-anchor-holding-a-quote-quoted-as-python-quotes-it",
         ),
     ],
 )
-def test_status_gives_each_duplicate_anchor_warning_once(
-    tmp_path: pathlib.Path, files: dict[str, bytes], repeats: list[tuple[str, int, int]]
+def test_each_repeat_of_an_anchor_warns_once(
+    tmp_path: pathlib.Path,
+    command: tuple[str, ...],
+    files: dict[str, bytes],
+    distinct: dict[str, bytes],
+    shown: str,
+    repeats: list[tuple[str, int, int]],
+    hidden: tuple[str, ...],
 ) -> None:
-    """`status` reads each config file more than once, and gives each warning for an anchor
-    given again once: one for each file that repeats it, and one for each repeat after the
-    first, which names the anchor's line before it."""
+    """A read gives each warning for an anchor given again once, though `status` reads each
+    config file more than once: one for each file that repeats it, and one for each repeat
+    after the first, which names the anchor's line before it, the anchor's name shown by the
+    config key rule and quoted as Python quotes text. Its stdout is that of the same files with
+    an anchor of their own for each value, exit 0."""
     root, home, paths = helpers.git_project_with_config(tmp_path, files)
 
-    proc = helpers.run_pivot(root, home, "status")
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert proc.stderr.count("found duplicate anchor 'plain'\n") == len(repeats), proc.stderr
-    for scope, first, second in repeats:
-        warning = _helper_anchor_warning("plain", paths[scope], first, second)
-        assert proc.stderr.count(warning) == 1, proc.stderr
+    warned = helpers.run_pivot(root, home, *command)
     assert {scope: paths[scope].read_bytes() for scope in files} == files, "The read rewrote config"
+    for scope, raw_config in distinct.items():
+        paths[scope].write_bytes(raw_config)
+    unwarned = helpers.run_pivot(root, home, *command)
+
+    assert warned.returncode == 0, warned.stdout + warned.stderr
+    assert unwarned.returncode == 0, unwarned.stdout + unwarned.stderr
+    assert warned.stdout == unwarned.stdout, warned.stdout
+    assert unwarned.stderr == "", unwarned.stderr
+    assert warned.stderr.count("found duplicate anchor") == len(repeats), warned.stderr
+    for scope, first, second in repeats:
+        warning = _helper_anchor_warning(shown, paths[scope], first, second)
+        assert warned.stderr.count(warning) == 1, warned.stderr
+    output = warned.stdout + warned.stderr
+    assert [part for part in hidden if part in output] == [], output
+
+
+# One mapping that two keys hold by an alias: shared, it holds no key that leads back to it
+_SHARED_MAPPING = b"d: &d {a: 1}\nx: *d\ny: *d\n"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("raw_config", "key"),
+    [
+        pytest.param(b"&r\ncore: *r\n", "core.state_dir", id="top-level-mapping-under-a-key"),
+        pytest.param(b"&r\nremotes: *r\n", "core.state_dir", id="top-level-mapping-as-remotes"),
+        pytest.param(b"&r\nresources: *r\n", "resources", id="top-level-mapping-as-resources"),
+        pytest.param(b"a: &x\n  b: *x\n", "core.state_dir", id="nested-mapping"),
+        pytest.param(b"&r\nfoo: [*r]\n", "core.state_dir", id="top-level-mapping-in-a-list"),
+        pytest.param(b"a: &x [1, *x]\n", "core.state_dir", id="nested-list"),
+        pytest.param(b"a: 1\na: 2\nb: &x [*x]\n", "core.state_dir", id="after-a-key-held-twice"),
+        pytest.param(
+            b"c: !!int nope\nb: &x [*x]\nfoo: [\n",
+            "core.state_dir",
+            id="after-a-value-that-cannot-be-built-before-a-syntax-error",
+        ),
+    ],
+)
+def test_every_config_reader_refuses_a_mapping_or_list_that_holds_itself(
+    tmp_path: pathlib.Path, scope: str, raw_config: bytes, key: str
+) -> None:
+    """A config file in which a mapping or list holds itself through an alias, directly or
+    through other mappings and lists, at any depth, fails every command that reads it in one
+    line naming the file, in the same words for a list, exit 1: the scoped listing and
+    `config get` with its scope, plain and `--json`, and each read of the merged configuration
+    (`config get` and `config list` without a scope, plain and `--json`, and `status`). A read
+    meets every alias before it builds a value, so this refusal comes before a key held twice
+    or a value that cannot be built, wherever they stand, and before a syntax error after the
+    alias."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+    path = paths[scope]
+    refusal = f"Error: Invalid config in {path}: a mapping holds itself\n"
+
+    procs = {
+        reader: helpers.run_pivot(root, home, *command)
+        for reader, command in _helper_config_readers(scope, key).items()
+    }
+
+    got = {reader: (proc.returncode, proc.stdout, proc.stderr) for reader, proc in procs.items()}
+    assert got == dict.fromkeys(procs, (1, "", refusal)), got
+    assert path.read_bytes() == raw_config, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_every_config_reader_reads_a_mapping_two_keys_share(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """A mapping that two keys hold by an alias holds no key that leads back to it: every
+    command that reads the file reads it, exit 0, with nothing on stderr."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _SHARED_MAPPING})
+
+    procs = {
+        reader: helpers.run_pivot(root, home, *command)
+        for reader, command in _helper_config_readers(scope).items()
+    }
+
+    got = {reader: (proc.returncode, proc.stderr) for reader, proc in procs.items()}
+    assert got == dict.fromkeys(procs, (0, "")), got
+    assert paths[scope].read_bytes() == _SHARED_MAPPING, "Inspection rewrote config"

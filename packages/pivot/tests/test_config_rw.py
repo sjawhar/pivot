@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 import ruamel.yaml.comments
+import ruamel.yaml.error
 
 from pivot import config_files, exceptions, project
 from pivot.config import io, models
@@ -63,6 +64,65 @@ def test_parse_yaml_refuses_bytes_in_words_whose_error_chain_shows_no_value(
     assert [part for part in ("SEC RET", "original value", "int()") if part in printed] == [], (
         printed
     )
+
+
+# An alias that names no anchor, by a name holding a password
+_UNDEFINED_URL_ALIAS = "foo: *s3://u:wJalr/K7MDENG@bucket/x\n"
+
+
+@pytest.mark.parametrize(
+    ("stream", "words"),
+    [
+        pytest.param(
+            _UNDEFINED_URL_ALIAS.encode(),
+            "found undefined alias 's3://***'\n" + '  in "<file>", line 1, column 6',
+            id="undefined-alias-in-bytes",
+        ),
+        pytest.param(
+            _UNDEFINED_URL_ALIAS,
+            "found undefined alias 's3://***'\n" + '  in "<file>", line 1, column 6',
+            id="undefined-alias-in-text",
+        ),
+        pytest.param(
+            b"foo: [1, 2\n",
+            'while parsing a flow sequence\n  in "<file>", line 1, column 6\n'
+            + "expected ',' or ']', but got '<stream end>'\n"
+            + '  in "<file>", line 2, column 1',
+            id="parser-error-in-bytes",
+        ),
+    ],
+)
+def test_parse_yaml_marks_an_error_in_bytes_or_text_by_line_and_column_alone(
+    stream: bytes | str, words: str
+) -> None:
+    """Bytes, as `parse_config_yaml` passes them for `pivot import`, and text are read as a file
+    is: an error keeps the parser's or composer's words, each mark naming a line and column and
+    showing no line of the stream, so an undefined alias shows by the config key rule alone,
+    with no part of the name that rule hides."""
+    with pytest.raises(exceptions.ConfigError) as exc_info:
+        config_files.parse_yaml(stream, "remote config", as_dict=False)
+
+    assert str(exc_info.value) == f"Invalid YAML in remote config: {words}"
+    printed = "".join(traceback.format_exception(exc_info.value))
+    assert [part for part in ("wJalr", "K7MDENG", "foo: ") if part in printed] == [], printed
+
+
+def test_parse_yaml_warns_of_an_anchor_given_twice_in_bytes_by_line_and_column_alone() -> None:
+    """An anchor that bytes give twice warns once, its name by the config key rule and each
+    occurrence by its line and column, showing no line of the stream."""
+    with pytest.warns(ruamel.yaml.error.ReusedAnchorWarning) as caught:
+        data = config_files.parse_yaml(
+            b"a: &s3://u:wJalr/K7MDENG@bucket/x 1\nb: &s3://u:wJalr/K7MDENG@bucket/x 2\n",
+            "remote config",
+            as_dict=True,
+        )
+
+    assert data == {"a": 1, "b": 2}
+    assert [str(warning.message) for warning in caught] == [
+        "\nfound duplicate anchor 's3://***'\n"
+        + 'first occurrence   in "<file>", line 1, column 4\n'
+        + 'second occurrence   in "<file>", line 2, column 4'
+    ]
 
 
 def test_parse_yaml_reads_a_str_tagged_key_as_its_text_at_every_depth() -> None:

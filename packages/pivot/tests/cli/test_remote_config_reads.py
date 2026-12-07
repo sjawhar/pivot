@@ -3,11 +3,12 @@ every way the global and the project config files can set remotes.
 
 Each row writes the global file (`~/.config/pivot/config.yaml`) and the project file
 (`.pivot/config.yaml`) of a fresh project, runs both commands as installed, and calls the lookup
-(`remote_config.get_remote_url`) in this process with the same home and project. The remotes are
-the merged ones: global names first, then project names, a project URL or default over a global
-one. Names and values read as YAML 1.2, as `pivot config set` writes them, so `on` and `no` are
-names. A file that cannot be read, parsed or validated fails all three, both commands with the
-same error.
+(`remote_config.get_remote_url`) in this process with the same home and project; a row of the
+remotes the files set also runs `pivot push --dry-run`, which reaches the remote the lookup
+resolves. The remotes are the merged ones: global names first, then project names, a project URL
+or default over a global one. Names and values read as YAML 1.2, as `pivot config set` writes
+them, so `on` and `no` are names. A file that cannot be read, parsed or validated fails all
+three, both commands with the same error.
 """
 
 from __future__ import annotations
@@ -37,8 +38,23 @@ _NO_REMOTES = "No remotes configured.\nUse 'pivot config set remotes.<name> <url
 
 # A `config list` row of one remote: name, URL and source label.
 _REMOTE_ROW = re.compile(r"^remotes\.(\S+) = (\S+) \((.+)\)$", re.MULTILINE)
-# The `config list` row of the default remote: an empty value means no default.
+# The `config list` row of the default remote: its value and source label.
 _DEFAULT_ROW = re.compile(r"^default_remote = (.*) \((.+)\)$", re.MULTILINE)
+# That row where no file names a default remote.
+_NO_DEFAULT = ("", "default")
+
+# What `push --dry-run` gives where it reaches the remote, which holds nothing to push, and where
+# the lookup refuses: its exit code and one line of its output.
+_PUSHED = (0, "No files to push")
+_PUSH_WITH_NO_DEFAULT = (
+    1,
+    "Error: No default remote set and multiple remotes configured. Pass --remote <name> to push,"
+    + " pull, fetch or get, or run 'pivot config set default_remote <name>' to set a default.",
+)
+_PUSH_WITH_NO_REMOTES = (
+    1,
+    "Error: No remotes configured. Use 'pivot config set remotes.<name> <url>' to add one.",
+)
 
 
 def _helper_project(
@@ -59,16 +75,17 @@ def _helper_error_lines(stderr: str) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("files", "setup", "remote_list", "listed", "default", "url", "lookup"),
+    ("files", "setup", "remote_list", "listed", "default", "url", "lookup", "pushed"),
     [
         pytest.param(
             {_PROJECT: _NORMAL},
             (),
             "  origin: s3://b/p (default)\n",
             {"origin": ("s3://b/p", "local")},
-            "origin",
+            ("origin", "local"),
             "s3://b/p",
             contextlib.nullcontext(),
+            _PUSHED,
             id="normal",
         ),
         pytest.param(
@@ -76,9 +93,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             "  origin: s3://g/p\n",
             {"origin": ("s3://g/p", "global")},
-            None,
+            _NO_DEFAULT,
             "s3://g/p",
             contextlib.nullcontext(),
+            _PUSHED,
             id="global-only",
         ),
         pytest.param(
@@ -86,9 +104,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             "  origin: s3://b/p\n",
             {"origin": ("s3://b/p", "local")},
-            None,
+            _NO_DEFAULT,
             "s3://b/p",
             contextlib.nullcontext(),
+            _PUSHED,
             id="same-name-in-both",
         ),
         pytest.param(
@@ -96,12 +115,13 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             "  shared: s3://g/p\n  origin: s3://b/p\n",
             {"shared": ("s3://g/p", "global"), "origin": ("s3://b/p", "local")},
-            None,
+            _NO_DEFAULT,
             None,
             pytest.raises(
                 exceptions.RemoteNotFoundError,
                 match=r"^No default remote set and multiple remotes configured",
             ),
+            _PUSH_WITH_NO_DEFAULT,
             id="one-in-each-no-default",
         ),
         pytest.param(
@@ -112,9 +132,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             "  origin: s3://b/p (default)\n  shared: s3://s/p\n",
             {"origin": ("s3://b/p", "local"), "shared": ("s3://s/p", "local")},
-            "origin",
+            ("origin", "local"),
             "s3://b/p",
             contextlib.nullcontext(),
+            _PUSHED,
             id="defaults-in-both",
         ),
         pytest.param(
@@ -122,9 +143,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (("config", "set", "remotes.on", "s3://b/p"),),
             "  on: s3://b/p\n",
             {"on": ("s3://b/p", "local")},
-            None,
+            _NO_DEFAULT,
             "s3://b/p",
             contextlib.nullcontext(),
+            _PUSHED,
             id="yaml-1-1-name",
         ),
         pytest.param(
@@ -132,9 +154,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             "  no: s3://b/p (default)\n",
             {"no": ("s3://b/p", "local")},
-            "no",
+            ("no", "local"),
             "s3://b/p",
             contextlib.nullcontext(),
+            _PUSHED,
             id="yaml-1-1-default",
         ),
         pytest.param(
@@ -142,9 +165,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             _NO_REMOTES,
             {},
-            None,
+            _NO_DEFAULT,
             None,
             pytest.raises(exceptions.RemoteNotFoundError, match=r"^No remotes configured\."),
+            _PUSH_WITH_NO_REMOTES,
             id="absent",
         ),
         pytest.param(
@@ -152,9 +176,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             _NO_REMOTES,
             {},
-            None,
+            _NO_DEFAULT,
             None,
             pytest.raises(exceptions.RemoteNotFoundError, match=r"^No remotes configured\."),
+            _PUSH_WITH_NO_REMOTES,
             id="empty",
         ),
         pytest.param(
@@ -162,9 +187,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             "  origin: s3://good/y\n",
             {"origin": ("s3://good/y", "local")},
-            None,
+            _NO_DEFAULT,
             "s3://good/y",
             contextlib.nullcontext(),
+            _PUSHED,
             id="str-tagged-remotes-key",
         ),
         pytest.param(
@@ -172,9 +198,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             "  origin: s3://good/y\n",
             {"origin": ("s3://good/y", "global")},
-            None,
+            _NO_DEFAULT,
             "s3://good/y",
             contextlib.nullcontext(),
+            _PUSHED,
             id="str-tagged-remotes-key-in-the-global-file",
         ),
         pytest.param(
@@ -182,9 +209,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             "  origin: s3://good/y\n",
             {"origin": ("s3://good/y", "local")},
-            None,
+            _NO_DEFAULT,
             "s3://good/y",
             contextlib.nullcontext(),
+            _PUSHED,
             id="str-tagged-remote-name",
         ),
         pytest.param(
@@ -192,9 +220,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             _NO_REMOTES,
             {},
-            None,
+            _NO_DEFAULT,
             None,
             pytest.raises(exceptions.RemoteNotFoundError, match=r"^No remotes configured\."),
+            _PUSH_WITH_NO_REMOTES,
             id="tagged-remotes-key",
         ),
         pytest.param(
@@ -202,9 +231,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             _NO_REMOTES,
             {},
-            None,
+            _NO_DEFAULT,
             None,
             pytest.raises(exceptions.RemoteNotFoundError, match=r"^No remotes configured\."),
+            _PUSH_WITH_NO_REMOTES,
             id="tagged-remotes-key-in-the-global-file",
         ),
         pytest.param(
@@ -215,9 +245,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             "  origin: s3://good/y (default)\n  backup: s3://good/z\n",
             {"origin": ("s3://good/y", "local"), "backup": ("s3://good/z", "local")},
-            "origin",
+            ("origin", "local"),
             "s3://good/y",
             contextlib.nullcontext(),
+            _PUSHED,
             id="str-tagged-default-remote-key",
         ),
         pytest.param(
@@ -228,9 +259,10 @@ def _helper_error_lines(stderr: str) -> list[str]:
             (),
             "  origin: s3://good/y (default)\n  backup: s3://good/z\n",
             {"origin": ("s3://good/y", "global"), "backup": ("s3://good/z", "global")},
-            "origin",
+            ("origin", "global"),
             "s3://good/y",
             contextlib.nullcontext(),
+            _PUSHED,
             id="str-tagged-default-remote-key-in-the-global-file",
         ),
     ],
@@ -242,26 +274,32 @@ def test_remote_list_and_config_list_show_the_same_remotes(
     setup: tuple[tuple[str, ...], ...],
     remote_list: str,
     listed: dict[str, tuple[str, str]],
-    default: str | None,
+    default: tuple[str, str],
     url: str | None,
     lookup: contextlib.AbstractContextManager[object],
+    pushed: tuple[int, str],
 ) -> None:
-    """`remote list` prints the remotes and default `config list` shows, and the lookup push and
-    pull use resolves the same remote, or refuses as the row says."""
+    """`remote list` prints the remotes and default `config list` shows, with the file each
+    comes from, the lookup push and pull use resolves the same remote, or refuses as the row
+    says, and `push --dry-run` reaches that remote, or refuses in the lookup's words."""
     root, home = _helper_project(tmp_path, files)
     for args in setup:
         helpers.ok(helpers.run_pivot(root, home, *args))
 
     remote_listing = helpers.run_pivot(root, home, "remote", "list")
     config_listing = helpers.run_pivot(root, home, "config", "list")
+    push = helpers.run_pivot(root, home, "push", "--dry-run")
 
     assert remote_listing.returncode == 0, remote_listing.stdout + remote_listing.stderr
     assert remote_listing.stdout == remote_list
     assert config_listing.returncode == 0, config_listing.stdout + config_listing.stderr
     shown = {row[1]: (row[2], row[3]) for row in _REMOTE_ROW.finditer(config_listing.stdout)}
     assert shown == listed, config_listing.stdout
-    shown_default = [row[1] or None for row in _DEFAULT_ROW.finditer(config_listing.stdout)]
+    shown_default = [(row[1], row[2]) for row in _DEFAULT_ROW.finditer(config_listing.stdout)]
     assert shown_default == [default], config_listing.stdout
+    code, line = pushed
+    assert push.returncode == code, push.stdout + push.stderr
+    assert line in (push.stdout + push.stderr).splitlines(), push.stdout + push.stderr
 
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(project, "_project_root_cache", root)
