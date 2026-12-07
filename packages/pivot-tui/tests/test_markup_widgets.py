@@ -14,8 +14,7 @@ import textual.style
 import textual.widgets
 
 import markup_rows
-import test_diff
-import test_tui_engine_actions
+import pivot_tui_test_helpers
 from pivot.types import (
     ArtifactIdentity,
     ChangeType,
@@ -224,35 +223,41 @@ def _helper_item(
     return [(f"[{mark}]", f"{style} {color}".strip()), (f" {key} {value}", style)]
 
 
+def _helper_changed_input(text: str, kind: str) -> StageExplanation:
+    snapshot = _helper_snapshot()
+    if kind == "code":
+        snapshot["code_changes"] = [
+            CodeChange(
+                key=text,
+                old_hash=_OLD_HASH,
+                new_hash=_NEW_HASH,
+                change_type=ChangeType.MODIFIED,
+            )
+        ]
+    elif kind == "dep":
+        snapshot["dep_changes"] = [
+            DepChange(
+                identity=ArtifactIdentity(text, None),
+                old_hash=_OLD_HASH,
+                new_hash=_NEW_HASH,
+                change_type=ChangeType.MODIFIED,
+            )
+        ]
+    else:
+        snapshot["param_changes"] = [
+            ParamChange(key=text, old_value="o", new_value="n", change_type=ChangeType.MODIFIED)
+        ]
+    return snapshot
+
+
 def _helper_key_case(text: str, shown: str, *, kind: str) -> _Case:
     key = _helper_pad(text, shown)
     if kind == "out":
         show = functools.partial(_helper_output, text=text, part="#item-list")
     else:
-        snapshot = _helper_snapshot()
-        if kind == "code":
-            snapshot["code_changes"] = [
-                CodeChange(
-                    key=text,
-                    old_hash=_OLD_HASH,
-                    new_hash=_NEW_HASH,
-                    change_type=ChangeType.MODIFIED,
-                )
-            ]
-        elif kind == "dep":
-            snapshot["dep_changes"] = [
-                DepChange(
-                    identity=ArtifactIdentity(text, None),
-                    old_hash=_OLD_HASH,
-                    new_hash=_NEW_HASH,
-                    change_type=ChangeType.MODIFIED,
-                )
-            ]
-        else:
-            snapshot["param_changes"] = [
-                ParamChange(key=text, old_value="o", new_value="n", change_type=ChangeType.MODIFIED)
-            ]
-        show = functools.partial(_helper_input, snapshot=snapshot, part="#item-list")
+        show = functools.partial(
+            _helper_input, snapshot=_helper_changed_input(text, kind), part="#item-list"
+        )
     value = "'o' -> 'n'" if kind == "param" else _HASH_CHANGE
     return _helper_case(show, _helper_item(key, value))
 
@@ -277,7 +282,7 @@ def _helper_unknown_case(text: str, shown: str, *, selected: bool) -> _Case:
 
 
 def _helper_param_rows(text: str, shown: str) -> _Case:
-    # The same value reaches all four escape calls: added, removed, and both modified sides.
+    # The same value fills the added new value, removed old value, and both modified variables.
     # The selected row closes reverse after it; another row has a newline after it; the last ends.
     params = [
         ParamChange(
@@ -330,33 +335,11 @@ def _helper_detail_key(text: str, shown: str, *, kind: str) -> _Case:
         show = functools.partial(_helper_output, text=text, part="#detail-pane")
         label, value = "Output", _HASH_CHANGE
     else:
-        snapshot = _helper_snapshot()
-        if kind == "code":
-            snapshot["code_changes"] = [
-                CodeChange(
-                    key=text,
-                    old_hash=_OLD_HASH,
-                    new_hash=_NEW_HASH,
-                    change_type=ChangeType.MODIFIED,
-                )
-            ]
-            label, value = "Code fingerprint", _HASH_CHANGE
-        elif kind == "dep":
-            snapshot["dep_changes"] = [
-                DepChange(
-                    identity=ArtifactIdentity(text, None),
-                    old_hash=_OLD_HASH,
-                    new_hash=_NEW_HASH,
-                    change_type=ChangeType.MODIFIED,
-                )
-            ]
-            label, value = "Dependency", _HASH_CHANGE
-        else:
-            snapshot["param_changes"] = [
-                ParamChange(key=text, old_value="o", new_value="n", change_type=ChangeType.MODIFIED)
-            ]
-            label, value = "Parameter", "'o' -> 'n'"
-        show = functools.partial(_helper_input, snapshot=snapshot, part="#detail-pane")
+        show = functools.partial(
+            _helper_input, snapshot=_helper_changed_input(text, kind), part="#detail-pane"
+        )
+        label = {"code": "Code fingerprint", "dep": "Dependency", "param": "Parameter"}[kind]
+        value = "'o' -> 'n'" if kind == "param" else _HASH_CHANGE
     return _helper_case(show, _helper_detail(shown, label, value))
 
 
@@ -693,7 +676,7 @@ _CASES = [
         for row in surface.rows
     ),
     *(
-        pytest.param(surface.build(limit.text, limit.shown.rstrip(" ")), id=f"{name}-{limit.case}")
+        pytest.param(surface.build(limit.text, limit.shown), id=f"{name}-{limit.case}")
         for name, surface in _SURFACES.items()
         for limit in surface.limits
     ),
@@ -747,9 +730,9 @@ async def _helper_measure_widget(
 
 
 async def _helper_measure_title(
-    text: str, _path: pathlib.Path, *, title: test_tui_engine_actions._WatchTitle
+    text: str, _path: pathlib.Path, *, title: pivot_tui_test_helpers.WatchTitle
 ) -> tuple[float, object, object]:
-    seconds, drawn = await test_tui_engine_actions._helper_title_shown(title.status, text)
+    seconds, drawn = await pivot_tui_test_helpers.watch_title_shown(title.status, text)
     return (
         seconds,
         markup_rows.merged(drawn.render(end="")),
@@ -758,11 +741,9 @@ async def _helper_measure_title(
 
 
 async def _helper_measure_notice(
-    text: str, path: pathlib.Path, *, refusal: test_tui_engine_actions._Refusal
+    text: str, path: pathlib.Path, *, refusal: pivot_tui_test_helpers.Refusal
 ) -> tuple[float, object, object]:
-    seconds, drawn = await test_tui_engine_actions._helper_error_notification(
-        path / "p.sock", refusal, text
-    )
+    seconds, drawn = await pivot_tui_test_helpers.error_notification(path / "p.sock", refusal, text)
     return (
         seconds,
         markup_rows.merged(drawn.render(end="")),
@@ -773,7 +754,7 @@ async def _helper_measure_notice(
 async def _helper_measure_cells(
     text: str, _path: pathlib.Path, *, kind: str
 ) -> tuple[float, object, object]:
-    _, build = test_diff._KINDS[kind]
+    _, build = pivot_tui_test_helpers.TABLE_KINDS[kind]
     result, cells = build(markup_rows.Row("long", text, text, markup_rows.EACH))
     app = data_tui.DataDiffApp([])
     async with app.run_test(size=_SIZE) as pilot:
@@ -783,7 +764,7 @@ async def _helper_measure_cells(
             data_tui.FileDiffScreen(result)
         )
         await pilot.pause()
-        drawn = [test_diff._helper_drawn(app, cell) for cell in cells]
+        drawn = [pivot_tui_test_helpers.drawn_table_cell(app, cell) for cell in cells]
         seconds = time.perf_counter() - start
     return seconds, [actual for actual, _ in drawn], [expected for _, expected in drawn]
 
@@ -796,15 +777,15 @@ _MEASURES = {
     },
     **{
         f"title-{name}": functools.partial(_helper_measure_title, title=title)
-        for name, title in test_tui_engine_actions._WATCH_TITLES.items()
+        for name, title in pivot_tui_test_helpers.WATCH_TITLES.items()
     },
     **{
         f"notification-{name}": functools.partial(_helper_measure_notice, refusal=refusal)
-        for name, refusal in test_tui_engine_actions._REFUSALS.items()
+        for name, refusal in pivot_tui_test_helpers.REFUSALS.items()
     },
     **{
         f"data-diff-{kind}": functools.partial(_helper_measure_cells, kind=kind)
-        for kind in test_diff._KINDS
+        for kind in pivot_tui_test_helpers.TABLE_KINDS
     },
 }
 

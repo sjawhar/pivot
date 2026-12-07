@@ -2,13 +2,13 @@ r"""Each console path prints a stage's or a user's text as given, and the style 
 
 Each character of the text prints, none added or dropped and none read as a tag or as an emoji
 code, in the style of its line, and Pivot's own words after it print in theirs. Each path runs
-the rows of ``test_display`` at the place where it puts its text: before its line's style closes,
+the rows of ``markup_rows`` at the place where it puts its text: before its line's style closes,
 or at the end of the line. The expansion and removal lines name stages, templates and instances:
 they run the empty name, ``x``, a name that holds each of ``_ @ . / -``, and two texts no name can
 hold, ``a\[b`` and ``:smile: ok``. Both lines keep Rich's highlighter, which prints a bracket in
 bold.
 
-Each case runs on both console sinks, driven by ``test_sinks_long_lines``'s helpers, and reads back
+Each case runs on both console sinks, driven by ``console_test_helpers``, and reads back
 what the console printed: its text and the SGR parameters of each run.
 """
 
@@ -20,23 +20,28 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot.engine.types import InstancesRemoved, OutputEvent, StagesExpanded
-from tests import test_display
-from tests.engine import test_sinks_long_lines
+from tests import markup_rows
+from tests.engine import console_test_helpers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-_INDENT = test_sinks_long_lines._INDENT
-_STAGE = test_sinks_long_lines._STAGE
 # The counter of a stage's line in the report of a run of one stage, in the highlighter's colours
 _COUNTER = [("  ", ""), ("[", "1"), ("1", "1;36"), ("/", ""), ("1", "1;36"), ("]", "1"), (" ", "")]
 # The line of a stage that failed and of one that ran, above what the report shows of the stage
-_FAILED_LINE = [*_COUNTER, ("✗", "1;31"), (" ", ""), (_STAGE, "1"), (" ", ""), ("FAILED", "1;31")]
+_FAILED_LINE = [
+    *_COUNTER,
+    ("✗", "1;31"),
+    (" ", ""),
+    (console_test_helpers.STAGE, "1"),
+    (" ", ""),
+    ("FAILED", "1;31"),
+]
 _RAN_LINE = [
     *_COUNTER,
     ("✓", "32"),
     (" ", ""),
-    (_STAGE, "1"),
+    (console_test_helpers.STAGE, "1"),
     (" ", ""),
     ("done", "32"),
     (" ", ""),
@@ -61,32 +66,36 @@ _SURFACES = {
     # A reason of one line: the text of an exception, with no traceback
     "reason": _Surface(
         "close",
-        lambda text: test_sinks_long_lines._helper_failed(f"RuntimeError: {text}"),
+        lambda text: console_test_helpers.failed(f"RuntimeError: {text}"),
         False,
-        lambda shown: [*_FAILED_LINE, (_INDENT, ""), (f"RuntimeError: {shown}", "2;31")],
+        lambda shown: [
+            *_FAILED_LINE,
+            (console_test_helpers.INDENT, ""),
+            (f"RuntimeError: {shown}", "2;31"),
+        ],
     ),
     "stdout": _Surface(
         "close",
-        lambda text: test_sinks_long_lines._helper_streamed(text, is_stderr=False),
+        lambda text: console_test_helpers.streamed(text, is_stderr=False),
         True,
-        lambda shown: [(f"[{_STAGE}] {shown}", "2")],
+        lambda shown: [(f"[{console_test_helpers.STAGE}] {shown}", "2")],
     ),
     "stderr": _Surface(
         "close",
-        lambda text: test_sinks_long_lines._helper_streamed(text, is_stderr=True),
+        lambda text: console_test_helpers.streamed(text, is_stderr=True),
         True,
-        lambda shown: [(f"[{_STAGE}] {shown}", "2;31")],
+        lambda shown: [(f"[{console_test_helpers.STAGE}] {shown}", "2;31")],
     ),
     "diagnostic-message": _Surface(
         "end",
-        lambda text: test_sinks_long_lines._helper_diagnostic(text, ""),
+        lambda text: console_test_helpers.diagnostic(text, ""),
         False,
         lambda shown: [("⚠ Engine diagnostic:", "1;33"), (f" {shown}", "")],
     ),
     # The console leaves out an empty detail, so the text follows words of the detail's own
     "diagnostic-detail": _Surface(
         "close",
-        lambda text: test_sinks_long_lines._helper_diagnostic("slow", f"via {text}"),
+        lambda text: console_test_helpers.diagnostic("slow", f"via {text}"),
         False,
         lambda shown: [
             ("⚠ Engine diagnostic:", "1;33"),
@@ -97,21 +106,21 @@ _SURFACES = {
     ),
     "failed-output": _Surface(
         "close",
-        lambda text: test_sinks_long_lines._helper_failed("RuntimeError: boom", text),
+        lambda text: console_test_helpers.failed("RuntimeError: boom", text),
         False,
         lambda shown: [
             *_FAILED_LINE,
-            (_INDENT, ""),
+            (console_test_helpers.INDENT, ""),
             (shown, "2"),
-            (_INDENT, ""),
+            (console_test_helpers.INDENT, ""),
             ("RuntimeError: boom", "2;31"),
         ],
     ),
     "warning": _Surface(
         "close",
-        lambda text: test_sinks_long_lines._helper_ran(f"WARNING: {text}"),
+        lambda text: console_test_helpers.ran(f"WARNING: {text}"),
         False,
-        lambda shown: [*_RAN_LINE, (_INDENT, ""), (f"WARNING: {shown}", "33")],
+        lambda shown: [*_RAN_LINE, (console_test_helpers.INDENT, ""), (f"WARNING: {shown}", "33")],
     ),
 }
 
@@ -161,15 +170,21 @@ _CASES = [
             id=f"{surface_id}-{row.row}",
         )
         for surface_id, surface in _SURFACES.items()
-        for row in test_display._ROWS
+        for row in markup_rows.ROWS
         if surface.place in row.places and (surface_id, row.row) != ("reason", "27")
     ),
     # The console prints each line of a reason on a line of its own (``_format_error_detail``
     # cuts the reason at each line break), so a reason's line break shows as two lines
     pytest.param(
-        test_sinks_long_lines._helper_failed("RuntimeError: a\nb"),
+        console_test_helpers.failed("RuntimeError: a\nb"),
         False,
-        [*_FAILED_LINE, (_INDENT, ""), ("RuntimeError: a", "2;31"), (_INDENT, ""), ("b", "2;31")],
+        [
+            *_FAILED_LINE,
+            (console_test_helpers.INDENT, ""),
+            ("RuntimeError: a", "2;31"),
+            (console_test_helpers.INDENT, ""),
+            ("b", "2;31"),
+        ],
         id="reason-27",
     ),
     *(
@@ -200,19 +215,17 @@ _CASES = [
 ]
 
 
-@pytest.mark.parametrize("sink_type", test_sinks_long_lines._SINK_TYPES)
+@pytest.mark.parametrize("sink_type", console_test_helpers.SINK_TYPES)
 @pytest.mark.parametrize(("events", "show_output", "expected"), _CASES)
 async def test_console_shows_a_stage_text_as_given(
-    sink_type: test_sinks_long_lines._SinkType,
+    sink_type: console_test_helpers.SinkType,
     events: list[OutputEvent],
     show_output: bool,
     expected: list[tuple[str, str]],
 ) -> None:
     """The console prints the text as given in its line's style, and the style after it applies."""
-    printed, _ = await test_sinks_long_lines._helper_print(
-        sink_type, events, show_output=show_output
-    )
+    printed, _ = await console_test_helpers.printed(sink_type, events, show_output=show_output)
 
-    assert test_display._helper_runs(printed) == test_display._helper_merged(expected), (
+    assert markup_rows.runs(printed) == markup_rows.merged(expected), (
         "the text and the styles after it, as the console printed them"
     )

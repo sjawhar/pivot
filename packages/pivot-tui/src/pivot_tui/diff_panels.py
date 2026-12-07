@@ -42,6 +42,7 @@ _INDICATOR_MODIFIED = "[yellow]\\[~][/]"
 _INDICATOR_ADDED = "[green]\\[+][/]"
 _INDICATOR_REMOVED = "[red]\\[-][/]"
 _INDICATOR_UNCHANGED = "[dim]\\[ ][/]"
+_EXPAND_HINT = "[dim]\\[Enter] Expand[/]"
 
 
 def _get_indicator(change_type: ChangeType | None) -> str:
@@ -262,6 +263,18 @@ class _SelectableExpandablePanel(textual.containers.Horizontal):
             case _ as unreachable:  # pyright: ignore[reportUnnecessaryComparison]
                 assert_never(unreachable)
 
+    def _detail_header(
+        self, key: str, type_label: str, change_type: ChangeType | None
+    ) -> list[textual.content.Content]:
+        """Build the common key, type and status lines of a detail pane."""
+        return [
+            markup.content("[bold]$key[/]", key=key),
+            textual.content.Content(),
+            textual.content.Content(f"Type: {type_label}"),
+            markup.content(f"Status: {self._format_status(change_type)}"),
+            textual.content.Content(),
+        ]
+
     def _append_hash_detail(
         self,
         lines: list[textual.content.Content],
@@ -279,7 +292,7 @@ class _SelectableExpandablePanel(textual.containers.Horizontal):
             )
         else:
             lines.append(markup.content(_format_hash_change(old_hash, new_hash, change_type)))
-            lines.extend([textual.content.Content(), markup.content("[dim]\\[Enter] Expand[/]")])
+            lines.extend([textual.content.Content(), markup.content(_EXPAND_HINT)])
 
 
 class InputDiffPanel(_SelectableExpandablePanel):
@@ -441,13 +454,7 @@ class InputDiffPanel(_SelectableExpandablePanel):
         if not change:
             return markup.content("[dim]No changes[/]")
 
-        lines = [
-            markup.content("[bold]$key[/]", key=str(change["key"])),
-            textual.content.Content(),
-            textual.content.Content("Type: Code fingerprint"),
-            markup.content(f"Status: {self._format_status(change['change_type'])}"),
-            textual.content.Content(),
-        ]
+        lines = self._detail_header(str(change["key"]), "Code fingerprint", change["change_type"])
         self._append_hash_detail(
             lines, change["old_hash"], change["new_hash"], change["change_type"]
         )
@@ -460,13 +467,7 @@ class InputDiffPanel(_SelectableExpandablePanel):
         if not change:
             return markup.content("[bold]$path[/]\n\n[dim]No changes[/]", path=path)
 
-        lines = [
-            markup.content("[bold]$path[/]", path=path),
-            textual.content.Content(),
-            textual.content.Content("Type: Dependency"),
-            markup.content(f"Status: {self._format_status(change['change_type'])}"),
-            textual.content.Content(),
-        ]
+        lines = self._detail_header(path, "Dependency", change["change_type"])
         self._append_hash_detail(
             lines, change["old_hash"], change["new_hash"], change["change_type"]
         )
@@ -479,13 +480,7 @@ class InputDiffPanel(_SelectableExpandablePanel):
         if not change:
             return markup.content("[bold]$key[/]\n\n[dim]No changes[/]", key=key)
 
-        lines = [
-            markup.content("[bold]$key[/]", key=str(change["key"])),
-            textual.content.Content(),
-            textual.content.Content("Type: Parameter"),
-            markup.content(f"Status: {self._format_status(change['change_type'])}"),
-            textual.content.Content(),
-        ]
+        lines = self._detail_header(str(change["key"]), "Parameter", change["change_type"])
 
         old_val = change["old_value"]
         new_val = change["new_value"]
@@ -515,7 +510,7 @@ class InputDiffPanel(_SelectableExpandablePanel):
             lines.append(markup.content("$old -> $new", old=old_display, new=new_display))
 
         if not self._detail_expanded:
-            lines.extend([textual.content.Content(), markup.content("[dim]\\[Enter] Expand[/]")])
+            lines.extend([textual.content.Content(), markup.content(_EXPAND_HINT)])
 
         return textual.content.Content("\n").join(lines)
 
@@ -650,13 +645,9 @@ class OutputDiffPanel(_SelectableExpandablePanel):
         item_type: OutputType = change["output_type"]
         type_label = self._get_type_label(item_type)
 
-        lines = [
-            markup.content("[bold]$key[/]", key=types.identity_key(change["identity"])),
-            textual.content.Content(),
-            textual.content.Content(f"Type: {type_label}"),
-            markup.content(f"Status: {self._format_status(change['change_type'])}"),
-            textual.content.Content(),
-        ]
+        lines = self._detail_header(
+            types.identity_key(change["identity"]), type_label, change["change_type"]
+        )
 
         self._append_hash_detail(
             lines, change["old_hash"], change["new_hash"], change["change_type"]

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import io
-import itertools
 import json
 import math
 import pathlib
@@ -16,15 +14,13 @@ from typing import TYPE_CHECKING
 
 import hypothesis
 import pytest
-import rich.console
 import rich.text
 from hypothesis import strategies as st
 
 from pivot import display
+from tests import markup_rows
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
     from pytest_mock import MockerFixture
 
 # =============================================================================
@@ -212,12 +208,8 @@ def test_escape_markup_escapes_controls_and_markup() -> None:
 # rich_text
 # =============================================================================
 
-# The SGR code Rich prints before a run of text in a style, the style's parameters in its group;
-# "0" ends the style
-_SGR = re.compile(r"\x1b\[([0-9;]*)m")
 _SETTINGS = hypothesis.settings(max_examples=500, deadline=None, derandomize=True, database=None)
 _SECONDS = 1.0
-_BACKSLASHES = "\\" * 200_000
 
 
 @dataclasses.dataclass(frozen=True)
@@ -282,81 +274,6 @@ _PLACES = {
         printed_after=((" after", "33"),),
     ),
 }
-_EACH = ("end", "close", "open", "inside")
-
-
-@dataclasses.dataclass(frozen=True)
-class _Row:
-    """A text a stage or a user can give, the text the console must show for it, and the places
-    it stands at."""
-
-    row: str
-    text: str
-    shown: str
-    places: tuple[str, ...]
-
-
-# A row runs at each place, or at the one place it names. Row 13 is the text before a search
-# match, which the open place's ``def`` stands for. Rows 19, 20 and 27 hold a control character,
-# which shows as ``\xNN`` text.
-_ROWS = [
-    _Row("1", "", "", _EACH),
-    _Row("2", "x", "x", _EACH),
-    _Row("3", "x\\", "x\\", ("end",)),
-    _Row("4", "x\\", "x\\", ("close",)),
-    _Row("5", "x\\\\", "x\\\\", ("end",)),
-    _Row("6", "x\\\\", "x\\\\", ("close",)),
-    _Row("7", "x\\\\\\", "x\\\\\\", ("close",)),
-    _Row("8", "a\\b", "a\\b", _EACH),
-    _Row("9", "[bold]x", "[bold]x", _EACH),
-    _Row("10", "\\[bold]", "\\[bold]", _EACH),
-    _Row("11", _BACKSLASHES, _BACKSLASHES, ("close",)),
-    _Row("12", "x\\", "x\\", ("open",)),
-    _Row("13", "abc\\\\\\", "abc\\\\\\", ("open",)),
-    _Row("14", "a[A]b", "a[A]b", _EACH),
-    _Row("15", "[ERROR] boom", "[ERROR] boom", _EACH),
-    _Row("16", "x[a", "x[a", ("close",)),
-    _Row("17", "a\\[b", "a\\[b", _EACH),
-    _Row("18", ":smile: ok", ":smile: ok", _EACH),
-    _Row("19", "a\tb", "a\\x09b", _EACH),
-    _Row("20", "a\x1b[31mb", "a\\x1b[31mb", ("close",)),
-    _Row("21", "a[/]b", "a[/]b", _EACH),
-    _Row("26", "$v ${v} $$", "$v ${v} $$", _EACH),
-    _Row("27", "a\nb", "a\\x0ab", _EACH),
-]
-
-
-def _helper_printed(renderable: rich.console.RenderableType) -> str:
-    """What a console 80 columns wide with Rich's colours prints for ``renderable`` with no
-    highlighter, as Pivot prints a stage's text; a string is read as markup."""
-    output = io.StringIO()
-    console = rich.console.Console(
-        file=output, force_terminal=False, color_system="standard", no_color=False, width=80
-    )
-    console.print(renderable, highlight=False)
-    return output.getvalue()
-
-
-def _helper_merged(runs: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
-    """``runs`` of text and style with each empty run left out and adjacent runs of one style
-    joined."""
-    shown = [run for run in runs if run[0]]
-    return [
-        ("".join(text for text, _ in group), style)
-        for style, group in itertools.groupby(shown, key=lambda run: run[1])
-    ]
-
-
-def _helper_runs(printed: str) -> list[tuple[str, str]]:
-    """What a console printed, read back as runs of text in one style each: the text and the SGR
-    parameters it printed in, ``""`` for none.
-
-    Line breaks are left out, so a line the console folded reads whole, and adjacent runs of one
-    style read as one run, however Rich cut its segments.
-    """
-    pieces = _SGR.split(printed.replace("\n", ""))
-    styles = ["", *("" if parameters == "0" else parameters for parameters in pieces[1::2])]
-    return _helper_merged(zip(pieces[0::2], styles, strict=True))
 
 
 def _helper_line(text: rich.text.Text, place: _Place) -> rich.text.Text:
@@ -366,7 +283,7 @@ def _helper_line(text: rich.text.Text, place: _Place) -> rich.text.Text:
 
 def _helper_expected(shown: str, place: _Place) -> list[tuple[str, str]]:
     """The runs the console must print for a text that shows as ``shown`` at ``place``."""
-    return _helper_merged(
+    return markup_rows.merged(
         [*place.printed_before, (shown, place.printed_style), *place.printed_after]
     )
 
@@ -375,16 +292,16 @@ def _helper_expected(shown: str, place: _Place) -> list[tuple[str, str]]:
     ("text", "shown", "place"),
     [
         pytest.param(row.text, row.shown, _PLACES[place], id=f"{row.row}-{place}")
-        for row in _ROWS
+        for row in markup_rows.ROWS
         for place in row.places
     ],
 )
 def test_rich_text_prints_each_row_as_given(text: str, shown: str, place: _Place) -> None:
     """Each character of the text prints, none added or dropped and none read as a tag or an
     emoji code, in the text's style, and Pivot's own parts after it print in theirs."""
-    printed = _helper_printed(_helper_line(display.rich_text(text, place.style), place))
+    printed = markup_rows.printed(_helper_line(display.rich_text(text, place.style), place))
 
-    assert _helper_runs(printed) == _helper_expected(shown, place), (
+    assert markup_rows.runs(printed) == _helper_expected(shown, place), (
         "the text and the styles after it, as the console printed them"
     )
 
@@ -394,11 +311,11 @@ def test_rich_text_prints_each_row_as_given(text: str, shown: str, place: _Place
 def test_rich_text_prints_as_the_escaped_markup_on_every_other_text(text: str) -> None:
     """A text with no backslash, no ``[`` and no ``:`` holds no escape, no tag and no emoji code,
     and prints as its escaped markup line prints: the same characters in the same styles."""
-    markup = _helper_printed(f"[dim red]{display.escape_markup(text)}[/dim red]")
+    markup = markup_rows.printed(f"[dim red]{display.escape_markup(text)}[/dim red]")
 
-    assert _helper_runs(_helper_printed(display.rich_text(text, "dim red"))) == _helper_runs(
-        markup
-    ), f"{text!r} prints otherwise than its escaped markup line"
+    assert markup_rows.runs(
+        markup_rows.printed(display.rich_text(text, "dim red"))
+    ) == markup_rows.runs(markup), f"{text!r} prints otherwise than its escaped markup line"
 
 
 def test_rich_text_prints_200000_backslashes_in_under_a_second() -> None:
@@ -407,11 +324,13 @@ def test_rich_text_prints_200000_backslashes_in_under_a_second() -> None:
     place = _PLACES["close"]
 
     start = time.perf_counter()
-    printed = _helper_printed(_helper_line(display.rich_text(_BACKSLASHES, place.style), place))
+    printed = markup_rows.printed(
+        _helper_line(display.rich_text(markup_rows.BACKSLASHES, place.style), place)
+    )
     seconds = time.perf_counter() - start
 
     assert seconds < _SECONDS, f"printing took {seconds:.2f} s"
-    assert _helper_runs(printed) == _helper_expected(_BACKSLASHES, place), (
+    assert markup_rows.runs(printed) == _helper_expected(markup_rows.BACKSLASHES, place), (
         "the backslashes print whole, and the style after them applies"
     )
 

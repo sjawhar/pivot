@@ -207,19 +207,13 @@ class StageLogPanel(textual.widgets.RichLog):
 
         for i, entry in enumerate(self._raw_logs):
             is_current = i == current_line_idx
-            self._write_line_highlighted(entry, is_current)
+            self.write(self._build_line(entry, is_current=is_current))
 
         # Scroll to current match
         if current_line_idx >= 0:
             self.scroll_to(y=current_line_idx, animate=False)
 
         self.refresh()
-
-    def _write_line_highlighted(
-        self, entry: LogEntry, is_current: bool = False
-    ) -> None:  # pragma: no cover
-        """Write a log line with optional search highlighting."""
-        self.write(self._build_line(entry, is_current=is_current))
 
     def _build_line(self, entry: LogEntry, *, is_current: bool = False) -> rich.text.Text:
         """Build a timestamped literal line with level and search styles."""

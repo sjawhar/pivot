@@ -6,7 +6,6 @@ import rich.text
 import textual.app
 import textual.binding
 import textual.containers
-import textual.content
 import textual.widgets
 
 from pivot import display
@@ -35,15 +34,15 @@ class DiffSummaryPanel(textual.widgets.Static):
 
     @override
     def compose(self) -> textual.app.ComposeResult:  # pragma: no cover
-        summary_lines = list[textual.content.Content]()
+        summary_lines = list[str]()
 
         # File path and status
         path = self._result["path"]
         if self._result["reorder_only"]:
-            summary_lines.append(markup.content("[bold blue]$path[/] - REORDER ONLY", path=path))
-            summary_lines.append(markup.content("[dim]Same content, different row order[/]"))
+            summary_lines.append("[bold blue]$path[/] - REORDER ONLY")
+            summary_lines.append("[dim]Same content, different row order[/]")
         else:
-            summary_lines.append(markup.content("[bold]$path[/]", path=path))
+            summary_lines.append("[bold]$path[/]")
 
         # Row counts
         old_rows = self._result["old_rows"]
@@ -56,20 +55,18 @@ class DiffSummaryPanel(textual.widgets.Static):
                 diff_str = f"[red]{diff}[/]"
             else:
                 diff_str = "0"
-            summary_lines.append(markup.content(f"Rows: {old_rows:,} -> {new_rows:,} ({diff_str})"))
+            summary_lines.append(f"Rows: {old_rows:,} -> {new_rows:,} ({diff_str})")
         elif old_rows is not None:
-            summary_lines.append(markup.content(f"Rows: {old_rows:,} [red](removed)[/]"))
+            summary_lines.append(f"Rows: {old_rows:,} [red](removed)[/]")
         elif new_rows is not None and self._result["change_type"] == ChangeType.ADDED:
-            summary_lines.append(markup.content(f"Rows: {new_rows:,} [green](added)[/]"))
+            summary_lines.append(f"Rows: {new_rows:,} [green](added)[/]")
         elif new_rows is not None:
-            summary_lines.append(markup.content(f"Rows: unknown -> {new_rows:,}"))
+            summary_lines.append(f"Rows: unknown -> {new_rows:,}")
         else:
-            summary_lines.append(markup.content("Rows: unknown [red](removed)[/]"))
+            summary_lines.append("Rows: unknown [red](removed)[/]")
         if old_rows is None and self._result["change_type"] != ChangeType.ADDED:
             summary_lines.append(
-                markup.content(
-                    "[yellow]Its git HEAD content is not in the local cache; run pivot fetch to compare it[/]"
-                )
+                "[yellow]Its git HEAD content is not in the local cache; run pivot fetch to compare it[/]"
             )
 
         # Column counts
@@ -86,7 +83,7 @@ class DiffSummaryPanel(textual.widgets.Static):
             col_info = f"{len(old_cols)} -> {len(new_cols)}"
             if parts:
                 col_info += f" ({', '.join(parts)})"
-            summary_lines.append(markup.content(f"Columns: {col_info}"))
+            summary_lines.append(f"Columns: {col_info}")
 
         # Row change summary
         row_changes = self._result["row_changes"]
@@ -103,9 +100,9 @@ class DiffSummaryPanel(textual.widgets.Static):
                 parts.append(f"[yellow]~{modified}[/]")
             if self._result["truncated"]:
                 parts.append("[dim](truncated)[/]")
-            summary_lines.append(markup.content(f"Changes: {', '.join(parts)}"))
+            summary_lines.append(f"Changes: {', '.join(parts)}")
 
-        yield textual.widgets.Static(textual.content.Content("\n").join(summary_lines))
+        yield textual.widgets.Static(markup.content("\n".join(summary_lines), path=path))
 
 
 class SchemaChangesTable(textual.widgets.DataTable[rich.text.Text]):

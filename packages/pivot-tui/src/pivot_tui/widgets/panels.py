@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, override
 
 import textual.app
 import textual.containers
-import textual.content
 import textual.css.query
 import textual.timer
 import textual.widgets
@@ -149,13 +148,13 @@ class TabbedDetailPanel(textual.containers.Vertical):
             return
 
         # Build left side: stage name + history navigation
-        left_parts = list[textual.content.Content]()
+        left_parts = list[str]()
         left_visible_len = 0
 
         # Stage name
-        left_parts.append(markup.content("[bold]$name[/]", name=self._stage.name))
+        left_parts.append("[bold]$name[/]")
         left_visible_len += len(self._stage.name)
-        left_parts.append(textual.content.Content("  "))
+        left_parts.append("  ")
         left_visible_len += 2
 
         # History navigation indicator
@@ -164,7 +163,7 @@ class TabbedDetailPanel(textual.containers.Vertical):
             # Live view - show "Latest" instead of "1/1"
             left_arrow = "← " if total > 0 else ""
             nav_plain = f"{left_arrow}Latest ● LIVE"
-            left_parts.append(markup.content(f"{left_arrow}Latest [green]● LIVE[/]"))
+            left_parts.append(f"{left_arrow}Latest [green]● LIVE[/]")
             left_visible_len += len(nav_plain)
         else:
             # Historical view - show "Run X of Y"
@@ -186,9 +185,7 @@ class TabbedDetailPanel(textual.containers.Vertical):
                 nav_plain = f"{left_arrow}Run {current} of {total + 1} ◷ (unknown){right_arrow}"
 
             left_parts.append(
-                markup.content(
-                    f"{left_arrow}Run {current} of {total + 1} {mode_indicator}{right_arrow}"
-                )
+                f"{left_arrow}Run {current} of {total + 1} {mode_indicator}{right_arrow}"
             )
             left_visible_len += len(nav_plain)
 
@@ -196,17 +193,18 @@ class TabbedDetailPanel(textual.containers.Vertical):
         status_icon = status.get_status_icon(self._stage.status, self._stage.reason)
         status_text, status_style = status.get_status_label(self._stage.status, self._stage.reason)
         if status_icon:
-            right_part = markup.content(f"{status_icon} [{status_style}]{status_text}[/]")
+            right_part = f"{status_icon} [{status_style}]{status_text}[/]"
             right_visible_len = 2 + len(status_text)  # icon + space + text
         else:
-            right_part = markup.content(f"[{status_style}]{status_text}[/]")
+            right_part = f"[{status_style}]{status_text}[/]"
             right_visible_len = len(status_text)
 
         # Get available width and calculate padding
         available_width = header.size.width if header.size.width > 0 else 80
         padding = max(1, available_width - left_visible_len - right_visible_len - 1)
 
-        header.update(textual.content.Content.assemble(*left_parts, " " * padding, right_part))
+        template = f"{''.join(left_parts)}{' ' * padding}{right_part}"
+        header.update(markup.content(template, name=self._stage.name))
 
     def _get_current_history_entry(self) -> ExecutionHistoryEntry | None:
         """Get the currently viewed history entry."""

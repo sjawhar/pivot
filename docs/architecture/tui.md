@@ -192,7 +192,7 @@ Stage names, log lines, paths, parameter values, history reasons, filters, watch
 - **The window title:** Textual displays titles without markup. Watch messages use `pivot.display.escape_control` alone.
 - **Notifications:** dynamic messages pass `markup=False`. Server errors use `pivot.display.escape_control` with line breaks kept.
 
-These helpers show control characters as visible `\xNN` text. Notifications retain the line breaks in server errors.
+These helpers show control characters as visible `\xNN` text.
 
 ## Keyboard Shortcuts
 

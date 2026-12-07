@@ -1,10 +1,11 @@
 """Helpers for literal terminal text, URL redaction, and strict JSON.
 
-``redact_url_credentials`` hides URL user-info, and ``redact_remote_url`` hides a refused URL.
-Use ``escape_control`` for plain text and ``rich_text`` for styled Rich values. Use
-``pivot_tui.markup.content`` for values in Textual templates. ``escape_markup`` keeps its
-output for older pivot-tui releases. ``safe_message`` escapes controls, keeps line breaks,
-and hides URL credentials. ``to_json`` encodes strict RFC 8259 JSON.
+Pass URLs printed in text output through ``redact_url_credentials``, and refused remote URLs
+through ``redact_remote_url``. For values read from files (``.pvt``, lock, config or remote
+listings), use ``escape_control`` for plain text, ``rich_text`` for styled Rich text, or
+``pivot_tui.markup.content`` for Textual templates. Pass whole CLI log lines and error messages
+through ``safe_message``. Encode CLI JSON documents, JSONL lines and RPC messages with ``to_json``.
+``escape_markup`` keeps its output for older pivot-tui releases.
 """
 
 from __future__ import annotations
@@ -127,7 +128,8 @@ def safe_message(text: str) -> str:
 def escape_markup(text: str) -> str:
     """Escape controls and Rich markup for older pivot-tui releases.
 
-    Pivot's Rich readers use ``rich_text``; its Textual readers use ``pivot_tui.markup.content``.
+    For literal styled values, use ``rich_text`` with Rich and ``pivot_tui.markup.content``
+    with Textual templates. Use plain text where markup is disabled.
     This escape keeps its output for older pivot-tui releases that still call it.
 
     Importing ``rich_patterns`` installs its linear patterns in Rich. It stays lazy because
@@ -139,7 +141,11 @@ def escape_markup(text: str) -> str:
 
 
 def rich_text(text: str, style: str = "") -> rich.text.Text:
-    """Escape controls and build styled Rich text without parsing markup or emoji codes."""
+    """Escape controls and build styled Rich text without parsing markup or emoji codes.
+
+    Rich strips only five C0 codes (BEL, BS, VT, FF, CR) from text, not ESC, DEL or C1
+    controls. Escape controls before building the text so those codes cannot reach the terminal.
+    """
     from pivot import rich_patterns
 
     return rich_patterns.literal_text(escape_control(text), style)

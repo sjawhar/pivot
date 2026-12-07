@@ -88,8 +88,7 @@ TEXTUAL_NAMES = [BY_NUMBER["1"], BY_NUMBER["2"], NAME, BY_NUMBER["14"]]
 
 @dataclasses.dataclass(frozen=True)
 class Limit:
-    """A text at a limit of one surface, and the text the surface must show for it, after the
-    surface's own cut or pad."""
+    """A surface-limit text and its literal shown value after any cut, before padding."""
 
     case: str
     text: str
@@ -106,13 +105,12 @@ HISTORY_REASONS = [
 # Row 23: an input-diff key that ends with a backslash, of 24, 25 and 26 characters, which the
 # panel pads to 25 characters before the row's hash or value text
 INPUT_DIFF_KEYS = [
-    Limit("23-24", "k" * 23 + "\\", "k" * 23 + "\\ "),
+    Limit("23-24", "k" * 23 + "\\", "k" * 23 + "\\"),
     Limit("23-25", "k" * 24 + "\\", "k" * 24 + "\\"),
     Limit("23-26", "k" * 25 + "\\", "k" * 25 + "\\"),
 ]
-# Row 24: a value that is absent, which a diff panel shows in words of its own: the old value of
-# an added parameter and a hash that is None show ``NONE_SHOWN``, the new value of a deleted
-# parameter ``DELETED_SHOWN``
+# Row 24: absent parameters and hashes show ``NONE_SHOWN``. Only a deleted parameter's new
+# value in an item row shows ``DELETED_SHOWN``; its detail pane shows ``NONE_SHOWN``.
 NONE_SHOWN = "(none)"
 DELETED_SHOWN = "(deleted)"
 # Row 25: a server's error text that is empty: the notification shows its own words and nothing

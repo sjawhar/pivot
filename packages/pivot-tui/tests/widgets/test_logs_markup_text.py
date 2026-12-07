@@ -23,24 +23,21 @@ from typing import TYPE_CHECKING
 import pytest
 
 import markup_rows
+import pivot_tui_test_helpers
 from pivot_tui.types import LogEntry, StageInfo
 from pivot_tui.widgets import logs
-from widgets import test_logs_long_lines
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from textual.pilot import Pilot
 
-_STAMP = test_logs_long_lines._STAMP
-_TIMESTAMP = test_logs_long_lines._TIMESTAMP
-
 
 async def _helper_arrive(
     pilot: Pilot[None], panel: logs.StageLogPanel, *, line: str, is_stderr: bool
 ) -> None:
     """The log's stage writes ``line``."""
-    panel.add_log(line, is_stderr, _TIMESTAMP)
+    panel.add_log(line, is_stderr, pivot_tui_test_helpers.LOG_TIMESTAMP)
     await pilot.pause()
 
 
@@ -49,7 +46,7 @@ async def _helper_select(
 ) -> None:
     """The person selects a stage whose log holds ``line``."""
     stage = StageInfo("demo/s1", 1, 1)
-    stage.logs.append(LogEntry(line, is_stderr, _TIMESTAMP))
+    stage.logs.append(LogEntry(line, is_stderr, pivot_tui_test_helpers.LOG_TIMESTAMP))
     panel.set_stage(stage)
     await pilot.pause()
 
@@ -57,10 +54,10 @@ async def _helper_select(
 async def _helper_redraw(
     pilot: Pilot[None], panel: logs.StageLogPanel, *, line: str, is_stderr: bool
 ) -> None:
-    """The log's stage writes ``line``, and the person searches for a word no line holds and then
-    clears the search, so the log draws the line again with no search."""
-    panel.add_log(line, is_stderr, _TIMESTAMP)
+    """Redraw a stored line through the panel's search route, then clear the search."""
+    panel.add_log(line, is_stderr, pivot_tui_test_helpers.LOG_TIMESTAMP)
     panel.apply_search("zzz")
+    await pilot.pause()
     panel.apply_search("")
     await pilot.pause()
 
@@ -134,8 +131,8 @@ _LINE_CASES = [
     *(
         pytest.param(
             functools.partial(surface.write, line=shape.line(row.text), is_stderr=shape.is_stderr),
-            f"{_STAMP} {shape.line(row.shown)}",
-            [(_STAMP, "dim"), *shape.segments(row.shown)],
+            f"{pivot_tui_test_helpers.LOG_STAMP} {shape.line(row.shown)}",
+            [(pivot_tui_test_helpers.LOG_STAMP, "dim"), *shape.segments(row.shown)],
             id=f"{surface_id}-{row.row}",
         )
         for surface_id, surface in _SURFACES.items()
@@ -152,14 +149,14 @@ async def test_the_log_shows_a_line_as_given(
     expected: list[tuple[str, str]],
 ) -> None:
     """The log shows a line whose text is ``shown``, in the segments and styles it must show."""
-    app = test_logs_long_lines._LogApp()
+    app = pivot_tui_test_helpers.LogApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         panel = app.query_one(logs.StageLogPanel)
 
         await write(pilot, panel)
 
-        segments = test_logs_long_lines._helper_segments(panel, shown)
+        segments = pivot_tui_test_helpers.log_segments(panel, shown)
     assert segments == expected, "the text and the styles after it, as the log shows them"
 
 
@@ -236,9 +233,9 @@ def _helper_view(piece: _Piece, view: _View, shown: str) -> tuple[str, list[tupl
     log must show for it."""
     parts = [(f"{view.words} ", False), *piece.parts(shown)]
     return (
-        f"{_STAMP} {view.words} {piece.searched(shown)}",
+        f"{pivot_tui_test_helpers.LOG_STAMP} {view.words} {piece.searched(shown)}",
         [
-            (_STAMP, "dim"),
+            (pivot_tui_test_helpers.LOG_STAMP, "dim"),
             *markup_rows.merged(
                 [(" ", "none")]
                 + [(text, view.match if is_match else view.style) for text, is_match in parts]
@@ -278,20 +275,20 @@ async def test_a_search_shows_a_line_as_given(
     """A search shows each matching line with its text as given, the match highlighted, and the
     current match on its background, at the search and at the next match; the write raises
     nothing."""
-    app = test_logs_long_lines._LogApp()
+    app = pivot_tui_test_helpers.LogApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         panel = app.query_one(logs.StageLogPanel)
         for line, is_stderr in lines:
-            panel.add_log(line, is_stderr, _TIMESTAMP)
+            panel.add_log(line, is_stderr, pivot_tui_test_helpers.LOG_TIMESTAMP)
         await pilot.pause()
 
         panel.apply_search(query)
         await pilot.pause()
-        searched = [test_logs_long_lines._helper_segments(panel, text) for text, _ in steps[0]]
+        searched = [pivot_tui_test_helpers.log_segments(panel, text) for text, _ in steps[0]]
         panel.next_match()
         await pilot.pause()
-        moved = [test_logs_long_lines._helper_segments(panel, text) for text, _ in steps[1]]
+        moved = [pivot_tui_test_helpers.log_segments(panel, text) for text, _ in steps[1]]
 
     assert [searched, moved] == [[segments for _, segments in step] for step in steps], (
         "each line's text and styles at the search, then at the next match"
