@@ -17,7 +17,6 @@ import os
 import re
 from typing import TYPE_CHECKING
 
-import pydantic
 import pytest
 
 from pivot import exceptions, project
@@ -220,17 +219,21 @@ def test_remote_list_and_config_list_show_the_same_remotes(
         pytest.param(
             {_PROJECT: "remotes: {bad name: s3://b/p}\n"},
             0o644,
-            r"Invalid remote name 'bad name'",
-            pydantic.ValidationError,
-            r"Invalid remote name 'bad name'",
+            r"\AError: Invalid config remotes\.bad name in {project_file}: 's3://\*\*\*'; "
+            + r"Invalid remote name 'bad name': must be alphanumeric, hyphens, or underscores$",
+            exceptions.ConfigValidationError,
+            r"^Invalid config remotes\.bad name in {project_file}: 's3://\*\*\*'; "
+            + r"Invalid remote name 'bad name': must be alphanumeric, hyphens, or underscores$",
             id="invalid-name",
         ),
         pytest.param(
             {_PROJECT: "remotes: [s3://b/p]\n"},
             0o644,
-            r"remotes\n  Input should be a valid dictionary",
-            pydantic.ValidationError,
-            r"remotes\n  Input should be a valid dictionary",
+            r"\AError: Invalid config remotes in {project_file}: a list; "
+            + r"expected Input should be a valid dictionary$",
+            exceptions.ConfigValidationError,
+            r"^Invalid config remotes in {project_file}: a list; "
+            + r"expected Input should be a valid dictionary$",
             id="remotes-not-a-mapping",
         ),
         pytest.param(
@@ -239,9 +242,11 @@ def test_remote_list_and_config_list_show_the_same_remotes(
                 + "remotes:\n  origin: s3://b/p\ndefault_remote: origin\n"
             },
             0o644,
-            r"core\.max_workers\n  Input should be a valid integer",
-            pydantic.ValidationError,
-            r"core\.max_workers\n  Input should be a valid integer",
+            r"\AError: Invalid config core\.max_workers in {project_file}: 'x'; "
+            + r"expected Input should be a valid integer, unable to parse string as an integer$",
+            exceptions.ConfigValidationError,
+            r"^Invalid config core\.max_workers in {project_file}: 'x'; "
+            + r"expected Input should be a valid integer, unable to parse string as an integer$",
             id="another-key-invalid",
         ),
         pytest.param(
@@ -271,25 +276,31 @@ def test_remote_list_and_config_list_show_the_same_remotes(
         pytest.param(
             {_PROJECT: "core:\n  state_dir: 5\n"},
             0o644,
-            r"\AError: core\.state_dir must be a string$",
-            pydantic.ValidationError,
-            r"core\.state_dir\n  Input should be a valid string",
+            r"\AError: Invalid config core\.state_dir in {project_file}: 5; "
+            + r"expected Input should be a valid string$",
+            exceptions.ConfigValidationError,
+            r"^Invalid config core\.state_dir in {project_file}: 5; "
+            + r"expected Input should be a valid string$",
             id="non-string-state-dir-integer",
         ),
         pytest.param(
             {_PROJECT: "core:\n  state_dir: True\n"},
             0o644,
-            r"\AError: core\.state_dir must be a string$",
-            pydantic.ValidationError,
-            r"core\.state_dir\n  Input should be a valid string",
+            r"\AError: Invalid config core\.state_dir in {project_file}: True; "
+            + r"expected Input should be a valid string$",
+            exceptions.ConfigValidationError,
+            r"^Invalid config core\.state_dir in {project_file}: True; "
+            + r"expected Input should be a valid string$",
             id="non-string-state-dir-boolean",
         ),
         pytest.param(
             {_PROJECT: "core:\n  state_dir: 0x10\n"},
             0o644,
-            r"\AError: core\.state_dir must be a string$",
-            pydantic.ValidationError,
-            r"core\.state_dir\n  Input should be a valid string",
+            r"\AError: Invalid config core\.state_dir in {project_file}: 16; "
+            + r"expected Input should be a valid string$",
+            exceptions.ConfigValidationError,
+            r"^Invalid config core\.state_dir in {project_file}: 16; "
+            + r"expected Input should be a valid string$",
             id="non-string-state-dir-hex",
         ),
     ],
