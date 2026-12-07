@@ -65,6 +65,17 @@ def _redact_remote_value(value: Any) -> Any:
     return value
 
 
+def _redact_default_remote(value: Any) -> Any:
+    """Show a `default_remote` value as one value: text as `display.redact_remote_name` gives
+    it, any other value by its kind alone (`display.remote_value_kind`), and None (absent) as
+    None."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return display.redact_remote_name(value)
+    return display.remote_value_kind(value)
+
+
 def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
     """Prepare remote JSON, numbering unsafe names only when listing a raw file.
 
@@ -93,12 +104,14 @@ def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tu
 
     A segment keeps the value YAML read: a mapping key can be an integer, a boolean, null, a date
     or a complex key, and the path stays a tuple so a row still says which entry it comes from.
-    `_render_key` renders each segment for display.
+    `_render_key` renders each segment for display. A mapping at a `remotes` key, or at the
+    top-level `default_remote`, stays one value, so no key of a top-level `default_remote`
+    mapping becomes part of a shown key.
     """
     result = dict[tuple[Any, ...], Any]()
     for key, value in data.items():
         full_path = (*path, key)
-        if isinstance(value, dict) and key != "remotes":
+        if isinstance(value, dict) and key != "remotes" and full_path != ("default_remote",):
             nested = cast("dict[str, Any]", value)
             result.update(_flatten_config(nested, full_path))
         else:
@@ -144,14 +157,14 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         data["cache"]["dir"], _ = config.get_config_value("cache.dir")
 
     if output_json:
-        shown = {
-            key: (
-                _redact_remotes(value, raw_listing=use_global or use_local)
-                if key == "remotes"
-                else _redact(value)
-            )
-            for key, value in data.items()
-        }
+        shown = dict[str, Any]()
+        for key, value in data.items():
+            if key == "remotes":
+                shown[key] = _redact_remotes(value, raw_listing=use_global or use_local)
+            elif key == "default_remote":
+                shown[key] = _redact_default_remote(value)
+            else:
+                shown[key] = _redact(value)
         click.echo(display.to_json(shown, indent=2))
         return
 
@@ -202,6 +215,8 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                     value = configured_value
             if key == "remotes":
                 value = _redact_remote_value(value)
+            elif key == "default_remote":
+                value = _redact_default_remote(value)
             row = f"{display.escape_control(key)} = {_format_value(value)} ({source})"
             if (
                 merged_listing
@@ -261,6 +276,8 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
 
     if key.startswith("remotes."):
         value = _redact_remote_value(value)
+    elif key == "default_remote":
+        value = _redact_default_remote(value)
 
     if output_json:
         click.echo(display.to_json({"key": key, "value": _redact(value), "source": str(source)}))
@@ -288,7 +305,8 @@ def config_set(key: str, value: str, use_global: bool) -> None:
         raise click.ClickException(str(e)) from e
     for notice in notices:
         click.echo(notice)
-    click.echo(f"Set {key} = {_format_value(validated)} in {scope} config")
+    shown = _redact_default_remote(validated) if key == "default_remote" else validated
+    click.echo(f"Set {key} = {_format_value(shown)} in {scope} config")
 
 
 @config_cmd.command("unset")

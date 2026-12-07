@@ -565,28 +565,29 @@ def test_raw_config_get_keeps_an_absent_remote_absent(
 def test_raw_config_inspection_preserves_other_stored_values(
     tmp_path: pathlib.Path, scope: str, options: tuple[str, ...], source: str
 ) -> None:
-    """Only remote entries use refusal masking; other fields keep free-text URL redaction."""
+    """Only remote entries and `default_remote` show through the remote masks; other fields,
+    here `cache.dir`, keep free-text URL redaction."""
     root, home, before = _helper_raw_config_project(
-        tmp_path, b"default_remote: 'https://someuser@host/x'\n", scope
+        tmp_path, b"cache:\n  dir: 'https://someuser@host/x'\n", scope
     )
 
-    text = helpers.run_pivot(root, home, "config", "get", *options, "default_remote")
-    as_json = helpers.run_pivot(root, home, "config", "get", *options, "--json", "default_remote")
+    text = helpers.run_pivot(root, home, "config", "get", *options, "cache.dir")
+    as_json = helpers.run_pivot(root, home, "config", "get", *options, "--json", "cache.dir")
     listed = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
     listed_json = helpers.run_pivot(root, home, "config", "list", f"--{scope}", "--json")
 
     assert text.returncode == 0, text.stdout + text.stderr
-    assert text.stdout == f"default_remote = https://***@host/x ({source})\n", text.stdout
+    assert text.stdout == f"cache.dir = https://***@host/x ({source})\n", text.stdout
     assert as_json.returncode == 0, as_json.stdout + as_json.stderr
     assert json.loads(as_json.stdout) == {
-        "key": "default_remote",
+        "key": "cache.dir",
         "value": "https://***@host/x",
         "source": source,
     }, as_json.stdout
     assert listed.returncode == 0, listed.stdout + listed.stderr
-    assert listed.stdout == f"default_remote = https://***@host/x ({scope})\n", listed.stdout
+    assert listed.stdout == f"cache.dir = https://***@host/x ({scope})\n", listed.stdout
     assert listed_json.returncode == 0, listed_json.stdout + listed_json.stderr
-    assert json.loads(listed_json.stdout) == {"default_remote": "https://***@host/x"}, (
+    assert json.loads(listed_json.stdout) == {"cache": {"dir": "https://***@host/x"}}, (
         listed_json.stdout
     )
     output = (

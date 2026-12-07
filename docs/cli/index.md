@@ -58,7 +58,11 @@ All commands support:
   shows only `<scheme>://***`, or `***` when it has no `://` or the text before it is not a
   scheme, with no bucket or prefix, whatever the reason Pivot refuses it. These remote masks
   also apply to raw config inspection. Refused remote values that are neither text nor bytes
-  show only their kind in validation errors (see `config list`).
+  show only their kind in validation errors (see `config list`). A remote name that no remote
+  has, given to `--remote` or read from `default_remote` (in this project, or in the source
+  repository of `pivot import`), shows as `***` in the error when it holds `@`, `:`, `/` or a
+  control character, and as written otherwise: `pivot push --remote 's3://u:pw@bucket/x'` prints
+  `Error: Remote '***' not found`.
   An scp-like `git@host:path` is not a URL and prints as typed.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
@@ -1155,8 +1159,13 @@ including a whole `remotes` list or set; its contents are not parsed. A set show
 Bytes and YAML-tagged scalars are checked through their URL text: valid URLs stay whole, and
 unsafe ones are masked. Bytes keep the `b'...'` text form, such as `b's3://good/x'` or
 `b's3://***'`. JSON writes bytes and tagged scalars as the same text that ordinary output
-shows. These conversions do not add general JSON support for every other YAML kind. Other
-stored values keep the free-text URL redaction described under [Global Options](#global-options).
+shows. These conversions do not add general JSON support for every other YAML kind. The
+`default_remote` value follows the remote name rule in `config set`, `config get` and
+`config list`, text and JSON, merged or raw: text that holds `@`, `:`, `/` or a control
+character shows as `***`, other text as written, and a value that is not text, such as a list or
+a mapping, only its kind, as one value, also in a merged-config refusal. The file keeps the
+value as written. Other stored values keep the free-text URL redaction described under
+[Global Options](#global-options).
 
 ---
 

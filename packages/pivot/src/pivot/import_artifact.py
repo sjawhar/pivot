@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 import aiohttp
 import yaml
 
-from pivot import config, discovery, exceptions, project, types
+from pivot import config, discovery, display, exceptions, project, types
 from pivot.config import io as config_io
 from pivot.remote import config as remote_config
 from pivot.remote import git_archive, github, protocol
@@ -146,9 +146,9 @@ async def read_remote_config(
     if default_remote is not None and not isinstance(default_remote, str):
         # Warn-first: the source config is a saved input outside this repo.
         logger.warning(
-            "Remote config default_remote in %s must be a remote name, got %r; ignoring it",
+            "Remote config default_remote in %s must be a remote name, got %s; ignoring it",
             repo_url,
-            default_remote,
+            display.remote_value_kind(default_remote),
         )
         default_remote = None
     if default_remote is None:
@@ -158,7 +158,9 @@ async def read_remote_config(
             raise exceptions.RemoteError("Remote config has multiple remotes but no default_remote")
 
     if default_remote not in remotes:
-        raise exceptions.RemoteError(f"Default remote '{default_remote}' not found in config")
+        raise exceptions.RemoteError(
+            f"Default remote '{display.redact_remote_name(default_remote)}' not found in config"
+        )
 
     url = str(remotes[default_remote])
     _ = remote_config.validate_remote_url(url)
