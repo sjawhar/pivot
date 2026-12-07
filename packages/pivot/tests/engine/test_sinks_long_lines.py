@@ -1,15 +1,13 @@
 """The console sinks print a stage's or a user's text in time linear in its length.
 
-Each long text prints in under a second, in the colours its markup sets alone, and Pivot's own
-lines keep Rich's highlighter. Rich's default highlighter takes time in the square of a run of
-word characters, so a stage's or a user's text prints with no highlighter; ``pivot.rich_patterns``
-says why the markup escape, parse and line wrap are linear.
+Each long text prints in under a second, in the colours Pivot sets alone, and Pivot's own lines
+keep Rich's highlighter. Rich's default highlighter takes time in the square of a run of word
+characters, so a stage's or a user's text prints with no highlighter; ``pivot.rich_patterns``
+keeps Rich's markup parse and line wrap linear.
 
-These tests print each text whole but in two cases. Rich drops the whitespace that runs past the
-console's width where it wraps a line, so a streamed line of 200,000 spaces before a letter cannot
-print whole. And a line that ends with a run of backslashes prints as at 0.12.8: the closing tag
-after a failed stage's output line halves a run of two backslashes, and after a run of three
-prints one backslash and then itself.
+These tests print each text whole except where Rich drops the whitespace that runs past the
+console's width as it wraps a line. A streamed line of 200,000 spaces before a letter cannot
+print whole.
 
 Each test runs on both console sinks, on a console 80 columns wide with Rich's colours and its
 default highlighter on, as the CLI makes it (``cli/_run_common.py``).
@@ -397,28 +395,3 @@ async def test_a_stage_line_keeps_pivots_colours_and_gets_no_others(
     lines = printed.split("\n")
     for line in expected:
         assert line in lines, f"{line!r} not printed in Pivot's colours alone: {printed!r}"
-
-
-# =============================================================================
-# A line that ends with a run of backslashes: the text 0.12.8 printed
-# =============================================================================
-
-
-@pytest.mark.parametrize(
-    ("line", "expected"),
-    [
-        # 0.12.8's text, printed with Rich's own escape: the closing tag after the line halves a
-        # trailing run of 2 backslashes, and after a run of 3 prints one backslash and the tag
-        pytest.param("x\\", "x\\", id="one-backslash"),
-        pytest.param("x\\\\", "x\\", id="two-backslashes"),
-        pytest.param("x\\\\\\", "x\\[/dim]", id="three-backslashes"),
-    ],
-)
-@pytest.mark.parametrize("sink_type", _SINK_TYPES)
-async def test_a_failed_stages_output_line_that_ends_with_backslashes_prints_as_in_0_12_8(
-    sink_type: _SinkType, line: str, expected: str
-) -> None:
-    printed, _ = await _helper_print(sink_type, _helper_failed(_helper_reason("boom"), line))
-
-    shown = [_helper_plain(row) for row in printed.split("\n")]
-    assert f"{_INDENT}{expected}" in shown, f"{expected!r} not printed as in 0.12.8: {printed!r}"

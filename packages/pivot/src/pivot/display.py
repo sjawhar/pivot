@@ -1,11 +1,11 @@
 """Make values safe to show: hide URL credentials, escape control characters, write strict JSON.
 
 Every URL Pivot prints goes through ``redact_url_credentials``, and a remote URL it refuses
-through ``redact_remote_url``; every value read from a file
-(``.pvt``, lock, config, remote listing) that text output prints goes through
-``escape_control``, or ``escape_markup`` where Rich or Textual renders it; every log line and
-error message the CLI prints goes through ``safe_message``; every ``--json`` document, JSONL
-line and agent RPC message is encoded by ``to_json``.
+through ``redact_remote_url``; values shown without markup use ``escape_control``, Rich renderables
+use ``rich_text``, and Textual templates use ``pivot_tui.markup.content``. ``escape_markup`` is
+kept for older pivot-tui releases. Every log line and error message the CLI prints goes through
+``safe_message``; every ``--json`` document, JSONL line and agent RPC message is encoded by
+``to_json``.
 """
 
 from __future__ import annotations
@@ -14,9 +14,12 @@ import collections.abc
 import json
 import math
 import re
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import ruamel.yaml.comments
+
+if TYPE_CHECKING:
+    import rich.text
 
 # A scheme and "://", then the authority up to its last "@": the user-info. The authority ends
 # at the first "/" or space, so an "@" in a path, or further along a message, is not user-info.
@@ -123,20 +126,24 @@ def safe_message(text: str) -> str:
 
 
 def escape_markup(text: str) -> str:
-    """``text`` ready for a Rich or Textual renderable: controls escaped, then markup escaped.
+    """Escape controls and Rich markup for older pivot-tui releases.
 
-    Rich strips only five C0 codes (BEL, BS, VT, FF, CR) from a renderable, so ESC, DEL and
-    the C1 controls would otherwise reach the terminal; Rich's markup escape covers only
-    markup. One value stays on one line, as in plain text output.
+    Pivot's Rich readers use ``rich_text``; its Textual readers use ``pivot_tui.markup.content``.
+    This escape keeps its output for older pivot-tui releases that still call it.
 
-    The markup escape is ``rich_patterns.escape``. Importing ``rich_patterns`` first puts its
-    linear patterns in Rich's place (see that module). It imports Rich, so it is imported here
-    and not with this module: ``path_policy`` and every worker import this module, and need no
-    Rich.
+    Importing ``rich_patterns`` installs its linear patterns in Rich. It stays lazy because
+    ``path_policy`` and every worker import this module without needing Rich.
     """
     from pivot import rich_patterns
 
     return rich_patterns.escape(escape_control(text))
+
+
+def rich_text(text: str, style: str = "") -> rich.text.Text:
+    """Escape controls and build styled Rich text without parsing markup or emoji codes."""
+    from pivot import rich_patterns
+
+    return rich_patterns.literal_text(escape_control(text), style)
 
 
 def to_json(

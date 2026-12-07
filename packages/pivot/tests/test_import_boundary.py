@@ -188,10 +188,10 @@ def test_core_cli_imports_are_lazy() -> None:
 )
 def test_importing_display_or_path_policy_does_not_import_rich(module: str) -> None:
     """Every worker imports `pivot.storage.lock`, which imports `pivot.path_policy`, which
-    imports `pivot.display`; `display` imports Rich only inside `escape_markup`. Rich belongs to
-    the console and the TUI: its 28 modules cost about 14 ms in each worker and 22 ms on
-    `pivot --help`, which the benchmark reads as a 1-2% regression on every scenario that
-    executes a stage (run 40468802728)."""
+    imports `pivot.display`; `display` imports Rich only when `escape_markup` or `rich_text` is
+    called. Rich belongs to the console and the TUI: its 28 modules cost about 14 ms in each
+    worker and 22 ms on `pivot --help`, which the benchmark reads as a 1-2% regression on every
+    scenario that executes a stage (run 40468802728)."""
     probe = f"import sys, {module}; print(sorted({{m.split('.')[0] for m in sys.modules}} & {{'rich'}}))"
     result = subprocess.run(
         [sys.executable, "-c", probe], capture_output=True, text=True, check=True

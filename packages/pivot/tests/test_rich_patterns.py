@@ -1,10 +1,10 @@
-"""The linear patterns of ``pivot.rich_patterns`` and Pivot's markup escape; that module says why.
+"""The linear patterns and the retained markup escape of ``pivot.rich_patterns``.
 
 Each linear form finds exactly what Rich's pattern finds, on lines built from the pieces that
 decide a match, and ``display.escape_markup`` gives Rich's escape. Rich searches with the linear
-forms once the module is imported, which the first escape does; a Rich with another tag pattern
-escapes with its own escape; pivot admits no Rich whose own escape differs from Pivot's; and a run
-of 200,000 characters takes under a second.
+forms once the module is imported; ``display.rich_text`` and ``display.escape_markup`` import it.
+A Rich with another tag pattern escapes with its own escape; pivot admits no Rich whose own
+escape differs from Pivot's; and a run of 200,000 characters takes under a second.
 """
 
 from __future__ import annotations
