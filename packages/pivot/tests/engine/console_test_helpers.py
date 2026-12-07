@@ -15,6 +15,7 @@ from pivot.engine.types import (
     StageStarted,
 )
 from pivot.types import CompletionType, StageStatus
+from tests import helpers
 
 type SinkType = type[sinks.StaticConsoleSink] | type[sinks.LiveConsoleSink]
 
@@ -86,10 +87,11 @@ async def printed(
         file=output, force_terminal=False, color_system="standard", no_color=False, width=80
     )
     sink = sink_type(console=console, show_output=show_output)
-    start = time.perf_counter()
-    try:
-        for event in events:
-            await sink.handle(event)
-    finally:
-        await sink.close()
-    return output.getvalue(), time.perf_counter() - start
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        try:
+            for event in events:
+                await sink.handle(event)
+        finally:
+            await sink.close()
+        return output.getvalue(), time.perf_counter() - start

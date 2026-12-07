@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import functools
+import gc
 import importlib.util
 import inspect
 import json
@@ -242,6 +243,22 @@ def umask(value: int) -> Generator[None]:
         yield
     finally:
         os.umask(previous)
+
+
+@contextlib.contextmanager
+def collector_paused() -> Iterator[None]:
+    """The cyclic garbage collector off inside the block, and back on after it if it was on.
+
+    It keeps a full collection of the garbage that earlier tests left out of a timed window; the
+    window still counts all of the route's own work.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def git_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:

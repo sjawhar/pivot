@@ -49,13 +49,14 @@ async def _helper_seconds_until_shown(
 
     A write that holds the event loop delays the next check until it ends, so the time counts it.
     """
-    start = time.perf_counter()
-    while (
-        pivot_tui_test_helpers.log_segments(panel, text) is None
-        and time.perf_counter() - start < 30
-    ):
-        await pilot.pause(0.01)
-    return time.perf_counter() - start
+    with pivot_tui_test_helpers.collector_paused():
+        start = time.perf_counter()
+        while (
+            pivot_tui_test_helpers.log_segments(panel, text) is None
+            and time.perf_counter() - start < 30
+        ):
+            await pilot.pause(0.01)
+        return time.perf_counter() - start
 
 
 @pytest.mark.parametrize(
@@ -96,10 +97,11 @@ async def test_a_long_line_that_arrives_shows_whole_in_under_a_second(
         await pilot.pause()
         panel = app.query_one(logs.StageLogPanel)
 
-        start = time.perf_counter()
-        panel.add_log(line, is_stderr, pivot_tui_test_helpers.LOG_TIMESTAMP)
-        await pilot.pause()
-        seconds = time.perf_counter() - start
+        with pivot_tui_test_helpers.collector_paused():
+            start = time.perf_counter()
+            panel.add_log(line, is_stderr, pivot_tui_test_helpers.LOG_TIMESTAMP)
+            await pilot.pause()
+            seconds = time.perf_counter() - start
 
         shown = pivot_tui_test_helpers.log_segments(
             panel, f"{pivot_tui_test_helpers.LOG_STAMP} {line}"
@@ -152,10 +154,11 @@ async def test_a_search_over_a_long_line_draws_in_under_a_second_and_keeps_its_h
         panel.add_log(long_line, False, pivot_tui_test_helpers.LOG_TIMESTAMP)
         await pilot.pause()
 
-        start = time.perf_counter()
-        panel.apply_search("needle")
-        await pilot.pause()
-        seconds = time.perf_counter() - start
+        with pivot_tui_test_helpers.collector_paused():
+            start = time.perf_counter()
+            panel.apply_search("needle")
+            await pilot.pause()
+            seconds = time.perf_counter() - start
 
         current = pivot_tui_test_helpers.log_segments(
             panel, f"{pivot_tui_test_helpers.LOG_STAMP} x needle y"

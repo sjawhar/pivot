@@ -159,9 +159,7 @@ class RowChangesTable(textual.widgets.DataTable[rich.text.Text]):
                     case ChangeType.REMOVED:
                         row_data.append(display.rich_text(str(old_val), "red"))
                     case _ if old_val != new_val:
-                        row_data.append(
-                            display.rich_text(f"{str(old_val)} -> {str(new_val)}", "yellow")
-                        )
+                        row_data.append(display.rich_text(f"{old_val} -> {new_val}", "yellow"))
                     case _:
                         row_data.append(
                             display.rich_text(str(new_val) if new_val is not None else "")

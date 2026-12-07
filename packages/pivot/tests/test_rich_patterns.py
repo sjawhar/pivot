@@ -23,6 +23,7 @@ from hypothesis import strategies as st
 from packaging import requirements
 
 from pivot import display, rich_patterns
+from tests import helpers
 
 if TYPE_CHECKING:
     import re
@@ -256,9 +257,10 @@ def test_pivot_admits_no_rich_whose_escape_lacks_the_rule_for_a_trailing_backsla
     ],
 )
 def test_escape_markup_time_is_linear(text: str, expected: str) -> None:
-    start = time.perf_counter()
-    escaped = display.escape_markup(text)
-    seconds = time.perf_counter() - start
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        escaped = display.escape_markup(text)
+        seconds = time.perf_counter() - start
 
     assert seconds < _SECONDS, f"the escape took {seconds:.2f} s"
     assert escaped == expected, "the escape is Rich's"
@@ -268,9 +270,10 @@ def test_rich_parses_an_escaped_run_of_backslashes_in_linear_time() -> None:
     text = "\\" * 200_000 + "x"
     markup = f"[dim]{display.escape_markup(text)}[/dim]"
 
-    start = time.perf_counter()
-    parsed = rich.markup.render(markup)
-    seconds = time.perf_counter() - start
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        parsed = rich.markup.render(markup)
+        seconds = time.perf_counter() - start
 
     assert seconds < _SECONDS, f"the parse took {seconds:.2f} s"
     assert parsed.plain == text, "the text prints whole"
@@ -279,9 +282,10 @@ def test_rich_parses_an_escaped_run_of_backslashes_in_linear_time() -> None:
 def test_rich_finds_the_end_of_a_line_after_a_long_run_of_spaces_in_linear_time() -> None:
     line = rich.text.Text(" " * 200_000 + "x")
 
-    start = time.perf_counter()
-    line.rstrip_end(80)
-    seconds = time.perf_counter() - start
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        line.rstrip_end(80)
+        seconds = time.perf_counter() - start
 
     assert seconds < _SECONDS, f"the line end took {seconds:.2f} s"
     assert line.plain == " " * 200_000 + "x", "no whitespace ends the line, so none is cut"

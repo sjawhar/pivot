@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import gc
 import stat
 import time
 from typing import TYPE_CHECKING, override
@@ -34,7 +36,7 @@ from pivot_tui.widgets import logs
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     from textual.pilot import Pilot
 
@@ -125,6 +127,22 @@ WATCH_TITLES = {
 }
 
 
+@contextlib.contextmanager
+def collector_paused() -> Iterator[None]:
+    """The cyclic garbage collector off inside the block, and back on after it if it was on.
+
+    It keeps a full collection of the garbage that earlier tests left out of a timed window; the
+    window still counts all of the route's own work.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
 async def watch_title_shown(
     status: WatchStatus, message: str
 ) -> tuple[float, textual.content.Content]:
@@ -132,11 +150,12 @@ async def watch_title_shown(
     app = run_tui.PivotApp(stage_names=APP_STAGES, watch_mode=True)
     async with app.run_test(size=(120, 40)) as pilot:
         await settle(app, pilot)
-        start = time.perf_counter()
-        await posting(watch(status, message))(app)
-        await pilot.pause()
-        title = app.query_one("HeaderTitle", textual.widgets.Static).visual
-        seconds = time.perf_counter() - start
+        with collector_paused():
+            start = time.perf_counter()
+            await posting(watch(status, message))(app)
+            await pilot.pause()
+            title = app.query_one("HeaderTitle", textual.widgets.Static).visual
+            seconds = time.perf_counter() - start
     assert isinstance(title, textual.content.Content), f"the header draws {title!r}"
     return seconds, title
 
@@ -169,19 +188,20 @@ async def error_notification(
         app = run_tui.PivotApp(stage_names=APP_STAGES, watch_mode=True, socket_path=socket_path)
         async with app.run_test(size=(120, 40), notifications=True) as pilot:
             await settle(app, pilot)
-            start = time.perf_counter()
-            await app.run_action(refusal.action)
-            await app.workers.wait_for_complete()
-            # Wait for ToastRack to mount the Toast, before the compositor wraps long text.
-            deadline = time.monotonic() + WAIT_SECONDS
-            toasts = list(app.screen.query("Toast.-error"))
-            while not toasts:
-                if time.monotonic() > deadline:
-                    pytest.fail(f"Timed out after {WAIT_SECONDS} s waiting for error toast")
-                await anyio.sleep(0)
+            with collector_paused():
+                start = time.perf_counter()
+                await app.run_action(refusal.action)
+                await app.workers.wait_for_complete()
+                # Wait for ToastRack to mount the Toast, before the compositor wraps long text.
+                deadline = time.monotonic() + WAIT_SECONDS
                 toasts = list(app.screen.query("Toast.-error"))
-            drawn = [toast.render() for toast in toasts]
-            seconds = time.perf_counter() - start
+                while not toasts:
+                    if time.monotonic() > deadline:
+                        pytest.fail(f"Timed out after {WAIT_SECONDS} s waiting for error toast")
+                    await anyio.sleep(0)
+                    toasts = list(app.screen.query("Toast.-error"))
+                drawn = [toast.render() for toast in toasts]
+                seconds = time.perf_counter() - start
     finally:
         await server.stop()
     assert len(drawn) == 1, f"one error notification, got {drawn!r}"

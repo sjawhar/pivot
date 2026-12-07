@@ -72,7 +72,11 @@ def _format_hash_change(
     new_hash: str | None,
     change_type: ChangeType | None,
 ) -> str:
-    """Format the hash change display."""
+    """Return the hash change as plain display text.
+
+    Each caller in this module passes it to ``markup.content`` as the ``$hashes`` value, never
+    as template source.
+    """
     if change_type is None:
         # Unchanged
         return "(unchanged)"

@@ -18,6 +18,7 @@ import textual.style
 from hypothesis import strategies as st
 
 import markup_rows
+import pivot_tui_test_helpers
 from pivot import display
 from pivot_tui import markup
 
@@ -105,9 +106,10 @@ def test_content_shows_200000_backslashes_in_under_a_second() -> None:
     """200,000 backslashes before a closing style show whole, and the style after them applies."""
     place = _PLACES["close"]
 
-    start = time.perf_counter()
-    runs = _helper_runs(markup.content(place.template, v=markup_rows.BACKSLASHES))
-    seconds = time.perf_counter() - start
+    with pivot_tui_test_helpers.collector_paused():
+        start = time.perf_counter()
+        runs = _helper_runs(markup.content(place.template, v=markup_rows.BACKSLASHES))
+        seconds = time.perf_counter() - start
 
     assert seconds < _SECONDS, f"the content took {seconds:.2f} s"
     assert runs == _helper_expected(markup_rows.BACKSLASHES, place), (

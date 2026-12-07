@@ -18,7 +18,7 @@ import rich.text
 from hypothesis import strategies as st
 
 from pivot import display
-from tests import rich_text_rows
+from tests import helpers, rich_text_rows
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -323,11 +323,12 @@ def test_rich_text_prints_200000_backslashes_in_under_a_second() -> None:
     square."""
     place = _PLACES["close"]
 
-    start = time.perf_counter()
-    printed = rich_text_rows.printed(
-        _helper_line(display.rich_text(rich_text_rows.BACKSLASHES, place.style), place)
-    )
-    seconds = time.perf_counter() - start
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        printed = rich_text_rows.printed(
+            _helper_line(display.rich_text(rich_text_rows.BACKSLASHES, place.style), place)
+        )
+        seconds = time.perf_counter() - start
 
     assert seconds < _SECONDS, f"printing took {seconds:.2f} s"
     assert rich_text_rows.runs(printed) == _helper_expected(rich_text_rows.BACKSLASHES, place), (

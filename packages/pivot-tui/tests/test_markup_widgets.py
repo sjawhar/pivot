@@ -91,7 +91,9 @@ def _helper_case(show: _Show, runs: _Runs) -> _Case:
     return _Case(show, functools.partial(_helper_fixed, runs))
 
 
-async def _helper_drawn(case: _Case) -> tuple[object, object]:
+async def _helper_drawn(
+    case: _Case,
+) -> tuple[list[tuple[str, textual.style.Style]], list[tuple[str, textual.style.Style]]]:
     """The runs a case's mounted widget draws, and the runs it must draw."""
     app = textual.app.App[None](css_path=run_tui.PivotApp.CSS_PATH)
     async with app.run_test(size=_SIZE) as pilot:
@@ -145,6 +147,7 @@ async def _helper_output(
     *,
     text: str,
     part: str,
+    old_hash: str = _OLD_HASH,
 ) -> textual.widgets.Static:
     panel = diff_panels.OutputDiffPanel()
     await app.mount(panel)
@@ -154,7 +157,7 @@ async def _helper_output(
         [
             OutputChange(
                 identity=ArtifactIdentity(text, None),
-                old_hash=_OLD_HASH,
+                old_hash=old_hash,
                 new_hash=_NEW_HASH,
                 change_type=ChangeType.MODIFIED,
                 output_type="out",
@@ -730,10 +733,11 @@ async def _helper_measure_widget(
     app = textual.app.App[None](css_path=run_tui.PivotApp.CSS_PATH)
     async with app.run_test(size=_SIZE) as pilot:
         await pilot.pause()
-        start = time.perf_counter()
-        widget = await case.show(app, pilot)
-        drawn = _helper_runs(widget)
-        seconds = time.perf_counter() - start
+        with pivot_tui_test_helpers.collector_paused():
+            start = time.perf_counter()
+            widget = await case.show(app, pilot)
+            drawn = _helper_runs(widget)
+            seconds = time.perf_counter() - start
         expected = _helper_expected(case.expected(widget))
     return seconds, drawn, expected
 
@@ -768,13 +772,14 @@ async def _helper_measure_cells(
     app = data_tui.DataDiffApp([])
     async with app.run_test(size=_SIZE) as pilot:
         await pilot.pause()
-        start = time.perf_counter()
-        await app.query_one("#main-content", textual.containers.VerticalScroll).mount(
-            data_tui.FileDiffScreen(result)
-        )
-        await pilot.pause()
-        drawn = [pivot_tui_test_helpers.drawn_table_cell(app, cell) for cell in cells]
-        seconds = time.perf_counter() - start
+        with pivot_tui_test_helpers.collector_paused():
+            start = time.perf_counter()
+            await app.query_one("#main-content", textual.containers.VerticalScroll).mount(
+                data_tui.FileDiffScreen(result)
+            )
+            await pilot.pause()
+            drawn = [pivot_tui_test_helpers.drawn_table_cell(app, cell) for cell in cells]
+            seconds = time.perf_counter() - start
     return seconds, [actual for actual, _ in drawn], [expected for _, expected in drawn]
 
 
@@ -846,7 +851,8 @@ _CHANGE_LOOKS = {
 # Each text a lock's code manifest can hold as a hash, the first 8 characters of it that a row and
 # a collapsed detail show, and the whole text an expanded detail shows. The cut comes before each
 # control character shows as ``\xNN`` text. An empty hash shows nothing compact and NONE_SHOWN
-# expanded. A captured constant's hash is its repr, or the JSON form of a tuple or a pattern.
+# expanded. A captured constant's hash is its repr, or the JSON form of a tuple, a frozenset or a
+# pattern.
 _HASH_TEXTS = {
     "hex": ("0123456789abcdef", "01234567", "0123456789abcdef"),
     "empty": ("", "", markup_rows.NONE_SHOWN),
@@ -987,3 +993,44 @@ async def test_code_hash_text_is_literal(case: _Case) -> None:
     and a collapsed detail draw its first 8 characters, an expanded detail all of them."""
     drawn, expected = await _helper_drawn(case)
     assert drawn == expected, "the view's exact text and styles, including those after the hash"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _helper_case(
+                functools.partial(
+                    _helper_input,
+                    snapshot=_helper_snapshot(
+                        deps=[
+                            DepChange(
+                                identity=ArtifactIdentity("in.csv", None),
+                                old_hash="[/]abcdef",
+                                new_hash=_NEW_HASH,
+                                change_type=ChangeType.MODIFIED,
+                            )
+                        ]
+                    ),
+                    part="#item-list",
+                ),
+                _helper_item("in.csv".ljust(25), "[/]abcde -> 2222bbbb"),
+            ),
+            id="dep-row",
+        ),
+        pytest.param(
+            _helper_case(
+                functools.partial(
+                    _helper_output, text="out.csv", part="#item-list", old_hash="[/]abcdef"
+                ),
+                _helper_item("out.csv".ljust(25), "[/]abcde -> 2222bbbb"),
+            ),
+            id="output-row",
+        ),
+    ],
+)
+async def test_dep_and_output_hash_text_is_literal(case: _Case) -> None:
+    """A selected dependency or output row draws an old hash that starts with ``[/]`` as text:
+    the tag closes nothing, and the whole row keeps its reverse style."""
+    drawn, expected = await _helper_drawn(case)
+    assert drawn == expected, "the row's exact text, all of it in the row's reverse style"
