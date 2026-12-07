@@ -1,8 +1,10 @@
+from collections.abc import Iterator
 from typing import Any
 
 from ruamel.yaml.nodes import MappingNode, Node
 
 class RoundTripConstructor:
+    state_generators: list[Iterator[Any]]
     def __init__(self, preserve_quotes: bool | None = None, loader: Any = None) -> None: ...
     def construct_document(self, node: Node) -> Any: ...
     def construct_object(self, node: Node, deep: bool = False) -> Any: ...

@@ -1,10 +1,12 @@
 from typing import IO, Any, Literal
 
+from ruamel.yaml.composer import Composer as _Composer
 from ruamel.yaml.constructor import RoundTripConstructor
 from ruamel.yaml.error import YAMLError as YAMLError
 
 class YAML:
     default_flow_style: bool | None
+    Composer: type[_Composer]
     Constructor: type[RoundTripConstructor]
 
     def __init__(self, *, typ: Literal["rt", "safe", "unsafe", "base"] | None = None) -> None: ...

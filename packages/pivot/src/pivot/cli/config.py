@@ -93,28 +93,37 @@ def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
 
 def _scoped_config(path: pathlib.Path) -> dict[str, Any]:
     """The config file at ``path`` as ``--local`` and ``--global`` read it: every key under a tag
-    (a ``TaggedScalar``) of every mapping, at any depth, as its text, unhidden (a key is hidden
-    where it is shown). A tagged key whose text its mapping already holds keeps its object, so
-    no entry is lost; it shows as that text, and ``config_files.key_text`` matches it by it."""
-    return cast("dict[str, Any]", _keys_as_text(config.load_config_file(path)))
+    (a ``TaggedScalar``) of every mapping reached through mappings and lists, as its text,
+    unhidden (a key is hidden where it is shown). A tagged key whose text its mapping already
+    holds keeps its object, so no entry is lost; it shows as that text, and
+    ``config_files.key_text`` matches it by it."""
+    return cast("dict[str, Any]", _keys_as_text(config.load_config_file(path), {}))
 
 
-def _keys_as_text(value: Any) -> Any:
-    """``value`` with the keys of each mapping in it, inside lists included, as
-    ``_scoped_config`` reads them."""
-    if isinstance(value, list):
-        items = cast("list[Any]", value)
-        return [_keys_as_text(item) for item in items]
-    if not isinstance(value, dict):
+def _keys_as_text(value: Any, copies: dict[int, Any]) -> Any:
+    """``value`` with the keys of each mapping reached through mappings and lists as
+    ``_scoped_config`` reads them. ``copies`` holds the copy of each mapping and list already
+    read, by the ``id`` of the original: one that several keys share through aliases is read
+    once and its copy shared as the original is, so the read stays linear in the file's size
+    however many aliases name one node. The walk ends, as ``config_files.parse_yaml`` refuses a
+    mapping or list that holds itself."""
+    if not isinstance(value, (dict, list)):
         return value
-    mapping = cast("dict[object, Any]", value)
-    held = {key for key in mapping if isinstance(key, str)}
+    original = cast("dict[object, Any] | list[Any]", value)
+    if id(original) in copies:
+        return copies[id(original)]
+    if isinstance(original, list):
+        read_items = [_keys_as_text(item, copies) for item in original]
+        copies[id(original)] = read_items
+        return read_items
+    held = {key for key in original if isinstance(key, str)}
     read = dict[object, Any]()
-    for key, item in mapping.items():
+    for key, item in original.items():
         as_text = isinstance(key, ruamel.yaml.comments.TaggedScalar) and str(key) not in held
         if as_text:
             held.add(str(key))
-        read[str(key) if as_text else key] = _keys_as_text(item)
+        read[str(key) if as_text else key] = _keys_as_text(item, copies)
+    copies[id(original)] = read
     return read
 
 
@@ -322,22 +331,37 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
 
 
 def _get_nested_value(data: dict[str, Any], key: str) -> Any:
-    """The value at the dotted key ``key`` in ``data``: each part matches its mapping's text key
-    of that text, else the first tagged key whose text (``config_files.key_text``) it is; None
-    when no key matches."""
-    current: Any = data
-    for part in key.split("."):
-        if not isinstance(current, dict):
-            return None
-        mapping = cast("dict[object, Any]", current)
-        if part in mapping:
-            current = mapping[part]
-            continue
-        current = next(
-            (value for name, value in mapping.items() if config_files.key_text(name) == part),
-            None,
-        )
-    return current
+    """The value at the dotted key ``key`` in ``data`` as ``_find_value`` finds it; None when no
+    key path leads to it."""
+    found = _find_value(data, key.split("."))
+    return None if found is config_files.NOT_FOUND else found
+
+
+def _find_value(value: Any, parts: list[str]) -> Any:
+    """The value at the key path ``parts`` below ``value``, or ``config_files.NOT_FOUND``.
+
+    Each part is tried against each key of its mapping whose text it is: the text key first,
+    then each tagged key whose text (``config_files.key_text``) it is, in file order. The first
+    whose value holds the rest of the path wins, so a part missing below one key sends the
+    search to the next; a null value is a value found.
+    """
+    if not parts:
+        return value
+    if not isinstance(value, dict):
+        return config_files.NOT_FOUND
+    mapping = cast("dict[object, Any]", value)
+    part, rest = parts[0], parts[1:]
+    candidates = [mapping[part]] if part in mapping else []
+    candidates += [
+        item
+        for name, item in mapping.items()
+        if not isinstance(name, str) and config_files.key_text(name) == part
+    ]
+    for candidate in candidates:
+        found = _find_value(candidate, rest)
+        if found is not config_files.NOT_FOUND:
+            return found
+    return config_files.NOT_FOUND
 
 
 @config_cmd.command("get")

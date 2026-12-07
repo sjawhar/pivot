@@ -5,7 +5,7 @@ from ruamel.yaml.error import StreamMark
 class Node:
     ctag: Any
     start_mark: StreamMark
-    end_mark: StreamMark
+    end_mark: StreamMark | None
     comment: Any
     @property
     def tag(self) -> str | None: ...

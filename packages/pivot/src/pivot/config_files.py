@@ -9,43 +9,137 @@ merged config in ``pivot.config.io`` imports ``pivot.state_dir`` without an impo
 import contextlib
 import itertools
 import pathlib
-from collections.abc import Generator
+import warnings
+from collections.abc import Generator, Iterator
 from typing import Any, TextIO, TypeIs, cast, override
 
 import ruamel.yaml
 import ruamel.yaml.comments
+import ruamel.yaml.composer
 import ruamel.yaml.constructor
+import ruamel.yaml.error
+import ruamel.yaml.events
 import ruamel.yaml.nodes
 
 from pivot import display, exceptions
 
 NOT_FOUND: object = object()
 
-# YAML's tags for text, the tag `!!str` writes, and for a merge key (`<<`)
+# YAML's tags for text, the tag `!!str` writes, and for a merge key (`<<`), and the prefix of each
+# tag YAML defines
 _STR_TAG = "tag:yaml.org,2002:str"
 _MERGE_TAG = "tag:yaml.org,2002:merge"
+_YAML_TAG_PREFIX = "tag:yaml.org,2002:"
 
 
-class _DuplicateKeyError(Exception):
+class _DuplicateKeyError(ruamel.yaml.YAMLError):
     """A key a mapping or set of a config file holds twice, in the words ``parse_yaml`` shows:
     ``duplicate key "<key>" at lines <a> and <b>``, no value."""
 
 
+class _BuildError(ruamel.yaml.YAMLError):
+    """A node of a config file that YAML cannot build, in the words ``parse_yaml`` shows:
+    ``cannot build the value at line <n>``, the node's line from 1, with no value and no text of
+    the failure, which can show one."""
+
+    def __init__(self, node: ruamel.yaml.nodes.Node) -> None:
+        super().__init__(f"cannot build the value at line {node.start_mark.line + 1}")
+
+
+class _HoldsItselfError(ruamel.yaml.YAMLError):
+    """A mapping or list of a config file that holds itself through an alias, in the words
+    ``parse_yaml`` shows: ``a mapping holds itself``, for a list too."""
+
+    def __init__(self) -> None:
+        super().__init__("a mapping holds itself")
+
+
+def _shown_key(key: str) -> str:
+    """``key`` as a config key shows: through ``display.redact_config_key``, control characters
+    escaped."""
+    return display.escape_control(display.redact_config_key(key))
+
+
+class _ConfigComposer(ruamel.yaml.composer.Composer):
+    """ruamel's composer, showing an anchor's name by the config key rule (``_shown_key``) where
+    ruamel shows it as written, in the error for an undefined alias and in the warning for an
+    anchor given twice: a person can name an anchor with a URL and its password.
+
+    An alias to a mapping or list it is inside is refused with a ``_HoldsItselfError``, as no
+    reader of a config file can walk such a node to its end. ruamel gives such a node no end
+    mark until every node in it is composed, so each alias is checked at once, and aliases that
+    share a node stay linear.
+    """
+
+    def __init__(self, loader: Any = None) -> None:
+        super().__init__(loader=loader)
+        # `compose_node` gives the duplicate-anchor warning in ruamel's place
+        self.warn_double_anchors: bool = False
+
+    @override
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        event = self.parser.peek_event()
+        if isinstance(event, ruamel.yaml.events.AliasEvent):
+            target = self.anchors.get(event.anchor)
+            if target is None:
+                raise ruamel.yaml.composer.ComposerError(
+                    None,
+                    None,
+                    f"found undefined alias '{_shown_key(event.anchor)}'",
+                    event.start_mark,
+                )
+            if target.end_mark is None:
+                raise _HoldsItselfError
+        elif event.anchor is not None and event.anchor in self.anchors:
+            warnings.warn(
+                f"\nfound duplicate anchor '{_shown_key(event.anchor)}'\n"
+                + f"first occurrence {self.anchors[event.anchor].start_mark}\n"
+                + f"second occurrence {event.start_mark}",
+                ruamel.yaml.error.ReusedAnchorWarning,
+                stacklevel=2,
+            )
+        return super().compose_node(parent, index)
+
+
+@contextlib.contextmanager
+def _building(node: ruamel.yaml.nodes.Node) -> Generator[None]:
+    """Refuse a failure inside the block as a ``_BuildError`` of ``node``, but a duplicate key
+    or a node already refused, whose words stand."""
+    try:
+        yield
+    except (_DuplicateKeyError, _BuildError):
+        raise
+    except Exception:
+        raise _BuildError(node) from None
+
+
+def _finishing(node: ruamel.yaml.nodes.Node, generator: Iterator[Any]) -> Generator[Any]:
+    """``generator``, which finishes the build of ``node``, a failure in it refused as
+    ``_building`` refuses it."""
+    with _building(node):
+        yield from generator
+
+
 class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
     """ruamel's round-trip constructor, building each mapping key and set member tagged ``!!str``,
-    at any depth, as its text, and refusing a key a mapping or set holds twice with a
-    ``_DuplicateKeyError``.
+    at any depth, as its text, refusing a key a mapping or set holds twice with a
+    ``_DuplicateKeyError``, and refusing a node it cannot build with a ``_BuildError``.
 
     ruamel builds a key tagged ``!!str`` as a ``TaggedScalar``, which equals no text: ``!!str
     remotes`` would be another key than ``remotes``, and ``a`` and ``!!str a`` two keys of one
     mapping. Built as text, they are one key, which the duplicate check refuses.
 
-    The duplicate check stands where ruamel's does, in its order: a second merge key (``<<``)
-    before any key of its mapping is built, then each key as built (``=`` and a key tagged
-    ``!!value`` as their text). Its words name the line of the key's first entry and of the
-    duplicate, and show the key as a ``config list`` row shows it: directly under the top-level
-    key whose text (``key_text``) is ``remotes``, by ``display.redact_remote_name``; anywhere
-    else, by ``display.redact_config_key``, control characters escaped.
+    The duplicate check refuses a second merge key (``<<``) of a mapping before any key of it is
+    built, whatever the first one merges (ruamel refuses one only after a first that merged a
+    mapping), then each key as it is built (``=`` and a key tagged ``!!value`` as their text).
+    Its words name the line of the key's first entry and of the duplicate, and show the key as
+    a ``config list`` row shows it: directly under the top-level key whose text (``key_text``)
+    is ``remotes``, by ``display.redact_remote_name``; anywhere else, by ``_shown_key``.
+
+    Any other failure of a node's build, a ``ConstructorError`` included, is a ``_BuildError``
+    naming that node: one inside ``construct_object``, and one of a build that ruamel finishes
+    later, once the nodes it holds exist (a generator ``construct_document`` runs), such as the
+    top-level mapping's.
     """
 
     def __init__(self, preserve_quotes: bool | None = None, loader: Any = None) -> None:
@@ -59,6 +153,18 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         self._root = node
         self._first_keys.clear()
         return super().construct_document(node)
+
+    @override
+    def construct_object(self, node: ruamel.yaml.nodes.Node, deep: bool = False) -> Any:
+        queued = len(self.state_generators)
+        with _building(node):
+            data = super().construct_object(node, deep=deep)
+        # The rest of a build ruamel finishes later runs outside this call: its failure names
+        # this node too
+        self.state_generators[queued:] = [
+            _finishing(node, generator) for generator in self.state_generators[queued:]
+        ]
+        return data
 
     @override
     def construct_mapping(
@@ -91,7 +197,7 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         key: Any,
         value: Any,
     ) -> bool:
-        self._check_key(node, key_node, key, held=key in mapping)
+        self._check_key(node, key_node, key)
         return True
 
     @override
@@ -102,53 +208,60 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         setting: Any,
         key: Any,
     ) -> None:
-        self._check_key(node, key_node, key, held=key in setting)
+        self._check_key(node, key_node, key)
 
     def _check_key(
         self,
         node: ruamel.yaml.nodes.MappingNode,
         key_node: ruamel.yaml.nodes.Node,
         key: object,
-        *,
-        held: bool,
     ) -> None:
-        """Refuse ``key`` at ``key_node`` when the mapping or set ``node`` ``held`` it already;
+        """Refuse ``key`` at ``key_node`` when the mapping or set ``node`` holds it already;
         else record ``key_node`` as the key's first entry there."""
         first_keys = self._first_keys.setdefault(node, {})
-        if held:
-            raise _DuplicateKeyError(
-                self._duplicate_words(node, key, first_keys.get(key), key_node)
-            )
+        if key in first_keys:
+            raise _DuplicateKeyError(self._duplicate_words(node, key, first_keys[key], key_node))
         first_keys[key] = key_node
 
     def _duplicate_words(
         self,
         node: ruamel.yaml.nodes.MappingNode,
         key: object,
-        first: ruamel.yaml.nodes.Node | None,
+        first: ruamel.yaml.nodes.Node,
         duplicate: ruamel.yaml.nodes.Node,
     ) -> str:
         """``duplicate key "<key>" at lines <a> and <b>`` for ``key``, which the mapping or set
         ``node`` holds at ``first`` and again at ``duplicate``: the lines from 1, or
-        ``at line <b>`` when both are on one line or no first entry is known."""
+        ``at line <b>`` when both are on one line."""
         if self._holds_remotes(node):
             shown = display.redact_remote_name(str(key))
         else:
-            shown = display.escape_control(display.redact_config_key(str(key)))
+            shown = _shown_key(str(key))
         line = duplicate.start_mark.line + 1
-        first_line = line if first is None else first.start_mark.line + 1
+        first_line = first.start_mark.line + 1
         where = f"line {line}" if first_line == line else f"lines {first_line} and {line}"
         return f'duplicate key "{shown}" at {where}'
 
     def _holds_remotes(self, node: ruamel.yaml.nodes.MappingNode) -> bool:
-        """Whether ``node`` is the value of a top-level key whose text is ``remotes``."""
+        """Whether ``node`` is the value of a top-level key whose text is ``remotes``, read from
+        the key's node (``_names_remotes``), as a key can fail to build."""
         root = self._root
         return isinstance(root, ruamel.yaml.nodes.MappingNode) and any(
-            value is node
-            and isinstance(key, ruamel.yaml.nodes.ScalarNode)
-            and key_text(self.construct_object(key, deep=True)) == "remotes"
-            for key, value in root.value
+            value is node and _names_remotes(key) for key, value in root.value
         )
+
+
+def _names_remotes(node: ruamel.yaml.nodes.Node) -> bool:
+    """Whether the key node ``node`` is ``remotes`` as ``key_text`` matches a built key: the
+    scalar ``remotes`` under YAML's text tag, which a plain or quoted scalar resolves to and
+    ``!!str`` writes, or under a tag outside YAML's own (``!custom remotes``)."""
+    tag = node.tag
+    return (
+        isinstance(node, ruamel.yaml.nodes.ScalarNode)
+        and node.value == "remotes"
+        and tag is not None
+        and (tag == _STR_TAG or not tag.startswith(_YAML_TAG_PREFIX))
+    )
 
 
 def _is_tagged_text(node: ruamel.yaml.nodes.Node) -> TypeIs[ruamel.yaml.nodes.ScalarNode]:
@@ -184,9 +297,10 @@ def _untag_text_keys(node: ruamel.yaml.nodes.MappingNode) -> None:
 
 
 def _config_yaml() -> ruamel.yaml.YAML:
-    """The YAML 1.2 round-trip parser a config file is read with, building keys as
-    ``_ConfigConstructor`` does."""
+    """The YAML 1.2 round-trip parser a config file is read with, composing nodes as
+    ``_ConfigComposer`` does and building them as ``_ConfigConstructor`` does."""
     yaml = ruamel.yaml.YAML(typ="rt")
+    yaml.Composer = _ConfigComposer
     yaml.Constructor = _ConfigConstructor
     return yaml
 
@@ -218,25 +332,28 @@ def parse_yaml(stream: Any, source: object, *, as_dict: bool) -> Any:
     """Parse config YAML as ``config set`` writes it (YAML 1.2), with 0.5.2's error message.
 
     A key tagged ``!!str`` is read as its text (``_ConfigConstructor``). A key a mapping or a set
-    holds twice is refused in the words ``_ConfigConstructor`` gives, which show no value; any
-    other YAML error in the parser's words. ``stream`` is text, bytes or a text file.
+    holds twice, and a value or key YAML cannot build, are refused in the words
+    ``_ConfigConstructor`` gives, which show no value; an undefined alias in the composer's
+    words with its name by the config key rule (``_ConfigComposer``); a mapping or list that
+    holds itself through an alias, directly or through other mappings and lists, as
+    ``Invalid config in <source>: a mapping holds itself`` (for a list too), for every reader;
+    any other YAML error in the parser's words. The document is composed before it is built,
+    so a mapping or list that holds itself is refused before a key held twice or a value that
+    cannot be built, wherever they stand, and before a parser error after its alias.
+    ``stream`` is text, bytes or a text file.
 
     ``as_dict`` returns a plain dict (``{}`` for an empty document) and raises a ConfigError for
     a document whose top level is not a mapping; otherwise the document is returned as parsed.
     """
     try:
         data = _config_yaml().load(stream)
-    except _DuplicateKeyError as e:
-        words = str(e)
+    except _HoldsItselfError as e:
+        raise exceptions.ConfigError(f"Invalid config in {source}: {e}") from e
     except ruamel.yaml.YAMLError as e:
         raise exceptions.ConfigError(f"Invalid YAML in {source}: {e}") from e
-    else:
-        if as_dict:
-            return {} if data is None else dict(require_mapping(data, source))
-        return data
-    # Raised after the `try` statement, so the constructor's error is neither the cause nor the
-    # context of the config error
-    raise exceptions.ConfigError(f"Invalid YAML in {source}: {words}")
+    if as_dict:
+        return {} if data is None else dict(require_mapping(data, source))
+    return data
 
 
 @contextlib.contextmanager

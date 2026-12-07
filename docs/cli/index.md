@@ -1111,7 +1111,19 @@ nothing else from it, such as `list` or `dag`, still runs. A config file YAML ca
 the same commands in one line, `Invalid YAML in <file>: ` and the parser's words; for a key that
 one mapping or set holds twice, the words are `duplicate key "<key>" at lines <a> and <b>`
 (`at line <a>` when both keys are on one line), the key shown by the key rule below (a remote
-name by the remote name rule) and no value. A value that the config model refuses
+name by the remote name rule) and no value; for a value or a key YAML cannot build, such as
+`!!int abc`, `!!timestamp` on text that is not a date, an ordered map (`!!omap`) that holds a key
+twice or a key that cannot be hashed, the words are `cannot build the value at line <n>`, the
+line where the value that failed starts (for a key that cannot be hashed, the mapping that holds
+it), with neither the value nor the reason. The name of an alias that names no anchor, in
+`found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
+`found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
+the key rule too. A config file in which a mapping or list holds itself through an alias,
+directly or through other mappings and lists (`&r` on the first line, then `core: *r` or
+`resources: *r`), fails the same commands in one line, `Invalid config in <file>: a mapping holds
+itself`, for a list too. A read meets every alias of a file before it builds a value, so this
+refusal comes before a key held twice or a value that cannot be built, wherever they stand, and
+before a syntax error after the alias. A value that the config model refuses
 makes each command that reads the merged configuration exit 1, in one line with one clause for each
 refused value, including each refused remote: the clause names the dotted key, the file that sets
 it (the project file when it holds the key, else the global file), the value, and the rule. A
@@ -1194,13 +1206,19 @@ A key tagged `!!str` is read as its text wherever it stands: `!!str remotes` is 
 `remotes`, and a mapping or set that holds both `a` and `!!str a` holds a key twice (above). A
 key under a tag YAML does not define, such as `!custom remotes`, is read two ways. The scoped
 forms (`config list` and `config get` with `--local` or `--global`, plain and `--json`) read
-every such key, at any depth, as its text before they match it, so `!custom remotes` lists and
-masks remotes as `remotes` does, a global `core: {!custom state_dir: /x}` lists as
-`core.state_dir = /x (global, ignored)` inside a project, and `config get --local default_remote`
-finds `!custom default_remote`.
-Where its mapping already holds that text, the key stays an entry of its own, matched by the
-same text: `a: 1` beside `!custom a: 2` lists as `a = 1 (local)` and `a = 2 (local)`, and
-`--json` writes the keys `"a"` and `"a:1"` (below). The merged forms (`config list` and
+every such key, in every mapping they reach through other mappings and lists, as its text
+before they match it, so `!custom remotes` lists and masks remotes as `remotes` does, a global
+`core: {!custom state_dir: /x}` lists as `core.state_dir = /x (global, ignored)` inside a
+project, and `config get --local default_remote` finds `!custom default_remote`.
+Where its mapping already holds that text, before or after it, the key stays an entry of its
+own, matched by the same text: `a: 1` beside `!custom a: 2` lists as `a = 1 (local)` and
+`a = 2 (local)`, and `--json` writes the keys `"a"` and `"a:1"` (below). For each part of its
+key, `config get` tries the text key of that text first, then each such tagged key in file
+order, and takes the first that leads to the rest of the key: with `core: {max_workers: 2}`
+beside `!custom core: {state_dir: /tmp/x}`, `config get --local core.state_dir` shows `/tmp/x`,
+and the same global file shows `/tmp/x (global, ignored)` with `--global` inside a project. The
+warning that a global `core.state_dir` is ignored prints only when the merged configuration
+holds that value, under keys with no such tag. The merged forms (`config list` and
 `config get` without a scope) read the configuration the model reads, where such a key is not
 the key its text names: a project `!custom resources: {gpu: 2}` sets no resource, and with a
 project `!custom default_remote: origin` alone, `config get default_remote` shows the default.
