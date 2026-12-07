@@ -169,7 +169,8 @@ class PivotConfig(pydantic.BaseModel):
             if not normalized_name:
                 raise ValueError("resource names must not be empty")
             if normalized_name in normalized:
-                raise ValueError(f"resource {name!r} is declared more than once")
+                shown_name = display.redact_config_key(name)
+                raise ValueError(f"resource {shown_name!r} is declared more than once")
             normalized[normalized_name] = capacity
         return normalized
 
@@ -300,7 +301,9 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
             raise exceptions.ConfigValidationError(f"'{key}': {e}") from None
 
     if not is_valid_key(key):
-        raise exceptions.ConfigValidationError(f"Unknown config key: '{key}'")
+        raise exceptions.ConfigValidationError(
+            f"Unknown config key: '{display.redact_config_key(key)}'"
+        )
 
     if key in _INT_VALIDATION_SPECS:
         model_cls, field, error_msg = _INT_VALIDATION_SPECS[key]
@@ -344,4 +347,6 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
             raise exceptions.ConfigValidationError(f"'{key}' must be true or false")
 
         case _:
-            raise exceptions.ConfigValidationError(f"Unknown config key: '{key}'")
+            raise exceptions.ConfigValidationError(
+                f"Unknown config key: '{display.redact_config_key(key)}'"
+            )

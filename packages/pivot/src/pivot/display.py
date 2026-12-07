@@ -1,7 +1,9 @@
 """Make values safe to show: hide URL credentials, escape control characters, write strict JSON.
 
 Every URL Pivot prints goes through ``redact_url_credentials``, and a remote URL it refuses
-through ``redact_remote_url``; every value read from a file
+through ``redact_remote_url``; each key of a key path read from a config file, and a dotted key
+a person typed that Pivot refuses as unknown, goes through ``redact_config_key``, and a remote
+name in a key through ``redact_remote_name``; every value read from a file
 (``.pvt``, lock, config, remote listing) that text output prints goes through
 ``escape_control``, or ``escape_markup`` where Rich or Textual renders it; every log line and
 error message the CLI prints goes through ``safe_message``; every ``--json`` document, JSONL
@@ -65,6 +67,20 @@ def redact_remote_url(url: str) -> str:
     if separator and _SCHEME.fullmatch(head):
         return f"{head}://***"
     return "***"
+
+
+def redact_config_key(key: str) -> str:
+    """Show a config key that holds ``://`` as its text up to its first ``://``, then ``***``.
+
+    Nothing after the first ``://`` shows, whatever it holds: a URL's user-info can hold a
+    password with a space or a ``/``, which no URL grammar can tell from the URL's end, so
+    ``redact_url_credentials`` leaves such a password whole. ``foo.s3://u:SEC RET@b/x`` shows as
+    ``foo.s3://***``. A key without ``://`` comes back unchanged.
+    """
+    head, separator, _ = key.partition("://")
+    if separator:
+        return f"{head}://***"
+    return key
 
 
 def remote_name_placeholder(position: int | None) -> str:

@@ -304,16 +304,44 @@ def _holds_location(data: object, location: tuple[object, ...]) -> bool:
 
 
 def _config_key(location: tuple[object, ...]) -> str:
-    """The dotted key up to its first non-string part, with unsafe remote names masked and
-    control characters escaped."""
+    """The dotted key up to its first non-string part as a refusal names it: a remote's name
+    through ``display.redact_remote_name``, every other part through
+    ``display.redact_config_key``, then control characters escaped."""
     key_parts = list[str]()
     for index, part in enumerate(location):
         if not isinstance(part, str):
             break
         if index == 1 and location[0] == "remotes":
-            part = display.redact_remote_name(part)
-        key_parts.append(part)
+            key_parts.append(display.redact_remote_name(part))
+        else:
+            key_parts.append(display.redact_config_key(part))
     return display.escape_control(".".join(key_parts))
+
+
+def _shown_value(value: object) -> str:
+    """A refused value not under ``remotes`` as its clause shows it: its ``repr()``, with each
+    key of a mapping in it, at any depth, through ``display.redact_config_key``.
+
+    The mapping and list text is written here, not taken from a mapping of changed keys, so two
+    keys that show one text both stay."""
+    if isinstance(value, dict):
+        mapping = cast("dict[object, object]", value)
+        entries = ", ".join(
+            f"{_shown_key(key)}: {_shown_value(item)}" for key, item in mapping.items()
+        )
+        return f"{{{entries}}}"
+    if isinstance(value, list):
+        items = cast("list[object]", value)
+        return f"[{', '.join(_shown_value(item) for item in items)}]"
+    return repr(value)
+
+
+def _shown_key(key: object) -> str:
+    """A mapping key in a refused value as ``_shown_value`` shows it: text through
+    ``display.redact_config_key``, then its ``repr()``; any other key's ``repr()`` through it."""
+    if isinstance(key, str):
+        return repr(display.redact_config_key(key))
+    return display.redact_config_key(repr(key))
 
 
 def _format_config_validation_error(
@@ -333,14 +361,14 @@ def _format_config_validation_error(
     validator's refusal of an entry shows the entry's value. When the model refuses no entry
     alone (a rule over several entries), the field's own errors stand. The key is a
     location's parts up to the first that is not a string, so a list item is named by its list's
-    key and an entry at a key that is not a string by its mapping's key. The project file is
-    named when ``project_data`` (the project file's data as its read returned it) holds the
-    location, else the global file. Control characters in a key or a rule are escaped, so the
-    words stay on one line. A value under ``remotes``, the whole field or one entry, shows as
-    ``_shown_remote`` gives it, and any other value as its ``repr()``. A remote's rule shows a
-    refused URL as ``display.redact_remote_url`` gives it (``remote.config.validate_remote_url``).
-    Other URLs follow ``display.redact_url_credentials``'s policy. These apply to library callers
-    too.
+    key and an entry at a key that is not a string by its mapping's key; ``_config_key`` shows
+    it. The project file is named when ``project_data`` (the project file's data as its read
+    returned it) holds the location, else the global file. Control characters in a key or a
+    rule are escaped, so the words stay on one line. A value under ``remotes``, the whole field
+    or one entry, shows as ``_shown_remote`` gives it, and any other value as ``_shown_value``
+    gives it. A remote's rule shows a refused URL as ``display.redact_remote_url`` gives it
+    (``remote.config.validate_remote_url``). Other URLs follow
+    ``display.redact_url_credentials``'s policy. These apply to library callers too.
     """
     refusals = list[_Refusal]()
     # Each mapping field met, and whether the refusals of its entries stand for its errors
@@ -360,7 +388,7 @@ def _format_config_validation_error(
     clauses = list[str]()
     for location, value, rule in refusals:
         path = project_path if _holds_location(project_data, location) else global_path
-        shown = _shown_remote(value) if location[:1] == ("remotes",) else repr(value)
+        shown = _shown_remote(value) if location[:1] == ("remotes",) else _shown_value(value)
         clauses.append(
             f"Invalid config {_config_key(location)} in {path}: {shown}; "
             + display.escape_control(rule)

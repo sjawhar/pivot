@@ -1165,20 +1165,30 @@ unsafe ones are masked. Bytes keep the `b'...'` text form, such as `b's3://good/
 
 `--json` writes text, numbers, booleans, null, lists and mappings as JSON (a non-finite float as
 `"NaN"`, `"Infinity"` or `"-Infinity"`), and every other value, such as bytes, a YAML-tagged
-scalar, a date, a timestamp or a set, as the text ordinary output shows for it. A mapping key at
-any depth that holds a URL with user-info shows `***` in place of the user-info, in text and in
-`--json`, as a value does, and the file keeps the key as written: a project
-`resources: {'https://someuser@host': 1}` lists as `resources.https://***@host = 1 (local)` and
-writes the key `"https://***@host"`. In `--json` a text key that holds no such user-info is
-written as it is.
+scalar, a date, a timestamp or a set, as the text ordinary output shows for it.
+
+A config key that holds `://` shows its text up to its first `://`, then `***`, whatever follows
+(user-info or not), and the file keeps the key as written: a project
+`resources: {'s3://bucket/x': 1}` lists as `resources.s3://*** = 1 (local)` and `--json` writes
+the key `"s3://***"`. The rule applies to each key of a row, to each mapping key `--json` writes
+at any depth, to the refusal of the merged configuration (its dotted key, each key of a mapping
+it shows as the refused value, and the name in `resource '<name>' is declared more than once`),
+and to the key in the `Unknown config key` error of `config get`, `config set` and
+`config unset`: `config get 'foo.s3://u:SEC RET@b/x'` fails with
+`Unknown config key: 'foo.s3://***'`. A key without `://` shows as written. Rows sort by the key
+text they show, so rows that show one text keep their file order. Values keep their own rule
+(see [Global Options](#global-options)), and a mapping inside a list is part of a row's value,
+so `resources: {a: [{'https://someuser@h': 2}]}` lists as
+`resources.a = {'https://***@h': 2} (local)`.
+In `--json` a text key the rule leaves unchanged is written as it is.
 A mapping key that is a number, a boolean or null is written as JSON writes it as a key (`5`,
 `true`, `null`), and any other key that is not text, such as a date, as ordinary output shows
-it. When the text of such a key, or of a key whose user-info `***` replaced, is a text key of
-the same mapping written as it is or a key already written, the key gets `:<n>`, the smallest
-`n` from 1 that gives a key no text key written as it is and no key already written holds:
-`resources: {5: 1, '5': 2}` writes the keys `"5:1"` and `"5"`, and
-`foo: {'https://someuser@host': 1, 'https://otheruser@host': 2}` the keys `"https://***@host"`
-and `"https://***@host:1"`. The keys of `remotes` keep the `***:<n>` rule above.
+it, after the key rule. When the text of such a key, or of a text key the rule changed, is a
+text key of the same mapping written as it is or a key already written, the key gets `:<n>`,
+the smallest `n` from 1 that gives a key no text key written as it is and no key already
+written holds: `resources: {5: 1, '5': 2}` writes the keys `"5:1"` and `"5"`, and
+`foo: {'https://h/x': 1, 'https://h/y': 2}` the keys `"https://***"` and `"https://***:1"`. The
+keys of `remotes` keep the `***:<n>` rule above.
 
 ---
 
@@ -1207,12 +1217,13 @@ For a valid key, a supported stored value can still be inspected with exit 0 whe
 refuses it, using the remote URL and kind masks of a raw [config listing](#pivot-config-list).
 Inspection does not change the file. `config set` and `config unset` can still repair values
 under valid keys; invalid keys remain errors with exit 1. An unsafe remote name in an
-`Unknown config key` error shows as `remotes.***`, without an ordinal.
+`Unknown config key` error shows as `remotes.***`, without an ordinal, and a key that holds `://`
+shows by the key rule of [`config list`](#pivot-config-list).
 A missing value stays `(not set)` in text and `null` in JSON. `--json` writes the value by the
 rule of [`config list --json`](#pivot-config-list): a value JSON cannot hold, such as bytes, a
 YAML-tagged scalar, a date, a timestamp or a set, as the exact text ordinary output shows,
-including the `b'...'` wrapper for bytes, and a mapping key that is not text or that holds a URL
-with user-info as that rule writes it.
+including the `b'...'` wrapper for bytes, and a mapping key that is not text or that holds `://`
+as that rule writes it.
 
 ---
 

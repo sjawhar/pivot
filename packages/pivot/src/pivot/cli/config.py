@@ -34,35 +34,40 @@ def _json_scalar_key(key: object) -> str | None:
 
 
 def _json_key_text(key: object) -> str:
-    """A mapping key's text before the ``:<n>`` rule: a text key with URL user-info hidden, a
-    null, boolean, integer or float key as JSON writes it as a key, any other key as the plain
-    form shows it."""
+    """A mapping key's text before the ``:<n>`` rule, through ``display.redact_config_key``: a
+    text key as it is, a null, boolean, integer or float key as JSON writes it as a key, any
+    other key as the plain form shows it."""
     if isinstance(key, str):
-        return display.redact_url_credentials(key)
-    text = _json_scalar_key(key)
-    if text is None:
-        return _format_value(key)
-    return text
+        text = key
+    else:
+        text = _json_scalar_key(key)
+        if text is None:
+            text = _format_value(key)
+    return display.redact_config_key(text)
 
 
 def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
     """Each entry of ``mapping``, in order, as (the key JSON writes, the key, the value).
 
     A key's text is ``_json_key_text``'s. A text key equal to its text is written as it is. Any
-    other key (a text key whose URL user-info that text hides, or a key that is not text) is
+    other key (a text key ``display.redact_config_key`` changes, or a key that is not text) is
     written as its text, or, when a text key written as it is or a key already written holds
     that text, as the text followed by ``:<n>``: the smallest ``n`` from 1 that gives a key none
     of them holds.
     """
-    texts = [(_json_key_text(key), key, value) for key, value in mapping.items()]
-    # A text key written as it is holds its text wherever it stands in the mapping
-    taken = {text for text, key, _ in texts if isinstance(key, str) and text == key}
+    # Each entry's text, and whether it is a text key written as it is: such a key holds its
+    # text wherever it stands in the mapping
+    texts = list[tuple[str, bool, object, Any]]()
+    for key, value in mapping.items():
+        text = _json_key_text(key)
+        texts.append((text, isinstance(key, str) and text == key, key, value))
+    taken = {text for text, as_written, _, _ in texts if as_written}
     # Per text, where its last search stopped: every `n` below it is taken, and a key once taken
     # stays taken, so the next search for that text starts there and the work stays linear.
     next_number = dict[str, int]()
     entries = list[tuple[str, object, Any]]()
-    for base, key, value in texts:
-        if isinstance(key, str) and base == key:
+    for base, as_written, key, value in texts:
+        if as_written:
             entries.append((base, key, value))
             continue
         shown, number = base, next_number.get(base, 1)
@@ -156,16 +161,18 @@ def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tu
 
 
 def _render_key(path: tuple[Any, ...]) -> str:
-    """Render a key path as the dotted key a reader sees, segment by segment."""
-    return ".".join(str(segment) for segment in path)
+    """Render a key path as the dotted key a reader sees: each segment as text, through
+    ``display.redact_config_key``."""
+    return ".".join(display.redact_config_key(str(segment)) for segment in path)
 
 
 def _redact_key(key: str) -> str:
-    """Mask an unsafe remote name in a displayed config key without changing the key itself."""
+    """A dotted key a person typed as an error shows it: an unsafe remote name masked, then the
+    whole text through ``display.redact_config_key``."""
     if key.startswith("remotes."):
         name = key[len("remotes.") :]
-        return f"remotes.{display.redact_remote_name(name)}"
-    return key
+        key = f"remotes.{display.redact_remote_name(name)}"
+    return display.redact_config_key(key)
 
 
 @click.group()
@@ -225,13 +232,15 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         and any(path[:2] == _STATE_DIR_PATH for path in flat)
         and state_dir_mod.report_ignored_global_state_dir()
     )
+    # Rows sort by the key text they show, so their order tells nothing of a hidden part, and
+    # rows that show one text keep their file order (the sort is stable)
     for path in sorted(flat, key=_render_key):
         key = _render_key(path)
         value = flat[path]
         if key == "remotes" and isinstance(value, dict):
             # YAML can read a remote's key as an integer, a boolean, null, a date or a complex key;
-            # the row renders it as text, as `_render_key` renders every other segment, before the
-            # name rule applies
+            # the row renders it as text, as `_render_key` renders every other segment, and the
+            # remote name rule hides it in place of the config key rule
             remotes_dict = cast("dict[object, Any]", value)
             for position, (remote_name, remote_url) in enumerate(remotes_dict.items(), start=1):
                 if merged_listing:
@@ -246,6 +255,8 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                 click.echo(f"remotes.{name} = {shown_value} ({source})")
         else:
             if merged_listing:
+                # The source lookup reads the key path unhidden; the merged listing's path holds
+                # the model's resource names
                 configured_value, source = config.get_path_value(path)
                 if source == config.ConfigSource.GLOBAL_IGNORED:
                     value = configured_value
@@ -255,10 +266,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                     source = config.ConfigSource.GLOBAL_IGNORED
             if key == "remotes":
                 value = _redact_remote_value(value)
-            # Only the row hides a key's URL user-info: the sort and the source lookup above read
-            # the key path as the file holds it.
-            shown_key = display.redact_url_credentials(display.escape_control(key))
-            row = f"{shown_key} = {_format_value(value)} ({source})"
+            row = f"{display.escape_control(key)} = {_format_value(value)} ({source})"
             if (
                 merged_listing
                 and key == "core.state_dir"
