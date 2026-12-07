@@ -15,15 +15,25 @@ _STATE_DIR_PATH = ("core", "state_dir")
 
 
 def _format_value(value: Any) -> str:
-    """Format a config value for display: URL credentials hidden, control characters escaped."""
+    """Format a config value for display: a list as its items' ``_plain_text`` joined by ``, ``,
+    any other value as its ``_plain_text``; then control characters escaped and URL credentials
+    hidden."""
     if value is None:
         return "(not set)"
     if isinstance(value, list):
         items = cast("list[Any]", value)
-        text = ", ".join(str(v) for v in items)
+        text = ", ".join(_plain_text(item) for item in items)
     else:
-        text = str(value)
+        text = _plain_text(value)
     return display.redact_url_credentials(display.escape_control(text))
+
+
+def _plain_text(value: Any) -> str:
+    """A mapping, list or set as ``display.config_value_repr`` writes it (each key and set member
+    through the config key rule); any other value's ``str()``."""
+    if isinstance(value, (dict, list, collections.abc.Set)):
+        return display.config_value_repr(cast("object", value))
+    return str(value)
 
 
 def _json_scalar_key(key: object) -> str | None:
@@ -78,6 +88,19 @@ def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
         taken.add(shown)
         entries.append((shown, key, value))
     return entries
+
+
+def _tagged_keys_as_text(data: dict[str, Any]) -> dict[str, Any]:
+    """``data`` with each tagged key (``!custom remotes``, a ``TaggedScalar``, which equals no
+    text) as the text ``_json_entries`` writes for it, so a key is matched by its text; every
+    other key keeps its object, and so its plain rendering."""
+    return cast(
+        "dict[str, Any]",
+        {
+            (written if isinstance(key, ruamel.yaml.comments.TaggedScalar) else key): value
+            for written, key, value in _json_entries(cast("dict[object, Any]", data))
+        },
+    )
 
 
 def _json_value(value: Any) -> Any:
@@ -189,9 +212,9 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     """Display all configuration values."""
     data: dict[str, Any]
     if use_global:
-        data = config.load_config_file(config_files.get_global_config_path())
+        data = _tagged_keys_as_text(config.load_config_file(config_files.get_global_config_path()))
     elif use_local:
-        data = config.load_config_file(config.get_local_config_path())
+        data = _tagged_keys_as_text(config.load_config_file(config.get_local_config_path()))
     else:
         merged = config.get_merged_config()
         data = merged.model_dump()

@@ -318,32 +318,6 @@ def _config_key(location: tuple[object, ...]) -> str:
     return display.escape_control(".".join(key_parts))
 
 
-def _shown_value(value: object) -> str:
-    """A refused value not under ``remotes`` as its clause shows it: its ``repr()``, with each
-    key of a mapping in it, at any depth, through ``display.redact_config_key``.
-
-    The mapping and list text is written here, not taken from a mapping of changed keys, so two
-    keys that show one text both stay."""
-    if isinstance(value, dict):
-        mapping = cast("dict[object, object]", value)
-        entries = ", ".join(
-            f"{_shown_key(key)}: {_shown_value(item)}" for key, item in mapping.items()
-        )
-        return f"{{{entries}}}"
-    if isinstance(value, list):
-        items = cast("list[object]", value)
-        return f"[{', '.join(_shown_value(item) for item in items)}]"
-    return repr(value)
-
-
-def _shown_key(key: object) -> str:
-    """A mapping key in a refused value as ``_shown_value`` shows it: text through
-    ``display.redact_config_key``, then its ``repr()``; any other key's ``repr()`` through it."""
-    if isinstance(key, str):
-        return repr(display.redact_config_key(key))
-    return display.redact_config_key(repr(key))
-
-
 def _format_config_validation_error(
     error: pydantic.ValidationError,
     merged: dict[str, Any],
@@ -365,10 +339,10 @@ def _format_config_validation_error(
     it. The project file is named when ``project_data`` (the project file's data as its read
     returned it) holds the location, else the global file. Control characters in a key or a
     rule are escaped, so the words stay on one line. A value under ``remotes``, the whole field
-    or one entry, shows as ``_shown_remote`` gives it, and any other value as ``_shown_value``
-    gives it. A remote's rule shows a refused URL as ``display.redact_remote_url`` gives it
-    (``remote.config.validate_remote_url``). Other URLs follow
-    ``display.redact_url_credentials``'s policy. These apply to library callers too.
+    or one entry, shows as ``_shown_remote`` gives it, and any other value as
+    ``display.config_value_repr`` gives it. A remote's rule shows a refused URL as
+    ``display.redact_remote_url`` gives it (``remote.config.validate_remote_url``). Other URLs
+    follow ``display.redact_url_credentials``'s policy. These apply to library callers too.
     """
     refusals = list[_Refusal]()
     # Each mapping field met, and whether the refusals of its entries stand for its errors
@@ -388,7 +362,11 @@ def _format_config_validation_error(
     clauses = list[str]()
     for location, value, rule in refusals:
         path = project_path if _holds_location(project_data, location) else global_path
-        shown = _shown_remote(value) if location[:1] == ("remotes",) else _shown_value(value)
+        shown = (
+            _shown_remote(value)
+            if location[:1] == ("remotes",)
+            else display.config_value_repr(value)
+        )
         clauses.append(
             f"Invalid config {_config_key(location)} in {path}: {shown}; "
             + display.escape_control(rule)

@@ -1107,7 +1107,11 @@ or a scalar) fails, in one line naming the file, each command that reads the mer
 or one config file's settings, such as `config list`, `config get`, `remote list`, `status`, `push`
 and `checkout`; `config set` and `config unset` refuse it the same way and leave it as it is. The
 read of `core.state_dir` alone takes such a file as one that holds no key, so a command that reads
-nothing else from it, such as `list` or `dag`, still runs. A value that the config model refuses
+nothing else from it, such as `list` or `dag`, still runs. A config file YAML cannot parse fails
+the same commands in one line, `Invalid YAML in <file>: ` and the parser's words; for a key that
+one mapping or set holds twice, the words are `duplicate key "<key>" at lines <a> and <b>`
+(`at line <a>` when both keys are on one line), the key shown by the key rule below (a remote
+name by the remote name rule) and no value. A value that the config model refuses
 makes each command that reads the merged configuration exit 1, in one line with one clause for each
 refused value, including each refused remote: the clause names the dotted key, the file that sets
 it (the project file when it holds the key, else the global file), the value, and the rule. A
@@ -1171,15 +1175,26 @@ A config key that holds `://` shows its text up to its first `://`, then `***`, 
 (user-info or not), and the file keeps the key as written: a project
 `resources: {'s3://bucket/x': 1}` lists as `resources.s3://*** = 1 (local)` and `--json` writes
 the key `"s3://***"`. The rule applies to each key of a row, to each mapping key `--json` writes
-at any depth, to the refusal of the merged configuration (its dotted key, each key of a mapping
-it shows as the refused value, and the name in `resource '<name>' is declared more than once`),
-and to the key in the `Unknown config key` error of `config get`, `config set` and
-`config unset`: `config get 'foo.s3://u:SEC RET@b/x'` fails with
-`Unknown config key: 'foo.s3://***'`. A key without `://` shows as written. Rows sort by the key
-text they show, so rows that show one text keep their file order. Values keep their own rule
-(see [Global Options](#global-options)), and a mapping inside a list is part of a row's value,
-so `resources: {a: [{'https://someuser@h': 2}]}` lists as
-`resources.a = {'https://***@h': 2} (local)`.
+at any depth, to each mapping key and set member inside a value ordinary output shows (a row of
+`config list`, the value of `config get`, and the value a refusal of the merged configuration
+shows), to the dotted key of that refusal and the name in
+`resource '<name>' is declared more than once`, and to the key in the `Unknown config key` error
+of `config get`, `config set` and `config unset`: `config get 'foo.s3://u:SEC RET@b/x'` fails
+with `Unknown config key: 'foo.s3://***'`. A key without `://` shows as written. Rows sort by the
+key text they show, so rows that show one text keep their file order. A mapping inside a list is
+part of a row's value, so `resources: {a: [{'https://someuser@h': 2}]}` lists as
+`resources.a = {'https://***': 2} (local)`; values inside keep their own rule (see
+[Global Options](#global-options)): `resources: {b: [{'s3://u:SEC RET@b/x': 'https://someuser@h/p'}]}`
+lists as `resources.b = {'s3://***': 'https://***@h/p'} (local)`. A YAML `!!set` shows as
+`{<member>, …}`, its members in the file's order, each by the key rule, so members that show one
+text all stay: `foo: !!set {'s3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': null}` lists as
+`foo = {'s3://***', 's3://***'} (local)`, and an empty set as `foo = set() (local)`; `--json`
+writes that text.
+A key tagged `!!str` is read as its text wherever it stands: `!!str remotes` is the key
+`remotes`, and a mapping or set that holds both `a` and `!!str a` holds a key twice (above). A
+key under a tag YAML does not define, such as `!custom remotes`, shows as its text; at the top
+level of a `--local` or `--global` listing it is matched by that text, so `!custom remotes`
+lists and masks remotes as `remotes` does.
 In `--json` a text key the rule leaves unchanged is written as it is.
 A mapping key that is a number, a boolean or null is written as JSON writes it as a key (`5`,
 `true`, `null`), and any other key that is not text, such as a date, as ordinary output shows

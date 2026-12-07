@@ -108,21 +108,18 @@ def remove_remote(name: str) -> None:
     """Remove a remote from the project config, and the project's default remote when it
     names that remote, in one locked edit of the project file. A name the project file does
     not hold is refused, and the file is left as it is; when the global file holds it, the error
-    names that file and the command that removes the remote there. Each refusal shows the name
-    as ``display.redact_remote_name`` gives it. A global file a config read refuses is refused
-    with that read's ``ConfigError``, which names the file."""
+    names that file and the command that removes the remote there. A global file a config read
+    refuses is refused with that read's ``ConfigError``, which names the file."""
     with config_io.edit_config() as data:
         if not config_io.unset_nested(data, ["remotes", name]):
             _, source = config_io.get_path_value(("remotes", name))
-            shown_name = display.redact_remote_name(name)
             if source is config_models.ConfigSource.GLOBAL:
                 global_path = config_files.get_global_config_path()
                 raise exceptions.RemoteNotFoundError(
-                    f"Remote '{shown_name}' is set in the global config {global_path}, not in "
-                    + "the project config; remove it with "
-                    + f"'pivot config unset --global remotes.{shown_name}'"
+                    f"Remote '{name}' is set in the global config {global_path}, not in the "
+                    + f"project config; remove it with 'pivot config unset --global remotes.{name}'"
                 )
-            raise exceptions.RemoteNotFoundError(f"Remote '{shown_name}' not found")
+            raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
         cleared = data.get("default_remote") == name
         if cleared:
             del data["default_remote"]
