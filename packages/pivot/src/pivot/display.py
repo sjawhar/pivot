@@ -1,11 +1,10 @@
-"""Make values safe to show: hide URL credentials, escape control characters, write strict JSON.
+"""Helpers for literal terminal text, URL redaction, and strict JSON.
 
-Every URL Pivot prints goes through ``redact_url_credentials``, and a remote URL it refuses
-through ``redact_remote_url``; values shown without markup use ``escape_control``, Rich renderables
-use ``rich_text``, and Textual templates use ``pivot_tui.markup.content``. ``escape_markup`` is
-kept for older pivot-tui releases. Every log line and error message the CLI prints goes through
-``safe_message``; every ``--json`` document, JSONL line and agent RPC message is encoded by
-``to_json``.
+``redact_url_credentials`` hides URL user-info, and ``redact_remote_url`` hides a refused URL.
+Use ``escape_control`` for plain text and ``rich_text`` for styled Rich values. Use
+``pivot_tui.markup.content`` for values in Textual templates. ``escape_markup`` keeps its
+output for older pivot-tui releases. ``safe_message`` escapes controls, keeps line breaks,
+and hides URL credentials. ``to_json`` encodes strict RFC 8259 JSON.
 """
 
 from __future__ import annotations

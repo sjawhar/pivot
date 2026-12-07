@@ -753,7 +753,7 @@ def test_handle_reload_calls_notify_with_summary(mocker: MockerFixture) -> None:
     app._handle_reload(reload_msg)
 
     # Verify notify was called with the expected summary
-    mock_notify.assert_called_once_with("Reloaded: 1 added, 1 removed, 1 modified")
+    mock_notify.assert_called_once_with("Reloaded: 1 added, 1 removed, 1 modified", markup=False)
 
 
 def test_handle_reload_no_notify_when_no_changes(mocker: MockerFixture) -> None:
