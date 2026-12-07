@@ -1101,10 +1101,24 @@ pivot config list [OPTIONS]
 | `--json` | Output as JSON |
 
 Without `--global` or `--local`, `config list` shows the merged configuration after validation.
-Each row names the file in effect for its key: the project file when it holds the key, else the
-global file, else the default. A remote is looked up by its whole name, never split at a period,
-and a resource by the model's rule for resource names (white space stripped from each end, then
-case-folded), so a project `resources: {GPU: 2}` shows as `resources.gpu = 2 (local)`.
+It reads each config file once for the values it lists and every row's label; resolving the
+state directory and its notices read the files on their own. Each row names the file in effect
+for its key: the project file when it holds the key, else the global file, else the default. A
+remote is looked up by its whole name, never split at a period, and a resource by the model's
+rule for resource names (white space stripped from each end, then case-folded), so a project
+`resources: {GPU: 2}` shows as `resources.gpu = 2 (local)`. A resource or remote name is matched
+as the model reads it, so a `!!binary` name, bytes, matches the text it decodes to: a project
+`resources: {!!binary IEdQVSA=: 1}` (` GPU `) shows as `resources.gpu = 1 (local)`, and a global
+`remotes: {!!binary b3JpZ2lu: s3://b/x}` (`origin`) as `remotes.origin = s3://b/x (global)`.
+Where several keys give one name, the row shows the entry the model keeps and labels the file
+that holds it: the merge keeps each key where the global file holds it, then adds the keys only
+the project file holds, and the last entry of a name stands. So with a project
+`remotes: {!!binary b3JpZ2lu: s3://b/p}` and a global
+`remotes: {!!binary b3JpZ2lu: s3://b/g, origin: s3://b/t}`, the project value replaces the first
+global entry, the global `origin` after it stands, and the row is
+`remotes.origin = s3://b/t (global)`. The scoped forms show a `!!binary` name as its bytes
+(`remotes.b'origin'`), and `config get remotes.origin` matches a name as the file writes it, so
+it does not find that remote.
 A local `core.state_dir` that is not a string is a value the config model refuses (below); a
 string `core.state_dir` that is not a path, such as an empty value, is marked with
 `invalid: core.state_dir must be a path`. A config file whose top level is not a mapping (a list

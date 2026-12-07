@@ -149,6 +149,22 @@ def normalize_resource_name(name: str) -> str:
     return name.strip().casefold()
 
 
+# A key of one of the model's mapping fields (`resources`, `remotes`: each a `dict[str, …]`) as
+# the model validates it: pydantic's `str` conversion, which also decodes bytes (a `!!binary` key)
+_ENTRY_KEY = pydantic.TypeAdapter(str)
+
+
+def entry_name(field: str, key: object) -> str | None:
+    """The name the model gives the key ``key`` of an entry of its mapping field ``field``: the
+    key's text as pydantic's ``str`` conversion gives it (``_ENTRY_KEY``), a resource's then
+    through ``normalize_resource_name``; None for a key that conversion refuses."""
+    try:
+        name = _ENTRY_KEY.validate_python(key)
+    except pydantic.ValidationError:
+        return None
+    return normalize_resource_name(name) if field == "resources" else name
+
+
 class PivotConfig(pydantic.BaseModel):
     """Complete Pivot configuration schema."""
 

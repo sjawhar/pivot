@@ -308,6 +308,9 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     # the merged listing reads the validated model
     file: pathlib.Path | None = None
     lines = dict[int, int]()
+    # The merged listing's one read of each config file, for its model and each row's value and
+    # label; the state directory's resolution and notices read the files on their own
+    files: config.ConfigFiles | None = None
     if use_global:
         file = config_files.get_global_config_path()
         data, lines = _scoped_config(file)
@@ -315,11 +318,11 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         file = config.get_local_config_path()
         data, lines = _scoped_config(file)
     else:
-        merged = config.get_merged_config()
-        data = merged.model_dump()
+        files = config.read_config_files()
+        data = config.merged_config(files.global_file, files.project_file).model_dump()
         # As `config get cache.dir` shows it: an unset value is this invocation's
-        # `<state dir>/cache`, which the process-wide merged config does not hold.
-        data["cache"]["dir"], _ = config.get_config_value("cache.dir")
+        # `<state dir>/cache`, which the merged config does not hold.
+        data["cache"]["dir"], _ = config.get_path_value(("cache", "dir"), files)
 
     # Masked as one value before the listing flattens it, so no key of a `default_remote` mapping
     # becomes part of a shown key; a scoped read's tagged twin of the key (`key_text`) too.
@@ -381,8 +384,9 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             remotes_dict = cast("dict[object, Any]", value)
             for position, (remote_name, remote_url) in enumerate(remotes_dict.items(), start=1):
                 if merged_listing:
-                    # The model accepts only text remote names
-                    _, source = config.get_path_value(("remotes", cast("str", remote_name)))
+                    # The model accepts only text remote names; the label names the file of the
+                    # entry the model keeps under the name
+                    _, source = config.get_path_value(("remotes", cast("str", remote_name)), files)
                 else:
                     source = scope_source
                 name = display.redact_remote_name(
@@ -394,8 +398,8 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             value_file = file
             if merged_listing:
                 # The source lookup reads the key path unhidden; the merged listing's path holds
-                # the model's resource names
-                configured_value, source = config.get_path_value(path)
+                # the model's resource names, labeled with the file of the entry the model keeps
+                configured_value, source = config.get_path_value(path, files)
                 if source == config.ConfigSource.GLOBAL_IGNORED:
                     value = configured_value
                     value_file = config_files.get_global_config_path()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -79,6 +80,18 @@ if TYPE_CHECKING:
             b"resources:\n  2026-01-01: 1\n",
             "resources.2026-01-01 = 1 (local)\n",
             id="date-resource-name",
+        ),
+        pytest.param(
+            "local",
+            b"resources: {!!binary IEdQVSA=: 1}\n",
+            "resources.b' GPU ' = 1 (local)\n",
+            id="binary-resource-name",
+        ),
+        pytest.param(
+            "global",
+            b"remotes: {!!binary b3JpZ2lu: s3://good/x}\n",
+            "remotes.b'origin' = s3://good/x (global)\n",
+            id="global-binary-remote-name",
         ),
         pytest.param(
             "local", b"foo:\n  a.b: x\n", "foo.a.b = x (local)\n", id="unknown-key-with-a-period"
@@ -196,6 +209,105 @@ def test_merged_config_list_refuses_a_remote_name_the_model_refuses(
             ["default_remote = origin (global)"],
             id="str-tagged-default-remote-key-in-the-global-file",
         ),
+        pytest.param(
+            {"local": b"resources: {!!binary IEdQVSA=: 1}\n"},
+            "resources.",
+            ["resources.gpu = 1 (local)"],
+            id="binary-resource-name-in-the-project-file",
+        ),
+        pytest.param(
+            {"global": b"resources: {!!binary IEdQVSA=: 1}\n"},
+            "resources.",
+            ["resources.gpu = 1 (global)"],
+            id="binary-resource-name-in-the-global-file",
+        ),
+        pytest.param(
+            {
+                "local": b"remotes: {!!binary b3JpZ2lu: s3://good/x}\n",
+                "global": b"remotes: {origin: s3://good/g}\n",
+            },
+            "remotes.",
+            ["remotes.origin = s3://good/x (local)"],
+            id="binary-remote-name-in-the-project-file",
+        ),
+        pytest.param(
+            {"global": b"remotes: {!!binary b3JpZ2lu: s3://good/x}\n"},
+            "remotes.",
+            ["remotes.origin = s3://good/x (global)"],
+            id="binary-remote-name-in-the-global-file",
+        ),
+        pytest.param(
+            {
+                "local": b"remotes: {!!binary b3JpZ2lu: s3://good/local}\n",
+                "global": b"remotes: {!!binary b3JpZ2lu: s3://good/g-bytes, origin: s3://good/g}\n",
+            },
+            "remotes.",
+            ["remotes.origin = s3://good/g (global)"],
+            id="global-text-remote-after-a-project-binary-override",
+        ),
+        pytest.param(
+            {
+                "local": b"remotes: {origin: s3://good/local}\n",
+                "global": b"remotes: {origin: s3://good/g, !!binary b3JpZ2lu: s3://good/g-bytes}\n",
+            },
+            "remotes.",
+            ["remotes.origin = s3://good/g-bytes (global)"],
+            id="global-binary-remote-after-a-project-text-override",
+        ),
+        pytest.param(
+            {
+                "local": b"remotes: {!!binary b3JpZ2lu: s3://good/local}\n",
+                "global": b"remotes: {origin: s3://good/g, !!binary b3JpZ2lu: s3://good/g-bytes}\n",
+            },
+            "remotes.",
+            ["remotes.origin = s3://good/local (local)"],
+            id="project-binary-remote-after-the-global-text-name",
+        ),
+        pytest.param(
+            {
+                "local": b"remotes: {origin: s3://good/local}\n",
+                "global": b"remotes: {!!binary b3JpZ2lu: s3://good/g-bytes, origin: s3://good/g}\n",
+            },
+            "remotes.",
+            ["remotes.origin = s3://good/local (local)"],
+            id="project-text-remote-after-the-global-binary-name",
+        ),
+        pytest.param(
+            {
+                "local": b"resources: {!!binary IEdQVSA=: 1}\n",
+                "global": b"resources: {!!binary IEdQVSA=: 2, ' GPU ': 3}\n",
+            },
+            "resources.",
+            ["resources.gpu = 3 (global)"],
+            id="global-text-resource-after-a-project-binary-override",
+        ),
+        pytest.param(
+            {
+                "local": b"resources: {gpu: 1}\n",
+                "global": b"resources: {gpu: 2, !!binary Z3B1: 3}\n",
+            },
+            "resources.",
+            ["resources.gpu = 3 (global)"],
+            id="global-binary-resource-after-a-project-text-override",
+        ),
+        pytest.param(
+            {
+                "local": b"resources: {!!binary Z3B1: 1}\n",
+                "global": b"resources: {gpu: 2, !!binary Z3B1: 3}\n",
+            },
+            "resources.",
+            ["resources.gpu = 1 (local)"],
+            id="project-binary-resource-after-the-global-text-name",
+        ),
+        pytest.param(
+            {
+                "local": b"resources: {gpu: 1}\n",
+                "global": b"resources: {!!binary Z3B1: 2, gpu: 3}\n",
+            },
+            "resources.",
+            ["resources.gpu = 1 (local)"],
+            id="project-text-resource-after-the-global-binary-name",
+        ),
     ],
 )
 def test_merged_config_list_labels_each_row_with_the_file_in_effect(
@@ -205,7 +317,13 @@ def test_merged_config_list_labels_each_row_with_the_file_in_effect(
     file first, and a resource with the file that holds a key naming it after the model's
     resource-name rule (`strip()`, then `casefold()`), the project file first. A key tagged
     `!!str` is read as its text; a key under another tag (`!custom resources`) is a key of its
-    own, which neither the model nor a row's label reads as its text."""
+    own, which neither the model nor a row's label reads as its text. A `!!binary` resource or
+    remote name, bytes, names the entry the model reads it as, its text (` GPU ` as resource
+    `gpu`), so its row is labeled with its file too. Where keys of one name stand in both files,
+    the label names the file of the entry the model keeps: the merge puts each key where the
+    global file first holds it, else after those, the project file's value replacing the global
+    file's under one key, and the last entry of a name stands, so a global key after the key the
+    project file overrides wins."""
     root, home, paths = helpers.git_project_with_config(tmp_path, files)
 
     text = helpers.run_pivot(root, home, "config", "list")
@@ -217,6 +335,55 @@ def test_merged_config_list_labels_each_row_with_the_file_in_effect(
     assert {scope: paths[scope].read_bytes() for scope in files} == files, (
         "Inspection rewrote config"
     )
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_config_get_matches_a_binary_remote_name_as_the_file_writes_it(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """`config get remotes.origin` matches a remote name as the file writes it: a `!!binary`
+    name is bytes, not the text `origin`, so a file that holds only that name leaves the key not
+    set, though the merged listing labels the remote the model reads from it with its file."""
+    raw_config = b"remotes: {!!binary b3JpZ2lu: s3://good/x}\n"
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    got = helpers.run_pivot(root, home, "config", "get", "remotes.origin")
+
+    assert (got.returncode, got.stdout, got.stderr) == (
+        0,
+        "remotes.origin = (not set) (unknown)\n",
+        "",
+    ), got.stdout + got.stderr
+    assert paths[scope].read_bytes() == raw_config, "Inspection rewrote config"
+
+
+# How many resources the file of `test_merged_config_list_labels_many_resources_within_30_seconds`
+# holds
+_MANY_RESOURCES = 1_500
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_merged_config_list_labels_many_resources_within_30_seconds(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """With 1,500 resources in one config file, the merged listing shows each one's value labeled
+    with that file within 30 seconds: it reads each file once for its model and every row's
+    label, not once per row."""
+    raw_config = (
+        "resources:\n" + "".join(f"  r{index}: {index + 1}\n" for index in range(_MANY_RESOURCES))
+    ).encode()
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    start = time.monotonic()
+    text = helpers.run_pivot(root, home, "config", "list", timeout=None)
+    took = time.monotonic() - start
+
+    assert (text.returncode, text.stderr) == (0, ""), (text.returncode, text.stderr[-300:])
+    shown = sorted(line for line in text.stdout.splitlines() if line.startswith("resources."))
+    rows = sorted(f"resources.r{index} = {index + 1} ({scope})" for index in range(_MANY_RESOURCES))
+    assert shown == rows, text.stdout[-2000:]
+    assert took < 30, f"config list took {took:.1f} s"
+    assert paths[scope].read_bytes() == raw_config, "Inspection rewrote config"
 
 
 # The warning a config command prints inside a project whose merged configuration holds a global

@@ -442,15 +442,105 @@ def _format_config_validation_error(
     return display.redact_url_credentials(". ".join(clauses))
 
 
-def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
+class ConfigFile(NamedTuple):
+    """A config file as one read returned it: its path and its data (``load_config_file``),
+    which nothing changes."""
+
+    path: pathlib.Path
+    data: dict[str, Any]
+
+
+class ConfigFiles(NamedTuple):
+    """The global and the project config file of one project as a merged listing reads them,
+    each read once, and, for each of the model's mapping fields (``_MAPPING_FIELDS``), each name
+    the model gives a key of it with the source and the value of the entry the model keeps under
+    that name (``_kept_entries``)."""
+
+    global_file: ConfigFile
+    project_file: ConfigFile
+    entries: dict[str, dict[str, tuple[models.ConfigSource, object]]]
+
+
+def _kept_entries(
+    global_data: dict[str, Any], project_data: dict[str, Any]
+) -> dict[str, dict[str, tuple[models.ConfigSource, object]]]:
+    """For each of the model's mapping fields, each name the model gives a key of the field's
+    merged mapping, with the file that holds the entry the model keeps under it and that entry's
+    value as the file holds it.
+
+    The merge (``deep_merge``) places each key of the field where the global file holds it, then
+    each key only the project file holds, in its order, and the project file's value replaces the
+    global file's under a key both hold; a value that is not a mapping replaces the field whole.
+    The model gives each key its name (``models.entry_name``) in that order, and the last entry of
+    a name stands, so a global key after the key the project file overrides keeps its name."""
+    entries = dict[str, dict[str, tuple[models.ConfigSource, object]]]()
+    for field in _MAPPING_FIELDS:
+        merged = dict[object, tuple[models.ConfigSource, object]]()
+        for source, data in (
+            (models.ConfigSource.GLOBAL, global_data),
+            (models.ConfigSource.LOCAL, project_data),
+        ):
+            if field not in data:
+                continue
+            mapping = data[field]
+            if not isinstance(mapping, dict):
+                merged.clear()
+                continue
+            # Assigning a key the merged mapping holds keeps its place, as the merge's does
+            for key, value in cast("dict[object, object]", mapping).items():
+                merged[key] = (source, value)
+        named = dict[str, tuple[models.ConfigSource, object]]()
+        for key, entry in merged.items():
+            name = models.entry_name(field, key)
+            if name is not None:
+                named[name] = entry
+        entries[field] = named
+    return entries
+
+
+def _read_config_files(root: pathlib.Path) -> tuple[ConfigFile, ConfigFile]:
+    """The global, then the project config file of the project at ``root``, each read once."""
+    global_path = config_files.get_global_config_path()
+    global_file = ConfigFile(global_path, load_config_file(global_path))
+    project_path = get_local_config_path(root)
+    return global_file, ConfigFile(project_path, load_config_file(project_path))
+
+
+def read_config_files() -> ConfigFiles:
+    """The current project's config files as a merged listing reads them, each read once, the
+    global file first, as ``get_merged_config`` reads them: one read for the listing's model
+    (``merged_config``) and the value and source of each of its rows (``get_path_value``). The
+    state directory's resolution and notices read the files on their own. Nothing caches them:
+    they last while the caller holds them."""
+    global_file, project_file = _read_config_files(project.get_project_root())
+    return ConfigFiles(
+        global_file, project_file, _kept_entries(global_file.data, project_file.data)
+    )
+
+
+def _without_state_dir(data: dict[str, Any]) -> dict[str, Any]:
+    """A global config file's ``data`` as the merge reads it: without ``core.state_dir``, which
+    has no effect there, in a new dict sharing every other value, or ``data`` itself when it holds
+    none. ``data`` does not change, so a source lookup still finds the value."""
+    core = data.get("core")
+    if not isinstance(core, dict) or "state_dir" not in core:
+        return data
+    rest = dict(cast("dict[str, Any]", core))
+    del rest["state_dir"]
+    return {**data, "core": rest}
+
+
+def merged_config(global_file: ConfigFile, project_file: ConfigFile) -> models.PivotConfig:
+    """The merged config of the two files: defaults < global < project, with the global file's
+    ``core.state_dir`` left out, so the merged config is the one in effect; neither file's data
+    changes. A value the model refuses raises ``ConfigValidationError``
+    (``_format_config_validation_error``), and mappings both files hold too deep to merge a
+    ``ConfigError`` (``deep_merge``). Nothing caches it (``get_merged_config`` caches its own)."""
     defaults = models.PivotConfig.get_default().model_dump()
     del defaults["cache"]["dir"]
-    global_path = config_files.get_global_config_path()
-    global_data = load_config_file(global_path)
-    unset_nested(global_data, ["core", "state_dir"])
+    global_path, global_data = global_file.path, _without_state_dir(global_file.data)
     merged = deep_merge(defaults, global_data, source=global_path)
-    project_path = get_local_config_path(root)
-    project_data = load_config_file(project_path)
+    project_path, project_data = project_file.path, project_file.data
     merged = deep_merge(merged, project_data, source=project_path)
     try:
         return models.PivotConfig.model_validate(merged)
@@ -464,6 +554,10 @@ def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
             error, merged, project_path, project_data, global_path, global_data
         )
     )
+
+
+def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
+    return merged_config(*_read_config_files(root))
 
 
 def get_merged_config() -> models.PivotConfig:
@@ -546,27 +640,51 @@ def _file_value(data: dict[str, Any], path: tuple[str, ...]) -> object:
     return current
 
 
-def get_path_value(path: tuple[str, ...]) -> tuple[Any, models.ConfigSource]:
+def get_path_value(
+    path: tuple[str, ...], files: ConfigFiles | None = None
+) -> tuple[Any, models.ConfigSource]:
     """The value at the key path ``path`` and its source: the project file's, else the global
     file's (the merge takes the project file's value over the global file's), else the default.
 
     Each key is looked up whole, never split at a period, except a resource name (the key under
-    ``resources``): it matches a text key the model's resource-name rule gives the same name. A
-    global ``core.state_dir`` is reported with source ``global, ignored``, and the ignored-value
-    warning is issued.
+    ``resources``): it matches a text key the model's resource-name rule gives the same name.
+    Without ``files`` each file is read when the lookup reaches it, so a value the project file
+    holds reads no global file. ``files`` are the files a merged listing read once for its model
+    and its rows (``read_config_files``), and the lookup of the value reads no file. A resource
+    or remote name there (a ``path`` of two keys, under ``resources`` or ``remotes``) gives the
+    value and the file of the entry the model keeps under the name the model gives it
+    (``models.entry_name``, which reads a ``!!binary`` key as its text), whichever file holds
+    another key of that name. A global ``core.state_dir`` is reported with source
+    ``global, ignored``, and the ignored-value warning is issued, which reads config files of
+    its own.
     """
     if path == ("core", "state_dir"):
         state_dir_mod.report_ignored_global_state_dir()
 
-    local_value = _file_value(load_config_file(get_local_config_path()), path)
-    if local_value is not config_files.NOT_FOUND:
-        return local_value, models.ConfigSource.LOCAL
+    if files is not None and len(path) == 2 and path[0] in files.entries:
+        name = models.entry_name(path[0], path[1])
+        kept = None if name is None else files.entries[path[0]].get(name)
+        if kept is not None:
+            source, value = kept
+            return value, source
+    else:
+        project_data = (
+            load_config_file(get_local_config_path()) if files is None else files.project_file.data
+        )
+        local_value = _file_value(project_data, path)
+        if local_value is not config_files.NOT_FOUND:
+            return local_value, models.ConfigSource.LOCAL
 
-    global_value = _file_value(load_config_file(config_files.get_global_config_path()), path)
-    if global_value is not config_files.NOT_FOUND:
-        if path == ("core", "state_dir"):
-            return global_value, models.ConfigSource.GLOBAL_IGNORED
-        return global_value, models.ConfigSource.GLOBAL
+        global_data = (
+            load_config_file(config_files.get_global_config_path())
+            if files is None
+            else files.global_file.data
+        )
+        global_value = _file_value(global_data, path)
+        if global_value is not config_files.NOT_FOUND:
+            if path == ("core", "state_dir"):
+                return global_value, models.ConfigSource.GLOBAL_IGNORED
+            return global_value, models.ConfigSource.GLOBAL
 
     if path == ("cache", "dir"):
         return _default_cache_dir(), models.ConfigSource.DEFAULT
