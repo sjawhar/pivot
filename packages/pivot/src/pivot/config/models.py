@@ -11,8 +11,7 @@ if TYPE_CHECKING:
 
 _REMOTES_PREFIX = "remotes."
 
-# A remote name is one or more ASCII letters, ASCII digits, "-" and "_", and nothing else. The
-# pattern is matched against the whole name (`fullmatch`), so no other character, a final
+# The pattern is matched against the whole name (`fullmatch`), so no other character, a final
 # newline included, passes it.
 _VALID_REMOTE_NAME = re.compile(r"[a-zA-Z0-9_-]+")
 

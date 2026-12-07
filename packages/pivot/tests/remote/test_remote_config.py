@@ -321,8 +321,7 @@ def test_invalid_remote_url_suggests_only_supported_schemes() -> None:
 _C0_DEL_C1 = [*range(0x20), *range(0x7F, 0xA0)]
 
 # An otherwise good URL holding one such character in its bucket, or apart in its prefix, for each
-# scheme; then a final newline after the bucket, which the gs:// naming-rule test and the s3://
-# parse test held when the old grammar's `$` let it through
+# scheme; then a final newline after the bucket
 _URLS_HOLDING_A_C0_DEL_OR_C1_CHARACTER = [
     *(
         pytest.param(

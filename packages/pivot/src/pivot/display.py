@@ -1,10 +1,8 @@
 """Make values safe to show: hide URL credentials, escape control characters, write strict JSON.
 
-A control character is one of ``CONTROL_CHARACTER``: a C0 control, DEL or a C1 control, or one
-of the 11 characters that reorder or break a line of text (U+202A to U+202E, U+2066 to U+2069,
-U+2028 and U+2029). Every URL Pivot prints goes through ``redact_url_credentials``, and a remote
-URL it refuses through ``redact_remote_url``; every value read from a file
-(``.pvt``, lock, config, remote listing) that text output prints goes through
+A control character is one of ``CONTROL_CHARACTER``. Every URL Pivot prints goes through
+``redact_url_credentials``, and a remote URL it refuses through ``redact_remote_url``; every value
+read from a file (``.pvt``, lock, config, remote listing) that text output prints goes through
 ``escape_control``, or ``escape_markup`` where Rich or Textual renders it; every log line and
 error message the CLI prints goes through ``safe_message``; every ``--json`` document, JSONL
 line and agent RPC message is encoded by ``to_json``.

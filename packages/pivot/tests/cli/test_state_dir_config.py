@@ -702,7 +702,7 @@ def test_import_names_a_source_state_dir_that_is_not_text_by_its_kind(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A source core.state_dir that is not text is ignored with a warning that names its kind,
-    with no `str()`, `repr()` or `format()` of it; a text value is a path, read as today."""
+    with no `str()`, `repr()` or `format()` of it; a text value is a path."""
     calls = list[str]()
 
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
