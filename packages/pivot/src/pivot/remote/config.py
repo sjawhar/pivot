@@ -89,6 +89,13 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     return scheme, bucket, prefix
 
 
+def validate_remote_value(value: object) -> tuple[RemoteScheme, str, str]:
+    """Validate and parse a remote value, refusing non-text values by their kind."""
+    if not isinstance(value, str):
+        raise _unparsable_remote_url(display.remote_value_kind(value))
+    return validate_remote_url(value)
+
+
 def _load_remotes() -> tuple[Mapping[str, str], str | None]:
     """The remotes and the default remote of the merged configuration (defaults < global <
     project), as `pivot config list` shows it: the cached config's own remotes, and None for no

@@ -1003,6 +1003,10 @@ pivot fetch [TARGETS...] [OPTIONS]
 
 Import a stage output from another Pivot repository.
 
+Import reads only the source config's default remote and `core.state_dir`, refuses a default
+remote URL that is not text by its kind, and ignores a `core.state_dir` that is not text with a
+warning that names its kind.
+
 ```bash
 pivot import REPO_URL ARTIFACT --out PATH [OPTIONS]
 ```

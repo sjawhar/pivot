@@ -135,12 +135,16 @@ async def read_remote_config(
         raise exceptions.RemoteError("Remote config is not a mapping")
 
     config_data = cast("dict[str, object]", data)
+    return _default_remote_url(repo_url, config_data), config_data
+
+
+def _default_remote_url(repo_url: str, config_data: dict[str, object]) -> str:
+    """Read and validate only the source's chosen remote, without coercing values."""
     remotes_raw = config_data.get("remotes")
     if not isinstance(remotes_raw, dict) or not remotes_raw:
         raise exceptions.RemoteError("Remote config has no remotes")
 
     remotes_data = cast("dict[object, object]", remotes_raw)
-    remotes = {str(k): str(v) for k, v in remotes_data.items()}
 
     default_remote = config_data.get("default_remote")
     if default_remote is not None and not isinstance(default_remote, str):
@@ -151,21 +155,21 @@ async def read_remote_config(
             display.remote_value_kind(default_remote),
         )
         default_remote = None
-    if default_remote is None:
-        if len(remotes) == 1:
-            default_remote = next(iter(remotes.keys()))
-        else:
+    if not default_remote:
+        if len(remotes_data) != 1:
             raise exceptions.RemoteError("Remote config has multiple remotes but no default_remote")
+        value = next(iter(remotes_data.values()))
+    else:
+        if default_remote not in remotes_data:
+            raise exceptions.RemoteError(
+                f"Default remote '{display.redact_remote_name(default_remote)}' not found in config"
+            )
+        value = remotes_data[default_remote]
 
-    if default_remote not in remotes:
-        raise exceptions.RemoteError(
-            f"Default remote '{display.redact_remote_name(default_remote)}' not found in config"
-        )
-
-    url = str(remotes[default_remote])
-    _ = remote_config.validate_remote_url(url)
+    _ = remote_config.validate_remote_value(value)
+    url = cast("str", value)
     logger.info("Using source remote: %s", url)
-    return url, config_data
+    return url
 
 
 def _warn_source_state_dir_ignored(repo_url: str, problem: str) -> None:
@@ -209,7 +213,10 @@ def _remote_state_dir(repo_url: str, config_data: dict[str, object]) -> str:
         return ".pivot"
     normalized = _normalized_source_state_dir(state_dir)
     if normalized is None:
-        _warn_source_state_dir_ignored(repo_url, f"{state_dir!r} is not a path inside the repo")
+        shown = (
+            f"{state_dir!r}" if isinstance(state_dir, str) else display.remote_value_kind(state_dir)
+        )
+        _warn_source_state_dir_ignored(repo_url, f"{shown} is not a path inside the repo")
         return ".pivot"
     return normalized
 
