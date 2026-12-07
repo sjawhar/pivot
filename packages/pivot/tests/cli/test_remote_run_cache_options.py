@@ -37,6 +37,7 @@ import yaml
 
 from pivot import cli
 from pivot.cli import helpers as cli_helpers
+from pivot.engine import agent_rpc
 from pivot.remote import run_cache, storage, sync
 from tests import conftest, helpers
 from tests.cli import test_shared_run_cache as shared
@@ -677,18 +678,16 @@ def test_a_resolver_refuses_a_remote_it_cannot_open(
 # --watch, --serve and --tui take neither option, and no config key turns one on there
 # =============================================================================
 
-# The refusal of either option in those modes, and the note when a config key would turn one on
-_IN_A_SESSION = (
-    "--push and --remote-run-cache do not work with --watch, --serve or --tui: Pivot gives those "
-    + 'modes bug fixes only (docs/design/decisions.md, "Consumers and deletion")'
-)
-_KEYS_IN_A_SESSION = (
-    "remote.run_cache and remote.push_on_repro do not apply with --watch, --serve or --tui: this "
-    + "session reads and pushes no run-cache row."
-)
 
-
-@pytest.mark.parametrize("option", ["--push", "--remote-run-cache"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param(("--push",), id="push"),
+        pytest.param(("--remote-run-cache",), id="read"),
+        pytest.param(("--push", "--no-remote-run-cache"), id="push-no-read"),
+        pytest.param(("--no-push", "--remote-run-cache"), id="no-push-read"),
+    ],
+)
 @pytest.mark.parametrize(
     "shown",
     [
@@ -712,26 +711,62 @@ def test_repro_refuses_remote_options_in_watch_serve_and_tui(
     bucket: shared._Bucket,
     mode: tuple[str, ...],
     shown: tuple[str, ...],
-    option: str,
+    options: tuple[str, ...],
 ) -> None:
     """`pivot repro --watch`, `--watch --serve` or `--tui` given --push or --remote-run-cache,
-    alone or with --dry-run or --explain, is refused before anything runs, exit 2, as a usage
-    error with the refusal text: no stage runs and no remote is opened, so nothing reaches it."""
+    alone or with --dry-run or --explain, is refused before anything runs, exit 2.
+    No stage runs and no remote or server is opened."""
     log = tmp_path / "stage-runs.log"
     env = _env(tmp_path, bucket)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _chain_project(runner, root, log, bucket, ())
         opened = mocker.spy(sync, "create_remote_from_name")
-        result = runner.invoke(cli.cli, ["repro", *mode, *shown, option], env=env)
+        claimed = mocker.spy(agent_rpc, "claim_socket")
+        result = runner.invoke(cli.cli, ["repro", *mode, *shown, *options], env=env)
 
     assert result.exit_code == 2, result.output
-    assert result.stderr.splitlines()[-1] == f"Error: {_IN_A_SESSION}"
+    for name in ("--push", "--remote-run-cache", "--watch", "--serve", "--tui"):
+        assert name in result.stderr, result.stderr
+    assert not list(root.rglob("*.sock")), "refusal must not start a server"
     assert shared._ran(log) == []
     assert opened.call_args_list == []
+    claimed.assert_not_called()
     assert shared._bucket_keys(bucket, "") == []
 
 
-@pytest.mark.parametrize("key", ["remote.run_cache", "remote.push_on_repro"])
+@pytest.mark.parametrize(
+    ("settings", "remote_run_cache", "push", "notice"),
+    [
+        pytest.param(("remote.run_cache",), None, None, True, id="read-key"),
+        pytest.param(("remote.push_on_repro",), None, None, True, id="push-key"),
+        pytest.param(
+            ("remote.run_cache", "remote.push_on_repro"), None, None, True, id="both-keys"
+        ),
+        pytest.param(("remote.run_cache",), False, None, False, id="no-read-overrides-key"),
+        pytest.param(("remote.push_on_repro",), None, False, False, id="no-push-overrides-key"),
+        pytest.param(
+            ("remote.run_cache", "remote.push_on_repro"),
+            False,
+            False,
+            False,
+            id="both-negatives-override-keys",
+        ),
+        pytest.param(
+            ("remote.run_cache", "remote.push_on_repro"),
+            False,
+            None,
+            True,
+            id="no-read-leaves-push-note",
+        ),
+        pytest.param(
+            ("remote.run_cache", "remote.push_on_repro"),
+            None,
+            False,
+            True,
+            id="no-push-leaves-read-note",
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     ("dry_run", "explain"),
     [
@@ -754,17 +789,17 @@ def test_config_keys_do_not_apply_in_watch_serve_and_tui(  # noqa: PLR0913 - one
     monkeypatch: pytest.MonkeyPatch,
     mocker: MockerFixture,
     capsys: pytest.CaptureFixture[str],
-    key: str,
+    settings: tuple[str, ...],
+    remote_run_cache: bool | None,
+    push: bool | None,
+    notice: bool,
     watch: bool,
     serve: bool,
     tui: bool,
     dry_run: bool,
     explain: bool,
 ) -> None:
-    """With `remote.run_cache` or `remote.push_on_repro` true and neither option given, the
-    resolution of `pivot repro --watch`, `--watch --serve` or `--tui`, alone or with --dry-run or
-    --explain, gives the session no remote to read rows from or push to, opens none, and says so
-    once on stderr."""
+    """Sessions take no remote; enabled keys give one notice unless explicit negatives override them."""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -772,13 +807,24 @@ def test_config_keys_do_not_apply_in_watch_serve_and_tui(  # noqa: PLR0913 - one
         (root / ".pivot" / "config.yaml").write_text(
             yaml.safe_dump({"remotes": {_REMOTE: _UNREAD_URL}})
         )
-        _ok(runner.invoke(cli.cli, ["config", "set", key, "true"]))
+        for key in settings:
+            _ok(runner.invoke(cli.cli, ["config", "set", key, "true"]))
         opened = mocker.spy(sync, "create_remote_from_name")
         capsys.readouterr()
         resolved = cli_helpers.repro_remote_refs(
-            None, None, watch=watch, serve=serve, tui=tui, dry_run=dry_run, explain=explain
+            remote_run_cache,
+            push,
+            watch=watch,
+            serve=serve,
+            tui=tui,
+            dry_run=dry_run,
+            explain=explain,
         )
         printed = capsys.readouterr()
 
     assert (resolved, opened.call_args_list) == ((None, None), [])
-    assert (printed.out, printed.err) == ("", f"{_KEYS_IN_A_SESSION}\n")
+    assert printed.out == ""
+    notices = printed.err.splitlines()
+    assert len(notices) == int(notice), printed.err
+    for line in notices:
+        assert "remote.run_cache" in line and "remote.push_on_repro" in line, line

@@ -3075,7 +3075,8 @@ _DELETE_COMMAND = {storage.S3Remote: "aws s3 rm", gcs.GCSRemote: "gcloud storage
 
 
 @pytest.mark.parametrize(
-    "unreadable", ["not-json", "not-row", "newer", "malformed-inline", "directory-without-size"]
+    "unreadable",
+    ["empty", "not-json", "not-row", "newer", "malformed-inline", "directory-without-size"],
 )
 def test_a_push_leaves_an_unreadable_row_and_names_it(
     remote: _Remote,
@@ -3084,7 +3085,7 @@ def test_a_push_leaves_an_unreadable_row_and_names_it(
     mocker: MockerFixture,
     unreadable: str,
 ) -> None:
-    """B33: the row at the key is not JSON, not a row, or a newer pivot's row with a field this
+    """B33: the row at the key is empty, not JSON, not a row, or a newer pivot's row with a field this
     pivot does not know; or it parses and its objects cannot be named, as a restore cannot read
     it either: an older pivot's inline directory listing that is malformed, or a directory
     record without its size. Its objects cannot be known, so the push leaves it as it is
@@ -3093,6 +3094,7 @@ def test_a_push_leaves_an_unreadable_row_and_names_it(
     ran = _ran(clone_a, output_queue)
     (output,) = ran.entry["output_hashes"]
     body, why = {
+        "empty": (b"", shared._json_error(b"")),
         "not-json": (b"not json", shared._json_error(b"not json")),
         "not-row": (
             _json({"run_id": "x"}),

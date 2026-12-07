@@ -3756,7 +3756,11 @@ class Engine:
                     run_push.storage, run_push.objects_root, stage_name, row, jobs=run_push.jobs
                 )
             except Exception as e:  # noqa: BLE001 - any failure is this stage's push's alone
-                pushed = run_cache.RowPush("failed", 0, exceptions.describe_error(e))
+                pushed = run_cache.RowPush(
+                    "failed",
+                    0,
+                    run_cache.safe_detail(exceptions.describe_error(e)),
+                )
         self._push_outcomes[stage_name] = pushed
         if pushed.outcome == "failed":
             _logger.error("Run-cache push failed for %s: %s", stage_name, pushed.detail)

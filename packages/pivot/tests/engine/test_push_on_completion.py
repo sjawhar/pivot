@@ -14,13 +14,14 @@ changes what the remote answers them; the stages run in worker processes. B12's 
 from __future__ import annotations
 
 import asyncio
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
 
 from pivot import cli, exceptions
 from pivot.remote import protocol, run_cache, storage
-from tests import conftest
+from tests import conftest, helpers
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
 
@@ -150,6 +151,74 @@ def test_a_failed_repro_push_is_named_and_exits_non_zero(
     assert stderr[-1] == failure
     assert stderr.count(failure) == 2, "logged as it happened, and named after the summary"
     assert restores._row_names(remote) == later_rows
+
+
+_PUSH_EXCEPTION_PROBE = r"""
+import sys
+import unittest.mock
+
+from pivot import cli
+from pivot.remote import protocol
+
+url = sys.argv.pop(1)
+with unittest.mock.patch.object(
+    type(protocol.open_remote(url)),
+    "bulk_exists",
+    autospec=True,
+    side_effect=ValueError("bad path q/\ud800\nat https://example.com/object"),
+):
+    cli.cli()
+"""
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        pytest.param((), id="plain"),
+        pytest.param(("--json",), id="json"),
+        pytest.param(("--jsonl",), id="jsonl"),
+    ],
+)
+def test_an_unexpected_push_failure_with_a_lone_surrogate_stays_printable(
+    remote: _Remote,
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    flags: tuple[str, ...],
+) -> None:
+    """Even a strict UTF-8 terminal receives printable unexpected push failures."""
+    home = tmp_path / "push-home"
+    home.mkdir()
+    log = tmp_path / "stage-runs.log"
+    with conftest.isolated_pivot_dir(runner, tmp_path) as root:
+        restores._chain_project(root, log, remote.url)
+        result = helpers.run_cli(
+            root,
+            home,
+            sys.executable,
+            "-c",
+            _PUSH_EXCEPTION_PROBE,
+            remote.url,
+            "repro",
+            "--push",
+            *flags,
+            extra_env={"PYTHONIOENCODING": "utf-8:strict"},
+        )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert shared._ran(log) == list(_CHAIN), "a failed push must not stop stage execution"
+    failures = [line for line in result.stderr.splitlines() if "Run-cache push failed for " in line]
+    assert len(failures) == 2 * len(_CHAIN), result.stderr
+    for stage in _CHAIN:
+        named = [line for line in failures if f"for {stage}:" in line]
+        assert len(named) == 2, result.stderr
+        assert all("q/\\ud800" in line for line in named), named
+        assert all("example.com/object" in line for line in named), named
+    assert "Traceback" not in output
+    output.encode("utf-8", "strict")
+    if flags:
+        assert set(shared._outcomes(result.stdout)) == set(_CHAIN)
+    assert restores._row_names(remote) == []
 
 
 def test_no_commit_push_sends_only_committed_stages(

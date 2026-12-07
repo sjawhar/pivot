@@ -663,8 +663,8 @@ def _remote_ref(
 # A --watch, --serve or --tui session takes neither remote option: the refusal of either one
 # there, and the note for a config key that would turn one on
 _REMOTE_OPTIONS_IN_A_SESSION = (
-    "--push and --remote-run-cache do not work with --watch, --serve or --tui: Pivot gives those "
-    + 'modes bug fixes only (docs/design/decisions.md, "Consumers and deletion")'
+    "--push and --remote-run-cache do not work with --watch, --serve or --tui: "
+    + "use a one-shot repro command."
 )
 _REMOTE_KEYS_IN_A_SESSION = (
     "remote.run_cache and remote.push_on_repro do not apply with --watch, --serve or --tui: this "

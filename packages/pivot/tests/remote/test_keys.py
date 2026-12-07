@@ -121,6 +121,9 @@ _RUN_KEY = "0123456789abcdef" * 4  # 64 lower-case hex characters
 @pytest.mark.parametrize(
     ("run_key", "accepted"),
     [
+        pytest.param("", False, id="empty"),
+        pytest.param("g" * 64, False, id="non-hex"),
+        pytest.param("0" * 63 + "\n", False, id="trailing-newline"),
         pytest.param(_RUN_KEY[:63], False, id="63"),
         pytest.param(_RUN_KEY, True, id="64"),
         pytest.param(_RUN_KEY + "0", False, id="65"),
@@ -130,15 +133,20 @@ _RUN_KEY = "0123456789abcdef" * 4  # 64 lower-case hex characters
 async def test_run_cache_key_accepts_only_64_lower_hex(
     run_key: str, accepted: bool, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A row's key ends in the whole run key: 64 lower-case hex characters are accepted; 63, 65
-    or upper case are refused with ``ValueError`` by ``keys.run_cache_key``, and each backend's
-    four row calls refuse such a key the same way before they send any request."""
+    """Only full-width lower-case hex keys reach a backend's row requests."""
     if accepted:
         assert keys.run_cache_key("cache/", "train", run_key) == f"cache/ac/train/{run_key}.json"
         return
     with pytest.raises(ValueError):
         keys.run_cache_key("cache/", "train", run_key)
 
+    await _refuse_row_calls("train", run_key, mocker, monkeypatch)
+
+
+async def _refuse_row_calls(
+    stage_name: str, run_key: str, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both backends refuse every row operation before sending an invalid name or key."""
     s3_remote = storage.S3Remote("s3://bucket/cache")
     s3_client = mocker.AsyncMock()
     test_s3_remote._helper_patch_s3_client(mocker, s3_remote, s3_client)
@@ -151,13 +159,13 @@ async def test_run_cache_key_accepts_only_64_lower_hex(
 
     for remote in (s3_remote, gcs_remote):
         with pytest.raises(ValueError):
-            await remote.put_run_cache_entry("train", run_key, b"{}")
+            await remote.put_run_cache_entry(stage_name, run_key, b"{}")
         with pytest.raises(ValueError):
-            await remote.get_run_cache_entry("train", run_key)
+            await remote.get_run_cache_entry(stage_name, run_key)
         with pytest.raises(ValueError):
-            await remote.get_run_cache_body("train", run_key)
+            await remote.get_run_cache_body(stage_name, run_key)
         with pytest.raises(ValueError):
-            await remote.replace_run_cache_entry("train", run_key, b"{}", "1")
+            await remote.replace_run_cache_entry(stage_name, run_key, b"{}", "1")
 
     assert s3_client.mock_calls == []
     assert [request.await_count for request in gcs_requests] == [0, 0, 0, 0]
@@ -166,22 +174,38 @@ async def test_run_cache_key_accepts_only_64_lower_hex(
 @pytest.mark.parametrize(
     ("stage_name", "expected"),
     [
+        pytest.param("", None, id="empty"),
+        pytest.param(".", None, id="dot"),
+        pytest.param("..", None, id="dotdot"),
+        pytest.param("/a", None, id="absolute"),
+        pytest.param("a/", None, id="trailing-slash"),
+        pytest.param("a//b", None, id="empty-segment"),
+        pytest.param("a/./b", None, id="dot-segment"),
+        pytest.param("a/../b", None, id="parent-segment"),
+        pytest.param("a b", None, id="space"),
+        pytest.param("a\\b", None, id="backslash"),
         pytest.param("s" * 199, f"cache/ac/{'s' * 199}/{_RUN_KEY}.json", id="199"),
         pytest.param("s" * 200, f"cache/ac/{'s' * 200}/{_RUN_KEY}.json", id="200"),
         pytest.param("s" * 201, None, id="201"),
         pytest.param("a/b@c", f"cache/ac/a/b@c/{_RUN_KEY}.json", id="slash-and-at"),
     ],
 )
-def test_run_cache_key_layout(stage_name: str, expected: str | None) -> None:
+async def test_run_cache_key_layout(
+    stage_name: str,
+    expected: str | None,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A row lives at ``<prefix>ac/<stage name>/<run key>.json``. The stage name is checked by
     the rule that names lock files (``lock.stage_name_error``): up to ``_MAX_STAGE_NAME_LEN``
-    (200) characters, and ``/`` and ``@`` kept as they are, so the path needs no escaping; a
-    longer name is refused with ``ValueError``."""
+    (200) characters, and ``/`` and ``@`` kept as they are, so the path needs no escaping.
+    Invalid names are refused by every row operation before any request."""
     assert lock._MAX_STAGE_NAME_LEN == 200
 
     if expected is None:
         with pytest.raises(ValueError):
             keys.run_cache_key("cache/", stage_name, _RUN_KEY)
+        await _refuse_row_calls(stage_name, _RUN_KEY, mocker, monkeypatch)
     else:
         assert keys.run_cache_key("cache/", stage_name, _RUN_KEY) == expected
 
@@ -215,16 +239,20 @@ async def _never_answers(_n: int) -> bytes:
 async def test_read_row_body_reads_at_most_one_byte_past_the_size_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A row body of exactly ``MAX_ROW_BYTES`` reads whole; one byte more is refused, naming the
-    ``MAX_ROW_BYTES + 1`` bytes that came; no read asks for more than one byte past the limit,
-    though ``chunk_size`` is larger; and a read that never returns raises the bare
-    ``TimeoutError`` each backend reports, after ``timeout``."""
+    """Bodies below and at the limit read whole; an excess byte is refused without overreading.
+
+    A read that never returns raises the bare TimeoutError each backend reports.
+    """
     limit = 10
     monkeypatch.setattr(keys, "MAX_ROW_BYTES", limit)
     location = "s3://bucket/ac/train/run.json"
+    below_asks = list[tuple[int, int]]()
     fits_asks = list[tuple[int, int]]()
     over_asks = list[tuple[int, int]]()
 
+    below = await keys.read_row_body(
+        _row_reader(b" " * (limit - 1), below_asks), location, chunk_size=4, timeout=5
+    )
     fits = await keys.read_row_body(
         _row_reader(b" " * limit, fits_asks), location, chunk_size=4, timeout=5
     )
@@ -240,12 +268,13 @@ async def test_read_row_body_reads_at_most_one_byte_past_the_size_limit(
         )
     waited = time.monotonic() - started
 
+    assert below == b" " * (limit - 1)
     assert fits == b" " * limit
     assert type(refused.value) is exceptions.RemoteRowTooLargeError
     assert str(refused.value) == (
         f"{location} holds {limit + 1} bytes, more than the {limit} bytes a run-cache row may hold"
     )
-    for received, asked in [*fits_asks, *over_asks]:
+    for received, asked in [*below_asks, *fits_asks, *over_asks]:
         assert 0 < asked <= limit + 1 - received, (received, asked)
     assert type(stalled.value) is TimeoutError
     assert waited < 1, waited

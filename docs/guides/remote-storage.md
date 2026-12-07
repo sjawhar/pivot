@@ -346,8 +346,8 @@ Error: --remote-run-cache needs a usable remote: No remotes configured. Use 'piv
 
 `pivot repro --watch`, `--serve` and `--tui` take neither option, with `--dry-run` or `--explain`
 too: given `--push` or `--remote-run-cache`, `pivot repro` exits 2 before anything runs, and with
-either key true such a run reads and pushes no row and says so once on stderr. Those modes get bug
-fixes, not new features ([Design Decisions](../design/decisions.md#consumers-and-deletion)).
+either key true such a run reads and pushes no row and says so once on stderr. Explicit
+`--no-push` and `--no-remote-run-cache` override their keys and remain accepted in those modes.
 `pivot fetch` and `pivot run` take neither option and ignore both keys. With no option and both
 keys false (the default), no command reads or writes a row.
 

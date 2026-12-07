@@ -1323,8 +1323,12 @@ def _rerun_after_the_move(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
 @pytest.mark.usefixtures("moto_services")
 @pytest.mark.parametrize("target", _PUSH_TARGETS)
+@pytest.mark.parametrize("options", [(), ("--remote-run-cache",)], ids=["objects", "rows"])
 def test_push_sends_the_listing_beside_the_producers_current_lock(
-    tmp_path: pathlib.Path, moto_services: dict[str, str], target: str
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    target: str,
+    options: tuple[str, ...],
 ) -> None:
     """After a run that fell back to `.pivot` while `.state` could not be written
     (`map_removal_project.fallen_back_project`), `p/plan`'s current lock is its `.pivot` one, over
@@ -1338,7 +1342,7 @@ def test_push_sends_the_listing_beside_the_producers_current_lock(
     listing_hash = map_removal_project.drop_cached_listing(root)
     env = _s3_remote(root, home, moto_services["s3"])
 
-    proc = helpers.run_pivot(root, home, "push", target, extra_env=env)
+    proc = helpers.run_pivot(root, home, "push", *options, target, extra_env=env)
     out = proc.stdout + proc.stderr
 
     assert {
@@ -1399,8 +1403,12 @@ def test_pull_and_fetch_read_the_listing_beside_the_producers_current_lock(
 
 @pytest.mark.usefixtures("moto_services")
 @pytest.mark.parametrize("target", _PUSH_TARGETS)
+@pytest.mark.parametrize("options", [(), ("--remote-run-cache",)], ids=["objects", "rows"])
 def test_push_reads_no_older_listing_when_the_current_locks_listing_is_gone(
-    tmp_path: pathlib.Path, moto_services: dict[str, str], target: str
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    target: str,
+    options: tuple[str, ...],
 ) -> None:
     """`p/plan`'s lock in `.state/stages` is current, over keys a (now 10), b and c, and
     `.pivot/stages` keeps the older lock and listing (`_rerun_after_the_move`). With the listing
@@ -1414,7 +1422,7 @@ def test_push_reads_no_older_listing_when_the_current_locks_listing_is_gone(
     (stages / "plan=.listing").unlink()
     env = _s3_remote(root, home, moto_services["s3"])
 
-    proc = helpers.run_pivot(root, home, "push", target, extra_env=env)
+    proc = helpers.run_pivot(root, home, "push", *options, target, extra_env=env)
     out = proc.stdout + proc.stderr
 
     assert {
@@ -1474,8 +1482,9 @@ def test_pull_and_fetch_read_no_older_listing_when_the_current_locks_listing_is_
 
 
 @pytest.mark.usefixtures("moto_services")
+@pytest.mark.parametrize("options", [(), ("--remote-run-cache",)], ids=["objects", "rows"])
 def test_push_takes_a_matching_listing_beside_the_older_lock_when_the_current_one_is_gone(
-    tmp_path: pathlib.Path, moto_services: dict[str, str]
+    tmp_path: pathlib.Path, moto_services: dict[str, str], options: tuple[str, ...]
 ) -> None:
     """The mapped project runs under `.pivot`; then `core.state_dir` is set to `.state`, and a run
     after an edit to `data/raw/plan.yaml` that leaves its entries as they were reruns `p/plan`,
@@ -1498,7 +1507,7 @@ def test_push_takes_a_matching_listing_beside_the_older_lock_when_the_current_on
     map_removal_project.drop_cached(root, {listing_hash})
     env = _s3_remote(root, home, moto_services["s3"])
 
-    proc = helpers.run_pivot(root, home, "push", "p/plan", extra_env=env)
+    proc = helpers.run_pivot(root, home, "push", *options, "p/plan", extra_env=env)
     out = proc.stdout + proc.stderr
 
     assert {

@@ -852,21 +852,55 @@ def test_walk_a_changed_middle_stage_stales_it_and_below(
     assert read[1][1] != shared._run_key(clone_a, "p/second")
 
 
-def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing(
+@pytest.mark.parametrize(
+    ("suffix", "will_run", "plan_reason", "pick_reason", "read_stages", "listing_count"),
+    [
+        pytest.param(
+            b"",
+            False,
+            r"^remote run cache$",
+            r"^remote run cache$",
+            ("p/plan", "p/pick"),
+            1,
+            id="checked-listing",
+        ),
+        pytest.param(
+            b"tampered\n",
+            True,
+            r"Hash mismatch: expected",
+            r"^No previous run$",
+            ("p/plan",),
+            0,
+            id="corrupt-listing",
+        ),
+    ],
+)
+def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing(  # noqa: PLR0913 - listing outcomes
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     mocker: MockerFixture,
     bucket: shared._Bucket,
+    suffix: bytes,
+    will_run: bool,
+    plan_reason: str,
+    pick_reason: str,
+    read_stages: tuple[str, ...],
+    listing_count: int,
 ) -> None:
-    """C12: p/pick reads one file of p/plan's directory output. In clone B the remote's row
-    resolves p/plan; the walk reads that directory's listing from the remote (its one download,
-    into a temporary directory, nothing into the cache), takes the file's hash from it, and so
-    reads p/pick's row at clone A's key: both are remote hits."""
+    """A missing listing is verified outside the cache and removed, whether intact or corrupt.
+
+    Only an intact listing supplies p/pick's dependency hash and permits its row lookup.
+    """
     url = bucket.remote.url
     clone_a = _pushed_clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES)
     (record,) = shared._lock_data(clone_a, "p/plan")["output_hashes"].values()
     assert types.is_dir_hash(record)
     members = listing.read(None, record, clone_a / ".pivot" / "cache" / "files")
+    bucket.client.put_object(
+        Bucket=bucket.name,
+        Key=keys.hash_to_key(shared._PREFIX, record["hash"]),
+        Body=listing.encode(members) + suffix,
+    )
     with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
         pipeline, all_stages = _loaded(root)
         calls = _record(mocker, url)
@@ -881,18 +915,26 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
             known=None,
         )
 
-    assert {
-        name: (exp["will_run"], exp["reason"]) for name, exp in walked.explanations.items()
-    } == {
-        "p/plan": (False, _REMOTE_REASON),
-        "p/pick": (False, _REMOTE_REASON),
-    }
-    assert walked.listings == {record["hash"]: members}
+    assert walked.explanations["p/plan"]["will_run"] is will_run
+    assert walked.explanations["p/pick"]["will_run"] is will_run
+    assert re.search(plan_reason, walked.explanations["p/plan"]["reason"])
+    assert re.search(pick_reason, walked.explanations["p/pick"]["reason"])
+    assert walked.listings == dict.fromkeys([record["hash"]] * listing_count, members)
     assert restores._rows_read(calls) == [
-        (stage, shared._run_key(clone_a, stage)) for stage in ("p/plan", "p/pick")
+        (stage, shared._run_key(clone_a, stage)) for stage in read_stages
     ]
     assert restores._downloaded(calls) == [record["hash"]]
     assert _cache_objects(root) == set()
+    ((downloaded_hash, temporary),) = [
+        item
+        for call in calls
+        if call.method == "download_batch"
+        for item in call.arguments["items"]
+    ]
+    assert downloaded_hash == record["hash"], "no member's file bytes may be downloaded"
+    assert not temporary.is_relative_to(root / ".pivot" / "cache"), temporary
+    assert not temporary.exists(), temporary
+    assert not temporary.parents[1].exists(), "lookup must remove its whole temporary directory"
 
 
 def _inline_directory_row(

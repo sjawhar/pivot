@@ -75,16 +75,18 @@ class RowMiss(NamedTuple):
     detail: str
 
 
-def _one_line(text: str) -> str:
-    """``text`` on one line, safe to print (``display.safe_message``: control characters escaped,
-    URL credentials redacted; a lone surrogate, which a row's JSON can hold, escaped so the text
-    encodes), without a closing full stop: the message it goes in ends the sentence."""
+def safe_detail(text: str) -> str:
+    """``text`` on one line, without the full stop supplied by its surrounding sentence.
+
+    Escape lone surrogates so it encodes; ``display.safe_message`` then escapes controls and
+    redacts URL credentials.
+    """
     encodable = text.encode("utf-8", "backslashreplace").decode("utf-8")
     return display.safe_message(" ".join(encodable.split())).rstrip(".")
 
 
 def _unreadable(why: str) -> RowMiss:
-    return RowMiss("unreadable", _one_line(f"the row cannot be read: {why}"))
+    return RowMiss("unreadable", safe_detail(f"the row cannot be read: {why}"))
 
 
 def _named(hashes: list[str]) -> str:
@@ -153,7 +155,7 @@ def _request_miss(error: exceptions.RemoteError) -> RowMiss:
     began), ``refused`` when the remote refused it (403), ``error`` otherwise."""
     if isinstance(error, exceptions.RemoteRowTooLargeError):
         return _unreadable(exceptions.describe_error(error))
-    detail = _one_line(exceptions.describe_error(error))
+    detail = safe_detail(exceptions.describe_error(error))
     if isinstance(error, exceptions.RemoteUnreachableError):
         return RowMiss("unreachable", detail)
     if isinstance(error, exceptions.RemoteAccessDeniedError):
@@ -252,7 +254,7 @@ async def _download(
     error = first["error"] if "error" in first else "the download failed"
     return RowMiss(
         "unreachable" if "connection_failed" in first else "error",
-        _one_line(f"object {first['hash']} could not be downloaded: {error}"),
+        safe_detail(f"object {first['hash']} could not be downloaded: {error}"),
     )
 
 
@@ -272,7 +274,7 @@ def _row_entry(
     if held != expected:
         return RowMiss(
             "other_outputs",
-            _one_line(
+            safe_detail(
                 f"the row names the outputs {', '.join(held) or 'none'}, and the stage "
                 + f"declares {', '.join(expected) or 'none'}"
             ),
@@ -309,7 +311,7 @@ def _members(record: types.DirHash, files_dir: pathlib.Path) -> listing.DirListi
     except (exceptions.CorruptListingError, exceptions.ListingMissingError) as e:
         return RowMiss(
             "object_corrupt",
-            _one_line(
+            safe_detail(
                 f"the listing {record['hash']} of a directory the row names cannot be "
                 + f"read: {exceptions.describe_error(e)}"
             ),
@@ -571,14 +573,16 @@ def _unreadable_lock(path: pathlib.Path) -> str | None:
     except (FileNotFoundError, NotADirectoryError):
         return None
     except (yaml.YAMLError, UnicodeDecodeError) as e:
-        return _one_line(f"the lock {path} does not parse as YAML: {yaml_config.parse_problem(e)}")
+        return safe_detail(
+            f"the lock {path} does not parse as YAML: {yaml_config.parse_problem(e)}"
+        )
     except OSError as e:
-        return _one_line(f"the lock {path} cannot be read: {exceptions.describe_error(e)}")
+        return safe_detail(f"the lock {path} cannot be read: {exceptions.describe_error(e)}")
     reason = lock.unread_reason(document)
     if reason is None:
         # A lock this pivot reads: it was rewritten after the read found none
-        return _one_line(f"the lock {path} changed while this push read it")
-    return _one_line(f"the lock {path} {reason}")
+        return safe_detail(f"the lock {path} changed while this push read it")
+    return safe_detail(f"the lock {path} {reason}")
 
 
 def stage_row(
@@ -609,7 +613,7 @@ def stage_row(
     try:
         objects = stage_objects(lock_data, outs, stage_lock, cache_dir, unstored=unstored)
     except (exceptions.CorruptListingError, exceptions.ListingMissingError) as e:
-        return RowPush("failed", 0, _one_line(exceptions.describe_error(e)))
+        return RowPush("failed", 0, safe_detail(exceptions.describe_error(e)))
     declared = list(deps)
     unrecorded = sorted(
         types.identity_key(ref.identity)
@@ -618,7 +622,7 @@ def stage_row(
     )
     if unrecorded:
         why = f"its lock records no hash of the dependency {', '.join(unrecorded)}"
-        return StageRow("", None, objects, _one_line(why))
+        return StageRow("", None, objects, safe_detail(why))
     run_key = run_history.stage_run_key(
         lock_data["code_manifest"], lock_data["params"], declared, lock_data["dep_hashes"], outs
     )
@@ -630,7 +634,7 @@ def stage_row(
             entry = None if db is None else db.lookup_run_cache(stage_name, input_hash)
         except ValueError as e:  # JSONDecodeError and UnicodeDecodeError among them
             why = f"the local run-cache row {stage_name}:{input_hash} cannot be read: {e}"
-            return RowPush("failed", 0, _one_line(why))
+            return RowPush("failed", 0, safe_detail(why))
     if entry is None:
         return StageRow(run_key, None, objects, _NO_LOCAL_ROW)
     recorded = {
@@ -659,7 +663,7 @@ async def _lacking(
     absent = await _absent(remote, hashes, jobs)
     if isinstance(absent, exceptions.RemoteError):
         why = exceptions.describe_error(absent)
-        return _one_line(f"the remote could not say which of {whose} it holds: {why}")
+        return safe_detail(f"the remote could not say which of {whose} it holds: {why}")
     return absent
 
 
@@ -692,14 +696,14 @@ async def _upload(
     try:
         results = await remote.upload_batch(uploads, concurrency=jobs)
     except exceptions.RemoteError as e:
-        return _one_line(f"the objects could not be uploaded: {exceptions.describe_error(e)}")
+        return safe_detail(f"the objects could not be uploaded: {exceptions.describe_error(e)}")
     sent.update(result["hash"] for result in results if result["success"])
     failed = [result for result in results if not result["success"]]
     if not failed:
         return None
     first = failed[0]
     error = first["error"] if "error" in first else "the upload failed"
-    return _one_line(f"object {first['hash']} could not be uploaded: {error}")
+    return safe_detail(f"object {first['hash']} could not be uploaded: {error}")
 
 
 async def _send_stage_objects(
@@ -739,11 +743,11 @@ async def _download_repair_listings(
         results = await _download_batch(remote, hashes, cache_dir, jobs)
     except exceptions.RemoteError as e:
         why = exceptions.describe_error(e)
-        return _one_line(f"the row's directory listings could not be downloaded: {why}")
+        return safe_detail(f"the row's directory listings could not be downloaded: {why}")
     for result in results:
         if not result["success"]:
             error = result["error"] if "error" in result else "the download failed"
-            return _one_line(f"listing {result['hash']} could not be downloaded: {error}")
+            return safe_detail(f"listing {result['hash']} could not be downloaded: {error}")
     return None
 
 
@@ -860,7 +864,9 @@ async def push_row(
             return RowPush("created", len(sent), "")
     except exceptions.RemoteError as e:
         why = exceptions.describe_error(e)
-        return RowPush("failed", len(sent), _one_line(f"the row {url} could not be written: {why}"))
+        return RowPush(
+            "failed", len(sent), safe_detail(f"the row {url} could not be written: {why}")
+        )
     attempts = 0
     while True:
         try:
@@ -870,7 +876,7 @@ async def push_row(
         except exceptions.RemoteError as e:
             why = exceptions.describe_error(e)
             return RowPush(
-                "failed", len(sent), _one_line(f"the row {url} could not be read: {why}")
+                "failed", len(sent), safe_detail(f"the row {url} could not be read: {why}")
             )
         if row is not None and row.body == body:
             return RowPush("repaired" if sent else "already", len(sent), "")
@@ -897,7 +903,7 @@ async def push_row(
         except exceptions.RemoteError as e:
             why = exceptions.describe_error(e)
             return RowPush(
-                "failed", len(sent), _one_line(f"the row {url} could not be written: {why}")
+                "failed", len(sent), safe_detail(f"the row {url} could not be written: {why}")
             )
         if written:
             return RowPush("created" if row is None else "replaced", len(sent), "")

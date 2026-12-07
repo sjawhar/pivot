@@ -33,18 +33,22 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
 import aiohttp
 import boto3
+import moto.s3.responses
 import pytest
 import yaml
 from gcloud.aio import storage as gcloud_storage
 
 from pivot import loaders, run_history, skip, types
 from pivot.remote import keys
-from pivot.storage import cache, lock, state
+from pivot.storage import cache, listing, lock, state
 from tests import helpers
+from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable, Iterable, Mapping
+
+    from pytest_mock import MockerFixture
 
 # The project's chain, in the order it runs; each stage reads the output of the one before
 _CHAIN = ("p/first", "p/second", "p/third")
@@ -577,6 +581,174 @@ def test_a_mapped_instance_restored_from_the_remote_records_its_membership(
     )
     helpers.ok(status)
     assert "orphaned" not in status.stdout + status.stderr, status.stdout + status.stderr
+
+
+_MOVED_STAGES = ("p/plan", "p/cut@a", "p/cut@c", "p/pack@a", "p/pack@c")
+_MOVED_PLAN = {"a": 1, "c": 3}
+
+
+def _local_rows_for_moved_map(
+    root: pathlib.Path, home: pathlib.Path, bucket: _Bucket
+) -> dict[str, str]:
+    """Seed .state with real local rows, keeping the locks, listings and cache in .pivot."""
+    map_removal_project.write_plan(root, _MOVED_PLAN)
+    helpers.ok(helpers.run_pivot(root, home, "repro", "p/cut"))
+    run_keys = {stage: _run_key(root, stage) for stage in _MOVED_STAGES}
+    with (
+        state.StateDB(root / ".pivot", readonly=True) as old_db,
+        state.StateDB(root / ".state") as new_db,
+    ):
+        for stage in _MOVED_STAGES[:3]:
+            input_hash = run_history.local_run_cache_key(run_keys[stage])
+            entry = old_db.lookup_run_cache(stage, input_hash)
+            assert entry is not None, stage
+            new_db.apply_deferred_writes(
+                stage,
+                [],
+                types.DeferredWrites(
+                    run_cache_input_hash=input_hash,
+                    run_cache_entry=entry,
+                ),
+            )
+    map_removal_project.write_plan(root, {"a": 1, "b": 2, "c": 3})
+    helpers.ok(helpers.run_pivot(root, home, "repro", "p/plan"))
+    return run_keys
+
+
+def _remote_rows_for_moved_map(
+    root: pathlib.Path, home: pathlib.Path, bucket: _Bucket
+) -> dict[str, str]:
+    """Only a second project's remote holds the desired producer and instance rows."""
+    seed_dir = root.parent / "seed"
+    seed_dir.mkdir()
+    seed, seed_home = map_removal_project.project(
+        seed_dir, map_removal_project.PIPELINE, plan=_MOVED_PLAN
+    )
+    for args in (
+        ("config", "set", "remotes.origin", bucket.remote.url),
+        ("push", "--remote-run-cache", "p/plan", "p/cut"),
+    ):
+        helpers.ok(helpers.run_pivot(seed, seed_home, *args, extra_env=bucket.remote.env))
+    with state.StateDB(root / ".pivot") as db:
+        db.delete_raw_many(
+            [
+                key
+                for stage in ("p/cut@a", "p/cut@c")
+                for key, _ in db.iter_prefix(f"runcache:{stage}:".encode())
+            ]
+        )
+    return {stage: _run_key(seed, stage) for stage in _MOVED_STAGES}
+
+
+@pytest.mark.parametrize(
+    ("arrange", "restore_reason"),
+    [
+        pytest.param(_local_rows_for_moved_map, "unchanged (run cache)", id="local"),
+        pytest.param(_remote_rows_for_moved_map, "unchanged (remote run cache)", id="remote"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("commit_args", "committed_stages"),
+    [
+        pytest.param((), _MOVED_STAGES, id="commit"),
+        pytest.param(("--no-commit",), (), id="no-commit"),
+    ],
+)
+def test_row_restore_after_state_dir_move_expands_and_pushes_current_members(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    arrange: Callable[[pathlib.Path, pathlib.Path, _Bucket], dict[str, str]],
+    restore_reason: str,
+    commit_args: tuple[str, ...],
+    committed_stages: tuple[str, ...],
+) -> None:
+    """Restored producers select current listings before expansion and completion publication."""
+    bucket = _s3_bucket(moto_services["s3"])
+    root, home = map_removal_project.project(tmp_path, map_removal_project.PIPELINE)
+    run_keys = arrange(root, home, bucket)
+    # Force the first mapped level through its row, and the second through execution.
+    with state.StateDB(root / ".pivot") as db:
+        db.delete_raw_many(
+            [
+                key
+                for stage in ("p/pack@a", "p/pack@c")
+                for key, _ in db.iter_prefix(f"runcache:{stage}:".encode())
+            ]
+        )
+    for stage in _MOVED_STAGES[1:]:
+        _stage_lock_path(root, stage).unlink()
+    helpers.ok(helpers.run_pivot(root, home, "config", "set", "remotes.origin", bucket.remote.url))
+    map_removal_project.move_state_dir(root, home)
+    map_removal_project.write_plan(root, _MOVED_PLAN)
+    old_stages = root / ".pivot" / "stages"
+    before_locks = map_removal_project.files_under(old_stages)
+    before_rows = {key: _bucket_read(bucket, key) for key in _bucket_keys(bucket, f"{_PREFIX}ac/")}
+
+    restored = helpers.run_pivot(
+        root,
+        home,
+        "repro",
+        "--jsonl",
+        "--remote-run-cache",
+        "--push",
+        *commit_args,
+        extra_env=bucket.remote.env,
+    )
+
+    helpers.ok(restored)
+    assert _outcomes(restored.stdout) == {
+        **dict.fromkeys(_MOVED_STAGES[:3], ("cached", restore_reason)),
+        **dict.fromkeys(_MOVED_STAGES[3:], ("ran", "No previous run")),
+    }, restored.stdout + restored.stderr
+    expansions = [
+        event
+        for event in helpers.jsonl_events(restored.stdout)
+        if event["type"] == "stages_expanded"
+    ]
+    assert {event["template"]: sorted(event["stages"]) for event in expansions} == {
+        "p/cut": ["p/cut@a", "p/cut@c"],
+        "p/pack": ["p/pack@a", "p/pack@c"],
+    }
+    assert all(not event.get("removed") for event in expansions)
+    assert map_removal_project.files_under(old_stages) == before_locks
+    assert set(map_removal_project.files_under(root / "data" / "p" / "plan")) == {
+        "a.yaml",
+        "c.yaml",
+    }
+    stages_dir = root / ".state" / "stages"
+    written = {stage for stage in _MOVED_STAGES if (stages_dir / f"{stage}.lock").exists()}
+    assert written == set(committed_stages)
+    after_rows = {key: _bucket_read(bucket, key) for key in _bucket_keys(bucket, f"{_PREFIX}ac/")}
+    assert {key: after_rows[key] for key in before_rows} == before_rows
+    assert set(after_rows) == set(before_rows) | {
+        keys.run_cache_key(_PREFIX, stage, run_keys[stage]) for stage in committed_stages
+    }, "only committed work may add remote rows"
+    with state.StateDB(root / ".state", readonly=True) as db:
+        records = {
+            stage: record
+            for stage in _MOVED_STAGES
+            if (record := db.get_no_commit_record(stage)) is not None
+        }
+    assert set(records) == set(_MOVED_STAGES).difference(committed_stages)
+    for stage, record in records.items():
+        if "@" in stage:
+            assert "instance_of" in record and record["instance_of"] == stage.split("@")[0]
+    committed_listings = list(stages_dir.glob("p/plan=.listing"))
+    assert len(committed_listings) == int("p/plan" in committed_stages)
+    for committed_listing in committed_listings:
+        current_listing = committed_listing.read_bytes()
+        assert [entry["relpath"] for entry in listing.decode(current_listing)["files"]] == [
+            "a.yaml",
+            "c.yaml",
+        ]
+        producer = lock.StageLock("p/plan", stages_dir).read()
+        assert producer is not None
+        (directory,) = producer["output_hashes"].values()
+        assert _bucket_read(bucket, keys.hash_to_key(_PREFIX, directory["hash"])) == current_listing
+    for stage in set(committed_stages).difference({"p/plan"}):
+        locked = lock.StageLock(stage, stages_dir).read()
+        assert locked is not None
+        assert "instance_of" in locked and locked["instance_of"] == stage.split("@")[0]
 
 
 # =============================================================================
@@ -1730,6 +1902,78 @@ def test_status_and_repro_agree_on_every_walk_row(
     assert {str(row["name"]): _predicted(row) for row in stages} == expected, predicted.stdout
     observed = {stage: _observed(outcome) for stage, outcome in _outcomes(ran.stdout).items()}
     assert observed == expected, ran.stdout
+
+
+def test_reporting_predicts_a_remote_hit_for_corrupt_file_bytes_then_repro_names_the_miss(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], mocker: MockerFixture
+) -> None:
+    """Reporting checks existence, but repro checks bytes and runs after a named corrupt miss."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _run_and_push(made, bucket.remote)
+    (corrupt,) = _object_corrupt(made, bucket)
+    requests = mocker.spy(moto.s3.responses.S3Response, "_key_response_get")
+    predicted = helpers.run_pivot(
+        made.b, made.home, "status", "--remote-run-cache", "--json", extra_env=bucket.remote.env
+    )
+    helpers.ok(predicted)
+    stages = json.loads(predicted.stdout)["stages"]
+    assert {row["name"]: _predicted(row) for row in stages} == dict.fromkeys(_CHAIN, _REMOTE_ROW)
+
+    explained = helpers.run_pivot(
+        made.b,
+        made.home,
+        "status",
+        "--explain",
+        "--remote-run-cache",
+        "--json",
+        extra_env=bucket.remote.env,
+    )
+    helpers.ok(explained)
+    assert {
+        row["name"]: (row["will_run"], row["source"], row["reason"])
+        for row in json.loads(explained.stdout)["stages"]
+    } == dict.fromkeys(_CHAIN, (False, "remote", "remote run cache"))
+    dry_run = helpers.run_pivot(
+        made.b,
+        made.home,
+        "repro",
+        "--dry-run",
+        "--remote-run-cache",
+        "--json",
+        extra_env=bucket.remote.env,
+    )
+    helpers.ok(dry_run)
+    assert json.loads(dry_run.stdout)["stages"] == {
+        stage: {"would_run": False, "source": "remote", "reason": "remote run cache"}
+        for stage in _CHAIN
+    }
+    assert requests.call_count > 0, "the HTTP recorder must see the run-cache row reads"
+    assert [
+        call.args[2]
+        for call in requests.call_args_list
+        if call.args[2].startswith(f"{_PREFIX}files/")
+    ] == [], "reporting must not download file bytes, even into temporary storage"
+    assert _cache_objects(made.b) == set()
+    assert _outputs(made.b) == {}
+    assert _ran(made.log) == list(_CHAIN)
+
+    restored = _repro(made.b, made, bucket.remote, "--remote-run-cache")
+
+    assert keys.hash_to_key(_PREFIX, corrupt) in [
+        call.args[2] for call in requests.call_args_list
+    ], "repro must download the corrupt object before rejecting it"
+    assert {stage: _observed(result) for stage, result in _outcomes(restored.stdout).items()} == {
+        "p/first": _RUNS,
+        "p/second": _REMOTE_ROW,
+        "p/third": _REMOTE_ROW,
+    }
+    (warning,) = _lines_starting(restored.stderr, "Stage 'p/first': remote run cache miss at ")
+    assert _row_on_remote(bucket, made, "p/first") in warning
+    assert f"Hash mismatch: expected {corrupt}" in warning
+    assert warning.endswith(". The stage runs.")
+    assert _ran(made.log) == [*_CHAIN, "p/first"]
+    assert _outputs(made.b) == _outputs(made.a), "corrupt remote bytes must never be restored"
 
 
 def test_status_and_repro_agree_when_an_older_listing_of_a_remote_producer_is_on_disk(
