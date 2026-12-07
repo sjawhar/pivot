@@ -1128,9 +1128,12 @@ the reason. A file nested too deep to read, such as block mappings 400 levels de
 the same words, `<n>` the line where the read stopped; 100 levels read. A command that cannot walk
 a value to show or write it also fails with these words. Lists that aliases nest 1,000 levels
 deep can cause this failure; 800 levels read. Here, `<n>` is the line where the value whose walk
-failed starts (an alias's value starts at its anchor). `config get` walks the requested value.
-A scoped `config list` walks each row's value, or with `--json` each top-level entry. A merged
-read also refuses a value too deep to show in the config model's refusal message.
+failed starts (an alias's value starts at its anchor).
+Scoped commands first normalize the file's mappings and lists. This preparation can refuse
+another entry before `config get` selects its requested value. A plain scoped listing then
+flattens each top-level entry into rows and formats each row's value. A JSON listing converts
+and encodes each top-level entry. After preparation, `config get` formats the requested value.
+A merged read also refuses a value too deep to show in the config model's refusal message.
 The name of an alias that names no anchor, in
 `found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
 `found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
