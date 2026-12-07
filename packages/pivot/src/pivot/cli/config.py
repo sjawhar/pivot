@@ -1,4 +1,5 @@
 import collections.abc
+import pathlib
 from typing import Any, cast
 
 import click
@@ -15,9 +16,9 @@ _STATE_DIR_PATH = ("core", "state_dir")
 
 
 def _format_value(value: Any) -> str:
-    """Format a config value for display: a list as its items' ``_plain_text`` joined by ``, ``,
-    any other value as its ``_plain_text``; then control characters escaped and URL credentials
-    hidden."""
+    """Format a config value for display: None (no value) as ``(not set)``, a list as its items'
+    ``_plain_text`` joined by ``, ``, any other value as its ``_plain_text``; then control
+    characters escaped and URL credentials hidden."""
     if value is None:
         return "(not set)"
     if isinstance(value, list):
@@ -90,17 +91,37 @@ def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
     return entries
 
 
-def _tagged_keys_as_text(data: dict[str, Any]) -> dict[str, Any]:
-    """``data`` with each tagged key (``!custom remotes``, a ``TaggedScalar``, which equals no
-    text) as the text ``_json_entries`` writes for it, so a key is matched by its text; every
-    other key keeps its object, and so its plain rendering."""
-    return cast(
-        "dict[str, Any]",
-        {
-            (written if isinstance(key, ruamel.yaml.comments.TaggedScalar) else key): value
-            for written, key, value in _json_entries(cast("dict[object, Any]", data))
-        },
-    )
+def _scoped_config(path: pathlib.Path) -> dict[str, Any]:
+    """The config file at ``path`` as ``--local`` and ``--global`` read it: every key under a tag
+    (a ``TaggedScalar``) of every mapping, at any depth, as its text, unhidden (a key is hidden
+    where it is shown). A tagged key whose text its mapping already holds keeps its object, so
+    no entry is lost; it shows as that text, and ``config_files.key_text`` matches it by it."""
+    return cast("dict[str, Any]", _keys_as_text(config.load_config_file(path)))
+
+
+def _keys_as_text(value: Any) -> Any:
+    """``value`` with the keys of each mapping in it, inside lists included, as
+    ``_scoped_config`` reads them."""
+    if isinstance(value, list):
+        items = cast("list[Any]", value)
+        return [_keys_as_text(item) for item in items]
+    if not isinstance(value, dict):
+        return value
+    mapping = cast("dict[object, Any]", value)
+    held = {key for key in mapping if isinstance(key, str)}
+    read = dict[object, Any]()
+    for key, item in mapping.items():
+        as_text = isinstance(key, ruamel.yaml.comments.TaggedScalar) and str(key) not in held
+        if as_text:
+            held.add(str(key))
+        read[str(key) if as_text else key] = _keys_as_text(item)
+    return read
+
+
+def _starts_at_state_dir(path: tuple[Any, ...]) -> bool:
+    """Whether the key path ``path`` starts with ``core.state_dir``, each key matched by its
+    text (``config_files.key_text``)."""
+    return tuple(config_files.key_text(key) for key in path[:2]) == _STATE_DIR_PATH
 
 
 def _json_value(value: Any) -> Any:
@@ -166,7 +187,8 @@ def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
 
 
 def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tuple[Any, ...], Any]:
-    """Flatten a nested config dict to the key path of each value, as the file nests them.
+    """Flatten a nested config dict to the key path of each value, as the file nests them; a
+    mapping under a key whose text (``config_files.key_text``) is ``remotes`` stays one value.
 
     A segment keeps the value YAML read: a mapping key can be an integer, a boolean, null, a date
     or a complex key, and the path stays a tuple so a row still says which entry it comes from.
@@ -175,7 +197,7 @@ def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tu
     result = dict[tuple[Any, ...], Any]()
     for key, value in data.items():
         full_path = (*path, key)
-        if isinstance(value, dict) and key != "remotes":
+        if isinstance(value, dict) and config_files.key_text(key) != "remotes":
             nested = cast("dict[str, Any]", value)
             result.update(_flatten_config(nested, full_path))
         else:
@@ -212,9 +234,9 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     """Display all configuration values."""
     data: dict[str, Any]
     if use_global:
-        data = _tagged_keys_as_text(config.load_config_file(config_files.get_global_config_path()))
+        data = _scoped_config(config_files.get_global_config_path())
     elif use_local:
-        data = _tagged_keys_as_text(config.load_config_file(config.get_local_config_path()))
+        data = _scoped_config(config.get_local_config_path())
     else:
         merged = config.get_merged_config()
         data = merged.model_dump()
@@ -228,7 +250,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         shown = {
             written: (
                 _redact_remotes(value, raw_listing=use_global or use_local)
-                if key == "remotes"
+                if config_files.key_text(key) == "remotes"
                 else _json_value(value)
             )
             for written, key, value in entries
@@ -252,7 +274,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     # whatever that value's type, is ignored: a mapping there flattens to several rows.
     global_state_dir_ignored = (
         use_global
-        and any(path[:2] == _STATE_DIR_PATH for path in flat)
+        and any(_starts_at_state_dir(path) for path in flat)
         and state_dir_mod.report_ignored_global_state_dir()
     )
     # Rows sort by the key text they show, so their order tells nothing of a hidden part, and
@@ -285,7 +307,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                     value = configured_value
             else:
                 source = scope_source
-                if global_state_dir_ignored and path[:2] == _STATE_DIR_PATH:
+                if global_state_dir_ignored and _starts_at_state_dir(path):
                     source = config.ConfigSource.GLOBAL_IGNORED
             if key == "remotes":
                 value = _redact_remote_value(value)
@@ -300,20 +322,22 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
 
 
 def _get_nested_value(data: dict[str, Any], key: str) -> Any:
-    """Get nested value from dict using dotted key."""
-    keys = key.split(".")
-    current: dict[str, Any] = data
-    for i, k in enumerate(keys):
-        if k not in current:
+    """The value at the dotted key ``key`` in ``data``: each part matches its mapping's text key
+    of that text, else the first tagged key whose text (``config_files.key_text``) it is; None
+    when no key matches."""
+    current: Any = data
+    for part in key.split("."):
+        if not isinstance(current, dict):
             return None
-        value: Any = current[k]
-        if i < len(keys) - 1:
-            if not isinstance(value, dict):
-                return None
-            current = cast("dict[str, Any]", value)
-        else:
-            return value
-    return None
+        mapping = cast("dict[object, Any]", current)
+        if part in mapping:
+            current = mapping[part]
+            continue
+        current = next(
+            (value for name, value in mapping.items() if config_files.key_text(name) == part),
+            None,
+        )
+    return current
 
 
 @config_cmd.command("get")
@@ -331,7 +355,7 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
         raise click.ClickException(f"Unknown config key: '{_redact_key(key)}'")
 
     if use_global:
-        data = config.load_config_file(config_files.get_global_config_path())
+        data = _scoped_config(config_files.get_global_config_path())
         value = _get_nested_value(data, key)
         source = config.ConfigScope.GLOBAL
         # Outside a project nothing ignores the value. An unreadable local config only drops
@@ -340,7 +364,7 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
         if global_state_dir and state_dir_mod.report_ignored_global_state_dir():
             source = config.ConfigSource.GLOBAL_IGNORED
     elif use_local:
-        data = config.load_config_file(config.get_local_config_path())
+        data = _scoped_config(config.get_local_config_path())
         value = _get_nested_value(data, key)
         source = config.ConfigScope.LOCAL
     else:

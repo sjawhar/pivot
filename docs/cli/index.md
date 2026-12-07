@@ -1192,9 +1192,18 @@ text all stay: `foo: !!set {'s3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': nu
 writes that text.
 A key tagged `!!str` is read as its text wherever it stands: `!!str remotes` is the key
 `remotes`, and a mapping or set that holds both `a` and `!!str a` holds a key twice (above). A
-key under a tag YAML does not define, such as `!custom remotes`, shows as its text; at the top
-level of a `--local` or `--global` listing it is matched by that text, so `!custom remotes`
-lists and masks remotes as `remotes` does.
+key under a tag YAML does not define, such as `!custom remotes`, is read two ways. The scoped
+forms (`config list` and `config get` with `--local` or `--global`, plain and `--json`) read
+every such key, at any depth, as its text before they match it, so `!custom remotes` lists and
+masks remotes as `remotes` does, a global `core: {!custom state_dir: /x}` lists as
+`core.state_dir = /x (global, ignored)` inside a project, and `config get --local default_remote`
+finds `!custom default_remote`.
+Where its mapping already holds that text, the key stays an entry of its own, matched by the
+same text: `a: 1` beside `!custom a: 2` lists as `a = 1 (local)` and `a = 2 (local)`, and
+`--json` writes the keys `"a"` and `"a:1"` (below). The merged forms (`config list` and
+`config get` without a scope) read the configuration the model reads, where such a key is not
+the key its text names: a project `!custom resources: {gpu: 2}` sets no resource, and with a
+project `!custom default_remote: origin` alone, `config get default_remote` shows the default.
 In `--json` a text key the rule leaves unchanged is written as it is.
 A mapping key that is a number, a boolean or null is written as JSON writes it as a key (`5`,
 `true`, `null`), and any other key that is not text, such as a date, as ordinary output shows
