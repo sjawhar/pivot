@@ -25,7 +25,7 @@ class RemoteScheme(enum.StrEnum):
 REMOTE_URL_FORMATS = "s3://bucket/prefix or gs://bucket/prefix"
 
 _REMOTE_URL_PATTERN = re.compile(
-    rf"^({'|'.join(re.escape(scheme) for scheme in RemoteScheme)})://([^/]+)(/.*)?$"
+    rf"({'|'.join(re.escape(scheme) for scheme in RemoteScheme)})://([^/]+)(/.*)?"
 )
 
 # Cloud Storage's bucket naming rules, checked for gs:// only: gcloud-aio-storage puts the bucket
@@ -46,21 +46,29 @@ _S3_ACCESS_POINT_ARN = re.compile(
 )
 
 
+def _unparsable_remote_url(shown: str) -> exceptions.InvalidRemoteURLError:
+    """The refusal of a remote URL Pivot cannot parse, the URL shown as ``shown``."""
+    return exceptions.InvalidRemoteURLError(
+        f"Invalid remote URL: {shown}. Expected format: {REMOTE_URL_FORMATS}"
+    )
+
+
 def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     """Validate and parse an s3:// or gs:// remote URL. Returns (scheme, bucket, prefix).
 
-    Refuse a raw bucket part holding ``@``, or ``:`` unless it is an S3 access point ARN for
-    ``s3://``. A gs:// bucket must also follow Cloud Storage's naming rules. An s3:// URL is
-    otherwise accepted on the grammar alone, leaving the bucket to botocore. Every refusal shows
-    the URL as ``display.redact_remote_url`` gives it, with no text past its scheme, including
-    for library callers.
+    Refuse first a URL holding a character of ``display.CONTROL_CHARACTER`` anywhere, then a URL
+    the grammar does not match whole, each as a URL Pivot cannot parse. Then refuse a raw bucket
+    part holding ``@``, or ``:`` unless it is an S3 access point ARN for ``s3://``. A gs://
+    bucket must also follow Cloud Storage's naming rules. An s3:// URL is otherwise accepted on
+    the grammar alone, leaving the bucket to botocore. Every refusal shows the URL as
+    ``display.redact_remote_url`` gives it, with no text past its scheme, including for library
+    callers.
     """
-    match = _REMOTE_URL_PATTERN.match(url)
+    if display.CONTROL_CHARACTER.search(url):
+        raise _unparsable_remote_url(display.redact_remote_url(url))
+    match = _REMOTE_URL_PATTERN.fullmatch(url)
     if not match:
-        raise exceptions.InvalidRemoteURLError(
-            f"Invalid remote URL: {display.redact_remote_url(url)}. "
-            + f"Expected format: {REMOTE_URL_FORMATS}"
-        )
+        raise _unparsable_remote_url(display.redact_remote_url(url))
     scheme = RemoteScheme(match.group(1))
     bucket = match.group(2)
     is_s3_access_point = (

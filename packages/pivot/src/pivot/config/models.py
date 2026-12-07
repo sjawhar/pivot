@@ -11,8 +11,22 @@ if TYPE_CHECKING:
 
 _REMOTES_PREFIX = "remotes."
 
-# Valid remote name pattern (alphanumeric, hyphens, underscores) - public for completion module
-VALID_REMOTE_NAME = re.compile(r"^[a-zA-Z0-9_-]+$")
+# A remote name is one or more ASCII letters, ASCII digits, "-" and "_", and nothing else. The
+# pattern is matched against the whole name (`fullmatch`), so no other character, a final
+# newline included, passes it.
+_VALID_REMOTE_NAME = re.compile(r"[a-zA-Z0-9_-]+")
+
+
+def remote_name_error(name: str) -> str | None:
+    """The refusal of a remote name that ``_VALID_REMOTE_NAME`` does not match whole, the name
+    shown as ``display.redact_remote_name`` gives it; None for a valid name."""
+    if _VALID_REMOTE_NAME.fullmatch(name) is None:
+        return (
+            f"Invalid remote name '{display.redact_remote_name(name)}': "
+            + "must be alphanumeric, hyphens, or underscores"
+        )
+    return None
+
 
 ConfigValue = bool | str | int | list[str] | dict[str, str] | dict[str, int] | None
 
@@ -142,12 +156,9 @@ class PivotConfig(pydantic.BaseModel):
     def validate_remotes(cls, v: dict[str, str]) -> dict[str, str]:
         """Validate remote names and URLs."""
         for name, url in v.items():
-            if not VALID_REMOTE_NAME.match(name):
-                shown_name = display.redact_remote_name(name)
-                raise ValueError(
-                    f"Invalid remote name '{shown_name}': "
-                    + "must be alphanumeric, hyphens, or underscores"
-                )
+            name_error = remote_name_error(name)
+            if name_error is not None:
+                raise ValueError(name_error)
             try:
                 _validate_remote_url(url)
             except ValueError as e:
@@ -201,8 +212,7 @@ def is_valid_key(key: str) -> bool:
     if key in _KNOWN_KEYS:
         return True
     if key.startswith(_REMOTES_PREFIX):
-        remote_name = key[len(_REMOTES_PREFIX) :]
-        return bool(VALID_REMOTE_NAME.match(remote_name))
+        return remote_name_error(key[len(_REMOTES_PREFIX) :]) is None
     return False
 
 
@@ -280,13 +290,9 @@ def _validate_int_field(
 def validate_config_value(key: str, value: Any) -> ConfigValue:
     """Validate and coerce a config value based on key."""
     if key.startswith(_REMOTES_PREFIX):
-        remote_name = key[len(_REMOTES_PREFIX) :]
-        if not VALID_REMOTE_NAME.match(remote_name):
-            shown_name = display.redact_remote_name(remote_name)
-            raise exceptions.ConfigValidationError(
-                f"Invalid remote name '{shown_name}': "
-                + "must be alphanumeric, hyphens, or underscores"
-            )
+        name_error = remote_name_error(key[len(_REMOTES_PREFIX) :])
+        if name_error is not None:
+            raise exceptions.ConfigValidationError(name_error)
         if not isinstance(value, str):
             raise exceptions.ConfigValidationError(f"'{key}' must be a string")
         try:

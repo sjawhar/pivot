@@ -11,13 +11,13 @@ import urllib.parse
 
 import aiohttp
 
-from pivot import exceptions
+from pivot import display, exceptions
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = aiohttp.ClientTimeout(total=30)
-_GITHUB_HTTPS_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/.]+?)(?:\.git)?/?$")
-_GITHUB_SSH_RE = re.compile(r"^git@github\.com:([^/]+)/([^/.]+?)(?:\.git)?$")
+_GITHUB_HTTPS_RE = re.compile(r"https?://github\.com/([^/]+)/([^/.]+?)(?:\.git)?/?")
+_GITHUB_SSH_RE = re.compile(r"git@github\.com:([^/]+)/([^/.]+?)(?:\.git)?")
 _API_BASE = "https://api.github.com"
 
 
@@ -40,9 +40,18 @@ def get_token() -> str | None:
     return token or None
 
 
+def _github_url_match(url: str) -> re.Match[str] | None:
+    """The match of ``_GITHUB_HTTPS_RE`` or ``_GITHUB_SSH_RE`` against the whole of *url*; None
+    when neither matches, or when *url* holds a character of ``display.CONTROL_CHARACTER``."""
+    if display.CONTROL_CHARACTER.search(url):
+        return None
+    return _GITHUB_HTTPS_RE.fullmatch(url) or _GITHUB_SSH_RE.fullmatch(url)
+
+
 def is_github_url(url: str) -> bool:
-    """Check if *url* points to a GitHub repository."""
-    return bool(_GITHUB_HTTPS_RE.match(url) or _GITHUB_SSH_RE.match(url))
+    """Check if *url* points to a GitHub repository: the whole of it is a GitHub HTTPS or SSH
+    URL, and it holds no control character (``display.CONTROL_CHARACTER``)."""
+    return _github_url_match(url) is not None
 
 
 def parse_github_url(url: str) -> tuple[str, str]:
@@ -50,7 +59,7 @@ def parse_github_url(url: str) -> tuple[str, str]:
 
     Raises :class:`ValueError` if *url* is not a recognised GitHub URL.
     """
-    m = _GITHUB_HTTPS_RE.match(url) or _GITHUB_SSH_RE.match(url)
+    m = _github_url_match(url)
     if not m:
         raise ValueError(f"Not a GitHub URL: {url}")
     return m.group(1), m.group(2)
