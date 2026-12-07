@@ -1,6 +1,24 @@
 """Shared config fixtures and related variants used by config command tests."""
 
 
+def config_readers(scope: str, key: str = "core.state_dir") -> dict[str, tuple[str, ...]]:
+    """Each command that reads the config file of ``scope``, by name: the scoped listing and
+    `config get` of ``key`` with that scope, plain and `--json`, then the readers of the merged
+    configuration."""
+    flag = f"--{scope}"
+    return {
+        "scoped-config-list": ("config", "list", flag),
+        "scoped-config-list-json": ("config", "list", flag, "--json"),
+        "scoped-config-get": ("config", "get", flag, key),
+        "scoped-config-get-json": ("config", "get", flag, "--json", key),
+        "merged-config-get": ("config", "get", key),
+        "merged-config-get-json": ("config", "get", "--json", key),
+        "merged-config-list": ("config", "list"),
+        "merged-config-list-json": ("config", "list", "--json"),
+        "status": ("status",),
+    }
+
+
 def lists_chained(levels: int) -> str:
     """``levels`` lists under `x`, each holding the one before it by an alias: `a0` holds `1` on
     line 2, and `a<n>` starts on line `n + 2`, so the last list nests ``levels`` deep."""
@@ -61,3 +79,17 @@ MAPPING_KEY_OF_A_LONG_TEXT_TWICE = (
 ).encode()
 # A part of the text, which no message of these files shows
 LONG_TEXT_PART = _LONG_TEXT[:100]
+
+# A list of 40 lists, each holding the one before it twice through aliases: about 750 bytes that
+# hold no mapping or list that holds itself, and 2^40 paths through the aliases
+_DOUBLING_CHAIN = (
+    "[&a0 [x, x], "
+    + ", ".join(f"&a{level} [*a{level - 1}, *a{level - 1}]" for level in range(1, 40))
+    + "]"
+)
+DOUBLING_CHAIN_UNDER_FOO = f"cache: {{dir: /tmp/c}}\nfoo: {_DOUBLING_CHAIN}\n".encode()
+DOUBLING_CHAIN_UNDER_REMOTES = (
+    f"cache: {{dir: /tmp/c}}\nremotes: {{origin: {_DOUBLING_CHAIN}}}\n".encode()
+)
+DOUBLING_CHAIN_AT_CACHE_DIR = f"cache: {{dir: {_DOUBLING_CHAIN}}}\n".encode()
+DOUBLING_CHAIN_AT_A_RESOURCE = f"resources: {{a: {_DOUBLING_CHAIN}}}\n".encode()

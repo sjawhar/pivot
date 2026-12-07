@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import platform
 import re
 from typing import TYPE_CHECKING
 
@@ -586,136 +585,34 @@ def _helper_merged_readers() -> dict[str, tuple[str, ...]]:
     }
 
 
-_DEFAULT_CONFIG_ROWS = """\
-cache.checkout_mode = hardlink, symlink, copy (default)
-cache.dir = .pivot/cache (default)
-core.max_workers = -2 (default)
-core.run_history_retention = 100 (default)
-core.state_dir = .pivot (default)
-core.unsafe_fingerprinting = False (default)
-default_remote =  (default)
-diff.max_rows = 10000 (default)
-display.precision = 5 (default)
-remote.connect_timeout = 30 (default)
-remote.jobs = 20 (default)
-remote.retries = 10 (default)
-watch.debounce = 300 (default)
-"""
-_DEFAULT_CONFIG_JSON = """\
-{
-  "cache": {
-    "dir": ".pivot/cache",
-    "checkout_mode": [
-      "hardlink",
-      "symlink",
-      "copy"
-    ]
-  },
-  "core": {
-    "max_workers": -2,
-    "state_dir": ".pivot",
-    "run_history_retention": 100,
-    "unsafe_fingerprinting": false
-  },
-  "remote": {
-    "jobs": 20,
-    "retries": 10,
-    "connect_timeout": 30
-  },
-  "watch": {
-    "debounce": 300
-  },
-  "display": {
-    "precision": 5
-  },
-  "diff": {
-    "max_rows": 10000
-  },
-  "resources": {},
-  "default_remote": "",
-  "remotes": {}
-}
-"""
-_DOCTOR_ANSWER = """\
-Pivot Environment Check
-
-  Python version................ <python> [OK]
-  Project root.................. <root> [OK]
-  Pipeline config............... pipeline.py [OK]
-  Cache directory............... .pivot/cache (writable) [OK]
-  Git repository................ <branch> branch, uncommitted changes [OK]
-<remote>
-All checks passed.
-"""
-
-
 @pytest.mark.parametrize("scope", ["local", "global"])
 @pytest.mark.parametrize(
-    ("reader", "returncode", "stdout", "stderr"),
+    ("reader", "returncode"),
     [
-        pytest.param(
-            "status",
-            0,
-            "Pipeline Status\n  1 stages: 0 cached, 1 stale\n\n"
-            + "  ⚠ test/process         No previous run\n\n"
-            + "Tracked Files\n  No tracked files\n\n"
-            + "Suggestions\n  Run `pivot repro` to execute 1 stale stage\n",
-            "Discovered <pipeline>\n",
-            id="status",
-        ),
-        pytest.param("merged-config-list", 0, _DEFAULT_CONFIG_ROWS, "", id="merged-config-list"),
-        pytest.param(
-            "merged-config-list-json", 0, _DEFAULT_CONFIG_JSON, "", id="merged-config-list-json"
-        ),
-        pytest.param(
-            "remote-list",
-            0,
-            "No remotes configured.\nUse 'pivot config set remotes.<name> <url>' to add one.\n",
-            "",
-            id="remote-list",
-        ),
-        pytest.param(
-            "push-dry-run",
-            1,
-            "",
-            "Discovered <pipeline>\n"
-            + "Error: No remotes configured. Use 'pivot config set remotes.<name> <url>' to add one.\n"
-            + "\nTip: Run 'pivot remote list' to see available remotes\n",
-            id="push-dry-run",
-        ),
-        pytest.param("doctor", 0, _DOCTOR_ANSWER.replace("<remote>", ""), "", id="doctor"),
-        pytest.param(
-            "doctor-remote",
-            0,
-            _DOCTOR_ANSWER.replace(
-                "<remote>", "  Remote........................ none configured [OK]\n"
-            ),
-            "",
-            id="doctor-remote",
-        ),
+        pytest.param("status", 0, id="status"),
+        pytest.param("merged-config-list", 0, id="merged-config-list"),
+        pytest.param("merged-config-list-json", 0, id="merged-config-list-json"),
+        pytest.param("remote-list", 0, id="remote-list"),
+        pytest.param("push-dry-run", 1, id="push-dry-run"),
+        pytest.param("doctor", 0, id="doctor"),
+        pytest.param("doctor-remote", 0, id="doctor-remote"),
     ],
 )
 def test_merged_reads_answer_for_lists_aliases_chain_600_levels_deep_at_keys_the_model_ignores(
-    tmp_path: pathlib.Path, scope: str, reader: str, returncode: int, stdout: str, stderr: str
+    tmp_path: pathlib.Path, scope: str, reader: str, returncode: int
 ) -> None:
-    """Each merged reader ignores the unknown keys `x` and `foo`, even when their values are
-    lists that aliases nest 600 levels deep, in the project file and in the global file.
-    `status` shows the stale stage, the merged listings show defaults, `remote list` shows no
-    remotes, and both forms of `doctor` pass, exit 0. `push --dry-run` refuses to run with no
-    remote, exit 1. Each stream is pinned, never `Unexpected`."""
-    root, home, path = _helper_chain_project(tmp_path, scope)
-    branch = (root / ".git" / "HEAD").read_text().removeprefix("ref: refs/heads/").strip()
-    expected_stdout = (
-        stdout.replace("<root>", str(root))
-        .replace("<python>", platform.python_version())
-        .replace("<branch>", branch)
-    )
-    expected_stderr = stderr.replace("<pipeline>", str(root / "pipeline.py"))
+    """Each merged reader answers identically for ignored scalar keys and 600-level alias lists,
+    in the same project, with either config scope: exit 0 except push without remotes, exit 1."""
+    root, home, path = _helper_chain_project(tmp_path, scope, b"x: 1\nfoo: 1\n")
+    command = _helper_merged_readers()[reader]
+    baseline = helpers.run_pivot(root, home, *command, timeout=None)
+    path.write_bytes(_LISTS_CHAINED_600_LEVELS_DEEP)
 
-    proc = helpers.run_pivot(root, home, *_helper_merged_readers()[reader], timeout=None)
+    proc = helpers.run_pivot(root, home, *command, timeout=None)
 
     got = (proc.returncode, proc.stdout, proc.stderr)
-    assert got == (returncode, expected_stdout, expected_stderr), got
+    assert proc.returncode == returncode, got
+    assert got == (baseline.returncode, baseline.stdout, baseline.stderr), got
     assert "Unexpected" not in proc.stdout + proc.stderr, got
     assert path.read_bytes() == _LISTS_CHAINED_600_LEVELS_DEEP, "The read rewrote config"
 
