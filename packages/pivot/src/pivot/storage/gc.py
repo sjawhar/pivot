@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import enum
 import errno
 import fcntl
 import json
@@ -185,7 +186,8 @@ class GcResult(TypedDict):
 
 # What the user can do about each kind of refusal over a project gc cannot read. Each refusal
 # names its own remedy: deleting a register entry is right only for a project that is gone, and
-# the steps that bring a listing back depend on the kind of record that names its directory.
+# the steps that bring a listing back depend on the kind of record that names its directory and
+# on why its listing cannot be used (``_listing_remedy``).
 REMEDY_REGISTER = (
     "That project may hold outputs this run would remove. Restore access to it, or, for a "
     + "project that is gone\nfor good, delete the register entry named above."
@@ -200,29 +202,36 @@ REMEDY_RECORD = (
     + "record\n(finish the merge that left it, or restore it from git), then collect again; or "
     + "collect with the\npivot that wrote it."
 )
+# The two openings of a listing remedy: when no copy of the listing that fits can be read, and
+# when the cache's copy holds other bytes. The steps for the kind of record follow either.
 _LISTING_BACK = (
     "That directory's files are unknown until its listing is back. For a listing that cannot\nbe "
-    + "read, give access back to the path named above (the file, or a directory above it).\nFor a "
-    + "missing or corrupt listing, remove the cache's copy if it is corrupt.\n"
+    + "read, give access back to the path named above (the file, or a directory above it).\n"
 )
-REMEDY_LOCK_LISTING = (
-    _LISTING_BACK
-    + "If the remote holds the listings of the output directories in the current stage locks,\n"
+_OTHER_BYTES_BACK = (
+    "That directory's files are unknown until its listing is back. The cache's copy named\n"
+    + "above holds bytes that hash to another value than the directory hash: remove that copy.\n"
+)
+_LOCK_STEPS = (
+    "If the remote holds the listings of the output directories in the current stage locks,\n"
     + "`pivot pull --all` fetches them. Restore a committed listing with\n"
-    + "`git checkout <revision> -- <file>` from a revision that holds it. After\n`core.state_dir` "
-    + "moved, a stage can keep an older lock in `.pivot/stages` beside its\ncurrent lock in the "
-    + "configured directory. When `pivot status` reads such a stage\n(without `pivot --quiet`), it "
-    + "names those older locks, or the directory `.pivot/stages`\nwhen every lock there is older, "
-    + "and gives the command that removes them. If no copy is\nleft, `pivot repro --force <stage>` "
-    + "writes a new current lock, with its listings, for a\nstage the pipeline still has. If no "
-    + "copy is left and no pipeline declares the lock's\nstage, the last way out is to remove the "
-    + "lock named above. A collection can then remove\neach object that only that lock named. Then "
-    + "collect again. A run-cache row of the same\nstage can still name that directory: the "
-    + "collection then refuses over the row and gives\nthe steps for it."
+    + "`git checkout <revision> -- <file>` from a revision that holds it. After\n"
+    + "`core.state_dir` moved, a stage can keep an older lock in `.pivot/stages` beside its\n"
+    + "current lock in the configured directory. When `pivot status` reads such a stage\n"
+    + "(without `pivot --quiet`), it names those older locks, or the directory `.pivot/stages`\n"
+    + "when every lock there is older, and gives the command that removes them. A lock in\n"
+    + "`.pivot/stages` can also be the current one: the stage's only lock, or one a run made\n"
+    + "while `core.state_dir` could not be used. `pivot status` then names no older lock for\n"
+    + "it, and only the last way out below removes it. If no copy is left,\n"
+    + "`pivot repro --force <stage>` writes a new current lock, with its listings, for a stage\n"
+    + "the pipeline still has. If no copy is left and no pipeline declares the lock's stage,\n"
+    + "the last way out is to remove the lock named above. A collection can then remove each\n"
+    + "object that only that lock named. Then collect again. A run-cache row of the same stage\n"
+    + "can still name that directory: the collection then refuses over the row and gives the\n"
+    + "steps for it."
 )
-REMEDY_ROW_LISTING = (
-    _LISTING_BACK
-    + "Restore that listing from a backup, or rebuild the directory: with the code, inputs and\n"
+_ROW_STEPS = (
+    "Restore that listing from a backup, or rebuild the directory: with the code, inputs and\n"
     + "parameters that produced it, `pivot repro --force <stage>` writes its listing again when\n"
     + "the run reproduces the directory. When a pipeline run ends with more than\n"
     + "`core.run_history_retention` runs recorded, it drops each run-cache row older than every\n"
@@ -231,9 +240,8 @@ REMEDY_ROW_LISTING = (
     + "removes one run-cache row yet. After a restore, a rebuild or a run that drops the row,\n"
     + "collect again."
 )
-REMEDY_PVT_LISTING = (
-    _LISTING_BACK
-    + "If the remote holds the listing, `pivot pull <path>` fetches the listing of the tracked\n"
+_PVT_STEPS = (
+    "If the remote holds the listing, `pivot pull <path>` fetches the listing of the tracked\n"
     + "directory at `<path>`, and `pivot pull --all` fetches the listing of every tracked\n"
     + "directory. Restore a committed listing with `git checkout <revision> -- <file>` from a\n"
     + "revision that holds it. If no copy is left, rename whatever is at its committed listing\n"
@@ -243,6 +251,9 @@ REMEDY_PVT_LISTING = (
     + "named above and the `.pvt.listing` beside it. A collection can then\nremove each object "
     + "that only they named. Then collect again."
 )
+REMEDY_LOCK_LISTING = _LISTING_BACK + _LOCK_STEPS
+REMEDY_ROW_LISTING = _LISTING_BACK + _ROW_STEPS
+REMEDY_PVT_LISTING = _LISTING_BACK + _PVT_STEPS
 REMEDY_TREE_LINK = (
     "That directory's files are unknown until its listing can be read. Remove the workspace "
     + "link\nnamed above (a killed run's backup, .pivot_backup_<token>.*, can leave one), or "
@@ -250,6 +261,106 @@ REMEDY_TREE_LINK = (
     + "directory above it), or\nrestore the listing from git and remove a corrupt copy of it "
     + "from the cache, which is read\nfirst. Then collect again."
 )
+# For a listing whose bytes hash to the directory but that does not fit its record (or this
+# pivot): the listing can be the directory's, so the one step that removes it is a `.pvt`'s last
+# way out, which removes the `.pvt` with it.
+REMEDY_LOCK_MISMATCH = (
+    "The listing named above holds the bytes of the directory the lock records, but not the\n"
+    + "lock's file count or size, or this pivot cannot decode it. If a newer pivot wrote the\n"
+    + "listing, collect with that pivot. Otherwise the lock is wrong: keep the listing, and\n"
+    + "restore the lock with `git checkout <revision> -- <file>` from a revision that holds it,\n"
+    + "or, for a stage the pipeline still has, `pivot repro --force <stage>` writes a new\n"
+    + "current lock. After `core.state_dir` moved, `pivot status` (without `pivot --quiet`)\n"
+    + "names an older lock in `.pivot/stages`, or the directory `.pivot/stages` when every lock\n"
+    + "there is older, and gives the command that removes them. If no pipeline declares the\n"
+    + "lock's stage, the last way out is to remove the lock named above: a run-cache row of the\n"
+    + "same stage can then still name the directory, and the collection refuses over it with\n"
+    + "its own steps. Then collect again."
+)
+REMEDY_ROW_MISMATCH = (
+    "The listing named above holds the bytes of the directory the run-cache row records, but\n"
+    + "not the row's file count or size, or this pivot cannot decode it. If a newer pivot wrote\n"
+    + "the listing, collect with that pivot. Otherwise the row is wrong: keep the listing. A\n"
+    + "run of the row's stage with the code, inputs and parameters that made it replaces the\n"
+    + "row, in the state directory the run uses (`pivot repro --force <stage>`). When a\n"
+    + "pipeline run ends with more than `core.run_history_retention` runs recorded, it drops\n"
+    + "each run-cache row older than every run it keeps. It drops rows only in the state\n"
+    + "directory the run uses, and it keeps every row whose run ID starts with `__`, such as an\n"
+    + "older pivot's `__committed__`. No command removes one run-cache row yet. After a run\n"
+    + "that replaces or drops the row, collect again."
+)
+REMEDY_PVT_MISMATCH = (
+    "The listing named above holds the bytes of the directory the `.pvt` records, but not the\n"
+    + "`.pvt`'s file count or size, or this pivot cannot decode it. If a newer pivot wrote the\n"
+    + "listing, collect with that pivot. Otherwise the `.pvt` is wrong: restore it with\n"
+    + "`git checkout <revision> -- <file>` from a revision that holds it, or, with the\n"
+    + "directory present, `pivot track --force <path>` writes the `.pvt` and its listing again.\n"
+    + "If the directory is gone and no good copy of the `.pvt` is left, the last way out is to\n"
+    + "remove the `.pvt` named above and the `.pvt.listing` beside it. A collection can then\n"
+    + "remove each object that only they named. Then collect again."
+)
+REMEDY_TREE_LINK_MISMATCH = (
+    "The listing of the tree named above hashes to the tree's key, but this pivot cannot\n"
+    + "decode it. If a newer pivot wrote it, collect with that pivot. Otherwise remove the\n"
+    + "workspace link named above (a killed run's backup, .pivot_backup_<token>.*, can leave\n"
+    + "one). Then collect again."
+)
+# For two copies of a `.pvt`'s listing that both hash to the directory and differ
+REMEDY_PVT_COLLISION = (
+    "Two copies of that directory's listing, the committed `.pvt.listing` and the cache's\n"
+    + "copy named above, hash to the directory hash but hold other bytes (an XXH64 collision,\n"
+    + "or a forged file), so pivot cannot tell which one is that directory's listing. Keep both\n"
+    + "until you know which one lists the directory's files, then move the other one aside: the\n"
+    + "committed file to an unused name in the same directory, or the cache's copy out of the\n"
+    + "cache. Then collect again."
+)
+
+
+class _ListingCause(enum.Enum):
+    """Why a collection cannot use the listing of a directory a record names. With the kind of
+    record, it chooses the remedy (``_listing_remedy``)."""
+
+    UNAVAILABLE = "unavailable"
+    """No copy of the listing that fits can be read: the cache's object, its prefix directory
+    or a committed copy cannot be read, or no copy is in the cache or committed."""
+    OTHER_BYTES = "other_bytes"
+    """The cache's copy holds bytes that hash to another value than the directory hash, so it
+    is not that directory's listing."""
+    COLLISION = "collision"
+    """A committed ``.pvt.listing`` and the cache's copy both hash to the directory hash and
+    hold other bytes: pivot cannot tell which one is the directory's listing."""
+    MISMATCH = "mismatch"
+    """The listing's bytes hash to the directory hash, but they do not decode, or they list
+    another file count or size than the record holds."""
+
+
+# The kind of record whose read finds a directory's listing it cannot use: a stage lock, a
+# run-cache row, a `.pvt`, or a workspace link to a whole-directory tree
+_RecordKind = Literal["lock", "row", "pvt", "link"]
+
+# Only a `.pvt`'s read compares a committed copy with the cache's, so only it meets a collision
+_REMEDY_BY_KIND_AND_CAUSE: dict[tuple[_RecordKind, _ListingCause], str] = {
+    ("lock", _ListingCause.UNAVAILABLE): REMEDY_LOCK_LISTING,
+    ("lock", _ListingCause.OTHER_BYTES): _OTHER_BYTES_BACK + _LOCK_STEPS,
+    ("lock", _ListingCause.MISMATCH): REMEDY_LOCK_MISMATCH,
+    ("row", _ListingCause.UNAVAILABLE): REMEDY_ROW_LISTING,
+    ("row", _ListingCause.OTHER_BYTES): _OTHER_BYTES_BACK + _ROW_STEPS,
+    ("row", _ListingCause.MISMATCH): REMEDY_ROW_MISMATCH,
+    ("pvt", _ListingCause.UNAVAILABLE): REMEDY_PVT_LISTING,
+    ("pvt", _ListingCause.OTHER_BYTES): _OTHER_BYTES_BACK + _PVT_STEPS,
+    ("pvt", _ListingCause.COLLISION): REMEDY_PVT_COLLISION,
+    ("pvt", _ListingCause.MISMATCH): REMEDY_PVT_MISMATCH,
+    ("link", _ListingCause.UNAVAILABLE): REMEDY_TREE_LINK,
+    ("link", _ListingCause.OTHER_BYTES): REMEDY_TREE_LINK,
+    ("link", _ListingCause.MISMATCH): REMEDY_TREE_LINK_MISMATCH,
+}
+
+
+def _listing_remedy(kind: _RecordKind, cause: _ListingCause) -> str:
+    """The remedy of a refusal over a directory's listing, for the kind of record that names
+    the directory and the cause: each remedy holds only steps that are true wherever it is
+    given."""
+    return _REMEDY_BY_KIND_AND_CAUSE[(kind, cause)]
 
 
 class ProjectUnreadableError(exceptions.CacheError):
@@ -726,7 +837,8 @@ def refusal_unreadable(
     cache_dir: pathlib.Path, recorded: int, unreadable: list[tuple[str, str]], remedy: str
 ) -> str:
     """What a collection says when a project the cache records cannot be read, ending with
-    ``remedy`` (one of the ``REMEDY_*`` texts, for the kind of refusal)."""
+    ``remedy`` (one of the ``REMEDY_*`` texts, or the one ``_listing_remedy`` gives, for the
+    kind of refusal)."""
     lines = [
         f"Refusing to collect {cache_dir}: it records {recorded} projects and "
         + f"{len(unreadable)} cannot be read:"
@@ -859,6 +971,20 @@ def _dedupe_scopes(scopes: list[ProjectScope]) -> list[ProjectScope]:
 # -----------------------------------------------------------------------------
 
 
+class _ListingRefusalError(Exception):
+    """The listing of a directory a record names cannot be used, so the directory's members are
+    unknown and the collection refuses (``_listing_refusal``). ``reason`` names the record and
+    says why; ``cause`` chooses the remedy with the kind of record (``_listing_remedy``)."""
+
+    reason: str
+    cause: _ListingCause
+
+    def __init__(self, reason: str, cause: _ListingCause) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.cause = cause
+
+
 class _Listings:
     """Reads the members of each directory a record names, and of each tree a workspace link
     names (``members_by_key``).
@@ -879,24 +1005,32 @@ class _Listings:
     _object_root: pathlib.Path
     _files: list[pathlib.Path]
     _committed: dict[str, pathlib.Path] | None
+    _unreadable: list[pathlib.Path]
 
     def __init__(self, object_root: pathlib.Path) -> None:
         self._object_root = object_root
         self._files = list[pathlib.Path]()
         self._committed = None
+        self._unreadable = list[pathlib.Path]()
 
     def add(self, path: pathlib.Path) -> None:
         """Index a committed listing file for a record the cache has no object for."""
         self._files.append(path)
 
     def _by_digest(self) -> dict[str, pathlib.Path]:
+        """Each committed listing file by the hash of its bytes, every file read once, at the
+        first call. A file that cannot be read is kept in ``_unreadable``, so a refusal that
+        finds no listing names it: giving access back to it can bring the listing back."""
         if self._committed is None:
             committed = dict[str, pathlib.Path]()
-            for path in self._files:
+            # A stages directory's listing is added by the walk of its state directory and by
+            # the walk of the project
+            for path in dict.fromkeys(self._files):
                 try:
                     committed.setdefault(listing.digest(path.read_bytes()), path)
                 except OSError as e:
                     logger.debug("Cannot read the committed listing %s: %s", path, e)
+                    self._unreadable.append(path)
             self._committed = committed
         return self._committed
 
@@ -907,7 +1041,8 @@ class _Listings:
         Raises:
             exceptions.ListingMissingError: neither holds it; a committed file that cannot be
                 read is passed over. Its message starts with ``recorder``, the phrase that
-                names who records the directory.
+                names who records the directory, and ends naming each committed listing file
+                of the project that cannot be read, when there is one.
             exceptions.CorruptListingError: the cache object cannot be looked up or read, or
                 the committed file found cannot be read. Its message starts with ``recorder``
                 and names the path the error names.
@@ -924,29 +1059,46 @@ class _Listings:
             raise exceptions.CorruptListingError(
                 f"{recorder}, whose listing cannot be read: {exceptions.describe_error(e)}"
             ) from e
-        raise exceptions.ListingMissingError(
+        message = (
             f"{recorder}, and no readable listing of it is in the cache "
             + f"({cache.get_cache_path(self._object_root, key)}) or committed in this project; "
             + "its files are unknown"
         )
+        if self._unreadable:
+            message += "; these committed listing files of this project cannot be read: " + (
+                ", ".join(str(path) for path in self._unreadable)
+            )
+        raise exceptions.ListingMissingError(message)
 
     def members(self, record: DirHash, source: pathlib.Path) -> listing.DirListing:
         """The files of the directory ``record`` names, as ``source`` records it.
 
         Raises:
-            exceptions.ListingMissingError: no listing of it is in the cache or in a committed
-                file that can be read (``_find``).
-            exceptions.CorruptListingError: the listing cannot be looked up or read (``_find``),
-                or the listing found does not hold what ``record`` says. Each message starts
-                with ``source`` and the directory it records.
+            _ListingRefusalError: each reason starts with ``source`` and the directory it
+                records. ``UNAVAILABLE``: no listing of it is in the cache or in a committed
+                file that can be read, or it cannot be looked up or read (``_find``).
+                ``OTHER_BYTES``: the bytes found, which only the cache's copy can hold (a
+                committed file is found by its hash), do not hash to the directory.
+                ``MISMATCH``: they do, but they do not decode, or do not hold the file count
+                and size ``record`` holds.
         """
         recorder = f"{source} records the directory {record['hash']}"
-        data, where = self._find(record["hash"], recorder)
+        try:
+            data, where = self._find(record["hash"], recorder)
+        except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
+            raise _ListingRefusalError(str(e), _ListingCause.UNAVAILABLE) from e
         try:
             checked = listing.check_hash(data, record["hash"], where, recorded_by="")
-            return listing.parse(checked, record, where, recorded_by="the record holds")
         except exceptions.CorruptListingError as e:
-            raise exceptions.CorruptListingError(f"{recorder}: {e}") from e
+            raise _ListingRefusalError(f"{recorder}: {e}", _ListingCause.OTHER_BYTES) from e
+        try:
+            return listing.parse(checked, record, where, recorded_by="the record holds")
+        except exceptions.ListingRecordMismatchError as e:
+            raise _ListingRefusalError(
+                f"{recorder}: the listing's bytes hash to that directory, but this pivot cannot "
+                + f"use it: {e}",
+                _ListingCause.MISMATCH,
+            ) from e
 
     def members_by_key(self, key: str, link: pathlib.Path) -> listing.DirListing:
         """The files of the directory whose tree the workspace link ``link`` names, by the
@@ -958,21 +1110,32 @@ class _Listings:
         (``listing.decode_from``).
 
         Raises:
-            exceptions.ListingMissingError: no listing of it is in the cache or in a committed
-                file that can be read (``_find``).
-            exceptions.CorruptListingError: the listing cannot be looked up or read (``_find``),
-                does not hash to ``key``, or does not decode.
+            _ListingRefusalError: ``UNAVAILABLE``: no listing of it is in the cache or in a
+                committed file that can be read, or it cannot be looked up or read (``_find``).
+                ``OTHER_BYTES``: the bytes found do not hash to ``key``. ``MISMATCH``: they do,
+                but they do not decode.
         """
-        data, where = self._find(key, f"the workspace link {link} names the directory tree {key}")
-        checked = listing.check_hash(
-            data,
-            key,
-            where,
-            recorded_by=f"of the tree the workspace link {link} names",
-        )
-        return listing.decode_from(
-            checked, f"{where}, the listing of the tree the workspace link {link} names"
-        )
+        try:
+            data, where = self._find(
+                key, f"the workspace link {link} names the directory tree {key}"
+            )
+        except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
+            raise _ListingRefusalError(str(e), _ListingCause.UNAVAILABLE) from e
+        try:
+            checked = listing.check_hash(
+                data,
+                key,
+                where,
+                recorded_by=f"of the tree the workspace link {link} names",
+            )
+        except exceptions.CorruptListingError as e:
+            raise _ListingRefusalError(str(e), _ListingCause.OTHER_BYTES) from e
+        try:
+            return listing.decode_from(
+                checked, f"{where}, the listing of the tree the workspace link {link} names"
+            )
+        except exceptions.CorruptListingError as e:
+            raise _ListingRefusalError(str(e), _ListingCause.MISMATCH) from e
 
 
 class _UninterpretableRecordError(Exception):
@@ -1038,10 +1201,13 @@ def _pvt_keys(
     directory's ``.pvt`` names its files only through its listing, so no reading of the text
     alone can say which objects such a ``.pvt`` keeps.
 
+    A directory's listing that cannot be used refuses the collection (``_ListingRefusalError``,
+    naming the ``.pvt``, with the cause ``_pvt_listing_refusal`` reads from the error).
+
     A ``.pvt`` a stage wrote into its own directory output (``stage_member``) is that
     stage's data, not a record: nothing restores from it. One that parses keeps its keys, but a
-    listing it lacks does not refuse; one that does not parse names nothing. Every other ``.pvt``
-    is a tracked file's record.
+    listing it cannot use does not refuse, whatever the cause; one that does not parse names
+    nothing. Every other ``.pvt`` is a tracked file's record.
     """
     try:
         with open(path) as f:
@@ -1083,21 +1249,46 @@ def _pvt_keys(
             keys.add(cast("str", legacy))
         keys.update(entry["hash"] for entry in inline["files"])
         return keys
-    if is_dir_hash(record):
-        try:
-            members = listing.read(listing.tracked_listing_path(path), record, object_root)
-        except OSError as e:
-            raise exceptions.CorruptListingError(
-                f"{path} records the directory {record['hash']}, whose listing cannot be read: "
-                + exceptions.describe_error(e)
-            ) from e
-        except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
-            if stage_member(path, data):
-                return keys
-            e.args = (f"{path} records the directory {record['hash']}: {e}",)
-            raise
-        keys.update(entry["hash"] for entry in members["files"])
+    if not is_dir_hash(record):
+        return keys
+    try:
+        members = listing.read(listing.tracked_listing_path(path), record, object_root)
+    except (OSError, exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
+        if stage_member(path, data):
+            return keys
+        raise _pvt_listing_refusal(path, record["hash"], e) from e
+    keys.update(entry["hash"] for entry in members["files"])
     return keys
+
+
+def _pvt_listing_refusal(
+    path: pathlib.Path,
+    directory: str,
+    error: OSError | exceptions.ListingMissingError | exceptions.CorruptListingError,
+) -> _ListingRefusalError:
+    """The refusal for the ``.pvt`` at ``path``, which records ``directory``, whose listing read
+    (``listing.read``) raised ``error``: its cause, and a reason that names the ``.pvt``. Each
+    subclass of ``CorruptListingError`` is matched before the class itself."""
+    recorder = f"{path} records the directory {directory}"
+    match error:
+        case OSError():
+            return _ListingRefusalError(
+                f"{recorder}, whose listing cannot be read: {exceptions.describe_error(error)}",
+                _ListingCause.UNAVAILABLE,
+            )
+        case exceptions.ListingRecordMismatchError():
+            return _ListingRefusalError(
+                f"{recorder}: the listing's bytes hash to that directory, but this pivot cannot "
+                + f"use it: {error}",
+                _ListingCause.MISMATCH,
+            )
+        case exceptions.ListingCollisionError():
+            return _ListingRefusalError(f"{recorder}: {error}", _ListingCause.COLLISION)
+        case exceptions.ListingMissingError() | exceptions.ListingUnavailableError():
+            return _ListingRefusalError(f"{recorder}: {error}", _ListingCause.UNAVAILABLE)
+        case exceptions.CorruptListingError():
+            # The cache's copy does not hash to the directory (``listing._read_cached``)
+            return _ListingRefusalError(f"{recorder}: {error}", _ListingCause.OTHER_BYTES)
 
 
 class _StateRecords(NamedTuple):
@@ -1555,14 +1746,15 @@ def _tree_of_store(real: pathlib.Path, resolved_objects: pathlib.Path) -> bool:
 
 
 @contextlib.contextmanager
-def _listing_refusal(scope: ProjectScope, remedy: str) -> Generator[None]:
-    """Refuse with ``remedy`` when the wrapped read of records of one kind finds a directory
-    listing missing, corrupt or unreadable: the steps that bring a listing back differ for each
-    kind of record that names a directory, so each record's read carries its own kind's remedy."""
+def _listing_refusal(scope: ProjectScope, kind: _RecordKind) -> Generator[None]:
+    """Refuse when the wrapped read of records of ``kind`` cannot use a directory's listing,
+    with the remedy for that kind of record and the cause (``_listing_remedy``): the steps that
+    bring a listing back differ for each kind of record that names a directory and each
+    cause."""
     try:
         yield
-    except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
-        raise ProjectUnreadableError(scope, str(e), remedy) from e
+    except _ListingRefusalError as e:
+        raise ProjectUnreadableError(scope, e.reason, _listing_remedy(kind, e.cause)) from e
 
 
 def collect_roots(
@@ -1586,12 +1778,12 @@ def collect_roots(
         ProjectUnreadableError: a project in scope cannot be read, so what it names is
             unknown and nothing may be removed: a record it cannot open, a stage lock, ``.pvt``
             or run-cache row it cannot fully interpret (each named), a directory record whose
-            listing is missing, corrupt or cannot be looked up or read, or a tree a workspace
-            link names whose listing is missing, unreadable, does not hash to the tree's key
-            or does not decode. A directory record's listing lookup or read refusal names
-            the record and any path the error names. Each listing refusal gives the remedy
-            for its kind of record: a stage lock, a run-cache row, a ``.pvt`` or a workspace
-            link.
+            listing is missing, cannot be looked up or read, or does not fit the record, or a
+            tree a workspace link names whose listing is missing, unreadable, does not hash to
+            the tree's key or does not decode. A directory record's listing refusal names the
+            record and any path the error names. Each listing refusal gives the remedy for its
+            kind of record (a stage lock, a run-cache row, a ``.pvt`` or a workspace link) and
+            its cause (``_listing_remedy``).
     """
     cache_dir = snapshot.cache_dir
     object_root = snapshot.object_root
@@ -1622,10 +1814,10 @@ def collect_roots(
             for state_dir in _scope_state_dirs(scope):
                 for lock_path in records[state_dir].locks if state_dir in records else ():
                     roots["counts"]["locks"] += 1
-                    with _listing_refusal(scope, REMEDY_LOCK_LISTING):
+                    with _listing_refusal(scope, "lock"):
                         roots["named"] |= _lock_keys(lock_path, listings)
                 scope_valid = valid_run_ids if state_dir == prune_state_dir else None
-                with _listing_refusal(scope, REMEDY_ROW_LISTING):
+                with _listing_refusal(scope, "row"):
                     rows_keys, rows = _run_cache_keys(state_dir, listings, scope_valid)
                 roots["counts"]["rows"] += rows
                 roots["run_cache"] |= rows_keys
@@ -1636,13 +1828,13 @@ def collect_roots(
             )
             for pvt_path in walked.pvt_paths:
                 roots["counts"]["pvt_files"] += 1
-                with _listing_refusal(scope, REMEDY_PVT_LISTING):
+                with _listing_refusal(scope, "pvt"):
                     roots["named"] |= _pvt_keys(pvt_path, object_root, stage_member)
             roots["counts"]["links"] += len(walked.keys.union(walked.tree_keys))
             roots["linked"] |= walked.keys
             for tree_key, link in walked.tree_keys.items():
                 roots["linked"].add(tree_key)
-                with _listing_refusal(scope, REMEDY_TREE_LINK):
+                with _listing_refusal(scope, "link"):
                     members = listings.members_by_key(tree_key, link)
                 roots["linked"].update(entry["hash"] for entry in members["files"])
             roots["outward_dirs"].extend(str(path) for path in walked.outward)
@@ -1665,7 +1857,7 @@ def reread_run_cache(roots: Roots, scopes: Iterable[ProjectScope], snapshot: Sto
     Raises:
         ProjectUnreadableError: a scope's database, a row this pivot cannot fully interpret,
             or the listing of a directory one of its rows records, cannot be read. A listing
-            refusal gives the remedy for its kind of record, a run-cache row.
+            refusal gives the remedy for its kind of record, a run-cache row, and its cause.
     """
     cache_dir = snapshot.cache_dir
     object_root = snapshot.object_root
@@ -1684,7 +1876,7 @@ def reread_run_cache(roots: Roots, scopes: Iterable[ProjectScope], snapshot: Sto
                 if stages_dir.is_dir():
                     for listing_path in _state_records(stages_dir).listings:
                         listings.add(listing_path)
-                with _listing_refusal(scope, REMEDY_ROW_LISTING):
+                with _listing_refusal(scope, "row"):
                     scope_keys, scope_rows = _run_cache_keys(state_dir, listings)
                 keys |= scope_keys
                 rows += scope_rows

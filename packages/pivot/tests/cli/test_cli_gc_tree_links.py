@@ -650,20 +650,25 @@ def _helper_forged_bytes_of_its_key(hashed: listing.HashedDirectory) -> bytes:
 
 
 @pytest.mark.parametrize(
-    "corrupt",
+    ("corrupt", "remedy"),
     [
-        pytest.param(_helper_another_listing, id="wrong_hash"),
-        pytest.param(_helper_forged_bytes_of_its_key, id="undecodable"),
+        pytest.param(_helper_another_listing, gc.REMEDY_TREE_LINK, id="wrong_hash"),
+        pytest.param(
+            _helper_forged_bytes_of_its_key, gc.REMEDY_TREE_LINK_MISMATCH, id="undecodable"
+        ),
     ],
 )
 def test_pg17_a_linked_tree_whose_listing_is_corrupt_refuses_the_collection(
     workspace: gc_project.Workspace,
     runner: click.testing.CliRunner,
     corrupt: Callable[[listing.HashedDirectory], bytes],
+    remedy: str,
 ) -> None:
     """A tree that only a workspace symlink names, whose listing object holds bytes that do not
     hash to its key, or that hash to it and decode as no listing: the run refuses, naming the
-    link and saying to remove it or restore the listing, and removes nothing."""
+    link, and removes nothing. For bytes of another key it says to remove the link or restore
+    the listing; for bytes of the tree's key, which can be a newer pivot's listing, it says to
+    collect with that pivot or remove the link, and never to remove the listing."""
     tree = gc_project.publish_tree(workspace, "linked-output")
     gc_project.publish(workspace, "unnamed")
     out = gc_project.link_tree(workspace, tree)
@@ -677,7 +682,7 @@ def test_pg17_a_linked_tree_whose_listing_is_corrupt_refuses_the_collection(
     assert result.exit_code != 0, result.output
     flat = " ".join(result.output.split())
     assert str(out) in flat, result.output
-    assert " ".join(gc.REMEDY_TREE_LINK.split()) in flat, result.output
+    assert flat.endswith(f"{' '.join(remedy.split())} Nothing was removed."), result.output
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
 
 

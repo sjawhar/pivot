@@ -102,10 +102,15 @@ or, when the cache has lost it (a fresh clone), the listing file committed besid
 `.pvt`. A recorded directory whose listing is in neither place refuses the collection, naming
 the record: its files are unknown, so none of them may be removed. The refusal gives the steps
 for its kind of record (a stage lock, a run-cache row or a `.pvt`): how to bring the listing
-back and, for a lock or a `.pvt` with no copy left, the last way out. A tree a workspace link
-names is read by its key the same way, and one whose listing is in neither place refuses the
-collection, naming the link. A `.pvt` that a stage wrote into its own directory output is the
-stage's data, not a record; its objects are kept, but a listing it lacks does not refuse. A
+back and, for a lock or a `.pvt` with no copy left, the last way out. A listing whose bytes hash
+to the directory but that does not fit the record (another file count or size, or bytes this
+pivot cannot decode) refuses too, and its steps replace or remove the record, never the
+listing alone: the listing can be the directory's. Two copies of a `.pvt`'s listing that both
+hash to the directory and hold other bytes refuse until the user moves aside the one that does
+not list the directory's files. A tree a workspace link names is read by its key the same way,
+and one whose listing is in neither place refuses the collection, naming the link. A `.pvt`
+that a stage wrote into its own directory output is the stage's data, not a record; its objects
+are kept, but a listing it lacks or cannot use does not refuse. A
 lock an older pivot wrote lists each directory's files inline, and those, with the directory
 hash it recorded, are kept as they are. An entry a killed run left beside an output
 (`.pivot_backup_<token>.*`) is walked like any other, so the links it still holds keep their

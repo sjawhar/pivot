@@ -428,6 +428,17 @@ class ListingUnavailableError(CorruptListingError):
     showed ``CorruptListingError``."""
 
 
+class ListingCollisionError(CorruptListingError):
+    """A committed listing file and the cache's listing object both hash to the directory hash
+    but hold different bytes: pivot cannot tell which one is the directory's listing."""
+
+
+class ListingRecordMismatchError(CorruptListingError):
+    """The listing's bytes hash to the directory hash its record names, but they do not decode,
+    or they list another file count or size than the record holds: the listing is that
+    directory's, and the record (or this pivot) is what does not fit."""
+
+
 class ListingMissingError(CacheError):
     """Neither the committed listing file nor the cache holds a directory's listing."""
 

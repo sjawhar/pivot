@@ -488,9 +488,9 @@ def _resolve(
     With a cache (``cache_dir``), a refusal where the cache could not give the listing is a
     ``ListingUnavailableError`` (whose docstring says where); without one, the committed file's
     own refusal is raised. The cache object's lookup raises its ``OSError`` as it is
-    (``_read_cached``). Every other refusal, a collision, a cache object whose bytes do not hash
-    to ``record``, or a committed file refused at once, is a ``CorruptListingError`` of its own
-    kind.
+    (``_read_cached``). Every other refusal, a collision (``ListingCollisionError``), a cache
+    object whose bytes do not hash to ``record``, or a committed file refused at once, is a
+    ``CorruptListingError`` of its own kind.
     """
     notice = on_stale is not OnStale.QUIET
     if found is not None:
@@ -504,7 +504,7 @@ def _resolve(
             if cached is None:
                 return checked, source
             if cached.data != checked:
-                raise exceptions.CorruptListingError(
+                raise exceptions.ListingCollisionError(
                     f"{source}: its bytes differ from the canonical cache listing {cached.path}, "
                     + f"though both hash to directory {record['hash']}; refuse an XXH64 collision"
                 )
@@ -614,13 +614,16 @@ def parse(
     recorded_by: str = _LOCK_OR_PVT_RECORDS,
 ) -> DirListing:
     """Decode listing bytes checked against ``record``, naming ``source`` on error. A listing
-    whose file count or size is not the one ``record`` holds is refused; its message gives
-    ``recorded_by`` (the words that name who records the directory) before the recorded count
-    and size."""
-    parsed = decode_from(data, source)
+    that does not decode, or whose file count or size is not the one ``record`` holds, is
+    refused (``ListingRecordMismatchError``); a count or size refusal gives ``recorded_by``
+    (the words that name who records the directory) before the recorded count and size."""
+    try:
+        parsed = decode_from(data, source)
+    except exceptions.CorruptListingError as e:
+        raise exceptions.ListingRecordMismatchError(str(e)) from e
     sizes = sum(entry["size"] for entry in parsed["files"])
     if len(parsed["files"]) != record["nfiles"] or sizes != record["size"]:
-        raise exceptions.CorruptListingError(
+        raise exceptions.ListingRecordMismatchError(
             f"{source}: lists {len(parsed['files'])} files of {sizes} bytes, but {recorded_by} "
             + f"{record['nfiles']} files of {record['size']} bytes"
         )
