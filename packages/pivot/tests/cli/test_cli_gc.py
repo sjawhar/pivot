@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 from pivot import exceptions, project, run_history, types
+from pivot.cli import gc as gc_cli
 from pivot.storage import cache, gc, listing, lock, naming, state, track
 from tests.cli import gc_project
 
@@ -558,23 +559,52 @@ def _helper_row_names_directory(space: gc_project.Workspace, tree: listing.Hashe
     return name
 
 
+def _helper_instructions(flat: str) -> str:
+    """The instructions of a listing refusal's whitespace-collapsed output, from its remedy's
+    first words to the end: the reason line above them may name a state database's path."""
+    return flat[flat.index("That directory's files are unknown") :]
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file at mode 0o000")
 @pytest.mark.parametrize(
-    "name_directory",
+    ("name_directory", "remedy", "others", "pinned"),
     [
-        pytest.param(_helper_lock_names_directory, id="lock"),
-        pytest.param(_helper_row_names_directory, id="run-cache-row"),
+        pytest.param(
+            _helper_lock_names_directory,
+            gc.REMEDY_LOCK_LISTING,
+            (gc.REMEDY_ROW_LISTING, gc.REMEDY_PVT_LISTING),
+            (
+                "If no copy is left and no pipeline declares the lock's stage",
+                "When `pivot status` reads such a stage",
+            ),
+            id="lock",
+        ),
+        pytest.param(
+            _helper_row_names_directory,
+            gc.REMEDY_ROW_LISTING,
+            (gc.REMEDY_LOCK_LISTING, gc.REMEDY_PVT_LISTING),
+            (
+                "No command removes one run-cache row yet",
+                "It drops rows only in the state directory the run uses",
+            ),
+            id="run-cache-row",
+        ),
     ],
 )
 def test_gc_refuses_a_record_whose_directory_listing_cannot_be_read(
     workspace: gc_project.Workspace,
     runner: click.testing.CliRunner,
     name_directory: Callable[[gc_project.Workspace, listing.HashedDirectory], str],
+    remedy: str,
+    others: tuple[str, ...],
+    pinned: tuple[str, ...],
 ) -> None:
     """A stage lock or a run-cache row names a directory whose listing object in the cache
     cannot be read (mode 0o000), so the directory's members are unknown: the run refuses,
     naming the record, the error and the listing object, and says to make that listing
-    readable, not to restore access to the project, which can be read. It removes nothing."""
+    readable, not to restore access to the project, which can be read. The remedy is the one
+    for its kind of record, and never tells the user to remove a state database. It removes
+    nothing."""
     tree = gc_project.publish_tree(workspace, "unreadable-listing")
     gc_project.publish(workspace, "unnamed")
     record = name_directory(workspace, tree)
@@ -591,8 +621,94 @@ def test_gc_refuses_a_record_whose_directory_listing_cannot_be_read(
     assert "give access back to the path named above (the file, or a directory above it)" in flat, (
         result.output
     )
-    assert " ".join(gc.REMEDY_LISTING.split()) in flat, "a listing refusal names the wrong remedy"
+    assert " ".join(remedy.split()) in flat, "a listing refusal names the wrong remedy"
+    for phrase in pinned:
+        assert phrase in flat, result.output
+    for other in others:
+        assert " ".join(other.split()) not in flat, "another kind of record's remedy is named"
+    assert "state.lmdb" not in _helper_instructions(flat), "a refusal says to remove a database"
     assert " ".join(gc.REMEDY_ACCESS.split()) not in flat, "a readable project's remedy is named"
+    assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
+
+
+def test_gc_refuses_a_row_of_the_old_state_database_with_the_row_remedy(
+    workspace: gc_project.Workspace, runner: click.testing.CliRunner
+) -> None:
+    """After `core.state_dir` moved, a run-cache row of the old `.pivot/state.lmdb` whose
+    directory's listing is gone must not tell the user to remove that database: a pipeline
+    run's prune does not reach it, and the row's remedy names no removal of a state database."""
+    (workspace["state_dir"] / "config.yaml").write_text(
+        "core:\n  state_dir: state\ncache:\n  dir: .pivot/cache\n"
+    )
+    (workspace["root"] / "state" / "stages").mkdir(parents=True)
+    tree = gc_project.publish_tree(workspace, "old-database-row")
+    _helper_write_run_cache_row(workspace, tree["record"])
+    cache.get_cache_path(workspace["object_root"], tree["record"]["hash"]).unlink()
+    before = (gc_project.keys(workspace), gc_project.trees(workspace))
+
+    result = gc_project.run(runner, "--yes", "--grace-hours", "0")
+
+    assert result.exit_code == 1, result.output
+    flat = " ".join(result.output.split())
+    assert str(workspace["root"] / ".pivot" / "state.lmdb") in flat, result.output
+    assert " ".join(gc.REMEDY_ROW_LISTING.split()) in flat, "a row refusal names the wrong remedy"
+    assert " ".join(gc.REMEDY_LOCK_LISTING.split()) not in flat, "a lock's remedy is named"
+    assert " ".join(gc.REMEDY_PVT_LISTING.split()) not in flat, "a .pvt's remedy is named"
+    assert "state.lmdb" not in _helper_instructions(flat), "a refusal says to remove a database"
+    assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file at mode 0o000")
+def test_gc_refuses_a_row_whose_listing_is_lost_after_the_prune_with_the_row_remedy(
+    workspace: gc_project.Workspace,
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A confirmed run re-reads the run-cache rows after its history prune
+    (``gc.reread_run_cache``). A row the prune keeps, whose directory's listing became
+    unreadable after the records were read, refuses there with the run-cache row's remedy, and
+    nothing is removed."""
+    tree = gc_project.publish_tree(workspace, "row-surviving-prune")
+    gc_project.publish(workspace, "unnamed")
+    (workspace["state_dir"] / "config.yaml").write_text("core:\n  run_history_retention: 1\n")
+    with state.StateDB(workspace["state_dir"]) as db:
+        for run_id in _AGED_RUNS:
+            db.write_run(
+                run_history.RunManifest(
+                    run_id=run_id,
+                    started_at="2026-01-01T00:00:00Z",
+                    ended_at="2026-01-01T00:00:01Z",
+                    targeted_stages=[],
+                    execution_order=[],
+                    stages={},
+                )
+            )
+    _helper_write_run_cache_row(workspace, tree["record"], _AGED_RUNS[-1])
+    listing_path = cache.get_cache_path(workspace["object_root"], tree["record"]["hash"])
+    mode = stat.S_IMODE(listing_path.stat().st_mode)
+    before = (gc_project.keys(workspace), gc_project.trees(workspace))
+    real_apply_prune = gc_cli._apply_prune
+    pruned = list[int]()
+
+    def prune_then_lose_the_listing(state_dir: pathlib.Path, retention: int) -> int:
+        pruned.append(real_apply_prune(state_dir, retention))
+        listing_path.chmod(0o000)
+        return pruned[-1]
+
+    monkeypatch.setattr(gc_cli, "_apply_prune", prune_then_lose_the_listing)
+    try:
+        result = gc_project.run(runner, "--yes", "--grace-hours", "0")
+    finally:
+        listing_path.chmod(mode)
+
+    assert pruned == [2], "the real prune did not drop two runs before the listing was lost"
+    assert result.exit_code == 1, result.output
+    flat = " ".join(result.output.split())
+    assert f"{os.strerror(errno.EACCES)}: {listing_path}" in flat, result.output
+    assert " ".join(gc.REMEDY_ROW_LISTING.split()) in flat, "a row refusal names the wrong remedy"
+    assert " ".join(gc.REMEDY_LOCK_LISTING.split()) not in flat, "a lock's remedy is named"
+    assert " ".join(gc.REMEDY_PVT_LISTING.split()) not in flat, "a .pvt's remedy is named"
+    assert "state.lmdb" not in _helper_instructions(flat), "a refusal says to remove a database"
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
 
 
@@ -645,12 +761,16 @@ def test_gc_refuses_a_pvt_whose_directory_listing_cannot_be_looked_up_or_read(
     assert f"{pvt} records the directory {record['hash']}" in flat, result.output
     assert os.strerror(errno.EACCES) in flat, result.output
     assert str(listing_object) in flat, result.output
-    assert " ".join(gc.REMEDY_LISTING.split()) in flat, "a listing refusal names the wrong remedy"
+    assert " ".join(gc.REMEDY_PVT_LISTING.split()) in flat, "a .pvt refusal names the wrong remedy"
+    assert " ".join(gc.REMEDY_LOCK_LISTING.split()) not in flat, "a lock's remedy is named"
+    assert " ".join(gc.REMEDY_ROW_LISTING.split()) not in flat, "a run-cache row's remedy is named"
+    assert "state.lmdb" not in _helper_instructions(flat), "a refusal says to remove a database"
     assert "the cache's copy" in flat, result.output
-    assert "pivot repro --force <stage>" in flat, result.output
     assert "pivot track --force <path>" in flat, result.output
     assert "pivot pull --all" in flat, result.output
-    assert "remove the directory `.pivot/state.lmdb` itself" in flat, result.output
+    assert "If the directory is gone and no copy is left" in flat, result.output
+    assert "with the directory present" in flat, result.output
+    assert "to an unused name in the same directory" in flat, result.output
     assert " ".join(gc.REMEDY_ACCESS.split()) not in flat, "a readable project's remedy is named"
     assert " ".join(gc.REMEDY_TREE_LINK.split()) not in flat, "a .pvt is not a workspace tree link"
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"

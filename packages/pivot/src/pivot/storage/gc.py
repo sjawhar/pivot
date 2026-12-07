@@ -184,7 +184,8 @@ class GcResult(TypedDict):
 
 
 # What the user can do about each kind of refusal over a project gc cannot read. Each refusal
-# names its own remedy: deleting a register entry is right only for a project that is gone.
+# names its own remedy: deleting a register entry is right only for a project that is gone, and
+# the steps that bring a listing back depend on the kind of record that names its directory.
 REMEDY_REGISTER = (
     "That project may hold outputs this run would remove. Restore access to it, or, for a "
     + "project that is gone\nfor good, delete the register entry named above."
@@ -199,38 +200,45 @@ REMEDY_RECORD = (
     + "record\n(finish the merge that left it, or restore it from git), then collect again; or "
     + "collect with the\npivot that wrote it."
 )
-REMEDY_LISTING = (
+_LISTING_BACK = (
     "That directory's files are unknown until its listing is back. For a listing that cannot\nbe "
     + "read, give access back to the path named above (the file, or a directory above it).\nFor a "
-    + "missing or corrupt listing, remove the cache's copy if it is corrupt. If the\nremote holds "
-    + "the listings of the output directories in the current stage locks and of\nthe directories "
-    + "that `.pvt` files track, `pivot pull --all` fetches them. For one\ntracked directory, "
-    + "`pivot pull <path>` does the same. Restore a committed listing "
-    + "with\n`git checkout <revision> -- <file>` from a revision that holds it. If no copy is "
-    + "left,\n`pivot repro --force <stage>` rewrites the lock and listings of a stage the "
-    + "pipeline\nstill has. For a tracked directory with no copy left, rename whatever is at "
-    + "its\ncommitted listing path, the `.pvt.listing` beside its `.pvt`, to an unused name in "
-    + "the\nsame directory. Then, with the directory present, `pivot track --force <path>` "
-    + "writes\nits current listing again. If no copy is left and nothing can rewrite the record "
-    + "named\nabove, the last way out is to remove that record. A collection can then remove "
-    + "each\nobject that only that record named. For a directory that is gone, that record is "
-    + "its\n`.pvt` and its `.pvt.listing`. For a stage no pipeline declares, it is the stage's "
-    + "lock.\nIt can also be a lock in `.pivot/stages` that a lock in the configured "
-    + "`core.state_dir`\nreplaced. A run-cache row may name an older listing: restore that listing "
-    + "from a backup,\nor run its stage with code, inputs and parameters that reproduce the "
-    + "recorded directory.\nWhen a pipeline run ends with more than `core.run_history_retention` "
-    + "runs recorded, it\ndrops each run-cache row older than every run it keeps. It drops rows "
-    + "only in the state\ndirectory the run uses. It keeps every row whose run ID starts with "
-    + "`__`, such as an\nolder pivot's `__committed__`. A run-cache row of the old "
-    + "`.pivot/state.lmdb` has a last\nway out of its own. Use it only when pivot keeps its state "
-    + "in the directory\n`core.state_dir` names and no warning says that path cannot be used. "
-    + "Removing that\ndatabase drops every record it holds, its runs included. A collection can "
-    + "then remove\neach object that only those records named. A stage with a lock in both "
-    + "`.pivot/stages`\nand the configured directory can then read the configured one. A "
-    + "`--no-commit` run made\nbefore `core.state_dir` moved goes with it, because `pivot commit` "
-    + "reads only the\nconfigured directory: run that stage again afterwards. To use this way out, "
-    + "remove the\ndirectory `.pivot/state.lmdb` itself, and keep `.pivot`, which holds the "
-    + "configuration.\nThen collect again."
+    + "missing or corrupt listing, remove the cache's copy if it is corrupt.\n"
+)
+REMEDY_LOCK_LISTING = (
+    _LISTING_BACK
+    + "If the remote holds the listings of the output directories in the current stage locks,\n"
+    + "`pivot pull --all` fetches them. Restore a committed listing with\n"
+    + "`git checkout <revision> -- <file>` from a revision that holds it. If no copy is left,\n"
+    + "`pivot repro --force <stage>` rewrites the lock and listings of a stage the pipeline\nstill "
+    + "has. After `core.state_dir` moved, a stage can keep an older lock in\n`.pivot/stages` "
+    + "beside its current lock in the configured directory. When `pivot status`\nreads such a "
+    + "stage, it names each such lock in `.pivot/stages` and gives the command\nthat removes them. "
+    + "If no copy is left and no pipeline declares the lock's stage, the\nlast way out is to "
+    + "remove the lock named above. A collection can then remove each object\nthat only that lock "
+    + "named. Then collect again."
+)
+REMEDY_ROW_LISTING = (
+    _LISTING_BACK
+    + "Restore that listing from a backup, or rebuild the directory:\n"
+    + "`pivot repro --force <stage>` with code, inputs and parameters that reproduce the\nrecorded "
+    + "directory writes its listing again. When a pipeline run ends with more than\n"
+    + "`core.run_history_retention` runs recorded, it drops each run-cache row older than every\n"
+    + "run it keeps. It drops rows only in the state directory the run uses, and it keeps every\n"
+    + "row whose run ID starts with `__`, such as an older pivot's `__committed__`. No command\n"
+    + "removes one run-cache row yet. Then collect again."
+)
+REMEDY_PVT_LISTING = (
+    _LISTING_BACK
+    + "If the remote holds it, `pivot pull <path>` fetches the listing of the tracked directory\n"
+    + "at `<path>`, and `pivot pull --all` fetches the listing of every tracked directory.\n"
+    + "Restore a committed listing with `git checkout <revision> -- <file>` from a revision\nthat "
+    + "holds it. If no copy is left, rename whatever is at its committed listing path, the\n"
+    + "`.pvt.listing` beside its `.pvt`, to an unused name in the same directory. Then, with\nthe "
+    + "directory present, `pivot track --force <path>` writes its current listing again. If\nthe "
+    + "directory is gone and no copy is left, the last way out is to remove the `.pvt`\nnamed "
+    + "above and the `.pvt.listing` beside it. A collection can then remove each object\nthat only "
+    + "they named. Then collect again."
 )
 REMEDY_TREE_LINK = (
     "That directory's files are unknown until its listing can be read. Remove the workspace "
@@ -1537,6 +1545,17 @@ def _tree_of_store(real: pathlib.Path, resolved_objects: pathlib.Path) -> bool:
     )
 
 
+@contextlib.contextmanager
+def _listing_refusal(scope: ProjectScope, remedy: str) -> Generator[None]:
+    """Refuse with ``remedy`` when the wrapped read of one record finds a directory listing
+    missing, corrupt or unreadable: the steps that bring a listing back differ for each kind of
+    record that names a directory, so each record's read carries its own kind's remedy."""
+    try:
+        yield
+    except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
+        raise ProjectUnreadableError(scope, str(e), remedy) from e
+
+
 def collect_roots(
     scopes: Iterable[ProjectScope],
     snapshot: StoreSnapshot,
@@ -1561,7 +1580,9 @@ def collect_roots(
             listing is missing, corrupt or cannot be looked up or read, or a tree a workspace
             link names whose listing is missing, unreadable, does not hash to the tree's key
             or does not decode. A directory record's listing lookup or read refusal names
-            the record and any path the error names.
+            the record and any path the error names. Each listing refusal gives the remedy
+            for its kind of record: a stage lock, a run-cache row, a ``.pvt`` or a workspace
+            link.
     """
     cache_dir = snapshot.cache_dir
     object_root = snapshot.object_root
@@ -1592,9 +1613,11 @@ def collect_roots(
             for state_dir in _scope_state_dirs(scope):
                 for lock_path in records[state_dir].locks if state_dir in records else ():
                     roots["counts"]["locks"] += 1
-                    roots["named"] |= _lock_keys(lock_path, listings)
+                    with _listing_refusal(scope, REMEDY_LOCK_LISTING):
+                        roots["named"] |= _lock_keys(lock_path, listings)
                 scope_valid = valid_run_ids if state_dir == prune_state_dir else None
-                rows_keys, rows = _run_cache_keys(state_dir, listings, scope_valid)
+                with _listing_refusal(scope, REMEDY_ROW_LISTING):
+                    rows_keys, rows = _run_cache_keys(state_dir, listings, scope_valid)
                 roots["counts"]["rows"] += rows
                 roots["run_cache"] |= rows_keys
             # Read only when a directory .pvt's listing is missing: the locks it needs are the
@@ -1604,23 +1627,20 @@ def collect_roots(
             )
             for pvt_path in walked.pvt_paths:
                 roots["counts"]["pvt_files"] += 1
-                roots["named"] |= _pvt_keys(pvt_path, object_root, stage_member)
+                with _listing_refusal(scope, REMEDY_PVT_LISTING):
+                    roots["named"] |= _pvt_keys(pvt_path, object_root, stage_member)
             roots["counts"]["links"] += len(walked.keys.union(walked.tree_keys))
             roots["linked"] |= walked.keys
             for tree_key, link in walked.tree_keys.items():
                 roots["linked"].add(tree_key)
-                try:
+                with _listing_refusal(scope, REMEDY_TREE_LINK):
                     members = listings.members_by_key(tree_key, link)
-                except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
-                    raise ProjectUnreadableError(scope, str(e), REMEDY_TREE_LINK) from e
                 roots["linked"].update(entry["hash"] for entry in members["files"])
             roots["outward_dirs"].extend(str(path) for path in walked.outward)
         except (OSError, lmdb.Error, state.StateDBError) as e:
             raise ProjectUnreadableError(
                 scope, exceptions.describe_error(e) if isinstance(e, OSError) else str(e)
             ) from e
-        except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
-            raise ProjectUnreadableError(scope, str(e), REMEDY_LISTING) from e
         except _UninterpretableRecordError as e:
             raise ProjectUnreadableError(scope, str(e), REMEDY_RECORD) from e
     return roots
@@ -1635,7 +1655,8 @@ def reread_run_cache(roots: Roots, scopes: Iterable[ProjectScope], snapshot: Sto
 
     Raises:
         ProjectUnreadableError: a scope's database, a row this pivot cannot fully interpret,
-            or the listing of a directory one of its rows records, cannot be read.
+            or the listing of a directory one of its rows records, cannot be read. A listing
+            refusal gives the remedy for its kind of record, a run-cache row.
     """
     cache_dir = snapshot.cache_dir
     object_root = snapshot.object_root
@@ -1654,15 +1675,14 @@ def reread_run_cache(roots: Roots, scopes: Iterable[ProjectScope], snapshot: Sto
                 if stages_dir.is_dir():
                     for listing_path in _state_records(stages_dir).listings:
                         listings.add(listing_path)
-                scope_keys, scope_rows = _run_cache_keys(state_dir, listings)
+                with _listing_refusal(scope, REMEDY_ROW_LISTING):
+                    scope_keys, scope_rows = _run_cache_keys(state_dir, listings)
                 keys |= scope_keys
                 rows += scope_rows
         except (OSError, lmdb.Error, state.StateDBError) as e:
             raise ProjectUnreadableError(
                 scope, exceptions.describe_error(e) if isinstance(e, OSError) else str(e)
             ) from e
-        except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
-            raise ProjectUnreadableError(scope, str(e), REMEDY_LISTING) from e
         except _UninterpretableRecordError as e:
             raise ProjectUnreadableError(scope, str(e), REMEDY_RECORD) from e
     roots["run_cache"] = keys

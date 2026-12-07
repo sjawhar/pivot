@@ -100,7 +100,9 @@ git records, and keeps every object that any of these names:
 A directory's members are read from its listing: the cache's object at the directory's hash,
 or, when the cache has lost it (a fresh clone), the listing file committed beside the lock or
 `.pvt`. A recorded directory whose listing is in neither place refuses the collection, naming
-the record: its files are unknown, so none of them may be removed. A tree a workspace link
+the record: its files are unknown, so none of them may be removed. The refusal gives the steps
+that bring the listing back for its kind of record: a stage lock, a run-cache row or a `.pvt`.
+A tree a workspace link
 names is read by its key the same way, and one whose listing is in neither place refuses the
 collection, naming the link. A `.pvt` that a stage wrote into its own directory output is the
 stage's data, not a record; its objects are kept, but a listing it lacks does not refuse. A
