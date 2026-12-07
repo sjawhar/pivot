@@ -69,16 +69,76 @@ def test_parse_dotted_key_remotes() -> None:
             'duplicate key "***" at line 1',
             id="remote-name-twice-in-a-mapping-a-merge-key-inside-remotes-names-by-an-alias",
         ),
+        pytest.param(
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_MERGED_INTO_REMOTES,
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-in-an-ordered-map-a-merge-key-inside-remotes-gives-it",
+        ),
+        pytest.param(
+            b"remotes: {<<: [{a: s3://good/z},"
+            + b" !!omap [{'u:pw@h': s3://good/x}, {'u:pw@h': s3://good/y}]]}\n",
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-in-an-ordered-map-a-merge-list-inside-remotes-holds",
+        ),
+        pytest.param(
+            config_file_cases.REMOTE_NAME_TWICE_IN_A_LIST_OF_A_MERGE_LIST_INSIDE_REMOTES,
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-in-a-mapping-a-list-of-a-merge-list-inside-remotes-holds",
+        ),
+        pytest.param(
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_A_MERGE_LIST,
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-in-an-ordered-map-a-list-of-a-merge-list-inside-remotes-holds",
+        ),
+        pytest.param(
+            config_file_cases.REMOTE_NAME_TWICE_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-under-remotes-of-a-mapping-a-list-of-the-top-level-s-merge-list-holds",
+        ),
+        pytest.param(
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-under-remotes-of-an-ordered-map-a-list-of-the-top-level-s-merge-list-holds",
+        ),
+        pytest.param(
+            b"<<: [[{x: {remotes: {'a:b': 1, 'a:b': 2}}}]]\n",
+            'duplicate key "a:b" at line 1',
+            id="key-twice-under-remotes-below-a-top-level-key-by-the-key-rule",
+        ),
+        pytest.param(
+            b"foo: !!omap\n- a: 's3://u:SEC RET@b/x'\n- a: !!int 's3://u:SEC RET@b/y'\n",
+            'duplicate key "a" at lines 2 and 3',
+            id="ordered-map-key-twice-refused-before-its-second-value-is-built",
+        ),
+        pytest.param(
+            b"foo: !!omap\n- a: !!int 's3://u:SEC RET@b/x'\n- a: 1\n",
+            "cannot build the value at line 2",
+            id="ordered-map-value-that-cannot-be-built-refused-before-a-later-key-twice",
+        ),
+        pytest.param(
+            b"foo: !!omap\n- a: 1\n- !!str a: 2\n- [x]\n",
+            'duplicate key "a" at lines 2 and 3',
+            id="ordered-map-key-twice-refused-before-a-later-entry-that-is-not-a-mapping",
+        ),
+        pytest.param(
+            b"foo: !!omap\n- a: 1\n- [x]\n- b: !!int 's3://u:SEC RET@b/y'\n",
+            "cannot build the value at line 1",
+            id="ordered-map-entry-not-a-mapping-refused-before-a-later-value-that-cannot-be-built",
+        ),
     ],
 )
 def test_parse_yaml_refuses_bytes_in_words_whose_error_chain_shows_no_value(
     raw_config: bytes, words: str
 ) -> None:
     """Bytes, as `parse_config_yaml` passes them for `pivot import`, holding a key twice (a
-    remote name of the top level's `remotes` masked, also where a merge key or an ordered map
-    gives it, and in a mapping a merge key inside it gives it) or a value YAML cannot build: the
-    error gives the words alone, and its cause is an error holding those words, so the chain a
-    traceback prints shows no value, and no text of the failure that showed it."""
+    remote name of the top level's `remotes` masked, also where a merge key, a list of its merge
+    list at any depth or an ordered map gives it, and in a mapping or an ordered map a merge key
+    inside it gives it or its merge list holds, at any depth of lists, but a key of a `remotes`
+    below a top-level key by the key rule) or a value YAML cannot build: the error gives the
+    words alone, and its cause is an error holding those words, so the chain a traceback prints
+    shows no value, and no text of the failure that showed it. An ordered map refuses its entries
+    in their order, each key held twice before its value is built, and an entry that is not a
+    one-entry mapping before any later entry is built."""
     with pytest.raises(exceptions.ConfigError) as exc_info:
         config_files.parse_yaml(raw_config, "remote config", as_dict=False)
 
@@ -172,6 +232,55 @@ def test_parse_yaml_reads_a_str_tagged_key_as_its_text_at_every_depth() -> None:
     assert [type(key) for key in list(nested)[:4]] == [str, str, str, str], nested
     assert isinstance(list(nested)[4], ruamel.yaml.comments.TaggedScalar), nested
     assert isinstance(nested["v"], ruamel.yaml.comments.TaggedScalar), nested
+
+
+def test_parse_yaml_reads_a_str_tagged_ordered_map_key_as_its_text_at_every_depth() -> None:
+    """A key tagged `!!str` of an ordered map (`!!omap`) is read as its text, a `str`: at the top
+    level and in an ordered map inside it, each entry in its place. A key with no tag reads as
+    before; a value tagged `!!str`, a key under a tag YAML does not define and a `!!str` scalar
+    that an alias names as a key and that is also a value keep their tag where they are values or
+    tagged keys."""
+    data = config_files.parse_yaml(
+        b"!!omap\n"
+        + b"- !!str a: 1\n"
+        + b"- b: !!omap [{c: 2}, {!!str d: 3}, {e: !!str x}]\n"
+        + b"- v: &k !!str k\n"
+        + b"- *k : 4\n"
+        + b"- !custom t: 5\n",
+        "test",
+        as_dict=False,
+    )
+
+    keys = list(data)
+    assert keys[:4] == ["a", "b", "v", "k"], data
+    assert [type(key) for key in keys[:4]] == [str, str, str, str], data
+    assert isinstance(keys[4], ruamel.yaml.comments.TaggedScalar), data
+    assert [(type(key), key) for key in data["b"]] == [(str, "c"), (str, "d"), (str, "e")], data
+    assert [data["a"], data["b"]["c"], data["b"]["d"], data["k"]] == [1, 2, 3, 4], data
+    assert isinstance(data["b"]["e"], ruamel.yaml.comments.TaggedScalar), data
+    assert isinstance(data["v"], ruamel.yaml.comments.TaggedScalar), data
+
+
+def test_parse_yaml_reads_a_str_tagged_pair_key_as_its_text_and_keeps_each_repeated_pair() -> None:
+    """A key tagged `!!str` of pairs (`!!pairs`) is read as its text, a `str`, and pairs keep a
+    key they repeat, with or without the tag, each pair in its place; a value tagged `!!str` and a
+    key under a tag YAML does not define keep their tag."""
+    data = config_files.parse_yaml(
+        b"p: !!pairs [{!!str a: 1}, {a: 2}, {!!str a: 3}, {b: !!str x}, {!custom c: 4}]\n",
+        "test",
+        as_dict=True,
+    )
+
+    pairs = data["p"]
+    assert [(type(key), key, value) for key, value in pairs[:3]] == [
+        (str, "a", 1),
+        (str, "a", 2),
+        (str, "a", 3),
+    ], pairs
+    assert pairs[3][0] == "b", pairs
+    assert isinstance(pairs[3][1], ruamel.yaml.comments.TaggedScalar), pairs
+    assert isinstance(pairs[4][0], ruamel.yaml.comments.TaggedScalar), pairs
+    assert len(pairs) == 5, pairs
 
 
 # --- get_nested / set_nested / unset_nested tests ---

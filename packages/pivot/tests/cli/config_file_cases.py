@@ -75,8 +75,11 @@ KEY_TWICE_IN_A_NESTED_MAPPING = b"foo:\n  b: 2\n  a: 1\n  a: 3\n"
 INT_TAGGED_TEXT_HOLDING_A_PASSWORD = b"foo: !!int 's3://u:SEC RET@b/x'\n"
 # A remote name that holds a password, twice under the `remotes` the top level gets through a
 # merge key, under the `remotes` of a top level that is an ordered map, in a mapping a merge key
-# inside `remotes` gives it, and in that mapping under a key of its own that the merge key names
-# by an alias
+# inside `remotes` gives it, in that mapping under a key of its own that the merge key names by an
+# alias, in an ordered map a merge key inside `remotes` gives it, and in a mapping and in an
+# ordered map inside a list that such a merge key's list holds, which ruamel builds before it
+# refuses to merge a list; then under the `remotes` of a mapping and of an ordered map inside a
+# list that the top level's merge list holds
 REMOTE_NAME_TWICE_THROUGH_A_MERGE = (
     b"<<: {remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}\n"
 )
@@ -88,6 +91,21 @@ REMOTE_NAME_TWICE_MERGED_INTO_REMOTES = (
 )
 REMOTE_NAME_TWICE_MERGED_INTO_REMOTES_BY_AN_ALIAS = (
     b"m: &m {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}\nremotes: {<<: *m}\n"
+)
+REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_MERGED_INTO_REMOTES = (
+    b"remotes: {<<: !!omap [{'u:pw@h': s3://good/x}, {'u:pw@h': s3://good/y}]}\n"
+)
+REMOTE_NAME_TWICE_IN_A_LIST_OF_A_MERGE_LIST_INSIDE_REMOTES = (
+    b"remotes: {<<: [[{'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}]]}\n"
+)
+REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_A_MERGE_LIST = (
+    b"remotes: {<<: [[!!omap [{'u:pw@h': s3://good/x}, {'u:pw@h': s3://good/y}]]]}\n"
+)
+REMOTE_NAME_TWICE_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST = (
+    b"<<: [[{remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}]]\n"
+)
+REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST = (
+    b"<<: [[!!omap [{remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}]]]\n"
 )
 # A text of 10,000 characters under the anchor `s`, then under `foo` a key that is a list of 50
 # aliases of that text, at line 3 and again at line 5: built whole, the key holds 500,000
@@ -104,13 +122,20 @@ MAPPING_KEY_OF_A_LONG_TEXT_TWICE = (
 # A part of the text, which no message of these files shows
 LONG_TEXT_PART = _LONG_TEXT[:100]
 
-# A list of 40 lists, each holding the one before it twice through aliases: about 750 bytes that
-# hold no mapping or list that holds itself, and 2^40 paths through the aliases
-_DOUBLING_CHAIN = (
-    "[&a0 [x, x], "
-    + ", ".join(f"&a{level} [*a{level - 1}, *a{level - 1}]" for level in range(1, 40))
-    + "]"
-)
+
+def _doubling_chain(levels: int) -> str:
+    """A list of ``levels`` lists, each holding the one before it twice through aliases: no mapping
+    or list that holds itself, and 2^``levels`` paths through the aliases."""
+    return (
+        "[&a0 [x, x], "
+        + ", ".join(f"&a{level} [*a{level - 1}, *a{level - 1}]" for level in range(1, levels))
+        + "]"
+    )
+
+
+# The chain of 40 lists, about 750 bytes, under a key the model ignores, under a remote, at
+# `cache.dir`, at a resource and as a checkout mode; and the chain of 20 lists at `cache.dir`
+_DOUBLING_CHAIN = _doubling_chain(40)
 DOUBLING_CHAIN_UNDER_FOO = f"cache: {{dir: /tmp/c}}\nfoo: {_DOUBLING_CHAIN}\n".encode()
 DOUBLING_CHAIN_UNDER_REMOTES = (
     f"cache: {{dir: /tmp/c}}\nremotes: {{origin: {_DOUBLING_CHAIN}}}\n".encode()
@@ -118,3 +143,4 @@ DOUBLING_CHAIN_UNDER_REMOTES = (
 DOUBLING_CHAIN_AT_CACHE_DIR = f"cache: {{dir: {_DOUBLING_CHAIN}}}\n".encode()
 DOUBLING_CHAIN_AT_A_RESOURCE = f"resources: {{a: {_DOUBLING_CHAIN}}}\n".encode()
 DOUBLING_CHAIN_AT_A_CHECKOUT_MODE_ITEM = f"cache: {{checkout_mode: [{_DOUBLING_CHAIN}]}}\n".encode()
+DOUBLING_CHAIN_OF_20_LEVELS_AT_CACHE_DIR = f"cache: {{dir: {_doubling_chain(20)}}}\n".encode()

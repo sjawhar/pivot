@@ -1114,15 +1114,20 @@ and `checkout`; `config set` and `config unset` refuse it the same way and leave
 read of `core.state_dir` alone takes such a file as one that holds no key, so a command that reads
 nothing else from it, such as `list` or `dag`, still runs. A config file YAML cannot parse fails
 the same commands in one line, `Invalid YAML in <file>: ` and the parser's words; for a key that
-one mapping or set holds twice, the words are `duplicate key "<key>" at lines <a> and <b>`
-(`at line <a>` when both keys are on one line), the key shown by the key rule below (a remote
-name by the remote name rule, also under a `remotes` the top level gets through a merge key `<<`
-or holds as an ordered map, `--- !!omap`, and in a mapping a merge key inside `remotes` gives
-it) and no value; a key written as a list or a mapping
-shows by its kind alone, unquoted: `duplicate key (a list) at lines <a> and <b>`, or
-`(a mapping)`. For a value or a key YAML cannot build, such as `!!int abc`, `!!timestamp` on
-text that is not a date, an ordered map (`!!omap`) that holds a key twice or a key that cannot be
-hashed, the words are `cannot build the value at line <n>`, the line where the value that failed
+one mapping, set or ordered map (`!!omap`) holds twice, the words are
+`duplicate key "<key>" at lines <a> and <b>` (`at line <a>` when both keys are on one line), the
+key shown by the key rule below (a remote name by the remote name rule, also under a `remotes`
+the top level gets through a merge key `<<`, or from a list in that key's list at any depth, or
+holds as an ordered map, `--- !!omap`, and in a mapping or an ordered map that a merge key
+inside `remotes` gives it, or that a list in such a merge key's list holds at any depth) and no
+value; a key
+written as a list or a mapping, as YAML writes it (an ordered map is written as a list), shows by
+its kind alone, unquoted: `duplicate key (a list) at lines <a> and <b>`, or `(a mapping)`. An
+ordered map refuses a key it holds twice before it builds that entry's value. Pairs
+(`!!pairs`) may hold a key more than once. For a value or a key YAML cannot build, such as
+`!!int abc`, `!!timestamp` on text that is not a date, an ordered-map entry that holds two pairs
+(`!!omap [{a: 1, b: 2}]`) or a key that cannot be hashed, the words are
+`cannot build the value at line <n>`, the line where the value that failed
 starts (for a key that cannot be hashed, the mapping that holds it), with neither the value nor
 the reason. A file nested too deep to read, such as block mappings 400 levels deep, fails with
 the same words, `<n>` the line where the read stopped; 100 levels read. A command that cannot walk
@@ -1148,7 +1153,11 @@ makes each command that reads the merged configuration exit 1, in one line with 
 refused value, including each refused remote: the clause names the dotted key, the file that sets
 it (the project file when it holds the key, else the global file), the value, and the rule. A
 refused value that holds one list or mapping more than once through aliases shows by its kind
-alone, `a list` or `a mapping`, since its text can be many times the file's size. A
+alone, `a list` or `a mapping`, since its text can be many times the file's size. A value that
+`config list` or `config get` is asked to print, in any form (scoped or merged, plain or
+`--json`), is printed at its full size, each alias expanded, under a key whose value it does not
+mask, so a value built from aliases can print many times the file's size; a refusal or another
+diagnostic stays bounded by the file. A
 refused remote shows its URL as `<scheme>://***`, with no bucket, prefix or user-info, whatever
 the reason: user-info, an empty bucket part, a scheme other than `s3` or `gs`, a bucket name
 Cloud Storage does not allow, or the remote's name. This also applies to YAML `!!binary` URLs,
@@ -1231,8 +1240,10 @@ text all stay: `foo: !!set {'s3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': nu
 writes that text. A YAML `!!pairs` shows each pair as `(<key>, <value>)`, its key by the key rule:
 `foo: !!pairs [{'s3://u:SEC RET@b/x': 1}]` lists as `foo = ('s3://***', 1) (local)`, and
 `--json` writes that text for each pair.
-A key tagged `!!str` is read as its text wherever it stands: `!!str remotes` is the key
-`remotes`, and a mapping or set that holds both `a` and `!!str a` holds a key twice (above). A
+A key tagged `!!str` is read as its text wherever it stands, the key of an ordered map
+(`!!omap`) and of a pair (`!!pairs`) included: `!!str remotes` is the key `remotes`, a mapping,
+set or ordered map that holds both `a` and `!!str a` holds a key twice (above), and
+`foo: !!pairs [{!!str a: 1}, {a: 2}]` lists as `foo = ('a', 1), ('a', 2) (local)`. A
 key under a tag YAML does not define, such as `!custom remotes`, is read two ways. The scoped
 forms (`config list` and `config get` with `--local` or `--global`, plain and `--json`) read
 every such key, in every mapping they reach through other mappings and lists, as its text

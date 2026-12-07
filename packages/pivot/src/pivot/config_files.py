@@ -11,7 +11,7 @@ import io
 import itertools
 import pathlib
 import warnings
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from typing import Any, BinaryIO, TextIO, TypeIs, cast, override
 
 import ruamel.yaml
@@ -26,9 +26,12 @@ from pivot import display, exceptions
 
 NOT_FOUND: object = object()
 
-# YAML's tags for text, the tag `!!str` writes, and for a merge key (`<<`)
+# YAML's tags for text, the tag `!!str` writes, for a merge key (`<<`), for an ordered map
+# (`!!omap`) and for pairs (`!!pairs`)
 _STR_TAG = "tag:yaml.org,2002:str"
 _MERGE_TAG = "tag:yaml.org,2002:merge"
+_OMAP_TAG = "tag:yaml.org,2002:omap"
+_PAIRS_TAG = "tag:yaml.org,2002:pairs"
 
 
 class _DuplicateKeyError(ruamel.yaml.YAMLError):
@@ -115,9 +118,11 @@ class _ConfigComposer(ruamel.yaml.composer.Composer):
 
 
 class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
-    """ruamel's round-trip constructor, building each mapping key and set member tagged ``!!str``,
-    at any depth, as its text, refusing a key a mapping or set holds twice with a
-    ``_DuplicateKeyError``, and refusing a node it cannot build with a ``_BuildError``.
+    """ruamel's round-trip constructor, building each key tagged ``!!str`` of a mapping, of an
+    ordered map (``!!omap``) and of pairs (``!!pairs``), and each set member tagged ``!!str``, at
+    any depth, as its text, refusing a key a mapping, set or ordered map holds twice with a
+    ``_DuplicateKeyError``, and refusing a node it cannot build with a ``_BuildError``. Pairs may
+    hold a key more than once.
 
     ruamel builds a key tagged ``!!str`` as a ``TaggedScalar``, which equals no text: ``!!str
     remotes`` would be another key than ``remotes``, and ``a`` and ``!!str a`` two keys of one
@@ -125,22 +130,27 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
 
     The duplicate check refuses a second merge key (``<<``) of a mapping before any key of it is
     built, whatever the first one merges (ruamel refuses one only after a first that merged a
-    mapping), then each key as it is built (``=`` and a key tagged ``!!value`` as their text).
-    Its words name the line of the key's first entry and of the duplicate, and show a key
-    written as a list or a mapping by its kind alone, ``(a list)`` or ``(a mapping)``, and any
-    other key as a ``config list`` row shows it: directly under a top-level key that is
-    ``remotes``, or in a mapping a merge key inside it gives (``_top_level_remotes``), by
+    mapping), then each key as it is built (``=`` and a key tagged ``!!value`` as their text); an
+    ordered map's entries are built here in ruamel's order, each key checked before the entry's
+    value is built, up to the first entry ruamel refuses. Its words name the line of the key's
+    first entry and of the duplicate, and show a key written as a list or a mapping by its kind
+    alone, ``(a list)`` or ``(a mapping)``, and any other key as a ``config list`` row shows it:
+    directly under a top-level key that is ``remotes``, or in a mapping or an ordered map a merge
+    key inside it names, or a list of such a merge list holds (``_top_level_remotes``), by
     ``display.redact_remote_name``; anywhere else, by ``_shown_key``.
 
     Every node is built inside ``construct_object``, so any other failure of a node's build, a
     ``ConstructorError`` included, is a ``_BuildError`` at that node's line, unless a refusal
     was raised while the node was built (``_refusal_of``).
+
+    ruamel's registry of builders by tag holds the base classes' functions, so the builders of an
+    ordered map and of pairs are registered for this class after it.
     """
 
     def __init__(self, preserve_quotes: bool | None = None, loader: Any = None) -> None:
         super().__init__(preserve_quotes=preserve_quotes, loader=loader)
         # The value node of each top-level key that is `remotes`, and the key node of each key's
-        # first entry, by mapping or set
+        # first entry, by mapping, set or ordered map
         self._remotes: set[ruamel.yaml.nodes.Node] = set()
         self._first_keys: dict[ruamel.yaml.nodes.Node, dict[object, ruamel.yaml.nodes.Node]] = {}
         # The first refusal raised while the document is built
@@ -178,6 +188,26 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         return super().construct_setting(node, typ, deep=deep)
 
     @override
+    def construct_yaml_omap(self, node: ruamel.yaml.nodes.Node) -> Iterator[Any]:
+        if isinstance(node, ruamel.yaml.nodes.SequenceNode):
+            _untag_entry_keys(node)
+            # Build the entries in ruamel's order, each key, its check, then its value, up to the
+            # first entry ruamel's builder refuses; that builder then reuses each object built here
+            for entry in node.value:
+                if not isinstance(entry, ruamel.yaml.nodes.MappingNode) or len(entry.value) != 1:
+                    break
+                key_node, value_node = entry.value[0]
+                self._check_key(node, key_node, self.construct_object(key_node))
+                self.construct_object(value_node)
+        return super().construct_yaml_omap(node)
+
+    @override
+    def construct_yaml_pairs(self, node: ruamel.yaml.nodes.Node) -> Iterator[Any]:
+        if isinstance(node, ruamel.yaml.nodes.SequenceNode):
+            _untag_entry_keys(node)
+        return super().construct_yaml_pairs(node)
+
+    @override
     def flatten_mapping(self, node: ruamel.yaml.nodes.MappingNode) -> Any:
         merge_keys = [key_node for key_node, _ in node.value if key_node.tag == _MERGE_TAG]
         if len(merge_keys) > 1:
@@ -209,12 +239,12 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
 
     def _check_key(
         self,
-        node: ruamel.yaml.nodes.MappingNode,
+        node: ruamel.yaml.nodes.CollectionNode,
         key_node: ruamel.yaml.nodes.Node,
         key: object,
     ) -> None:
-        """Refuse ``key`` at ``key_node`` when the mapping or set ``node`` holds it already;
-        else record ``key_node`` as the key's first entry there."""
+        """Refuse ``key`` at ``key_node`` when the mapping, set or ordered map ``node`` holds it
+        already; else record ``key_node`` as the key's first entry there."""
         first_keys = self._first_keys.setdefault(node, {})
         if key in first_keys:
             words = self._duplicate_words(node, key, first_keys[key], key_node)
@@ -223,13 +253,13 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
 
     def _duplicate_words(
         self,
-        node: ruamel.yaml.nodes.MappingNode,
+        node: ruamel.yaml.nodes.CollectionNode,
         key: object,
         first: ruamel.yaml.nodes.Node,
         duplicate: ruamel.yaml.nodes.Node,
     ) -> str:
-        """``duplicate key <key> at lines <a> and <b>`` for ``key``, which the mapping or set
-        ``node`` holds at ``first`` and again at ``duplicate``: the lines from 1, or
+        """``duplicate key <key> at lines <a> and <b>`` for ``key``, which the mapping, set or
+        ordered map ``node`` holds at ``first`` and again at ``duplicate``: the lines from 1, or
         ``at line <b>`` when both are on one line.
 
         A key written as a list or a mapping (a sequence or mapping node) shows by its kind
@@ -251,26 +281,30 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
 
     def _top_level_remotes(self, root: ruamel.yaml.nodes.Node) -> set[ruamel.yaml.nodes.Node]:
         """The nodes whose keys are remote names: the value node of each top-level key of the
-        document ``root`` that is ``remotes`` (``_names_remotes``), and each mapping such a value
-        merges (``_merged_mappings``), which ruamel builds as a mapping of its own; read from the
-        nodes before any is built, as a key can fail to build and ruamel deletes a merge key's
-        entry from its mapping before it builds the merge. The top-level keys are those of a
-        mapping ``root`` and of each mapping it merges; or those of each one-entry mapping of a
-        sequence ``root``, as an ordered map (``!!omap``) is written."""
+        document ``root`` that is ``remotes`` (``_names_remotes``) and, for a mapping value, each
+        mapping or list it merges (``_merged_collections``), which ruamel builds as a mapping or
+        an ordered map of its own; read from the nodes before any is built, as a key can fail to
+        build and ruamel deletes a merge key's entry from its mapping before it builds the merge.
+        The top-level keys are those of a mapping ``root`` and of each mapping it merges, read by
+        the same walk; or those of each one-entry mapping of a sequence ``root``, as an ordered
+        map (``!!omap``) is written."""
         entries = list[tuple[ruamel.yaml.nodes.Node, ruamel.yaml.nodes.Node]]()
         if isinstance(root, ruamel.yaml.nodes.SequenceNode):
             for item in root.value:
                 if isinstance(item, ruamel.yaml.nodes.MappingNode) and len(item.value) == 1:
                     entries += item.value
         elif isinstance(root, ruamel.yaml.nodes.MappingNode):
-            for mapping in _merged_mappings(root):
-                entries += [(key, value) for key, value in mapping.value if key.tag != _MERGE_TAG]
+            for mapping in _merged_collections(root):
+                if isinstance(mapping, ruamel.yaml.nodes.MappingNode):
+                    entries += [
+                        (key, value) for key, value in mapping.value if key.tag != _MERGE_TAG
+                    ]
         remotes = set[ruamel.yaml.nodes.Node]()
         for key, value in entries:
             if not self._names_remotes(key):
                 continue
             if isinstance(value, ruamel.yaml.nodes.MappingNode):
-                remotes |= _merged_mappings(value)
+                remotes |= _merged_collections(value)
             else:
                 remotes.add(value)
         return remotes
@@ -298,25 +332,28 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         return self._refusal
 
 
-def _merged_mappings(node: ruamel.yaml.nodes.MappingNode) -> set[ruamel.yaml.nodes.MappingNode]:
-    """``node`` and each mapping it merges (``<<``, each mapping of a merge list included), at any
-    depth, each read once however many merge keys name it."""
-    read = set[ruamel.yaml.nodes.MappingNode]()
-    pending = [node]
+_ConfigConstructor.add_constructor(_OMAP_TAG, _ConfigConstructor.construct_yaml_omap)
+_ConfigConstructor.add_constructor(_PAIRS_TAG, _ConfigConstructor.construct_yaml_pairs)
+
+
+def _merged_collections(
+    node: ruamel.yaml.nodes.MappingNode,
+) -> set[ruamel.yaml.nodes.CollectionNode]:
+    """``node`` and each mapping or list it merges, at any depth: the value of each merge key
+    (``<<``) of a mapping among them, and each mapping or list such a list holds, at any depth, as
+    ruamel builds the whole of a merge list before it refuses one that holds other than mappings.
+    Each is read once however many merge keys name it; no other value of a mapping is read."""
+    read = set[ruamel.yaml.nodes.CollectionNode]()
+    pending: list[ruamel.yaml.nodes.Node] = [node]
     while pending:
-        mapping = pending.pop()
-        if mapping in read:
+        collection = pending.pop()
+        if collection in read or not isinstance(collection, ruamel.yaml.nodes.CollectionNode):
             continue
-        read.add(mapping)
-        for key, value in mapping.value:
-            if key.tag != _MERGE_TAG:
-                continue
-            if isinstance(value, ruamel.yaml.nodes.MappingNode):
-                pending.append(value)
-            elif isinstance(value, ruamel.yaml.nodes.SequenceNode):
-                pending += [
-                    item for item in value.value if isinstance(item, ruamel.yaml.nodes.MappingNode)
-                ]
+        read.add(collection)
+        if isinstance(collection, ruamel.yaml.nodes.MappingNode):
+            pending += [value for key, value in collection.value if key.tag == _MERGE_TAG]
+        elif isinstance(collection, ruamel.yaml.nodes.SequenceNode):
+            pending += collection.value
     return read
 
 
@@ -350,6 +387,16 @@ def _untag_text_keys(node: ruamel.yaml.nodes.MappingNode) -> None:
         )
         for key, value in node.value
     ]
+
+
+def _untag_entry_keys(node: ruamel.yaml.nodes.SequenceNode) -> None:
+    """Give the key of each entry of the ordered map or pairs ``node``, a list of one-entry
+    mappings, under an explicit text tag a copy that ruamel builds as text (``_untag_text_keys``).
+    An entry that is not a mapping, or that holds more than one entry or none, stays for ruamel to
+    refuse as it builds the entries in turn."""
+    for entry in node.value:
+        if isinstance(entry, ruamel.yaml.nodes.MappingNode):
+            _untag_text_keys(entry)
 
 
 def _config_yaml() -> ruamel.yaml.YAML:
@@ -387,8 +434,8 @@ def key_text(key: object) -> str | None:
 def parse_yaml(stream: str | bytes | TextIO, source: object, *, as_dict: bool) -> Any:
     """Parse config YAML as ``config set`` writes it (YAML 1.2), with 0.5.2's error message.
 
-    A key tagged ``!!str`` is read as its text (``_ConfigConstructor``). A key a mapping or a set
-    holds twice, and a value or key YAML cannot build, are refused in the words
+    A key tagged ``!!str`` is read as its text (``_ConfigConstructor``). A key a mapping, a set or
+    an ordered map holds twice, and a value or key YAML cannot build, are refused in the words
     ``_ConfigConstructor`` gives, which show no value, and so is a file nested too deep to
     read, at the line where the read stopped; an undefined alias in the composer's words with
     its name by the config key rule (``_ConfigComposer``); a mapping or list that holds itself

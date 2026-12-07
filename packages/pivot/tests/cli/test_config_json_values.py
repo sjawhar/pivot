@@ -373,6 +373,14 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
+            b"foo: !!pairs [{!!str a: 1}, {a: 2}]\n",
+            "foo = ('a', 1), ('a', 2) (local)\n",
+            [("foo", ["('a', 1)", "('a', 2)"])],
+            ("TaggedScalar",),
+            id="str-tagged-pair-key-and-the-pair-that-repeats-it",
+        ),
+        pytest.param(
+            "local",
             config_file_cases.TAGGED_KEYS_INSIDE_A_VALUE,
             "resources.b = {'s3://***': 1} (local)\nresources.inner = {'s3://***'} (local)\n",
             [("resources", [("inner", ["{'s3://***'}"]), ("b", [[("s3://***", 1)]])])],
@@ -672,7 +680,8 @@ def test_scoped_config_list_shows_each_key_by_the_key_rule_in_both_forms(
     `***`: in each key of a row's key path, in each `--json` key at any depth, and in each
     mapping key, set member and pair key inside a row's value, which shows a set as
     `{<member>, …}` in file order, keeping every member, and a `!!pairs` pair as
-    `(<key>, <value>)`. `--json` writes a value JSON cannot hold as it is (a date, a timestamp,
+    `(<key>, <value>)`, a pair key tagged `!!str` as its text, every pair kept where pairs repeat
+    a key. `--json` writes a value JSON cannot hold as it is (a date, a timestamp,
     a set, a pair) as the text its plain row shows, and a non-finite float as `"NaN"`
     or `"Infinity"`. Every key under a tag (`!custom a`), at any depth, is read as its text, so
     a tagged `remotes` is masked as `remotes` is and a tagged `core.state_dir` of the global file

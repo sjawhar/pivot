@@ -23,6 +23,7 @@ import pytest
 from pivot import exceptions, project
 from pivot.remote import config as remote_config
 from tests import helpers
+from tests.cli import config_file_cases
 
 if TYPE_CHECKING:
     import pathlib
@@ -33,6 +34,10 @@ _GLOBAL = "home/.config/pivot/config.yaml"
 _PROJECT = "project/.pivot/config.yaml"
 
 _NORMAL = "remotes:\n  origin: s3://b/p\ndefault_remote: origin\n"
+# A remote name that holds a password, twice in an ordered map a merge key inside `remotes` names
+_REMOTE_NAME_TWICE_IN_A_MERGED_ORDERED_MAP = (
+    config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_MERGED_INTO_REMOTES.decode()
+)
 
 _NO_REMOTES = "No remotes configured.\nUse 'pivot config set remotes.<name> <url>' to add one.\n"
 
@@ -265,6 +270,43 @@ def _helper_error_lines(stderr: str) -> list[str]:
             _PUSHED,
             id="str-tagged-default-remote-key-in-the-global-file",
         ),
+        pytest.param(
+            {_PROJECT: "!!omap\n- !!str remotes: {origin: s3://good/y}\n"},
+            (),
+            "  origin: s3://good/y\n",
+            {"origin": ("s3://good/y", "local")},
+            _NO_DEFAULT,
+            "s3://good/y",
+            contextlib.nullcontext(),
+            _PUSHED,
+            id="str-tagged-remotes-key-of-a-top-level-ordered-map",
+        ),
+        pytest.param(
+            {_GLOBAL: "!!omap\n- !!str remotes: {origin: s3://good/y}\n"},
+            (),
+            "  origin: s3://good/y\n",
+            {"origin": ("s3://good/y", "global")},
+            _NO_DEFAULT,
+            "s3://good/y",
+            contextlib.nullcontext(),
+            _PUSHED,
+            id="str-tagged-remotes-key-of-a-top-level-ordered-map-in-the-global-file",
+        ),
+        pytest.param(
+            {
+                _PROJECT: "!!omap\n"
+                + "- remotes: !!omap [{!!str origin: s3://good/y}, {backup: s3://good/z}]\n"
+                + "- !!str default_remote: origin\n"
+            },
+            (),
+            "  origin: s3://good/y (default)\n  backup: s3://good/z\n",
+            {"origin": ("s3://good/y", "local"), "backup": ("s3://good/z", "local")},
+            ("origin", "local"),
+            "s3://good/y",
+            contextlib.nullcontext(),
+            _PUSHED,
+            id="str-tagged-remote-name-and-default-remote-key-of-ordered-maps",
+        ),
     ],
 )
 def test_remote_list_and_config_list_show_the_same_remotes(
@@ -416,6 +458,36 @@ def test_remote_list_and_config_list_show_the_same_remotes(
             r"^Invalid config core\.state_dir in {project_file}: 16; "
             + r"expected Input should be a valid string$",
             id="non-string-state-dir-hex",
+        ),
+        pytest.param(
+            {
+                _PROJECT: "!!omap\n- remotes: {origin: s3://good/y}\n"
+                + "- !!str remotes: {backup: s3://good/z}\n"
+            },
+            0o644,
+            r'\AError: Invalid YAML in {project_file}: duplicate key "remotes" at lines 2 and 3$',
+            exceptions.ConfigError,
+            r'^Invalid YAML in {project_file}: duplicate key "remotes" at lines 2 and 3$',
+            id="remotes-and-its-str-tagged-text-of-a-top-level-ordered-map",
+        ),
+        pytest.param(
+            {_PROJECT: _REMOTE_NAME_TWICE_IN_A_MERGED_ORDERED_MAP},
+            0o644,
+            r'\AError: Invalid YAML in {project_file}: duplicate key "\*\*\*" at line 1$',
+            exceptions.ConfigError,
+            r'^Invalid YAML in {project_file}: duplicate key "\*\*\*" at line 1$',
+            id="remote-name-twice-in-an-ordered-map-merged-into-remotes",
+        ),
+        pytest.param(
+            {
+                _GLOBAL: _REMOTE_NAME_TWICE_IN_A_MERGED_ORDERED_MAP,
+                _PROJECT: _NORMAL,
+            },
+            0o644,
+            r'\AError: Invalid YAML in {global_file}: duplicate key "\*\*\*" at line 1$',
+            exceptions.ConfigError,
+            r'^Invalid YAML in {global_file}: duplicate key "\*\*\*" at line 1$',
+            id="remote-name-twice-in-an-ordered-map-merged-into-remotes-in-the-global-file",
         ),
     ],
 )

@@ -311,6 +311,11 @@ def test_status_refuses_a_mapping_whose_aliases_double_in_both_files_by_its_kind
             id="cache-dir",
         ),
         pytest.param(
+            config_file_cases.DOUBLING_CHAIN_OF_20_LEVELS_AT_CACHE_DIR,
+            "Invalid config cache.dir in {file}: a list; expected Input should be a valid string",
+            id="cache-dir-20-levels",
+        ),
+        pytest.param(
             config_file_cases.DOUBLING_CHAIN_AT_A_RESOURCE,
             "Invalid config resources.a in {file}: a list; "
             + "expected Input should be a valid integer",
@@ -333,10 +338,10 @@ def test_merged_reads_refuse_a_value_whose_aliases_double_by_its_kind_within_30_
     clause: str,
 ) -> None:
     """A value the model refuses that holds 40 lists, each holding the one before it twice
-    through aliases, 2^40 lists as its text would write them, shows in the refusal of each
-    command that reads the merged configuration by its kind alone, as a value that holds one
-    list or mapping twice does, in the project file and in the global file: exit 1, one Error
-    line, within 30 seconds."""
+    through aliases, 2^40 lists as its text would write them, or 20 such lists at `cache.dir`,
+    shows in the refusal of each command that reads the merged configuration by its kind alone,
+    as a value that holds one list or mapping twice does, in the project file and in the global
+    file: exit 1, one Error line, within 30 seconds."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     (root / "pipeline.py").write_text(helpers.one_stage_pipeline_code("test", "process"))
     path = paths[scope]

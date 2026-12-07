@@ -411,9 +411,121 @@ _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
         pytest.param(
             "local",
             b"foo: !!omap [{a: 1}, {a: 2}]\n",
-            "cannot build the value at line 1",
+            'duplicate key "a" at line 1',
             ("AssertionError",),
             id="ordered-map-holding-a-key-twice",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!omap\n- a: 1\n- !!str a: 2\n",
+            'duplicate key "a" at lines 2 and 3',
+            ("TaggedScalar",),
+            id="ordered-map-key-and-its-str-tagged-text",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!omap\n- !!str a: 1\n- !!str a: 2\n",
+            'duplicate key "a" at lines 2 and 3',
+            ("TaggedScalar",),
+            id="two-str-tagged-ordered-map-keys",
+        ),
+        pytest.param(
+            "local",
+            b"!!omap\n- remotes: {origin: s3://good/y}\n- !!str remotes: {backup: s3://good/z}\n",
+            'duplicate key "remotes" at lines 2 and 3',
+            ("good/y", "good/z"),
+            id="remotes-and-its-str-tagged-text-of-a-top-level-ordered-map",
+        ),
+        pytest.param(
+            "local",
+            b"remotes: !!omap [{'u:pw@h': s3://good/x}, {'u:pw@h': s3://good/y}]\n",
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-an-ordered-map-under-remotes",
+        ),
+        pytest.param(
+            "local",
+            b"!!omap\n- remotes: !!omap [{'u:pw@h': s3://good/x}, {'u:pw@h': s3://good/y}]\n",
+            'duplicate key "***" at line 2',
+            ("pw",),
+            id="masked-remote-name-in-an-ordered-map-under-remotes-of-an-ordered-map",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_MERGED_INTO_REMOTES,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-an-ordered-map-a-merge-key-inside-remotes-names",
+        ),
+        pytest.param(
+            "global",
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_MERGED_INTO_REMOTES,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-an-ordered-map-a-merge-key-inside-remotes-names-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
+            b"!custom remotes: {<<: !!omap [{'u:pw@h': s3://a}, {'u:pw@h': s3://b}]}\n",
+            'duplicate key "***" at line 1',
+            ("pw", "!custom"),
+            id="masked-remote-name-in-an-ordered-map-a-merge-key-inside-a-tagged-remotes-key-names",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.REMOTE_NAME_TWICE_IN_A_LIST_OF_A_MERGE_LIST_INSIDE_REMOTES,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-a-mapping-a-list-of-a-merge-list-inside-remotes-holds",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_A_MERGE_LIST,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-an-ordered-map-a-list-of-a-merge-list-inside-remotes-holds",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.REMOTE_NAME_TWICE_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-under-remotes-of-a-mapping-a-list-of-the-top-level-s-merge-list-holds",
+        ),
+        pytest.param(
+            "global",
+            config_file_cases.REMOTE_NAME_TWICE_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-under-remotes-of-a-mapping-a-list-of-the-top-level-s-merge-list-holds-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-under-remotes-of-an-ordered-map-a-list-of-the-top-level-s-merge-list-holds",
+        ),
+        pytest.param(
+            "global",
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-under-remotes-of-an-ordered-map-a-list-of-the-top-level-s-merge-list-holds-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!omap [{a: 1, b: 2}]\n",
+            "cannot build the value at line 1",
+            ("single mapping item", "2 items"),
+            id="ordered-map-entry-holding-two-pairs",
+        ),
+        pytest.param(
+            "local",
+            b"foo:\n  ? !!omap [{a: 1}]\n  : 1\n  ? !!omap [{a: 1}]\n  : 2\n",
+            "duplicate key (a list) at lines 2 and 4",
+            ("(a mapping)", "ordereddict", "{'a'"),
+            id="ordered-map-key-twice-by-its-node-kind",
         ),
         pytest.param(
             "local",
@@ -488,24 +600,27 @@ def test_a_duplicate_key_or_a_value_that_cannot_be_built_fails_each_read_naming_
     words: str,
     hidden: tuple[str, ...],
 ) -> None:
-    """A config file that holds a key twice in one mapping or set fails a scoped `config list`,
-    plain and `--json`, and `status`, which reads the merged configuration first, with the one
-    line `Invalid YAML in <file>: duplicate key "<key>" at lines <a> and <b>`: the lines of the
-    first entry and of the duplicate, from 1 (`at line <a>` when both are on one line, an alias
-    key at its anchor), the key as a row shows it (a remote name, under a `remotes` key matched
-    by its text, a key tagged `!!str` or under a tag the loader has no constructor for, such as
-    `!custom`, `!!foo` or `!!value`, of the top level, of a mapping a merge key gives it, or of
-    a top level that is an ordered map, by the remote name rule, any other key by the config key
-    rule), and no value, at any depth, in a mapping that is itself a key included; a key that is
-    a list or a mapping shows by its kind alone, `(a list)` or `(a mapping)`, unquoted, so the
-    output stays short whatever the key holds. A key tagged `!!str`, and a key YAML reads as `=`
-    or tagged `!!value`, is the same key as its text, and a second merge key is a duplicate
-    whatever the first one merges. A value or key YAML cannot
-    build, whatever the failure (a text its tag does not fit, a list under a scalar's tag, an
-    ordered map that holds a key twice, a key that cannot be hashed), fails the same reads with
-    `cannot build the value at line <n>`, the line of that node, and neither the value nor the
-    failure's text; inside a mapping or list under a tag the loader has no constructor for, a
-    key held twice and a value that cannot be built keep these words. A scanner, parser or
+    """A config file that holds a key twice in one mapping, set or ordered map (`!!omap`) fails a
+    scoped `config list`, plain and `--json`, and `status`, which reads the merged configuration
+    first, with the one line `Invalid YAML in <file>: duplicate key "<key>" at lines <a> and
+    <b>`: the lines of the first entry and of the duplicate, from 1 (`at line <a>` when both are
+    on one line, an alias key at its anchor), the key as a row shows it (a remote name, under a
+    `remotes` key matched by its text, a key tagged `!!str` or under a tag the loader has no
+    constructor for, such as `!custom`, `!!foo` or `!!value`, of the top level, of a mapping a
+    merge key gives it or a list of its merge list holds at any depth, or of a top level that is
+    an ordered map, in a mapping or an ordered map
+    under it, that a merge key inside it names or that a list of such a merge list holds at any
+    depth, by the remote name rule, any other key by the config key rule), and no value, at any
+    depth, in a mapping that is itself a key included; a
+    key written as a list or a mapping, an ordered map included, shows by its YAML kind alone,
+    `(a list)` or `(a mapping)`, unquoted, so the output stays short whatever the key holds. A
+    key tagged `!!str`, and a key YAML reads as `=` or tagged `!!value`, is the same key as its
+    text, and a second merge key is a duplicate whatever the first one merges. A value or key
+    YAML cannot build, whatever the failure (a text its tag does not fit, a list under a scalar's
+    tag, an ordered-map entry that holds two pairs, a key that cannot be hashed), fails the same
+    reads with `cannot build the value at line <n>`, the line of that node, and neither the value
+    nor the failure's text; inside a mapping or list under a tag the loader has no constructor
+    for, a key held twice and a value that cannot be built keep these words. A scanner, parser or
     composer error keeps its words, but the name of an undefined alias shows by the config key
     rule, quoted as Python quotes text."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
@@ -555,6 +670,20 @@ def test_a_duplicate_key_or_a_value_that_cannot_be_built_fails_each_read_naming_
             id="masked-remote-name",
         ),
         pytest.param(
+            "local",
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_MERGED_INTO_REMOTES,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-an-ordered-map-a-merge-key-inside-remotes-names",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!omap\n- a: 1\n- !!str a: 2\n",
+            'duplicate key "a" at lines 2 and 3',
+            ("TaggedScalar",),
+            id="ordered-map-key-and-its-str-tagged-text",
+        ),
+        pytest.param(
             "local", _MERGE_KEY_TWICE, 'duplicate key "<<" at lines 4 and 5', (), id="merge-key"
         ),
         pytest.param(
@@ -597,12 +726,13 @@ def test_a_duplicate_key_or_a_value_that_cannot_be_built_fails_each_read_naming_
 def test_every_config_reader_refuses_a_duplicate_key_or_a_value_that_cannot_be_built(
     tmp_path: pathlib.Path, scope: str, raw_config: bytes, words: str, hidden: tuple[str, ...]
 ) -> None:
-    """A config file that holds a key twice in one mapping, or a value YAML cannot build, fails
-    every command that reads it with the one line a scoped `config list` gives, `Invalid YAML in
-    <file>: duplicate key "<key>" at lines <a> and <b>` or `cannot build the value at line <n>`,
-    exit 1, nothing on stdout and no value in any stream: the scoped listing and `config get`
-    with its scope, plain and `--json`, and each read of the merged configuration (`config get`
-    and `config list` without a scope, plain and `--json`, and `status`)."""
+    """A config file that holds a key twice in one mapping or ordered map, or a value YAML cannot
+    build, fails every command that reads it with the one line a scoped `config list` gives,
+    `Invalid YAML in <file>: duplicate key "<key>" at lines <a> and <b>` or `cannot build the
+    value at line <n>`, exit 1, nothing on stdout and no value in any stream: the scoped listing
+    and `config get` with its scope, plain and `--json`, and each read of the merged
+    configuration (`config get` and `config list` without a scope, plain and `--json`, and
+    `status`)."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     path = paths[scope]
     refusal = f"Error: Invalid YAML in {path}: {words}\n"
