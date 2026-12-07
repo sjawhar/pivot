@@ -1,0 +1,315 @@
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
+import pytest
+
+from tests import helpers
+
+if TYPE_CHECKING:
+    import pathlib
+
+
+_TIMESTAMPS = b"remotes:\n  a: 2026-01-01T00:00:00Z\nfoo: 2026-01-01T00:00:00Z\n"
+
+
+@pytest.mark.parametrize(
+    ("scope", "raw_config", "rows", "listed"),
+    [
+        pytest.param(
+            "local",
+            b"remotes:\n  a: 2026-01-01\n",
+            "remotes.a = 2026-01-01 (local)\n",
+            {"remotes": {"a": "2026-01-01"}},
+            id="row-8-date-remote-url",
+        ),
+        pytest.param(
+            "local",
+            _TIMESTAMPS,
+            "foo = 2026-01-01T00:00:00+00:00 (local)\n"
+            + "remotes.a = 2026-01-01T00:00:00+00:00 (local)\n",
+            {"remotes": {"a": "2026-01-01T00:00:00+00:00"}, "foo": "2026-01-01T00:00:00+00:00"},
+            id="row-9-timestamps",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!set {a: null, b: null}\n",
+            "foo = set(odict_keys(['a', 'b'])) (local)\n",
+            {"foo": "set(odict_keys(['a', 'b']))"},
+            id="row-10-set",
+        ),
+        pytest.param(
+            "global",
+            b"cache:\n  dir: 2026-01-01\n",
+            "cache.dir = 2026-01-01 (global)\n",
+            {"cache": {"dir": "2026-01-01"}},
+            id="row-11-global-date",
+        ),
+    ],
+)
+def test_scoped_config_list_json_writes_a_value_json_cannot_hold_as_its_plain_text(
+    tmp_path: pathlib.Path, scope: str, raw_config: bytes, rows: str, listed: dict[str, object]
+) -> None:
+    """A scoped JSON listing writes a date, a timestamp or a set as the text its plain row shows
+    for that value, and exits 0."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    text = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
+    as_json = helpers.run_pivot(root, home, "config", "list", f"--{scope}", "--json")
+
+    assert text.returncode == 0, text.stdout + text.stderr
+    assert text.stdout == rows, text.stdout
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert json.loads(as_json.stdout) == listed, as_json.stdout
+    output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
+    assert "Unexpected" not in output, output
+    assert paths[scope].read_bytes() == raw_config, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize(
+    ("scope", "raw_config", "options", "key", "shown", "source"),
+    [
+        pytest.param(
+            "local",
+            b"remotes:\n  a: 2026-01-01\n",
+            (),
+            "remotes.a",
+            "2026-01-01",
+            "local",
+            id="row-8-date-remote-url-effective",
+        ),
+        pytest.param(
+            "local",
+            b"remotes:\n  a: 2026-01-01\n",
+            ("--local",),
+            "remotes.a",
+            "2026-01-01",
+            "local",
+            id="row-8-date-remote-url-local",
+        ),
+        pytest.param(
+            "local",
+            _TIMESTAMPS,
+            (),
+            "remotes.a",
+            "2026-01-01T00:00:00+00:00",
+            "local",
+            id="row-9-timestamp-remote-url",
+        ),
+        pytest.param(
+            "local",
+            b"cache:\n  dir: 2026-01-01T00:00:00Z\n",
+            (),
+            "cache.dir",
+            "2026-01-01T00:00:00+00:00",
+            "local",
+            id="row-9b-timestamp-cache-dir",
+        ),
+        pytest.param(
+            "global",
+            b"cache:\n  dir: 2026-01-01\n",
+            ("--global",),
+            "cache.dir",
+            "2026-01-01",
+            "global",
+            id="row-11-global-date-cache-dir",
+        ),
+    ],
+)
+def test_config_get_json_writes_a_value_json_cannot_hold_as_its_plain_text(
+    tmp_path: pathlib.Path,
+    scope: str,
+    raw_config: bytes,
+    options: tuple[str, ...],
+    key: str,
+    shown: str,
+    source: str,
+) -> None:
+    """`config get --json` writes a date or a timestamp as the text plain `config get` shows for
+    it, and exits 0."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    text = helpers.run_pivot(root, home, "config", "get", *options, key)
+    as_json = helpers.run_pivot(root, home, "config", "get", *options, "--json", key)
+
+    assert text.returncode == 0, text.stdout + text.stderr
+    assert text.stdout == f"{key} = {shown} ({source})\n", text.stdout
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert json.loads(as_json.stdout) == {
+        "key": key,
+        "value": shown,
+        "source": source,
+    }, as_json.stdout
+    output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
+    assert "Unexpected" not in output, output
+    assert paths[scope].read_bytes() == raw_config, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize(
+    "raw_config", [pytest.param(b"cache:\n  dir: 2026-01-01\n", id="row-11a-global-date-cache-dir")]
+)
+def test_merged_config_list_json_refuses_a_value_the_model_refuses(
+    tmp_path: pathlib.Path, raw_config: bytes
+) -> None:
+    """The merged JSON listing passes the config model, which refuses a date for `cache.dir`: it
+    exits 1 and names the key and the global file that holds it."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {"global": raw_config})
+
+    refused = helpers.run_pivot(root, home, "config", "list", "--json")
+
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    assert f"Invalid config cache.dir in {paths['global']}: " in refused.stderr, refused.stderr
+    assert "Unexpected" not in refused.stdout + refused.stderr, refused.stdout + refused.stderr
+    assert paths["global"].read_bytes() == raw_config, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize(
+    ("files", "listed"),
+    [
+        pytest.param(
+            {
+                "local": b"foo: .nan\n"
+                + b"bar: .inf\n"
+                + b"baz: !!binary aGVsbG8=\n"
+                + b"qux: !custom hi\n"
+                + b"remotes: !!set {a: null}\n"
+            },
+            {"foo": "NaN", "bar": "Infinity", "baz": "b'hello'", "qux": "hi", "remotes": "a set"},
+            id="row-12-non-finite-bytes-tagged-set",
+        ),
+        pytest.param(
+            {
+                "local": b"foo: text\n"
+                + b"n: 5\n"
+                + b"b: true\n"
+                + b"l: [1, a]\n"
+                + b"m: {x: 1}\n"
+                + b"z: null\n"
+                + b"e: {}\n"
+                + b"f: []\n"
+            },
+            {
+                "foo": "text",
+                "n": 5,
+                "b": True,
+                "l": [1, "a"],
+                "m": {"x": 1},
+                "z": None,
+                "e": {},
+                "f": [],
+            },
+            id="row-13-json-values",
+        ),
+        pytest.param(
+            {"local": b"resources:\n  2026-01-01: 1\n"},
+            {"resources": {"2026-01-01": 1}},
+            id="row-14-date-resource-name",
+        ),
+        pytest.param(
+            {"local": b"2026-01-01: x\n"}, {"2026-01-01": "x"}, id="row-15c-top-level-date-key"
+        ),
+        pytest.param(
+            {"local": b"foo: [{2026-01-01: 1}]\n"},
+            {"foo": [{"2026-01-01": 1}]},
+            id="row-15c-date-key-in-a-list",
+        ),
+        pytest.param(
+            {"local": b"foo:\n  ? [a, b]\n  : 1\n"},
+            {"foo": {"('a', 'b')": 1}},
+            id="row-15c-complex-key",
+        ),
+        pytest.param({}, {}, id="row-16-no-project-file"),
+        pytest.param({"local": b""}, {}, id="row-16-empty-project-file"),
+    ],
+)
+def test_local_config_list_json_writes_every_value_and_key_of_the_project_file(
+    tmp_path: pathlib.Path, files: dict[str, bytes], listed: dict[str, object]
+) -> None:
+    """`config list --local --json` keeps text, numbers, booleans, null, lists and mappings as
+    JSON, writes any other value as its plain text, and writes a key that is not text as the
+    plain form's text of that key object."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, files)
+
+    as_json = helpers.run_pivot(root, home, "config", "list", "--local", "--json")
+
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert json.loads(as_json.stdout) == listed, as_json.stdout
+    assert "Unexpected" not in as_json.stdout + as_json.stderr, as_json.stdout + as_json.stderr
+    assert {scope: paths[scope].read_bytes() for scope in files} == files, (
+        "Inspection rewrote config"
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_config", [pytest.param(b"resources:\n  2026-01-01: 1\n", id="row-14-date-resource-name")]
+)
+def test_config_get_json_writes_a_mapping_key_that_is_not_text_as_text(
+    tmp_path: pathlib.Path, raw_config: bytes
+) -> None:
+    """`config get --json` writes a mapping whose key YAML reads as a date with that key as its
+    text, and exits 0."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {"local": raw_config})
+
+    as_json = helpers.run_pivot(root, home, "config", "get", "--json", "resources")
+
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert json.loads(as_json.stdout) == {
+        "key": "resources",
+        "value": {"2026-01-01": 1},
+        "source": "local",
+    }, as_json.stdout
+    assert "Unexpected" not in as_json.stdout + as_json.stderr, as_json.stdout + as_json.stderr
+    assert paths["local"].read_bytes() == raw_config, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "pairs"),
+    [
+        pytest.param(
+            b"resources:\n  2026-01-01: 1\n  '2026-01-01': 2\n",
+            [("resources", [("2026-01-01:1", 1), ("2026-01-01", 2)])],
+            id="row-15-date-and-text",
+        ),
+        pytest.param(
+            b"resources:\n  2026-01-01: 1\n  '2026-01-01': 2\n  '2026-01-01:1': 3\n",
+            [("resources", [("2026-01-01:2", 1), ("2026-01-01", 2), ("2026-01-01:1", 3)])],
+            id="row-15-date-text-and-numbered-text",
+        ),
+        pytest.param(
+            b"resources:\n  5: 1\n  '5': 2\n",
+            [("resources", [("5:1", 1), ("5", 2)])],
+            id="row-15a-integer-and-text",
+        ),
+        pytest.param(
+            b"resources:\n  true: 1\n  'true': 2\n",
+            [("resources", [("true:1", 1), ("true", 2)])],
+            id="row-15a-boolean-and-text",
+        ),
+        pytest.param(
+            b"resources:\n  null: 1\n  'null': 2\n",
+            [("resources", [("null:1", 1), ("null", 2)])],
+            id="row-15a-null-and-text",
+        ),
+        pytest.param(
+            b"remotes:\n  7: s3://a/x\n  '7': s3://b/x\n",
+            [("remotes", [("7", "s3://a/x"), ("***:2", "s3://b/x")])],
+            id="row-15b-remote-integer-and-text",
+        ),
+    ],
+)
+def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
+    tmp_path: pathlib.Path, raw_config: bytes, pairs: list[tuple[str, object]]
+) -> None:
+    """A key that is not text, whose text a text key of the same mapping or a key already written
+    holds, is written as that text followed by `:<n>`, the smallest whole number from 1 that
+    gives a key no other holds; the keys of `remotes` keep their position-numbered `***:<n>`
+    form. Every entry stays, in file order."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {"local": raw_config})
+
+    as_json = helpers.run_pivot(root, home, "config", "list", "--local", "--json")
+
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert json.loads(as_json.stdout, object_pairs_hook=list) == pairs, as_json.stdout
+    assert "Unexpected" not in as_json.stdout + as_json.stderr, as_json.stdout + as_json.stderr
+    assert paths["local"].read_bytes() == raw_config, "Inspection rewrote config"
