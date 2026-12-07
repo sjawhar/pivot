@@ -174,13 +174,16 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     cloudpickle alone; a lazy proxy answers the read by loading its target, so a target that fails
     to load fails the payload, as under cloudpickle alone. cloudpickle also reads `__class__`
     while it scans the captured globals and closure values of a function it sends by value, and
-    for any class it classifies, by value or by reference. Only code that a worker or a pool's
-    child alone runs sorts payloads by `type(obj)` (`core._of_type`) rather than `isinstance`:
-    the override's choice of what goes by value (`core._forking_reducer_override`), so an object
-    it leaves to `ForkingPickler` is not asked for its `__class__`, and the search for a module
-    version's namespace (`core._imported_namespace`, `core._module_version`, `core._code_reached`).
-    `core._module_holding` keeps `isinstance` for the entries of `sys.modules`, as cloudpickle's
-    `_whichmodule` does: it resolves the module that holds an object, not a payload's type.
+    for any class it classifies, by value or by reference. The override's first gate
+    (`core._forking_reducer_override`, `_CLASS_FUNCTION_OR_TYPEVAR`) judges by `type(obj)` alone,
+    so no object other than a class, a function or a `TypeVar` is asked for its `__class__`
+    there. The search for a module version's namespace (`core._imported_namespace`,
+    `core._module_version`, `core._code_reached`), which only a worker or a pool's child runs,
+    judges by type too (`core._of_type`). `core._sent_by_value`, which the override then asks
+    about a class, a function or a `TypeVar`, keeps `isinstance`, as `core.Pickler`'s probe and
+    `job_reducers` share it; so does `core._module_holding`, for the entries of `sys.modules`, as
+    cloudpickle's `_whichmodule` does: it resolves the module that holds an object, not a
+    payload's type.
   - The namespaces read cloudpickle internals: the reduce value its private
     `Pickler._dynamic_function_reduce` gives a function (`core._FunctionReduce`), which
     `core._JobPickler` overrides and, for a function that has a version, refuses with a

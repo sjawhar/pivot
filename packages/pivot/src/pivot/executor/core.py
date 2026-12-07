@@ -762,11 +762,8 @@ def _of_type[T](obj: object, kind: type[T]) -> typing.TypeIs[T]:
     """Whether ``obj``'s type is ``kind`` or a subclass of it, judged by its type alone, never by
     ``isinstance`` (a class pattern of ``match``): where the type does not match, ``isinstance``
     reads ``obj.__class__`` through the object's own ``__getattribute__``, which a lazy proxy (a
-    ``lazy_object_proxy.Proxy``) answers by loading its target. A target that fails to load would
-    then fail a pickle or a load that only a worker and its pools' children make: a pickle, where
-    ``_forking_reducer_override`` picks what goes by value and ``_JobPickler`` finds a function's
-    or a module's version (``_module_version``), and a load during a job, which searches the
-    job's own code for that version (``_code_reached``)."""
+    ``lazy_object_proxy.Proxy``) answers by loading its target, so a target that fails to load
+    fails the pickle or the load that asked."""
     return issubclass(type(obj), kind)
 
 
