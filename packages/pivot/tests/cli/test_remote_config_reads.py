@@ -207,6 +207,32 @@ def _helper_error_lines(stderr: str) -> list[str]:
             pytest.raises(exceptions.RemoteNotFoundError, match=r"^No remotes configured\."),
             id="tagged-remotes-key-in-the-global-file",
         ),
+        pytest.param(
+            {
+                _PROJECT: "remotes:\n  origin: s3://good/y\n  backup: s3://good/z\n"
+                + "!!str default_remote: origin\n"
+            },
+            (),
+            "  origin: s3://good/y (default)\n  backup: s3://good/z\n",
+            {"origin": ("s3://good/y", "local"), "backup": ("s3://good/z", "local")},
+            "origin",
+            "s3://good/y",
+            contextlib.nullcontext(),
+            id="str-tagged-default-remote-key",
+        ),
+        pytest.param(
+            {
+                _GLOBAL: "remotes:\n  origin: s3://good/y\n  backup: s3://good/z\n"
+                + "!!str default_remote: origin\n"
+            },
+            (),
+            "  origin: s3://good/y (default)\n  backup: s3://good/z\n",
+            {"origin": ("s3://good/y", "global"), "backup": ("s3://good/z", "global")},
+            "origin",
+            "s3://good/y",
+            contextlib.nullcontext(),
+            id="str-tagged-default-remote-key-in-the-global-file",
+        ),
     ],
 )
 def test_remote_list_and_config_list_show_the_same_remotes(
@@ -392,36 +418,3 @@ def test_remote_list_and_config_list_fail_with_the_same_error(
     monkeypatch.setattr(project, "_project_root_cache", root)
     with pytest.raises(error_type, match=lookup_pattern.format(**escaped)):
         remote_config.get_remote_url()
-
-
-_TWO_REMOTES_STR_TAGGED_DEFAULT = (
-    "remotes:\n  origin: s3://good/y\n  backup: s3://good/z\n!!str default_remote: origin\n"
-)
-
-
-@pytest.mark.parametrize(
-    ("files", "source"),
-    [
-        pytest.param({_PROJECT: _TWO_REMOTES_STR_TAGGED_DEFAULT}, "local", id="project-file"),
-        pytest.param({_GLOBAL: _TWO_REMOTES_STR_TAGGED_DEFAULT}, "global", id="global-file"),
-    ],
-)
-def test_a_str_tagged_default_remote_key_names_the_default_remote(
-    tmp_path: pathlib.Path, files: dict[str, str], source: str
-) -> None:
-    """A `default_remote` key tagged `!!str`, in the project file or in the global file alone,
-    names the default remote of two: `remote list` marks it, the merged `config list` shows it
-    labeled with that file, and `push --dry-run` resolves it."""
-    root, home = _helper_project(tmp_path, files)
-
-    remote_listing = helpers.run_pivot(root, home, "remote", "list")
-    config_listing = helpers.run_pivot(root, home, "config", "list")
-    push = helpers.run_pivot(root, home, "push", "--dry-run")
-
-    assert remote_listing.returncode == 0, remote_listing.stdout + remote_listing.stderr
-    assert remote_listing.stdout == "  origin: s3://good/y (default)\n  backup: s3://good/z\n"
-    assert config_listing.returncode == 0, config_listing.stdout + config_listing.stderr
-    shown_default = [row[0] for row in _DEFAULT_ROW.finditer(config_listing.stdout)]
-    assert shown_default == [f"default_remote = origin ({source})"], config_listing.stdout
-    assert push.returncode == 0, push.stdout + push.stderr
-    assert "No default remote set" not in push.stderr, push.stdout + push.stderr

@@ -1,6 +1,7 @@
 import os
 import pathlib
 import stat
+import traceback
 from typing import Any
 
 import pytest
@@ -32,18 +33,36 @@ def test_parse_dotted_key_remotes() -> None:
 # --- parse_yaml tests ---
 
 
-def test_parse_yaml_names_a_duplicate_key_in_bytes_by_its_two_lines() -> None:
-    """Bytes, as `parse_config_yaml` passes them, holding a key twice: the error names the key
-    and the lines of its two entries, no value, and carries no ruamel error, whose text shows
-    the values."""
+@pytest.mark.parametrize(
+    ("raw_config", "words"),
+    [
+        pytest.param(
+            b"foo:\n  b: 2\n  a: 1\n  a: 3\n",
+            'duplicate key "a" at lines 3 and 4',
+            id="duplicate-key",
+        ),
+        pytest.param(
+            b"foo: !!int 's3://u:SEC RET@b/x'\n",
+            "cannot build the value at line 1",
+            id="value-that-cannot-be-built",
+        ),
+    ],
+)
+def test_parse_yaml_refuses_bytes_in_words_whose_error_chain_shows_no_value(
+    raw_config: bytes, words: str
+) -> None:
+    """Bytes, as `parse_config_yaml` passes them, holding a key twice or a value YAML cannot
+    build: the error gives the words alone, and its cause is an error holding those words, so
+    the chain a traceback prints shows no value, and no text of the failure that showed it."""
     with pytest.raises(exceptions.ConfigError) as exc_info:
-        config_files.parse_yaml(b"foo:\n  b: 2\n  a: 1\n  a: 3\n", "remote config", as_dict=False)
+        config_files.parse_yaml(raw_config, "remote config", as_dict=False)
 
-    assert str(exc_info.value) == (
-        'Invalid YAML in remote config: duplicate key "a" at lines 3 and 4'
+    assert str(exc_info.value) == f"Invalid YAML in remote config: {words}"
+    assert str(exc_info.value.__cause__) == words, exc_info.value.__cause__
+    printed = "".join(traceback.format_exception(exc_info.value))
+    assert [part for part in ("SEC RET", "original value", "int()") if part in printed] == [], (
+        printed
     )
-    assert exc_info.value.__cause__ is None, exc_info.value.__cause__
-    assert exc_info.value.__context__ is None, exc_info.value.__context__
 
 
 def test_parse_yaml_reads_a_str_tagged_key_as_its_text_at_every_depth() -> None:

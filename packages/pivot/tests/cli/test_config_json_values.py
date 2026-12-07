@@ -29,6 +29,9 @@ _STR_TAGGED_KEYS_INSIDE_A_VALUE = (
 _TAGGED_REMOTES_KEY = b"!custom remotes: {'u:pw@h': s3://good/x}\n"
 _STR_TAGGED_REMOTES_KEY = b"!!str remotes: {'u:pw@h': s3://good/x}\n"
 _TAGGED_DEFAULT_REMOTE_KEY = b"!custom default_remote: origin\n"
+_REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: {b: s3://good/b}\n"
+# One mapping that two keys hold by an alias: shared, it holds no key that leads back to it
+_SHARED_MAPPING = b"d: &d {a: 1}\nx: *d\ny: *d\n"
 
 
 def test_merged_config_list_json_refuses_a_value_the_model_refuses(tmp_path: pathlib.Path) -> None:
@@ -368,6 +371,61 @@ def test_local_config_list_json_writes_every_value_and_key_of_the_project_file(
         ),
         pytest.param(
             "local",
+            b"core: {max_workers: 2}\n!custom core: {state_dir: /tmp/x}\n",
+            ("--local",),
+            "core.state_dir",
+            "/tmp/x",
+            "/tmp/x",
+            "local",
+            (),
+            id="tagged-twin-holding-the-rest-of-the-key",
+        ),
+        pytest.param(
+            "local",
+            b"!custom core: {state_dir: /tmp/t}\ncore: {state_dir: /tmp/p}\n",
+            ("--local",),
+            "core.state_dir",
+            "/tmp/p",
+            "/tmp/p",
+            "local",
+            (),
+            id="text-key-first-where-both-twins-hold-the-rest-of-the-key",
+        ),
+        pytest.param(
+            "local",
+            b"core: {state_dir: null}\n!custom core: {state_dir: /tmp/x}\n",
+            ("--local",),
+            "core.state_dir",
+            "(not set)",
+            None,
+            "local",
+            (),
+            id="null-under-the-text-key-is-found",
+        ),
+        pytest.param(
+            "local",
+            _REMOTES_BESIDE_ITS_TAGGED_TWIN,
+            ("--local",),
+            "remotes.b",
+            "s3://good/b",
+            "s3://good/b",
+            "local",
+            (),
+            id="remote-under-the-tagged-twin-of-remotes",
+        ),
+        pytest.param(
+            "global",
+            _REMOTES_BESIDE_ITS_TAGGED_TWIN,
+            ("--global",),
+            "remotes.b",
+            "s3://good/b",
+            "s3://good/b",
+            "global",
+            (),
+            id="remote-under-the-tagged-twin-of-remotes-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
             b"remotes:\n  !custom origin: s3://good/y\n",
             ("--local",),
             "remotes.origin",
@@ -418,9 +476,10 @@ def test_config_get_writes_every_value_and_key_inside_a_value_in_both_forms(
     list, show as their text, and each key and set member that holds `://` as its text up to the
     first `://`, then `***`, through every mapping, list and set of the value, a tagged key or
     member (`!custom a`) as its text first. A set shows as `{<member>, …}`, which `--json` writes
-    as text. `--local` and `--global` match each part of the key by a key's text, so a tagged
-    key is found; the merged read without a scope keeps a tagged key apart from its text. Both
-    exit 0."""
+    as text. `--local` and `--global` try, for each part of the key, the text key of that text
+    first, then each tagged key whose text it is, in file order, and take the first that leads
+    to the rest of the key (a null value is found); the merged read without a scope keeps a
+    tagged key apart from its text. Both exit 0."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
     text = helpers.run_pivot(root, home, "config", "get", *options, key)
@@ -768,6 +827,14 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
+            b"resources: {!custom a: 2, a: 1}\n",
+            "resources.a = 2 (local)\nresources.a = 1 (local)\n",
+            [("resources", [("a:1", 2), ("a", 1)])],
+            (),
+            id="tagged-key-before-its-text",
+        ),
+        pytest.param(
+            "local",
             b"a: 1\n!custom a: 2\n",
             "a = 1 (local)\na = 2 (local)\n",
             [("a", 1), ("a:1", 2)],
@@ -878,6 +945,22 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
             ("someuser", "bad@name"),
             id="url-value-and-masked-remote-name",
         ),
+        pytest.param(
+            "local",
+            _SHARED_MAPPING,
+            "d.a = 1 (local)\nx.a = 1 (local)\ny.a = 1 (local)\n",
+            [("d", [("a", 1)]), ("x", [("a", 1)]), ("y", [("a", 1)])],
+            (),
+            id="mapping-two-keys-share",
+        ),
+        pytest.param(
+            "global",
+            _SHARED_MAPPING,
+            "d.a = 1 (global)\nx.a = 1 (global)\ny.a = 1 (global)\n",
+            [("d", [("a", 1)]), ("x", [("a", 1)]), ("y", [("a", 1)])],
+            (),
+            id="mapping-two-keys-share-in-the-global-file",
+        ),
     ],
 )
 def test_scoped_config_list_shows_each_key_by_the_key_rule_in_both_forms(
@@ -895,11 +978,12 @@ def test_scoped_config_list_shows_each_key_by_the_key_rule_in_both_forms(
     date, a timestamp, a set) as the text its plain row shows, and a non-finite float as `"NaN"`
     or `"Infinity"`. Every key under a tag (`!custom a`), at any depth, is read as its text, so
     a tagged `remotes` is masked as `remotes` is and a tagged `core.state_dir` of the global file
-    is ignored as that key is; a tagged key whose text its mapping already holds stays an entry
-    of its own, shown as that text. Rows sort by the text they show, so rows that show one text
-    keep their file order. A `--json` key the rule changes, or a tagged key whose text its
-    mapping already holds, gets `:<n>` when a key written as it is or a key already written
-    holds its text. A value keeps its own mask and a remote name its `***:<n>` form."""
+    is ignored as that key is; a tagged key whose text its mapping already holds, before or
+    after it, stays an entry of its own, shown as that text. Rows sort by the text they show,
+    so rows that show one text keep their file order. A `--json` key the rule changes, or a
+    tagged key whose text its mapping already holds, gets `:<n>` when a key written as it is or
+    a key already written holds its text. A value keeps its own mask and a remote name its
+    `***:<n>` form. A mapping that two keys share by an alias lists under each of them."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
     text = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
@@ -913,6 +997,126 @@ def test_scoped_config_list_shows_each_key_by_the_key_rule_in_both_forms(
     assert "Unexpected" not in output, output
     assert [part for part in hidden if part in output] == [], output
     assert paths[scope].read_bytes() == raw_config, "Inspection rewrote config"
+
+
+def _helper_config_readers(scope: str, key: str) -> list[tuple[str, ...]]:
+    """Each command that reads the config file of ``scope``: the scoped listing and `config get`
+    of ``key`` with that scope, plain and `--json`, then the readers of the merged
+    configuration."""
+    flag = f"--{scope}"
+    return [
+        ("config", "list", flag),
+        ("config", "list", flag, "--json"),
+        ("config", "get", flag, key),
+        ("config", "get", flag, "--json", key),
+        ("config", "get", key),
+        ("config", "get", "--json", key),
+        ("config", "list"),
+        ("config", "list", "--json"),
+        ("status",),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("scope", "raw_config", "key"),
+    [
+        pytest.param(
+            "local", b"&r\ncore: *r\n", "core.state_dir", id="top-level-mapping-under-a-key"
+        ),
+        pytest.param(
+            "local", b"&r\nremotes: *r\n", "core.state_dir", id="top-level-mapping-as-remotes"
+        ),
+        pytest.param(
+            "local", b"&r\nresources: *r\n", "resources", id="top-level-mapping-as-resources"
+        ),
+        pytest.param("local", b"a: &x\n  b: *x\n", "core.state_dir", id="nested-mapping"),
+        pytest.param(
+            "local", b"&r\nfoo: [*r]\n", "core.state_dir", id="top-level-mapping-in-a-list"
+        ),
+        pytest.param("local", b"a: &x [1, *x]\n", "core.state_dir", id="nested-list"),
+        pytest.param(
+            "local",
+            b"a: 1\na: 2\nb: &x [*x]\n",
+            "core.state_dir",
+            id="after-a-key-held-twice",
+        ),
+        pytest.param(
+            "local",
+            b"c: !!int nope\nb: &x [*x]\nfoo: [\n",
+            "core.state_dir",
+            id="after-a-value-that-cannot-be-built-before-a-syntax-error",
+        ),
+        pytest.param(
+            "global",
+            b"&r\ncore: *r\n",
+            "core.state_dir",
+            id="top-level-mapping-under-a-key-global-file",
+        ),
+        pytest.param(
+            "global",
+            b"&r\nremotes: *r\n",
+            "core.state_dir",
+            id="top-level-mapping-as-remotes-global-file",
+        ),
+        pytest.param(
+            "global",
+            b"&r\nresources: *r\n",
+            "resources",
+            id="top-level-mapping-as-resources-global-file",
+        ),
+        pytest.param(
+            "global", b"a: &x\n  b: *x\n", "core.state_dir", id="nested-mapping-global-file"
+        ),
+        pytest.param(
+            "global",
+            b"&r\nfoo: [*r]\n",
+            "core.state_dir",
+            id="top-level-mapping-in-a-list-global-file",
+        ),
+        pytest.param("global", b"a: &x [1, *x]\n", "core.state_dir", id="nested-list-global-file"),
+    ],
+)
+def test_every_config_reader_refuses_a_mapping_or_list_that_holds_itself(
+    tmp_path: pathlib.Path, scope: str, raw_config: bytes, key: str
+) -> None:
+    """A config file in which a mapping or list holds itself through an alias, directly or
+    through other mappings and lists, at any depth, fails every command that reads it in one
+    line naming the file, in the same words for a list, exit 1: the scoped listing and
+    `config get` with its scope, plain and `--json`, and each read of the merged configuration
+    (`config get` and `config list` without a scope, plain and `--json`, and `status`). A read
+    meets every alias before it builds a value, so this refusal comes before a key held twice
+    or a value that cannot be built, wherever they stand, and before a syntax error after the
+    alias."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+    path = paths[scope]
+    refusal = f"Error: Invalid config in {path}: a mapping holds itself\n"
+
+    procs = {
+        " ".join(command): helpers.run_pivot(root, home, *command)
+        for command in _helper_config_readers(scope, key)
+    }
+
+    got = {words: (proc.returncode, proc.stdout, proc.stderr) for words, proc in procs.items()}
+    assert got == dict.fromkeys(procs, (1, "", refusal)), got
+    assert path.read_bytes() == raw_config, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_every_config_reader_reads_a_mapping_two_keys_share(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """A mapping that two keys hold by an alias holds no key that leads back to it: every
+    command that reads the file reads it, exit 0, with nothing on stderr."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _SHARED_MAPPING})
+
+    procs = {
+        " ".join(command): helpers.run_pivot(root, home, *command)
+        for command in _helper_config_readers(scope, "core.state_dir")
+    }
+
+    got = {words: (proc.returncode, proc.stderr) for words, proc in procs.items()}
+    assert got == dict.fromkeys(procs, (0, "")), got
+    assert paths[scope].read_bytes() == _SHARED_MAPPING, "Inspection rewrote config"
 
 
 @pytest.mark.parametrize(

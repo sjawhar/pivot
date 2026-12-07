@@ -184,6 +184,18 @@ def test_merged_config_list_refuses_a_remote_name_the_model_refuses(
             ["resources.gpu = 1 (global)"],
             id="tagged-key-kept-apart-from-its-text",
         ),
+        pytest.param(
+            {"local": b"!!str default_remote: origin\n"},
+            "default_remote ",
+            ["default_remote = origin (local)"],
+            id="str-tagged-default-remote-key",
+        ),
+        pytest.param(
+            {"global": b"!!str default_remote: origin\n"},
+            "default_remote ",
+            ["default_remote = origin (global)"],
+            id="str-tagged-default-remote-key-in-the-global-file",
+        ),
     ],
 )
 def test_merged_config_list_labels_each_row_with_the_file_in_effect(
@@ -205,6 +217,68 @@ def test_merged_config_list_labels_each_row_with_the_file_in_effect(
     assert {scope: paths[scope].read_bytes() for scope in files} == files, (
         "Inspection rewrote config"
     )
+
+
+# The warning a config command prints inside a project whose merged configuration holds a global
+# `core.state_dir`
+_GLOBAL_STATE_DIR_IGNORED = "core.state_dir in <global file> is ignored; set it in <project file>\n"
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "got", "listed", "warning"),
+    [
+        pytest.param(
+            b"core: {max_workers: 2}\n!custom core: {state_dir: /tmp/x}\n",
+            "core.state_dir = /tmp/x (global, ignored)\n",
+            "core.max_workers = 2 (global)\ncore.state_dir = /tmp/x (global, ignored)\n",
+            "",
+            id="tagged-twin-holding-state-dir",
+        ),
+        pytest.param(
+            b"!custom core: {state_dir: /tmp/t}\ncore: {state_dir: /tmp/p}\n",
+            "core.state_dir = /tmp/p (global, ignored)\n",
+            "core.state_dir = /tmp/t (global, ignored)\n"
+            + "core.state_dir = /tmp/p (global, ignored)\n",
+            _GLOBAL_STATE_DIR_IGNORED,
+            id="both-twins-holding-state-dir",
+        ),
+        pytest.param(
+            b"core: {state_dir: a, !custom state_dir: b}\n",
+            "core.state_dir = a (global, ignored)\n",
+            "core.state_dir = a (global, ignored)\ncore.state_dir = b (global, ignored)\n",
+            _GLOBAL_STATE_DIR_IGNORED,
+            id="state-dir-key-and-its-tagged-twin",
+        ),
+        pytest.param(
+            b"core: {!custom state_dir: /x}\n",
+            "core.state_dir = /x (global, ignored)\n",
+            "core.state_dir = /x (global, ignored)\n",
+            "",
+            id="tagged-state-dir-key",
+        ),
+    ],
+)
+def test_global_state_dir_is_ignored_inside_a_project_whatever_its_key_s_tag(
+    tmp_path: pathlib.Path, raw_config: bytes, got: str, listed: str, warning: str
+) -> None:
+    """Inside a project, `config get --global core.state_dir` and `config list --global` label
+    each value whose key path's text is `core.state_dir` `(global, ignored)`, under a key with a
+    tag YAML does not define (`!custom core`) too; `config get` takes the text key first. The
+    warning that the value is ignored prints only where the merged configuration holds it,
+    under keys with no such tag."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {"global": raw_config})
+    warned = warning.replace("<global file>", str(paths["global"])).replace(
+        "<project file>", str(paths["local"])
+    )
+
+    get = helpers.run_pivot(root, home, "config", "get", "--global", "core.state_dir")
+    listing = helpers.run_pivot(root, home, "config", "list", "--global")
+
+    for proc, shown in ((get, got), (listing, listed)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout == shown, proc.stdout
+        assert proc.stderr == warned, proc.stderr
+    assert paths["global"].read_bytes() == raw_config, "Inspection rewrote config"
 
 
 def test_merged_config_list_labels_rows_of_plain_keys(tmp_path: pathlib.Path) -> None:
