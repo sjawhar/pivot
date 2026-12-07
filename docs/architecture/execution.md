@@ -222,7 +222,10 @@ ends, not during the next stage. The worker repeats the checks after a pass that
 work or changed the live executors or their submission counts, since a callback can submit to
 an executor checked earlier or create another. With no pools or children it returns after one pass.
 The records it reads are private to CPython 3.13 and loky below 3.8;
-`test_job_end_wait_private_records_match_cpython_and_loky` checks their form.
+`test_job_end_wait_process_executor_private_records_match_cpython_and_loky`,
+`test_job_end_wait_process_pool_private_records_match_cpython` and
+`test_job_end_wait_process_manager_private_records_match_cpython` check their form on live
+executors, pools and managers.
 Pivot has no stage timeout: work that never finishes holds its stage until Ctrl-C or the
 coordinator stops the worker.
 

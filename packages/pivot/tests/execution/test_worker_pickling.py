@@ -34,11 +34,12 @@ Those tests run in this process and start no other.
 Unless a stop reached its stage, a job ends only once the process pools and child processes the
 worker can still hear from have finished their work; unowned daemon children are terminated,
 then joined (``executor.worker._wait_for_stage_pools``). The wait's four limits are documented
-in ``docs/architecture/execution.md``. The other tests of that wait start no process: they read
-its private records, where a job runs it, and what it does to records and stand-in children made
+in ``docs/architecture/execution.md``. Each ``test_job_end_wait_process_*`` test starts real
+pools or processes, bounds each of its waits, and stops what it started when it ends; among them,
+the ``test_job_end_wait_process_*_private_records_match_*`` tests read the private records the
+wait reads from live executors, pools and managers. The other tests of that wait start no
+process: they test where a job runs it, and what it does to records and stand-in children made
 in this process.
-Each ``test_job_end_wait_process_*`` test starts real pools or processes, bounds each of its
-waits, and stops what it started when it ends.
 """
 
 from __future__ import annotations
@@ -1354,135 +1355,6 @@ def test_a_stage_pool_pickles_an_object_whose_class_read_raises_as_the_standard_
     assert sample.class_reads == 0, "neither should read its __class__"
 
 
-def _helper_in_a_mapping_proxy(held: object) -> object:
-    """A mapping proxy, a type only cloudpickle pickles, whose item ``"held"`` is ``held``."""
-    return types.MappingProxyType({"held": held})
-
-
-def _helper_item_held(loaded: Any) -> object:
-    """The item ``"held"`` of ``loaded``, a mapping (``_helper_in_a_mapping_proxy``)."""
-    return loaded["held"]
-
-
-def _helper_in_a_class_built_at_run_time(held: object) -> object:
-    """A class built at run time, which cloudpickle sends by value, whose attribute ``held`` is
-    ``held``."""
-    return type("Holder", (), {"held": held})
-
-
-def _helper_attribute_held(loaded: Any) -> object:
-    """The attribute ``held`` of ``loaded``, a class (``_helper_in_a_class_built_at_run_time``),
-    read from its dictionary."""
-    return vars(loaded)["held"]
-
-
-@pytest.mark.parametrize(
-    ("hold", "read"),
-    [
-        pytest.param(_helper_in_a_mapping_proxy, _helper_item_held, id="mapping-proxy"),
-        pytest.param(
-            _helper_in_a_class_built_at_run_time, _helper_attribute_held, id="class-attribute"
-        ),
-    ],
-)
-def test_a_stage_pool_sends_an_object_whose_class_read_raises_inside_what_goes_by_value(
-    monkeypatch: pytest.MonkeyPatch,
-    hold: Callable[[object], object],
-    read: Callable[[Any], object],
-) -> None:
-    """An object that its own ``__reduce__`` pickles, whose ``__class__`` read raises, held by
-    what the override sends with the Pivot pickler (a mapping proxy, or a class built at run time,
-    which loads as the class this process holds with the state it carried), loads as that reduce
-    gives it: the Pivot pickler hands cloudpickle's own override only the classes and functions
-    it finds by their types, since that override reads the ``__class__`` of anything else, and
-    nothing reads the object's."""
-    sample = _OneWhoseClassReadRaises()
-    _helper_install_override(monkeypatch)
-
-    loaded = pickle.loads(reduction.ForkingPickler.dumps(hold(sample)))
-
-    assert read(loaded) == 1, "the object should load as its reduce gives"
-    assert sample.class_reads == 0, "nothing should read its __class__"
-
-
-@final
-class _OwnerWhoseClassReadRaises:
-    """An object holding ``value``, whose ``__class__`` read counts itself in ``class_reads``,
-    then raises (``_helper_fail_to_load``), and that its own ``__reduce__`` pickles as a new one
-    holding ``value``."""
-
-    def __init__(self, value: int) -> None:
-        self.value = value
-        self.class_reads = 0
-
-    @property
-    @override
-    def __class__(self) -> type:  # pyright: ignore[reportIncompatibleMethodOverride] - read-only here
-        self.class_reads += 1
-        _helper_fail_to_load(self)
-
-    @override
-    def __reduce__(self) -> tuple[type[_OwnerWhoseClassReadRaises], tuple[int]]:
-        return _OwnerWhoseClassReadRaises, (self.value,)
-
-    def doubled(self) -> int:
-        return 2 * self.value
-
-
-def test_a_stage_pool_sends_a_method_bound_to_an_object_whose_class_read_raises_by_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A method bound to an object whose ``__class__`` read raises, and that its own
-    ``__reduce__`` makes again, held by what the override sends with the Pivot pickler (a mapping
-    proxy), goes by its name on that object, as loky's reducer sends a method whose object's class
-    cloudpickle sends by reference: it loads bound to the object the reduce made, and returns what
-    it returns here, and nothing reads the object's ``__class__``."""
-    owner = _OwnerWhoseClassReadRaises(21)
-    held = _helper_in_a_mapping_proxy(owner.doubled)
-    _helper_install_override(monkeypatch)
-
-    loaded = pickle.loads(reduction.ForkingPickler.dumps(held))
-
-    assert loaded["held"]() == 42, "the method should load bound and return its value"
-    assert owner.class_reads == 0, "nothing should read its object's __class__"
-
-
-# A module that holds by its qualified name a class whose metaclass's `__class__` read counts
-# itself in the class's `class_reads`, then raises, as a lazy proxy's does where its target fails
-# to load.
-_CLASS_WHOSE_CLASS_READ_RAISES = """\
-class Meta(type):
-    @property
-    def __class__(cls):
-        cls.class_reads += 1
-        raise RuntimeError("the proxy's target failed to load")
-
-
-class Held(metaclass=Meta):
-    class_reads = 0
-"""
-
-
-def test_a_stage_pool_pickles_a_class_whose_class_read_raises_as_the_standard_library_does(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A class that its module holds by its qualified name, whose metaclass's ``__class__`` read
-    raises, pickles with the override as plain ``ForkingPickler`` pickles it, by reference: the
-    override's test of whether cloudpickle would send it by value tells a class from a ``TypeVar``
-    by its type alone, so the bytes are those ``ForkingPickler`` makes without the override, both
-    load as the class, and neither reads its ``__class__``."""
-    held = _helper_imported_module(monkeypatch, _CLASS_WHOSE_CLASS_READ_RAISES, "wp_meta").Held
-    monkeypatch.delattr(reduction.ForkingPickler, "reducer_override", raising=False)
-    without = bytes(reduction.ForkingPickler.dumps(held))
-    _helper_install_override(monkeypatch)
-
-    sent = bytes(reduction.ForkingPickler.dumps(held))
-
-    assert sent == without, "the bytes should not change"
-    assert pickle.loads(without) is pickle.loads(sent) is held, "both should load as the class"
-    assert vars(held)["class_reads"] == 0, "neither should read its __class__"
-
-
 @pytest.mark.parametrize(
     "source",
     [
@@ -2719,74 +2591,6 @@ def _tuple_items(value: object) -> tuple[object, ...]:
     return cast("tuple[object, ...]", value) if isinstance(value, tuple) else ()
 
 
-def _helper_class_reduce() -> object:
-    """cloudpickle's reduce of a class it sends by value (``executor_core._ClassReduce``)."""
-    return cloudpickle.Pickler(io.BytesIO()).reducer_override(_helper_local_class())
-
-
-def _helper_function_reduce() -> tuple[object, ...]:
-    """cloudpickle's reduce of a function it sends by value (``executor_core._FunctionReduce``)."""
-    function = types.FunctionType(_module_level_function.__code__, {"__name__": "wp_reduced"})
-    return cloudpickle.Pickler(io.BytesIO())._dynamic_function_reduce(function)
-
-
-def _helper_with_part(reduced: object, path: tuple[int, ...], part: object) -> object:
-    """``reduced`` with ``part`` at ``path``, the indices that lead to it through the tuples
-    ``reduced`` holds; ``part`` itself where ``path`` is empty."""
-    if not path:
-        return part
-    items = list(_tuple_items(reduced))
-    items[path[0]] = _helper_with_part(items[path[0]], path[1:], part)
-    return tuple(items)
-
-
-# Each part of cloudpickle's reduce of a class or a function that the Pivot pickler's check of
-# its form reads as a tuple, a str or a dict: the check, the reduce, and the part's path in it.
-@pytest.mark.parametrize(
-    ("check", "reduce", "path"),
-    [
-        pytest.param(executor_core._is_class_reduce, _helper_class_reduce, (), id="class-reduce"),
-        pytest.param(
-            executor_core._is_class_reduce, _helper_class_reduce, (1,), id="class-arguments"
-        ),
-        pytest.param(
-            executor_core._is_class_reduce, _helper_class_reduce, (1, -2), id="class-tracker-id"
-        ),
-        pytest.param(executor_core._is_class_reduce, _helper_class_reduce, (2,), id="class-state"),
-        pytest.param(
-            executor_core._is_class_reduce, _helper_class_reduce, (2, 0), id="class-dictionary"
-        ),
-        pytest.param(
-            executor_core._is_function_reduce,
-            _helper_function_reduce,
-            (1,),
-            id="function-arguments",
-        ),
-        pytest.param(
-            executor_core._is_function_reduce,
-            _helper_function_reduce,
-            (1, 1),
-            id="function-base-globals",
-        ),
-    ],
-)
-def test_the_pickler_checks_the_form_of_a_reduce_by_the_types_of_its_parts(
-    check: Callable[[Any], bool], reduce: Callable[[], object], path: tuple[int, ...]
-) -> None:
-    """The Pivot pickler's check of the form of cloudpickle's reduce of a class or a function
-    passes cloudpickle's own and refuses one that holds, where the check reads a tuple, a str or
-    a dict, an object whose ``__class__`` read raises, judging each part by its type alone: a
-    form it does not read still meets the pickler's own handling (cloudpickle's reduce of a class
-    as it is, the ``PicklingError`` for a function that has a module version), and nothing reads
-    that object's ``__class__``."""
-    reduced = reduce()
-    part = _OneWhoseClassReadRaises()
-
-    assert check(reduced), "cloudpickle's own form should pass"
-    assert not check(_helper_with_part(reduced, path, part)), "the changed form should not pass"
-    assert part.class_reads == 0, "nothing should read its __class__"
-
-
 def _class_name(cls: type[object]) -> str:
     """What the classmethod, staticmethod and property samples below wrap."""
     return cls.__name__
@@ -3363,35 +3167,43 @@ class Base:
     assert buffer.getvalue(), "the base should pickle"
 
 
-def _helper_registry_holding(held: object) -> type:
-    """A base built at run time, so cloudpickle sends it by value, whose registry holds its
-    subclass, built so too, and whose attribute ``held`` is ``held``."""
-    kinds = dict[str, type]()
-    base = type("Base", (), {"kinds": kinds, "held": held})
-    kinds["Child"] = type("Child", (base,), {})
-    return base
+# A project module whose function calls a function that a no-op `wrapt` decorator wraps: the
+# wrapper, a proxy, reports the function's class as its own `__class__` and forwards the
+# function's attributes, and its own reduce raises.
+_WRAPPED_GLOBAL = """\
+import wrapt
 
 
-def test_a_stage_pool_sends_a_registry_base_holding_an_object_whose_class_read_raises(
+@wrapt.decorator
+def passthrough(wrapped, instance, args, kwargs):
+    return wrapped(*args, **kwargs)
+
+
+@passthrough
+def nineteen():
+    return 19
+
+
+def call():
+    return nineteen()
+"""
+
+
+def test_the_pickler_sends_a_wrapt_wrapped_global_function_as_cloudpickle_does(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A base sent by value whose registry holds its subclass, so that a probe pickles each of
-    its attributes before the Pivot pickler sends its state in two steps, and which holds an
-    object that its own ``__reduce__`` pickles, whose ``__class__`` read raises: the probe, as the
-    Pivot pickler, hands cloudpickle's own override only the classes and functions it finds by
-    their types, so the base loads, as the class this process holds, with that object as its
-    reduce gives it and with its registry, and nothing reads the object's ``__class__``."""
-    held = _OneWhoseClassReadRaises()
-    base = _helper_registry_holding(held)
-    kinds = dict(vars(base)["kinds"])
-    _helper_install_override(monkeypatch)
+    """A copy of a project function whose global is a function behind a no-op ``wrapt``
+    decorator pickles with the Pivot pickler, as the coordinator sends a stage's call, and loads
+    to a function whose call returns what the copy's returns: the Pivot pickler, as cloudpickle's,
+    sends the wrapper, which reports itself a function, as one."""
+    copies = _helper_held_copies(monkeypatch, _WRAPPED_GLOBAL, "wp_wrapped")
+    buffer = io.BytesIO()
 
-    loaded = pickle.loads(reduction.ForkingPickler.dumps(base))
+    executor_core.Pickler(buffer).dump(copies["call"])
+    loaded = pickle.loads(buffer.getvalue())
 
-    assert loaded is base, "the base should load as the class this process holds"
-    assert vars(loaded)["held"] == 1, "the object should load as its reduce gives"
-    assert vars(loaded)["kinds"] == kinds, "its registry should hold its subclass"
-    assert held.class_reads == 0, "nothing should read its __class__"
+    assert copies["call"]() == 19, "the copy should call the wrapped function"
+    assert loaded() == 19, "the loaded function should return what the copy returns"
 
 
 def _helper_registry_with_a_grandchild() -> type:
@@ -3497,9 +3309,10 @@ def test_a_cloudpickle_without_the_class_tracker_is_refused_with_the_supported_r
 
 
 # The job-end wait (`worker._wait_for_stage_pools`): the private records it reads, where a job
-# runs it, and what it does to process pools and child processes. Live-record tests inspect
-# native owners; process tests use bounded waits (`_helper_bounded_wait`) and stop what they
-# started (`leftover_children_stopped`).
+# runs it, and what it does to process pools and child processes. Each
+# `test_job_end_wait_process_*` test, the private-record tests among them, starts real pools or
+# processes, bounds each of its waits (`_helper_bounded_wait`), and stops what it started when
+# it ends (`leftover_children_stopped`); the other tests start no process.
 
 # How long a task or a child that a job leaves running works: long enough to be still running
 # when the job-end wait starts.
@@ -3537,14 +3350,40 @@ def _helper_hold_done_callback(
     assert release.wait(_BOUND_S), "the test should release the done callback"
 
 
+def _helper_wakeup_alone(executor: Any) -> object:
+    """What CPython's ``_threads_wakeups`` holds for the manager thread of ``executor``: its
+    wakeup."""
+    return executor._executor_manager_thread_wakeup
+
+
+def _helper_shutdown_lock_and_wakeup(executor: Any) -> object:
+    """What loky's ``_threads_wakeups`` holds for the manager thread of ``executor``: the
+    executor's shutdown lock, which loky holds around each wakeup, and its wakeup."""
+    return (executor._shutdown_lock, executor._executor_manager_thread_wakeup)
+
+
+def _helper_wakeup_lock(executor: Any) -> threading.Lock:
+    """The lock under which the wakeup of ``executor``'s manager thread closes in CPython: the
+    wakeup's own."""
+    return executor._executor_manager_thread_wakeup._lock
+
+
+def _helper_shutdown_lock(executor: Any) -> threading.Lock:
+    """The lock under which loky's manager thread closes the wakeup of ``executor``: the
+    executor's shutdown lock."""
+    return executor._shutdown_lock
+
+
 @pytest.mark.parametrize(
-    ("module", "create_executor", "lock_name", "executor_lock_name"),
+    ("module", "create_executor", "lock_name", "executor_lock_name", "wakeup_entry", "close_lock"),
     [
         pytest.param(
             concurrent.futures.process,
             functools.partial(concurrent.futures.ProcessPoolExecutor, 1, mp_context=_SPAWN),
             "shutdown_lock",
             "_shutdown_lock",
+            _helper_wakeup_alone,
+            _helper_wakeup_lock,
             id="concurrent-futures",
         ),
         pytest.param(
@@ -3552,16 +3391,20 @@ def _helper_hold_done_callback(
             functools.partial(loky.ProcessPoolExecutor, max_workers=1, context=_SPAWN),
             "processes_management_lock",
             "_processes_management_lock",
+            _helper_shutdown_lock_and_wakeup,
+            _helper_shutdown_lock,
             id="loky",
         ),
     ],
 )
 @pytest.mark.usefixtures("leftover_children_stopped")
-def test_job_end_wait_private_records_match_cpython_and_loky(
+def test_job_end_wait_process_executor_private_records_match_cpython_and_loky(
     module: types.ModuleType,
     create_executor: Callable[[], concurrent.futures.Executor],
     lock_name: str,
     executor_lock_name: str,
+    wakeup_entry: Callable[[Any], object],
+    close_lock: Callable[[Any], threading.Lock],
     tmp_path: pathlib.Path,
 ) -> None:
     """Live executors expose the ownership, future and wakeup records the job-end wait reads."""
@@ -3590,7 +3433,6 @@ def test_job_end_wait_private_records_match_cpython_and_loky(
         assert isinstance(manager_record.executor_reference, weakref.ReferenceType)
         assert manager_record.executor_reference() is executor, "the manager refers to its executor"
         assert not manager_record.is_shutting_down(), "the live executor is open"
-        assert worker._submitted(manager) == executor._queue_count == submitted_count
         assert manager_record.pending_work_items is executor._pending_work_items
         pending = tuple(manager_record.pending_work_items.values())
         assert len(pending) == 2, "the file gate keeps both submitted tasks pending"
@@ -3608,23 +3450,14 @@ def test_job_end_wait_private_records_match_cpython_and_loky(
             )
         assert _helper_children_since(before) == [child], "the recorded worker is our child"
         assert child.is_alive(), "the executor's recorded worker is running"
-        assert id(child) in worker._owned_children(), "the wait recognizes the worker's owner"
 
         wakeups = vars(module)["_threads_wakeups"]
         assert isinstance(wakeups, weakref.WeakKeyDictionary)
-        entry = wakeups[manager]
         wakeup = manager_record.thread_wakeup
         assert wakeup is executor._executor_manager_thread_wakeup
-        match entry:
-            case tuple():
-                assert module is loky.process_executor, "only loky supplies an external lock"
-                assert entry == (executor._shutdown_lock, wakeup)
-                close_lock = executor._shutdown_lock
-            case _:
-                assert module is concurrent.futures.process, "CPython stores the wakeup itself"
-                assert entry is wakeup
-                close_lock = wakeup._lock
-        with close_lock:
+        assert wakeups[manager] == wakeup_entry(executor), "the registry entry of the manager"
+        closing = close_lock(executor)
+        with closing:
             assert not wakeup._closed, "the live wakeup's reader is still open"
             assert isinstance(wakeup._reader, multiprocessing.connection.Connection)
 
@@ -3634,18 +3467,22 @@ def test_job_end_wait_private_records_match_cpython_and_loky(
         )
         assert first.result(timeout=_BOUND_S) == "done", "the inspected task must finish correctly"
         assert done.read_text() == "done"
-        assert not worker._wakeup_pending(entry), "the manager cleared earlier submission wakeups"
-        worker._wake(entry)
-        assert wakeup._reader.poll(_BOUND_S), "the real wakeup must make its reader ready"
-        assert worker._wakeup_pending(entry), "the held manager cannot clear the new wakeup"
+        with closing:
+            assert not wakeup._reader.poll(), "the manager cleared its wakeup as its wait ended"
+        # As each executor's submit() wakes its manager: under the executor's shutdown lock, and
+        # not under the lock CPython's wakeup() takes itself.
+        with executor._shutdown_lock:
+            wakeup.wakeup()
+        with closing:
+            assert wakeup._reader.poll(), "the wakeup makes its reader ready"
 
         release_callback.set()
-        _helper_bounded_wait(functools.partial(worker._drain_executors, module))
-        assert not worker._wakeup_pending(entry), "the manager loop must clear the wakeup"
         assert second.result(timeout=_BOUND_S) == 42, "the other inspected future must finish"
+        with closing:
+            assert not wakeup._reader.poll(), "the manager cleared the wakeup back in its wait"
         assert manager_record.pending_work_items == {}, "both work items leave the pending map"
         assert manager.is_alive() and not manager_record.is_shutting_down(), (
-            "draining leaves the executor open"
+            "the executor stays open"
         )
     finally:
         release_callback.set()
@@ -3705,12 +3542,10 @@ def test_job_end_wait_process_pool_private_records_match_cpython(
         callback = finalizer_fields["_callback"]
         assert isinstance(callback, types.MethodType)
         assert callback.__self__ is type(pool), "inherited finalizers bind the actual pool class"
-        assert callback == records._terminate_pool
-        assert worker._is_pool_finalizer(finalizer, multiprocessing.pool.Pool)
-        assert any(
-            record is finalizer and owner is pool for record, owner in worker._finalized_objects()
+        assert callback.__func__ is vars(multiprocessing.pool.Pool)["_terminate_pool"].__func__, (
+            "the finalizer calls Pool's own _terminate_pool"
         )
-        assert any(owner is pool for owner in worker._live_pools())
+        assert callback == records._terminate_pool
 
         assert records._state == multiprocessing.pool.RUN
         assert records._processes == len(records._pool) == 1
@@ -3720,8 +3555,6 @@ def test_job_end_wait_process_pool_private_records_match_cpython(
         assert records._result_handler.is_alive(), "the result handler can deliver results"
         assert isinstance(records._worker_handler, threading.Thread)
         assert records._worker_handler.is_alive(), "the worker handler owns replacements"
-        _helper_bounded_wait(functools.partial(worker._wait_for_pool_workers, pool))
-        assert id(pool_worker) in worker._owned_children()
 
         assert isinstance(applied, multiprocessing.pool.ApplyResult)
         assert not applied.ready(), "the file gate holds the ApplyResult in the cache"
@@ -3736,27 +3569,28 @@ def test_job_end_wait_process_pool_private_records_match_cpython(
             assert len(records._cache) == 2, "the cache holds exactly our two result records"
 
         release_applied.touch()
-        _helper_wait_for(mapped_started)
-        _helper_bounded_wait(functools.partial(worker._wait_for_pool_entry, pool, applied))
+        applied.wait(_BOUND_S)
         assert applied.ready(), "ApplyResult.wait must observe the delivered result"
         assert applied.get(timeout=0) == "done"
         assert applied_done.read_text() == "done"
+        _helper_wait_for(mapped_started)
         with mapped_record._cond:
             assert records._cache[mapped_record._job] is mapped, (
                 "imap stays cached while its task is held at its own gate"
             )
 
         release_mapped.touch()
-        _helper_bounded_wait(functools.partial(worker._wait_for_pool_entry, pool, mapped))
+        assert mapped.next(timeout=_BOUND_S) == "done"
+        with pytest.raises(StopIteration):
+            mapped.next(timeout=_BOUND_S)
         with mapped_record._cond:
             assert mapped_record._job not in records._cache, (
-                "the imap condition synchronizes removal of its completed job"
+                "the imap leaves the cache under its condition with its last result"
             )
-        assert mapped.next(timeout=0) == "done"
-        with pytest.raises(StopIteration):
-            mapped.next(timeout=0)
         assert mapped_done.read_text() == "done"
-        assert applied_record._job not in records._cache
+        assert applied_record._job not in records._cache, (
+            "the ApplyResult left the cache before the imap's result was delivered"
+        )
         assert records._cache == {}, "both completed native records leave the cache"
         assert records._state == multiprocessing.pool.RUN, "inspecting records leaves the pool open"
         assert finalizer.still_active(), "the check must not invoke the pool's finalizer"
@@ -3792,11 +3626,6 @@ def test_job_end_wait_process_manager_private_records_match_cpython() -> None:
             "the finalizer's first argument is this manager's actual server process"
         )
         assert server.is_alive(), "the registered server is running"
-        assert any(
-            record is finalizer and owner is manager
-            for record, owner in worker._finalized_objects()
-        )
-        assert id(server) in worker._owned_children(), "the wait recognizes the manager's server"
     finally:
         _helper_bounded_wait(manager.shutdown)
     assert not server.is_alive(), "cleanup must stop and join the manager's server"

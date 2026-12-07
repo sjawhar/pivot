@@ -171,7 +171,7 @@ def _sent_by_value(obj: type | _stdlib_types.FunctionType | typing.TypeVar) -> b
     nothing binds a method to ``None``, and a method bound to a function or a module loads from
     the form it gives; ``_forking_reducer_override`` leaves every builtin type to
     ``ForkingPickler`` without asking this."""
-    name = obj.__name__ if _of_type(obj, typing.TypeVar) else obj.__qualname__
+    name = obj.__name__ if isinstance(obj, typing.TypeVar) else obj.__qualname__
     # Typeshed declares ``str``, but a function made with globals that lack ``__name__`` has None.
     module_name = cast("str | None", obj.__module__)
     if module_name is None:
@@ -231,7 +231,7 @@ def _reduce_bound_method(
     ``pd.Timestamp.now``, only through its class.
     """
     owner = method.__self__
-    owner_class: type = owner if _of_type(owner, type) else type(owner)
+    owner_class: type = owner if isinstance(owner, type) else type(owner)
     name = method.__name__
     if _sent_by_value(owner_class):
         definer = next((cls for cls in owner_class.__mro__ if name in vars(cls)), None)
@@ -302,23 +302,15 @@ except AttributeError as error:
 
 class Pickler(cloudpickle.Pickler):
     """loky's pickler for each call and its result (``_get_executor`` names this module to
-    ``loky.set_loky_pickler``): cloudpickle's reductions with type-only dispatch. A class sent by
-    value is built only where the worker does not hold it yet (``_make_class_once``), and gets
-    its state in two steps where its dictionary reaches a subclass also sent by value
+    ``loky.set_loky_pickler``): cloudpickle's, except for a class cloudpickle sends by value. The
+    worker builds such a class only where it does not hold it yet (``_make_class_once``), and sets
+    its state in two steps where its dictionary reaches a subclass cloudpickle also sends by value
     (``_class_state_in_two_steps``)."""
 
     @override
     def reducer_override(self, obj: object) -> object:
-        # cloudpickle's own override asks ``isinstance`` whether anything but a class is a
-        # function, which reads its ``__class__`` through its own ``__getattribute__``. Only a
-        # class or a function goes to it here; anything else goes to the dispatch table or its own
-        # reduce, as after cloudpickle's ``NotImplemented``.
-        if _of_type(obj, _stdlib_types.FunctionType):
-            return super().reducer_override(obj)
-        if not _of_type(obj, type):
-            return NotImplemented
         reduced = super().reducer_override(obj)
-        if not _is_class_reduce(reduced):
+        if not isinstance(obj, type) or not _is_class_reduce(reduced):
             return reduced
         make, args, state, _, _, set_state = reduced
         steps = _class_state_in_two_steps(obj, state, set_state, self)
@@ -329,19 +321,19 @@ class Pickler(cloudpickle.Pickler):
 
 def _is_class_reduce(reduced: object) -> typing.TypeGuard[_ClassReduce]:
     """Whether ``reduced`` has the form of ``_ClassReduce``."""
-    parts = cast("tuple[object, ...]", reduced) if issubclass(type(reduced), tuple) else ()
+    parts = cast("tuple[object, ...]", reduced) if isinstance(reduced, tuple) else ()
     if len(parts) != 6 or parts[3] is not None or parts[4] is not None:
         return False
     make, args, state, _, _, set_state = parts
-    arguments = cast("tuple[object, ...]", args) if issubclass(type(args), tuple) else ()
-    halves = cast("tuple[object, ...]", state) if issubclass(type(state), tuple) else ()
+    arguments = cast("tuple[object, ...]", args) if isinstance(args, tuple) else ()
+    halves = cast("tuple[object, ...]", state) if isinstance(state, tuple) else ()
     return (
         callable(make)
         and callable(set_state)
         and len(arguments) >= 2
-        and issubclass(type(arguments[-2]), str)
+        and isinstance(arguments[-2], str)
         and len(halves) == 2
-        and issubclass(type(halves[0]), dict)
+        and isinstance(halves[0], dict)
     )
 
 
@@ -429,14 +421,11 @@ class _SubclassProbe(cloudpickle.Pickler):
 
     @override
     def reducer_override(self, obj: object) -> object:
-        if _of_type(obj, type):
+        if isinstance(obj, type):
             if id(obj) in self._subclasses and _sent_by_value(obj):
                 raise _SubclassReachedError
             if id(obj) in self._in_stream:
                 return str, ()
-        elif not _of_type(obj, _stdlib_types.FunctionType):
-            # As in ``Pickler``: cloudpickle's override reads the ``__class__`` of anything else.
-            return NotImplemented
         return super().reducer_override(obj)
 
 
@@ -565,7 +554,7 @@ def _forking_reducer_override(
             return NotImplemented
     elif type(obj) not in _TYPES_ONLY_CLOUDPICKLE_PICKLES:
         return NotImplemented
-    elif _of_type(obj, io.TextIOWrapper):
+    elif isinstance(obj, io.TextIOWrapper):
         _refuse_file_open_for_update(obj)
     try:
         data = _dumps_by_value(obj, pickler.dispatch_table)
@@ -773,8 +762,11 @@ def _of_type[T](obj: object, kind: type[T]) -> typing.TypeIs[T]:
     """Whether ``obj``'s type is ``kind`` or a subclass of it, judged by its type alone, never by
     ``isinstance`` (a class pattern of ``match``): where the type does not match, ``isinstance``
     reads ``obj.__class__`` through the object's own ``__getattribute__``, which a lazy proxy (a
-    ``lazy_object_proxy.Proxy``) answers by loading its target, and a target that fails to load
-    would fail the pool's load."""
+    ``lazy_object_proxy.Proxy``) answers by loading its target. A target that fails to load would
+    then fail a pickle or a load that only a worker and its pools' children make: a pickle, where
+    ``_forking_reducer_override`` picks what goes by value and ``_JobPickler`` finds a function's
+    or a module's version (``_module_version``), and a load during a job, which searches the
+    job's own code for that version (``_code_reached``)."""
     return issubclass(type(obj), kind)
 
 
@@ -1090,8 +1082,8 @@ def _is_function_reduce(reduced: tuple[object, ...]) -> typing.TypeGuard[_Functi
     ):
         return False
     args = reduced[1]
-    arguments = cast("tuple[object, ...]", args) if issubclass(type(args), tuple) else ()
-    return len(arguments) == 5 and issubclass(type(arguments[1]), dict)
+    arguments = cast("tuple[object, ...]", args) if isinstance(args, tuple) else ()
+    return len(arguments) == 5 and isinstance(arguments[1], dict)
 
 
 def _make_function_in_namespace(

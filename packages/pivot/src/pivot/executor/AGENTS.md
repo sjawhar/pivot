@@ -164,15 +164,21 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     pickled with loky's cloudpickle-based pickler; under `spawn` they use `ForkingPickler`.
     `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles`
     fails on a cloudpickle release that adds a type to that table.
-  - `core._forking_reducer_override` and the reducers of what goes by value (the reducer
-    overrides of `core.Pickler`, which `core._JobPickler` inherits, and of `core._SubclassProbe`,
-    and `core._reduce_bound_method`) classify a payload by `type(obj)` alone (`core._of_type`),
-    never by `isinstance`, which reads `obj.__class__` through the object's own `__getattribute__`:
-    a lazy proxy answers that by loading its target. They give cloudpickle's own override only a
-    real class or function; anything else goes to the dispatch table or its own reduce.
-    cloudpickle itself still reads `__class__` while it scans the captured globals and closure
-    values of a function it sends by value, and while it classifies a class sent by value whose
-    metaclass is custom; where that read raises, the payload fails under cloudpickle alone too.
+  - The coordinator pickles each call with `core.Pickler` and the executor's `job_reducers`
+    (`core._reduce_bound_method`), and `core._JobPickler`, with which a worker sends what goes by
+    value, inherits their behaviour, `core._SubclassProbe`'s included. cloudpickle's own override
+    asks `isinstance` whether each object it meets is a function, which reads the `__class__` of
+    any whose type is not one through the object's own `__getattribute__`. So it takes a proxy
+    that reports a function's class, such as a `wrapt` decorator's wrapper, for a function, and
+    one it sends by value goes as the function whose attributes the proxy forwards, as with
+    cloudpickle alone; a lazy proxy answers the read by loading its target, so a target that fails
+    to load fails the payload, as under cloudpickle alone. cloudpickle also reads `__class__`
+    while it scans the captured globals and closure values of a function it sends by value, and
+    for any class it classifies, by value or by reference. Only code that a worker or a pool's
+    child alone runs sorts payloads by `type(obj)` (`core._of_type`) rather than `isinstance`:
+    the override's choice of what goes by value (`core._forking_reducer_override`), so an object
+    it leaves to `ForkingPickler` is not asked for its `__class__`, and the search for a module
+    version's namespace (`core._imported_namespace`, `core._module_version`, `core._code_reached`).
     `core._module_holding` keeps `isinstance` for the entries of `sys.modules`, as cloudpickle's
     `_whichmodule` does: it resolves the module that holds an object, not a payload's type.
   - The namespaces read cloudpickle internals: the reduce value its private
@@ -214,8 +220,12 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     `loky` executor on the `spawn` context keeps its `SpawnProcess` workers; a shut-down `loky`
     executor's manager thread joins its workers. Repeat after a pass that waited
     or changed live executors or their submission counts, including work a callback submits to
-    another or new executor. `test_job_end_wait_private_records_match_cpython_and_loky` checks the
-    CPython 3.13 and supported loky records before their version bounds change.
+    another or new executor.
+    `test_job_end_wait_process_executor_private_records_match_cpython_and_loky`,
+    `test_job_end_wait_process_pool_private_records_match_cpython` and
+    `test_job_end_wait_process_manager_private_records_match_cpython` check the CPython 3.13 and
+    supported loky records on live executors, pools and managers before their version bounds
+    change.
     Four limits remain: a thread that outlives its stage, including what it loads from pipes,
     queues, manager proxies or subprocess output; module state in children of pools kept open
     across jobs; messages children left in queues, pipes or connections that outlive the job;
