@@ -4,17 +4,21 @@ import fcntl
 import logging
 import os
 import pathlib
-import tempfile
+import secrets
+import stat
 from collections.abc import Generator, Iterable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin
 
+import pydantic
 import ruamel.yaml
 
-from pivot import config_files, exceptions, project
+from pivot import config_files, display, exceptions, project
 from pivot import state_dir as state_dir_mod
 from pivot.config import models
 
 if TYPE_CHECKING:
+    import pydantic_core
+
     from pivot.storage.store import InstancePlacement
 
 logger = logging.getLogger(__name__)
@@ -25,6 +29,17 @@ _merged_config_cache: models.PivotConfig | None = None
 DEFAULT_CHECKOUT_MODE_ORDER: list[models.CheckoutMode] = list(models.CheckoutMode)
 
 _CACHE_GITIGNORE_CONTENT = "# Pivot cache; never commit it\n*\n"
+
+# The mode of a config file a write creates: a config can hold a remote URL's credentials.
+_NEW_CONFIG_MODE = 0o600
+
+# The model's mapping fields (each field a `dict`), in field order; the formatter validates each
+# entry of one alone to locate a refusal
+_MAPPING_FIELDS = tuple(
+    name
+    for name, info in models.PivotConfig.model_fields.items()
+    if get_origin(info.annotation) is dict
+)
 
 
 def get_local_config_path(root: pathlib.Path | None = None) -> pathlib.Path:
@@ -52,36 +67,62 @@ def control_paths(root: pathlib.Path) -> tuple[pathlib.Path, ...]:
     return path, _config_lock_path(path)
 
 
-def _load_config_raw(path: pathlib.Path) -> dict[str, Any]:
-    """Load YAML config as plain dict."""
-    return config_files.load_yaml(path, as_dict=True)
+def _read_config_file(path: pathlib.Path, *, as_dict: bool) -> Any:
+    """``config_files.load_yaml(path, as_dict=as_dict)``; a file that holds a byte that is not
+    UTF-8 is refused in one line naming it (``config_files.not_utf8_error``)."""
+    try:
+        return config_files.load_yaml(path, as_dict=as_dict)
+    except UnicodeDecodeError as e:
+        raise config_files.not_utf8_error(path) from e
 
 
-def _load_config_preserving_structure(path: pathlib.Path) -> Any:
-    """Load YAML config preserving ruamel structure for comments."""
-    return config_files.load_yaml(path, as_dict=False)
+def _load_config_preserving_structure(path: pathlib.Path) -> dict[str, Any] | None:
+    """Load YAML config preserving ruamel structure for comments; None for an absent or empty
+    file. A file whose top level is not a mapping is refused, so no edit rewrites it."""
+    data: object = _read_config_file(path, as_dict=False)
+    return None if data is None else config_files.require_mapping(data, path)
 
 
-def parse_config_yaml(raw: bytes, source: str) -> dict[str, Any]:
-    """Parse config file contents exactly as ``load_config_file`` parses a file."""
-    return config_files.parse_yaml(raw, source, as_dict=True)
+def parse_config_yaml(raw: bytes, source: str) -> object:
+    """Parse config file contents with the YAML 1.2 parser that reads config files.
+
+    Returns the document as parsed, which may be a mapping or not.
+    """
+    return config_files.parse_yaml(raw, source, as_dict=False)
 
 
-def _save_config(path: pathlib.Path, data: dict[str, Any]) -> None:
-    """Save YAML config atomically using temp file + rename."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") -> None:
+    """Save ``header`` then ``data`` as YAML, in UTF-8 whatever the locale's codec, atomically:
+    write a new file beside the file ``path`` resolves to, then rename it over that file.
+
+    ``path`` is resolved through its links (a chain of them, or one to a file not made yet), so a
+    link at ``path`` stays a link and the file it names gets the contents. The rename gives the
+    file the new file's mode, so the new file takes the mode of the file it replaces, or 0o600
+    for a file the save creates: a config can hold a remote URL's credentials, so a new one is
+    readable by its owner alone. The new file is created with that mode, not with 0o666 under the
+    umask, which can be wider, so a private config is never readable through it; the mode is set
+    again once the file is open, since the umask may have taken bits from it at creation.
+    """
+    target = pathlib.Path(os.path.realpath(path))
+    tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
 
     try:
-        fd, tmp_path = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except FileNotFoundError:
+            mode = _NEW_CONFIG_MODE
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         try:
             yaml = ruamel.yaml.YAML(typ="rt")
             yaml.default_flow_style = False
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                os.fchmod(fd, mode)
+                f.write(header)
                 yaml.dump(data, f)
-            os.rename(tmp_path, path)
+            os.rename(tmp_path, target)
         except BaseException:
             with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+                tmp_path.unlink()
             raise
     except PermissionError:
         raise exceptions.ConfigError(f"Permission denied writing {path}") from None
@@ -98,7 +139,10 @@ def edit_config(
     Usage:
         with edit_config(ConfigScope.LOCAL) as config:
             config["cache"]["dir"] = "/new/path"
-        # File is automatically saved on context exit
+        # File is automatically saved on context exit, then the merged-config cache is cleared
+
+    A block that raises saves nothing and clears nothing. A file that holds only comments keeps
+    them, above the YAML the edit writes.
     """
     path = get_config_path(scope)
     lock_path = _config_lock_path(path)
@@ -108,19 +152,22 @@ def edit_config(
     with lock_path.open("w") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            raw_data = _load_config_preserving_structure(path)
-            data: dict[str, Any] = raw_data if raw_data is not None else {}
+            data: dict[str, Any] | None = _load_config_preserving_structure(path)
+            header = ""
+            if data is None:
+                data, header = {}, config_files.comment_lines(path)
 
             yield data
 
-            _save_config(path, data)
+            _save_config(path, data, header=header)
+            clear_config_cache()
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def load_config_file(path: pathlib.Path) -> dict[str, Any]:
     """Load YAML config, returns empty dict if missing."""
-    return _load_config_raw(path)
+    return _read_config_file(path, as_dict=True)
 
 
 def set_nested(data: dict[str, Any], keys: list[str], value: Any) -> None:
@@ -187,25 +234,181 @@ def _default_cache_dir() -> str:
         return str(cache_dir)
 
 
+class _Refusal(NamedTuple):
+    """A value the model refuses: its location (an entry of a mapping field at the entry's own
+    key object, else as pydantic gives it), the value refused, and the rule."""
+
+    location: tuple[object, ...]
+    value: object
+    rule: str
+
+
+def _model_rule(detail: "pydantic_core.ErrorDetails") -> str:
+    """The rule a pydantic error gives: a message one of Pivot's validators raises (pydantic type
+    ``value_error``) as ``models.error_message`` gives it; pydantic's own message
+    (``Input should be …``) after ``expected``."""
+    if detail["type"] == "value_error":
+        return models.error_message(detail)
+    return f"expected {detail['msg']}"
+
+
+def _shown_remote(value: object) -> str:
+    """A refused value under ``remotes`` as its clause shows it. Text shows as
+    ``display.redact_remote_url`` gives it, and bytes the same after a surrogateescape decode,
+    as bytes. Any other value shows by its kind alone (``display.remote_value_kind``): a list,
+    mapping or tagged value can hold a URL whose credentials no redaction of its text finds."""
+    match value:
+        case str():
+            return repr(display.redact_remote_url(value))
+        case bytes():
+            shown = display.redact_remote_url(value.decode("utf-8", errors="surrogateescape"))
+            return repr(shown.encode())
+        case _:
+            return display.remote_value_kind(value)
+
+
+def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal]:
+    """Each refusal of an entry of the mapping field ``field`` the model validates alone, in
+    mapping order, located at ``(field, <key>)`` with the entry's own key object; empty when the
+    model refuses no entry alone (a rule over several entries, such as a resource declared twice).
+
+    The value refused is the error's input, except for a field validator's error (located at
+    ``(field,)``), whose value refused is the entry's value. The rule is ``_model_rule``'s.
+    """
+    invalid = list[_Refusal]()
+    for key, value in mapping.items():
+        try:
+            models.PivotConfig.model_validate({field: {key: value}})
+        except pydantic.ValidationError as error:
+            for detail in error.errors():
+                # A field validator's error is located at the field, and its input is the whole
+                # mapping: the entry's own value is the one refused
+                refused = value if detail["loc"] == (field,) else detail["input"]
+                invalid.append(_Refusal((field, key), refused, _model_rule(detail)))
+    return invalid
+
+
+def _holds_location(data: object, location: tuple[object, ...]) -> bool:
+    """Whether ``data`` holds ``location``: each part is a key of the mapping reached so far, and
+    a value that is not a mapping (a list, whose item the location goes on to name) ends the walk
+    held."""
+    current = data
+    for part in location:
+        if not isinstance(current, dict):
+            return True
+        mapping = cast("dict[object, object]", current)
+        if part not in mapping:
+            return False
+        current = mapping[part]
+    return True
+
+
+def _config_key(location: tuple[object, ...]) -> str:
+    """The dotted key up to its first non-string part, with unsafe remote names masked and
+    control characters escaped."""
+    key_parts = list[str]()
+    for index, part in enumerate(location):
+        if not isinstance(part, str):
+            break
+        if index == 1 and location[0] == "remotes":
+            part = display.redact_remote_name(part)
+        key_parts.append(part)
+    return display.escape_control(".".join(key_parts))
+
+
+def _format_config_validation_error(
+    error: pydantic.ValidationError,
+    merged: dict[str, Any],
+    project_path: pathlib.Path,
+    project_data: dict[str, Any],
+    global_path: pathlib.Path,
+) -> str:
+    """The words of the merged config ``merged`` the model refuses: one clause per error, in the
+    model's order, joined by ``". "``.
+
+    Each clause is ``Invalid config <key> in <file>: <value>; <rule>``, the rule
+    ``_model_rule``'s. The errors of a mapping field (one of ``_MAPPING_FIELDS``) whose merged
+    value is a mapping give way, at the field's first error, to the refusals of its entries
+    validated alone, in mapping order, each located at its entry's own key object; a field
+    validator's refusal of an entry shows the entry's value. When the model refuses no entry
+    alone (a rule over several entries), the field's own errors stand. The key is a
+    location's parts up to the first that is not a string, so a list item is named by its list's
+    key and an entry at a key that is not a string by its mapping's key. The project file is
+    named when ``project_data`` (the project file's data as its read returned it) holds the
+    location, else the global file. Control characters in a key or a rule are escaped, so the
+    words stay on one line. A value under ``remotes``, the whole field or one entry, shows as
+    ``_shown_remote`` gives it; a value at ``default_remote``, which the model refuses only when
+    it is not text, shows by its kind alone (``display.remote_value_kind``): a list or a mapping
+    can hold a URL whose credentials no redaction of its text finds. Any other value shows as its
+    ``repr()``. A remote's rule shows a refused URL as ``display.redact_remote_url`` gives it
+    (``remote.config.validate_remote_url``). Other URLs follow
+    ``display.redact_url_credentials``'s policy. These apply to library callers too.
+    """
+    refusals = list[_Refusal]()
+    # Each mapping field met, and whether the refusals of its entries stand for its errors
+    entries_stand = dict[str, bool]()
+    for detail in error.errors():
+        location = detail["loc"]
+        # An error located at the model itself (a model validator) names no field
+        field = location[0] if location else None
+        if field in _MAPPING_FIELDS and isinstance(mapping := merged[field], dict):
+            if field not in entries_stand:
+                invalid = _invalid_entries(field, cast("dict[object, object]", mapping))
+                entries_stand[field] = bool(invalid)
+                refusals.extend(invalid)
+            if entries_stand[field]:
+                continue
+        refusals.append(_Refusal(location, detail["input"], _model_rule(detail)))
+    clauses = list[str]()
+    for location, value, rule in refusals:
+        path = project_path if _holds_location(project_data, location) else global_path
+        if location[:1] == ("remotes",):
+            shown = _shown_remote(value)
+        elif location == ("default_remote",):
+            shown = display.remote_value_kind(value)
+        else:
+            shown = repr(value)
+        clauses.append(
+            f"Invalid config {_config_key(location)} in {path}: {shown}; "
+            + display.escape_control(rule)
+        )
+    return display.redact_url_credentials(". ".join(clauses))
+
+
 def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
     defaults = models.PivotConfig.get_default().model_dump()
     del defaults["cache"]["dir"]
-    global_data = load_config_file(config_files.get_global_config_path())
+    global_path = config_files.get_global_config_path()
+    global_data = load_config_file(global_path)
     unset_nested(global_data, ["core", "state_dir"])
     merged = deep_merge(defaults, global_data)
-    merged = deep_merge(merged, load_config_file(get_local_config_path(root)))
-    return models.PivotConfig.model_validate(merged)
+    project_path = get_local_config_path(root)
+    project_data = load_config_file(project_path)
+    merged = deep_merge(merged, project_data)
+    try:
+        return models.PivotConfig.model_validate(merged)
+    except pydantic.ValidationError as e:
+        error = e
+    # Worded and raised after the `try` statement, so pydantic's error, whose text holds every URL
+    # as written, is neither the cause nor the context of the config error, nor of an error the
+    # wording raises
+    raise exceptions.ConfigValidationError(
+        _format_config_validation_error(error, merged, project_path, project_data, global_path)
+    )
 
 
 def get_merged_config() -> models.PivotConfig:
     """Load and merge configs: defaults < global < local.
 
-    A global ``core.state_dir`` is left out, so the merged config is the one in effect. Results
-    are cached to avoid repeated disk I/O within a single command. Call clear_config_cache() to
-    reset (e.g., in tests). The cache is process-wide, so it holds nothing derived from the state
-    directory: an unset ``cache.dir`` keeps the model default and stays out of
-    ``cache.model_fields_set``, and the cache in effect is then ``<state dir>/cache``, derived
-    from the current state-directory record where it is used (``locate_cache_dir``).
+    A global ``core.state_dir`` is left out, so the merged config is the one in effect. A value
+    the config model refuses raises ``ConfigValidationError`` naming its key, its file and the
+    rule (``_format_config_validation_error``), and a config file that is not UTF-8 raises a
+    ``ConfigError`` naming the file. Results are cached to avoid repeated disk I/O within a
+    single command. Call clear_config_cache() to reset (e.g., in tests). The cache is
+    process-wide, so it holds nothing derived from the state directory: an unset ``cache.dir``
+    keeps the model default and stays out of ``cache.model_fields_set``, and the cache in effect
+    is then ``<state dir>/cache``, derived from the current state-directory record where it is
+    used (``locate_cache_dir``).
     """
     global _merged_config_cache
     if _merged_config_cache is not None:
@@ -299,7 +502,6 @@ def set_config_value(
     keys = config_files.parse_dotted_key(key)
     with edit_config(scope) as data:
         set_nested(data, keys, value)
-    clear_config_cache()
     if not changes_state_dir:
         return []
     return state_dir_mod.transition_local_state_dir(old_state_dir)
@@ -328,11 +530,10 @@ def unset_config_value(
     with lock_path.open("w") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            raw_data = _load_config_preserving_structure(path)
-            if raw_data is None:
+            data = _load_config_preserving_structure(path)
+            if data is None:
                 return False, []
 
-            data: dict[str, Any] = raw_data
             removed = unset_nested(data, keys)
             if removed:
                 _save_config(path, data)
@@ -465,9 +666,10 @@ def get_cache_dir() -> pathlib.Path:
 
 def _located_cache_or_none(root: pathlib.Path, state_dir: pathlib.Path) -> pathlib.Path | None:
     """``locate_cache_dir(root)``, or None when the config names no cache this can use: it cannot
-    be read, or holds a value Pivot refuses (a ``ValueError``, as is a config that is not UTF-8
-    and a cache path holding a NUL byte). A command that needs the cache reports why where it
-    reads the config."""
+    be read or holds a value Pivot refuses (a ``ConfigError``, as are a config that is not UTF-8
+    and a ``cache.dir`` that holds a NUL byte), or a path in it cannot be resolved (a
+    ``ValueError`` or an ``OSError``). A command that needs the cache reports why where it reads
+    the config."""
     try:
         return _effective_cache_dir(root, state_dir)[2]
     except (exceptions.ConfigError, ValueError, OSError):

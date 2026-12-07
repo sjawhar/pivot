@@ -332,7 +332,7 @@ def test_import_under_the_old_name_of_a_directory_file_names_the_new_one(
         ),
         pytest.param(
             "remotes:\n  a: https://example.com/c\n",
-            "Invalid remote URL: https://example.com/c. "
+            "Invalid remote URL: https://***. "
             + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
             id="unsupported-scheme",
         ),
@@ -360,7 +360,8 @@ def test_import_rejects_source_without_usable_remote(
 def test_import_warns_on_non_string_default_remote(
     runner: click.testing.CliRunner, source: _Source, bucket: _Bucket, consumer: pathlib.Path
 ) -> None:
-    """``default_remote: 7`` is a config mistake: warn (key, value, repo), then use the sole remote."""
+    """``default_remote: 7`` is a config mistake: warn (key, value's kind, repo), then use the sole
+    remote."""
     source.write(
         ".pivot/config.yaml",
         yaml.safe_dump({"remotes": {"origin": bucket.url}, "default_remote": 7}),
@@ -375,12 +376,49 @@ def test_import_warns_on_non_string_default_remote(
     assert result.exit_code == 0, result.output
     warning = next((line for line in result.output.splitlines() if "default_remote" in line), None)
     assert warning is not None, f"the warning must name the bad config key:\n{result.output}"
-    assert "got 7" in warning, "the warning must name the bad value"
+    assert "got an integer" in warning, "the warning must name the bad value's kind"
     assert str(source.root) in warning, "the warning must name the source repo"
     assert (consumer / "total.txt").read_bytes() == b"only remote", "falls back to the sole remote"
     pvt_data = track.read_pvt_file(consumer / "total.txt.pvt")
     assert pvt_data is not None and "source" in pvt_data
     assert pvt_data["source"]["remote"] == bucket.url
+
+
+@pytest.mark.parametrize(
+    ("default_remote", "kind"),
+    [
+        pytest.param('["s3://u:SEC RET@bucket/x"]', "a list", id="list"),
+        pytest.param("7", "an integer", id="integer"),
+    ],
+)
+def test_import_names_a_default_remote_that_is_not_text_by_its_kind(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    consumer: pathlib.Path,
+    default_remote: str,
+    kind: str,
+) -> None:
+    """A source `default_remote` that is not text is ignored with a warning that names its kind,
+    not its items, and with two remotes there is then no default to import from."""
+    source.write(
+        ".pivot/config.yaml",
+        "remotes:\n  origin: s3://b/p\n  backup: s3://c/p\n"
+        + f"default_remote: {default_remote}\n",
+    )
+    source.commit("default_remote that is not a name")
+
+    result = runner.invoke(cli.cli, ["import", str(source.root), "x", "--rev", "HEAD"])
+
+    warning = (
+        f"Remote config default_remote in {source.root} must be a remote name, "
+        + f"got {kind}; ignoring it"
+    )
+    lines = result.output.splitlines()
+    assert result.exit_code == 1, result.output
+    assert "Error: Remote config has multiple remotes but no default_remote" in lines, result.output
+    assert warning in lines, result.output
+    assert [part for part in ("SEC", "RET") if part in result.output] == [], result.output
+    assert not (consumer / "x").exists(), "a failed import writes nothing"
 
 
 @pytest.mark.parametrize(

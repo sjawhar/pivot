@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Annotated
 import pandas as pd
 
 from pivot import cli, compose, executor, loaders
+from tests import helpers
+from tests.cli import map_removal_project
 
 if TYPE_CHECKING:
     import pathlib
@@ -143,3 +145,73 @@ def test_get_stage_output(
     assert result.exit_code == 0, f"Failed: {result.output}"
     assert "Restored" in result.output
     assert output_file.read_text() == "stage output content"
+
+
+_JSON_MAPPED_PIPELINE = map_removal_project.ONE_FILE_MAPPED.replace(
+    "loaders.YAML[dict[str, int]]()", "loaders.JSON[dict[str, int]]()"
+).replace('f"{name}.yaml"', 'f"{name}.json"')
+"""`map_removal_project.ONE_FILE_MAPPED` with `p/plan` writing one JSON file per key, a file
+`pivot diff` compares."""
+
+
+def _diff_changes(stdout: str) -> list[tuple[object, ...]] | str:
+    """Each file `pivot diff --json` reports: its path, change type, row counts and row
+    changes; ``stdout`` itself when it holds no JSON document (the command failed before it
+    printed one)."""
+    try:
+        entries = json.loads(stdout)
+    except json.JSONDecodeError:
+        return stdout
+    return [
+        (e["path"], e["change_type"], e["old_rows"], e["new_rows"], e["row_changes"])
+        for e in entries
+    ]
+
+
+def test_diff_reads_the_listing_committed_at_head_beside_the_lock_it_read_there(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The mapped project is committed at HEAD while `p/plan`'s only lock is in `.pivot/stages`;
+    then `core.state_dir` is set to `.state`, a run over keys a (now 10), b and c writes
+    `p/plan`'s next lock and listing in `.state/stages`, and the cache loses the object of the
+    listing HEAD's lock records. `pivot diff` reads `p/plan`'s lock at HEAD from `.pivot/stages`,
+    and its directory's members at HEAD from the listing committed beside that lock there: a, b
+    and c with their hashes. So only `a.json` differs, from the value 1 it holds at HEAD to 10,
+    and nothing says that a committed listing does not hash to its lock's record."""
+    root, home = map_removal_project.project(tmp_path, _JSON_MAPPED_PIPELINE)
+    (root / ".gitignore").write_text("/data/p/\n")
+    helpers.ok(helpers.run_cli(root, home, "git", "add", "-A"))
+    helpers.ok(helpers.run_cli(root, home, "git", "commit", "-qm", "before the move"))
+    map_removal_project.move_state_dir(root, home)
+    map_removal_project.write_plan(root, {"a": 10, "b": 2, "c": 3})
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    # The run wrote its lock in `.state/stages`: the lock in `.pivot/stages` is HEAD's
+    map_removal_project.drop_cached_listing(root)
+
+    proc = helpers.run_pivot(root, home, "diff", "--json", "p/plan")
+    out = proc.stdout + proc.stderr
+
+    assert {
+        "exit": proc.returncode,
+        "changes": _diff_changes(proc.stdout),
+        "stale_listing": map_removal_project.STALE_LISTING in out,
+    } == {
+        "exit": 0,
+        "changes": [
+            (
+                "data/p/plan/a.json",
+                "modified",
+                1,
+                1,
+                [
+                    {
+                        "key": 0,
+                        "change_type": "modified",
+                        "old_values": {"value": 1},
+                        "new_values": {"value": 10},
+                    }
+                ],
+            )
+        ],
+        "stale_listing": False,
+    }, out

@@ -90,7 +90,9 @@ def read_locks(
 def stages_dir(
     stage_info: registry.RegistryStageInfo, default_state_dir: pathlib.Path
 ) -> pathlib.Path:
-    """The directory that holds a stage's lock and its outputs' listings."""
+    """The stage's configured stages directory, where its lock is written. During a
+    ``core.state_dir`` move its current lock, and the listings beside it, may be in the
+    project's other one (``lock.current_stages_dir``)."""
     return lock.get_stages_dir(registry.get_stage_state_dir(stage_info, default_state_dir))
 
 
@@ -103,6 +105,15 @@ directory hash: the listing, or why it could not be read (``listed_file_hashes``
 
 type ResolvedListingLookup = Callable[[ArtifactIdentity, str], listing.DirListing | None]
 """Look up a run-cache walk listing by directory identity and hash."""
+
+
+def _current_stage_lock(stage_name: str, state_dir: pathlib.Path) -> lock.StageLock:
+    """A ``StageLock`` on the stages directory of the stage's current lock in ``state_dir`` or
+    the project's other state directory (``lock.current_stages_dir``), for a caller that read
+    the lock already: its ``path``, listings and restart proof are those of that lock."""
+    return lock.StageLock(
+        stage_name, lock.current_stages_dir(lock.get_stages_dir(state_dir), stage_name)
+    )
 
 
 def producer_output_hashes(
@@ -148,7 +159,8 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     ``merged_output_hashes``).
 
     The file's hash is in the directory's listing: first from ``resolved`` for a producer whose
-    lock the walk synthesized from a row, else its committed listing file (in ``stages_dirs``),
+    lock the walk synthesized from a row, else its committed listing file beside the producer's
+    current lock (``lock.current_stages_dir`` of its configured directory in ``stages_dirs``),
     else the cache's object. A committed file of a producer's older lock can hash to another
     record, so the walk's checked listing takes priority for that producer. A listing is read
     only for a dependency on one of its directory's files, once per directory, so a fresh
@@ -169,7 +181,10 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
             continue
         members = None if resolved is None else resolved(directory, record["hash"])
         if members is None:
-            committed = listing.output_listing_path(stages_dirs[directory.producer], directory)
+            committed = listing.output_listing_path(
+                lock.current_stages_dir(stages_dirs[directory.producer], directory.producer),
+                directory,
+            )
             producer_lock = locks.get(directory.producer)
             found = _read_listing(
                 committed
@@ -416,8 +431,8 @@ def get_stage_explanation(
             dep_changes=[],
             upstream_stale=[],
         )
-    if not force:
-        stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(state_dir))
+    if not force and lock.may_hold_restart_proofs(lock_data, outs):
+        stage_lock = _current_stage_lock(stage_name, state_dir)
         restarted = lock.restart_proofs(stage_lock, lock_data, outs)
         if restarted:
             return StageExplanation(
@@ -522,6 +537,14 @@ def get_stage_explanation(
         unavailable = list[types.ArtifactRef]()
         empty_dirs_unrecorded = list[types.ArtifactRef]()
         if not allow_missing:
+            # Only a directory output's restore check reads a committed listing, beside the
+            # current lock; an older pivot's lock has none (``lock.committed_listing``).
+            listing_lock = (
+                _current_stage_lock(stage_name, state_dir)
+                if "older_format" not in lock_data
+                and any(types.is_dir_hash(record) for record in lock_data["output_hashes"].values())
+                else None
+            )
             try:
                 restoration = worker.restore_outputs_to_hashes(
                     store,
@@ -529,9 +552,7 @@ def get_stage_explanation(
                     lock_data["output_hashes"],
                     state_db,
                     state_dir=state_dir,
-                    listing_lock=None
-                    if "older_format" in lock_data
-                    else lock.StageLock(stage_name, lock.get_stages_dir(state_dir)),
+                    listing_lock=listing_lock,
                     restore=False,
                     report_changes=True,
                     file_hash_entries=file_hash_entries,

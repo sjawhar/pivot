@@ -36,6 +36,7 @@ from pivot.engine.types import (
     StageStateChanged,
 )
 from pivot.types import DisplayCategory, StageStatus
+from tests import helpers
 
 
 def _helper_render_markup(text: str) -> str:
@@ -920,6 +921,26 @@ async def test_static_sink_reports_each_watch_run_separately() -> None:
 
 
 @pytest.mark.parametrize("sink_type", [sinks.StaticConsoleSink, sinks.LiveConsoleSink])
+async def test_console_prints_nothing_for_a_run_of_no_stage(
+    sink_type: type[sinks.StaticConsoleSink] | type[sinks.LiveConsoleSink],
+) -> None:
+    """A run that ends before any stage starts (its queued request emptied by a reload) sends
+    ``active`` then ``idle`` with its run id and no stage event between: the console prints
+    nothing for it."""
+    output = StringIO()
+    console = Console(file=output, force_terminal=False, no_color=True, width=200)
+    sink = sink_type(console=console)
+
+    for seq, state in enumerate((EngineState.ACTIVE, EngineState.IDLE), start=1):
+        await sink.handle(
+            EngineStateChanged(type="engine_state_changed", seq=seq, run_id="run-1", state=state)
+        )
+    await sink.close()
+
+    assert output.getvalue() == "", f"the console printed {output.getvalue()!r}"
+
+
+@pytest.mark.parametrize("sink_type", [sinks.StaticConsoleSink, sinks.LiveConsoleSink])
 async def test_sink_prints_one_line_when_a_template_expands(
     sink_type: type[sinks.StaticConsoleSink] | type[sinks.LiveConsoleSink],
 ) -> None:
@@ -1338,21 +1359,10 @@ def _helper_cli_logging(monkeypatch: pytest.MonkeyPatch, stderr: StringIO) -> It
     """Install the CLI's root logging handler with ``stderr`` as the process stderr."""
     from pivot import cli
 
-    root = logging.getLogger()
-    saved_handlers = root.handlers[:]
-    saved_level = root.level
-    for handler in saved_handlers:
-        root.removeHandler(handler)
     monkeypatch.setattr(sys, "stderr", stderr)
-    try:
+    with helpers.restored_cli_logging():
         cli._setup_logging(verbose=False, quiet=False)
         yield
-    finally:
-        for handler in root.handlers[:]:
-            root.removeHandler(handler)
-        for handler in saved_handlers:
-            root.addHandler(handler)
-        root.setLevel(saved_level)
 
 
 async def test_live_sink_prints_log_records_through_live_console(

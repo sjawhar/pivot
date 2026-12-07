@@ -2522,9 +2522,7 @@ def _ran(
     entry = _row(result)
     locked = _lock(clone)
     assert locked is not None
-    objects = run_cache.stage_objects(
-        locked, info["outs"], _stage_lock(clone).stages_dir, clone.files
-    )
+    objects = run_cache.stage_objects(locked, info["outs"], _stage_lock(clone), clone.files)
     assert objects == _objects(entry, clone), "the stage's objects are the ones its row names"
     return _Ran(_run_key(clone, info), entry, run_history.serialize_to_bytes(entry), objects)
 

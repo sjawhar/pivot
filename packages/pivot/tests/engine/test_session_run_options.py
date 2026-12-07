@@ -130,6 +130,8 @@ def _helper_request(
         checkout_missing=False,
         remote_run_cache=None,
         push=None,
+        run_id=None,
+        reply=None,
     )
 
 

@@ -1398,6 +1398,7 @@ def _execute_stage(
                             output_lines=ring_buffer.snapshot(),
                             metrics=metrics.get_entries(),
                             deferred_writes=deferred,
+                            lock_written=True,
                         )
 
                     restored = take_run_cache_row(
@@ -1658,6 +1659,7 @@ def _execute_stage(
                                 output_lines=ring_buffer.snapshot(),
                                 metrics=metrics.get_entries(),
                                 deferred_writes=deferred,
+                                lock_written=True,
                             )
         except (
             exceptions.OutputMissingError,

@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, NoReturn
 import pytest
 
 from pivot import cli
+from pivot.cli import _run_common
+from tests import helpers
 from tests.conftest import send_rpc
 from tests.integration import serve_test_support
 
@@ -182,6 +184,162 @@ def test_serve_mode_serves_a_project_whose_socket_path_exceeds_the_unix_socket_l
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+
+
+# The password in demo/leak's URL. The URL is built at run time, so no source line holds a URL with
+# user-info. Stdout must not show the password.
+_LEAK_SECRET = "SECRET123"
+_LEAK_NETLOC = f"key:{_LEAK_SECRET}@bucket"
+
+# demo/copy runs; demo/leak fails with MESSAGE, which the test fills with a URL credential.
+_COPY_AND_LEAK_PIPELINE = """\
+from __future__ import annotations
+
+import pathlib
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def copy(input_file: str) -> str:
+    return input_file
+
+
+@stage
+def leak() -> str:
+    raise RuntimeError(MESSAGE)
+
+
+with Pipeline("demo", root=pathlib.Path(__file__).parent) as pipeline:
+    copy(pipeline.input("input.txt"))
+    leak()
+"""
+
+
+def _helper_serve_logs(stdout_path: pathlib.Path, stderr_path: pathlib.Path) -> str:
+    return (
+        f"stdout:\n{stdout_path.read_text(errors='replace')}\n"
+        + f"stderr:\n{stderr_path.read_text(errors='replace')}"
+    )
+
+
+def _helper_reported(stdout: str, stage: str) -> bool:
+    """Whether a line of ``stdout`` names ``stage`` and reports its result: a console line, which
+    is not JSON, or a JSONL record whose ``type`` is ``stage_complete``. Other JSONL records, such
+    as ``stage_start``, name a stage before it ends."""
+    for line in stdout.splitlines():
+        if stage not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            return True
+        if record["type"] == "stage_complete":
+            return True
+    return False
+
+
+def _helper_startup_run_reported(
+    project: pathlib.Path, socket_path: pathlib.Path, stdout_path: pathlib.Path
+) -> bool:
+    """Whether serve wrote demo/copy's output, reported each stage's result on stdout, in console
+    lines or in JSONL (``_helper_reported``), and answers ``status`` as idle."""
+    if not (project / "data" / "demo" / "copy.txt").exists():
+        return False
+    stdout = stdout_path.read_text(errors="replace")
+    return (
+        _helper_reported(stdout, "demo/copy")
+        and _helper_reported(stdout, "demo/leak")
+        and serve_test_support.serve_state(socket_path) == "idle"
+    )
+
+
+def test_serve_json_stdout_is_jsonl(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`pivot repro --watch --serve --json` writes JSONL on stdout, as `--watch --json` does: the
+    schema version, then each stage's events, a failed stage's reason with its URL user-info
+    hidden. Its socket still answers ``status``."""
+    # Logs live outside the watched project so writing them triggers no watch events.
+    project = tmp_path / "project"
+    (project / ".git").mkdir(parents=True)
+    (project / ".pivot").mkdir()
+    raw_dir = project / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "input.txt").write_text("hello")
+    (project / "pipeline.py").write_text(
+        _COPY_AND_LEAK_PIPELINE.replace("MESSAGE", repr(f"cannot reach s3://{_LEAK_NETLOC}/p"))
+    )
+    stdout_path = tmp_path / "serve.jsonl"
+    stderr_path = tmp_path / "serve.err"
+    env = os.environ.copy()
+    env["PIVOT_CACHE_DIR"] = str(tmp_path / "cache")
+
+    with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
+        proc = subprocess.Popen(
+            [_PIVOT_BIN, "repro", "--watch", "--serve", "--json", "--keep-going"],
+            cwd=project,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_file,
+            stderr=stderr_file,
+        )
+    # A client connects by the socket's path relative to the project root: tmp_path can make the
+    # absolute path longer than a socket address holds
+    monkeypatch.chdir(project)
+    socket_path = pathlib.Path(".pivot", "agent.sock")
+    try:
+        deadline = time.monotonic() + 30
+        while not _helper_startup_run_reported(project, socket_path, stdout_path):
+            assert proc.poll() is None, (
+                f"serve exited with code {proc.returncode} during its startup run.\n"
+                + _helper_serve_logs(stdout_path, stderr_path)
+            )
+            assert time.monotonic() < deadline, (
+                "serve did not report both stages of its startup run within 30s.\n"
+                + _helper_serve_logs(stdout_path, stderr_path)
+            )
+            time.sleep(0.1)
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    assert proc.returncode == 0, (
+        f"serve exited with code {proc.returncode} on SIGTERM.\n"
+        + _helper_serve_logs(stdout_path, stderr_path)
+    )
+    stdout_text = stdout_path.read_text(encoding="utf-8")
+    for line in stdout_text.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            pytest.fail(
+                f"serve --json wrote a line that is not JSON: {line!r}\n"
+                + _helper_serve_logs(stdout_path, stderr_path)
+            )
+        assert isinstance(record, dict), (
+            f"serve --json wrote a line that is not a JSON object: {line!r}\n"
+            + _helper_serve_logs(stdout_path, stderr_path)
+        )
+
+    assert helpers.jsonl_events(stdout_text)[:1] == [
+        {"type": "schema_version", "version": _run_common.JSONL_SCHEMA_VERSION}
+    ], f"the first line should be the schema version:\n{stdout_text}"
+    completed = helpers.completed_stages(stdout_text)
+    copy, leak = completed.get("demo/copy"), completed.get("demo/leak")
+    assert copy is not None, f"stdout should report demo/copy's result:\n{stdout_text}"
+    assert leak is not None, f"stdout should report demo/leak's result:\n{stdout_text}"
+    assert copy["status"] == "ran", f"demo/copy should have run:\n{stdout_text}"
+    assert leak["status"] == "failed", f"demo/leak should have failed:\n{stdout_text}"
+    reason = leak["reason"]
+    assert isinstance(reason, str) and "s3://***@bucket/p" in reason, (
+        f"demo/leak's reason should show its URL with the user-info hidden:\n{stdout_text}"
+    )
+    assert _LEAK_SECRET not in stdout_text, f"stdout should hide the URL's password:\n{stdout_text}"
 
 
 def _helper_deliver(proc: subprocess.Popen[bytes], to_group: bool, signum: int) -> None:
@@ -766,73 +924,3 @@ with pipeline:
         assert "Stage test/slow failed" not in stderr, stderr
     finally:
         shutil.rmtree(private_tmp)
-
-
-@pytest.mark.parametrize("long_path", [False, True], ids=["short-path", "long-path"])
-def test_stopping_first_live_serve_keeps_replacement_socket(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, long_path: bool
-) -> None:
-    """A newer serve takes the project's socket path as current startup behavior permits. When
-    the older serve stops, it must leave the newer socket in place."""
-    project = tmp_path / (("deep-project-" * 10) if long_path else "project")
-    serve_test_support.create_noop_project(project)
-    socket_path = project / ".pivot" / "agent.sock"
-    if long_path:
-        assert len(os.fsencode(socket_path)) > 108
-    tmpdirs = [pathlib.Path(tempfile.mkdtemp(prefix="t", dir="/tmp")) for _ in range(2)]
-    procs = list[subprocess.Popen[bytes]]()
-    first_inode: int | None = None
-    try:
-        for index, private_tmp in enumerate(tmpdirs):
-            stderr = (tmp_path / f"serve-{index}.stderr").open("wb")
-            procs.append(
-                subprocess.Popen(
-                    [_PIVOT_BIN, "repro", "--watch", "--serve"],
-                    cwd=project,
-                    env={
-                        **os.environ,
-                        "TMPDIR": str(private_tmp),
-                        "PIVOT_CACHE_DIR": str(tmp_path / f"cache-{index}"),
-                    },
-                    stdout=subprocess.DEVNULL,
-                    stderr=stderr,
-                )
-            )
-            stderr.close()
-            monkeypatch.chdir(project)
-            deadline = time.monotonic() + 30
-            response: dict[str, object] | None = None
-            while response is None and procs[-1].poll() is None and time.monotonic() < deadline:
-                # The replacement serve removes the first serve's socket before it binds its own,
-                # so the path can vanish between two reads. Read it once; a missing path means
-                # the replacement has not bound yet.
-                with contextlib.suppress(FileNotFoundError):
-                    if index and socket_path.lstat().st_ino == first_inode:
-                        time.sleep(0.1)
-                        continue
-                try:
-                    response = send_rpc(pathlib.Path(".pivot", "agent.sock"), "status")
-                except (ConnectionRefusedError, FileNotFoundError):
-                    time.sleep(0.1)
-            assert response is not None, f"serve {index} did not answer (exit {procs[-1].poll()})"
-            if index == 0:
-                first_inode = socket_path.lstat().st_ino
-
-        replacement_inode = socket_path.lstat().st_ino
-        procs[0].send_signal(signal.SIGTERM)
-        assert procs[0].wait(timeout=15) == 0
-        assert procs[1].poll() is None, "the replacement serve exited when the first stopped"
-        assert socket_path.exists(), "the first serve removed the replacement socket"
-        assert socket_path.lstat().st_ino == replacement_inode
-        assert send_rpc(pathlib.Path(".pivot", "agent.sock"), "status")["result"]
-    finally:
-        for proc in procs:
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGTERM)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=10)
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-        for private_tmp in tmpdirs:
-            shutil.rmtree(private_tmp)

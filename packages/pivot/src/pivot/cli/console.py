@@ -167,7 +167,7 @@ class Console:
         self._echo(f"  Status: {status_text}")
 
         if reason:
-            self._echo(f"  Reason: {display.escape_control(reason, keep_newlines=True)}")
+            self._echo(f"  Reason: {display.safe_message(reason)}")
 
         self._print_changes(
             "Code Changes:", explanation["code_changes"], "key", "old_hash", "new_hash"
@@ -184,7 +184,7 @@ class Console:
         reason."""
         self._echo(f"\nStage: {self._color(row.name, 'bold')}")
         self._echo(f"  Status: {self._color(row.kind.label, row.kind.color)}")
-        self._echo(f"  Reason: {display.escape_control(row.reason, keep_newlines=True)}")
+        self._echo(f"  Reason: {display.safe_message(row.reason)}")
 
     def explain_summary(
         self, will_run: int, unchanged: int, counts: Mapping[ExplainRowKind, int]

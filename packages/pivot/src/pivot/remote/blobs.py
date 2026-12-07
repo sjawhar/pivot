@@ -74,7 +74,7 @@ def blob_hashes(
 
 def output_blobs(
     hash_info: HashInfo,
-    stages_dir: pathlib.Path,
+    stage_lock: lock.StageLock,
     identity: types.ArtifactIdentity,
     files_dir: pathlib.Path,
     lock_data: LockData | None,
@@ -83,20 +83,32 @@ def output_blobs(
     unlisted: dict[str, types.DirHash] | None = None,
     unstored: set[str] | None = None,
 ) -> set[str]:
-    """The cache objects of a stage output, a directory's listing read beside its lock."""
-    committed = listing.output_listing_path(stages_dir, identity)
-    if lock_data is not None:
-        committed = lock.committed_listing(lock_data, committed)
-    if committed is not None and not committed.is_file():
-        other_stages_dir = state_dir_mod.other_stages_dir_for(stages_dir)
-        if other_stages_dir is not None:
-            legacy = listing.output_listing_path(other_stages_dir, identity)
-            if legacy.is_file():
-                state_dir_mod.report_legacy_state_dir(stages_dir.parent)
-                committed = legacy
+    """The cache objects of a stage output, a directory's listing read beside the lock
+    ``stage_lock`` read. When that listing is missing, the other stages directory's file is
+    used only if its bytes hash to the record; otherwise the cache's copy is read, silently.
+    A file output needs no listing."""
+
+    def read_members(record: types.DirHash) -> listing.DirListing:
+        committed = stage_lock.output_listing_path(identity)
+        if lock_data is not None:
+            committed = lock.committed_listing(lock_data, committed)
+        if committed is not None and not committed.is_file():
+            other_stages_dir = (
+                stage_lock.stages_dir
+                if stage_lock.read_elsewhere
+                else state_dir_mod.other_stages_dir_for(stage_lock.stages_dir)
+            )
+            if other_stages_dir is not None:
+                other = listing.output_listing_path(other_stages_dir, identity)
+                data = listing.read_bytes_if_matching(other, record, files_dir)
+                if data is not None:
+                    state_dir_mod.report_legacy_state_dir(stage_lock.stages_dir.parent)
+                    return listing.parse(data, record, other)
+        return listing.read(committed, record, files_dir)
+
     return blob_hashes(
         hash_info,
-        lambda record: listing.read(committed, record, files_dir),
+        read_members,
         files_dir,
         require_members=require_members,
         unlisted=unlisted,

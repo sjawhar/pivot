@@ -358,7 +358,8 @@ def read_keys(
     cache_dir: pathlib.Path | None,
 ) -> list[tuple[str, str]]:
     """The (instance key, file key) of each file of directory output ``source``, by the listing
-    ``producer``'s lock (``lock_data``) records for it.
+    ``producer``'s lock (``lock_data``) records for it: the listing committed beside the lock
+    that is current (``lock.current_stages_dir``), else the cache's copy.
 
     Raises:
         ListingMissingError: The lock records no such directory, or neither the committed
@@ -372,8 +373,10 @@ def read_keys(
             f"the lock of '{producer['name']}' records no directory "
             + f"'{types.identity_key(source)}'"
         )
+    stages_dir = lock.get_stages_dir(registry.get_stage_state_dir(producer, default_state_dir))
     committed = lock.committed_listing(
-        lock_data, stage_lock(producer, default_state_dir).output_listing_path(source)
+        lock_data,
+        listing.output_listing_path(lock.current_stages_dir(stages_dir, producer["name"]), source),
     )
     return keys_of(listing.read(committed, record, cache_dir))
 

@@ -34,20 +34,16 @@ def complete_config_keys(
 
 def _get_config_keys() -> dict[str, str]:
     """Get all valid config keys with descriptions, including dynamic remotes."""
-    import yaml
+    from pivot import config_files
 
     keys = dict(CONFIG_KEY_DESCRIPTIONS)
 
-    # Add remotes from config files
+    # Add remotes from config files, each read as YAML 1.2 as `config set` writes it; a file
+    # that cannot be read or used drops only its own remotes.
     for path in _get_config_paths():
         try:
-            if not path.exists():
-                continue
-            data: object = yaml.safe_load(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                continue
-            typed_data = cast("dict[str, Any]", data)
-            remotes: object = typed_data.get("remotes")
+            data: dict[str, Any] = config_files.load_yaml(path, as_dict=True)
+            remotes: object = data.get("remotes")
             if isinstance(remotes, dict):
                 for remote_name in cast("dict[str, Any]", remotes):
                     if isinstance(remote_name, str) and VALID_REMOTE_NAME.match(remote_name):  # pyright: ignore[reportUnnecessaryIsInstance] - YAML can parse non-string keys
@@ -60,8 +56,10 @@ def _get_config_keys() -> dict[str, str]:
 
 
 def _get_config_paths() -> list[pathlib.Path]:
-    """Get config file paths without heavy imports."""
-    paths = [pathlib.Path.home() / ".config" / "pivot" / "config.yaml"]
+    """The global config path, then the project's config path when a project root is found."""
+    from pivot import config_files
+
+    paths = [config_files.get_global_config_path()]
 
     # Use existing fast project root finder
     if root := _find_project_root_fast():

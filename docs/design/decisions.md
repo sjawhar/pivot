@@ -126,6 +126,6 @@ Chosen to be built, and not built yet:
 - Pivot has more than one consumer. Code that no consumer uses is deleted, but only after a
   check of every consumer: finding no use in one consumer's code does not show that nobody uses
   it.
-- Watch mode (`pivot repro --watch`), the TUI (`--tui`) and the JSON-RPC server (`--serve`) get
-  bug fixes, not new features. One that no consumer uses is deleted, not moved into a new
-  package; one that a consumer or distributed execution needs stays, still without new features.
+- The JSON-RPC server (`--serve`, and the socket that `--tui` uses) is the one interface that
+  the TUI and agents use to drive Pivot. Each change keeps it readable by its existing clients.
+  A change may add methods, parameters and fields, and it removes or renames none.

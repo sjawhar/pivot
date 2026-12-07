@@ -158,6 +158,15 @@ says its order of forms and questions.
 - A restart proof (`lock.restart_proof_path`) beside a lock an older pivot wrote means that pivot
   may have restarted an incremental output; `lock.restart_proofs` refuses the stage in
   `explain.get_stage_explanation` (status, verify) and in the engine before it schedules.
+- Directory listings stay beside the stage's current lock during a `core.state_dir` move.
+  Transfer object discovery, including run-cache row pushes, passes the `StageLock` that read
+  the lock to `remote.blobs.output_blobs`. If its listing is missing, a listing in the other
+  state directory is used only when its bytes match the recorded hash; otherwise the cache's
+  copy is read. Explain and mapped expansion locate the current lock with
+  `lock.current_stages_dir`.
+- A worker that commits execution or a local/remote row restore returns `lock_written=True`.
+  The coordinator records that lock as current before mapped expansion or completion push,
+  and keeps the record until completion pushes finish. A `--no-commit` run returns no such flag.
 - Every listing read follows `listing._resolve`: a committed listing is taken only when it hashes
   to the recorded hash and equals the cache's copy, if there is one. `listing.OnStale` chooses
   what a stale one does: `REFUSE` for `pivot verify`, `QUIET` for a stage the command does not run.

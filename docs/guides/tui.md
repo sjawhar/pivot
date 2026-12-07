@@ -102,6 +102,8 @@ In run mode, the header title updates with progress (e.g., `pivot run (3/5)`). I
 | `[▶] ...` | Executing stages |
 | `[!] ...` | An error occurred |
 
+After `g` turns keep-going mode on, the watch-mode title starts with `[keep-going] ` until `g` turns it off.
+
 ## Keyboard Shortcuts
 
 ### Stage Navigation
@@ -153,16 +155,17 @@ In run mode, the header title updates with progress (e.g., `pivot run (3/5)`). I
 | `g` | Toggle keep-going mode (watch mode) |
 | `~` | Toggle debug panel |
 | `?` | Show help screen with all keybindings |
-| `q` | Quit |
+| `q` | Quit (in run mode, asks first while stages run) |
 
 ## Run Mode vs Watch Mode
 
-**Run mode** (`pivot repro --tui`) executes the pipeline once. The TUI shows progress and exits automatically when all stages complete. If you press `q` while stages are running, a confirmation dialog asks whether to stop starting further stages; stages already running finish.
+**Run mode** (`pivot repro --tui`) executes the pipeline once. The TUI shows progress and exits automatically when all stages complete. If you press `q` while stages are running, a dialog asks "Stages are still running. Kill them and quit?". If you answer yes, Pivot starts no further stage, stops the running stages as `Ctrl+C` does (each stage's cleanup runs), and prints `Run cancelled: <n> running stage(s) stopped.`. The command then ends as it ends on `Ctrl+C`, or with the engine's error if the engine failed. If you answer no, the run goes on. If you press `q` while no stage runs, the TUI exits at once and the command stops the run. A stage that starts before the stop is stopped as `Ctrl+C` stops it.
 
 **Watch mode** (`pivot repro --watch --tui`) monitors the filesystem for changes and re-runs affected stages. The TUI stays open until you press `q`. Additional features in watch mode:
 
 - **History** — browse previous executions with `[`/`]` or `H`
 - **Commit** — press `c` to write lock files for completed stages (or use `--no-commit` to defer)
+- **Keep-going toggle** — press `g` to switch between stopping at the first failure and running each stage that does not depend on a failed stage. The TUI cannot read the mode that `--keep-going` or `--fail-fast` set, so the first press always turns keep-going mode on. Before the first press, the title has no `[keep-going] ` prefix, also under `--keep-going`. Each run that starts after the engine accepts the change takes the new mode, and the run in progress keeps its mode. If the change fails, the TUI shows the error and keeps the old mode and title.
 - **Force re-run** — press `r` to re-run the selected stage or `R` to re-run all stages
 - **Live reload** — when pipeline code changes, stages are automatically re-discovered and the stage list updates
 

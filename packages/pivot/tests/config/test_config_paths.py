@@ -1,8 +1,8 @@
 import os
 import pathlib
 import pickle
+import re
 
-import pydantic
 import pytest
 
 from pivot import config, config_files, exceptions, project
@@ -379,10 +379,16 @@ def test_invalid_yaml_raises_config_error(project_root: pathlib.Path) -> None:
 
 
 def test_invalid_type_raises_validation_error(project_root: pathlib.Path) -> None:
-    """Wrong type for config value raises ValidationError."""
+    """A value of the wrong type raises ConfigValidationError naming its key, the project file
+    that sets it, the value and the type the config model expects."""
     _write_config(project_root, "cache:\n  dir:\n    - list\n    - not\n    - string\n")
+    project_file = project_root / ".pivot" / "config.yaml"
+    clause = (
+        f"Invalid config cache.dir in {project_file}: ['list', 'not', 'string']; "
+        + "expected Input should be a valid string"
+    )
 
-    with pytest.raises(pydantic.ValidationError):
+    with pytest.raises(exceptions.ConfigValidationError, match=f"^{re.escape(clause)}$"):
         config.get_cache_dir()
 
 

@@ -313,6 +313,18 @@ def require_expanded_targets(targets: tuple[str, ...], result: Expansion) -> tup
     return tuple(named)
 
 
+def not_expanded_note(waiting: Mapping[str, str]) -> str:
+    """The note that names each mapped stage not yet expanded in ``waiting`` (its name to what it
+    waits for) under a header that counts them, as `pivot list` and `pivot params` print it, with
+    no trailing newline: each reason with its control characters escaped and its URL user-info
+    hidden."""
+    lines = [f"Mapped stages, not yet expanded ({len(waiting)}):"]
+    for name, why in waiting.items():
+        shown = display.redact_url_credentials(display.escape_control(why))
+        lines.extend((f"  {name}", f"    {shown}"))
+    return "\n".join(lines)
+
+
 def resolve_mapped_targets(
     stages: list[str] | None, result: Expansion
 ) -> tuple[list[str] | None, list[str] | None]:

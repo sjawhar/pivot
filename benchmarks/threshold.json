@@ -1,95 +1,95 @@
 {
   "chain-10/pipeline/cold": {
-    "cpu_pct": 3,
+    "cpu_pct": 2,
     "wall_pct": 2
   },
   "chain-10/pipeline/edit": {
-    "cpu_pct": 4,
-    "wall_pct": 4
+    "cpu_pct": 2,
+    "wall_pct": 3
   },
   "chain-10/pipeline/touch": {
-    "cpu_pct": 4,
-    "wall_pct": 5
+    "cpu_pct": 2,
+    "wall_pct": 3
   },
   "chain-10/pipeline/warm": {
-    "cpu_pct": 3,
-    "wall_pct": 4
+    "cpu_pct": 2,
+    "wall_pct": 3
   },
   "chain-100/pipeline/cold": {
     "cpu_pct": 2,
-    "wall_pct": 15
+    "wall_pct": 14
   },
   "chain-100/pipeline/dry-run": {
     "cpu_pct": 2,
     "wall_pct": 2
   },
   "chain-100/pipeline/edit": {
-    "cpu_pct": 3,
-    "wall_pct": 5
+    "cpu_pct": 2,
+    "wall_pct": 3
   },
   "chain-100/pipeline/status": {
     "cpu_pct": 2,
-    "wall_pct": 2
+    "wall_pct": 3
   },
   "chain-100/pipeline/touch": {
     "cpu_pct": 2,
     "wall_pct": 8
   },
   "chain-100/pipeline/verify": {
-    "cpu_pct": 4,
-    "wall_pct": 4
+    "cpu_pct": 3,
+    "wall_pct": 5
   },
   "chain-100/pipeline/warm": {
     "cpu_pct": 3,
     "wall_pct": 4
   },
   "chain-1000/pipeline/cold": {
-    "cpu_pct": 6,
+    "cpu_pct": 2,
     "wall_pct": 4
   },
   "chain-1000/pipeline/dry-run": {
-    "cpu_pct": 3,
-    "wall_pct": 3
-  },
-  "chain-1000/pipeline/edit": {
     "cpu_pct": 2,
     "wall_pct": 2
   },
-  "chain-1000/pipeline/status": {
-    "cpu_pct": 2,
-    "wall_pct": 3
-  },
-  "chain-1000/pipeline/touch": {
-    "cpu_pct": 9,
-    "wall_pct": 18
-  },
-  "chain-1000/pipeline/verify": {
+  "chain-1000/pipeline/edit": {
     "cpu_pct": 4,
     "wall_pct": 5
+  },
+  "chain-1000/pipeline/status": {
+    "cpu_pct": 2,
+    "wall_pct": 2
+  },
+  "chain-1000/pipeline/touch": {
+    "cpu_pct": 5,
+    "wall_pct": 8
+  },
+  "chain-1000/pipeline/verify": {
+    "cpu_pct": 3,
+    "wall_pct": 3
   },
   "chain-1000/pipeline/warm": {
     "cpu_pct": 3,
     "wall_pct": 3
   },
   "diamond-10/pipeline/cold": {
-    "cpu_pct": 5,
-    "wall_pct": 5
+    "cpu_pct": 3,
+    "wall_pct": 3
   },
   "diamond-10/pipeline/edit": {
     "cpu_pct": 2,
-    "wall_pct": 5
+    "wall_pct": 2
   },
   "diamond-10/pipeline/touch": {
-    "cpu_pct": 8,
-    "wall_pct": 10
+    "cpu_pct": 7,
+    "wall_pct": 8
   },
   "diamond-10/pipeline/warm": {
-    "cpu_pct": 5,
-    "wall_pct": 6
+    "cpu_pct": 2,
+    "wall_pct": 2
   },
   "diamond-100/pipeline/cold": {
     "cpu_pct": 2,
-    "wall_pct": 3
+    "wall_pct": 2
   },
   "diamond-100/pipeline/edit": {
     "cpu_pct": 2,
@@ -105,35 +105,35 @@
   },
   "diamond-1000/pipeline/cold": {
     "cpu_pct": 2,
-    "wall_pct": 15
+    "wall_pct": 11
   },
   "diamond-1000/pipeline/edit": {
-    "cpu_pct": 3,
-    "wall_pct": 3
+    "cpu_pct": 2,
+    "wall_pct": 2
   },
   "diamond-1000/pipeline/touch": {
     "cpu_pct": 2,
-    "wall_pct": 3
+    "wall_pct": 8
   },
   "diamond-1000/pipeline/warm": {
     "cpu_pct": 2,
     "wall_pct": 2
   },
   "fan-10/pipeline/cold": {
-    "cpu_pct": 4,
+    "cpu_pct": 3,
     "wall_pct": 4
   },
   "fan-10/pipeline/edit": {
     "cpu_pct": 2,
-    "wall_pct": 2
+    "wall_pct": 3
   },
   "fan-10/pipeline/touch": {
-    "cpu_pct": 2,
-    "wall_pct": 3
+    "cpu_pct": 3,
+    "wall_pct": 4
   },
   "fan-10/pipeline/warm": {
-    "cpu_pct": 2,
-    "wall_pct": 3
+    "cpu_pct": 3,
+    "wall_pct": 2
   },
   "fan-100/pipeline/cold": {
     "cpu_pct": 2,
@@ -149,10 +149,10 @@
   },
   "fan-100/pipeline/warm": {
     "cpu_pct": 2,
-    "wall_pct": 2
+    "wall_pct": 3
   },
   "fan-1000/pipeline/cold": {
-    "cpu_pct": 3,
+    "cpu_pct": 2,
     "wall_pct": 2
   },
   "fan-1000/pipeline/edit": {
@@ -161,7 +161,7 @@
   },
   "fan-1000/pipeline/touch": {
     "cpu_pct": 2,
-    "wall_pct": 3
+    "wall_pct": 2
   },
   "fan-1000/pipeline/warm": {
     "cpu_pct": 2,
@@ -173,7 +173,7 @@
   },
   "multi/pipeline/edit": {
     "cpu_pct": 3,
-    "wall_pct": 5
+    "wall_pct": 3
   },
   "multi/pipeline/touch": {
     "cpu_pct": 2,
@@ -185,7 +185,7 @@
   },
   "multi/task/cold": {
     "cpu_pct": 2,
-    "wall_pct": 4
+    "wall_pct": 2
   },
   "multi/task/edit": {
     "cpu_pct": 2,
@@ -193,7 +193,7 @@
   },
   "multi/task/touch": {
     "cpu_pct": 2,
-    "wall_pct": 3
+    "wall_pct": 2
   },
   "multi/task/warm": {
     "cpu_pct": 2,

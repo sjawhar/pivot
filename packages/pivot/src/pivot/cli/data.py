@@ -72,7 +72,10 @@ def diff(
     # One selection decides, for HEAD and the workspace, the data files the targets name
     selection = selection_module.select_data_files(targets)
     if selection is None:
-        click.echo("No data files found in registered stages.")
+        if output_format == OutputFormat.JSON:
+            click.echo("[]")
+        else:
+            click.echo("No data files found in registered stages.")
         return
 
     # Quick hash comparison to find changed files

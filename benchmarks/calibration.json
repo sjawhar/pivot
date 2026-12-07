@@ -4,532 +4,552 @@
       "attempt": 1,
       "changes": {
         "multi/pipeline/cold": {
-          "cpu_pct": -0.3730260703775871,
-          "wall_pct": -0.5248091603053532
+          "cpu_pct": -0.2762430939226568,
+          "wall_pct": -0.43290043290044045
         },
         "multi/pipeline/edit": {
-          "cpu_pct": -0.23834137376522502,
-          "wall_pct": 1.446314949167672
+          "cpu_pct": 0.0,
+          "wall_pct": 0.4716981132075304
         },
         "multi/pipeline/touch": {
-          "cpu_pct": -0.37600841809890867,
-          "wall_pct": -0.017854353114486576
+          "cpu_pct": -0.2805054606112134,
+          "wall_pct": -0.21551724137930384
         },
         "multi/pipeline/warm": {
-          "cpu_pct": -0.03883327580255967,
-          "wall_pct": -0.05293494882954364
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "multi/task/cold": {
-          "cpu_pct": 0.4797163416414732,
-          "wall_pct": 1.1400957117387522
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "multi/task/edit": {
-          "cpu_pct": 0.22202881045846404,
-          "wall_pct": 0.31022782355793427
+          "cpu_pct": 0.0,
+          "wall_pct": 0.47394429469900246
         },
         "multi/task/touch": {
-          "cpu_pct": 0.14178686458480363,
-          "wall_pct": 0.738758790519265
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "multi/task/warm": {
-          "cpu_pct": -0.08500357909806786,
-          "wall_pct": -0.19153537225827016
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         }
       },
       "job": 118626773105,
       "run": 39422515292,
-      "sample": 1
+      "sample": 1,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 1,
       "changes": {
         "diamond-100/pipeline/cold": {
-          "cpu_pct": 0.6380002781026805,
-          "wall_pct": 0.7688889487362502
+          "cpu_pct": -0.24546540675574047,
+          "wall_pct": -0.26702698077689657
         },
         "diamond-100/pipeline/edit": {
-          "cpu_pct": -0.6114619135161006,
-          "wall_pct": -0.3678655309997425
+          "cpu_pct": 0.40359492414285825,
+          "wall_pct": 0.27435306868988096
         },
         "diamond-100/pipeline/touch": {
-          "cpu_pct": 0.10803658168904189,
-          "wall_pct": -0.11663692190946318
+          "cpu_pct": -0.16474464579900872,
+          "wall_pct": -0.2743613289776681
         },
         "diamond-100/pipeline/warm": {
-          "cpu_pct": -0.05211862198362902,
-          "wall_pct": 0.25325271455253434
+          "cpu_pct": 0.0,
+          "wall_pct": -0.30674846625766694
         }
       },
       "job": 118626773149,
       "run": 39422515292,
-      "sample": 1
+      "sample": 1,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 1,
       "changes": {
         "diamond-10/pipeline/cold": {
-          "cpu_pct": -1.4990104846519947,
-          "wall_pct": -1.4939434724091567
+          "cpu_pct": 0.655435954143968,
+          "wall_pct": -0.41500206640032733
         },
         "diamond-10/pipeline/edit": {
-          "cpu_pct": -0.25853901369774673,
-          "wall_pct": -1.3501786625829548
+          "cpu_pct": -0.32484311554077383,
+          "wall_pct": 0.0
         },
         "diamond-10/pipeline/touch": {
-          "cpu_pct": 2.4686952069142163,
-          "wall_pct": 3.1409125283589514
+          "cpu_pct": 2.109712279050413,
+          "wall_pct": 2.53296054994101
         },
         "diamond-10/pipeline/warm": {
-          "cpu_pct": 1.3537631132198822,
-          "wall_pct": 1.6935052587794728
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         }
       },
       "job": 118626773211,
       "run": 39422515292,
-      "sample": 1
+      "sample": 1,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 1,
       "changes": {
         "fan-1000/pipeline/cold": {
-          "cpu_pct": -0.818095865360472,
-          "wall_pct": -0.12153055244792565
+          "cpu_pct": -0.24311348065015892,
+          "wall_pct": -0.30206367932605893
         },
         "fan-1000/pipeline/edit": {
-          "cpu_pct": 0.44599239458201523,
-          "wall_pct": 0.2872950784733261
+          "cpu_pct": -0.07042253521126751,
+          "wall_pct": 0.2553198886587893
         },
         "fan-1000/pipeline/touch": {
-          "cpu_pct": 0.507606434534095,
-          "wall_pct": 0.3555066706603969
+          "cpu_pct": 0.03782148260211837,
+          "wall_pct": 0.342279514547128
         },
         "fan-1000/pipeline/warm": {
-          "cpu_pct": 0.49622345905548154,
-          "wall_pct": 0.5893505575371925
+          "cpu_pct": 0.5441513610371818,
+          "wall_pct": 0.645610349771597
         }
       },
       "job": 118626773233,
       "run": 39422515292,
-      "sample": 1
+      "sample": 1,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 1,
       "changes": {
         "chain-1000/pipeline/cold": {
-          "cpu_pct": 0.0345183680866194,
-          "wall_pct": -0.19443813600714285
+          "cpu_pct": 0.2596989629688906,
+          "wall_pct": 0.1877347418529851
         },
         "chain-1000/pipeline/edit": {
-          "cpu_pct": 0.06110275932301564,
-          "wall_pct": 0.0900915308630302
+          "cpu_pct": 0.24123913652931428,
+          "wall_pct": 0.16009118903008712
         },
         "chain-1000/pipeline/touch": {
-          "cpu_pct": 0.19625043861847385,
-          "wall_pct": -0.20755295612363633
+          "cpu_pct": 0.05074880564535089,
+          "wall_pct": -0.26873752123035555
         },
         "chain-1000/pipeline/warm": {
-          "cpu_pct": -0.1310400025109474,
-          "wall_pct": 0.010881392818285119
+          "cpu_pct": 0.1573588475042964,
+          "wall_pct": 0.16792717797744494
         }
       },
       "job": 118626773418,
       "run": 39422515292,
-      "sample": 1
+      "sample": 1,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 1,
       "changes": {
         "chain-10/pipeline/cold": {
-          "cpu_pct": -0.23909924792418,
-          "wall_pct": -0.5009262409738839
+          "cpu_pct": 0.0,
+          "wall_pct": -0.3795080078350055
         },
         "chain-10/pipeline/edit": {
-          "cpu_pct": 0.21545639608316386,
-          "wall_pct": 0.13519603424966017
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "chain-10/pipeline/touch": {
-          "cpu_pct": -0.03311735061195059,
-          "wall_pct": -0.11853691578233476
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "chain-10/pipeline/warm": {
-          "cpu_pct": -0.3088142277784051,
-          "wall_pct": -0.4283393235192827
+          "cpu_pct": 0.0,
+          "wall_pct": -0.48076923076922906
         }
       },
       "job": 118626773625,
       "run": 39422515292,
-      "sample": 1
+      "sample": 1,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 1,
       "changes": {
         "fan-10/pipeline/cold": {
-          "cpu_pct": -0.19446664837327235,
-          "wall_pct": -0.22435659719647372
+          "cpu_pct": -0.23923444976076125,
+          "wall_pct": -0.18518518518518823
         },
         "fan-10/pipeline/edit": {
-          "cpu_pct": -0.13531300357963455,
-          "wall_pct": -0.021347616829686788
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "fan-10/pipeline/touch": {
-          "cpu_pct": -0.08723888915815664,
-          "wall_pct": 0.016937031879251736
+          "cpu_pct": 0.0,
+          "wall_pct": 0.3759398496240518
         },
         "fan-10/pipeline/warm": {
-          "cpu_pct": 0.06299562736235377,
-          "wall_pct": 0.3230701453815515
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         }
       },
       "job": 118626773763,
       "run": 39422515292,
-      "sample": 1
+      "sample": 1,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 1,
       "changes": {
         "fan-100/pipeline/cold": {
-          "cpu_pct": -0.08419597277368965,
-          "wall_pct": 0.07114544160993444
+          "cpu_pct": 0.0,
+          "wall_pct": -0.14409221902017544
         },
         "fan-100/pipeline/edit": {
-          "cpu_pct": 0.35941760857204574,
-          "wall_pct": -0.3127177552303852
+          "cpu_pct": 0.19267822736031004,
+          "wall_pct": 0.16835016835017313
         },
         "fan-100/pipeline/touch": {
-          "cpu_pct": -0.09456451072716877,
-          "wall_pct": -0.22713194301053619
+          "cpu_pct": -0.19723865877713243,
+          "wall_pct": -0.16722408026756952
         },
         "fan-100/pipeline/warm": {
-          "cpu_pct": 0.16325401217488822,
-          "wall_pct": 0.0721624686436889
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         }
       },
       "job": 118626773777,
       "run": 39422515292,
-      "sample": 1
+      "sample": 1,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 1,
       "changes": {
         "diamond-1000/pipeline/cold": {
-          "cpu_pct": -0.05797834772251228,
-          "wall_pct": -0.056820697492508655
+          "cpu_pct": -0.23349609600591403,
+          "wall_pct": -0.1468428781204123
         },
         "diamond-1000/pipeline/edit": {
-          "cpu_pct": 0.04128153614493514,
-          "wall_pct": 0.05121102951982588
+          "cpu_pct": 0.038789759503488064,
+          "wall_pct": 0.088732262404978
         },
         "diamond-1000/pipeline/touch": {
-          "cpu_pct": 0.05899735020519014,
-          "wall_pct": -0.022008363177999
+          "cpu_pct": -0.12552950628104131,
+          "wall_pct": -0.08084074373484462
         },
         "diamond-1000/pipeline/warm": {
-          "cpu_pct": -0.2346707040121142,
-          "wall_pct": -0.23613614745537675
+          "cpu_pct": -0.12674596991189002,
+          "wall_pct": -0.13289042411912533
         }
       },
       "job": 118626774039,
       "run": 39422515292,
-      "sample": 1
+      "sample": 1,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 1,
       "changes": {
         "chain-100/pipeline/cold": {
-          "cpu_pct": -0.06522112248985557,
-          "wall_pct": -0.09686280179269008
+          "cpu_pct": 0.0,
+          "wall_pct": -0.1436781609195359
         },
         "chain-100/pipeline/edit": {
-          "cpu_pct": -0.1867612923881346,
-          "wall_pct": -0.09604805895603821
+          "cpu_pct": -0.2656047180992216,
+          "wall_pct": 0.0
         },
         "chain-100/pipeline/touch": {
-          "cpu_pct": -0.06278131883333646,
-          "wall_pct": 0.0335192534591922
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "chain-100/pipeline/warm": {
-          "cpu_pct": 0.3208164013565937,
-          "wall_pct": 0.4512214096779061
+          "cpu_pct": 0.60606060606061,
+          "wall_pct": 0.7662947739283554
         }
       },
       "job": 118626774095,
       "run": 39422515292,
-      "sample": 1
+      "sample": 1,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 2,
       "changes": {
         "fan-1000/pipeline/cold": {
-          "cpu_pct": -0.5951167419057323,
-          "wall_pct": -0.2046603799371291
+          "cpu_pct": -0.3372787337031502,
+          "wall_pct": -0.44809783540873394
         },
         "fan-1000/pipeline/edit": {
-          "cpu_pct": -0.1701937646860683,
-          "wall_pct": -0.2633865900126892
+          "cpu_pct": -0.07334186074782201,
+          "wall_pct": 0.0
         },
         "fan-1000/pipeline/touch": {
-          "cpu_pct": -0.13247688533871302,
-          "wall_pct": 0.03275615311735526
+          "cpu_pct": 0.15854208982171158,
+          "wall_pct": 0.5076189219719973
         },
         "fan-1000/pipeline/warm": {
-          "cpu_pct": -0.12939588297138524,
-          "wall_pct": 0.0013133614830563908
+          "cpu_pct": 0.5018828478230652,
+          "wall_pct": 0.3984070771488213
         }
       },
       "job": 118666011569,
       "run": 39422515292,
-      "sample": 2
+      "sample": 2,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 2,
       "changes": {
         "diamond-10/pipeline/cold": {
-          "cpu_pct": -0.42743367902366486,
-          "wall_pct": -0.2926617769266819
+          "cpu_pct": -0.5689583764754591,
+          "wall_pct": -0.3636411721146704
         },
         "diamond-10/pipeline/edit": {
-          "cpu_pct": 0.3950387064322553,
-          "wall_pct": 0.18792096155993826
+          "cpu_pct": 0.48602744903503137,
+          "wall_pct": 0.0
         },
         "diamond-10/pipeline/touch": {
-          "cpu_pct": -0.3032591645849017,
-          "wall_pct": -0.4155124653739674
+          "cpu_pct": -0.46403962101636553,
+          "wall_pct": -0.35842293906810374
         },
         "diamond-10/pipeline/warm": {
-          "cpu_pct": 0.3375803114450646,
-          "wall_pct": 0.338240198180167
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         }
       },
       "job": 118666011691,
       "run": 39422515292,
-      "sample": 2
+      "sample": 2,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 2,
       "changes": {
         "fan-10/pipeline/cold": {
-          "cpu_pct": -0.5075196054536739,
-          "wall_pct": -0.07363092498848706
+          "cpu_pct": -0.5633847521107072,
+          "wall_pct": -1.1478652441975434
         },
         "fan-10/pipeline/edit": {
-          "cpu_pct": -0.37239680311667195,
-          "wall_pct": -0.19758759333715104
+          "cpu_pct": -0.6279450326294844,
+          "wall_pct": -0.9295203588681855
         },
         "fan-10/pipeline/touch": {
-          "cpu_pct": 0.6117829101954261,
-          "wall_pct": 0.865382402356793
+          "cpu_pct": 0.7352552933101109,
+          "wall_pct": 1.1534232672220535
         },
         "fan-10/pipeline/warm": {
-          "cpu_pct": 0.018147996914838524,
-          "wall_pct": 0.06937874487543998
+          "cpu_pct": 0.4424778761062065,
+          "wall_pct": 0.5952380952380931
         }
       },
       "job": 118666011695,
       "run": 39422515292,
-      "sample": 2
+      "sample": 2,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 2,
       "changes": {
         "multi/pipeline/cold": {
-          "cpu_pct": -0.09310023792281746,
-          "wall_pct": -0.1700921332388347
+          "cpu_pct": -0.2293577981651529,
+          "wall_pct": -0.17605633802816323
         },
         "multi/pipeline/edit": {
-          "cpu_pct": -0.031078545045972888,
-          "wall_pct": -0.05177273686025266
+          "cpu_pct": -0.24011299435027222,
+          "wall_pct": -0.19157088122605526
         },
         "multi/pipeline/touch": {
-          "cpu_pct": 0.12317437972902104,
-          "wall_pct": 0.1065451806675734
+          "cpu_pct": 0.1168224299065379,
+          "wall_pct": 0.0
         },
         "multi/pipeline/warm": {
-          "cpu_pct": -0.017760727479387714,
-          "wall_pct": -0.10663946587539007
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "multi/task/cold": {
-          "cpu_pct": 0.13960118146685505,
-          "wall_pct": 0.1851030599849571
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "multi/task/edit": {
-          "cpu_pct": 0.07067669172931887,
-          "wall_pct": 0.04982064567557574
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "multi/task/touch": {
-          "cpu_pct": -0.019305305989107693,
-          "wall_pct": 0.15649452269168856
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "multi/task/warm": {
-          "cpu_pct": -0.07827642761294136,
-          "wall_pct": -0.024691358024699604
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         }
       },
       "job": 118666011936,
       "run": 39422515292,
-      "sample": 2
+      "sample": 2,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 2,
       "changes": {
         "diamond-1000/pipeline/cold": {
-          "cpu_pct": 0.1506224370439172,
-          "wall_pct": 4.9367663582681836
+          "cpu_pct": -0.027573882917497627,
+          "wall_pct": -3.382657575038306
         },
         "diamond-1000/pipeline/edit": {
-          "cpu_pct": -0.7849562652819416,
-          "wall_pct": -0.6786690001328444
+          "cpu_pct": -0.20274005301708087,
+          "wall_pct": -0.29120274241749566
         },
         "diamond-1000/pipeline/touch": {
-          "cpu_pct": -0.26306167550549203,
-          "wall_pct": 0.8074169886961642
+          "cpu_pct": 0.0,
+          "wall_pct": 2.6074060537666144
         },
         "diamond-1000/pipeline/warm": {
-          "cpu_pct": 0.2735942008586138,
-          "wall_pct": 0.09655405152048341
+          "cpu_pct": 0.0,
+          "wall_pct": 0.09208103130755596
         }
       },
       "job": 118666012141,
       "run": 39422515292,
-      "sample": 2
+      "sample": 2,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 2,
       "changes": {
         "chain-100/pipeline/cold": {
-          "cpu_pct": 0.08192244675041016,
-          "wall_pct": -0.08996272972625859
+          "cpu_pct": 0.28985750772954066,
+          "wall_pct": 0.0
         },
         "chain-100/pipeline/edit": {
-          "cpu_pct": 0.09458069226428086,
-          "wall_pct": 0.40172230113637364
+          "cpu_pct": 0.4935942435942531,
+          "wall_pct": 0.45045959052818496
         },
         "chain-100/pipeline/touch": {
-          "cpu_pct": 0.24315696529241207,
-          "wall_pct": 0.25368529310937665
+          "cpu_pct": -0.2621272502404848,
+          "wall_pct": -0.16722408026756952
         },
         "chain-100/pipeline/warm": {
-          "cpu_pct": 0.49951219512194817,
-          "wall_pct": 0.513452454302732
+          "cpu_pct": 0.36496350364962904,
+          "wall_pct": 0.9716981132075642
         }
       },
       "job": 118666012279,
       "run": 39422515292,
-      "sample": 2
+      "sample": 2,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 2,
       "changes": {
         "diamond-100/pipeline/cold": {
-          "cpu_pct": -0.16318711531298,
-          "wall_pct": -0.07963897000265241
+          "cpu_pct": 0.0,
+          "wall_pct": -0.2936863895118158
         },
         "diamond-100/pipeline/edit": {
-          "cpu_pct": -0.041058191664080285,
-          "wall_pct": -0.09027414833466607
+          "cpu_pct": -0.11086474501108556,
+          "wall_pct": 0.0
         },
         "diamond-100/pipeline/touch": {
-          "cpu_pct": 0.05934980954912191,
-          "wall_pct": 0.010486891385769963
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         },
         "diamond-100/pipeline/warm": {
-          "cpu_pct": -0.19069201857174184,
-          "wall_pct": -0.21030494216614784
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         }
       },
       "job": 118666012359,
       "run": 39422515292,
-      "sample": 2
+      "sample": 2,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 2,
       "changes": {
         "fan-100/pipeline/cold": {
-          "cpu_pct": -0.6588389327648426,
-          "wall_pct": -0.48281661106138984
+          "cpu_pct": -0.5110732538330498,
+          "wall_pct": -0.40440771349861127
         },
         "fan-100/pipeline/edit": {
-          "cpu_pct": -0.23382479841889794,
-          "wall_pct": -0.29068351223630035
+          "cpu_pct": -0.2786431291104119,
+          "wall_pct": 0.16181229773462036
         },
         "fan-100/pipeline/touch": {
-          "cpu_pct": -0.009169096477228052,
-          "wall_pct": -0.47322381733879415
+          "cpu_pct": -0.08960573476701761,
+          "wall_pct": -0.31948881789136685
         },
         "fan-100/pipeline/warm": {
-          "cpu_pct": -0.503454830340861,
-          "wall_pct": -0.580637148357447
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         }
       },
       "job": 118666012363,
       "run": 39422515292,
-      "sample": 2
+      "sample": 2,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 2,
       "changes": {
         "chain-10/pipeline/cold": {
-          "cpu_pct": -0.1344508468657206,
-          "wall_pct": -0.33230366002058803
+          "cpu_pct": 0.0,
+          "wall_pct": -0.4784688995215225
         },
         "chain-10/pipeline/edit": {
-          "cpu_pct": 0.4760370807831379,
-          "wall_pct": 0.68418105232403
+          "cpu_pct": 0.35273478325785756,
+          "wall_pct": 0.9414318624844986
         },
         "chain-10/pipeline/touch": {
-          "cpu_pct": -0.3021305412304059,
-          "wall_pct": -0.8165741215995553
+          "cpu_pct": 0.0,
+          "wall_pct": -0.47394429469902466
         },
         "chain-10/pipeline/warm": {
-          "cpu_pct": -0.4783405605972718,
-          "wall_pct": -0.9479256432352627
+          "cpu_pct": 0.0,
+          "wall_pct": 0.0
         }
       },
       "job": 118666012372,
       "run": 39422515292,
-      "sample": 2
+      "sample": 2,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 2,
       "changes": {
         "chain-1000/pipeline/cold": {
-          "cpu_pct": -0.15807755506713705,
-          "wall_pct": -1.0043781292044378
+          "cpu_pct": 0.10477303726719178,
+          "wall_pct": 1.1722633108945724
         },
         "chain-1000/pipeline/edit": {
-          "cpu_pct": -0.5070908199658751,
-          "wall_pct": -0.2547014676244974
+          "cpu_pct": -0.44920298627926236,
+          "wall_pct": -0.18286440234651646
         },
         "chain-1000/pipeline/touch": {
-          "cpu_pct": -0.06612877806996631,
-          "wall_pct": -5.9792198574569175
+          "cpu_pct": 0.030864197530866555,
+          "wall_pct": -2.1447441656279653
         },
         "chain-1000/pipeline/warm": {
-          "cpu_pct": -0.29024605795618513,
-          "wall_pct": -0.2830048160468627
+          "cpu_pct": -0.5571150715921402,
+          "wall_pct": -0.39805763716155296
         }
       },
       "job": 118666012457,
       "run": 39422515292,
-      "sample": 2
+      "sample": 2,
+      "source": "rep lines of the job log, times to 0.01 s (run 39422515292 kept no artifact of attempts 1 and 2)"
     },
     {
       "attempt": 3,
       "changes": {
         "diamond-1000/pipeline/cold": {
-          "cpu_pct": -0.04031601553717,
-          "wall_pct": -0.11573218007231935
+          "cpu_pct": 0.002604031040043253,
+          "wall_pct": 0.10247013587847409
         },
         "diamond-1000/pipeline/edit": {
-          "cpu_pct": 0.05386646836178499,
-          "wall_pct": -0.020353826519377297
+          "cpu_pct": -0.33253875404299915,
+          "wall_pct": -0.18364362533709322
         },
         "diamond-1000/pipeline/touch": {
-          "cpu_pct": -0.12465834379846111,
-          "wall_pct": 0.2878678111011362
+          "cpu_pct": 0.13196947411229232,
+          "wall_pct": 0.08160413768902863
         },
         "diamond-1000/pipeline/warm": {
-          "cpu_pct": 0.4811090406733979,
-          "wall_pct": 0.42197704376407436
+          "cpu_pct": 0.42725787656583414,
+          "wall_pct": 0.35741056741511734
         }
       },
       "job": 118715582942,
@@ -540,20 +560,20 @@
       "attempt": 3,
       "changes": {
         "chain-100/pipeline/cold": {
-          "cpu_pct": 0.07267118513355371,
-          "wall_pct": -0.8088164829899254
+          "cpu_pct": -0.34332683846988177,
+          "wall_pct": -0.7553887703920181
         },
         "chain-100/pipeline/edit": {
-          "cpu_pct": -0.36155419222905344,
-          "wall_pct": -0.5972173608680311
+          "cpu_pct": -0.18633708010622474,
+          "wall_pct": -0.4553049623246652
         },
         "chain-100/pipeline/touch": {
-          "cpu_pct": -0.2284148012791395,
-          "wall_pct": -0.9150685872233784
+          "cpu_pct": -0.13501295078977016,
+          "wall_pct": -0.5739830185370387
         },
         "chain-100/pipeline/warm": {
-          "cpu_pct": -0.27470307829038293,
-          "wall_pct": -0.23779927579311247
+          "cpu_pct": 0.9410861338444043,
+          "wall_pct": 1.1548946834229135
         }
       },
       "job": 118715583096,
@@ -564,20 +584,20 @@
       "attempt": 3,
       "changes": {
         "fan-100/pipeline/cold": {
-          "cpu_pct": 0.28795433502934037,
-          "wall_pct": 0.06031280413417411
+          "cpu_pct": 0.13603990640809194,
+          "wall_pct": -0.19481823924080155
         },
         "fan-100/pipeline/edit": {
-          "cpu_pct": -0.011204586410711172,
-          "wall_pct": 0.03947238577677931
+          "cpu_pct": -0.17607775755461574,
+          "wall_pct": 0.0483754415651072
         },
         "fan-100/pipeline/touch": {
-          "cpu_pct": 0.1043987285726155,
-          "wall_pct": 0.32169490974670656
+          "cpu_pct": -0.06623404088732521,
+          "wall_pct": -0.318715228375388
         },
         "fan-100/pipeline/warm": {
-          "cpu_pct": 0.5453359425962087,
-          "wall_pct": 0.5664556962025326
+          "cpu_pct": 0.5919237962659585,
+          "wall_pct": 0.7486449838164155
         }
       },
       "job": 118715583101,
@@ -588,20 +608,20 @@
       "attempt": 3,
       "changes": {
         "diamond-100/pipeline/cold": {
-          "cpu_pct": 0.335823809647779,
-          "wall_pct": 0.33355858122584214
+          "cpu_pct": -0.06060971196109044,
+          "wall_pct": 0.15326115052634037
         },
         "diamond-100/pipeline/edit": {
-          "cpu_pct": -0.38439175657342517,
-          "wall_pct": -0.20889332616542935
+          "cpu_pct": -0.1361545215941895,
+          "wall_pct": -0.012179635944953304
         },
         "diamond-100/pipeline/touch": {
-          "cpu_pct": -0.11364523600906942,
-          "wall_pct": 0.061490710510532044
+          "cpu_pct": -0.06249675492494555,
+          "wall_pct": 0.019055279431512417
         },
         "diamond-100/pipeline/warm": {
-          "cpu_pct": -0.07370403734338898,
-          "wall_pct": -0.05348487380911997
+          "cpu_pct": -0.15106533348746565,
+          "wall_pct": -0.12383879036526046
         }
       },
       "job": 118715583157,
@@ -612,20 +632,20 @@
       "attempt": 3,
       "changes": {
         "fan-10/pipeline/cold": {
-          "cpu_pct": -0.7152317880794808,
-          "wall_pct": -1.1986942794455988
+          "cpu_pct": 0.14779072512742797,
+          "wall_pct": 0.008717851249939734
         },
         "fan-10/pipeline/edit": {
-          "cpu_pct": 0.057333853810867856,
-          "wall_pct": 0.17715815216344524
+          "cpu_pct": -0.07418271624597406,
+          "wall_pct": -0.04428015863848778
         },
         "fan-10/pipeline/touch": {
-          "cpu_pct": 0.33783783783782206,
-          "wall_pct": 0.25343545843656107
+          "cpu_pct": 0.23316145875567074,
+          "wall_pct": 0.14169320641865824
         },
         "fan-10/pipeline/warm": {
-          "cpu_pct": -0.4073992512662531,
-          "wall_pct": -0.5127212924446244
+          "cpu_pct": -0.21784635781100237,
+          "wall_pct": -0.22903461270751269
         }
       },
       "job": 118715583163,
@@ -636,20 +656,20 @@
       "attempt": 3,
       "changes": {
         "fan-1000/pipeline/cold": {
-          "cpu_pct": 0.48369098137396804,
-          "wall_pct": 0.3629831726288288
+          "cpu_pct": -0.46591934368520604,
+          "wall_pct": 0.20885638116980854
         },
         "fan-1000/pipeline/edit": {
-          "cpu_pct": 0.44275005722132943,
-          "wall_pct": 0.30301841218354203
+          "cpu_pct": 0.2845165090261892,
+          "wall_pct": 0.42922840165302567
         },
         "fan-1000/pipeline/touch": {
-          "cpu_pct": 0.6411300644620592,
-          "wall_pct": 0.7165617005998903
+          "cpu_pct": 0.6287702141023033,
+          "wall_pct": 0.5310769425086681
         },
         "fan-1000/pipeline/warm": {
-          "cpu_pct": 0.46135368542796806,
-          "wall_pct": 0.4583190946187741
+          "cpu_pct": 0.49027070561160624,
+          "wall_pct": 0.5236135809998821
         }
       },
       "job": 118715583213,
@@ -660,36 +680,36 @@
       "attempt": 3,
       "changes": {
         "multi/pipeline/cold": {
-          "cpu_pct": -0.06264332457071853,
-          "wall_pct": -0.36177216926136196
+          "cpu_pct": 0.07533893711384465,
+          "wall_pct": -0.0832093864144845
         },
         "multi/pipeline/edit": {
-          "cpu_pct": 0.7056309585309758,
-          "wall_pct": 0.4561324473476615
+          "cpu_pct": 0.695385906071122,
+          "wall_pct": 0.6943893373232424
         },
         "multi/pipeline/touch": {
-          "cpu_pct": 0.2899186841618938,
-          "wall_pct": 0.1529739944209436
+          "cpu_pct": 0.25323274329704937,
+          "wall_pct": 0.1842784317101387
         },
         "multi/pipeline/warm": {
-          "cpu_pct": 0.06308484912207779,
-          "wall_pct": 0.1412558097147692
+          "cpu_pct": 0.18242522920624005,
+          "wall_pct": 0.10964185131687731
         },
         "multi/task/cold": {
-          "cpu_pct": -0.2991964438365519,
-          "wall_pct": -0.4221831311915592
+          "cpu_pct": -0.1853308387263386,
+          "wall_pct": -0.24862984259337306
         },
         "multi/task/edit": {
-          "cpu_pct": 0.11402008507653194,
-          "wall_pct": 0.12881395035857138
+          "cpu_pct": 0.2146194414322622,
+          "wall_pct": 0.1699989682727221
         },
         "multi/task/touch": {
-          "cpu_pct": -0.3287741421272037,
-          "wall_pct": -0.4621328354622154
+          "cpu_pct": -0.1263862230174495,
+          "wall_pct": -0.2815554349454352
         },
         "multi/task/warm": {
-          "cpu_pct": -0.04358722894191522,
-          "wall_pct": -0.07632859459976471
+          "cpu_pct": -0.17739056001857545,
+          "wall_pct": -0.20824669298242782
         }
       },
       "job": 118715583214,
@@ -700,20 +720,20 @@
       "attempt": 3,
       "changes": {
         "chain-1000/pipeline/cold": {
-          "cpu_pct": -0.5938352703385639,
-          "wall_pct": 0.705108678122812
+          "cpu_pct": -0.0773574302459279,
+          "wall_pct": -0.9163010331257326
         },
         "chain-1000/pipeline/edit": {
-          "cpu_pct": 0.5918880189404144,
-          "wall_pct": 0.5644834781525413
+          "cpu_pct": 0.5109384440485254,
+          "wall_pct": 0.42361564950910147
         },
         "chain-1000/pipeline/touch": {
-          "cpu_pct": -1.1089443090193007,
-          "wall_pct": -2.375593386806354
+          "cpu_pct": -1.401022697855514,
+          "wall_pct": -2.5695319273440265
         },
         "chain-1000/pipeline/warm": {
-          "cpu_pct": 0.0011749638698582635,
-          "wall_pct": -0.16447997551926116
+          "cpu_pct": -0.7763315408016114,
+          "wall_pct": -0.8330202761169359
         }
       },
       "job": 118715583272,
@@ -724,20 +744,20 @@
       "attempt": 3,
       "changes": {
         "diamond-10/pipeline/cold": {
-          "cpu_pct": -0.16329888682514138,
-          "wall_pct": 0.08523073176672896
+          "cpu_pct": 0.7562036987760923,
+          "wall_pct": 0.6996718968376836
         },
         "diamond-10/pipeline/edit": {
-          "cpu_pct": 0.20050062889946327,
-          "wall_pct": -0.6325073985957209
+          "cpu_pct": -0.18201888842839242,
+          "wall_pct": -0.3821689746591028
         },
         "diamond-10/pipeline/touch": {
-          "cpu_pct": 0.06470192710249116,
-          "wall_pct": 0.0692252875903506
+          "cpu_pct": -0.0605853982040383,
+          "wall_pct": -0.016233146028454826
         },
         "diamond-10/pipeline/warm": {
-          "cpu_pct": 0.18790980329440687,
-          "wall_pct": 0.09964018820924571
+          "cpu_pct": 0.15287392430551883,
+          "wall_pct": 0.22092901366319584
         }
       },
       "job": 118715583444,
@@ -748,20 +768,20 @@
       "attempt": 3,
       "changes": {
         "chain-10/pipeline/cold": {
-          "cpu_pct": 0.3635291805855772,
-          "wall_pct": 0.546249750467307
+          "cpu_pct": -0.11123560996568749,
+          "wall_pct": -0.002401908856142221
         },
         "chain-10/pipeline/edit": {
-          "cpu_pct": -0.4780742832380478,
-          "wall_pct": -0.5530591081921917
+          "cpu_pct": -0.3338875359517379,
+          "wall_pct": -0.3860051849552626
         },
         "chain-10/pipeline/touch": {
-          "cpu_pct": 0.33820790886185886,
-          "wall_pct": 0.43957983935033457
+          "cpu_pct": 0.45410519710813446,
+          "wall_pct": 0.5597306826102155
         },
         "chain-10/pipeline/warm": {
-          "cpu_pct": -0.14911066141229032,
-          "wall_pct": -0.37908557163330336
+          "cpu_pct": -0.0940114772155276,
+          "wall_pct": -0.2315714218706466
         }
       },
       "job": 118715583564,
@@ -772,20 +792,20 @@
       "attempt": 1,
       "changes": {
         "chain-10/pipeline/cold": {
-          "cpu_pct": 0.7415254237288131,
-          "wall_pct": 0.37264416503577863
+          "cpu_pct": -0.48489878383584095,
+          "wall_pct": -0.6604050246477033
         },
         "chain-10/pipeline/edit": {
-          "cpu_pct": -1.0027245936277878,
-          "wall_pct": -1.3187836160529507
+          "cpu_pct": -0.047070425776918334,
+          "wall_pct": -0.13404010043691628
         },
         "chain-10/pipeline/touch": {
-          "cpu_pct": -1.0873736727644856,
-          "wall_pct": -1.6631076497927462
+          "cpu_pct": -0.40714566207736835,
+          "wall_pct": -0.8286031194259635
         },
         "chain-10/pipeline/warm": {
-          "cpu_pct": 0.8888473053892275,
-          "wall_pct": 1.2223171452980186
+          "cpu_pct": 0.6499274953113643,
+          "wall_pct": 0.8383108058320321
         }
       },
       "job": 118755767752,
@@ -796,20 +816,20 @@
       "attempt": 1,
       "changes": {
         "diamond-10/pipeline/cold": {
-          "cpu_pct": 0.005149662053427176,
-          "wall_pct": 0.10419797615468245
+          "cpu_pct": 0.03988986405094597,
+          "wall_pct": 0.06785215285556312
         },
         "diamond-10/pipeline/edit": {
-          "cpu_pct": 0.12031719989063175,
-          "wall_pct": -0.3511437841389632
+          "cpu_pct": -0.2626866982425424,
+          "wall_pct": -0.14691941971862743
         },
         "diamond-10/pipeline/touch": {
-          "cpu_pct": 0.28020460222841226,
-          "wall_pct": 0.30748554207054524
+          "cpu_pct": -0.055390748275385704,
+          "wall_pct": 0.38778278256841325
         },
         "diamond-10/pipeline/warm": {
-          "cpu_pct": 0.4131561892417454,
-          "wall_pct": 0.0893889998948383
+          "cpu_pct": -0.12512177358889875,
+          "wall_pct": -0.10088743849125947
         }
       },
       "job": 118755767787,
@@ -820,20 +840,20 @@
       "attempt": 1,
       "changes": {
         "chain-100/pipeline/cold": {
-          "cpu_pct": -0.039944078290389054,
-          "wall_pct": -4.8719723183391
+          "cpu_pct": -0.553917238915258,
+          "wall_pct": -4.356742655098545
         },
         "chain-100/pipeline/edit": {
-          "cpu_pct": -0.300782033286531,
-          "wall_pct": -1.3915098499144474
+          "cpu_pct": 0.12267315073728469,
+          "wall_pct": -0.7969721134935104
         },
         "chain-100/pipeline/touch": {
-          "cpu_pct": -0.17134905758017213,
-          "wall_pct": -2.3760517098183658
+          "cpu_pct": -0.3186018857346373,
+          "wall_pct": -2.625838192592944
         },
         "chain-100/pipeline/warm": {
-          "cpu_pct": 0.3159663865546169,
-          "wall_pct": 0.3558115892917639
+          "cpu_pct": 0.18368378548463404,
+          "wall_pct": 0.3203373840937829
         }
       },
       "job": 118755767832,
@@ -844,20 +864,20 @@
       "attempt": 1,
       "changes": {
         "fan-100/pipeline/cold": {
-          "cpu_pct": 0.2683986408017406,
-          "wall_pct": 0.2321540279418942
+          "cpu_pct": -0.1756950709586036,
+          "wall_pct": -0.09447764469674436
         },
         "fan-100/pipeline/edit": {
-          "cpu_pct": -0.13548209836188543,
-          "wall_pct": -0.05184813513966832
+          "cpu_pct": -0.24687599778303593,
+          "wall_pct": -0.3380136350571883
         },
         "fan-100/pipeline/touch": {
-          "cpu_pct": 0.03651822165622323,
-          "wall_pct": 0.058793748264761365
+          "cpu_pct": 0.07466832275824231,
+          "wall_pct": -0.13864559868005388
         },
         "fan-100/pipeline/warm": {
-          "cpu_pct": 0.0837718264876068,
-          "wall_pct": 0.09215418348216807
+          "cpu_pct": -0.08855972118806399,
+          "wall_pct": -0.07013400722287733
         }
       },
       "job": 118755767877,
@@ -868,36 +888,36 @@
       "attempt": 1,
       "changes": {
         "multi/pipeline/cold": {
-          "cpu_pct": 0.19679947820024143,
-          "wall_pct": 0.2180081666551155
+          "cpu_pct": 0.17012570913077507,
+          "wall_pct": 0.41188771936599977
         },
         "multi/pipeline/edit": {
-          "cpu_pct": 0.024526120318123148,
-          "wall_pct": 0.05221347853652503
+          "cpu_pct": -0.18797427502095232,
+          "wall_pct": 0.19932400102009584
         },
         "multi/pipeline/touch": {
-          "cpu_pct": 0.33328370345767155,
-          "wall_pct": 0.07127710757496676
+          "cpu_pct": 0.2712712845055476,
+          "wall_pct": -0.0590415087938001
         },
         "multi/pipeline/warm": {
-          "cpu_pct": -0.06268937415105902,
-          "wall_pct": -0.16256491307295062
+          "cpu_pct": -0.19875852141959527,
+          "wall_pct": -0.3534669453895578
         },
         "multi/task/cold": {
-          "cpu_pct": -0.0878317086866999,
-          "wall_pct": -0.02629453637096711
+          "cpu_pct": 0.008982677766211644,
+          "wall_pct": 0.07917303472027015
         },
         "multi/task/edit": {
-          "cpu_pct": 0.10035863453224061,
-          "wall_pct": 0.01749441150744615
+          "cpu_pct": 0.12082735458394112,
+          "wall_pct": 0.0524083358726779
         },
         "multi/task/touch": {
-          "cpu_pct": 0.13229051578763895,
-          "wall_pct": 0.15789073200426487
+          "cpu_pct": -0.004361817670328616,
+          "wall_pct": -0.07010767699787701
         },
         "multi/task/warm": {
-          "cpu_pct": -0.3132284382284361,
-          "wall_pct": -0.6451612903225837
+          "cpu_pct": -0.09139973622732667,
+          "wall_pct": -0.23703803308564586
         }
       },
       "job": 118755767917,
@@ -908,20 +928,20 @@
       "attempt": 1,
       "changes": {
         "diamond-100/pipeline/cold": {
-          "cpu_pct": -0.08755837224816876,
-          "wall_pct": -0.19650987392923783
+          "cpu_pct": 0.16922296541417303,
+          "wall_pct": 0.35957115666043205
         },
         "diamond-100/pipeline/edit": {
-          "cpu_pct": 0.17835592152339624,
-          "wall_pct": 0.49390596030516765
+          "cpu_pct": -0.046648687308437076,
+          "wall_pct": 0.24721011543653582
         },
         "diamond-100/pipeline/touch": {
-          "cpu_pct": -0.8481425012705539,
-          "wall_pct": -0.6363225915683686
+          "cpu_pct": -0.707441837048417,
+          "wall_pct": -0.5733605253032348
         },
         "diamond-100/pipeline/warm": {
-          "cpu_pct": 0.8652591784031242,
-          "wall_pct": 1.1687552756314536
+          "cpu_pct": 0.8228138352371239,
+          "wall_pct": 1.0336270856574181
         }
       },
       "job": 118755768027,
@@ -932,20 +952,20 @@
       "attempt": 1,
       "changes": {
         "fan-10/pipeline/cold": {
-          "cpu_pct": 1.0233608582115856,
-          "wall_pct": 1.2819402338674684
+          "cpu_pct": 0.6878921060820442,
+          "wall_pct": 0.42919306973749904
         },
         "fan-10/pipeline/edit": {
-          "cpu_pct": -0.3626920454380646,
-          "wall_pct": -0.5575117370892256
+          "cpu_pct": 0.08731706509144121,
+          "wall_pct": -0.6190048710466023
         },
         "fan-10/pipeline/touch": {
-          "cpu_pct": 0.338069216757743,
-          "wall_pct": 0.9509041570702034
+          "cpu_pct": 0.47103283934235574,
+          "wall_pct": 0.19737404544146742
         },
         "fan-10/pipeline/warm": {
-          "cpu_pct": -0.4711529913770186,
-          "wall_pct": -0.737040872266553
+          "cpu_pct": -0.6904889847582307,
+          "wall_pct": -0.06776737309019953
         }
       },
       "job": 118755768138,
@@ -956,32 +976,32 @@
       "attempt": 1,
       "changes": {
         "chain-100/pipeline/cold": {
-          "cpu_pct": -0.15689774297560516,
-          "wall_pct": -0.667755131991716
+          "cpu_pct": 0.010156851597820094,
+          "wall_pct": -0.47531533846250085
         },
         "chain-100/pipeline/dry-run": {
-          "cpu_pct": -0.09530823549799428,
-          "wall_pct": -0.25325615050651124
+          "cpu_pct": -0.14486582910773205,
+          "wall_pct": -0.5215838566330344
         },
         "chain-100/pipeline/edit": {
-          "cpu_pct": 0.1801531301606315,
-          "wall_pct": 0.2737451477550652
+          "cpu_pct": 0.31842303674505246,
+          "wall_pct": 0.39809198091127485
         },
         "chain-100/pipeline/status": {
-          "cpu_pct": 0.166460369627376,
-          "wall_pct": 0.08862629246676851
+          "cpu_pct": 0.4352117361623442,
+          "wall_pct": 0.5613257097010882
         },
         "chain-100/pipeline/touch": {
-          "cpu_pct": -0.09936220208123032,
-          "wall_pct": 0.2632200587183068
+          "cpu_pct": -0.06363238480011635,
+          "wall_pct": -0.6575073252544028
         },
         "chain-100/pipeline/verify": {
-          "cpu_pct": -1.1092423514335992,
-          "wall_pct": -1.156226251221371
+          "cpu_pct": -0.9553148990079086,
+          "wall_pct": -1.4482241135159057
         },
         "chain-100/pipeline/warm": {
-          "cpu_pct": -0.12875709169917707,
-          "wall_pct": -0.19268854038430913
+          "cpu_pct": -0.1759472438223164,
+          "wall_pct": -0.031873442699714705
         }
       },
       "job": 141651882512,
@@ -992,32 +1012,32 @@
       "attempt": 1,
       "changes": {
         "chain-100/pipeline/cold": {
-          "cpu_pct": 0.1316162997754693,
-          "wall_pct": 0.05959283597474969
+          "cpu_pct": 0.004057563778858686,
+          "wall_pct": 0.04888020647264568
         },
         "chain-100/pipeline/dry-run": {
-          "cpu_pct": -0.0742604892940863,
-          "wall_pct": -0.11640798226164029
+          "cpu_pct": -0.231100885617197,
+          "wall_pct": -0.21544624882541275
         },
         "chain-100/pipeline/edit": {
-          "cpu_pct": 0.020233699226073754,
-          "wall_pct": 0.004433017111455406
+          "cpu_pct": -0.001665086827862261,
+          "wall_pct": 0.13831694024695196
         },
         "chain-100/pipeline/status": {
-          "cpu_pct": -0.09031940224976426,
-          "wall_pct": 0.06608657341117359
+          "cpu_pct": 0.044967204687562656,
+          "wall_pct": -0.038838814775732367
         },
         "chain-100/pipeline/touch": {
-          "cpu_pct": -0.06874851265236293,
-          "wall_pct": -0.07967587177271343
+          "cpu_pct": -0.041036676160111085,
+          "wall_pct": -0.08464426083500953
         },
         "chain-100/pipeline/verify": {
-          "cpu_pct": 0.13847751663651972,
-          "wall_pct": 0.2173913043478246
+          "cpu_pct": 0.061538543468464546,
+          "wall_pct": 0.16722454388684582
         },
         "chain-100/pipeline/warm": {
-          "cpu_pct": -0.1511920914906081,
-          "wall_pct": -0.2552552552552494
+          "cpu_pct": -0.09288671460762066,
+          "wall_pct": -0.46437739905550446
         }
       },
       "job": 141651909359,
@@ -1028,32 +1048,32 @@
       "attempt": 1,
       "changes": {
         "chain-100/pipeline/cold": {
-          "cpu_pct": 0.08032675289311875,
-          "wall_pct": 0.07058013427440549
+          "cpu_pct": 0.07653326199950072,
+          "wall_pct": 0.13711721280853517
         },
         "chain-100/pipeline/dry-run": {
-          "cpu_pct": -0.17755982074913254,
-          "wall_pct": -0.21793989447121045
+          "cpu_pct": -0.33820825571555524,
+          "wall_pct": -0.44731508864260805
         },
         "chain-100/pipeline/edit": {
-          "cpu_pct": -0.21997287552513936,
-          "wall_pct": 0.03901339459881759
+          "cpu_pct": -0.056042289834445924,
+          "wall_pct": -0.11896490875482613
         },
         "chain-100/pipeline/status": {
-          "cpu_pct": 0.3771239121425656,
-          "wall_pct": 0.5247585552392035
+          "cpu_pct": -0.10348065204714985,
+          "wall_pct": -0.12758898615755632
         },
         "chain-100/pipeline/touch": {
-          "cpu_pct": -0.0301023479831539,
-          "wall_pct": -0.030151258815059645
+          "cpu_pct": -0.020862242736285896,
+          "wall_pct": -0.03865114611110165
         },
         "chain-100/pipeline/verify": {
-          "cpu_pct": 0.1914885302278372,
-          "wall_pct": 0.11859337939568779
+          "cpu_pct": 0.054466392779639605,
+          "wall_pct": 0.21255626428398067
         },
         "chain-100/pipeline/warm": {
-          "cpu_pct": -0.09221193376110115,
-          "wall_pct": -0.11404770169087958
+          "cpu_pct": -0.15795420150086503,
+          "wall_pct": -0.16412541695181027
         }
       },
       "job": 141651936659,
@@ -1064,32 +1084,32 @@
       "attempt": 1,
       "changes": {
         "chain-100/pipeline/cold": {
-          "cpu_pct": -0.27289458653297605,
-          "wall_pct": -0.09769318038574072
+          "cpu_pct": 0.1342444319421876,
+          "wall_pct": -0.16054640498742723
         },
         "chain-100/pipeline/dry-run": {
-          "cpu_pct": 0.17976474266286052,
-          "wall_pct": 0.3586837864531958
+          "cpu_pct": 0.1723127662003332,
+          "wall_pct": 0.2120606732509689
         },
         "chain-100/pipeline/edit": {
-          "cpu_pct": -0.7334809719015597,
-          "wall_pct": -1.2759301942706673
+          "cpu_pct": -0.3154687471284334,
+          "wall_pct": -0.38555547989818084
         },
         "chain-100/pipeline/status": {
-          "cpu_pct": 0.3471686468137593,
-          "wall_pct": 0.5211260409748003
+          "cpu_pct": -0.48784991037698067,
+          "wall_pct": -0.7377927468313672
         },
         "chain-100/pipeline/touch": {
-          "cpu_pct": -0.5655984494801368,
-          "wall_pct": -0.7601529337387414
+          "cpu_pct": -0.15342771452775406,
+          "wall_pct": -0.3630210584999016
         },
         "chain-100/pipeline/verify": {
-          "cpu_pct": -0.21005411563655554,
-          "wall_pct": -0.43218390804597034
+          "cpu_pct": 0.06323976495872241,
+          "wall_pct": -0.036532606569106285
         },
         "chain-100/pipeline/warm": {
-          "cpu_pct": -0.8223916419596173,
-          "wall_pct": -1.124505217704206
+          "cpu_pct": -0.20286904490354196,
+          "wall_pct": -0.1797680328396445
         }
       },
       "job": 141651962348,
@@ -1100,32 +1120,32 @@
       "attempt": 1,
       "changes": {
         "chain-1000/pipeline/cold": {
-          "cpu_pct": -0.09831927665615572,
-          "wall_pct": -0.09463145422303353
+          "cpu_pct": -0.11073131984475904,
+          "wall_pct": -0.1303727731729154
         },
         "chain-1000/pipeline/dry-run": {
-          "cpu_pct": 0.1313045493164295,
-          "wall_pct": 0.2289038842127812
+          "cpu_pct": 0.18759983999792063,
+          "wall_pct": 0.2043743018772748
         },
         "chain-1000/pipeline/edit": {
-          "cpu_pct": -0.03517250812549974,
-          "wall_pct": 0.09969947728987869
+          "cpu_pct": -0.0541163794241184,
+          "wall_pct": -0.06395589876538876
         },
         "chain-1000/pipeline/status": {
-          "cpu_pct": 0.12078641245772381,
-          "wall_pct": 0.21385507905811418
+          "cpu_pct": 0.057667409748729526,
+          "wall_pct": 0.05910142634393267
         },
         "chain-1000/pipeline/touch": {
-          "cpu_pct": 0.185731454168032,
-          "wall_pct": 0.2188584201292339
+          "cpu_pct": 0.07395301874151272,
+          "wall_pct": 0.059715567811591264
         },
         "chain-1000/pipeline/verify": {
-          "cpu_pct": -0.002732539075314543,
-          "wall_pct": 0.0568128018180034
+          "cpu_pct": -0.05188977094489067,
+          "wall_pct": -0.09926181719479565
         },
         "chain-1000/pipeline/warm": {
-          "cpu_pct": 0.06421625588648532,
-          "wall_pct": 0.31773881227732376
+          "cpu_pct": 0.34415097195121813,
+          "wall_pct": 0.6729631268555192
         }
       },
       "job": 141651882842,
@@ -1136,32 +1156,32 @@
       "attempt": 1,
       "changes": {
         "chain-1000/pipeline/cold": {
-          "cpu_pct": 0.00716953806665839,
-          "wall_pct": 0.03313981809034162
+          "cpu_pct": 0.06225687511545175,
+          "wall_pct": 0.05977821076674772
         },
         "chain-1000/pipeline/dry-run": {
-          "cpu_pct": 0.0695037432730273,
-          "wall_pct": 0.027057608107423935
+          "cpu_pct": -0.11731566922530412,
+          "wall_pct": -0.11047090167974893
         },
         "chain-1000/pipeline/edit": {
-          "cpu_pct": -0.2811855890739311,
-          "wall_pct": -0.48712294810268725
+          "cpu_pct": -0.18540613702524578,
+          "wall_pct": -0.4090118273241683
         },
         "chain-1000/pipeline/status": {
-          "cpu_pct": 0.015335365269229819,
-          "wall_pct": -0.12481160512434258
+          "cpu_pct": 0.011514482775654145,
+          "wall_pct": -0.009562900244985961
         },
         "chain-1000/pipeline/touch": {
-          "cpu_pct": -0.04636434172097267,
-          "wall_pct": -0.005445753038730402
+          "cpu_pct": 0.037779369651635974,
+          "wall_pct": 0.019998644336105542
         },
         "chain-1000/pipeline/verify": {
-          "cpu_pct": 0.0,
-          "wall_pct": 0.00810057676107529
+          "cpu_pct": 0.06710623976537988,
+          "wall_pct": 0.012946557146653603
         },
         "chain-1000/pipeline/warm": {
-          "cpu_pct": 0.13046515450360396,
-          "wall_pct": 0.056304477288726285
+          "cpu_pct": 0.3155622722824214,
+          "wall_pct": 0.7281409554434681
         }
       },
       "job": 141651909229,
@@ -1172,32 +1192,32 @@
       "attempt": 1,
       "changes": {
         "chain-1000/pipeline/cold": {
-          "cpu_pct": 1.7283895265423237,
-          "wall_pct": 0.5741686300792501
+          "cpu_pct": 0.2761550114969147,
+          "wall_pct": 0.5996581791718691
         },
         "chain-1000/pipeline/dry-run": {
-          "cpu_pct": -0.44788046609302884,
-          "wall_pct": -0.8031391266435497
+          "cpu_pct": 0.08063951037193817,
+          "wall_pct": -0.029340652126985667
         },
         "chain-1000/pipeline/edit": {
-          "cpu_pct": -0.3654254317926632,
-          "wall_pct": -0.47007616974974065
+          "cpu_pct": -1.254396794070134,
+          "wall_pct": -1.369753270903895
         },
         "chain-1000/pipeline/status": {
-          "cpu_pct": -0.5173499429893861,
-          "wall_pct": -0.7006303606489439
+          "cpu_pct": 0.2270751725643283,
+          "wall_pct": 0.3679264572483909
         },
         "chain-1000/pipeline/touch": {
-          "cpu_pct": -1.0962694453598358,
-          "wall_pct": -1.245663876978738
+          "cpu_pct": -0.335940353587727,
+          "wall_pct": -1.0009203002252387
         },
         "chain-1000/pipeline/verify": {
-          "cpu_pct": 1.260697781562819,
-          "wall_pct": 1.4578824907662002
+          "cpu_pct": 0.7421390462193811,
+          "wall_pct": 0.9327636386824434
         },
         "chain-1000/pipeline/warm": {
-          "cpu_pct": -0.09162543522083352,
-          "wall_pct": -0.11513234404802758
+          "cpu_pct": 0.8139649595123366,
+          "wall_pct": 0.7660756664226831
         }
       },
       "job": 141651936877,
@@ -1208,37 +1228,197 @@
       "attempt": 1,
       "changes": {
         "chain-1000/pipeline/cold": {
-          "cpu_pct": -0.16245123498511907,
-          "wall_pct": -0.6723237597911174
+          "cpu_pct": -0.4701829373854105,
+          "wall_pct": -0.5943476433422967
         },
         "chain-1000/pipeline/dry-run": {
-          "cpu_pct": 0.9683239775461332,
-          "wall_pct": 0.9492955624199573
+          "cpu_pct": 0.4935244019617979,
+          "wall_pct": 0.4439754482517655
         },
         "chain-1000/pipeline/edit": {
-          "cpu_pct": -0.06594034596701766,
-          "wall_pct": -0.0781379883624371
+          "cpu_pct": -0.2197086295627093,
+          "wall_pct": -0.15726501480992638
         },
         "chain-1000/pipeline/status": {
-          "cpu_pct": -0.09089990910009435,
-          "wall_pct": -0.6540569206293096
+          "cpu_pct": 0.2969733420713716,
+          "wall_pct": 0.3497119801698867
         },
         "chain-1000/pipeline/touch": {
-          "cpu_pct": -2.6709746215906467,
-          "wall_pct": -2.561800980198565
+          "cpu_pct": -0.983542979245966,
+          "wall_pct": -1.218299683279156
         },
         "chain-1000/pipeline/verify": {
-          "cpu_pct": 0.5368694351136075,
-          "wall_pct": 0.6093257827426716
+          "cpu_pct": 0.7181950346260013,
+          "wall_pct": 0.7299205072258896
         },
         "chain-1000/pipeline/warm": {
-          "cpu_pct": 0.8541360133669197,
-          "wall_pct": 0.8586202204381478
+          "cpu_pct": 0.4345422073079419,
+          "wall_pct": 0.2907304499400798
         }
       },
       "job": 141651962575,
       "run": 46359735550,
       "sample": 8
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "multi/pipeline/cold": {
+          "cpu_pct": -0.2937138880588108,
+          "wall_pct": -0.2875762534439663
+        },
+        "multi/pipeline/edit": {
+          "cpu_pct": -0.004828000517664854,
+          "wall_pct": -0.0730459174446807
+        },
+        "multi/pipeline/touch": {
+          "cpu_pct": -0.3168421635071472,
+          "wall_pct": -0.24187062940324022
+        },
+        "multi/pipeline/warm": {
+          "cpu_pct": -0.10013794733305659,
+          "wall_pct": -0.009197939661520493
+        },
+        "multi/task/cold": {
+          "cpu_pct": 0.017311686672250026,
+          "wall_pct": 0.03728753875571478
+        },
+        "multi/task/edit": {
+          "cpu_pct": 0.0901718418580888,
+          "wall_pct": 0.029187087738424822
+        },
+        "multi/task/touch": {
+          "cpu_pct": -0.07384657308835418,
+          "wall_pct": -0.050612759730817025
+        },
+        "multi/task/warm": {
+          "cpu_pct": -0.09293987121539171,
+          "wall_pct": -0.2683420423962968
+        }
+      },
+      "job": 145697629203,
+      "run": 47527639517,
+      "sample": 9
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "multi/pipeline/cold": {
+          "cpu_pct": -0.2620099639361495,
+          "wall_pct": -0.26394569513185084
+        },
+        "multi/pipeline/edit": {
+          "cpu_pct": -0.14017659729927967,
+          "wall_pct": -0.33744037745260247
+        },
+        "multi/pipeline/touch": {
+          "cpu_pct": 0.10754332884674866,
+          "wall_pct": -0.02902590400017946
+        },
+        "multi/pipeline/warm": {
+          "cpu_pct": 0.12615051132973676,
+          "wall_pct": -0.26783183789282905
+        },
+        "multi/task/cold": {
+          "cpu_pct": 0.05906399448407651,
+          "wall_pct": 0.14143403540916033
+        },
+        "multi/task/edit": {
+          "cpu_pct": 0.2695750635933747,
+          "wall_pct": 0.19923735737426007
+        },
+        "multi/task/touch": {
+          "cpu_pct": -0.01722949689869635,
+          "wall_pct": 0.005994563992972601
+        },
+        "multi/task/warm": {
+          "cpu_pct": 0.019657951641427474,
+          "wall_pct": 0.04841591804600753
+        }
+      },
+      "job": 145706663127,
+      "run": 47530592404,
+      "sample": 10
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "multi/pipeline/cold": {
+          "cpu_pct": 0.2319261576346765,
+          "wall_pct": 0.09601313074982798
+        },
+        "multi/pipeline/edit": {
+          "cpu_pct": -0.030809927310082585,
+          "wall_pct": -0.06533200447578213
+        },
+        "multi/pipeline/touch": {
+          "cpu_pct": 0.01816991221801345,
+          "wall_pct": -4.240304214420121e-05
+        },
+        "multi/pipeline/warm": {
+          "cpu_pct": 0.01836210062431398,
+          "wall_pct": 0.08152155881755441
+        },
+        "multi/task/cold": {
+          "cpu_pct": 0.042765573710168425,
+          "wall_pct": -0.005791393988530125
+        },
+        "multi/task/edit": {
+          "cpu_pct": 0.22066078054039373,
+          "wall_pct": 0.15314571735185467
+        },
+        "multi/task/touch": {
+          "cpu_pct": 0.0897087388920248,
+          "wall_pct": 0.14044104842441119
+        },
+        "multi/task/warm": {
+          "cpu_pct": 0.027449101279453103,
+          "wall_pct": -0.07310065887571326
+        }
+      },
+      "job": 145725283268,
+      "run": 47536582018,
+      "sample": 11
+    },
+    {
+      "attempt": 1,
+      "changes": {
+        "multi/pipeline/cold": {
+          "cpu_pct": -0.14109251717410176,
+          "wall_pct": -0.0344288727840647
+        },
+        "multi/pipeline/edit": {
+          "cpu_pct": 0.09993257527618482,
+          "wall_pct": 0.19227368560157387
+        },
+        "multi/pipeline/touch": {
+          "cpu_pct": -0.12204100854614763,
+          "wall_pct": -0.10589528609120658
+        },
+        "multi/pipeline/warm": {
+          "cpu_pct": -0.1871722813043042,
+          "wall_pct": -0.19381479090128106
+        },
+        "multi/task/cold": {
+          "cpu_pct": -0.10151624173175833,
+          "wall_pct": -0.06798587000801382
+        },
+        "multi/task/edit": {
+          "cpu_pct": -0.058541173696036175,
+          "wall_pct": 0.03136031313999421
+        },
+        "multi/task/touch": {
+          "cpu_pct": 0.02485742630757848,
+          "wall_pct": -0.11563952163491376
+        },
+        "multi/task/warm": {
+          "cpu_pct": 0.046646909187630925,
+          "wall_pct": 0.11211979831839969
+        }
+      },
+      "job": 145735526105,
+      "run": 47539880056,
+      "sample": 12
     }
   ]
 }

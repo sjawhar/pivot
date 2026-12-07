@@ -89,7 +89,8 @@ def _get_file_hash_from_stages(
         for stage_name, stage_info in all_stages.items():
             stage_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
             stages_dir = lock.get_stages_dir(stage_state_dir)
-            lock_data = lock.StageLock(stage_name, stages_dir).read(cache_dir=files_dir)
+            stage_lock = lock.StageLock(stage_name, stages_dir)
+            lock_data = stage_lock.read(cache_dir=files_dir)
             if lock_data is None:
                 continue
             non_cached_paths = {
@@ -102,7 +103,7 @@ def _get_file_hash_from_stages(
                 if identity_key == target_identity_key and identity_key not in non_cached_paths:
                     return blobs.output_blobs(
                         out_hash,
-                        stages_dir,
+                        stage_lock,
                         out_path,
                         files_dir,
                         lock_data,
@@ -139,7 +140,7 @@ def _get_file_hash_from_stages(
             if identity_key == target_identity_key and identity_key not in non_cached_paths:
                 return blobs.output_blobs(
                     out_hash,
-                    stages_dir,
+                    stage_lock,
                     out_path,
                     files_dir,
                     lock_data,
@@ -216,13 +217,14 @@ def _mapped_source_listing(
     stages_dir = lock.get_stages_dir(
         registry.get_stage_state_dir(all_stages[source.producer], state_dir)
     )
-    lock_data = lock.StageLock(source.producer, stages_dir).read(cache_dir=files_dir)
+    stage_lock = lock.StageLock(source.producer, stages_dir)
+    lock_data = stage_lock.read(cache_dir=files_dir)
     record = expansion.recorded_directory(source, lock_data)
     if record is None:
         return source_listings[template]
     blobs.output_blobs(
         record,
-        stages_dir,
+        stage_lock,
         source,
         files_dir,
         lock_data,
@@ -335,7 +337,7 @@ def get_target_hashes(
                         run_cache_mod.stage_objects(
                             lock_data,
                             stage_info["outs"],
-                            stage_lock.stages_dir,
+                            stage_lock,
                             files_dir,
                             require_members=require_members,
                             unlisted=unlisted,
@@ -922,16 +924,15 @@ def _pull_hashes(
         # its hashes, and reads the lock of a stage the pipeline no longer has, which is never
         # written again. A lock a newer pivot wrote reads as missing, with the warning that
         # says so, since its objects are then not fetched.
-        lock_data = lock.StageLock(stage_name, stages_dir).read(
-            cache_dir=files_dir, warn_old_format=False
-        )
+        stage_lock = lock.StageLock(stage_name, stages_dir)
+        lock_data = stage_lock.read(cache_dir=files_dir, warn_old_format=False)
         if lock_data is None:
             continue
         locked.append(stage_name)
         for identity, out_hash in lock_data["output_hashes"].items():
             hashes |= blobs.output_blobs(
                 out_hash,
-                stages_dir,
+                stage_lock,
                 identity,
                 files_dir,
                 lock_data,
@@ -977,9 +978,10 @@ def _head_output_blobs(
         logger.warning("Not fetching what git HEAD's locks record: %s", e)
         return set()
     hashes = set[str]()
-    for committed in committed_locks.values():
-        if committed is None:
+    for at_head in committed_locks.values():
+        if at_head is None:
             continue
+        committed = at_head.committed
         for entry in committed.data["outs"]:
             inline = committed.listings.get(entry["key"])
             hashes |= blobs.blob_hashes(

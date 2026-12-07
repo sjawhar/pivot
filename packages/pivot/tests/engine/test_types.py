@@ -72,6 +72,8 @@ def test_run_requested_event() -> None:
         "checkout_missing": False,
         "remote_run_cache": None,
         "push": None,
+        "run_id": None,
+        "reply": None,
     }
     assert event["type"] == "run_requested"
     assert event["stages"] == ["train", "evaluate"]
@@ -94,6 +96,8 @@ def test_run_requested_event() -> None:
         "checkout_missing": False,
         "remote_run_cache": None,
         "push": None,
+        "run_id": None,
+        "reply": None,
     }
     assert event_all["stages"] is None
 
@@ -126,6 +130,8 @@ def test_input_event_union() -> None:
             "checkout_missing": False,
             "remote_run_cache": None,
             "push": None,
+            "run_id": None,
+            "reply": None,
         },
         {"type": "cancel_requested"},
     ]

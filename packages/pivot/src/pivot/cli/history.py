@@ -55,6 +55,18 @@ def _read_run(run_id: str) -> RunManifest | None:
     return None
 
 
+def _shown_run(run: RunManifest) -> RunManifest:
+    """``run`` as ``--json`` prints it: a new record whose each stage's reason has its URL
+    user-info hidden; ``run`` itself is not changed."""
+    return {
+        **run,
+        "stages": {
+            name: {**record, "reason": display.redact_url_credentials(record["reason"])}
+            for name, record in run["stages"].items()
+        },
+    }
+
+
 @cli_decorators.pivot_command(auto_discover=False)
 @click.option("--limit", "-n", default=10, help="Number of runs to show")
 @click.option("--json", "output_json", is_flag=True, help="Output as JSON")
@@ -67,7 +79,7 @@ def history(ctx: click.Context, limit: int, output_json: bool) -> None:
     runs = _list_runs(limit)
 
     if output_json:
-        click.echo(display.to_json(runs, indent=2))
+        click.echo(display.to_json([_shown_run(run) for run in runs], indent=2))
         return
 
     if quiet:
@@ -125,7 +137,7 @@ def show_cmd(ctx: click.Context, run_id: str | None, output_json: bool) -> None:
         run = runs[0]
 
     if output_json:
-        click.echo(display.to_json(run, indent=2))
+        click.echo(display.to_json(_shown_run(run), indent=2))
         return
 
     if not quiet:
@@ -169,7 +181,7 @@ def _print_run_detail(run: RunManifest) -> None:
                 icon = "\u2717"
 
         shown_name = display.escape_control(name)
-        shown_reason = display.escape_control(reason)
+        shown_reason = display.redact_url_credentials(display.escape_control(reason))
         click.echo(f"  {icon} {shown_name:<24} {status:<8} {duration_str:>8}  {shown_reason}")
 
 

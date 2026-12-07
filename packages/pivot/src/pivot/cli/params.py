@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import click
 
-from pivot import config, display
+from pivot import config
 from pivot.cli import completion
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
@@ -52,10 +52,7 @@ def _echo_table(
     if not waiting:
         click.echo(table)
         return
-    lines = [f"Mapped stages, not yet expanded ({len(waiting)}):"]
-    for name, why in waiting.items():
-        lines.extend((f"  {name}", f"    {display.escape_control(why)}"))
-    note = "\n".join(lines)
+    note = cli_helpers.not_expanded_note(waiting)
     if output_format == OutputFormat.JSON:
         click.echo(table)
         click.echo(note, err=True)
@@ -152,7 +149,8 @@ def params_diff(
 
     head_params = head_result["params"]
 
-    if not head_params and not workspace_params:
+    # With --json, stdout stays the list of changes: [] here, as when no parameter changed
+    if not head_params and not workspace_params and output_format != OutputFormat.JSON:
         _echo_table(
             "No parameters found in registered stages.",
             has_rows=False,

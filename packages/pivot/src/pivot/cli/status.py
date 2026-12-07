@@ -398,7 +398,10 @@ def _output_json(
     data = StatusOutput()
 
     if show_stages:
-        data["stages"] = pipeline_status
+        data["stages"] = [
+            {**row, "reason": display.redact_url_credentials(row["reason"])}
+            for row in pipeline_status
+        ]
 
     if show_tracked:
         data["tracked_files"] = tracked_status
@@ -437,7 +440,7 @@ def _output_explain_json(
             stage_data = ExplainStageJson(
                 name=exp["stage_name"],
                 status="stale" if exp["will_run"] else "cached",
-                reason=exp["reason"],
+                reason=display.redact_url_credentials(exp["reason"]),
                 will_run=exp["will_run"],
                 is_forced=exp["is_forced"],
                 code_changes=exp["code_changes"],
@@ -455,7 +458,7 @@ def _output_explain_json(
             ExplainStageJson(
                 name=row["name"],
                 status="not_expanded",
-                reason=row["reason"],
+                reason=display.redact_url_credentials(row["reason"]),
                 will_run=True,
                 is_forced=False,
                 code_changes=[],
@@ -470,7 +473,7 @@ def _output_explain_json(
             ExplainStageJson(
                 name=row["name"],
                 status="orphaned",
-                reason=row["reason"],
+                reason=display.redact_url_credentials(row["reason"]),
                 will_run=False,
                 is_forced=False,
                 code_changes=[],
@@ -619,7 +622,7 @@ def _print_pipeline_section(pipeline_status: list[PipelineStatusInfo], verbose: 
         PipelineStatus.ORPHANED: "\u2212",
     }
     for stage in stages_to_show:
-        reason = display.escape_control(stage["reason"], keep_newlines=True) or "-"
+        reason = display.safe_message(stage["reason"]) or "-"
         click.echo(f"  {icons[stage['status']]} {stage['name']:<20} {reason}")
 
 

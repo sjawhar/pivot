@@ -521,7 +521,7 @@ class StageRow(NamedTuple):
 def stage_objects(
     lock_data: types.LockData,
     outs: list[types.ArtifactRef],
-    stages_dir: pathlib.Path,
+    stage_lock: lock.StageLock,
     cache_dir: pathlib.Path,
     *,
     require_members: bool = True,
@@ -529,9 +529,9 @@ def stage_objects(
     unstored: set[str] | None = None,
 ) -> list[str]:
     """A stage's objects as its lock records them, sorted: each output but a metric (metrics are
-    git-tracked), each directory's listing (its committed listing file beside the lock in
-    ``stages_dir``, else the cache's object at ``cache_dir``, the object root) and the files it
-    lists, and each object the run read by hash. ``outs`` are the stage's declared outputs.
+    git-tracked), each directory's listing (its committed listing file beside ``stage_lock``,
+    else the cache's object at ``cache_dir``, the object root) and the files it lists, and each
+    object the run read by hash. ``outs`` are the stage's declared outputs.
 
     A listing the cache lacks is stored in it from the committed file, so a push can send it;
     with ``unstored`` (a dry run) its hash is added there instead. A directory whose listing
@@ -547,7 +547,7 @@ def stage_objects(
         if types.identity_key(identity) not in metrics:
             hashes |= blobs.output_blobs(
                 output_hash,
-                stages_dir,
+                stage_lock,
                 identity,
                 cache_dir,
                 lock_data,
@@ -607,9 +607,7 @@ def stage_row(
         why = _unreadable_lock(lock.resolve_stage_lock_path(stage_lock.stages_dir, stage_name))
         return None if why is None else RowPush("failed", 0, why)
     try:
-        objects = stage_objects(
-            lock_data, outs, stage_lock.stages_dir, cache_dir, unstored=unstored
-        )
+        objects = stage_objects(lock_data, outs, stage_lock, cache_dir, unstored=unstored)
     except (exceptions.CorruptListingError, exceptions.ListingMissingError) as e:
         return RowPush("failed", 0, _one_line(exceptions.describe_error(e)))
     declared = list(deps)

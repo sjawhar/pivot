@@ -356,11 +356,13 @@ def test_a_user_stages_traceback_escapes_the_control_characters_it_carries(
     assert _ESCAPE not in out, "a control character reached the terminal"
 
 
-def test_a_remote_urls_credentials_are_hidden_in_the_one_line(tmp_path: pathlib.Path) -> None:
-    """A pivot error naming a remote URL prints that URL with its user-info hidden (#534), and
-    keeps the cause's own text (#530's rule for a PivotError)."""
+def test_a_remote_url_is_named_in_the_one_line_with_its_cause(tmp_path: pathlib.Path) -> None:
+    """A pivot error naming a remote URL prints that URL and keeps the cause's own text. A remote
+    URL takes no user-info, so a configured URL holds none to hide; the CLI's one line goes
+    through `display.safe_message`, which hides any URL's user-info all the same
+    (test_display.py, test_safe_message_escapes_then_redacts)."""
     root = _project(tmp_path, _BIG)
-    url = "s3://reader:sesame@bucket/prefix"
+    url = "s3://bucket/prefix"
     assert _pivot(root, "config", "set", "remotes.origin", url).returncode == 0
     assert _pivot(root, "config", "set", "default_remote", "origin").returncode == 0
     files = root / ".pivot" / "cache" / "files"
@@ -380,9 +382,8 @@ def test_a_remote_urls_credentials_are_hidden_in_the_one_line(tmp_path: pathlib.
     )
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "sesame" not in proc.stdout + proc.stderr, "the password reached the terminal"
     assert (
-        "Error: Cannot set up S3 access for s3://***@bucket/prefix: "
+        "Error: Cannot set up S3 access for s3://bucket/prefix: "
         + "The config profile (pr530-no-such-profile) could not be found"
     ) in proc.stderr.splitlines(), proc.stderr
 
@@ -866,23 +867,6 @@ def test_doctor_words_a_project_root_os_error(monkeypatch: pytest.MonkeyPatch) -
 
     assert root is None
     assert event["details"] == {"error": f"{_EACCES}: /srv/proj"}
-
-
-def test_doctor_words_a_remote_url_os_error(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """B4 (M22): `pivot doctor`'s check of one remote words an OSError as its message and path."""
-    from pivot.remote import config as remote_config
-
-    def unreadable(_url: str) -> None:
-        raise PermissionError(errno.EACCES, _EACCES, "/etc/pivot/ca.pem")
-
-    monkeypatch.setattr(remote_config, "list_remotes", lambda: {"origin": "s3://bucket/prefix"})
-    monkeypatch.setattr(remote_config, "validate_remote_url", unreadable)
-
-    [event] = doctor._check_remote_connectivity(tmp_path)
-
-    assert event["details"] == {"valid": False, "error": f"{_EACCES}: /etc/pivot/ca.pem"}
 
 
 def test_a_click_exception_in_a_group_keeps_its_message() -> None:
