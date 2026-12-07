@@ -209,36 +209,37 @@ REMEDY_LOCK_LISTING = (
     _LISTING_BACK
     + "If the remote holds the listings of the output directories in the current stage locks,\n"
     + "`pivot pull --all` fetches them. Restore a committed listing with\n"
-    + "`git checkout <revision> -- <file>` from a revision that holds it. If no copy is left,\n"
-    + "`pivot repro --force <stage>` rewrites the lock and listings of a stage the pipeline\nstill "
-    + "has. After `core.state_dir` moved, a stage can keep an older lock in\n`.pivot/stages` "
-    + "beside its current lock in the configured directory. When `pivot status`\nreads such a "
-    + "stage, it names each such lock in `.pivot/stages` and gives the command\nthat removes them. "
-    + "If no copy is left and no pipeline declares the lock's stage, the\nlast way out is to "
-    + "remove the lock named above. A collection can then remove each object\nthat only that lock "
-    + "named. Then collect again."
+    + "`git checkout <revision> -- <file>` from a revision that holds it. After\n`core.state_dir` "
+    + "moved, a stage can keep an older lock in `.pivot/stages` beside its\ncurrent lock in the "
+    + "configured directory. When `pivot status` reads such a stage\n(without `--quiet`), it names "
+    + "those older locks, or the directory `.pivot/stages` when\nevery lock there is older, and "
+    + "gives the command that removes them. If no copy is left,\n`pivot repro --force <stage>` "
+    + "writes a new current lock, with its listings, for a stage\nthe pipeline still has. If no "
+    + "copy is left and no pipeline declares the lock's stage,\nthe last way out is to remove the "
+    + "lock named above. A collection can then remove each\nobject that only that lock named. Then "
+    + "collect again."
 )
 REMEDY_ROW_LISTING = (
     _LISTING_BACK
-    + "Restore that listing from a backup, or rebuild the directory:\n"
-    + "`pivot repro --force <stage>` with code, inputs and parameters that reproduce the\nrecorded "
-    + "directory writes its listing again. When a pipeline run ends with more than\n"
-    + "`core.run_history_retention` runs recorded, it drops each run-cache row older than every\n"
-    + "run it keeps. It drops rows only in the state directory the run uses, and it keeps every\n"
-    + "row whose run ID starts with `__`, such as an older pivot's `__committed__`. No command\n"
-    + "removes one run-cache row yet. Then collect again."
+    + "Restore that listing from a backup, or rebuild the directory: with the code, inputs and\n"
+    + "parameters that produced it, `pivot repro --force <stage>` writes its listing again.\nWhen "
+    + "a pipeline run ends with more than `core.run_history_retention` runs recorded, it\ndrops "
+    + "each run-cache row older than every run it keeps. It drops rows only in the state\n"
+    + "directory the run uses, and it keeps every row whose run ID starts with `__`, such as an\n"
+    + "older pivot's `__committed__`. No command removes one run-cache row yet. After a\nrestore, "
+    + "a rebuild or a run that drops the row, collect again."
 )
 REMEDY_PVT_LISTING = (
     _LISTING_BACK
-    + "If the remote holds it, `pivot pull <path>` fetches the listing of the tracked directory\n"
-    + "at `<path>`, and `pivot pull --all` fetches the listing of every tracked directory.\n"
-    + "Restore a committed listing with `git checkout <revision> -- <file>` from a revision\nthat "
-    + "holds it. If no copy is left, rename whatever is at its committed listing path, the\n"
-    + "`.pvt.listing` beside its `.pvt`, to an unused name in the same directory. Then, with\nthe "
-    + "directory present, `pivot track --force <path>` writes its current listing again. If\nthe "
-    + "directory is gone and no copy is left, the last way out is to remove the `.pvt`\nnamed "
-    + "above and the `.pvt.listing` beside it. A collection can then remove each object\nthat only "
-    + "they named. Then collect again."
+    + "If the remote holds the listing, `pivot pull <path>` fetches the listing of the tracked\n"
+    + "directory at `<path>`, and `pivot pull --all` fetches the listing of every tracked\n"
+    + "directory. Restore a committed listing with `git checkout <revision> -- <file>` from a\n"
+    + "revision that holds it. If no copy is left, rename whatever is at its committed listing\n"
+    + "path, the `.pvt.listing` beside its `.pvt`, to an unused name in the same directory.\nThen, "
+    + "with the directory present, `pivot track --force <path>` writes its current\nlisting again. "
+    + "If the directory is gone and no copy is left, the last way out is to\nremove the `.pvt` "
+    + "named above and the `.pvt.listing` beside it. A collection can then\nremove each object "
+    + "that only they named. Then collect again."
 )
 REMEDY_TREE_LINK = (
     "That directory's files are unknown until its listing can be read. Remove the workspace "
@@ -934,10 +935,16 @@ class _Listings:
             exceptions.ListingMissingError: no listing of it is in the cache or in a committed
                 file that can be read (``_find``).
             exceptions.CorruptListingError: the listing cannot be looked up or read (``_find``),
-                or the listing found does not hold what ``record`` says.
+                or the listing found does not hold what ``record`` says. Each message starts
+                with ``source`` and the directory it records.
         """
-        data, where = self._find(record["hash"], f"{source} records the directory {record['hash']}")
-        return listing.parse(listing.check(data, record, where), record, where)
+        recorder = f"{source} records the directory {record['hash']}"
+        data, where = self._find(record["hash"], recorder)
+        try:
+            checked = listing.check_hash(data, record["hash"], where, recorded_by="")
+            return listing.parse(checked, record, where, recorded_by=f"{source} records")
+        except exceptions.CorruptListingError as e:
+            raise exceptions.CorruptListingError(f"{recorder}: {e}") from e
 
     def members_by_key(self, key: str, link: pathlib.Path) -> listing.DirListing:
         """The files of the directory whose tree the workspace link ``link`` names, by the
@@ -1547,9 +1554,9 @@ def _tree_of_store(real: pathlib.Path, resolved_objects: pathlib.Path) -> bool:
 
 @contextlib.contextmanager
 def _listing_refusal(scope: ProjectScope, remedy: str) -> Generator[None]:
-    """Refuse with ``remedy`` when the wrapped read of one record finds a directory listing
-    missing, corrupt or unreadable: the steps that bring a listing back differ for each kind of
-    record that names a directory, so each record's read carries its own kind's remedy."""
+    """Refuse with ``remedy`` when the wrapped read of records of one kind finds a directory
+    listing missing, corrupt or unreadable: the steps that bring a listing back differ for each
+    kind of record that names a directory, so each record's read carries its own kind's remedy."""
     try:
         yield
     except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:

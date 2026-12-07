@@ -391,13 +391,12 @@ def check_hash(
     data: bytes, expected: str, source: pathlib.Path | str, *, recorded_by: str
 ) -> CheckedBytes:
     """``data`` as listing bytes for directory hash ``expected``, refused, naming ``source``
-    and ``recorded_by``, unless they hash to ``expected``."""
+    and ``recorded_by``, unless they hash to ``expected``. A non-empty ``recorded_by`` follows
+    the hash after one space; an empty one ends the message at the hash."""
     actual = digest(data)
     if actual != expected:
-        raise exceptions.CorruptListingError(
-            f"{source}: its bytes hash to {actual}, not to the directory hash {expected} "
-            + recorded_by
-        )
+        refusal = f"{source}: its bytes hash to {actual}, not to the directory hash {expected}"
+        raise exceptions.CorruptListingError(f"{refusal} {recorded_by}" if recorded_by else refusal)
     return CheckedBytes(data)
 
 
@@ -604,14 +603,23 @@ def decode_from(data: CheckedBytes, source: pathlib.Path | str) -> DirListing:
         raise exceptions.CorruptListingError(f"{source}: {e}") from e
 
 
-def parse(data: CheckedBytes, record: DirHash, source: pathlib.Path | str) -> DirListing:
-    """Decode listing bytes checked against ``record``, naming ``source`` on error."""
+def parse(
+    data: CheckedBytes,
+    record: DirHash,
+    source: pathlib.Path | str,
+    *,
+    recorded_by: str = "its lock or .pvt records",
+) -> DirListing:
+    """Decode listing bytes checked against ``record``, naming ``source`` on error. A listing
+    whose file count or size is not the one ``record`` holds is refused; its message gives
+    ``recorded_by`` (the words that name who records the directory) before the recorded count
+    and size."""
     parsed = decode_from(data, source)
     sizes = sum(entry["size"] for entry in parsed["files"])
     if len(parsed["files"]) != record["nfiles"] or sizes != record["size"]:
         raise exceptions.CorruptListingError(
-            f"{source}: lists {len(parsed['files'])} files of {sizes} bytes, but its lock or "
-            + f".pvt records {record['nfiles']} files of {record['size']} bytes"
+            f"{source}: lists {len(parsed['files'])} files of {sizes} bytes, but {recorded_by} "
+            + f"{record['nfiles']} files of {record['size']} bytes"
         )
     return parsed
 
