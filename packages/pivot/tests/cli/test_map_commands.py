@@ -13,7 +13,7 @@ import json
 import os
 import shutil
 import uuid
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 
 import boto3
 import pytest
@@ -1276,9 +1276,11 @@ class _S3Lister(Protocol):
     def list_objects_v2(self, **kwargs: object) -> dict[str, object]: ...
 
 
-def _remote_objects(root: pathlib.Path, home: pathlib.Path, env: Mapping[str, str]) -> set[str]:
-    """The hash of each cache object the project's remote (``_s3_remote``) holds, at
-    ``files/<first two characters>/<the rest>`` below the prefix of its URL."""
+def _remote_keys(
+    root: pathlib.Path, home: pathlib.Path, env: Mapping[str, str], under: str
+) -> list[str]:
+    """Each key the bucket of the project's remote (``_s3_remote``) holds under ``under`` below
+    the prefix of its URL, without that prefix, sorted."""
     shown = json.loads(
         _stdout(helpers.run_pivot(root, home, "config", "get", "--json", "remotes.origin"))
     )
@@ -1293,9 +1295,57 @@ def _remote_objects(root: pathlib.Path, home: pathlib.Path, env: Mapping[str, st
             aws_secret_access_key="x",
         ),
     )
-    listed = s3.list_objects_v2(Bucket=bucket, Prefix="cache/files/")
+    listed = s3.list_objects_v2(Bucket=bucket, Prefix=f"cache/{under}")
     contents = cast("list[dict[str, str]]", listed.get("Contents", []))
-    return {"".join(item["Key"].split("/")[-2:]) for item in contents}
+    return sorted(item["Key"].removeprefix(f"cache/{under}") for item in contents)
+
+
+def _remote_objects(root: pathlib.Path, home: pathlib.Path, env: Mapping[str, str]) -> set[str]:
+    """The hash of each cache object the project's remote (``_s3_remote``) holds, at
+    ``files/<first two characters>/<the rest>`` below the prefix of its URL."""
+    return {key.replace("/", "") for key in _remote_keys(root, home, env, "files/")}
+
+
+def _remote_row_stages(root: pathlib.Path, home: pathlib.Path, env: Mapping[str, str]) -> list[str]:
+    """The stage of each run-cache row the project's remote (``_s3_remote``) holds, at
+    ``ac/<stage>/<run key>.json`` below the prefix of its URL, sorted."""
+    return [key.rsplit("/", 1)[0] for key in _remote_keys(root, home, env, "ac/")]
+
+
+class _Rows(NamedTuple):
+    """What a push did with run-cache rows (``_pushed_rows``)."""
+
+    line: str | None  # the line it printed of them; None for none
+    stages: list[str]  # the stage of each row the remote then holds, sorted
+
+
+_ROW_LINE_HEAD = "Run-cache rows to 'origin': "
+
+
+def _rows_line(*, created: int = 0, no_row: int = 0) -> str:
+    """The line `pivot push --remote-run-cache` prints of its rows to the remote ``origin``."""
+    return (
+        f"{_ROW_LINE_HEAD}{created} created, 0 already on the remote, 0 repaired, 0 replaced, "
+        + f"0 unreadable, {no_row} without a row, 0 failed"
+    )
+
+
+def _pushed_rows(
+    proc: subprocess.CompletedProcess[str],
+    root: pathlib.Path,
+    home: pathlib.Path,
+    env: Mapping[str, str],
+) -> _Rows:
+    """What the push ``proc`` did with run-cache rows: the line it printed of them, and the stage
+    of each row the project's remote then holds (``_remote_row_stages``)."""
+    lines = [line for line in proc.stdout.splitlines() if line.startswith(_ROW_LINE_HEAD)]
+    return _Rows(lines[0] if lines else None, _remote_row_stages(root, home, env))
+
+
+# What a push does with rows without --remote-run-cache: it prints no row line and writes no row
+_NO_ROWS = _Rows(None, [])
+# By target (`_PUSH_TARGETS`), what a push without --remote-run-cache does with rows
+_NO_ROWS_BY_TARGET = dict.fromkeys(("p/plan", "data/p/plan", "p/pack"), _NO_ROWS)
 
 
 def _cached_hashes(root: pathlib.Path) -> set[str]:
@@ -1320,15 +1370,31 @@ def _rerun_after_the_move(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib
     return root, home
 
 
+# By target (`_PUSH_TARGETS`), what `pivot push --remote-run-cache` does with rows after the
+# fallback run (`map_removal_project.fallen_back_project`)
+_ROWS_AFTER_THE_FALLBACK = {
+    "p/plan": _Rows(_rows_line(no_row=1), []),
+    "data/p/plan": _Rows(_rows_line(no_row=1), []),
+    "p/pack": _Rows(_rows_line(created=1, no_row=1), ["p/pack@a"]),
+}
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
 @pytest.mark.usefixtures("moto_services")
 @pytest.mark.parametrize("target", _PUSH_TARGETS)
-@pytest.mark.parametrize("options", [(), ("--remote-run-cache",)], ids=["objects", "rows"])
+@pytest.mark.parametrize(
+    ("options", "rows"),
+    [
+        pytest.param((), _NO_ROWS_BY_TARGET, id="objects"),
+        pytest.param(("--remote-run-cache",), _ROWS_AFTER_THE_FALLBACK, id="rows"),
+    ],
+)
 def test_push_sends_the_listing_beside_the_producers_current_lock(
     tmp_path: pathlib.Path,
     moto_services: dict[str, str],
     target: str,
     options: tuple[str, ...],
+    rows: Mapping[str, _Rows],
 ) -> None:
     """After a run that fell back to `.pivot` while `.state` could not be written
     (`map_removal_project.fallen_back_project`), `p/plan`'s current lock is its `.pivot` one, over
@@ -1337,7 +1403,13 @@ def test_push_sends_the_listing_beside_the_producers_current_lock(
     output path or the stage mapped over it, reads that listing from beside the current lock, in
     `.pivot/stages`, never the older one in `.state/stages`: it succeeds, the remote then holds
     the listing's object, and nothing says that a committed listing does not hash to its lock's
-    record."""
+    record.
+
+    With --remote-run-cache each stage's row follows its objects: the local row at its current
+    lock's run key in `.state`, the push's state directory. The fallback run filed `p/plan`'s row
+    in `.pivot`, so `p/plan` has none to push, where a push that read the older lock would send
+    the row the run in `.state` filed. Of `p/pack`'s instances, `p/pack@a` has its row there, and
+    `p/pack@c`, whose only row the first run filed in `.pivot`, has none."""
     root, home = map_removal_project.fallen_back_project(tmp_path)
     listing_hash = map_removal_project.drop_cached_listing(root)
     env = _s3_remote(root, home, moto_services["s3"])
@@ -1349,7 +1421,13 @@ def test_push_sends_the_listing_beside_the_producers_current_lock(
         "exit": proc.returncode,
         "listing_on_remote": listing_hash in _remote_objects(root, home, env),
         "stale_listing": map_removal_project.STALE_LISTING in out,
-    } == {"exit": 0, "listing_on_remote": True, "stale_listing": False}, out
+        "rows": _pushed_rows(proc, root, home, env),
+    } == {
+        "exit": 0,
+        "listing_on_remote": True,
+        "stale_listing": False,
+        "rows": rows[target],
+    }, out
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
@@ -1401,21 +1479,44 @@ def test_pull_and_fetch_read_the_listing_beside_the_producers_current_lock(
     }, out
 
 
+# By target (`_PUSH_TARGETS`), what `pivot push --remote-run-cache` does with rows after the run
+# in `.state` (`_rerun_after_the_move`)
+_ROWS_AFTER_THE_MOVE = {
+    "p/plan": _Rows(_rows_line(created=1), ["p/plan"]),
+    "data/p/plan": _Rows(_rows_line(created=1), ["p/plan"]),
+    "p/pack": _Rows(_rows_line(created=1, no_row=2), ["p/pack@a"]),
+}
+
+
 @pytest.mark.usefixtures("moto_services")
 @pytest.mark.parametrize("target", _PUSH_TARGETS)
-@pytest.mark.parametrize("options", [(), ("--remote-run-cache",)], ids=["objects", "rows"])
+@pytest.mark.parametrize(
+    ("options", "rows"),
+    [
+        pytest.param((), _NO_ROWS_BY_TARGET, id="objects"),
+        pytest.param(("--remote-run-cache",), _ROWS_AFTER_THE_MOVE, id="rows"),
+    ],
+)
 def test_push_reads_no_older_listing_when_the_current_locks_listing_is_gone(
     tmp_path: pathlib.Path,
     moto_services: dict[str, str],
     target: str,
     options: tuple[str, ...],
+    rows: Mapping[str, _Rows],
 ) -> None:
     """`p/plan`'s lock in `.state/stages` is current, over keys a (now 10), b and c, and
     `.pivot/stages` keeps the older lock and listing (`_rerun_after_the_move`). With the listing
     beside the current lock deleted, `pivot push` of `p/plan`'s directory, by stage, output path
     or the stage mapped over it, takes that listing from the cache, never from beside the older
     lock: it succeeds, the remote then holds the object of the listing the current lock records,
-    and nothing says that a committed listing does not hash to its lock's record."""
+    and nothing says that a committed listing does not hash to its lock's record.
+
+    With --remote-run-cache each stage's row follows its objects: the local row at its current
+    lock's run key in `.state`, the push's state directory. `p/plan` has its row there, filed by
+    the run that wrote that lock, where a push that read the older lock would find none. Of
+    `p/pack`'s instances, `p/pack@a`, which that run ran again over a's new file, has its row
+    there; `p/pack@b` and `p/pack@c`, which it skipped on their locks in `.pivot/stages`, have
+    their rows in `.pivot` alone and none to push."""
     root, home = _rerun_after_the_move(tmp_path)
     stages = root / ".state" / "stages" / "p"
     listing_hash = map_removal_project.recorded_listing(stages / "plan.lock")
@@ -1429,7 +1530,13 @@ def test_push_reads_no_older_listing_when_the_current_locks_listing_is_gone(
         "exit": proc.returncode,
         "listing_on_remote": listing_hash in _remote_objects(root, home, env),
         "stale_listing": map_removal_project.STALE_LISTING in out,
-    } == {"exit": 0, "listing_on_remote": True, "stale_listing": False}, out
+        "rows": _pushed_rows(proc, root, home, env),
+    } == {
+        "exit": 0,
+        "listing_on_remote": True,
+        "stale_listing": False,
+        "rows": rows[target],
+    }, out
 
 
 @pytest.mark.usefixtures("moto_services")
@@ -1482,9 +1589,15 @@ def test_pull_and_fetch_read_no_older_listing_when_the_current_locks_listing_is_
 
 
 @pytest.mark.usefixtures("moto_services")
-@pytest.mark.parametrize("options", [(), ("--remote-run-cache",)], ids=["objects", "rows"])
+@pytest.mark.parametrize(
+    ("options", "rows"),
+    [
+        pytest.param((), _NO_ROWS, id="objects"),
+        pytest.param(("--remote-run-cache",), _Rows(_rows_line(created=1), ["p/plan"]), id="rows"),
+    ],
+)
 def test_push_takes_a_matching_listing_beside_the_older_lock_when_the_current_one_is_gone(
-    tmp_path: pathlib.Path, moto_services: dict[str, str], options: tuple[str, ...]
+    tmp_path: pathlib.Path, moto_services: dict[str, str], options: tuple[str, ...], rows: _Rows
 ) -> None:
     """The mapped project runs under `.pivot`; then `core.state_dir` is set to `.state`, and a run
     after an edit to `data/raw/plan.yaml` that leaves its entries as they were reruns `p/plan`,
@@ -1493,7 +1606,9 @@ def test_push_takes_a_matching_listing_beside_the_older_lock_when_the_current_on
     stands. With the listing file beside the current lock deleted and no copy of it in the
     cache, `pivot push p/plan` sends the listing from the file beside the older lock, whose
     bytes hash to the current lock's record: it succeeds, the remote then holds the listing's
-    object, and nothing says that a committed listing does not hash to its lock's record."""
+    object, and nothing says that a committed listing does not hash to its lock's record. With
+    --remote-run-cache the row of `p/plan` follows, the local row in `.state` at its current
+    lock's run key."""
     root, home = map_removal_project.project(tmp_path, map_removal_project.ONE_FILE_MAPPED)
     map_removal_project.move_state_dir(root, home)
     plan_file = root / "data" / "raw" / "plan.yaml"
@@ -1514,4 +1629,5 @@ def test_push_takes_a_matching_listing_beside_the_older_lock_when_the_current_on
         "exit": proc.returncode,
         "listing_on_remote": listing_hash in _remote_objects(root, home, env),
         "stale_listing": map_removal_project.STALE_LISTING in out,
-    } == {"exit": 0, "listing_on_remote": True, "stale_listing": False}, out
+        "rows": _pushed_rows(proc, root, home, env),
+    } == {"exit": 0, "listing_on_remote": True, "stale_listing": False, "rows": rows}, out

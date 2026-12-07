@@ -190,12 +190,12 @@ async def _absent(
 
 
 async def _held(
-    remote: protocol.RemoteStorage, hashes: list[str], cache_dir: pathlib.Path
+    remote: protocol.RemoteStorage, hashes: list[str], cache_dir: pathlib.Path, jobs: int
 ) -> list[str] | RowMiss:
     """Each of ``hashes`` the cache at ``cache_dir`` lacks, once the remote itself says it holds
-    every one (``_absent``); else the miss."""
+    every one (``_absent``, ``jobs`` requests at once); else the miss."""
     lacking = uncached(cache_dir, hashes)
-    absent = await _absent(remote, lacking, batch.DEFAULT_CONCURRENCY)
+    absent = await _absent(remote, lacking, jobs)
     if isinstance(absent, exceptions.RemoteError):
         return _request_miss(absent)
     if absent:
@@ -232,12 +232,12 @@ async def _download(
     hashes: list[str],
     files_dir: pathlib.Path,
     downloaded: list[str],
+    jobs: int,
 ) -> RowMiss | None:
-    """Download a row's objects; report a connection failure before other transfer failures."""
+    """Download a row's objects, ``jobs`` at once; report a connection failure before other
+    transfer failures."""
     try:
-        results = await _download_batch(
-            remote, hashes, files_dir, batch.DEFAULT_CONCURRENCY, downloaded=downloaded
-        )
+        results = await _download_batch(remote, hashes, files_dir, jobs, downloaded=downloaded)
     except exceptions.RemoteError as e:
         return _request_miss(e)
     first = None
@@ -327,6 +327,7 @@ async def _checked_row(
     *,
     listings_dir: pathlib.Path,
     downloaded: list[str],
+    jobs: int,
     listings: dict[str, listing.DirListing] | None = None,
 ) -> tuple[RowHit, list[str]] | RowMiss:
     """The row of ``stage_name`` at ``run_key`` (its 64-hex run key) on ``remote``, checked for a
@@ -339,18 +340,19 @@ async def _checked_row(
     appended to ``downloaded`` and, when ``listings`` is given, put in it by its hash; each is
     checked against its record (``_members``). Then the remote must hold every other object the
     row names that the cache lacks. In each step the remote is asked for every object the cache
-    lacks (``_held``) before any is downloaded. Returns the hit and the non-listing objects the
-    cache lacked that the remote confirmed, or the miss that names why the row restores nothing
-    (``no_row`` when the remote holds no row at the key)."""
+    lacks (``_held``) before any is downloaded; each existence check and download sends ``jobs``
+    requests at once. Returns the hit and the non-listing objects the cache lacked that the
+    remote confirmed, or the miss that names why the row restores nothing (``no_row`` when the
+    remote holds no row at the key)."""
     read = await _read_entry(remote, stage_name, run_key, stage_outs)
     if isinstance(read, RowMiss):
         return read
     entry, named, records = read
     listing_hashes = sorted({record["hash"] for record in records})
-    lacking = await _held(remote, listing_hashes, cache_dir)
+    lacking = await _held(remote, listing_hashes, cache_dir, jobs)
     if isinstance(lacking, RowMiss):
         return lacking
-    miss = await _download(remote, lacking, listings_dir, downloaded)
+    miss = await _download(remote, lacking, listings_dir, downloaded, jobs)
     if miss is not None:
         return miss
     for record in records:
@@ -361,7 +363,7 @@ async def _checked_row(
         if remote_listing and listings is not None:
             listings[record["hash"]] = members
         named.update(member["hash"] for member in members["files"])
-    held = await _held(remote, sorted(named.difference(listing_hashes)), cache_dir)
+    held = await _held(remote, sorted(named.difference(listing_hashes)), cache_dir, jobs)
     if isinstance(held, RowMiss):
         return held
     return RowHit(run_key, entry, sorted(named)), held
@@ -380,9 +382,11 @@ async def fetch_row(
 
     The row is read and checked as ``lookup_row`` checks it (``_checked_row``), each directory's
     listing the cache lacks downloaded into the cache; then the exact list of other objects that
-    checked read confirmed on the remote is downloaded (``_download``). Returns the hit, or the
-    miss that names why the row restores nothing (``no_row`` when the remote holds no row at the
-    key), and each object downloaded into the cache, in order, the listings first, a miss's too.
+    checked read confirmed on the remote is downloaded (``_download``). Each batch sends the
+    backends' default number of requests at once (``batch.DEFAULT_CONCURRENCY``). Returns the
+    hit, or the miss that names why the row restores nothing (``no_row`` when the remote holds no
+    row at the key), and each object downloaded into the cache, in order, the listings first, a
+    miss's too.
     """
     downloaded = list[str]()
     checked = await _checked_row(
@@ -393,11 +397,12 @@ async def fetch_row(
         cache_dir,
         listings_dir=cache_dir,
         downloaded=downloaded,
+        jobs=batch.DEFAULT_CONCURRENCY,
     )
     if isinstance(checked, RowMiss):
         return checked, downloaded
     hit, to_download = checked
-    miss = await _download(remote, to_download, cache_dir, downloaded)
+    miss = await _download(remote, to_download, cache_dir, downloaded, batch.DEFAULT_CONCURRENCY)
     return (hit if miss is None else miss), downloaded
 
 
@@ -408,13 +413,15 @@ async def lookup_row(
     stage_outs: list[types.ArtifactRef],
     cache_dir: pathlib.Path,
     *,
+    jobs: int = batch.DEFAULT_CONCURRENCY,
     listings: dict[str, listing.DirListing] | None = None,
 ) -> RowHit | RowMiss:
     """Whether the row of ``stage_name`` at ``run_key`` on ``remote`` could restore the stage: the
-    row read and checked as ``fetch_row`` reads it (``_checked_row``), downloading nothing into
-    the cache at ``cache_dir`` (the object root). Each directory's listing the cache lacks is
-    downloaded into a temporary directory instead, and given to ``listings`` (by its hash); no
-    other object is downloaded. Returns the hit, or the miss, as ``fetch_row`` does."""
+    row read and checked as ``fetch_row`` reads it (``_checked_row``, ``jobs`` requests at once:
+    a pull's limit, else the backends' default), downloading nothing into the cache at
+    ``cache_dir`` (the object root). Each directory's listing the cache lacks is downloaded into a
+    temporary directory instead, and given to ``listings`` (by its hash); no other object is
+    downloaded. Returns the hit, or the miss, as ``fetch_row`` does."""
     with tempfile.TemporaryDirectory() as scratch:
         checked = await _checked_row(
             remote,
@@ -424,6 +431,7 @@ async def lookup_row(
             cache_dir,
             listings_dir=pathlib.Path(scratch),
             downloaded=[],
+            jobs=jobs,
             listings=listings,
         )
     if isinstance(checked, RowMiss):
@@ -432,16 +440,16 @@ async def lookup_row(
 
 
 async def fetch_hit(
-    remote: protocol.RemoteStorage, hit: RowHit, cache_dir: pathlib.Path
+    remote: protocol.RemoteStorage, hit: RowHit, cache_dir: pathlib.Path, *, jobs: int
 ) -> tuple[RowMiss | None, list[str]]:
     """Download into the cache at ``cache_dir`` (the object root) each object ``hit`` names that
-    the cache lacks (``uncached``), each checked against its hash (``_download``), without
-    reading the row again. A pull scans the cache again, so it can also fetch and check an
-    object that was local during the walk and whose remote existence was not checked then.
-    Returns None when the cache then holds every object, else the miss; and each object
-    downloaded, in order, a miss's too."""
+    the cache lacks (``uncached``), ``jobs`` at once, each checked against its hash
+    (``_download``), without reading the row again. A pull scans the cache again, so it can also
+    fetch and check an object that was local during the walk and whose remote existence was not
+    checked then. Returns None when the cache then holds every object, else the miss; and each
+    object downloaded, in order, a miss's too."""
     downloaded = list[str]()
-    miss = await _download(remote, uncached(cache_dir, hit.objects), cache_dir, downloaded)
+    miss = await _download(remote, uncached(cache_dir, hit.objects), cache_dir, downloaded, jobs)
     return miss, downloaded
 
 

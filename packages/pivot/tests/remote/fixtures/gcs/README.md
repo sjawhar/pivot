@@ -1,9 +1,11 @@
 # Real GCS JSON API answers for run-cache row writes
 
 Captured with `curl` against the real Cloud Storage JSON API, on a scratch object of a real
-bucket, then deleted. Each answer is a body file and a `.status` file holding its
-HTTP status code. The bucket name is replaced by `pivot-test-bucket` and the object's prefix by
-`fixture`; nothing else is changed.
+bucket, then deleted. Each answer is a body file (`get-missing.txt`, text; every other one
+JSON) and a `.status` file holding its HTTP status code. The bucket name is replaced by
+`pivot-test-bucket` and the object's prefix by `fixture`; nothing else is changed.
+`test_gcs_stub.py` serves each answer from a local stand-in of the API (`_captured`,
+`_captured_missing`).
 
 The requests, in order, on one object name `<prefix>/row.json`:
 
@@ -14,5 +16,5 @@ The requests, in order, on one object name `<prefix>/row.json`:
 | `get-missing` | `GET /storage/v1/b/<bucket>/o/<prefix>%2Fnone.json?alt=media` | 404 |
 | `metadata` | `GET /storage/v1/b/<bucket>/o/<row>` | 200 |
 | `replace-1` | upload with `ifGenerationMatch=<metadata's generation>` | 200 |
-| `replace-2` | the same upload again: that generation is now stale | 412 |
+| `replace-2` | another upload, with other bytes, at that same generation, now stale | 412 |
 | `replace-deleted` | after `gcloud storage rm` of the row, upload with `ifGenerationMatch=<replace-1's generation>` | 412 |

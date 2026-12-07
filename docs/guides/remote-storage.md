@@ -269,8 +269,13 @@ Pipeline Status
 `would skip (remote run cache)` for it. `pivot pull --remote-run-cache` fetches the row of each
 stage pulled that has no lock, with the objects it names, and files it in the local run cache;
 it writes no lock and checks out nothing for that stage, and the next `pivot repro` restores it
-with no run. With no targets, the file transfer before the rows fetches only what the clone
-references, nothing of a stage with no lock, so here the objects come with the rows:
+with no run. Its row step keeps to the pull's limit on requests at once, `--jobs`, else
+`remote.jobs`: the walk that reads each row asks whether its objects exist and reads its
+directory listings within it, and so do the walk that expands a mapped stage and the downloads
+of each row's objects. A stage it fetches no row for is named with why (the stale stage above
+it, or its own reason), with each URL's credentials shown as `***`. With no targets, the file
+transfer before the rows fetches only what the clone references, nothing of a stage with no
+lock, so here the objects come with the rows:
 
 ```
 Fetched from 'origin': 0 transferred, 0 skipped, 0 failed
@@ -314,8 +319,9 @@ its first 16 characters.
   inline directory listing that is malformed, a directory record without its size), or one that
   names other outputs than the stage declares.
 - `pivot push --remote-run-cache` and `pivot repro --push` push several stages at once and share
-  `remote.jobs` between them: about its square root of stages at once, each with as many
-  requests at once, so the requests in flight stay within `remote.jobs`.
+  one limit on requests at once between them: `pivot push`'s `--jobs`, else `remote.jobs`, and
+  `remote.jobs` for `pivot repro --push`. About its square root of stages go at once, each with
+  as many requests at once, so the requests in flight stay within that limit.
 
 ### Options and keys
 
@@ -349,7 +355,7 @@ too: given `--push` or `--remote-run-cache`, `pivot repro` exits 2 before anythi
 either key true such a run reads and pushes no row and says so once on stderr. Explicit
 `--no-push` and `--no-remote-run-cache` override their keys and remain accepted in those modes.
 `pivot fetch` and `pivot run` take neither option and ignore both keys. With no option and both
-keys false (the default), no command reads or writes a row.
+keys false (the default), no command reads or writes a remote run-cache row.
 
 ### When a row restores nothing
 
@@ -386,11 +392,16 @@ To clear a broken row:
   [How a push writes a row](#how-a-push-writes-a-row)): a push leaves it and names it with the
   command that deletes it,
   `… so this push leaves it; delete it with 'aws s3 rm s3://…/ac/p/first/….json' and push
-  again` (`gcloud storage rm` on GCS). Delete it, then run `pivot push --remote-run-cache` where
-  the stage's lock and local row are.
-- A row that names an object the remote lost: push the stage with `--remote-run-cache` from a
-  machine whose cache holds the object, which sends it again, or from any machine with its own
-  row for that key, which replaces the row.
+  again` (`gcloud storage rm` on GCS). Delete it, then run `pivot push --remote-run-cache
+  <stage>` on a machine whose current lock of the stage is at that row's run key (the same
+  code, params and inputs) and whose local run cache holds a row at that key.
+- A row that names an object the remote lost: run `pivot push --remote-run-cache <stage>` on a
+  machine whose current lock of the stage is at that row's run key. The push first sends each
+  object that lock names that the remote lacks and the local cache holds, whether or not the
+  local run cache has a row at the key. With a local row there too, it then reads the remote's
+  row and sends again each object that row names that the remote lacks and the cache holds
+  (`repaired`), and replaces a row that still names an object no one can send with its own
+  (`replaced`).
 - An object whose bytes do not match its hash: delete the object from the remote and push it
   again, as for a [pull](#pull-outputs).
 

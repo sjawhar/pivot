@@ -215,7 +215,9 @@ def test_an_unexpected_push_failure_with_a_lone_surrogate_stays_printable(
         assert all("q/\\ud800" in line for line in named), named
         assert all("example.com/object" in line for line in named), named
     assert "Traceback" not in output
-    output.encode("utf-8", "strict")
+    # run_cli decodes the child's bytes with errors="replace": any that are not UTF-8 show as
+    # U+FFFD
+    assert "\ufffd" not in output, output
     if flags:
         assert set(shared._outcomes(result.stdout)) == set(_CHAIN)
     assert restores._row_names(remote) == []

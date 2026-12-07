@@ -3,8 +3,9 @@
 Captured from Amazon S3 in `us-west-2` on 2026-12-07, 18:25:11Z–18:25:16Z, using
 botocore 1.40.61. The capture created a scratch bucket, saved status, headers and body at
 botocore's parser boundary, then deleted its objects and bucket. The final `HeadBucket`
-answered 404. Each JSON file contains the captured answer; its `.status` file contains the
-HTTP status separately.
+answered 404. Each answer is a JSON file holding the captured answer, beside a `.status` file
+holding its HTTP status. `race-statuses.json` is no answer: it keeps the status of each of
+the 16 creates of the race below, as a bare JSON list, with no `.status` file.
 
 The capture command was `python capture_s3_rows.py <new-output-directory>`, with AWS
 web-identity credentials supplied through the standard environment. The capture script and
@@ -30,10 +31,11 @@ Substitutions: the scratch bucket is `pivot-test-bucket`; the account is `123456
 the assumed role and session are `example-role/example-session`. No credentials or original
 account, role or session identities are included. Other response bytes are unchanged.
 
-`test_s3_stub.py::test_s3_row_calls_read_the_real_answers` serves these answers over local
-HTTP with `AWS_ENDPOINT_URL` pointing at the server. The missing read uses a valid absent
-run-cache row key; the replay keeps the original `NoSuchKey` body. aiohttp supplies HTTP
-framing instead of the captured `Content-Length`, `Transfer-Encoding` and `Connection` headers.
+`test_s3_stub.py::test_s3_row_calls_read_the_real_answers` serves each answer, not the race
+record, over local HTTP with `AWS_ENDPOINT_URL` pointing at the server. The missing read uses a
+valid absent run-cache row key; the replay keeps the original `NoSuchKey` body. aiohttp
+supplies HTTP framing instead of the captured `Content-Length`, `Transfer-Encoding` and
+`Connection` headers. No test reads the race record.
 
 No 409 `ConditionalRequestConflict` was observed in the real 16-create race. The existing
 `test_run_cache_rows.py::test_an_s3_conditional_conflict_is_retried` uses a constructed 409

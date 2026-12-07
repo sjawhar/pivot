@@ -466,8 +466,9 @@ def test_remote_run_cache_keys_are_known_with_their_descriptions() -> None:
     keys = ("remote.run_cache", "remote.push_on_repro")
     assert {key: config.is_valid_key(key) for key in keys} == dict.fromkeys(keys, True)
     assert {key: models.CONFIG_KEY_DESCRIPTIONS.get(key) for key in keys} == {
-        "remote.run_cache": "Read run-cache rows from the default remote (pivot repro, status, "
-        + "pull) and send them (pivot push)",
+        "remote.run_cache": "Read run-cache rows (pivot repro, status, pull) and send them (pivot "
+        + "push) through the command's remote: the -r remote of push and pull, else the default "
+        + "remote.",
         "remote.push_on_repro": "pivot repro pushes each stage's objects and run-cache row to "
         + "the default remote as it finishes",
     }

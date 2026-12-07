@@ -1094,11 +1094,21 @@ def _captured(answer: str, name: str) -> web.Response:
     return web.Response(body=body, status=status, content_type="application/json", charset="UTF-8")
 
 
+def _captured_missing() -> web.Response:
+    """The captured Cloud Storage answer to a media download of an object that does not exist
+    (``fixtures/gcs/get-missing.txt`` and its ``.status``): its status and bytes as captured,
+    which name the capture's scratch object."""
+    status = int((_CAPTURED / "get-missing.status").read_text())
+    body = (_CAPTURED / "get-missing.txt").read_bytes()
+    return web.Response(body=body, status=status, content_type="text/plain", charset="UTF-8")
+
+
 class _StoredRow:
     """One object as Cloud Storage keeps it: its bytes and its generation. An upload whose
     ``ifGenerationMatch`` is not the object's generation (``0``: there is no object) gets the
     real 412 answer and stores nothing; any other upload stores the bytes under a new
-    generation and answers with the object resource."""
+    generation and answers with the object resource. A media download where there is no object
+    gets the real 404 answer."""
 
     body: bytes | None
     generation: int
@@ -1124,7 +1134,7 @@ class _StoredRow:
 
     def media(self) -> web.Response:
         if self.body is None:
-            return _error(404, "No such object")
+            return _captured_missing()
         return web.Response(body=self.body)
 
 
@@ -1153,11 +1163,11 @@ async def test_gcs_put_reads_the_real_precondition_failure(google: _Google) -> N
 
 async def test_gcs_replace_reads_the_real_answers(google: _Google) -> None:
     """E15: the stand-in replays the real answers captured from Cloud Storage
-    (``fixtures/gcs/README.md``): the row's metadata (``metadata``, its
-    generation), a replace at that generation (``replace-1``, 200), the same replace again, now
-    at a stale generation (``replace-2``, 412), and a replace of the row deleted since
-    (``replace-deleted``, 412). The get returns the row at the captured generation; the
-    replaces return True, False, False, each sent with the generation it was given."""
+    (``fixtures/gcs/README.md``): the row's metadata (``metadata``, its generation), a replace at
+    that generation (``replace-1``, 200), another replace with other bytes at the same
+    generation, now stale (``replace-2``, 412), and a replace of the row deleted since
+    (``replace-deleted``, 412). The get returns the row at the captured generation; the replaces
+    return True, False, False, each sent with the generation it was given."""
     answers = iter(["replace-1", "replace-2", "replace-deleted"])
     sent = list[tuple[str | None, bytes]]()
 
@@ -1284,26 +1294,33 @@ def _misreporting(stored: Callable[[str, bytes], dict[str, str]]) -> Handler:
     return misreport
 
 
-async def test_a_gcs_row_write_checks_what_was_stored(google: _Google) -> None:
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param(_short, id="short-object"),
+        pytest.param(_wrong_md5, id="wrong-md5"),
+        pytest.param(_no_md5, id="no-md5"),
+        pytest.param(_wrong_name, id="wrong-name"),
+    ],
+)
+async def test_a_gcs_row_write_checks_what_was_stored(
+    google: _Google, stored: Callable[[str, bytes], dict[str, str]]
+) -> None:
     """E17: a create or a replace answered 200 with an object resource of another size, another
     MD5, no MD5 or another name than the row sent is a ``RemoteError`` (the remote answered:
     not ``RemoteUnreachableError``) naming the row and the MD5 of the bytes sent, as an object
     upload's check (``gcs._not_stored``) names the object; it is never a created or replaced
     row."""
+    google.routes["simple"] = _misreporting(stored)
     remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
     body = _CAPTURED_CREATE_BODY
-    refused = list[exceptions.RemoteError]()
 
-    for stored in (_short, _wrong_md5, _no_md5, _wrong_name):
-        google.routes["simple"] = _misreporting(stored)
-        with pytest.raises(exceptions.RemoteError) as created:
-            await remote.put_run_cache_entry("train", _RUN_KEY, body)
-        with pytest.raises(exceptions.RemoteError) as replaced:
-            await remote.replace_run_cache_entry("train", _RUN_KEY, body, "1")
-        refused += [created.value, replaced.value]
+    with pytest.raises(exceptions.RemoteError) as created:
+        await remote.put_run_cache_entry("train", _RUN_KEY, body)
+    with pytest.raises(exceptions.RemoteError) as replaced:
+        await remote.replace_run_cache_entry("train", _RUN_KEY, body, "1")
 
-    assert len(refused) == 8
-    for error in refused:
+    for error in (created.value, replaced.value):
         message = str(error)
         assert not isinstance(error, exceptions.RemoteUnreachableError), message
         assert _ROW_LOCATION in message
@@ -1399,7 +1416,7 @@ async def test_a_gcs_row_body_read_asks_for_the_bytes_alone(google: _Google) -> 
     """A read of a row's bytes alone (``get_run_cache_body``, what a restore and a walk read a
     row by) is one media download, with no metadata request; a versioned read
     (``get_run_cache_entry``, a push's) is the metadata and then the media. Where no row is, the
-    one download's 404 gives None."""
+    one download's 404, Cloud Storage's captured answer (``get-missing``), gives None."""
     stored = _StoredRow(_CAPTURED_CREATE_BODY)
 
     async def metadata(request: web.Request) -> web.StreamResponse:

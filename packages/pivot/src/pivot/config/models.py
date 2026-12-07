@@ -187,8 +187,8 @@ CONFIG_KEY_DESCRIPTIONS: dict[str, str] = {
     "remote.jobs": "Concurrent transfer jobs",
     "remote.retries": "Retry attempts",
     "remote.connect_timeout": "Connection timeout (seconds)",
-    "remote.run_cache": "Read run-cache rows from the default remote (pivot repro, status, pull) "
-    + "and send them (pivot push)",
+    "remote.run_cache": "Read run-cache rows (pivot repro, status, pull) and send them (pivot push) "
+    + "through the command's remote: the -r remote of push and pull, else the default remote.",
     "remote.push_on_repro": "pivot repro pushes each stage's objects and run-cache row to the "
     + "default remote as it finishes",
     "watch.debounce": "Debounce delay (ms)",

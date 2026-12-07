@@ -128,9 +128,11 @@ def expand_mapped_stages_walked(
     checks: InstanceChecks | None = None,
     no_commit: bool = False,
     not_current: set[str] | None = None,
+    jobs: int | None = None,
 ) -> tuple[Expansion, WalkResult]:
     """``expand_mapped_stages`` under ``--remote-run-cache``: the run-cache walk on ``remote``
-    decides whether each producer is current (``status.expand_current_walked``). Returns the
+    decides whether each producer is current (``status.expand_current_walked``, ``jobs``
+    requests at once: `pivot pull`'s limit, None for the backends' default). Returns the
     expansion with the walk, which the command passes on as ``walked``."""
     from pivot import status as status_mod
 
@@ -144,6 +146,7 @@ def expand_mapped_stages_walked(
         checks=checks,
         no_commit=no_commit,
         not_current=not_current,
+        jobs=jobs,
     )
 
 

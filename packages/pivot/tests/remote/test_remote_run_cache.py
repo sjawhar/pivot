@@ -3366,7 +3366,7 @@ def test_the_pushed_row_holds_the_local_row_bytes(
 def test_a_push_names_a_lock_a_newer_pivot_wrote(
     clone_a: _Clone, output_queue: mp.Queue[types.OutputMessage]
 ) -> None:
-    """A14: the stage's lock was written by a newer pivot (its ``schema_version`` is above this
+    """The stage's lock was written by a newer pivot (its ``schema_version`` is above this
     pivot's), so this pivot reads it as missing (``StageLock.read``). The push of the stage
     fails, saying the lock was written by a newer pivot, as the read decides it, not naming the
     field ``schema_version`` as a field this pivot does not read."""

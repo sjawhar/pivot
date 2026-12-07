@@ -432,8 +432,6 @@ def _deferred_writes_to_apply(
     authoritative: the remote holds those whether or not the run is committed. The file hashes
     are returned for the best-effort ``state.save_file_hashes``.
     """
-    from pivot import run_history
-
     if result["status"] not in (StageStatus.RAN, StageStatus.CACHED):
         return None, []
     if "deferred_writes" not in result:
@@ -3704,8 +3702,6 @@ class Engine:
         remote holds. Under ``--no-commit`` only a stage skipped on its matching lock
         (``on_lock``) has a lock, a local row and objects to push; any other committed nothing
         and is counted ``not_committed``."""
-        from pivot import run_history
-
         run_push = self._run_push
         if run_push is None or result["status"] not in (StageStatus.RAN, StageStatus.CACHED):
             return

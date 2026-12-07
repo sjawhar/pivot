@@ -129,9 +129,9 @@ _V0_11_3_OUTPUTS = {
 
 def _helper_v0_11_3_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     """The fixture's project rebuilt at the head, as it was made: a git repository that `pivot
-    init` set up, the fixture's pipeline.py and .gitignore, and the fixture's cache objects in
-    the project's cache. No lock, no StateDB row, no output. Returns the root and the home its
-    commands run with (``helpers.run_pivot``)."""
+    init` set up, the fixture's pipeline.py, a .gitignore written here (the fixture holds none)
+    and the fixture's cache objects in the project's cache. No lock, no StateDB row, no output.
+    Returns the root and the home its commands run with (``helpers.run_pivot``)."""
     root, home = helpers.git_project(tmp_path)
     shutil.copyfile(_FIXTURE / "pipeline.py", root / "pipeline.py")
     (root / ".gitignore").write_text("/data/\n__pycache__/\n")
@@ -239,7 +239,7 @@ def test_a_v0_11_3_run_cache_row_restores(tmp_path: pathlib.Path) -> None:
 # The commands that take --remote-run-cache (Table H's first list)
 _TAKE_THE_OPTION = ("repro", "status", "push", "pull")
 # Every other command and subcommand (Table H's second list), each by its path as
-# ``cli.get_command`` returns it: none reads or writes a run-cache row
+# ``cli.get_command`` returns it: none reads or writes a remote run-cache row
 _NEVER_TOUCH_A_ROW = (
     "init",
     "run",

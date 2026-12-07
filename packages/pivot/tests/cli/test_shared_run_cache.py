@@ -18,7 +18,7 @@ U4's makes its S3 backend's row read fail.
 This module imports no module that v0.11.3 lacks (``pivot.remote.run_cache`` is new): there it
 collects, and each test fails on the option, the row layout or the restore it names. Keys are
 computed inside test bodies (``run_history.stage_run_key``, ``keys.run_cache_key``). B15 stops a
-`pivot repro --push` it started, so it runs in CI only; B9's command half needs fake-gcs-server.
+`pivot repro --push` it started; B9's command half needs fake-gcs-server.
 """
 
 from __future__ import annotations
@@ -127,7 +127,6 @@ class _Remote(NamedTuple):
 
     url: str  # as pivot normalizes it (``RemoteStorage.url``)
     env: dict[str, str]  # the environment that reaches it
-    endpoint_var: str  # the variable of ``env`` that names the server's endpoint
 
 
 class _S3Client(Protocol):
@@ -172,7 +171,7 @@ def _s3_bucket(endpoint: str) -> _Bucket:
         "AWS_SECRET_ACCESS_KEY": "x",
         "AWS_DEFAULT_REGION": "us-east-1",
     }
-    return _Bucket(_Remote(f"s3://{name}/cache", env, "AWS_ENDPOINT_URL"), client, name)
+    return _Bucket(_Remote(f"s3://{name}/cache", env), client, name)
 
 
 def _bucket_keys(bucket: _Bucket, prefix: str) -> list[str]:
@@ -193,7 +192,7 @@ def _remote_for(request: pytest.FixtureRequest, kind: str) -> _Remote:
         return _s3_bucket(request.getfixturevalue("moto_services")["s3"]).remote
     server: str = request.getfixturevalue("fake_gcs_server")
     name: str = request.getfixturevalue("gcs_bucket")
-    return _Remote(f"gs://{name}/cache", {"STORAGE_EMULATOR_HOST": server}, "STORAGE_EMULATOR_HOST")
+    return _Remote(f"gs://{name}/cache", {"STORAGE_EMULATOR_HOST": server})
 
 
 @pytest.fixture(params=["s3", "gcs"])
@@ -769,17 +768,6 @@ def _restored(made: _Clones, bucket: _Bucket) -> None:
     assert _outcomes(restored.stdout) == dict.fromkeys(_CHAIN, _REMOTE_HIT), restored.stderr
 
 
-def _remote_rows(made: _Clones, bucket: _Bucket) -> dict[str, dict[str, object]]:
-    """Each stage's row as clone B files it from the remote: the row clone A pushed at the 64-hex
-    key, at that key's first 16 characters, the local key, with the run id ``__remote__``."""
-    expected = dict[str, dict[str, object]]()
-    for stage in _CHAIN:
-        key = _run_key(made.a, stage)
-        pushed = json.loads(_bucket_read(bucket, keys.run_cache_key(_PREFIX, stage, key)))
-        expected[f"{stage}:{key[:16]}"] = {**pushed, "run_id": "__remote__"}
-    return expected
-
-
 def test_a_remote_restore_files_its_row_as_remote(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
@@ -793,7 +781,7 @@ def test_a_remote_restore_files_its_row_as_remote(
     assert _bucket_keys(bucket, f"{_PREFIX}ac/") == sorted(
         keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage)) for stage in _CHAIN
     )
-    assert _rows(made.b) == _remote_rows(made, bucket)
+    assert _rows(made.b) == _filed_as_remote(bucket, made, _CHAIN)
     assert set(_rows(made.b)) == set(_rows(made.a)), "the local key is the one clone A filed at"
 
 
@@ -810,7 +798,7 @@ def test_a_remote_row_outlives_run_history_retention(
         helpers.run_pivot(made.b, made.home, "config", "set", "core.run_history_retention", "1")
     )
     _restored(made, bucket)
-    expected = _remote_rows(made, bucket)
+    expected = _filed_as_remote(bucket, made, _CHAIN)
 
     for _ in range(later_runs):
         _repro(made.b, made, bucket.remote)
@@ -830,7 +818,7 @@ def test_gc_keeps_a_remote_rows_objects(
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     _restored(made, bucket)
-    restored_rows = _remote_rows(made, bucket)
+    restored_rows = _filed_as_remote(bucket, made, _CHAIN)
     restored_objects = {key for stage in _CHAIN for key in _output_hashes(made.a, stage)}
     _set_input(made.b, "second input\n")
     _repro(made.b, made, bucket.remote)
@@ -864,7 +852,7 @@ def test_a_local_restore_from_a_remote_row_keeps_its_run_id(
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     _restored(made, bucket)
-    expected = _remote_rows(made, bucket)
+    expected = _filed_as_remote(bucket, made, _CHAIN)
     _set_input(made.b, "other input\n")
     _repro(made.b, made, bucket.remote)
     ran_before = _ran(made.log)
@@ -932,7 +920,8 @@ def test_a_flagged_run_deletes_a_remote_row_at_its_key(
     outside the project exists. Clone A runs it without the flag and pushes; clone B restores it
     from the remote, filed as ``__remote__``; then, with the flag, a forced run at the same key
     imports the module, so its result is not reusable, and it deletes the row at its key, the
-    ``__remote__`` row too, as it deletes any row there (``worker.py:3100-3104``)."""
+    ``__remote__`` row too, as it deletes any row there (``worker._build_deferred_writes``'s
+    ``run_cache_delete_input_hashes``)."""
     flag = tmp_path / "import-the-helper"
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(
@@ -1135,7 +1124,7 @@ def test_repro_push_pushes_each_stage_as_it_finishes(
 def test_repro_push_keeps_each_finished_stage_when_the_run_is_killed(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
-    """B15 (CI only: it stops a process): `pivot repro --push` on the chain, p/third held at a
+    """B15 (it stops a process it started): `pivot repro --push` on the chain, p/third held at a
     gate. While p/third runs, the rows of p/first and p/second reach the remote; the run is
     then stopped with SIGTERM, and those two rows stay, the only rows there."""
     bucket = _s3_bucket(moto_services["s3"])
@@ -1155,6 +1144,10 @@ def test_repro_push_keeps_each_finished_stage_when_the_run_is_killed(
             _ran(made.log) != list(_CHAIN) or len(_bucket_keys(bucket, f"{_PREFIX}ac/")) < 2
         ):
             time.sleep(0.1)
+        assert _ran(made.log) == list(_CHAIN), "p/third started before the deadline"
+        assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, _CHAIN[:2]), (
+            "the rows of p/first and p/second reached the remote while p/third runs"
+        )
         assert run.poll() is None, "p/third still runs"
         run.send_signal(signal.SIGTERM)
         run.communicate(timeout=120)
@@ -1320,13 +1313,15 @@ def test_push_dry_run_names_the_rows_it_would_push(
     (made.a / "notes.txt").write_text("notes\n")
     helpers.ok(helpers.run_pivot(made.a, made.home, "track", "notes.txt"))
     rows_before = _rows(made.a)
+    # Neither the stages' alphabetical order nor the order they run in
+    targets = ("p/third", "p/first", "p/second")
 
-    named = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "--dry-run", *_CHAIN)
+    named = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "--dry-run", *targets)
     tracked = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "--dry-run", "notes.txt")
 
     assert named == [
         f"Would push {len(cached)} file(s) to 'origin'",
-        "Would push run-cache rows to 'origin': p/first, p/second, p/third",
+        "Would push run-cache rows to 'origin': p/third, p/first, p/second",
     ]
     assert tracked == [
         "Would push 1 file(s) to 'origin'",
@@ -1676,26 +1671,29 @@ def test_two_pushes_of_one_key_at_once_keep_one_row(
     --remote-run-cache`, started together, push their rows at once. Both exit 0; for each stage
     one creates the row and the other finds it there; the remote holds one row per stage,
     with one clone's bytes."""
-    remote = _Remote(
-        f"gs://{gcs_bucket}/cache",
-        {"STORAGE_EMULATOR_HOST": fake_gcs_server},
-        "STORAGE_EMULATOR_HOST",
-    )
+    remote = _Remote(f"gs://{gcs_bucket}/cache", {"STORAGE_EMULATOR_HOST": fake_gcs_server})
     made = _clones(tmp_path, remote)
     for clone in (made.a, made.b):
         helpers.ok(helpers.run_pivot(clone, made.home, "repro", extra_env=remote.env))
-    pushes = [
-        subprocess.Popen(
-            [helpers.PIVOT, "push", "--remote-run-cache"],
-            cwd=clone,
-            env=helpers.cli_env(made.home, **remote.env),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for clone in (made.a, made.b)
-    ]
-    outputs = [push.communicate(timeout=300) for push in pushes]
+    pushes = list[subprocess.Popen[str]]()
+    try:
+        for clone in (made.a, made.b):
+            pushes.append(
+                subprocess.Popen(
+                    [helpers.PIVOT, "push", "--remote-run-cache"],
+                    cwd=clone,
+                    env=helpers.cli_env(made.home, **remote.env),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        outputs = [push.communicate(timeout=300) for push in pushes]
+    finally:
+        for push in pushes:
+            if push.poll() is None:
+                push.kill()
+                push.communicate()
 
     assert [push.returncode for push in pushes] == [0, 0], outputs
     counts = list[tuple[int, ...]]()
@@ -1975,7 +1973,7 @@ def test_reporting_predicts_a_remote_hit_for_corrupt_file_bytes_then_repro_names
         "p/third": _REMOTE_ROW,
     }
     (warning,) = _lines_starting(restored.stderr, "Stage 'p/first': remote run cache miss at ")
-    assert _row_on_remote(bucket, made, "p/first") in warning
+    assert _row_on_remote(made, "p/first") in warning
     assert f"Hash mismatch: expected {corrupt}" in warning
     assert warning.endswith(". The stage runs.")
     assert _ran(made.log) == [*_CHAIN, "p/first"]
@@ -2046,21 +2044,23 @@ def _filed_rows(clone: pathlib.Path) -> dict[str, dict[str, object]]:
     return _rows(clone) if (clone / ".pivot" / "state.lmdb").exists() else {}
 
 
-def _row_on_remote(bucket: _Bucket, made: _Clones, stage: str) -> str:
+def _row_on_remote(made: _Clones, stage: str) -> str:
     """The bucket key of the row of ``stage`` at the run key of clone A's lock."""
     return keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
 
 
-def _filed_as_remote(bucket: _Bucket, made: _Clones, stages: Iterable[str]) -> dict[str, object]:
-    """Each of ``stages`` as a pull files its row: the bytes clone A pushed, at the 16-hex key,
+def _filed_as_remote(
+    bucket: _Bucket, made: _Clones, stages: Iterable[str]
+) -> dict[str, dict[str, object]]:
+    """Each of ``stages`` as a clone files its row from the remote, by a restore or a pull: the
+    bytes clone A pushed at the 64-hex key, at that key's first 16 characters, the local key,
     with the run id ``__remote__``."""
-    return {
-        f"{stage}:{_run_key(made.a, stage)[:16]}": {
-            **json.loads(_bucket_read(bucket, _row_on_remote(bucket, made, stage))),
-            "run_id": "__remote__",
-        }
-        for stage in stages
-    }
+    filed = dict[str, dict[str, object]]()
+    for stage in stages:
+        run_key = _run_key(made.a, stage)
+        pushed = json.loads(_bucket_read(bucket, keys.run_cache_key(_PREFIX, stage, run_key)))
+        filed[f"{stage}:{run_key[:16]}"] = {**pushed, "run_id": "__remote__"}
+    return filed
 
 
 def test_pull_of_a_stage_with_a_lock_is_as_today(
@@ -2073,7 +2073,7 @@ def test_pull_of_a_stage_with_a_lock_is_as_today(
     made = _clones(tmp_path, bucket.remote)
     _pushed(made, bucket)
     for stage in _CHAIN:
-        row = _row_on_remote(bucket, made, stage)
+        row = _row_on_remote(made, stage)
         bucket.client.put_object(Bucket=bucket.name, Key=row, Body=b"not json")
     third = _another_clone(made, "c")
     for clone in (made.b, third):
@@ -2164,7 +2164,7 @@ def test_pull_with_no_row_names_the_stage_and_fetches_nothing(
     made = _clones(tmp_path, bucket.remote)
     if push:
         _pushed(made, bucket)
-        first_row = _row_on_remote(bucket, made, "p/first")
+        first_row = _row_on_remote(made, "p/first")
         bucket.client.delete_object(Bucket=bucket.name, Key=first_row)
     else:
         helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
@@ -2179,7 +2179,7 @@ def test_pull_with_no_row_names_the_stage_and_fetches_nothing(
 
 def _row_not_json(made: _Clones, bucket: _Bucket) -> tuple[str, ...]:
     bucket.client.put_object(
-        Bucket=bucket.name, Key=_row_on_remote(bucket, made, "p/first"), Body=b"not json"
+        Bucket=bucket.name, Key=_row_on_remote(made, "p/first"), Body=b"not json"
     )
     return ("cannot be read", _json_error(b"not json"))
 
@@ -2248,7 +2248,7 @@ def test_pull_dry_run_names_the_row_it_would_fetch(
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     _pushed(made, bucket)
-    bucket.client.delete_object(Bucket=bucket.name, Key=_row_on_remote(bucket, made, "p/third"))
+    bucket.client.delete_object(Bucket=bucket.name, Key=_row_on_remote(made, "p/third"))
 
     dry = _pull(made.b, made, bucket, "--remote-run-cache", "--dry-run", "p/second", "p/third")
 
@@ -2577,6 +2577,140 @@ def test_row_enabled_pull_honors_the_download_jobs_limit(
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, _WIDE_STAGES)
     assert _object_keys(_cache_objects(made.b)) == _bucket_keys(bucket, f"{_PREFIX}files/")
     listings = frozenset(_output_hashes(made.a, "p/trees"))
+    assert _peaks(_sent(log), listings) == peaks
+
+
+# The most requests of each kind the dry run of a pull of the wide project holds in flight at
+# once: its walk reads each row, asks whether its objects exist and reads p/trees's 3 listings,
+# and it downloads no file
+_DRY_ONE_AT_ONCE = {"row": 1, "exists": 1, "listing": 1}
+_DRY_TWO_AT_ONCE = {"row": 1, "exists": 2, "listing": 2}
+_DRY_EACH_BATCH_WHOLE = {"row": 1, "exists": 6, "listing": 3}
+
+
+@pytest.mark.parametrize(
+    ("settings", "options", "peaks"),
+    [
+        pytest.param({}, ("-j", "1"), _DRY_ONE_AT_ONCE, id="explicit-1"),
+        pytest.param({"remote.jobs": "2"}, (), _DRY_TWO_AT_ONCE, id="config-2"),
+        pytest.param(
+            {"remote.jobs": "2"}, ("-j", "1"), _DRY_ONE_AT_ONCE, id="explicit-1-over-config-2"
+        ),
+        pytest.param({}, (), _DRY_EACH_BATCH_WHOLE, id="default"),
+    ],
+)
+def test_row_enabled_pull_dry_run_honors_the_download_jobs_limit(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    settings: dict[str, str],
+    options: tuple[str, ...],
+    peaks: dict[str, int],
+) -> None:
+    """L10, the dry run: as in L10, `pivot pull --remote-run-cache --dry-run` in clone B, with
+    ``options``, holds no more requests of each kind in flight at once than its download limit
+    (--jobs, else `remote.jobs`, else that key's default) while its walk asks whether each row's
+    objects exist and reads p/trees's listings. It names the row it would fetch for each stage
+    with the number of objects the clone lacks, and files and caches nothing."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _WIDE_PIPELINE)
+    _pushed(made, bucket)
+    for key, value in settings.items():
+        helpers.ok(helpers.run_pivot(made.b, made.home, "config", "set", key, value))
+    log = tmp_path / "requests.jsonl"
+
+    dry = helpers.run_cli(
+        made.b,
+        made.home,
+        sys.executable,
+        "-c",
+        _REQUEST_LOG_PROBE,
+        str(log),
+        "pull",
+        "--remote-run-cache",
+        "--dry-run",
+        *options,
+        extra_env=bucket.remote.env,
+    )
+
+    helpers.ok(dry)
+    lines = dry.stdout.splitlines()
+    assert lines[0] == "Would pull 0 file(s) from 'origin'", dry.stdout
+    assert sorted(lines[1:]) == [
+        "Would fetch the run-cache row of p/flat from 'origin' (3 objects)",
+        "Would fetch the run-cache row of p/trees from 'origin' (9 objects)",
+    ], dry.stdout
+    assert _filed_rows(made.b) == {}
+    assert _cache_objects(made.b) == set()
+    listings = frozenset(_output_hashes(made.a, "p/trees"))
+    assert _peaks(_sent(log), listings) == peaks
+
+
+# The mapped project (``_MAPPED_PIPELINE``) with three entries in p/plan's directory, and the
+# instances of p/cut, one per entry
+_THREE_MAPPED_FILES = {"data/raw/plan.yaml": "a: 1\nb: 2\nc: 3\n"}
+_THREE_CUTS = ("p/cut@a", "p/cut@b", "p/cut@c")
+
+# The most requests of each kind a pull of p/cut in the three-entry mapped project holds in flight
+# at once. Its largest batch is its expansion's check that p/plan's three files exist; it reads
+# p/plan's one listing, and each instance's row names one object.
+_MAPPED_ONE_AT_ONCE = {"row": 1, "exists": 1, "listing": 1, "file": 1}
+_MAPPED_TWO_AT_ONCE = {"row": 1, "exists": 2, "listing": 1, "file": 1}
+_MAPPED_EACH_BATCH_WHOLE = {"row": 1, "exists": 3, "listing": 1, "file": 1}
+
+
+@pytest.mark.parametrize(
+    ("settings", "options", "peaks"),
+    [
+        pytest.param({}, ("-j", "1"), _MAPPED_ONE_AT_ONCE, id="explicit-1"),
+        pytest.param({"remote.jobs": "2"}, (), _MAPPED_TWO_AT_ONCE, id="config-2"),
+        pytest.param({}, (), _MAPPED_EACH_BATCH_WHOLE, id="default"),
+    ],
+)
+def test_row_enabled_pull_of_a_mapped_stage_honors_the_download_jobs_limit_in_its_expansion(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    settings: dict[str, str],
+    options: tuple[str, ...],
+    peaks: dict[str, int],
+) -> None:
+    """L10, the expansion: clone A ran the mapped project, p/plan writing three files, with
+    `pivot repro --push`; clone B, with ``settings`` in its config, has no lock. `pivot pull
+    --remote-run-cache p/cut`, with ``options``, expands p/cut from p/plan's row, which its
+    expansion's walk reads: it asks whether p/plan's listing and its three files exist, the
+    largest batch of the pull, and reads the listing. That walk holds no more requests of each
+    kind in flight at once than the download limit (--jobs, else `remote.jobs`, else that key's
+    default), as the pull's own walk and downloads of each instance's row and object do. The
+    pull files the row of each instance and caches its object, and nothing of p/plan's."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _MAPPED_PIPELINE, _THREE_MAPPED_FILES)
+    _pushed(made, bucket)
+    for key, value in settings.items():
+        helpers.ok(helpers.run_pivot(made.b, made.home, "config", "set", key, value))
+    log = tmp_path / "requests.jsonl"
+
+    pulled = helpers.run_cli(
+        made.b,
+        made.home,
+        sys.executable,
+        "-c",
+        _REQUEST_LOG_PROBE,
+        str(log),
+        "pull",
+        "--remote-run-cache",
+        *options,
+        "p/cut",
+        extra_env=bucket.remote.env,
+    )
+
+    helpers.ok(pulled)
+    lines = pulled.stdout.splitlines()
+    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(3, 0)], pulled.stdout
+    assert sorted(lines[2:]) == [_fetched_note(stage) for stage in _THREE_CUTS], pulled.stdout
+    assert _filed_rows(made.b) == _filed_as_remote(bucket, made, _THREE_CUTS)
+    assert _cache_objects(made.b) == set[str]().union(
+        *(_output_hashes(made.a, stage) for stage in _THREE_CUTS)
+    )
+    listings = frozenset(_output_hashes(made.a, "p/plan"))
     assert _peaks(_sent(log), listings) == peaks
 
 

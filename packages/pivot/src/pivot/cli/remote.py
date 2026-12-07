@@ -140,6 +140,7 @@ def _expand_mapped_targets(
     *,
     fetch_listings: _ListingFetch | None = None,
     remote: run_cache.RemoteRef | None = None,
+    jobs: int | None = None,
 ) -> tuple[tuple[str, ...], frozenset[str], WalkResult | None]:
     """``targets`` with each mapped stage (``Pipeline.map``) named in them replaced by its
     instances, its producer current (``cli_helpers.expand_mapped_stages``). Without targets
@@ -154,8 +155,9 @@ def _expand_mapped_targets(
     transfer that follows counts (``transfer.pull``'s ``prefetched``).
 
     With ``remote`` (`pivot pull --remote-run-cache`), the run-cache walk on it decides whether
-    each producer is current (``cli_helpers.expand_mapped_stages_walked``), also with no
-    targets, so every instance is walked; the walk is returned third (None without ``remote``).
+    each producer is current (``cli_helpers.expand_mapped_stages_walked``, ``jobs`` requests at
+    once, the pull's limit), also with no targets, so every instance is walked; the walk is
+    returned third (None without ``remote``).
 
     Raises:
         click.ClickException: A target names a mapped stage that is not expanded, saying why;
@@ -168,7 +170,7 @@ def _expand_mapped_targets(
     if remote is None:
         result, _ = cli_helpers.expand_mapped_stages()
     else:
-        result, walked = cli_helpers.expand_mapped_stages_walked(remote)
+        result, walked = cli_helpers.expand_mapped_stages_walked(remote, jobs=jobs)
     if not targets:
         return targets, frozenset(), walked
     mapped = _mapped_targets(targets, pipeline)
@@ -186,7 +188,9 @@ def _expand_mapped_targets(
         if remote is None:
             result, _ = cli_helpers.expand_mapped_stages(fetched=fetched)
         else:
-            result, walked = cli_helpers.expand_mapped_stages_walked(remote, fetched=fetched)
+            result, walked = cli_helpers.expand_mapped_stages_walked(
+                remote, fetched=fetched, jobs=jobs
+            )
         unfetched = sorted(name for name in needed if name in result["listings"])
         if unfetched:
             cli_helpers.print_transfer_errors(errors)
@@ -260,16 +264,18 @@ class _Unlocked(NamedTuple):
     explained: dict[str, StageExplanation]  # each one's explanation, its upstream counted
 
 
-def _walk_unlocked(
+def _walk_unlocked(  # noqa: PLR0913 - the targets, the remote, the walk so far, the stores, jobs
     targets: list[str] | None,
     remote: run_cache.RemoteRef,
     walked: WalkResult | None,
     state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    jobs: int,
 ) -> _Unlocked:
     """The stages of ``targets`` (every stage with none; ``transfer.row_stages``) that have no
     lock, each decided with the stages above it by the run-cache walk on ``remote``
-    (``status.walk_run_cache``), from what the expansion's walk (``walked``) decided.
+    (``status.walk_run_cache``, ``jobs`` requests at once), from what the expansion's walk
+    (``walked``) decided.
 
     Raises:
         click.ClickException: The walk could not reach the remote, with the cause (the walk
@@ -298,6 +304,7 @@ def _walk_unlocked(
         force=False,
         allow_missing=False,
         known=walked,
+        jobs=jobs,
     )
     for miss in result.misses.values():
         if miss.kind == "unreachable":
@@ -310,7 +317,8 @@ def _walk_unlocked(
 
 def _not_fetched(stage: str, explanation: StageExplanation) -> str:
     """The line that says why a pull fetches no row for ``stage``: the stage above it that runs
-    first, so its key is not known yet, or its own reason."""
+    first, so its key is not known yet, or its own reason, its URLs' credentials hidden
+    (``display.safe_message``)."""
     from pivot import status as status_mod
 
     upstream = explanation["upstream_stale"]
@@ -319,7 +327,7 @@ def _not_fetched(stage: str, explanation: StageExplanation) -> str:
         if upstream
         else explanation["reason"]
     )
-    return f"  {stage}: {display.escape_control(reason, keep_newlines=True)}"
+    return f"  {stage}: {display.safe_message(reason)}"
 
 
 def _each_row(unlocked: _Unlocked, take: Callable[[str, run_cache.RowHit], str]) -> list[str]:
@@ -344,22 +352,24 @@ class _RowsPulled(NamedTuple):
     failed: bool  # a row or an object it named could not be fetched
 
 
-def _pull_rows(  # noqa: PLR0913 - the targets, the remote as both sides name it, and the stores
+def _pull_rows(  # noqa: PLR0913 - the targets, the remote as both sides name it, the stores, jobs
     targets: list[str] | None,
     remote: run_cache.RemoteRef,
     remote_storage: protocol.RemoteStorage,
     walked: WalkResult | None,
     state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    jobs: int,
 ) -> _RowsPulled:
     """Fetch the run-cache row of each target stage with no lock that the walk resolves from the
     remote (``_walk_unlocked``): each object the row names that the cache lacks, checked against
     its hash (``run_cache.fetch_hit``: the walk read the row and asked the remote for those
     objects), then the row as the walk read it, filed locally with the run id
     ``run_history.REMOTE_RUN_ID`` (``StateDB.apply_deferred_writes``), so `pivot repro` restores
-    the stage with no run and no network. No lock is written. No line when no target stage
+    the stage with no run and no network. The walk and each download send ``jobs`` requests at
+    once, the limit of the pull's own transfer. No lock is written. No line when no target stage
     lacks a lock."""
-    unlocked = _walk_unlocked(targets, remote, walked, state_dir, cache_dir)
+    unlocked = _walk_unlocked(targets, remote, walked, state_dir, cache_dir, jobs)
     if not unlocked.stages:
         return _RowsPulled([], [], False)
     files_dir = cache_dir / "files"
@@ -370,7 +380,9 @@ def _pull_rows(  # noqa: PLR0913 - the targets, the remote as both sides name it
     with state.StateDB(state_dir) as project_db:
 
         def take(stage: str, hit: run_cache.RowHit) -> str:
-            miss, downloaded = asyncio.run(run_cache.fetch_hit(remote_storage, hit, files_dir))
+            miss, downloaded = asyncio.run(
+                run_cache.fetch_hit(remote_storage, hit, files_dir, jobs=jobs)
+            )
             project_db.remote_hashes_add(remote.name, downloaded)
             if miss is not None:
                 failed.append(stage)
@@ -394,18 +406,19 @@ def _pull_rows(  # noqa: PLR0913 - the targets, the remote as both sides name it
     return _RowsPulled([head, *lines], unlocked.stages, bool(failed))
 
 
-def _pull_rows_dry_run(
+def _pull_rows_dry_run(  # noqa: PLR0913 - the targets, the remote, the walk, the stores, jobs
     targets: list[str] | None,
     remote: run_cache.RemoteRef,
     walked: WalkResult | None,
     state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    jobs: int,
 ) -> list[str]:
     """What ``_pull_rows`` would fetch, fetching, filing and reading again nothing: for each
     target stage with no lock, the row it would fetch and how many objects that row names that
     the cache lacks (``run_cache.uncached`` of the row the walk read), or why it would fetch
-    none."""
-    unlocked = _walk_unlocked(targets, remote, walked, state_dir, cache_dir)
+    none. The walk sends ``jobs`` requests at once, as ``_pull_rows``'s does."""
+    unlocked = _walk_unlocked(targets, remote, walked, state_dir, cache_dir, jobs)
     files_dir = cache_dir / "files"
     shown = display.escape_control(remote.name)
 
@@ -840,6 +853,7 @@ def pull(  # noqa: PLR0913 - one value per option
             dry_run, cache_dir, state_dir, remote_storage, resolved_name, jobs
         ),
         remote=rows_from,
+        jobs=jobs,
     )
     all_stages = cli_helpers.get_all_stages() if pipeline is not None else None
     templates = _templates(pipeline)
@@ -874,7 +888,9 @@ def pull(  # noqa: PLR0913 - one value per option
             shown = display.escape_control(resolved_name)
             click.echo(f"Would pull {result['transferred']} file(s) from '{shown}'")
         if rows_from is not None:
-            row_lines = _pull_rows_dry_run(targets_list, rows_from, walked, state_dir, cache_dir)
+            row_lines = _pull_rows_dry_run(
+                targets_list, rows_from, walked, state_dir, cache_dir, jobs
+            )
             if not quiet:
                 for line in row_lines:
                     click.echo(line)
@@ -917,7 +933,7 @@ def pull(  # noqa: PLR0913 - one value per option
     rows = (
         _RowsPulled([], [], False)
         if rows_from is None
-        else _pull_rows(targets_list, rows_from, remote_storage, walked, state_dir, cache_dir)
+        else _pull_rows(targets_list, rows_from, remote_storage, walked, state_dir, cache_dir, jobs)
     )
     if not quiet:
         for line in rows.lines:

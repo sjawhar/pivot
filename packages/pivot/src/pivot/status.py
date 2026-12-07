@@ -72,8 +72,8 @@ from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
 from pivot.engine import graph as engine_graph
 from pivot.executor import worker
+from pivot.remote import batch, protocol, run_cache
 from pivot.remote import config as remote_config
-from pivot.remote import protocol, run_cache
 from pivot.remote import sync as transfer
 from pivot.storage import cache, listing, lock, member_skip, track
 from pivot.storage import state as state_mod
@@ -362,8 +362,6 @@ class WalkResult(NamedTuple):
     explanations: dict[str, StageExplanation]
     """Each stage's own explanation, before its upstream is counted; a stage the walk calls
     cached carries ``source``."""
-    outputs: dict[str, dict[ArtifactIdentity, HashInfo]]
-    """Each stage the walk calls cached: its lock's or its row's output hashes."""
     restored_locks: dict[str, LockData]
     """Each stage resolved from a row (local or remote): the lock a restore of it writes
     (``worker.restored_lock_data``)."""
@@ -388,7 +386,7 @@ class WalkResult(NamedTuple):
 
 def no_walk() -> WalkResult:
     """A walk that decided nothing."""
-    return WalkResult({}, {}, {}, {}, {}, {})
+    return WalkResult({}, {}, {}, {}, {})
 
 
 @dataclasses.dataclass(slots=True)
@@ -442,6 +440,8 @@ class _Walk:
     entries: list[tuple[pathlib.Path, list[FileHashEntry]]]
     # Each directory listing the walk read, once (``explain.listed_file_hashes``)
     read_listings: explain.ReadListings
+    # The requests at once of each batch a row check sends (``run_cache.lookup_row``)
+    jobs: int
     storage: protocol.RemoteStorage | None = None
 
     def decide(self, stage_name: str) -> None:
@@ -547,8 +547,6 @@ class _Walk:
             stage_name, info, state_dir, entries, hashed.hashes, unreadable
         )
         if not explanation["will_run"]:
-            assert lock_data is not None, "only a lock makes a stage current on its own"
-            self.result.outputs[stage_name] = lock_data["output_hashes"]
             explanation["source"] = "local"
             return explanation
         if hashed.missing or hashed.unreadable:
@@ -598,7 +596,6 @@ class _Walk:
             missed = explanation.copy()
             missed["reason"] = f"{explanation['reason']}; remote run cache: {taken.detail}"
             return missed
-        self.result.outputs[stage_name] = taken.lock_data["output_hashes"]
         self.result.restored_locks[stage_name] = taken.lock_data
         self.producers.replace(stage_name, taken.lock_data)
         self.result.listings.update(listings)
@@ -667,7 +664,13 @@ class _Walk:
             self.storage = protocol.open_remote(remote.url)
         hit = asyncio.run(
             run_cache.lookup_row(
-                self.storage, stage_name, run_key, outs, cache_dir, listings=listings
+                self.storage,
+                stage_name,
+                run_key,
+                outs,
+                cache_dir,
+                jobs=self.jobs,
+                listings=listings,
             )
         )
         if isinstance(hit, run_cache.RowMiss) and hit.kind != "no_row":
@@ -689,6 +692,7 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
     known: WalkResult | None,
     restorable: Mapping[str, PvtData] | None = None,
     assume_restored: Mapping[str, Collection[ArtifactIdentity]] | None = None,
+    jobs: int | None = None,
 ) -> WalkResult:
     """Decide each stage of ``order`` (an execution order of ``stage_dag``, the stage graph of
     ``all_stages``) as `pivot repro --remote-run-cache` would, one stage at a time, since each
@@ -710,6 +714,10 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
     restores nothing for any cause but there being none keeps the stage's explanation, its
     reason ending ``; remote run cache: <cause>``, and logs the miss; after an unreachable
     remote no later stage reads it, in this walk or a later one that takes it as ``known``.
+
+    Each existence check and listing download of a row check sends ``jobs`` requests at once: a
+    pull's ``--jobs``, else its ``remote.jobs``; None, as the reporting commands give it, is the
+    backends' default (``batch.DEFAULT_CONCURRENCY``).
     """
     _t = metrics.start()
     try:
@@ -726,7 +734,6 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                 if known is None
                 else WalkResult(
                     dict(known.explanations),
-                    dict(known.outputs),
                     dict(known.restored_locks),
                     dict(known.listings),
                     dict(known.misses),
@@ -757,6 +764,7 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                 stale=set[str](),
                 entries=[],
                 read_listings={},
+                jobs=batch.DEFAULT_CONCURRENCY if jobs is None else jobs,
             )
             for stage_name in order:
                 walk.decide(stage_name)
@@ -878,6 +886,7 @@ def expand_current(
         checks=checks,
         no_commit=no_commit,
         not_current=not_current,
+        jobs=None,
     )
     return result, raw
 
@@ -893,12 +902,14 @@ def expand_current_walked(
     checks: expansion.InstanceChecks | None = None,
     no_commit: bool = False,
     not_current: set[str] | None = None,
+    jobs: int | None = None,
 ) -> tuple[expansion.Expansion, WalkResult]:
     """``expand_current`` under ``--remote-run-cache``: the run-cache walk decides the producers
-    and their upstream stages (``walk_run_cache``, on ``remote``), so a producer is current when
-    the walk calls it cached, by its lock or a row; a producer resolved from a row expands from
-    the lock a restore of it writes, with the listings the walk read from the remote beside
-    ``fetched``. Returns the expansion and the walk, for the caller to pass on as ``walked``."""
+    and their upstream stages (``walk_run_cache``, on ``remote``, ``jobs`` requests at once), so
+    a producer is current when the walk calls it cached, by its lock or a row; a producer
+    resolved from a row expands from the lock a restore of it writes, with the listings the walk
+    read from the remote beside ``fetched``. Returns the expansion and the walk, for the caller
+    to pass on as ``walked``."""
     result, _, walked = _expand_current(
         pipeline,
         remote,
@@ -909,6 +920,7 @@ def expand_current_walked(
         checks=checks,
         no_commit=no_commit,
         not_current=not_current,
+        jobs=jobs,
     )
     return result, walked
 
@@ -924,9 +936,11 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
     checks: expansion.InstanceChecks | None,
     no_commit: bool,
     not_current: set[str] | None,
+    jobs: int | None,
 ) -> tuple[expansion.Expansion, dict[str, StageExplanation], WalkResult]:
     """``expand_current``, its producers decided by the run-cache walk on ``remote`` when one is
-    given (``expand_current_walked``); returns the expansion, the explanations and the walk."""
+    given (``expand_current_walked``, ``jobs`` as ``walk_run_cache`` takes it); returns the
+    expansion, the explanations and the walk."""
     pipeline.reset_expansions()
     templates = pipeline.list_templates()
     if not templates:
@@ -964,6 +978,7 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
                     allow_missing=allow_missing,
                     known=None,
                     restorable=restorable,
+                    jobs=jobs,
                 )
                 raw = {name: walked.explanations[name] for name in order}
             enriched = _compute_explanations_with_upstream(

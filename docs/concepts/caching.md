@@ -536,10 +536,10 @@ $ pivot checkout --checkout-mode copy
 
 Shows, for each stage, whether `pivot repro` would run it and why. It compares
 the stage's code, params and input hashes with its lock file (tier 2). It does
-not read generations (tier 1), and without `--remote-run-cache` it does not look
-up the run cache (tier 3), so a stage that `pivot repro` would restore from the
-run cache shows as `WILL RUN`. Here `params.yaml` sets `min_value: 150`, a value
-an earlier run used:
+not read generations (tier 1), and without `--remote-run-cache` (or
+`remote.run_cache: true`) it does not look up the run cache (tier 3), so a stage
+that `pivot repro` would restore from the run cache shows as `WILL RUN`. Here
+`params.yaml` sets `min_value: 150`, a value an earlier run used:
 
 ```
 $ pivot status --explain

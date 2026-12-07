@@ -878,8 +878,9 @@ def _prune_runs(project: _RemoteRowProject, entry: run_history.RunCacheEntry) ->
 
 
 def _engine_run_history(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
-    """A finished run writes its history and prunes it to the retention (`engine.py:3256`),
-    keeping this row; at a retention of 1 the restoring run is dropped too."""
+    """A finished run writes its history and prunes it to the retention
+    (`Engine._write_run_history`), keeping this row; at a retention of 1 the restoring run is
+    dropped too."""
     engine_mod.Engine()._write_run_history(
         run_id=run_history.generate_run_id(),
         results={},
@@ -897,7 +898,7 @@ def _engine_run_history(project: _RemoteRowProject, entry: run_history.RunCacheE
 
 
 def _gc_apply_prune(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
-    """The prune of a confirmed `pivot gc` (`cli/gc.py:47`) keeps this row."""
+    """The prune of a confirmed `pivot gc` (`cli.gc._apply_prune`) keeps this row."""
     assert cli_gc._apply_prune(project.state_dir, 1) == len(_OLDER_RUNS)
     assert _stored_rows(project) == _only_the_remote_row(entry)
 

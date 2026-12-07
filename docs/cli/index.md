@@ -974,7 +974,7 @@ Without targets, a pull fetches what is committed on disk, read without loading 
 | `--force` / `-f` | Overwrite existing workspace files |
 | `--only-missing` | Only restore files that don't exist in workspace (the default without `--force`). A directory is replaced when every changed or extra file is pivot's own earlier output (an extra empty directory holds nothing to lose), and refused (naming the files) when one holds a local change the cache lacks |
 | `--checkout-mode MODE` | `symlink`, `hardlink`, or `copy` |
-| `--remote-run-cache` / `--no-remote-run-cache` | Also fetch the run-cache row of each stage pulled that has no lock and that the remote's rows resolve at its current key (as `pivot status --remote-run-cache` decides it), with each object it names, and file it locally, so that `pivot repro` restores the stage with no run; no lock is written and nothing of such a stage is checked out. With `--remote NAME`, the rows come from that remote. Default: the `remote.run_cache` config key |
+| `--remote-run-cache` / `--no-remote-run-cache` | Also fetch the run-cache row of each stage pulled that has no lock and that the remote's rows resolve at its current key (as `pivot status --remote-run-cache` decides it), with each object it names, and file it locally, so that `pivot repro` restores the stage with no run; no lock is written and nothing of such a stage is checked out. Each stage it fetches no row for is named with why, each URL's credentials shown as `***`. The row step keeps to the `--jobs` limit, else `remote.jobs`: the walk's existence checks and listing reads, a mapped stage's expansion walk and the object downloads, the dry run's walk too. With `--remote NAME`, the rows come from that remote. Default: the `remote.run_cache` config key |
 | `--all` | Load every pipeline in the project: targets may name any of their stages, and the checkout after the fetch restores all of their outputs (needed where no `pipeline.py` is found) |
 
 ---
@@ -1295,7 +1295,7 @@ pivot config unset default_remote
 | `remote.jobs` | Parallel transfer jobs | `20` |
 | `remote.retries` | Transfer retry count | `10` |
 | `remote.connect_timeout` | Connection timeout (seconds) | `30` |
-| `remote.run_cache` | Read run-cache rows from the default remote (`pivot repro`, `status`, `pull`) and send them (`pivot push`) when a command is given neither `--remote-run-cache` nor `--no-remote-run-cache`; does not apply with `--watch`, `--serve` or `--tui`, which say so on stderr | `false` |
+| `remote.run_cache` | Read run-cache rows from the default remote (`pivot repro`, `status`, `pull`) and send them (`pivot push`) when a command is given neither `--remote-run-cache` nor `--no-remote-run-cache`; `pivot push` and `pivot pull` read and send them on the remote `-r NAME` names when given one. Does not apply with `--watch`, `--serve` or `--tui`, which say so on stderr | `false` |
 | `remote.push_on_repro` | `pivot repro` pushes each stage's objects and run-cache row to the default remote as it finishes, when given neither `--push` nor `--no-push`; with `--dry-run` or `--explain` it pushes nothing and says so, and it does not apply with `--watch`, `--serve` or `--tui` | `false` |
 | `watch.debounce` | Watch debounce (milliseconds) | `300` |
 | `display.precision` | Float display precision | `5` |

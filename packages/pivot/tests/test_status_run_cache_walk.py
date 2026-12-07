@@ -75,35 +75,8 @@ with Pipeline("p") as pipeline:
 
 # A project whose p/plan writes a directory output; p/pick reads one file of it, and p/cut is
 # mapped over it (``Pipeline.map``)
-_TREE_PIPELINE = """\
-from typing import Annotated
-
-from pivot import Pipeline, directory, loaders, stage
-
-
-@stage
-def plan(
-    entries: dict[str, int],
-) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
-    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
-
-
-@stage
-def pick(entry: dict[str, int]) -> dict[str, int]:
-    return {"picked": entry["value"]}
-
-
-@stage
-def cut(entry: dict[str, int]) -> dict[str, int]:
-    return {"cut": entry["value"] * 2}
-
-
-with Pipeline("p") as pipeline:
-    planned = plan(pipeline.input("plan.yaml", t=dict[str, int]))
-    pick(planned["a.yaml"])
-    cut(pipeline.map(planned))
-"""
-_TREE_FILES = {"data/raw/plan.yaml": "a: 1\nb: 2\n"}
+_TREE_PIPELINE = shared._MAPPED_PIPELINE
+_TREE_FILES = shared._MAPPED_FILES
 # Other values for each file of p/plan's directory: a run on them leaves every lock below stale
 _OTHER_TREE_FILES = {"data/raw/plan.yaml": "a: 7\nb: 8\n"}
 # Two producers that write identical directories (same directory hash) and two mapped templates
@@ -294,10 +267,16 @@ def _record(mocker: MockerFixture, url: str) -> list[restores._Call]:
     return restores._record(mocker, storage.S3Remote(url))
 
 
-def _cache_objects(root: pathlib.Path) -> set[str]:
-    """Every object the cache of the clone at ``root`` holds; none when it has no cache."""
-    files = root / ".pivot" / "cache" / "files"
-    return shared._cached(root) if files.exists() else set()
+# Each StateDB method that reads local run-cache rows
+_LOCAL_ROW_READS = ("lookup_run_cache", "lookup_run_cache_many", "list_run_cache_rows")
+
+
+def _record_local_rows(mocker: MockerFixture) -> Callable[[], dict[str, int]]:
+    """Count, from now on, the calls of each StateDB method that reads local run-cache rows
+    (``_LOCAL_ROW_READS``), as ``_record`` records the remote's: the counts so far, by method,
+    each time the result is called."""
+    spies = {name: mocker.spy(state.StateDB, name) for name in _LOCAL_ROW_READS}
+    return lambda: {name: spy.call_count for name, spy in spies.items()}
 
 
 def _row_key(stage: str, run_key: str) -> str:
@@ -374,8 +353,7 @@ def _stale_locks(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
 
 
 def _no_locks(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
-    for stage in _CHAIN:
-        lock.StageLock(stage, lock.get_stages_dir(root / ".pivot")).path.unlink()
+    shared._lose_locks(root)
 
 
 @pytest.mark.parametrize(
@@ -391,13 +369,14 @@ def test_walk_a_local_row_is_cached_locally(
 ) -> None:
     """C2: no lock matches (each is stale, or there is none), and the local run cache holds a
     row at each stage's current key whose objects the cache holds: each stage is ``cached`` with
-    ``source: local`` and the reason ``local run cache``; the remote, which holds each row too,
-    receives no call."""
+    ``source: local`` and the reason ``local run cache``, from the local row it reads; the
+    remote, which holds each row too, receives no call."""
     url = bucket.remote.url
     with _clone(runner, tmp_path, url) as root:
         _invoke(runner, "repro", "--push")
         arrange(runner, root)
         calls = _record(mocker, url)
+        local_reads = _record_local_rows(mocker)
         walked = _walk_rows(runner)
 
     assert walked == [
@@ -411,6 +390,7 @@ def test_walk_a_local_row_is_cached_locally(
         for stage in _CHAIN
     ]
     assert calls == []
+    assert local_reads()["lookup_run_cache"] > 0, "the walk reads the local rows"
 
 
 def test_walk_a_local_row_whose_objects_are_gone_is_stale(
@@ -426,9 +406,7 @@ def test_walk_a_local_row_whose_objects_are_gone_is_stale(
     with _clone(runner, tmp_path, url) as root:
         _invoke(runner, "repro", "--push")
         _no_locks(runner, root)
-        for stage in _CHAIN:
-            (root / "data" / f"{stage}.txt").unlink()
-        shutil.rmtree(root / ".pivot" / "cache" / "files")
+        shared._lose_outputs_and_cache(root)
         calls = _record(mocker, url)
         walked = _walk_rows(runner)
 
@@ -448,9 +426,7 @@ def test_walk_a_matching_lock_whose_outputs_are_gone_reads_no_remote_row(
     url = bucket.remote.url
     with _clone(runner, tmp_path, url) as root:
         _invoke(runner, "repro", "--push")
-        for stage in _CHAIN:
-            (root / "data" / f"{stage}.txt").unlink()
-        shutil.rmtree(root / ".pivot" / "cache" / "files")
+        shared._lose_outputs_and_cache(root)
         plain = _status_rows(runner)
         calls = _record(mocker, url)
         walked = _walk_rows(runner)
@@ -479,9 +455,7 @@ def test_walk_a_matching_lock_with_no_local_row_whose_outputs_are_gone_reads_no_
     url = bucket.remote.url
     with _clone(runner, tmp_path, url) as root:
         _invoke(runner, "repro", "--push")
-        for stage in _CHAIN:
-            (root / "data" / f"{stage}.txt").unlink()
-        shutil.rmtree(root / ".pivot" / "cache" / "files")
+        shared._lose_outputs_and_cache(root)
         shutil.rmtree(root / ".pivot" / "state.lmdb")
         plain = _status_rows(runner)
         calls = _record(mocker, url)
@@ -510,8 +484,8 @@ def test_walk_a_remote_row_is_a_remote_hit(
     bucket: shared._Bucket,
 ) -> None:
     """C4: clone B has no lock, local row or cache, and the remote holds each stage's row and
-    objects. The walk calls each stage ``cached`` from the remote, with clone A's output hashes,
-    and the lock a restore would write: clone A's; it reads each row at clone A's key, asks the
+    objects. The walk calls each stage ``cached`` from the remote, with the lock a restore would
+    write: clone A's, its output hashes among it; it reads each row at clone A's key, asks the
     remote whether each object is there, and downloads nothing into the cache."""
     url = bucket.remote.url
     clone_a = _pushed_clone(runner, tmp_path, url)
@@ -543,16 +517,13 @@ def test_walk_a_remote_row_is_a_remote_hit(
         )
         for stage in _CHAIN
     }
-    assert walked.outputs == {
-        stage: shared._lock_data(clone_a, stage)["output_hashes"] for stage in _CHAIN
-    }
     assert walked.restored_locks == {stage: shared._lock_data(clone_a, stage) for stage in _CHAIN}
     assert walked.listings == {}
     assert restores._rows_read(calls) == [
         (stage, shared._run_key(clone_a, stage)) for stage in _CHAIN
     ]
     assert restores._downloaded(calls) == []
-    assert _cache_objects(root) == set()
+    assert shared._cache_objects(root) == set()
 
 
 def test_walk_no_row_is_stale(
@@ -924,7 +895,7 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
         (stage, shared._run_key(clone_a, stage)) for stage in read_stages
     ]
     assert restores._downloaded(calls) == [record["hash"]]
-    assert _cache_objects(root) == set()
+    assert shared._cache_objects(root) == set()
     ((downloaded_hash, temporary),) = [
         item
         for call in calls
@@ -981,9 +952,9 @@ def test_walk_a_remote_row_with_an_inline_directory_writes_no_cache_file(
         Bucket=bucket.name, Key=keys.hash_to_key(shared._PREFIX, record["hash"])
     )
     with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
-        before = _cache_objects(root)
+        before = shared._cache_objects(root)
         walked = _walk_rows(runner)
-        after = _cache_objects(root)
+        after = shared._cache_objects(root)
 
     assert before == set()
     assert after == set(), f"walk wrote into the cache: {after}"
@@ -1020,10 +991,10 @@ def test_walk_a_local_row_with_an_inline_directory_writes_no_cache_file(
                     run_cache_entry=inline,  # pyright: ignore[reportArgumentType] - older pivot's inline directory row
                 ),
             )
-        before = _cache_objects(root)
+        before = shared._cache_objects(root)
         assert record["hash"] not in before
         walked = _walk_rows(runner)
-        after = _cache_objects(root)
+        after = shared._cache_objects(root)
 
     assert after == before, f"walk wrote into the cache: {after - before}"
     assert walked == [
@@ -1152,6 +1123,7 @@ def test_walk_a_stage_the_run_cache_never_restores_is_decided_as_today(
             _marked(root, all_stages)
         plain = status.get_pipeline_explanations(None, False, all_stages, pipeline)
         calls = _record(mocker, url)
+        local_reads = _record_local_rows(mocker)
         walked = status.get_pipeline_explanations(
             None, False, all_stages, pipeline, remote=_ref(url)
         )
@@ -1159,6 +1131,7 @@ def test_walk_a_stage_the_run_cache_never_restores_is_decided_as_today(
     assert walked == plain
     assert plain[0]["will_run"] is True
     assert calls == []
+    assert local_reads() == dict.fromkeys(_LOCAL_ROW_READS, 0), "the walk reads no local row"
 
 
 def test_walk_forced_reads_no_row(
@@ -1217,7 +1190,7 @@ def test_walk_expands_a_template_whose_producer_is_a_remote_hit(
     assert walked == [_hit(name) for name in names]
     assert sorted(restores._rows_read(calls)) == sorted(pushed.items())
     assert restores._downloaded(calls) == [record["hash"]]
-    assert _cache_objects(root) == set()
+    assert shared._cache_objects(root) == set()
 
 
 def test_walk_takes_the_remote_listing_over_an_older_committed_one(
@@ -1304,7 +1277,7 @@ def test_walk_does_not_use_another_producers_listing_for_the_same_hash(
         assert (root / "data" / "p" / "plan_b" / "a.yaml").is_file()
         plain = {row["name"]: row for row in _status_rows(runner)}
         walked = {row["name"]: row for row in _walk_rows(runner)}
-        assert record_b["hash"] not in _cache_objects(root)
+        assert record_b["hash"] not in shared._cache_objects(root)
 
     assert walked["p/plan_a"] == _hit("p/plan_a")
     assert walked["p/plan_b"]["status"] == "cached"
@@ -1526,7 +1499,7 @@ def _explain_text(result: click.testing.Result) -> None:
         assert _block(lines, stage) == [
             f"  Status: SKIP ({_REMOTE_REASON})",
             f"  Reason: {_REMOTE_REASON}",
-        ], result.stdout
+        ], result.stderr
 
 
 def _dry_run_text(result: click.testing.Result) -> None:

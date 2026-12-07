@@ -4,8 +4,10 @@ One resolver holds each decision: ``cli_helpers.remote_run_cache_ref(flag)`` for
 ``--remote-run-cache/--no-remote-run-cache`` (`pivot repro`, `status`, `push` and `pull`), and
 ``cli_helpers.push_ref(flag)`` for ``--push/--no-push`` (`pivot repro`). Each takes the flag (None
 when the command was given neither form), else its config key (``remote.run_cache``,
-``remote.push_on_repro``), and opens the default remote (``sync.create_remote_from_name(None)``)
-once. A remote it cannot open is refused, exit 1, naming what asked for it and the setting to fix.
+``remote.push_on_repro``), and opens the remote (``sync.create_remote_from_name``) once: the
+default remote, or for `pivot push` and `pivot pull` the one `-r NAME` names, whether the flag or
+the key turned rows on. A remote it cannot open is refused, exit 1, naming what asked for it and
+the setting to fix.
 
 A command's row runs the command in this process (``CliRunner``) on the chain project of
 ``test_shared_run_cache`` and checks what it did with the remote's run-cache rows: each stage
@@ -516,8 +518,8 @@ def test_new_remote_keys_are_known(runner: click.testing.CliRunner, tmp_path: pa
         (
             "plain",
             "remote.run_cache",
-            "Read run-cache rows from the default remote (pivot repro, status, pull) and send "
-            + "them (pivot push)",
+            "Read run-cache rows (pivot repro, status, pull) and send them (pivot push) through "
+            + "the command's remote: the -r remote of push and pull, else the default remote.",
         ),
         (
             "plain",

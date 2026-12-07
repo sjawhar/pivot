@@ -21,7 +21,9 @@ if TYPE_CHECKING:
 _ORIGIN_CONFIG = "remotes:\n  origin: s3://good/x\n"
 _PASSWORD_SPACE = "s3://u:SEC RET@bucket/x"
 _PASSWORD_SLASH = "s3://AKID:wJalr/K7MDENG@bucket/x"
-_NOT_FOUND = "Error: Remote '***' not found"
+# Why a remote whose name could hold a password is refused, the name shown as ***
+_MASKED_NOT_FOUND = "Remote '***' not found"
+_NOT_FOUND = f"Error: {_MASKED_NOT_FOUND}"
 
 _UNKNOWN_REMOTE_PATHS = [
     pytest.param(("push", "--dry-run", "--remote"), id="push"),
@@ -142,7 +144,8 @@ def test_push_refuses_an_unsafe_remote_name_as_masked(
     options: tuple[str, ...],
 ) -> None:
     """A name holding `:`, `@`, `/` or a control character shows as ***, neither as written nor
-    escaped."""
+    escaped: `pivot push`, and `pivot push --remote-run-cache` through the remote it resolves
+    for its rows, refuse it as a remote not found, before any request."""
     client = mocker.patch("aioboto3.Session.client", autospec=True)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         (root / ".pivot" / "config.yaml").write_text(_ORIGIN_CONFIG)
@@ -150,7 +153,7 @@ def test_push_refuses_an_unsafe_remote_name_as_masked(
         result = runner.invoke(cli.cli, ["push", "--dry-run", *options, "--remote", name])
 
     assert result.exit_code == 1, result.output
-    assert "***" in result.stderr, result.stderr
+    assert _MASKED_NOT_FOUND in result.stderr, result.stderr
     assert [part for part in hidden if part in result.output] == [], result.output
     client.assert_not_called()
 
