@@ -718,12 +718,12 @@ async def test_watch_tui_shows_a_pipeline_error_with_its_control_characters_as_t
         ]
 
     assert not any("\x1b" in line or "\t" in line for line in drawn), drawn
-    assert drawn[:3] == [
+    assert drawn[:4] == [
         "Pipeline invalid - waiting for fix",
         "Failed to load pipeline.py: bad \\x1b[31mred",
         "second\\x09line",
-    ]
-    assert drawn[3] == "see https://***@host/x", drawn
+        "see https://***@host/x",
+    ], drawn
 
 
 # =============================================================================
