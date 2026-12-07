@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import anyio
 import pytest
 import textual.binding
+import textual.geometry
 import textual.widgets
 
 import pivot_tui.rpc_client_impl
@@ -680,6 +681,44 @@ async def test_watch_tui_shows_invalid_pipeline_until_next_good_reload() -> None
         await pilot.pause()
         assert not banner.display, "the next good reload clears the error"
         assert "Pipeline invalid" not in app.title
+
+
+@pytest.mark.asyncio
+async def test_watch_tui_shows_a_pipeline_error_with_its_control_characters_as_text() -> None:
+    """The invalid pipeline's error line shows each control character of the error as ``\\xNN``
+    text and keeps the error's line breaks, as the notification of the same error does, so no
+    ESC of a pipeline module's or ``params.yaml``'s text reaches the terminal."""
+    app = run_tui.PivotApp(stage_names=["demo/a"], watch_mode=True)
+    error = "Failed to load pipeline.py: bad \x1b[31mred\nsecond\tline"
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.post_message(
+            run_tui.TuiUpdate(
+                TuiReloadMessage(
+                    type=TuiMessageType.RELOAD,
+                    stages=["demo/a"],
+                    stages_added=[],
+                    stages_removed=[],
+                    stages_modified=[],
+                    error=error,
+                )
+            )
+        )
+        await pilot.pause()
+        banner = app.query_one("#pipeline-error", textual.widgets.Static)
+        width, height = banner.size
+        drawn = [
+            "".join(segment.text for segment in strip).strip()
+            for strip in banner.render_lines(textual.geometry.Region(0, 0, width, height))
+        ]
+
+    assert not any("\x1b" in line or "\t" in line for line in drawn), drawn
+    assert drawn[:3] == [
+        "Pipeline invalid - waiting for fix",
+        "Failed to load pipeline.py: bad \\x1b[31mred",
+        "second\\x09line",
+    ]
 
 
 # =============================================================================
