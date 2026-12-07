@@ -687,9 +687,13 @@ async def test_watch_tui_shows_invalid_pipeline_until_next_good_reload() -> None
 async def test_watch_tui_shows_a_pipeline_error_with_its_control_characters_as_text() -> None:
     """The invalid pipeline's error line shows each control character of the error as ``\\xNN``
     text and keeps the error's line breaks, as the notification of the same error does, so no
-    ESC of a pipeline module's or ``params.yaml``'s text reaches the terminal."""
+    ESC of a pipeline module's or ``params.yaml``'s text reaches the terminal. A URL's user-info in
+    the error shows as ``***``, as the console's log line of the same error shows it."""
     app = run_tui.PivotApp(stage_names=["demo/a"], watch_mode=True)
-    error = "Failed to load pipeline.py: bad \x1b[31mred\nsecond\tline"
+    secret = "tok"
+    error = (
+        f"Failed to load pipeline.py: bad \x1b[31mred\nsecond\tline\nsee https://u:{secret}@host/x"
+    )
 
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
@@ -719,6 +723,7 @@ async def test_watch_tui_shows_a_pipeline_error_with_its_control_characters_as_t
         "Failed to load pipeline.py: bad \\x1b[31mred",
         "second\\x09line",
     ]
+    assert drawn[3] == "see https://***@host/x", drawn
 
 
 # =============================================================================

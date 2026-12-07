@@ -773,7 +773,8 @@ class PivotApp(textual.app.App[None]):
             line.display = False
             self.title = f"{prefix}[●] Watching for changes..."
         else:
-            line.update(f"Pipeline invalid - waiting for fix\n{self._pipeline_error}")
+            error = display.safe_message(self._pipeline_error)
+            line.update(f"Pipeline invalid - waiting for fix\n{error}")
             line.display = True
             self.title = f"{prefix}[!] Pipeline invalid - waiting for fix"
 
