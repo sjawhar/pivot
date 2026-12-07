@@ -154,15 +154,16 @@ async def test_run_while_a_replay_waits_returns_its_id(monkeypatch: pytest.Monke
     async with send, answers:
         async with _helper_queue_engine(monkeypatch) as queue:
             waiting = serve_test_support.waiting_request(queue.eng, ["p/a"])
-            monkeypatch.setattr(queue.eng, "_restart_pending", [engine._WaitingRequest(waiting)])
+            monkeypatch.setattr(queue.eng, "_restart_pending", [waiting])
             queue.release.set()
             await queue.eng._handle_run_requested(_helper_rpc_request(queue.eng, ["p/b"], send))
         received = _helper_answers(answers)
 
-    assert received == [{"run_id": waiting["run_id"], "error": None, "removed_stages": None}], (
+    run_id = waiting.request["run_id"]
+    assert received == [{"run_id": run_id, "error": None, "removed_stages": None}], (
         f"the engine answered {received}, not with the waiting request's id"
     )
-    assert queue.runs == [_StartedRun(waiting["run_id"], ["p/a", "p/b"], types.OnError.FAIL)]
+    assert queue.runs == [_StartedRun(run_id, ["p/a", "p/b"], types.OnError.FAIL)]
 
 
 @pytest.mark.anyio
@@ -255,7 +256,7 @@ async def _helper_path_merge_into_a_waiting_request(
 ) -> None:
     """An idle engine with a request waiting to replay under its id: the request merges into
     it."""
-    waiting = engine._WaitingRequest(serve_test_support.waiting_request(queue.eng, ["p/c"]))
+    waiting = serve_test_support.waiting_request(queue.eng, ["p/c"])
     monkeypatch.setattr(queue.eng, "_restart_pending", [waiting])
     queue.release.set()
     await queue.eng._handle_run_requested(request)
@@ -293,7 +294,7 @@ async def _helper_path_reload_emptied(
 ) -> None:
     """A request waits under its id for a stage a reload removed since: the request's run
     start drops it."""
-    waiting = engine._WaitingRequest(serve_test_support.waiting_request(queue.eng, ["p/gone"]))
+    waiting = serve_test_support.waiting_request(queue.eng, ["p/gone"])
     monkeypatch.setattr(queue.eng, "_restart_pending", [waiting])
     queue.pipeline.stages.remove("p/gone")
     queue.release.set()
@@ -631,7 +632,7 @@ async def test_emptied_request_ends_after_the_run_in_progress(
         await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
         await anyio.wait_all_tasks_blocked()
         emptied = serve_test_support.waiting_request(eng, ["p/gone"])
-        monkeypatch.setattr(eng, "_restart_pending", [engine._WaitingRequest(emptied)])
+        monkeypatch.setattr(eng, "_restart_pending", [emptied])
         queue.pipeline.stages.remove("p/gone")
         # The drop the reload makes once its import ends (`Engine._reload_and_rerun`)
         await eng._drop_removed_stages_from_queue()
@@ -639,7 +640,7 @@ async def test_emptied_request_ends_after_the_run_in_progress(
         await anyio.wait_all_tasks_blocked()
         emitted = _helper_emitted(eng)
 
-    run_a, run_b = queue.runs[0].run_id, emptied["run_id"]
+    run_a, run_b = queue.runs[0].run_id, emptied.request["run_id"]
     assert emitted == [
         ("engine_state_changed", engine_types.EngineState.ACTIVE, run_a),
         ("engine_state_changed", engine_types.EngineState.IDLE, run_a),

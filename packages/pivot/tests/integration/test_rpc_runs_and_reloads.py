@@ -1101,9 +1101,9 @@ async def test_run_start_that_drops_an_emptied_queued_request_ends_its_id(
     ):
         events = _Events(poller)
         stale = serve_test_support.waiting_request(served.eng, ["demo/gone"])
-        stale_id = stale["run_id"]
+        stale_id = stale.request["run_id"]
         assert stale_id is not None, "the waiting request carries no id"
-        monkeypatch.setattr(served.eng, "_restart_pending", [engine._WaitingRequest(stale)])
+        monkeypatch.setattr(served.eng, "_restart_pending", [stale])
         reply = await _helper_call(client, "run", {"stages": ["demo/other"], "return_run_id": True})
         run_id = serve_test_support.named_run(reply)
         run_start = await events.wait_for(

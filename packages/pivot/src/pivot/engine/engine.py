@@ -966,7 +966,7 @@ class Engine:
         """A request to run ``stages`` (None: all) with the session's run options, as RPC runs
         and the runs the engine starts itself are made. It leaves its error mode to the session
         (None): the engine gives it the session's mode when it takes the request
-        (``_handle_run_requested``), so a ``set_on_error`` accepted before then reaches it."""
+        (``_handle_waiting_request``), so a ``set_on_error`` accepted before then reaches it."""
         return RunRequested(
             type="run_requested",
             stages=stages,
@@ -1531,7 +1531,14 @@ class Engine:
     async def _handle_run_requested(
         self, event: RunRequested, *, recover_missing: bool = False
     ) -> None:
-        """Handle a RunRequested event: start, queue or refuse it (``_route_run_request``).
+        """Handle a RunRequested event from the input stream (``_handle_waiting_request``)."""
+        await self._handle_waiting_request(_WaitingRequest(event), recover_missing=recover_missing)
+
+    async def _handle_waiting_request(
+        self, waiting: _WaitingRequest, *, recover_missing: bool = False
+    ) -> None:
+        """Start, queue or refuse ``waiting``'s request (``_route_run_request``): a new request,
+        or a replay of a request the engine held, which keeps where its id came from.
 
         A request that leaves its error mode to the session (``session_request``) takes the
         session's mode here, when the engine takes it, so a ``set_on_error`` accepted while the
@@ -1543,8 +1550,8 @@ class Engine:
         here, once, whichever path it took (``_answer_run_request``): with the id of the run it
         starts, of the queued run it joins or of the waiting request it merges with, with the
         pipeline error when the engine refuses it, or with its stages when a reload removed each
-        of them. The engine keeps each request without its reply stream, so a replay
-        (``_handle_waiting_request``) answers nothing.
+        of them. The engine keeps each request without its reply stream, so a replay answers
+        nothing.
 
         A watched engine, the only one that reloads, first drops the stages the loaded pipeline
         no longer has (``_drop_removed_stages``): a reload can remove a stage after the server
@@ -1558,13 +1565,6 @@ class Engine:
         ``recover_missing`` is only set after a filesystem event was admitted as a
         missing-input recovery.
         """
-        await self._handle_waiting_request(_WaitingRequest(event), recover_missing=recover_missing)
-
-    async def _handle_waiting_request(
-        self, waiting: _WaitingRequest, *, recover_missing: bool = False
-    ) -> None:
-        """``_handle_run_requested`` for ``waiting``, a new request or a replay of a request the
-        engine held, which keeps where its id came from."""
         reply = waiting.request["reply"]
         request = waiting.request.copy()
         request["reply"] = None
@@ -1692,7 +1692,7 @@ class Engine:
         """
         try:
             on_error = event["on_error"]
-            assert on_error is not None, "_handle_run_requested gives each request a mode"
+            assert on_error is not None, "_handle_waiting_request gives each request a mode"
             pipeline_state_dirs = (
                 None if self._pipeline is None else self._pipeline.resolved_state_dirs
             )
@@ -2326,7 +2326,7 @@ class Engine:
         # Get project paths for worker info.
         project_root = project.get_project_root()
         run_id = self._current_run_id or run_history.generate_run_id()
-        self._current_run_id = run_id  # May already be set by _handle_run_requested
+        self._current_run_id = run_id  # May already be set by _route_run_request
 
         # Use the common state creator so a configured directory receives its ignore file.
         state_dir_mod.make_state_dir(default_state_dir)

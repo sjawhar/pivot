@@ -375,7 +375,7 @@ def _helper_process(
 
 
 def _helper_wait_answering(proc: subprocess.Popen[bytes]) -> None:
-    """Wait until the server ``proc`` answers ``status`` on ``_SOCKET``."""
+    """Wait until the server ``proc`` answers ``status`` on ``serve_test_support.SOCKET``."""
     deadline = time.monotonic() + 30
     while proc.poll() is None and time.monotonic() < deadline:
         if serve_test_support.serve_state(serve_test_support.SOCKET) is not None:

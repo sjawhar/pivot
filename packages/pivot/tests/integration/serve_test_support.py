@@ -226,13 +226,13 @@ def logged_errors(caplog: pytest.LogCaptureFixture) -> list[str]:
     ]
 
 
-def waiting_request(eng: engine.Engine, stages: list[str]) -> engine_types.RunRequested:
+def waiting_request(eng: engine.Engine, stages: list[str]) -> engine._WaitingRequest:
     """A request of ``stages`` that waits to replay under an id its reply already named, as the
     engine holds it: with the session's error mode, which it took when the engine took it."""
     request = eng.session_request(stages, force=False, reason="agent")
     request["on_error"] = eng._session_on_error
     request["run_id"] = run_history.generate_run_id()
-    return request
+    return engine._WaitingRequest(request)
 
 
 def named_run(reply: dict[str, object]) -> str:
