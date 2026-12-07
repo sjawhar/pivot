@@ -26,19 +26,58 @@ def _format_value(value: Any) -> str:
     return display.redact_url_credentials(display.escape_control(text))
 
 
-def _redact(value: Any) -> Any:
-    """Redact text for JSON, formatting bytes and tagged scalars as ordinary text output does."""
+def _json_scalar_key(key: object) -> str | None:
+    """A null, boolean, integer or float key as JSON writes it as a key; None for another key."""
+    if key is None or isinstance(key, (int, float)):
+        return display.to_json(key).strip('"')
+    return None
+
+
+def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
+    """Each entry of ``mapping``, in order, as (the key JSON writes, the key, the value).
+
+    A text key is written as it is; a null, boolean, integer or float key as JSON writes it as a
+    key; any other key as the plain form shows it. A key that is not text, whose text a text key
+    of the mapping or a key already written holds, gets ``:<n>``: the smallest ``n`` from 1 that
+    gives a key none of them holds.
+    """
+    taken = {key for key in mapping if isinstance(key, str)}
+    # Per text, the next `n` to try: a key once taken stays taken, so a search resumes there.
+    next_number = dict[str, int]()
+    entries = list[tuple[str, object, Any]]()
+    for key, value in mapping.items():
+        if isinstance(key, str):
+            entries.append((key, key, value))
+            continue
+        base = _json_scalar_key(key)
+        if base is None:
+            base = _format_value(key)
+        shown = base
+        if shown in taken:
+            number = next_number.get(base, 1)
+            while f"{base}:{number}" in taken:
+                number += 1
+            next_number[base] = number + 1
+            shown = f"{base}:{number}"
+        taken.add(shown)
+        entries.append((shown, key, value))
+    return entries
+
+
+def _json_value(value: Any) -> Any:
+    """``value`` for JSON: text with URL credentials hidden; null, booleans, numbers, lists and
+    mappings (keys from ``_json_entries``) as JSON; any other value as the plain form's text."""
     if isinstance(value, str):
         return display.redact_url_credentials(value)
-    if isinstance(value, (bytes, ruamel.yaml.comments.TaggedScalar)):
-        return _format_value(value)
-    if isinstance(value, dict):
-        mapping = cast("dict[Any, Any]", value)
-        return {key: _redact(item) for key, item in mapping.items()}
+    if value is None or isinstance(value, (int, float)):
+        return value
     if isinstance(value, list):
         items = cast("list[Any]", value)
-        return [_redact(item) for item in items]
-    return value
+        return [_json_value(item) for item in items]
+    if isinstance(value, dict):
+        mapping = cast("dict[object, Any]", value)
+        return {shown: _json_value(item) for shown, _, item in _json_entries(mapping)}
+    return _format_value(value)
 
 
 def _redact_remote_value(value: Any) -> Any:
@@ -74,17 +113,16 @@ def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
     so every entry keeps a key of its own.
     """
     if not isinstance(value, dict):
-        return _redact(_redact_remote_value(value))
+        return _json_value(_redact_remote_value(value))
     remotes = cast("dict[object, Any]", value)
     shown = dict[str, Any]()
     for position, (name, url) in enumerate(remotes.items(), start=1):
-        if name is None or isinstance(name, (int, float)):
-            key = display.to_json(name).strip('"')
-        else:
+        key = _json_scalar_key(name)
+        if key is None:
             key = display.redact_remote_name(str(name), position=position if raw_listing else None)
         if key in shown:
             key = display.remote_name_placeholder(position)
-        shown[key] = _redact(_redact_remote_value(url))
+        shown[key] = _json_value(_redact_remote_value(url))
     return shown
 
 
@@ -144,13 +182,15 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         data["cache"]["dir"], _ = config.get_config_value("cache.dir")
 
     if output_json:
+        # The top-level keys are whatever YAML read, as the keys of every nested mapping are.
+        entries = _json_entries(cast("dict[object, Any]", data))
         shown = {
-            key: (
+            written: (
                 _redact_remotes(value, raw_listing=use_global or use_local)
                 if key == "remotes"
-                else _redact(value)
+                else _json_value(value)
             )
-            for key, value in data.items()
+            for written, key, value in entries
         }
         click.echo(display.to_json(shown, indent=2))
         return
@@ -161,10 +201,12 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         click.echo("No configuration set")
         return
 
-    # A scoped listing (`--global`, `--local`) reads one file unvalidated, so it numbers a masked
-    # remote name by its place in that file; the merged listing has passed the model, which
-    # refuses such a name, and marks a value the state directory cannot use.
+    # A scoped listing (`--global`, `--local`) reads one file unvalidated: it labels every row
+    # with that file and numbers a masked remote name by its place there. The merged listing has
+    # passed the model, which refuses such a name; it labels each row with the file in effect for
+    # the row's key path and marks a value the state directory cannot use.
     merged_listing = not (use_global or use_local)
+    scope_source = config.ConfigSource.GLOBAL if use_global else config.ConfigSource.LOCAL
     # Inside a project, every `--global` row that comes from the file's `core.state_dir` entry,
     # whatever that value's type, is ignored: a mapping there flattens to several rows.
     global_state_dir_ignored = (
@@ -181,25 +223,24 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             # name rule applies
             remotes_dict = cast("dict[object, Any]", value)
             for position, (remote_name, remote_url) in enumerate(remotes_dict.items(), start=1):
-                if use_global:
-                    source = config.ConfigSource.GLOBAL
+                if merged_listing:
+                    _, source = config.get_path_value(("remotes", remote_name))
                 else:
-                    _, source = config.get_config_value(f"remotes.{remote_name}")
+                    source = scope_source
                 name = display.redact_remote_name(
                     str(remote_name), position=None if merged_listing else position
                 )
                 shown_value = _format_value(_redact_remote_value(remote_url))
                 click.echo(f"remotes.{name} = {shown_value} ({source})")
         else:
-            if use_global:
-                # Every row comes from the global file, so every label does too.
-                source = config.ConfigSource.GLOBAL
-                if global_state_dir_ignored and path[:2] == _STATE_DIR_PATH:
-                    source = config.ConfigSource.GLOBAL_IGNORED
-            else:
-                configured_value, source = config.get_config_value(key)
+            if merged_listing:
+                configured_value, source = config.get_path_value(path)
                 if source == config.ConfigSource.GLOBAL_IGNORED:
                     value = configured_value
+            else:
+                source = scope_source
+                if global_state_dir_ignored and path[:2] == _STATE_DIR_PATH:
+                    source = config.ConfigSource.GLOBAL_IGNORED
             if key == "remotes":
                 value = _redact_remote_value(value)
             row = f"{display.escape_control(key)} = {_format_value(value)} ({source})"
@@ -263,7 +304,9 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
         value = _redact_remote_value(value)
 
     if output_json:
-        click.echo(display.to_json({"key": key, "value": _redact(value), "source": str(source)}))
+        click.echo(
+            display.to_json({"key": key, "value": _json_value(value), "source": str(source)})
+        )
         return
 
     click.echo(f"{key} = {_format_value(value)} ({source})")

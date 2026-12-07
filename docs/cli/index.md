@@ -1096,6 +1096,10 @@ pivot config list [OPTIONS]
 | `--json` | Output as JSON |
 
 Without `--global` or `--local`, `config list` shows the merged configuration after validation.
+Each row names the file in effect for its key: the project file when it holds the key, else the
+global file, else the default. A remote is looked up by its whole name, never split at a period,
+and a resource by the model's rule for resource names (white space stripped from each end, then
+case-folded), so a project `resources: {GPU: 2}` shows as `resources.gpu = 2 (local)`.
 A local `core.state_dir` that is not a string is a value the config model refuses (below); a
 string `core.state_dir` that is not a path, such as an empty value, is marked with
 `invalid: core.state_dir must be a path`. A config file whose top level is not a mapping (a list
@@ -1131,9 +1135,11 @@ such as `list` or `dag`, still runs, and warns when the project file is the one 
 
 `--local` and `--global` inspect that one file without validating the merged configuration.
 The supported remote forms below remain readable with exit 0 even when the model refuses them.
-For example, `core.state_dir: 5` shows as `core.state_dir = 5 (local)`. Inside a
-project, the text forms label every row of a global `core.state_dir` `(global, ignored)`, whatever
-its type: a mapping shows one row for each nested key. Only the project's own
+`--local` labels every row `(local)`, as `--global` labels every row `(global)`, whatever the
+key: a remote name or another key that holds a period, or a key YAML reads as a number or a date.
+For example, `core.state_dir: 5` shows as `core.state_dir = 5 (local)`. Inside a project, the
+text forms label every row of a global `core.state_dir` `(global, ignored)` instead, whatever its
+type: a mapping shows one row for each nested key. Only the project's own
 `.pivot/config.yaml` sets the state directory. `--json` prints the values as JSON, with no source
 labels for any key.
 
@@ -1154,9 +1160,18 @@ or it has no `://`. A list, mapping or YAML `!!set` used as a remote value shows
 including a whole `remotes` list or set; its contents are not parsed. A set shows as `a set`.
 Bytes and YAML-tagged scalars are checked through their URL text: valid URLs stay whole, and
 unsafe ones are masked. Bytes keep the `b'...'` text form, such as `b's3://good/x'` or
-`b's3://***'`. JSON writes bytes and tagged scalars as the same text that ordinary output
-shows. These conversions do not add general JSON support for every other YAML kind. Other
-stored values keep the free-text URL redaction described under [Global Options](#global-options).
+`b's3://***'`. Other stored values keep the free-text URL redaction described under
+[Global Options](#global-options).
+
+`--json` writes text, numbers, booleans, null, lists and mappings as JSON (a non-finite float as
+`"NaN"`, `"Infinity"` or `"-Infinity"`), and every other value, such as bytes, a YAML-tagged
+scalar, a date, a timestamp or a set, as the text ordinary output shows for it. A mapping key that
+is a number, a boolean or null is written as JSON writes it as a key (`5`, `true`, `null`), and
+any other key that is not text, such as a date, as ordinary output shows it. When that text is a
+text key of the same mapping or a key already written, the key gets `:<n>`, the smallest `n` from
+1 that gives a key no text key of the mapping and no key already written holds:
+`resources: {5: 1, '5': 2}` writes the keys `"5:1"` and `"5"`. The keys of `remotes` keep the
+`***:<n>` rule above.
 
 ---
 
@@ -1186,9 +1201,11 @@ refuses it, using the remote URL and kind masks of a raw [config listing](#pivot
 Inspection does not change the file. `config set` and `config unset` can still repair values
 under valid keys; invalid keys remain errors with exit 1. An unsafe remote name in an
 `Unknown config key` error shows as `remotes.***`, without an ordinal.
-A missing value stays `(not set)` in text and `null` in JSON. For bytes and YAML-tagged scalars,
-`--json` writes the exact text value that ordinary output shows, including the `b'...'`
-wrapper for bytes.
+A missing value stays `(not set)` in text and `null` in JSON. `--json` writes the value by the
+rule of [`config list --json`](#pivot-config-list): a value JSON cannot hold, such as bytes, a
+YAML-tagged scalar, a date, a timestamp or a set, as the exact text ordinary output shows,
+including the `b'...'` wrapper for bytes, and a mapping key that is not text as that rule writes
+it.
 
 ---
 

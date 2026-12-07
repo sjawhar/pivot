@@ -444,34 +444,66 @@ def project_bound(root: pathlib.Path) -> Generator[None]:
             _merged_config_cache = previous
 
 
-def get_config_value(key: str) -> tuple[Any, models.ConfigSource]:
-    """Get value for dotted key, returns (value, source).
+def _resource_value(resources: dict[object, object], name: object) -> object:
+    """The value of the text key of ``resources`` that names the resource ``name`` under the
+    model's resource-name rule, or ``config_files.NOT_FOUND``."""
+    if isinstance(name, str):
+        wanted = models.normalize_resource_name(name)
+        for key, value in resources.items():
+            if isinstance(key, str) and models.normalize_resource_name(key) == wanted:
+                return value
+    return config_files.NOT_FOUND
 
-    A global ``core.state_dir`` is reported with source ``global, ignored``, and the ignored-value
-    warning is issued.
+
+def _file_value(data: dict[str, Any], path: tuple[object, ...]) -> object:
+    """The value at ``path`` in one config file's ``data``, or ``config_files.NOT_FOUND``."""
+    current: object = data
+    for index, part in enumerate(path):
+        if not isinstance(current, dict):
+            return config_files.NOT_FOUND
+        mapping = cast("dict[object, object]", current)
+        if index == 1 and path[0] == "resources":
+            current = _resource_value(mapping, part)
+        else:
+            current = mapping.get(part, config_files.NOT_FOUND)
+    return current
+
+
+def get_path_value(path: tuple[object, ...]) -> tuple[Any, models.ConfigSource]:
+    """The value at the key path ``path`` and its source: the project file's, else the global
+    file's (the merge takes the project file's value over the global file's), else the default.
+
+    Each key is compared as YAML read it, never split at a period, except a resource name (the
+    key under ``resources``): it matches a text key the model's resource-name rule gives the same
+    name. A global ``core.state_dir`` is reported with source ``global, ignored``, and the
+    ignored-value warning is issued.
     """
-    keys = config_files.parse_dotted_key(key)
-    if key == "core.state_dir":
+    if path == ("core", "state_dir"):
         state_dir_mod.report_ignored_global_state_dir()
 
-    local_data = load_config_file(get_local_config_path())
-    local_value = config_files.get_nested(local_data, keys)
+    local_value = _file_value(load_config_file(get_local_config_path()), path)
     if local_value is not config_files.NOT_FOUND:
         return local_value, models.ConfigSource.LOCAL
 
-    global_data = load_config_file(config_files.get_global_config_path())
-    global_value = config_files.get_nested(global_data, keys)
+    global_value = _file_value(load_config_file(config_files.get_global_config_path()), path)
     if global_value is not config_files.NOT_FOUND:
-        if key == "core.state_dir":
+        if path == ("core", "state_dir"):
             return global_value, models.ConfigSource.GLOBAL_IGNORED
         return global_value, models.ConfigSource.GLOBAL
 
-    if key == "cache.dir":
+    if path == ("cache", "dir"):
         return _default_cache_dir(), models.ConfigSource.DEFAULT
-    if key in models.CONFIG_KEY_DESCRIPTIONS:
+    text_parts = [part for part in path if isinstance(part, str)]
+    key = ".".join(text_parts)
+    if len(text_parts) == len(path) and key in models.CONFIG_KEY_DESCRIPTIONS:
         return models.get_config_default(key), models.ConfigSource.DEFAULT
 
     return None, models.ConfigSource.UNKNOWN
+
+
+def get_config_value(key: str) -> tuple[Any, models.ConfigSource]:
+    """``get_path_value`` of the dotted key ``key``, split at each period."""
+    return get_path_value(tuple(config_files.parse_dotted_key(key)))
 
 
 def _changes_local_state_dir(key: str, scope: models.ConfigScope) -> bool:

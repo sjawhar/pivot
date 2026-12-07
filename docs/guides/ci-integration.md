@@ -142,8 +142,9 @@ set, without parsing its contents. Sets show as `a set` in raw output and merged
 Bytes and YAML-tagged scalars are checked through their URL text and written in JSON as the
 text that ordinary output shows: for example, `b's3://good/x'` for valid binary data,
 `b's3://***'` for refused binary data, or `s3://***` for a tagged scalar holding a refused URL.
-Other stored values retain free-text URL redaction; these changes do not provide JSON
-serialization for every YAML kind.
+Other stored values retain free-text URL redaction. JSON writes every other value it cannot hold,
+such as a date, a timestamp or a set, as the text ordinary output shows
+([`pivot config list`](../cli/index.md#pivot-config-list)).
 
 ### Quiet Mode
 

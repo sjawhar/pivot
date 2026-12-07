@@ -111,8 +111,9 @@ def remove_remote(name: str) -> None:
     names that file and the command that removes the remote there."""
     with config_io.edit_config() as data:
         if not config_io.unset_nested(data, ["remotes", name]):
-            global_path = config_files.get_global_config_path()
-            if config_files.read_config_file_value(global_path, f"remotes.{name}")[0]:
+            _, source = config_io.get_path_value(("remotes", name))
+            if source is config_models.ConfigSource.GLOBAL:
+                global_path = config_files.get_global_config_path()
                 raise exceptions.RemoteNotFoundError(
                     f"Remote '{name}' is set in the global config {global_path}, not in the "
                     + f"project config; remove it with 'pivot config unset --global remotes.{name}'"

@@ -9,6 +9,7 @@ from pivot.config.io import get_display_precision as get_display_precision
 from pivot.config.io import get_local_config_path as get_local_config_path
 from pivot.config.io import get_max_workers as get_max_workers
 from pivot.config.io import get_merged_config as get_merged_config
+from pivot.config.io import get_path_value as get_path_value
 from pivot.config.io import get_remote_connect_timeout as get_remote_connect_timeout
 from pivot.config.io import get_remote_jobs as get_remote_jobs
 from pivot.config.io import get_remote_retries as get_remote_retries

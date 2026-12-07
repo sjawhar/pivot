@@ -122,6 +122,11 @@ def _validate_remote_url(url: str) -> str:
     return url
 
 
+def normalize_resource_name(name: str) -> str:
+    """The model's name for resource ``name``: white space stripped from each end, case-folded."""
+    return name.strip().casefold()
+
+
 class PivotConfig(pydantic.BaseModel):
     """Complete Pivot configuration schema."""
 
@@ -160,7 +165,7 @@ class PivotConfig(pydantic.BaseModel):
         """Normalize case-insensitive resource names and reject ambiguous entries."""
         normalized = dict[str, int]()
         for name, capacity in v.items():
-            normalized_name = name.strip().casefold()
+            normalized_name = normalize_resource_name(name)
             if not normalized_name:
                 raise ValueError("resource names must not be empty")
             if normalized_name in normalized:
