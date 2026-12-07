@@ -403,6 +403,14 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
+            b"foo: !!pairs\n- ? [a, b]\n  : 1\n",
+            "foo = (['a', 'b'], 1) (local)\n",
+            [("foo", [["a, b", 1]])],
+            (),
+            id="pairs-key-that-is-a-list-as-the-plain-form-shows-that-list-as-a-value",
+        ),
+        pytest.param(
+            "local",
             b"foo: !!pairs [{'s3://u:SEC RET@b/x': 1}, {'s3://***': 2},"
             + b" {5: 3}, {'5': 4}, {5: 5}]\n",
             "foo = ('s3://***', 1), ('s3://***', 2), (5, 3), ('5', 4), (5, 5) (local)\n",

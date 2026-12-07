@@ -162,6 +162,36 @@ def holds_a_container_twice(value: object) -> bool:
     return False
 
 
+def holds_a_tagged_value(value: object) -> bool:
+    """Whether ``value`` is a tagged scalar (a ``TaggedScalar``, one under an explicit ``!!str``
+    included) or holds one at any depth: through every list, tuple (a ``!!pairs`` pair), set,
+    and mapping's keys and values.
+
+    One walk with a stack of its own reads each list, tuple, mapping and set once, however many
+    aliases share it, so a value whose text would write one list 2^40 times answers in time that
+    grows with the file, and a value nested deeper than Python's stack cannot overflow the walk.
+    """
+    seen = set[int]()
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, ruamel.yaml.comments.TaggedScalar):
+            return True
+        if not isinstance(item, (collections.abc.Mapping, list, tuple, collections.abc.Set)):
+            continue
+        identity = id(cast("object", item))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if isinstance(item, collections.abc.Mapping):
+            mapping = cast("collections.abc.Mapping[object, object]", item)
+            pending += mapping.keys()
+            pending += mapping.values()
+        else:
+            pending += cast("collections.abc.Iterable[object]", item)
+    return False
+
+
 def remote_name_placeholder(position: int | None) -> str:
     """The text a hidden remote name shows: ``***``, or ``***:<n>`` with its file position."""
     return "***" if position is None else f"***:{position}"

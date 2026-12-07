@@ -1,19 +1,22 @@
 import contextlib
 import fcntl
+import io
 import logging
 import os
 import pathlib
 import secrets
 import stat
+import warnings
 from collections.abc import Generator, Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin
 
 import pydantic
 import ruamel.yaml
+import ruamel.yaml.error
 
 from pivot import config_files, display, exceptions, project
 from pivot import state_dir as state_dir_mod
-from pivot.config import models
+from pivot.config import models, round_trip
 
 if TYPE_CHECKING:
     import pydantic_core
@@ -90,10 +93,42 @@ def parse_config_yaml(raw: bytes, source: str) -> object:
     return config_files.parse_yaml(raw, source, as_dict=False)
 
 
+def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
+    """``header`` then ``data`` as YAML, the text a save of ``data`` writes to the config file
+    ``path``, once that whole text reads back through ``config_files.parse_yaml`` as ``data``
+    means (``round_trip.same_meaning``). Text that the read refuses, or reads as other data, is
+    refused with ``Cannot write <path> without changing what it means; the file is unchanged``:
+    ruamel writes an alias used as a key of a flow mapping as an alias of another name
+    (``{*k: 2}``, the alias ``k:``), and pairs (``!!pairs``) as lists of lists, and ``data`` can
+    hold a value it cannot write. The read back warns of nothing: the read of the file gave each
+    warning for an anchor given twice, which the text gives again."""
+    yaml = ruamel.yaml.YAML(typ="rt")
+    yaml.default_flow_style = False
+    stream = io.StringIO()
+    stream.write(header)
+    # The read of the text; it stays NOT_FOUND when ruamel cannot write `data` or the read
+    # refuses the text
+    written: object = config_files.NOT_FOUND
+    with contextlib.suppress(ruamel.yaml.YAMLError, exceptions.ConfigError):
+        yaml.dump(data, stream)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ruamel.yaml.error.ReusedAnchorWarning)
+            written = config_files.parse_yaml(stream.getvalue(), path, as_dict=False)
+    # Raised after the `with` statement, so neither ruamel's error nor the read's, whose text can
+    # hold a value of the file, is the refusal's cause or context
+    if written is config_files.NOT_FOUND or not round_trip.same_meaning(data, written):
+        raise exceptions.ConfigError(
+            f"Cannot write {path} without changing what it means; the file is unchanged"
+        )
+    return stream.getvalue()
+
+
 def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") -> None:
     """Save ``header`` then ``data`` as YAML, in UTF-8 whatever the locale's codec, atomically:
     write a new file beside the file ``path`` resolves to, then rename it over that file.
 
+    The text is written only once it reads back as ``data`` means (``_written_text``), so a save
+    that would change what the file means makes no file and leaves ``path`` as it was.
     ``path`` is resolved through its links (a chain of them, or one to a file not made yet), so a
     link at ``path`` stays a link and the file it names gets the contents. The rename gives the
     file the new file's mode, so the new file takes the mode of the file it replaces, or 0o600
@@ -102,6 +137,7 @@ def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") 
     umask, which can be wider, so a private config is never readable through it; the mode is set
     again once the file is open, since the umask may have taken bits from it at creation.
     """
+    text = _written_text(path, data, header)
     target = pathlib.Path(os.path.realpath(path))
     tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
 
@@ -112,12 +148,9 @@ def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") 
             mode = _NEW_CONFIG_MODE
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         try:
-            yaml = ruamel.yaml.YAML(typ="rt")
-            yaml.default_flow_style = False
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 os.fchmod(fd, mode)
-                f.write(header)
-                yaml.dump(data, f)
+                f.write(text)
             os.rename(tmp_path, target)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -389,14 +422,17 @@ def _format_config_validation_error(
     (``display.remote_value_kind``): a list or a mapping can hold a URL whose credentials no
     redaction of its text finds. A refused key of any other entry, one that is not text, shows
     as ``display.config_key_repr`` gives it, by the rule a key inside a value shows by. Any
-    other value that holds one list or mapping more than once
-    (``display.holds_a_container_twice``), as aliases share one, shows by its kind alone
-    (``display.remote_value_kind``): its text writes the shared one each time. Any other value
-    shows as ``display.config_value_repr`` gives it. A refused value or key too deep to show on
-    Python's stack is refused as ``config_files.unbuildable_value_error``, naming the selected
-    file and its own recorded start line. If merging lost that record, the selected file's
-    value supplies the line (``_held_value``, ``config_files.value_line``). A remote's rule shows a
-    refused URL as ``display.redact_remote_url`` gives it
+    other value that is a tagged scalar, one tagged ``!!str`` included, or holds one at any depth
+    (``display.holds_a_tagged_value``), shows by its kind alone (``display.remote_value_kind``):
+    its text can hold a password the free-text rule misses, and its tag can be a URL. So does
+    any other value that holds one list or mapping more than once
+    (``display.holds_a_container_twice``), as aliases share one: its text writes the shared one
+    each time. A value that repeats only a scalar does not, and shows it at each alias. Any
+    other value shows as ``display.config_value_repr`` gives it. A refused value or key too deep
+    to show on Python's stack is refused as ``config_files.unbuildable_value_error``, naming the
+    selected file and its own recorded start line. If merging lost that record, the selected
+    file's value supplies the line (``_held_value``, ``config_files.value_line``). A remote's
+    rule shows a refused URL as ``display.redact_remote_url`` gives it
     (``remote.config.validate_remote_url``). Other URLs follow
     ``display.redact_url_credentials``'s policy. These apply to library callers too.
     """
@@ -427,7 +463,7 @@ def _format_config_validation_error(
                 shown = display.remote_value_kind(value)
             elif is_key:
                 shown = display.config_key_repr(value)
-            elif display.holds_a_container_twice(value):
+            elif display.holds_a_tagged_value(value) or display.holds_a_container_twice(value):
                 shown = display.remote_value_kind(value)
             else:
                 shown = display.config_value_repr(value)
@@ -453,29 +489,29 @@ class ConfigFile(NamedTuple):
 class ConfigFiles(NamedTuple):
     """The global and the project config file of one project as a merged listing reads them,
     each read once, and, for each of the model's mapping fields (``_MAPPING_FIELDS``), each name
-    the model gives a key of it with the source and the value of the entry the model keeps under
-    that name (``_kept_entries``)."""
+    the model gives a key of it with the value and the source of the entry the model keeps under
+    that name (``_kept_entries``), as ``get_path_value`` gives them."""
 
     global_file: ConfigFile
     project_file: ConfigFile
-    entries: dict[str, dict[str, tuple[models.ConfigSource, object]]]
+    entries: dict[str, dict[str, tuple[object, models.ConfigSource]]]
 
 
 def _kept_entries(
     global_data: dict[str, Any], project_data: dict[str, Any]
-) -> dict[str, dict[str, tuple[models.ConfigSource, object]]]:
+) -> dict[str, dict[str, tuple[object, models.ConfigSource]]]:
     """For each of the model's mapping fields, each name the model gives a key of the field's
-    merged mapping, with the file that holds the entry the model keeps under it and that entry's
-    value as the file holds it.
+    merged mapping, with the value of the entry the model keeps under it, as the file holds it,
+    and the file that holds that entry.
 
     The merge (``deep_merge``) places each key of the field where the global file holds it, then
     each key only the project file holds, in its order, and the project file's value replaces the
     global file's under a key both hold; a value that is not a mapping replaces the field whole.
     The model gives each key its name (``models.entry_name``) in that order, and the last entry of
     a name stands, so a global key after the key the project file overrides keeps its name."""
-    entries = dict[str, dict[str, tuple[models.ConfigSource, object]]]()
+    entries = dict[str, dict[str, tuple[object, models.ConfigSource]]]()
     for field in _MAPPING_FIELDS:
-        merged = dict[object, tuple[models.ConfigSource, object]]()
+        merged = dict[object, tuple[object, models.ConfigSource]]()
         for source, data in (
             (models.ConfigSource.GLOBAL, global_data),
             (models.ConfigSource.LOCAL, project_data),
@@ -488,8 +524,8 @@ def _kept_entries(
                 continue
             # Assigning a key the merged mapping holds keeps its place, as the merge's does
             for key, value in cast("dict[object, object]", mapping).items():
-                merged[key] = (source, value)
-        named = dict[str, tuple[models.ConfigSource, object]]()
+                merged[key] = (value, source)
+        named = dict[str, tuple[object, models.ConfigSource]]()
         for key, entry in merged.items():
             name = models.entry_name(field, key)
             if name is not None:
@@ -650,13 +686,15 @@ def get_path_value(
     ``resources``): it matches a text key the model's resource-name rule gives the same name.
     Without ``files`` each file is read when the lookup reaches it, so a value the project file
     holds reads no global file. ``files`` are the files a merged listing read once for its model
-    and its rows (``read_config_files``), and the lookup of the value reads no file. A resource
-    or remote name there (a ``path`` of two keys, under ``resources`` or ``remotes``) gives the
-    value and the file of the entry the model keeps under the name the model gives it
-    (``models.entry_name``, which reads a ``!!binary`` key as its text), whichever file holds
-    another key of that name. A global ``core.state_dir`` is reported with source
-    ``global, ignored``, and the ignored-value warning is issued, which reads config files of
-    its own.
+    and its rows (``read_config_files``), and the lookup of a value they hold reads no file. The
+    default ``cache.dir`` still resolves the state directory (``_default_cache_dir``), and a
+    ``core.state_dir`` still issues the ignored-value warning, each reading config files of its
+    own. A resource or remote name there (a ``path`` of two keys, under ``resources`` or
+    ``remotes``) gives the value and the file of the entry the model keeps under the name the
+    model gives it (``models.entry_name``, which reads a ``!!binary`` key as its text), whichever
+    file holds another key of that name; a name the model keeps no entry under is unknown. A
+    global ``core.state_dir`` is reported with source ``global, ignored``, and the ignored-value
+    warning is issued.
     """
     if path == ("core", "state_dir"):
         state_dir_mod.report_ignored_global_state_dir()
@@ -664,27 +702,25 @@ def get_path_value(
     if files is not None and len(path) == 2 and path[0] in files.entries:
         name = models.entry_name(path[0], path[1])
         kept = None if name is None else files.entries[path[0]].get(name)
-        if kept is not None:
-            source, value = kept
-            return value, source
-    else:
-        project_data = (
-            load_config_file(get_local_config_path()) if files is None else files.project_file.data
-        )
-        local_value = _file_value(project_data, path)
-        if local_value is not config_files.NOT_FOUND:
-            return local_value, models.ConfigSource.LOCAL
+        return (None, models.ConfigSource.UNKNOWN) if kept is None else kept
 
-        global_data = (
-            load_config_file(config_files.get_global_config_path())
-            if files is None
-            else files.global_file.data
-        )
-        global_value = _file_value(global_data, path)
-        if global_value is not config_files.NOT_FOUND:
-            if path == ("core", "state_dir"):
-                return global_value, models.ConfigSource.GLOBAL_IGNORED
-            return global_value, models.ConfigSource.GLOBAL
+    project_data = (
+        load_config_file(get_local_config_path()) if files is None else files.project_file.data
+    )
+    local_value = _file_value(project_data, path)
+    if local_value is not config_files.NOT_FOUND:
+        return local_value, models.ConfigSource.LOCAL
+
+    global_data = (
+        load_config_file(config_files.get_global_config_path())
+        if files is None
+        else files.global_file.data
+    )
+    global_value = _file_value(global_data, path)
+    if global_value is not config_files.NOT_FOUND:
+        if path == ("core", "state_dir"):
+            return global_value, models.ConfigSource.GLOBAL_IGNORED
+        return global_value, models.ConfigSource.GLOBAL
 
     if path == ("cache", "dir"):
         return _default_cache_dir(), models.ConfigSource.DEFAULT

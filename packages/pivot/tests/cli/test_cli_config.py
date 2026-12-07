@@ -497,6 +497,179 @@ def test_config_edit_writes_a_str_tagged_key_as_its_text(
     assert listing.stdout == listed, listing.stdout
 
 
+# --- config set and unset write only text that reads back as the edited file ---
+
+# `config set` and `config unset` on each config file: its scope, as `config list` and the
+# message name it, and the option that edits it
+_EDITED_FILES = [
+    pytest.param("local", (), id="project-file"),
+    pytest.param("global", ("--global",), id="global-file"),
+]
+
+# A flow mapping whose key is an alias of another's key: ruamel writes the alias with no space
+# before its colon (`{*k: 2}`), which YAML reads as an alias named `k:`, which no anchor defines
+_ALIAS_KEY = b"foo: {&k a: 1}\nbar: {*k : 2}\n"
+
+
+@pytest.mark.parametrize(("scope", "scope_args"), _EDITED_FILES)
+@pytest.mark.parametrize(
+    ("before", "edit", "listed"),
+    [
+        pytest.param(
+            _ALIAS_KEY,
+            ("set", "cache.dir", "y"),
+            "bar.a = 2 ({scope})\nfoo.a = 1 ({scope})\n",
+            id="set-beside-an-alias-key",
+        ),
+        pytest.param(
+            _ALIAS_KEY + b"cache: {dir: x}\n",
+            ("unset", "cache.dir"),
+            "bar.a = 2 ({scope})\ncache.dir = x ({scope})\nfoo.a = 1 ({scope})\n",
+            id="unset-beside-an-alias-key",
+        ),
+        pytest.param(
+            b"foo: !!pairs [{a: 1}]\n",
+            ("set", "cache.dir", "y"),
+            "foo = ('a', 1) ({scope})\n",
+            id="set-beside-pairs-written-as-lists",
+        ),
+    ],
+)
+def test_config_edit_refuses_text_that_reads_back_as_another_file(
+    tmp_path: pathlib.Path,
+    scope: str,
+    scope_args: tuple[str, ...],
+    before: bytes,
+    edit: tuple[str, ...],
+    listed: str,
+) -> None:
+    """Rows 54, 54a and 54d: `config set` and `config unset` that would write text that the
+    config reader refuses (an undefined alias) or reads as other data (pairs as lists) exit 1
+    with one error naming the file, and leave it byte for byte as it was, so its scoped listing
+    reads it as before; for the project file and the global file alike."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: before})
+    path = paths[scope]
+
+    proc = helpers.run_pivot(root, home, "config", *edit, *scope_args)
+    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
+
+    refusal = f"Error: Cannot write {path} without changing what it means; the file is unchanged\n"
+    assert (proc.returncode, proc.stdout, proc.stderr) == (1, "", refusal)
+    assert path.read_bytes() == before, "The refused edit changed the file"
+    assert (listing.returncode, listing.stdout, listing.stderr) == (
+        0,
+        listed.format(scope=scope),
+        "",
+    )
+
+
+@pytest.mark.parametrize(("scope", "scope_args"), _EDITED_FILES)
+@pytest.mark.parametrize(
+    ("before", "edit", "output", "after", "listed"),
+    [
+        pytest.param(
+            b"# note\nresources: {gpu: 2}  # two\n",
+            ("set", "cache.dir", "y"),
+            "Set cache.dir = y in {scope} config\n",
+            b"# note\nresources: {gpu: 2}  # two\ncache:\n  dir: y\n",
+            "cache.dir = y ({scope})\nresources.gpu = 2 ({scope})\n",
+            id="set-keeps-comments",
+        ),
+        pytest.param(
+            b"resources: { gpu : 2 }  # keep\n",
+            ("set", "cache.dir", "y"),
+            "Set cache.dir = y in {scope} config\n",
+            b"resources: {gpu: 2}     # keep\ncache:\n  dir: y\n",
+            "cache.dir = y ({scope})\nresources.gpu = 2 ({scope})\n",
+            id="set-respaces-a-flow-mapping",
+        ),
+        pytest.param(
+            b"foo: !custom x\n",
+            ("set", "cache.dir", "y"),
+            "Set cache.dir = y in {scope} config\n",
+            b"foo: !custom x\ncache:\n  dir: y\n",
+            "cache.dir = y ({scope})\nfoo = x ({scope})\n",
+            id="set-keeps-a-tagged-scalar",
+        ),
+        pytest.param(
+            b"a: &x 1\nb: *x\n",
+            ("set", "cache.dir", "y"),
+            "Set cache.dir = y in {scope} config\n",
+            b"a: &x 1\nb: *x\ncache:\n  dir: y\n",
+            "a = 1 ({scope})\nb = 1 ({scope})\ncache.dir = y ({scope})\n",
+            id="set-keeps-an-anchor-and-its-alias",
+        ),
+        pytest.param(
+            b"cache: {dir: x}\n",
+            ("set", "cache.checkout_mode", "copy"),
+            "Set cache.checkout_mode = copy in {scope} config\n",
+            b"cache: {dir: x, checkout_mode: [copy]}\n",
+            "cache.checkout_mode = copy ({scope})\ncache.dir = x ({scope})\n",
+            id="set-a-list",
+        ),
+        pytest.param(
+            b"defaults: &d {foo: 1}\n<<: *d\n",
+            ("set", "cache.dir", "y"),
+            "Set cache.dir = y in {scope} config\n",
+            b"defaults: &d {foo: 1}\n<<: *d\ncache:\n  dir: y\n",
+            "cache.dir = y ({scope})\ndefaults.foo = 1 ({scope})\nfoo = 1 ({scope})\n",
+            id="set-beside-a-merge-key",
+        ),
+        pytest.param(
+            _ALIAS_KEY,
+            ("unset", "cache.dir"),
+            "Key cache.dir not set in {scope} config\n",
+            _ALIAS_KEY,
+            "bar.a = 2 ({scope})\nfoo.a = 1 ({scope})\n",
+            id="unset-that-removes-nothing-beside-an-alias-key",
+        ),
+    ],
+)
+def test_config_edit_writes_text_that_reads_back_as_the_edited_file(
+    tmp_path: pathlib.Path,
+    scope: str,
+    scope_args: tuple[str, ...],
+    before: bytes,
+    edit: tuple[str, ...],
+    output: str,
+    after: bytes,
+    listed: str,
+) -> None:
+    """Rows 54b, 54c, 54e and 54f: an edit whose text reads back as the edited file writes it,
+    keeping its comments, tags, anchors and aliases, a list it sets and the keys a merge key
+    gives a mapping beside a key the edit adds after them; an unset that removes nothing writes
+    nothing, though the file could not be written back as it means."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: before})
+    path = paths[scope]
+
+    proc = helpers.run_pivot(root, home, "config", *edit, *scope_args)
+    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, output.format(scope=scope), "")
+    assert path.read_bytes() == after
+    assert (listing.returncode, listing.stdout, listing.stderr) == (
+        0,
+        listed.format(scope=scope),
+        "",
+    )
+
+
+@pytest.mark.parametrize(("scope", "scope_args"), _EDITED_FILES)
+def test_config_set_warns_once_for_an_anchor_given_twice(
+    tmp_path: pathlib.Path, scope: str, scope_args: tuple[str, ...]
+) -> None:
+    """`config set` on a file that gives one anchor twice warns once, as its read of the file
+    does: reading the text it writes back gives no second warning."""
+    before = b"a: &plain 1\nb: &plain 2\n"
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: before})
+
+    proc = helpers.run_pivot(root, home, "config", "set", "cache.dir", "y", *scope_args)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stderr.count("found duplicate anchor 'plain'") == 1, proc.stderr
+    assert paths[scope].read_bytes() == before + b"cache:\n  dir: y\n"
+
+
 # --- config help tests ---
 
 

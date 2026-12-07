@@ -47,9 +47,9 @@ def _json_scalar_key(key: object) -> str | None:
 
 
 def _json_key_text(key: object) -> str:
-    """A mapping key's text before the ``:<n>`` rule, and a ``!!pairs`` pair key's text, through
-    ``display.redact_config_key``: a text key as it is, a null, boolean, integer or float key as
-    JSON writes it as a key, any other key as the plain form shows it."""
+    """A mapping key's text before the ``:<n>`` rule, through ``display.redact_config_key``: a
+    text key as it is, a null, boolean, integer or float key as JSON writes it as a key, any
+    other key as the plain form shows it."""
     if isinstance(key, str):
         text = key
     else:
@@ -193,10 +193,8 @@ def _json_value(value: Any) -> Any:
         mapping = cast("dict[object, Any]", value)
         return {shown: _json_value(item) for shown, _, item in _json_entries(mapping)}
     if isinstance(value, tuple):
-        members = cast("tuple[object, ...]", value)
-        if len(members) == 2:
-            key, item = members
-            return [_json_key_text(key), _json_value(item)]
+        key, item = cast("tuple[object, object]", value)
+        return [_json_key_text(key), _json_value(item)]
     return _format_value(value)
 
 
@@ -358,10 +356,10 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         return
 
     # A scoped listing (`--global`, `--local`) reads one file unvalidated: it labels every row
-    # with that file and numbers a masked remote name by its place there. The merged listing has
-    # passed the model, which refuses such a name; it labels each row with the file in effect for
-    # the row's key path and marks a value the state directory cannot use.
-    merged_listing = not (use_global or use_local)
+    # with that file and numbers a masked remote name by its place there. The merged listing
+    # (`files`, its one read of each file) has passed the model, which refuses such a name; it
+    # labels each row with the file in effect for the row's key path and marks a value the state
+    # directory cannot use.
     scope_source = config.ConfigSource.GLOBAL if use_global else config.ConfigSource.LOCAL
     # Inside a project, every `--global` row that comes from the file's `core.state_dir` entry,
     # whatever that value's type, is ignored: a mapping there flattens to several rows.
@@ -383,20 +381,20 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             # remote name rule hides it in place of the config key rule
             remotes_dict = cast("dict[object, Any]", value)
             for position, (remote_name, remote_url) in enumerate(remotes_dict.items(), start=1):
-                if merged_listing:
+                if files is not None:
                     # The model accepts only text remote names; the label names the file of the
                     # entry the model keeps under the name
                     _, source = config.get_path_value(("remotes", cast("str", remote_name)), files)
                 else:
                     source = scope_source
                 name = display.redact_remote_name(
-                    str(remote_name), position=None if merged_listing else position
+                    str(remote_name), position=position if files is None else None
                 )
                 shown_value = _format_value(_redact_remote_value(remote_url))
                 rows.append(f"remotes.{name} = {shown_value} ({source})")
         else:
             value_file = file
-            if merged_listing:
+            if files is not None:
                 # The source lookup reads the key path unhidden; the merged listing's path holds
                 # the model's resource names, labeled with the file of the entry the model keeps
                 configured_value, source = config.get_path_value(path, files)
@@ -415,7 +413,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                 shown_value = _format_value(value)
             row = f"{display.escape_control(key)} = {shown_value} ({source})"
             if (
-                merged_listing
+                files is not None
                 and key == "core.state_dir"
                 and not state_dir_mod.is_valid_state_dir_value(value)
             ):

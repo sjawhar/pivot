@@ -1118,7 +1118,8 @@ the project file holds, and the last entry of a name stands. So with a project
 global entry, the global `origin` after it stands, and the row is
 `remotes.origin = s3://b/t (global)`. The scoped forms show a `!!binary` name as its bytes
 (`remotes.b'origin'`), and `config get remotes.origin` matches a name as the file writes it, so
-it does not find that remote.
+it does not find a remote whose only key is a `!!binary` name, such as the global
+`remotes: {!!binary b3JpZ2lu: s3://b/x}` above.
 A local `core.state_dir` that is not a string is a value the config model refuses (below); a
 string `core.state_dir` that is not a path, such as an empty value, is marked with
 `invalid: core.state_dir must be a path`. A config file whose top level is not a mapping (a list
@@ -1166,8 +1167,13 @@ value that the config model refuses
 makes each command that reads the merged configuration exit 1, in one line with one clause for each
 refused value, including each refused remote: the clause names the dotted key, the file that sets
 it (the project file when it holds the key, else the global file), the value, and the rule. A
+refused value that is a YAML-tagged scalar, one tagged `!!str` included, shows by its kind alone,
+`a tagged value`, and a refused list or mapping that holds one at any depth (as a key, a value,
+a list item, a set member or in a `!!pairs` pair) as `a list` or `a mapping`: neither its text,
+which can hold a password with a space or a `/`, nor its tag, which can be a URL, shows. A
 refused value that holds one list or mapping more than once through aliases shows by its kind
-alone, `a list` or `a mapping`, since its text can be many times the file's size. A value that
+alone, `a list` or `a mapping`, since its text can be many times the file's size; one that
+repeats only a scalar shows that scalar in full at each alias. A value that
 `config list` or `config get` is asked to print, in any form (scoped or merged, plain or
 `--json`), is printed at its full size, each alias expanded, under a key whose value it does not
 mask, so a value built from aliases can print many times the file's size. A
@@ -1228,8 +1234,9 @@ configuration reads bytes as text. The file keeps the value as written. Other st
 the free-text URL redaction described under [Global Options](#global-options).
 
 `--json` writes text, numbers, booleans, null, lists and mappings as JSON (a non-finite float as
-`"NaN"`, `"Infinity"` or `"-Infinity"`), and every other value, such as bytes, a YAML-tagged
-scalar, a date, a timestamp or a set, as the text ordinary output shows for it.
+`"NaN"`, `"Infinity"` or `"-Infinity"`), each pair of a YAML `!!pairs` as a two-item array
+(below), and every other value, such as bytes, a YAML-tagged scalar, a date, a timestamp or a
+set, as the text ordinary output shows for it.
 
 A config key that holds `://` shows its text up to its first `://`, then `***`, whatever follows
 (user-info or not), and the file keeps the key as written: a project
@@ -1335,7 +1342,17 @@ Set a configuration value.
 keys and its comments (a file that holds only comments keeps them above the new keys), and its
 mode. A config file that `config set` creates is readable by its owner alone (mode 0600),
 whatever the umask, since a remote URL can hold credentials. A config file that is a symbolic
-link stays one: the file it names is the one rewritten.
+link stays one: the file it names is the one rewritten. Before either writes anything, it reads
+the text it would write back as Pivot reads a config file and compares it with the edited file
+by meaning: the same keys in the same order (a mapping that holds a merge key `<<` its own keys
+first, then those it inherits), the same kind of value at each, compared as YAML reads it (a
+list, a `!!pairs` pair, a set, text, a boolean, a number, a date, a tagged value with its tag
+and text), never by its comments, spacing, quoting, flow or block style, or anchors and aliases.
+When the text reads back with another meaning, or not at all, such as an alias used as a key
+of a flow mapping (`bar: {*k : 2}`, which the writer writes as an undefined alias `k:`) or a
+`!!pairs` value (which it writes as lists), the command exits 1 with
+`Error: Cannot write <file> without changing what it means; the file is unchanged` and leaves
+the file byte for byte as it was. An unset that removes nothing writes nothing.
 
 ```bash
 pivot config set KEY VALUE [OPTIONS]

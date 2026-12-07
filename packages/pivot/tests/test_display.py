@@ -278,6 +278,66 @@ def test_config_value_repr_of_a_value_without_a_scheme_separator_is_its_str(
 
 
 # =============================================================================
+# holds_a_tagged_value
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("!custom 's3://u:SEC RET@b/x'", id="tagged-scalar"),
+        pytest.param("!!str x", id="str-tagged-scalar"),
+        pytest.param("!<s3://u:wJalr/K7MDENG@bucket/x> 1", id="scalar-under-a-url-tag"),
+        pytest.param("[a, [b, {c: !custom x}]]", id="value-at-any-depth"),
+        pytest.param("{a: {!custom k: 1}}", id="key-of-a-nested-mapping"),
+        pytest.param("[!!set {!custom m: null}]", id="set-member"),
+        pytest.param("!!pairs [{a: !custom x}]", id="pair-value"),
+        pytest.param("!!pairs [{!custom k: 1}]", id="pair-key"),
+        pytest.param("{? [a, !custom x] : 1}", id="item-of-a-key-written-as-a-list"),
+    ],
+)
+def test_holds_a_tagged_value_finds_a_tagged_scalar_wherever_it_stands(text: str) -> None:
+    """A tagged scalar, one tagged ``!!str`` or under a tag that is a URL included, and a value
+    that holds one as a key or a value of a mapping, a list item, a set member, a pair's key or
+    value, or an item of a key written as a list, at any depth."""
+    assert display.holds_a_tagged_value(_helper_load(text)), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("{!!str a: [1, b, {c: 2026-01-01}]}", id="str-tagged-key-read-as-text"),
+        pytest.param("!!pairs [{a: [x]}]", id="pairs"),
+        pytest.param("!!set {a: null}", id="set"),
+        pytest.param("[&x shared, *x]", id="repeated-scalar"),
+        pytest.param("x", id="text"),
+    ],
+)
+def test_holds_a_tagged_value_is_false_for_a_value_without_one(text: str) -> None:
+    """A value with no tagged scalar in it, a key tagged ``!!str`` (which reads as text)
+    included."""
+    assert not display.holds_a_tagged_value(_helper_load(text)), text
+
+
+def _helper_lists_doubled(levels: int, leaf: str) -> str:
+    """``levels`` lists, each holding the one before it twice through aliases, the first holding
+    ``leaf``: written whole, the last holds ``leaf`` 2^(levels - 1) times."""
+    return f"a0: &a0 [{leaf}]\n" + "".join(
+        f"a{level}: &a{level} [*a{level - 1}, *a{level - 1}]\n" for level in range(1, levels)
+    )
+
+
+@pytest.mark.parametrize(
+    ("leaf", "holds"),
+    [pytest.param("!custom x", True, id="tagged-leaf"), pytest.param("x", False, id="plain-leaf")],
+)
+def test_holds_a_tagged_value_reads_each_list_aliases_share_once(leaf: str, holds: bool) -> None:
+    """Lists whose aliases double at each of 40 levels are read once each, so the walk answers at
+    once though their text would write the first list 2^39 times."""
+    assert display.holds_a_tagged_value(_helper_load(_helper_lists_doubled(40, leaf))) is holds
+
+
+# =============================================================================
 # escape_control
 # =============================================================================
 
