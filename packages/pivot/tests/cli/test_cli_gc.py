@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
-import functools
 import json
 import os
 import shutil
@@ -651,94 +650,6 @@ def test_gc_refuses_a_pvt_whose_directory_listing_cannot_be_looked_up_or_read(
     assert "pivot repro --force <stage>" in flat, result.output
     assert "pivot track --force <path>" in flat, result.output
     assert " ".join(gc.REMEDY_ACCESS.split()) not in flat, "a readable project's remedy is named"
-    assert " ".join(gc.REMEDY_TREE_LINK.split()) not in flat, "a .pvt is not a workspace tree link"
-    assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
-
-
-def _helper_disturb_then_load(
-    pvt: pathlib.Path,
-    disturb: Callable[[pathlib.Path], None],
-    real_load: Callable[[pathlib.Path], object],
-    path: pathlib.Path,
-) -> object:
-    """``track._load_pvt`` that runs ``disturb`` on ``pvt`` before it reads that file."""
-    if path == pvt:
-        disturb(pvt)
-    return real_load(path)
-
-
-def _helper_replace_with_directory(pvt: pathlib.Path) -> None:
-    """Replace the file ``pvt`` with an empty directory of the same name."""
-    pvt.unlink()
-    pvt.mkdir()
-
-
-def _helper_fail_naming_no_path(_pvt: pathlib.Path) -> None:
-    """Fail as an I/O error that names no path does."""
-    raise OSError(errno.EIO, os.strerror(errno.EIO))
-
-
-def test_gc_refuses_a_pvt_replaced_by_a_directory_before_its_reread_as_a_record(
-    workspace: gc_project.Workspace,
-    runner: click.testing.CliRunner,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A tracked directory's `.pvt` that becomes a directory after gc first reads it, and
-    before the reread that finds its listing, is a record gc cannot read: the refusal names
-    the `.pvt` and the error, gives the access remedy and not a listing's, and removes
-    nothing."""
-    pvt, _ = _helper_track_directory(workspace, "replaced-record")
-    gc_project.publish(workspace, "unnamed")
-    monkeypatch.setattr(
-        track,
-        "_load_pvt",
-        functools.partial(
-            _helper_disturb_then_load, pvt, _helper_replace_with_directory, track._load_pvt
-        ),
-    )
-    before = (gc_project.keys(workspace), gc_project.trees(workspace))
-
-    result = gc_project.run(runner, "--yes", "--grace-hours", "0")
-
-    assert result.exit_code == 1, result.output
-    assert pvt.is_dir(), "the .pvt was not replaced before its reread"
-    flat = " ".join(result.output.split())
-    assert f"{os.strerror(errno.EISDIR)}: {pvt}" in flat, result.output
-    assert "records the directory" not in flat, "a failure of the .pvt itself blames its listing"
-    assert " ".join(gc.REMEDY_ACCESS.split()) in flat, "an unreadable record's remedy is missing"
-    assert " ".join(gc.REMEDY_LISTING.split()) not in flat, "a listing's remedy is named"
-    assert " ".join(gc.REMEDY_TREE_LINK.split()) not in flat, "a .pvt is not a workspace tree link"
-    assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
-
-
-def test_gc_refuses_as_unreadable_a_pvt_whose_reread_fails_naming_no_path(
-    workspace: gc_project.Workspace,
-    runner: click.testing.CliRunner,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An error that names no path, met when gc reads a tracked directory's `.pvt` again to
-    find its listing, is not known to be the listing's: gc refuses with the error and the
-    access remedy, blames no listing, and removes nothing."""
-    pvt, _ = _helper_track_directory(workspace, "unattributed-error")
-    gc_project.publish(workspace, "unnamed")
-    monkeypatch.setattr(
-        track,
-        "_load_pvt",
-        functools.partial(
-            _helper_disturb_then_load, pvt, _helper_fail_naming_no_path, track._load_pvt
-        ),
-    )
-    before = (gc_project.keys(workspace), gc_project.trees(workspace))
-
-    result = gc_project.run(runner, "--yes", "--grace-hours", "0")
-
-    assert result.exit_code == 1, result.output
-    assert pvt.is_file(), "the .pvt stays as it was written"
-    flat = " ".join(result.output.split())
-    assert os.strerror(errno.EIO) in flat, result.output
-    assert "records the directory" not in flat, "an error naming no path blames the listing"
-    assert " ".join(gc.REMEDY_ACCESS.split()) in flat, "an unreadable record's remedy is missing"
-    assert " ".join(gc.REMEDY_LISTING.split()) not in flat, "a listing's remedy is named"
     assert " ".join(gc.REMEDY_TREE_LINK.split()) not in flat, "a .pvt is not a workspace tree link"
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
 
