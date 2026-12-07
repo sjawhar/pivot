@@ -1118,12 +1118,13 @@ line where the value that failed starts (for a key that cannot be hashed, the ma
 it), with neither the value nor the reason. The name of an alias that names no anchor, in
 `found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
 `found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
-the key rule too. A config file in which a mapping or list holds itself through an alias,
-directly or through other mappings and lists (`&r` on the first line, then `core: *r` or
-`resources: *r`), fails the same commands in one line, `Invalid config in <file>: a mapping holds
-itself`, for a list too. A read meets every alias of a file before it builds a value, so this
-refusal comes before a key held twice or a value that cannot be built, wherever they stand, and
-before a syntax error after the alias. A value that the config model refuses
+the key rule too, in double quotes when it holds a `'` (`"a'b"`). A config file in which a
+mapping or list holds itself through an alias, directly or through other mappings and lists
+(`&r` on the first line, then `core: *r` or `resources: *r`), fails the same commands in one
+line, `Invalid config in <file>: a mapping holds itself`, for a list too. A read meets every
+alias of a file before it builds a value, so this refusal comes before a key held twice or a
+value that cannot be built, wherever they stand, and before a syntax error after the alias. A
+value that the config model refuses
 makes each command that reads the merged configuration exit 1, in one line with one clause for each
 refused value, including each refused remote: the clause names the dotted key, the file that sets
 it (the project file when it holds the key, else the global file), the value, and the rule. A

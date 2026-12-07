@@ -7,10 +7,11 @@ merged config in ``pivot.config.io`` imports ``pivot.state_dir`` without an impo
 """
 
 import contextlib
+import io
 import itertools
 import pathlib
 import warnings
-from collections.abc import Generator, Iterator
+from collections.abc import Generator
 from typing import Any, TextIO, TypeIs, cast, override
 
 import ruamel.yaml
@@ -25,11 +26,9 @@ from pivot import display, exceptions
 
 NOT_FOUND: object = object()
 
-# YAML's tags for text, the tag `!!str` writes, and for a merge key (`<<`), and the prefix of each
-# tag YAML defines
+# YAML's tags for text, the tag `!!str` writes, and for a merge key (`<<`)
 _STR_TAG = "tag:yaml.org,2002:str"
 _MERGE_TAG = "tag:yaml.org,2002:merge"
-_YAML_TAG_PREFIX = "tag:yaml.org,2002:"
 
 
 class _DuplicateKeyError(ruamel.yaml.YAMLError):
@@ -85,39 +84,20 @@ class _ConfigComposer(ruamel.yaml.composer.Composer):
                 raise ruamel.yaml.composer.ComposerError(
                     None,
                     None,
-                    f"found undefined alias '{_shown_key(event.anchor)}'",
+                    f"found undefined alias {_shown_key(event.anchor)!r}",
                     event.start_mark,
                 )
             if target.end_mark is None:
                 raise _HoldsItselfError
         elif event.anchor is not None and event.anchor in self.anchors:
             warnings.warn(
-                f"\nfound duplicate anchor '{_shown_key(event.anchor)}'\n"
+                f"\nfound duplicate anchor {_shown_key(event.anchor)!r}\n"
                 + f"first occurrence {self.anchors[event.anchor].start_mark}\n"
                 + f"second occurrence {event.start_mark}",
                 ruamel.yaml.error.ReusedAnchorWarning,
                 stacklevel=2,
             )
         return super().compose_node(parent, index)
-
-
-@contextlib.contextmanager
-def _building(node: ruamel.yaml.nodes.Node) -> Generator[None]:
-    """Refuse a failure inside the block as a ``_BuildError`` of ``node``, but a duplicate key
-    or a node already refused, whose words stand."""
-    try:
-        yield
-    except (_DuplicateKeyError, _BuildError):
-        raise
-    except Exception:
-        raise _BuildError(node) from None
-
-
-def _finishing(node: ruamel.yaml.nodes.Node, generator: Iterator[Any]) -> Generator[Any]:
-    """``generator``, which finishes the build of ``node``, a failure in it refused as
-    ``_building`` refuses it."""
-    with _building(node):
-        yield from generator
 
 
 class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
@@ -133,13 +113,13 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
     built, whatever the first one merges (ruamel refuses one only after a first that merged a
     mapping), then each key as it is built (``=`` and a key tagged ``!!value`` as their text).
     Its words name the line of the key's first entry and of the duplicate, and show the key as
-    a ``config list`` row shows it: directly under the top-level key whose text (``key_text``)
-    is ``remotes``, by ``display.redact_remote_name``; anywhere else, by ``_shown_key``.
+    a ``config list`` row shows it: directly under the top-level key that is ``remotes`` as
+    ``key_text`` matches a built key (``_names_remotes``), by ``display.redact_remote_name``;
+    anywhere else, by ``_shown_key``.
 
-    Any other failure of a node's build, a ``ConstructorError`` included, is a ``_BuildError``
-    naming that node: one inside ``construct_object``, and one of a build that ruamel finishes
-    later, once the nodes it holds exist (a generator ``construct_document`` runs), such as the
-    top-level mapping's.
+    Every node is built inside ``construct_object``, so any other failure of a node's build, a
+    ``ConstructorError`` included, is a ``_BuildError`` naming that node, unless a refusal was
+    raised while the node was built (``_refusal_of``).
     """
 
     def __init__(self, preserve_quotes: bool | None = None, loader: Any = None) -> None:
@@ -147,24 +127,27 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         # The document being built, and the key node of each key's first entry, by mapping or set
         self._root: ruamel.yaml.nodes.Node | None = None
         self._first_keys: dict[ruamel.yaml.nodes.Node, dict[object, ruamel.yaml.nodes.Node]] = {}
+        # The first refusal raised while the document is built
+        self._refusal: _DuplicateKeyError | _BuildError | None = None
 
     @override
     def construct_document(self, node: ruamel.yaml.nodes.Node) -> Any:
         self._root = node
         self._first_keys.clear()
+        self._refusal = None
+        # Build each node's contents before `construct_object` returns, never later from a
+        # generator `construct_document` runs; ruamel resets this after each document
+        self.deep_construct: bool = True
         return super().construct_document(node)
 
     @override
     def construct_object(self, node: ruamel.yaml.nodes.Node, deep: bool = False) -> Any:
-        queued = len(self.state_generators)
-        with _building(node):
-            data = super().construct_object(node, deep=deep)
-        # The rest of a build ruamel finishes later runs outside this call: its failure names
-        # this node too
-        self.state_generators[queued:] = [
-            _finishing(node, generator) for generator in self.state_generators[queued:]
-        ]
-        return data
+        try:
+            return super().construct_object(node, deep=deep)
+        except (_DuplicateKeyError, _BuildError):
+            raise
+        except Exception:
+            raise self._refusal_of(_BuildError(node)) from None
 
     @override
     def construct_mapping(
@@ -185,7 +168,7 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         merge_keys = [key_node for key_node, _ in node.value if key_node.tag == _MERGE_TAG]
         if len(merge_keys) > 1:
             words = self._duplicate_words(node, "<<", merge_keys[0], merge_keys[1])
-            raise _DuplicateKeyError(words)
+            raise self._refusal_of(_DuplicateKeyError(words))
         return super().flatten_mapping(node)
 
     @override
@@ -220,7 +203,8 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         else record ``key_node`` as the key's first entry there."""
         first_keys = self._first_keys.setdefault(node, {})
         if key in first_keys:
-            raise _DuplicateKeyError(self._duplicate_words(node, key, first_keys[key], key_node))
+            words = self._duplicate_words(node, key, first_keys[key], key_node)
+            raise self._refusal_of(_DuplicateKeyError(words))
         first_keys[key] = key_node
 
     def _duplicate_words(
@@ -247,21 +231,30 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         the key's node (``_names_remotes``), as a key can fail to build."""
         root = self._root
         return isinstance(root, ruamel.yaml.nodes.MappingNode) and any(
-            value is node and _names_remotes(key) for key, value in root.value
+            value is node and self._names_remotes(key) for key, value in root.value
         )
 
+    def _names_remotes(self, node: ruamel.yaml.nodes.Node) -> bool:
+        """Whether the key node ``node`` is ``remotes`` as ``key_text`` matches a built key: the
+        scalar ``remotes`` under YAML's text tag, which a plain or quoted scalar resolves to and
+        ``!!str`` writes, or under a tag this constructor has no constructor of its own for
+        (``!custom remotes``, ``!!foo remotes``), which it builds as a ``TaggedScalar``."""
+        return (
+            isinstance(node, ruamel.yaml.nodes.ScalarNode)
+            and node.value == "remotes"
+            and (node.tag == _STR_TAG or node.tag not in self.yaml_constructors)
+        )
 
-def _names_remotes(node: ruamel.yaml.nodes.Node) -> bool:
-    """Whether the key node ``node`` is ``remotes`` as ``key_text`` matches a built key: the
-    scalar ``remotes`` under YAML's text tag, which a plain or quoted scalar resolves to and
-    ``!!str`` writes, or under a tag outside YAML's own (``!custom remotes``)."""
-    tag = node.tag
-    return (
-        isinstance(node, ruamel.yaml.nodes.ScalarNode)
-        and node.value == "remotes"
-        and tag is not None
-        and (tag == _STR_TAG or not tag.startswith(_YAML_TAG_PREFIX))
-    )
+    def _refusal_of(
+        self, error: _DuplicateKeyError | _BuildError
+    ) -> _DuplicateKeyError | _BuildError:
+        """The refusal to raise for ``error``: the first refusal raised while the document is
+        built, ``error`` when it is that one. ruamel's constructor for a node under a tag it has
+        no constructor for (``!custom``) swallows any failure inside the node, a refusal
+        included, and raises its own error in its place, with no ``__context__``."""
+        if self._refusal is None:
+            self._refusal = error
+        return self._refusal
 
 
 def _is_tagged_text(node: ruamel.yaml.nodes.Node) -> TypeIs[ruamel.yaml.nodes.ScalarNode]:
@@ -340,11 +333,18 @@ def parse_yaml(stream: Any, source: object, *, as_dict: bool) -> Any:
     any other YAML error in the parser's words. The document is composed before it is built,
     so a mapping or list that holds itself is refused before a key held twice or a value that
     cannot be built, wherever they stand, and before a parser error after its alias.
-    ``stream`` is text, bytes or a text file.
+    ``stream`` is text, bytes or a text file. Text and bytes are read through a file object, as
+    a config file is: ruamel shows the line of the stream each mark of an error or warning
+    points at for text and bytes, which can show a value or a hidden part of a name, and only
+    the line and column for a file.
 
     ``as_dict`` returns a plain dict (``{}`` for an empty document) and raises a ConfigError for
     a document whose top level is not a mapping; otherwise the document is returned as parsed.
     """
+    if isinstance(stream, bytes):
+        stream = io.BytesIO(stream)
+    elif isinstance(stream, str):
+        stream = io.StringIO(stream)
     try:
         data = _config_yaml().load(stream)
     except _HoldsItselfError as e:
