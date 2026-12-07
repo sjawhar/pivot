@@ -102,9 +102,13 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     (`core._code_reached`: through functions, module copies, classes sent by value and their
     instances, bound methods, static and class methods and properties, partials, and dict, list,
     tuple, set, frozenset and `collections.deque` containers and their subclasses).
-    The search reads elements through base implementations, including dict keys and values.
-    No subclass iteration method runs. This includes `OrderedDict`, `defaultdict` and
-    list/dict subclasses.
+    The search reads elements through base implementations, including dict keys and values, a
+    function's defaults, keyword defaults, attributes, globals and closure, and a class's
+    namespace and bases: no subclass iteration method, reader or truth test runs. A class's
+    namespace and bases are read through `type`'s own descriptors and each class is recorded by
+    its id, so a metaclass's `__getattribute__` and `__hash__` do not run for them; the class
+    rule (`core._sent_by_value`) still reads `__module__`, `__qualname__` and `__class__` as
+    cloudpickle does. This includes `OrderedDict`, `defaultdict` and list/dict subclasses.
     By-value container subclasses retain instance-state traversal too. Where the search finds
     no namespace or module, the job makes one. All are dropped when the job ends. Outside a job,
     each versioned function or module the worker loads gets a new namespace or module, which

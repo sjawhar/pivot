@@ -148,8 +148,13 @@ coordinator sent (`core._code_reached`: through functions, module copies, classe
 their instances, bound methods, static and class methods and properties, partials, and dict,
 list, tuple, set, frozenset and `collections.deque` containers and their subclasses).
 The search reads container elements through base implementations, including dict keys and
-values, without invoking subclass iteration methods. This includes `OrderedDict`, `defaultdict`
-and list/dict subclasses. By-value container subclasses also retain instance-state traversal.
+values, a function's defaults, keyword defaults, attributes, globals and closure, and a class's
+namespace and bases, without invoking a subclass's iteration methods, readers or truth tests. It
+reads a class's namespace and bases through `type`'s own descriptors and records each class by
+its id, so a metaclass's `__getattribute__` and `__hash__` do not run for them; the class rule
+still reads a class's `__module__`, `__qualname__` and `__class__` as cloudpickle does. This
+includes `OrderedDict`, `defaultdict` and list/dict subclasses. By-value container subclasses also
+retain instance-state traversal.
 The returned code and an instance the stage built read the stage's current module values.
 Where the search finds no namespace or module of a version, the job makes one. Its end drops
 the namespaces and modules it found or made. Outside a job, each versioned function or module

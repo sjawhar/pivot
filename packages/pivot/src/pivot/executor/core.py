@@ -513,6 +513,16 @@ _TYPES_ONLY_CLOUDPICKLE_PICKLES: Final[frozenset[type]] = frozenset(
 )
 
 
+def _in_builtins(code: type | _stdlib_types.FunctionType | typing.TypeVar) -> bool:
+    """Whether ``code``'s ``__module__`` is ``builtins``, compared as an exact ``str``
+    (``str.__str__``), so no ``__eq__`` or ``__ne__`` of a ``str`` subclass that a stage set there
+    runs; a ``__module__`` that is not a ``str`` is not ``builtins``. The read of ``__module__``
+    itself is the one ``_sent_by_value`` makes, as cloudpickle does, and it makes it next unless
+    this answers True."""
+    module: object = code.__module__
+    return _of_type(module, str) and str.__str__(module) == "builtins"
+
+
 def _forking_reducer_override(
     pickler: multiprocessing.reduction.ForkingPickler, obj: object
 ) -> object:
@@ -550,11 +560,11 @@ def _forking_reducer_override(
     if issubclass(type(obj), _CLASS_FUNCTION_OR_TYPEVAR):
         # ``issubclass`` over a tuple narrows nothing for the type checker.
         code = cast("type | _stdlib_types.FunctionType | typing.TypeVar", obj)
-        if code.__module__ == "builtins" or not _sent_by_value(code):
+        if _in_builtins(code) or not _sent_by_value(code):
             return NotImplemented
     elif type(obj) not in _TYPES_ONLY_CLOUDPICKLE_PICKLES:
         return NotImplemented
-    elif isinstance(obj, io.TextIOWrapper):
+    elif type(obj) is io.TextIOWrapper:
         _refuse_file_open_for_update(obj)
     try:
         data = _dumps_by_value(obj, pickler.dispatch_table)
@@ -773,10 +783,19 @@ type _MemberRead = typing.Callable[[object], object]
 
 # The C members that ``_code_reached`` reads, each through the descriptor of the base type that
 # owns it: read through the object, an attribute would run a ``__getattribute__`` that a subclass
-# defines, as ``importlib.util._LazyModule``'s, which loads its module there.
+# defines, as ``importlib.util._LazyModule``'s, which loads its module there, or that a class's
+# metaclass defines.
 _MODULE_DICT: Final = cast(
     "typing.Callable[[object], dict[str, object]]",
     vars(_stdlib_types.ModuleType)["__dict__"].__get__,
+)
+# A class's namespace, which ``type`` keeps as an exact ``dict``, and its bases, which a stage can
+# give ``type`` or set as a subclass of ``tuple``.
+_CLASS_DICT: Final = cast(
+    "typing.Callable[[type], Mapping[str, object]]", vars(type)["__dict__"].__get__
+)
+_CLASS_BASES: Final = cast(
+    "typing.Callable[[type], tuple[type, ...]]", vars(type)["__bases__"].__get__
 )
 _METHOD_FUNC: Final = cast("_MemberRead", vars(_stdlib_types.MethodType)["__func__"].__get__)
 _METHOD_SELF: Final = cast("_MemberRead", vars(_stdlib_types.MethodType)["__self__"].__get__)
@@ -792,17 +811,37 @@ _PARTIAL_ARGS: Final = cast(
 _PARTIAL_KEYWORDS: Final = cast(
     "typing.Callable[[object], dict[str, object]]", vars(functools.partial)["keywords"].__get__
 )
-# ``dict``'s own ``values``, typed for any receiver: the ``__dict__`` of an instance can be a
-# subclass of ``dict``, whose own ``values`` would run its code.
+# ``dict``'s own ``values``, iteration and ``get``, and ``tuple``'s own iteration, typed for the
+# receivers here: a dictionary that a stage hands over (a function's globals, keyword defaults or
+# attributes, an instance's ``__dict__``) can be a subclass of ``dict``, and a function's closure
+# a subclass of ``tuple``, whose own methods would run its code.
 _DICT_VALUES: Final = cast("typing.Callable[[object], Iterable[object]]", dict.values)
 _DICT_KEYS: Final = cast("typing.Callable[[object], Iterable[object]]", dict.__iter__)
+_DICT_GET: Final = cast("typing.Callable[[dict[str, object], str], object]", dict.get)
+_CLOSURE_CELLS: Final = cast(
+    "typing.Callable[[tuple[_stdlib_types.CellType, ...]], Iterable[_stdlib_types.CellType]]",
+    tuple.__iter__,
+)
+
+
+def _namespace_name(namespace: dict[str, object]) -> str | None:
+    """The ``__name__`` that ``namespace``, a function's globals or a module's dictionary, holds,
+    as an exact ``str``, or None where it holds no ``str`` there. It is read with ``dict``'s own
+    ``get`` (``_DICT_GET``), so no ``get`` of a ``dict`` subclass that a stage built a function
+    over runs, and copied with ``str.__str__``, so no ``__hash__`` or ``__eq__`` of a ``str``
+    subclass runs where ``sys.modules`` and the coordinator's records look the name up.
+    ``dict.get`` still compares ``"__name__"`` with a stored key of the same hash by that key's
+    ``__eq__``, as every lookup of that name in the namespace does."""
+    name = _DICT_GET(namespace, "__name__")
+    return str.__str__(name) if _of_type(name, str) else None
 
 
 def _imported_namespace(namespace: dict[str, object]) -> bool:
     """Whether ``namespace`` is the dictionary of the module ``sys.modules`` holds by its
-    ``__name__``: one this process made at run time or imported from its file."""
-    name = namespace.get("__name__")
-    imported = sys.modules.get(name) if _of_type(name, str) else None
+    ``__name__`` (``_namespace_name``): one this process made at run time or imported from its
+    file."""
+    name = _namespace_name(namespace)
+    imported = None if name is None else sys.modules.get(name)
     return _of_type(imported, _stdlib_types.ModuleType) and _MODULE_DICT(imported) is namespace
 
 
@@ -814,8 +853,8 @@ def _module_version(namespace: dict[str, object]) -> _ModuleVersion | None:
     (``_MODULES``), so a pool's child sends on the version it got; else its module's name and this
     worker's coordinator record of that module, which a worker's job's own code and what it loads
     during a job have; else None."""
-    name = namespace.get("__name__")
-    if not _of_type(name, str) or _imported_namespace(namespace):
+    name = _namespace_name(namespace)
+    if name is None or _imported_namespace(namespace):
         return None
     # A snapshot, which ``tuple`` builds in C under the GIL: a pool's result thread in this process
     # can unpickle a function or a module of another version, and so add one, meanwhile.
@@ -828,9 +867,11 @@ def _module_version(namespace: dict[str, object]) -> _ModuleVersion | None:
 
 # The objects ``_code_reached`` passes over without recording them, as none holds another object:
 # a long list of numbers in a stage's params costs it one step a number, not an entry each in its
-# record of what it visited.
-_LEAVES: Final[frozenset[type]] = frozenset(
-    {_stdlib_types.NoneType, bool, int, float, complex, str, bytes}
+# record of what it visited. By the ids of their types, as ``_code_reached`` records each class it
+# meets by its id: a set or a dictionary that held the class would call its metaclass's
+# ``__hash__``, which a stage can define.
+_LEAVES: Final[frozenset[int]] = frozenset(
+    map(id, (_stdlib_types.NoneType, bool, int, float, complex, str, bytes))
 )
 
 # Base readers bypass Python iteration methods on container subclasses.
@@ -856,8 +897,13 @@ def _code_reached(sent: object) -> _Reached:
     (``_class_sent_by_value``, ``_instance_parts``).
 
     Read dict keys and values and list, tuple, set, frozenset and deque elements through base
-    implementations, including OrderedDict, defaultdict and other subclasses. No Python
-    iteration override runs.
+    implementations, including OrderedDict, defaultdict and other subclasses, among them a
+    function's defaults, keyword defaults, attributes, globals and closure and a class's bases:
+    no Python iteration override, reader or truth test of a container runs. A class's namespace
+    and bases are read through ``type``'s own descriptors and each class is recorded by its id, so
+    its metaclass's ``__getattribute__`` and ``__hash__`` do not run for them; the class rule
+    (``_class_sent_by_value``, ``_sent_by_value``) still reads a class's ``__module__``,
+    ``__qualname__`` and ``__class__`` through its metaclass, as cloudpickle reads them.
     Container subclasses sent by value keep instance-state traversal too. Elements of other
     container families, such as array or library containers outside these six families, are not
     followed. A module-level captured value of such a type requires unsafe fingerprinting.
@@ -871,13 +917,16 @@ def _code_reached(sent: object) -> _Reached:
     modules = dict[_ModuleVersion, _stdlib_types.ModuleType]()
     # By id, beside each object, which keeps that id from going to another object meanwhile.
     seen = dict[int, object]()
-    verdicts = dict[type, bool]()
-    descriptors = dict[type, fingerprint.InstanceDescriptors]()
+    # Each class by its id (``_LEAVES`` says why): ``verdicts`` holds only classes that ``pending``
+    # and then ``seen`` hold, and ``descriptors`` keeps each class beside its entry
+    # (``_instance_parts``).
+    verdicts = dict[int, bool]()
+    descriptors = dict[int, tuple[type, fingerprint.InstanceDescriptors]]()
     pending: list[object] = [sent]
     while pending:
         obj = pending.pop()
         cls = type(obj)
-        if cls in _LEAVES or id(obj) in seen:
+        if id(cls) in _LEAVES or id(obj) in seen:
             continue
         seen[id(obj)] = obj
         pending.append(cls)
@@ -899,9 +948,10 @@ def _code_reached(sent: object) -> _Reached:
             pending.extend(_entered(namespace, seen))
         elif _of_type(obj, type):
             if _class_sent_by_value(obj, verdicts):
-                # A snapshot, as in ``_entered``.
-                pending.extend(tuple(vars(obj).values()))
-                pending.extend(obj.__bases__)
+                # A snapshot, as in ``_entered``. The bases go as the tuple they are, which the
+                # ``tuple`` branch reads.
+                pending.extend(tuple(_CLASS_DICT(obj).values()))
+                pending.append(_CLASS_BASES(obj))
         elif issubclass(cls, _stdlib_types.MethodType):
             pending.extend((_METHOD_FUNC(obj), _METHOD_SELF(obj)))
         elif issubclass(cls, staticmethod):
@@ -913,7 +963,7 @@ def _code_reached(sent: object) -> _Reached:
         elif issubclass(cls, functools.partial):
             pending.append(_PARTIAL_FUNC(obj))
             pending.extend(_PARTIAL_ARGS(obj))
-            pending.extend(tuple(_PARTIAL_KEYWORDS(obj).values()))
+            pending.extend(tuple(_DICT_VALUES(_PARTIAL_KEYWORDS(obj))))
         else:
             if issubclass(cls, dict):
                 pending.extend(tuple(_DICT_KEYS(obj)))
@@ -930,29 +980,33 @@ def _code_reached(sent: object) -> _Reached:
     return _Reached(namespaces=namespaces, modules=modules)
 
 
-def _class_sent_by_value(cls: type, verdicts: dict[type, bool]) -> bool:
+def _class_sent_by_value(cls: type, verdicts: dict[int, bool]) -> bool:
     """Whether cloudpickle sends ``cls`` by value (``_sent_by_value``), never for a class of
-    module ``builtins``, which ``_forking_reducer_override`` leaves to ``ForkingPickler`` too;
-    ``verdicts`` keeps each answer for the rest of one search (``_code_reached``)."""
-    verdict = verdicts.get(cls)
+    module ``builtins`` (``_in_builtins``), which ``_forking_reducer_override`` leaves to
+    ``ForkingPickler`` too; ``verdicts`` keeps each answer, by the class's id, for the rest of one
+    search (``_code_reached``)."""
+    verdict = verdicts.get(id(cls))
     if verdict is None:
-        verdict = verdicts[cls] = cls.__module__ != "builtins" and _sent_by_value(cls)
+        verdict = verdicts[id(cls)] = not _in_builtins(cls) and _sent_by_value(cls)
     return verdict
 
 
 def _instance_parts(
-    obj: object, descriptors: dict[type, fingerprint.InstanceDescriptors]
+    obj: object, descriptors: dict[int, tuple[type, fingerprint.InstanceDescriptors]]
 ) -> list[object]:
     """What ``_code_reached`` follows from ``obj``, an instance of a class cloudpickle sends by
     value, besides its class: the values of its ``__dict__`` and of the slots its classes declare,
     read through the C descriptors its classes keep for them (``fingerprint.instance_descriptors``),
     so neither a ``__getattribute__`` or ``__getattr__`` of the class nor a ``__dict__`` property,
     which a lazy proxy can define, runs; ``descriptors`` keeps each class's descriptors for the
-    rest of one search."""
+    rest of one search, by the class's id beside the class, which keeps that id from going to
+    another class meanwhile, as ``seen`` does: a thread can set ``obj.__class__`` after
+    ``_code_reached`` read it, so nothing else need hold the class read here."""
     cls = type(obj)
-    found = descriptors.get(cls)
-    if found is None:
-        found = descriptors[cls] = fingerprint.instance_descriptors(cls)
+    entry = descriptors.get(id(cls))
+    if entry is None:
+        entry = descriptors[id(cls)] = (cls, fingerprint.instance_descriptors(cls))
+    found = entry[1]
     parts = list[object]()
     if found.dict_descriptor is not None:
         held: object = found.dict_descriptor.__get__(obj, cls)
@@ -977,20 +1031,25 @@ def _entered(namespace: dict[str, object], seen: dict[int, object]) -> tuple[obj
     seen[id(namespace)] = namespace
     # A snapshot, which ``tuple`` builds in C under the GIL: the job's threads can set a global
     # meanwhile.
-    return tuple(namespace.values())
+    return tuple(_DICT_VALUES(namespace))
 
 
 def _function_parts(func: _stdlib_types.FunctionType) -> list[object]:
-    """What ``_code_reached`` follows from ``func`` besides its globals: its closure's values, its
-    defaults and its attributes, among them the ``__wrapped__`` that ``functools.wraps`` sets."""
-    parts: list[object] = [*(func.__defaults__ or ()), *(func.__kwdefaults__ or {}).values()]
-    parts.extend(tuple(vars(func).values()))
-    for cell in func.__closure__ or ():
-        try:
-            parts.append(cell.cell_contents)
-        except ValueError:
-            # An empty cell: a variable of the enclosing function not bound yet.
-            continue
+    """What ``_code_reached`` follows from ``func`` besides its globals: its defaults, its keyword
+    defaults and its attributes, among them the ``__wrapped__`` that ``functools.wraps`` sets, each
+    as the container it is, which ``_code_reached`` reads through its base type's own methods; and
+    its closure's values, read with ``tuple.__iter__`` (``_CLOSURE_CELLS``). A stage can make each
+    of these a subclass of ``tuple`` or ``dict``, whose own iteration, readers or truth test would
+    run its code."""
+    parts: list[object] = [func.__defaults__, func.__kwdefaults__, vars(func)]
+    closure = func.__closure__
+    if closure is not None:
+        for cell in _CLOSURE_CELLS(closure):
+            try:
+                parts.append(cell.cell_contents)
+            except ValueError:
+                # An empty cell: a variable of the enclosing function not bound yet.
+                continue
     return parts
 
 
