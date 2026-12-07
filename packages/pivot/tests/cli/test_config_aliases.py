@@ -258,6 +258,12 @@ def test_a_file_whose_aliases_double_at_each_level_reads_within_30_seconds(
             + "expected Input should be a valid integer",
             id="resource",
         ),
+        pytest.param(
+            config_file_cases.DOUBLING_CHAIN_AT_A_CHECKOUT_MODE_ITEM,
+            "Invalid config cache.checkout_mode in {file}: a list; "
+            + "expected Input should be 'hardlink', 'symlink' or 'copy'",
+            id="checkout-mode-item",
+        ),
     ],
 )
 def test_merged_reads_refuse_a_value_whose_aliases_double_by_its_kind_within_30_seconds(
@@ -286,3 +292,113 @@ def test_merged_reads_refuse_a_value_whose_aliases_double_by_its_kind_within_30_
     assert got == (1, "", expected), got
     assert took < 30, f"{command} took {took:.1f} s"
     assert path.read_bytes() == raw_config, "The read rewrote config"
+
+
+# Commands that read the merged configuration before they do anything else, each with what it
+# writes to stderr before its error (`{pipeline}`, the pipeline file it discovers first)
+_MERGED_READERS = {
+    "merged-config-list": (("config", "list"), ""),
+    "merged-config-list-json": (("config", "list", "--json"), ""),
+    "status": (("status",), "Discovered {pipeline}\n"),
+    "remote-list": (("remote", "list"), ""),
+    "push-dry-run": (("push", "--dry-run"), "Discovered {pipeline}\n"),
+}
+
+
+def _helper_assert_merged_reads_refuse_at_line(
+    tmp_path: pathlib.Path, files: dict[str, bytes], scope: str, line: int
+) -> None:
+    """Assert that in a project with a pipeline, whose config files hold ``files`` by scope, each
+    of `_MERGED_READERS` exits 1, nothing on stdout, with the one error of a value YAML cannot
+    build, naming the file of ``scope`` and ``line``, and leaves every file as it was."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, files)
+    pipeline = root / "pipeline.py"
+    pipeline.write_text(helpers.one_stage_pipeline_code("test", "process"))
+    refusal = f"Error: Invalid YAML in {paths[scope]}: cannot build the value at line {line}\n"
+
+    procs = {
+        reader: helpers.run_pivot(root, home, *command, timeout=None)
+        for reader, (command, _) in _MERGED_READERS.items()
+    }
+
+    got = {reader: (proc.returncode, proc.stdout, proc.stderr) for reader, proc in procs.items()}
+    assert got == {
+        reader: (1, "", prefix.format(pipeline=pipeline) + refusal)
+        for reader, (_, prefix) in _MERGED_READERS.items()
+    }, {reader: (proc.returncode, proc.stderr[-300:]) for reader, proc in procs.items()}
+    read_back = {file_scope: paths[file_scope].read_bytes() for file_scope in files}
+    assert read_back == files, "The read rewrote config"
+
+
+# The mappings that aliases chain 1,000 levels deep at `target` of each file; the project file's
+# last, `l999`, on line 1001
+_GLOBAL_TARGET_1000_LEVELS_DEEP = config_file_cases.mappings_chained("g", 1000).encode()
+_PROJECT_TARGET_1000_LEVELS_DEEP = config_file_cases.mappings_chained("l", 1000).encode()
+
+
+def test_merged_reads_refuse_mappings_both_files_chain_1000_levels_deep_at_the_project_s_line(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The project file and the global file each hold at `target` mappings that aliases chain
+    1,000 levels deep, which the merge merges level by level, deeper than Python's stack goes:
+    each command that reads the merged configuration fails in the words of a value YAML cannot
+    build, naming the project file, whose value is the one in effect, and the line where its
+    `target` starts (`l999`, line 1001), exit 1, nothing on stdout, never `Unexpected`."""
+    _helper_assert_merged_reads_refuse_at_line(
+        tmp_path,
+        {"global": _GLOBAL_TARGET_1000_LEVELS_DEEP, "local": _PROJECT_TARGET_1000_LEVELS_DEEP},
+        "local",
+        1001,
+    )
+
+
+# A chain of 1,000 lists under `x`, the last, `a999`, on line 1001, then `cache.dir` a mapping
+# holding that list at `deep`, on line 1003
+_CACHE_DIR_HOLDING_LISTS_CHAINED_1000_LEVELS_DEEP = (
+    config_file_cases.lists_chained(1000) + "cache:\n  dir: {deep: *a999}\n"
+).encode()
+
+
+@pytest.mark.parametrize(
+    ("files", "scope"),
+    [
+        pytest.param(
+            {
+                "global": b"cache:\n  dir: {global: 1}\n",
+                "local": _CACHE_DIR_HOLDING_LISTS_CHAINED_1000_LEVELS_DEEP,
+            },
+            "local",
+            id="project-mapping-merged-into-a-global-mapping",
+        ),
+        pytest.param(
+            {
+                "global": _CACHE_DIR_HOLDING_LISTS_CHAINED_1000_LEVELS_DEEP,
+                "local": b"cache:\n  checkout_mode: copy\n",
+            },
+            "global",
+            id="global-mapping-beside-a-project-cache-without-dir",
+        ),
+    ],
+)
+def test_merged_reads_refuse_a_cache_dir_too_deep_to_show_at_the_line_of_its_file_s_value(
+    tmp_path: pathlib.Path, files: dict[str, bytes], scope: str
+) -> None:
+    """A `cache.dir` that is a mapping holding lists that aliases chain 1,000 levels deep, which
+    the model refuses and whose words would show it, deeper than Python's stack goes, fails each
+    command that reads the merged configuration in the words of a value YAML cannot build,
+    naming the file in effect for `cache.dir` and the line where that file's value of it starts
+    (line 1003): the project file's, where the merge builds a new mapping of both files'
+    mappings, which records no line of its own, and the global file's, where the project file's
+    `cache` holds no `dir`."""
+    _helper_assert_merged_reads_refuse_at_line(tmp_path, files, scope, 1003)
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_merged_reads_keep_a_refused_list_item_s_own_anchor_line(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """A refused checkout-mode item keeps its own anchor line, not its containing list's line."""
+    raw_config = (
+        config_file_cases.lists_chained(1000) + "cache:\n  checkout_mode: [*a999]\n"
+    ).encode()
+    _helper_assert_merged_reads_refuse_at_line(tmp_path, {scope: raw_config}, scope, 1001)

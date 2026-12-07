@@ -1,13 +1,11 @@
 import enum
 import re
-from typing import TYPE_CHECKING, Annotated, Any, Self, cast
+from typing import Annotated, Any, Self, cast
 
 import pydantic
+import pydantic_core
 
 from pivot import display, exceptions
-
-if TYPE_CHECKING:
-    import pydantic_core
 
 _REMOTES_PREFIX = "remotes."
 
@@ -23,6 +21,30 @@ class CheckoutMode(enum.StrEnum):
     HARDLINK = "hardlink"
     SYMLINK = "symlink"
     COPY = "copy"
+
+
+def _checkout_mode_item(
+    value: object, handler: pydantic.ValidatorFunctionWrapHandler
+) -> CheckoutMode:
+    """Preserve enum errors without rendering shared or excessively nested invalid input."""
+    # A tracemalloc probe of CacheConfig.model_validate at 20 alias levels showed Enum's
+    # diagnostic rendering the expanded list. Shared containers cannot be valid modes.
+    if isinstance(value, (dict, list, tuple)) and display.holds_a_container_twice(
+        cast("object", value)
+    ):
+        choices = [repr(mode.value) for mode in CheckoutMode]
+        expected = (
+            " or ".join(choices)
+            if len(choices) < 3
+            else ", ".join(choices[:-1]) + " or " + choices[-1]
+        )
+        raise pydantic_core.PydanticCustomError(
+            "enum", "Input should be {expected}", {"expected": expected}
+        )
+    try:
+        return cast("CheckoutMode", handler(value))
+    except RecursionError:
+        raise ValueError("checkout mode value is too deeply nested") from None
 
 
 class ConfigScope(enum.StrEnum):
@@ -46,8 +68,8 @@ class CacheConfig(pydantic.BaseModel):
     """Cache configuration options."""
 
     dir: str = ".pivot/cache"
-    checkout_mode: list[CheckoutMode] = pydantic.Field(
-        default=[CheckoutMode.HARDLINK, CheckoutMode.SYMLINK, CheckoutMode.COPY]
+    checkout_mode: list[Annotated[CheckoutMode, pydantic.WrapValidator(_checkout_mode_item)]] = (
+        pydantic.Field(default=[CheckoutMode.HARDLINK, CheckoutMode.SYMLINK, CheckoutMode.COPY])
     )
 
     @pydantic.field_validator("dir")

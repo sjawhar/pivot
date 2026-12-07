@@ -656,3 +656,48 @@ def test_deep_merge_changes_neither_input_and_shares_every_value_it_does_not_mer
     assert result["a"]["b"]["l"] is override["a"]["b"]["l"], result
     assert result["a"]["only_base"] is base["a"]["only_base"], result
     assert result["a"]["only_override"] is override["a"]["only_override"], result
+
+
+def test_deep_merge_refuses_mappings_both_sides_chain_1000_levels_deep_at_the_override_s_line(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Mappings both sides hold at `target`, which aliases chain 1,000 levels deep, pass Python's
+    recursion limit as `deep_merge` merges them: given the file `override` was read from, it
+    refuses them in the words of a value YAML cannot build, naming that file and the line where
+    `override`'s `target` starts (`l999`, line 1001)."""
+    source = tmp_path / "config.yaml"
+    chains = {prefix: config_file_cases.mappings_chained(prefix, 1000) for prefix in ("g", "l")}
+    base = config_files.parse_yaml(chains["g"], "base", as_dict=True)
+    override = config_files.parse_yaml(chains["l"], source, as_dict=True)
+
+    with pytest.raises(exceptions.ConfigError) as exc_info:
+        io.deep_merge(base, override, source=source)
+
+    assert str(exc_info.value) == f"Invalid YAML in {source}: cannot build the value at line 1001"
+
+
+def test_deep_merge_merges_mappings_both_sides_chain_100_levels_deep_into_new_dicts(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Control: mappings both sides hold at `target`, which aliases chain 100 levels deep, merge
+    within Python's recursion limit, given the file `override` was read from: a new dict at each
+    level, each holding `k` but the last, which holds `v: 1`, and neither input changes."""
+    chains = {prefix: config_file_cases.mappings_chained(prefix, 100) for prefix in ("g", "l")}
+    base = config_files.parse_yaml(chains["g"], "base", as_dict=True)
+    override = config_files.parse_yaml(chains["l"], "override", as_dict=True)
+    base_before = copy.deepcopy(base)
+    override_before = copy.deepcopy(override)
+
+    result = io.deep_merge(base, override, source=tmp_path / "config.yaml")
+
+    assert base == base_before, "deep_merge changed base"
+    assert override == override_before, "deep_merge changed override"
+    merged, base_level, override_level = result["target"], base["target"], override["target"]
+    for level in range(99, 0, -1):
+        assert merged is not base_level, f"Level {level} is base's"
+        assert merged is not override_level, f"Level {level} is override's"
+        assert list(merged) == ["k"], f"Level {level} holds {list(merged)}"
+        merged, base_level, override_level = merged["k"], base_level["k"], override_level["k"]
+    assert merged is not base_level, "The last level is base's"
+    assert merged is not override_level, "The last level is override's"
+    assert merged == {"v": 1}, merged

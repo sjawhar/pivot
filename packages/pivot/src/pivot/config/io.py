@@ -211,18 +211,31 @@ def unset_nested(data: dict[str, Any], keys: list[str]) -> bool:
     return True
 
 
-def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+def deep_merge(
+    base: dict[str, Any], override: dict[str, Any], *, source: pathlib.Path | None = None
+) -> dict[str, Any]:
     """``base`` with ``override`` merged into it, as a new dict; neither changes. A mapping both
     hold is merged key by key, recursively, into a new dict; every other value of ``override``
     replaces ``base``'s. Every value not merged (a list, a scalar, a mapping one side holds) is
     shared as it is, not copied: nothing changes the merged config, which the model validates
     into values of its own, and a copy of a value that aliases nest hundreds of levels deep
-    would pass Python's recursion limit."""
+    would pass Python's recursion limit. Mappings both hold that nest too deep to merge pass it
+    too: given ``source``, the config file ``override`` was read from, they are refused as
+    ``config_files.unbuildable_value_error`` at the line where ``override``'s top-level value
+    that holds them starts (``config_files.value_line``); with no file the error goes on."""
     result = dict(base)
     for key, val in override.items():
         if key in result and isinstance(result[key], dict) and isinstance(val, dict):
             nested_override = cast("dict[str, Any]", val)
-            result[key] = deep_merge(result[key], nested_override)
+            try:
+                result[key] = deep_merge(result[key], nested_override)
+            except RecursionError:
+                # Only the top-level call has the file, where the stack has unwound to word it
+                if source is None:
+                    raise
+                raise config_files.unbuildable_value_error(
+                    source, config_files.value_line(nested_override)
+                ) from None
         else:
             result[key] = val
     return result
@@ -299,19 +312,19 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
     return invalid
 
 
-def _holds_location(data: object, location: tuple[object, ...]) -> bool:
-    """Whether ``data`` holds ``location``: each part is a key of the mapping reached so far, and
-    a value that is not a mapping (a list, whose item the location goes on to name) ends the walk
-    held."""
+def _held_value(data: object, location: tuple[object, ...]) -> object:
+    """The value ``data`` holds at ``location``: each part is a key of the mapping reached so far,
+    and a value that is not a mapping (a list, whose item the location goes on to name) ends the
+    walk at that value; ``config_files.NOT_FOUND`` when a mapping reached lacks a part."""
     current = data
     for part in location:
         if not isinstance(current, dict):
-            return True
+            return current
         mapping = cast("dict[object, object]", current)
         if part not in mapping:
-            return False
+            return config_files.NOT_FOUND
         current = mapping[part]
-    return True
+    return current
 
 
 def _config_key(location: tuple[object, ...]) -> str:
@@ -335,6 +348,7 @@ def _format_config_validation_error(
     project_path: pathlib.Path,
     project_data: dict[str, Any],
     global_path: pathlib.Path,
+    global_data: dict[str, Any],
 ) -> str:
     """The words of the merged config ``merged`` the model refuses: one clause per error, in the
     model's order, joined by ``". "``.
@@ -359,8 +373,9 @@ def _format_config_validation_error(
     (``display.holds_a_container_twice``), as aliases share one, shows by its kind alone
     (``display.remote_value_kind``): its text writes the shared one each time. Any other value
     shows as ``display.config_value_repr`` gives it. A refused value or key too deep to show on
-    Python's stack is refused as ``config_files.unbuildable_value_error`` at the line where it
-    starts (``config_files.value_line``), naming the file that holds it. A remote's rule shows a
+    Python's stack is refused as ``config_files.unbuildable_value_error``, naming the selected
+    file and its own recorded start line. If merging lost that record, the selected file's
+    value supplies the line (``_held_value``, ``config_files.value_line``). A remote's rule shows a
     refused URL as ``display.redact_remote_url`` gives it
     (``remote.config.validate_remote_url``). Other URLs follow
     ``display.redact_url_credentials``'s policy. These apply to library callers too.
@@ -382,7 +397,9 @@ def _format_config_validation_error(
         refusals.append(_Refusal(location, detail["input"], _model_rule(detail)))
     clauses = list[str]()
     for location, value, rule, is_key in refusals:
-        path = project_path if _holds_location(project_data, location) else global_path
+        path, held = project_path, _held_value(project_data, location)
+        if held is config_files.NOT_FOUND:
+            path, held = global_path, _held_value(global_data, location)
         try:
             if location[:1] == ("remotes",):
                 shown = _shown_remote(value)
@@ -396,7 +413,7 @@ def _format_config_validation_error(
                 shown = display.config_value_repr(value)
         except RecursionError:
             raise config_files.unbuildable_value_error(
-                path, config_files.value_line(value)
+                path, config_files.value_line(value, fallback=held)
             ) from None
         clauses.append(
             f"Invalid config {_config_key(location)} in {path}: {shown}; "
@@ -411,10 +428,10 @@ def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
     global_path = config_files.get_global_config_path()
     global_data = load_config_file(global_path)
     unset_nested(global_data, ["core", "state_dir"])
-    merged = deep_merge(defaults, global_data)
+    merged = deep_merge(defaults, global_data, source=global_path)
     project_path = get_local_config_path(root)
     project_data = load_config_file(project_path)
-    merged = deep_merge(merged, project_data)
+    merged = deep_merge(merged, project_data, source=project_path)
     try:
         return models.PivotConfig.model_validate(merged)
     except pydantic.ValidationError as e:
@@ -423,7 +440,9 @@ def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
     # as written, is neither the cause nor the context of the config error, nor of an error the
     # wording raises
     raise exceptions.ConfigValidationError(
-        _format_config_validation_error(error, merged, project_path, project_data, global_path)
+        _format_config_validation_error(
+            error, merged, project_path, project_data, global_path, global_data
+        )
     )
 
 
@@ -433,7 +452,8 @@ def get_merged_config() -> models.PivotConfig:
     A global ``core.state_dir`` is left out, so the merged config is the one in effect. A value
     the config model refuses raises ``ConfigValidationError`` naming its key, its file and the
     rule (``_format_config_validation_error``), a config file that is not UTF-8 raises a
-    ``ConfigError`` naming the file, and so does a refused value too deep to show.
+    ``ConfigError`` naming the file, and so do a refused value too deep to show and mappings
+    both files hold too deep to merge (``deep_merge``).
     Results are cached to avoid repeated disk I/O within a single command. Call
     clear_config_cache() to reset (e.g., in tests). The cache is process-wide, so it holds
     nothing derived from the state directory: an unset ``cache.dir`` keeps the model default and

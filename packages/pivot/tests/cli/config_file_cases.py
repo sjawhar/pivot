@@ -27,6 +27,20 @@ def lists_chained(levels: int) -> str:
     )
 
 
+def mappings_chained(prefix: str, levels: int) -> str:
+    """``levels`` mappings under `<prefix>anchors`, each holding the one before it at `k` by an
+    alias: `<prefix>0` holds `v: 1` on line 2, and `<prefix><n>` starts on line `n + 2`; then the
+    last as the value of `target`, on the next line, so `target` nests ``levels`` deep."""
+    return (
+        f"{prefix}anchors:\n  {prefix}0: &{prefix}0 {{v: 1}}\n"
+        + "".join(
+            f"  {prefix}{level}: &{prefix}{level} {{k: *{prefix}{level - 1}}}\n"
+            for level in range(1, levels)
+        )
+        + f"target: *{prefix}{levels - 1}\n"
+    )
+
+
 TIMESTAMPS = b"remotes:\n  a: 2026-01-01T00:00:00Z\nfoo: 2026-01-01T00:00:00Z\n"
 URL_KEY_RESOURCES = b"resources:\n  'https://someuser@h': 1\n"
 URL_KEYS_AT_TOP_AND_IN_A_LIST = (
@@ -93,3 +107,4 @@ DOUBLING_CHAIN_UNDER_REMOTES = (
 )
 DOUBLING_CHAIN_AT_CACHE_DIR = f"cache: {{dir: {_DOUBLING_CHAIN}}}\n".encode()
 DOUBLING_CHAIN_AT_A_RESOURCE = f"resources: {{a: {_DOUBLING_CHAIN}}}\n".encode()
+DOUBLING_CHAIN_AT_A_CHECKOUT_MODE_ITEM = f"cache: {{checkout_mode: [{_DOUBLING_CHAIN}]}}\n".encode()

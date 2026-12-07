@@ -463,13 +463,16 @@ def unbuildable_value_error(source: object, line: int) -> exceptions.ConfigError
     return exceptions.ConfigError(f"Invalid YAML in {source}: {_BuildError(line)}")
 
 
-def value_line(value: object) -> int:
-    """The line from 1 where ``value``, read from a config file, starts: ruamel records it, from 0
-    (``.lc.line``), on each list, mapping, set and ordered map it builds, an alias's value at its
-    anchor. Any other value, a ``!!pairs`` value (a plain list) included, records none and takes
-    line 1."""
-    if isinstance(value, ruamel.yaml.comments.CommentedBase) and value.lc.line is not None:
-        return value.lc.line + 1
+def value_line(value: object, *, fallback: object = None) -> int:
+    """The line from 1 where ``value`` starts, or ``fallback`` when the value has no record.
+
+    ruamel records the starting line on its containers, at the anchor for an alias. A merge
+    can create a plain dict with no record, so its original source value supplies the fallback.
+    If neither value has a recorded line, return 1.
+    """
+    for item in (value, fallback):
+        if isinstance(item, ruamel.yaml.comments.CommentedBase) and item.lc.line is not None:
+            return item.lc.line + 1
     return 1
 
 
