@@ -1,8 +1,9 @@
 """Two clones of one project share run-cache rows through the remote: the subprocess rows of
 Tables A (A21, A23, A25, A28), B (pushing a stage's row: B3, B9's command half, B13-B15, B19-B23,
 B27-B29's end-to-end halves, B36, B46-B48), C (``pivot status --remote-run-cache`` agrees with the
-run it predicts), D (``pivot pull --remote-run-cache``) and G (a restored row's run id and
-prune).
+run it predicts), D (``pivot pull --remote-run-cache``, with L10, the requests at once of its
+walk and downloads, and U4, a URL credential in its line for a stage it fetches no row for) and G
+(a restored row's run id and prune).
 
 Each test drives the installed ``pivot`` (``helpers.run_pivot``) as a user does. The project is
 committed with its remote (``.pivot/config.yaml``) and no lock, cache or state; clone A, at one
@@ -10,7 +11,9 @@ path, runs it and pushes its objects and run-cache rows (``pivot push --remote-r
 clone B, at another path and depth, starts from the commit alone. The remote is a bucket on the
 in-process moto server (``moto_services``), or on fake-gcs-server (``gcs_bucket``, which needs
 Docker: skipped without it, run in CI). Each stage function appends its name to a log outside
-both clones, so a test sees which stages ran.
+both clones, so a test sees which stages ran. L10 and U4 drive the same command through a probe
+(``python -c``) that runs ``pivot``'s CLI: L10's logs each HTTP request its S3 client sends, and
+U4's makes its S3 backend's row read fail.
 
 This module imports no module that v0.11.3 lacks (``pivot.remote.run_cache`` is new): there it
 collects, and each test fails on the option, the row layout or the restore it names. Keys are
@@ -21,13 +24,16 @@ computed inside test bodies (``run_history.stage_run_key``, ``keys.run_cache_key
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
+import urllib.parse
 import uuid
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
@@ -2381,5 +2387,260 @@ def test_pull_from_an_unreachable_remote_files_nothing_and_fails(
     assert warning.endswith(tail), warning
     detail = warning.removeprefix(head).removesuffix(tail)
     assert f"Error: {detail}" in pulled.stderr.splitlines(), pulled.stderr
+    assert _filed_rows(made.b) == {}
+    assert _cache_objects(made.b) == set()
+
+
+# A project of two stages that read in.txt and not each other: p/flat writes three file outputs,
+# and p/trees three directory outputs of two files each. No two of its files hold the same bytes.
+_WIDE_PIPELINE = """\
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, directory, stage
+
+
+class Flat(TypedDict):
+    one: str
+    two: str
+    three: str
+
+
+class Trees(TypedDict):
+    left: Annotated[dict[str, str], directory]
+    middle: Annotated[dict[str, str], directory]
+    right: Annotated[dict[str, str], directory]
+
+
+@stage
+def flat(text: str) -> Flat:
+    return Flat(one=text + "one", two=text + "two", three=text + "three")
+
+
+@stage
+def trees(text: str) -> Trees:
+    return Trees(
+        left={"a.txt": text + "left a", "b.txt": text + "left b"},
+        middle={"a.txt": text + "middle a", "b.txt": text + "middle b"},
+        right={"a.txt": text + "right a", "b.txt": text + "right b"},
+    )
+
+
+with Pipeline("p") as pipeline:
+    text = pipeline.input("in.txt", t=str)
+    flat(text)
+    trees(text)
+"""
+_WIDE_STAGES = ("p/flat", "p/trees")
+
+# `python -c _REQUEST_LOG_PROBE <log> <pivot argument>...` runs `pivot` with each HTTP request its
+# S3 client sends (aiobotocore's ``AIOHTTPSession.send``, the network boundary) logged to <log> as
+# it starts and as it ends, one JSON line ``[number, started, method, url]`` each; the request
+# itself goes to the server unchanged
+_REQUEST_LOG_PROBE = r"""
+import functools
+import itertools
+import json
+import sys
+import unittest.mock
+
+from aiobotocore import httpsession
+
+from pivot import cli
+
+log = open(sys.argv.pop(1), "a", buffering=1)
+numbers = itertools.count()
+send = httpsession.AIOHTTPSession.send
+
+
+@functools.wraps(send)
+async def logged(self, request):
+    number = next(numbers)
+    log.write(json.dumps([number, True, request.method, request.url]) + "\n")
+    try:
+        return await send(self, request)
+    finally:
+        log.write(json.dumps([number, False, request.method, request.url]) + "\n")
+
+
+with unittest.mock.patch.object(httpsession.AIOHTTPSession, "send", logged):
+    cli.cli()
+"""
+
+
+class _Sent(NamedTuple):
+    """One line ``_REQUEST_LOG_PROBE`` logged: a request, as it started or as it ended."""
+
+    number: int  # the request's place among those the command sent
+    started: bool  # logged as it started, else as it ended
+    method: str
+    url: str
+
+
+def _sent(log: pathlib.Path) -> list[_Sent]:
+    """Each line ``_REQUEST_LOG_PROBE`` logged to ``log``, in order."""
+    return [_Sent(*json.loads(line)) for line in log.read_text().splitlines()]
+
+
+def _request_kind(sent: _Sent, listings: frozenset[str]) -> str:
+    """What ``sent`` asked the remote for: whether objects exist (``exists``: a HEAD of one, or the
+    names under a prefix), a stage's row (``row``), or the bytes of an object, a directory's
+    listing of ``listings`` (``listing``) or any other (``file``). Any other request is named by
+    its method and path."""
+    url = urllib.parse.urlsplit(sent.url)
+    path = urllib.parse.unquote(url.path)
+    key = path.partition(f"/{_PREFIX}")[2]
+    if sent.method == "HEAD" or "list-type" in urllib.parse.parse_qs(url.query):
+        return "exists"
+    if key.startswith("ac/"):
+        return "row"
+    if key.startswith("files/"):
+        return "listing" if key.removeprefix("files/").replace("/", "") in listings else "file"
+    return f"{sent.method} {path}"
+
+
+def _peaks(sent: list[_Sent], listings: frozenset[str]) -> dict[str, int]:
+    """The most requests of each kind (``_request_kind``) that ``sent``, a probe's log, held in
+    flight at once."""
+    held = collections.Counter[str]()
+    peaks = dict[str, int]()
+    for entry in sent:
+        kind = _request_kind(entry, listings)
+        held[kind] += 1 if entry.started else -1
+        peaks[kind] = max(peaks.get(kind, 0), held[kind])
+    return peaks
+
+
+# The most requests of each kind a pull of the wide project holds in flight at once: one at a
+# time, two at a time, or each batch whole. Its rows are read one at a time. Its largest batches
+# are p/trees's: whether its 6 files exist, its 3 listings, and its 9 objects (3 listings, 6
+# files). p/flat's 3 objects are files alone, so a limit of 2 holds two files at once even when
+# p/trees's 9 objects pair a listing with a file. Each batch is above 2 and below `remote.jobs`'
+# default (20).
+_ONE_AT_ONCE = {"row": 1, "exists": 1, "listing": 1, "file": 1}
+_TWO_AT_ONCE = {"row": 1, "exists": 2, "listing": 2, "file": 2}
+_EACH_BATCH_WHOLE = {"row": 1, "exists": 6, "listing": 3, "file": 6}
+
+
+@pytest.mark.parametrize(
+    ("settings", "options", "peaks"),
+    [
+        pytest.param({}, ("-j", "1"), _ONE_AT_ONCE, id="explicit-1"),
+        pytest.param({}, ("-j", "2"), _TWO_AT_ONCE, id="explicit-2"),
+        pytest.param({"remote.jobs": "1"}, (), _ONE_AT_ONCE, id="config-1"),
+        pytest.param({"remote.jobs": "2"}, (), _TWO_AT_ONCE, id="config-2"),
+        pytest.param(
+            {"remote.jobs": "1"}, ("-j", "2"), _TWO_AT_ONCE, id="explicit-2-over-config-1"
+        ),
+        pytest.param(
+            {"remote.jobs": "2"}, ("-j", "1"), _ONE_AT_ONCE, id="explicit-1-over-config-2"
+        ),
+        pytest.param({}, (), _EACH_BATCH_WHOLE, id="default"),
+    ],
+)
+def test_row_enabled_pull_honors_the_download_jobs_limit(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    settings: dict[str, str],
+    options: tuple[str, ...],
+    peaks: dict[str, int],
+) -> None:
+    """L10: clone A ran the wide project with `pivot repro --push`; clone B, with ``settings`` in
+    its config, has no lock. `pivot pull --remote-run-cache` in clone B, with ``options``, holds
+    no more requests of each kind in flight at once than its download limit: --jobs, else
+    `remote.jobs`, else that key's default. That bounds the walk's existence checks and listing
+    downloads as it bounds the objects the pull then downloads. The pull still files each row
+    and caches every object the rows name."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _WIDE_PIPELINE)
+    _pushed(made, bucket)
+    for key, value in settings.items():
+        helpers.ok(helpers.run_pivot(made.b, made.home, "config", "set", key, value))
+    log = tmp_path / "requests.jsonl"
+
+    pulled = helpers.run_cli(
+        made.b,
+        made.home,
+        sys.executable,
+        "-c",
+        _REQUEST_LOG_PROBE,
+        str(log),
+        "pull",
+        "--remote-run-cache",
+        *options,
+        extra_env=bucket.remote.env,
+    )
+
+    helpers.ok(pulled)
+    lines = pulled.stdout.splitlines()
+    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(2, 0)], pulled.stdout
+    assert sorted(lines[2:]) == [_fetched_note(stage) for stage in _WIDE_STAGES], pulled.stdout
+    assert _filed_rows(made.b) == _filed_as_remote(bucket, made, _WIDE_STAGES)
+    assert _object_keys(_cache_objects(made.b)) == _bucket_keys(bucket, f"{_PREFIX}files/")
+    listings = frozenset(_output_hashes(made.a, "p/trees"))
+    assert _peaks(_sent(log), listings) == peaks
+
+
+# A password, a URL whose user-info holds it, and the URL as output shows it (the dummy values
+# of ``test_cli_output_safety``)
+_SECRET = "SECRETTOKEN123"
+_CREDENTIAL_URL = f"https://user:{_SECRET}@host.example/repo.git"
+_REDACTED_URL = "https://***@host.example/repo.git"
+
+# `python -c _ROW_READ_FAILURE_PROBE <cause> <pivot argument>...` runs `pivot` with each row read
+# of its S3 backend (``S3Remote.get_run_cache_body``) failing with ``ConnectionError(<cause>)``,
+# an error the backend does not name as its own, as the push probe of
+# ``tests/engine/test_push_on_completion`` makes the backend's existence check fail
+_ROW_READ_FAILURE_PROBE = r"""
+import sys
+import unittest.mock
+
+from pivot import cli
+from pivot.remote import storage
+
+cause = sys.argv.pop(1)
+with unittest.mock.patch.object(
+    storage.S3Remote, "get_run_cache_body", autospec=True, side_effect=ConnectionError(cause)
+):
+    cli.cli()
+"""
+
+
+@pytest.mark.parametrize(
+    "options", [pytest.param((), id="pull"), pytest.param(("--dry-run",), id="dry-run")]
+)
+def test_pull_row_miss_explanations_hide_url_credentials(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], options: tuple[str, ...]
+) -> None:
+    """U4: clone A ran the chain with `pivot repro --push`; clone B has no lock. In clone B,
+    `pivot pull --remote-run-cache p/first`, or its dry run, reads p/first's row, and the read
+    fails with a connection error the backend does not name, whose second line names a URL with
+    a password in it. The walk explains p/first with that cause. The pull's line for p/first
+    gives the cause on its two lines, the URL's user-info hidden, and no output holds the
+    password. The pull exits 0, runs no stage, and files and caches nothing."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+
+    pulled = helpers.run_cli(
+        made.b,
+        made.home,
+        sys.executable,
+        "-c",
+        _ROW_READ_FAILURE_PROBE,
+        f"the connection was reset\nwhile reading {_CREDENTIAL_URL}",
+        "pull",
+        "--remote-run-cache",
+        *options,
+        "p/first",
+        extra_env=bucket.remote.env,
+    )
+
+    helpers.ok(pulled)
+    lines = pulled.stdout.splitlines()
+    (at,) = [index for index, line in enumerate(lines) if line.startswith("  p/first: ")]
+    assert lines[at].endswith("the connection was reset"), pulled.stdout
+    assert lines[at + 1] == f"while reading {_REDACTED_URL}", pulled.stdout
+    assert _SECRET not in pulled.stdout + pulled.stderr
+    assert _ran(made.log) == list(_CHAIN), "no stage ran in clone B"
     assert _filed_rows(made.b) == {}
     assert _cache_objects(made.b) == set()
