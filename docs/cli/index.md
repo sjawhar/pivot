@@ -1010,6 +1010,9 @@ Import reads only the source config's default remote and `core.state_dir`, refus
 remote URL that is not text by its kind, and ignores a non-null `core.state_dir` that is not
 text with a warning that names its kind.
 
+Import accepts text URLs written with YAML anchors, aliases, or block scalars and records them as
+plain text in the `.pvt` sidecar without changing their URL content.
+
 ```bash
 pivot import REPO_URL ARTIFACT --out PATH [OPTIONS]
 ```

@@ -139,7 +139,7 @@ async def read_remote_config(
 
 
 def _default_remote_url(repo_url: str, config_data: dict[str, object]) -> str:
-    """Read and validate only the source's chosen remote, without coercing values."""
+    """Read and validate only the source's chosen remote, refusing non-text values."""
     remotes_raw = config_data.get("remotes")
     if not isinstance(remotes_raw, dict) or not remotes_raw:
         raise exceptions.RemoteError("Remote config has no remotes")
@@ -167,7 +167,8 @@ def _default_remote_url(repo_url: str, config_data: dict[str, object]) -> str:
         value = remotes_data[default_remote]
 
     _ = remote_config.validate_remote_value(value)
-    url = cast("str", value)
+    # Round-trip YAML scalar subclasses are not supported by the safe .pvt sidecar dumper.
+    url = str.__str__(cast("str", value))
     logger.info("Using source remote: %s", url)
     return url
 
