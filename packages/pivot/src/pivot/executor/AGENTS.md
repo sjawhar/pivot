@@ -67,51 +67,62 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   class, which any other form leaves alone, and its private class tracker
   `_DYNAMIC_CLASS_TRACKER_BY_ID`, which `core.py` reads at import, refusing a release without it
   with an `ImportError` that names the supported range (`core._SUPPORTED_CLOUDPICKLE`).
-  `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them and for those the next item
-  names (keep that constant in step); check each before widening it.
+  `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them and for the function
+  internals below (keep that constant in step); check each before widening it.
   `test_worker_pickling.py` fails on a cloudpickle release that changes either, and its control
   fails on one that builds such a class by itself.
+  The worker's pools also read cloudpickle's private reduce value of a function
+  (`Pickler._dynamic_function_reduce`, `core._FunctionReduce`), which
+  `core._JobPickler._dynamic_function_reduce` refuses with a `PicklingError` in any other form for
+  a function that has a module version, and its private `_make_function`, `_function_setstate` and
+  `_module_reduce`, which `core.py` reads at import with the same refusal as the class tracker.
+  `test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads` calls that method
+  directly, so it fails on a release that renames it or changes its reduce value.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
   stage's `concurrent.futures` and `multiprocessing` pools pickle. Why each is there, what goes by
   value and how a pool's child loads it: the docstrings of `core._init_worker`,
-  `core._forking_reducer_override`, `core._JobPickler` and `core._load_by_value`, and
-  `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a stage's pool"). Keep:
-  - The override sends with `core._JobPickler` a class, a function or a `typing.TypeVar` outside
-    module `builtins` that `core._sent_by_value` accepts, and an object whose exact type is in
-    `core._TYPES_ONLY_CLOUDPICKLE_PICKLES`. It returns `NotImplemented` for everything else, which
-    then pickles as the standard library pickles it, byte for byte
-    (`test_a_stage_pool_pickles_everything_else_as_the_standard_library_does`). loky's own queues
-    and process start use loky's pickler, not `ForkingPickler`.
+  `core._forking_reducer_override`, `core._JobPickler`, `core._load_by_value` and
+  `core._module_version`, and `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a
+  stage's pool"). Keep:
+  - The override returns `NotImplemented` for every object it does not send by value, so that
+    object pickles as the standard library pickles it, byte for byte
+    (`test_a_stage_pool_pickles_everything_else_as_the_standard_library_does`).
   - The override sorts an object by `type(obj)` alone and hashes no type itself
-    (`core._CLASS_FUNCTION_OR_TYPEVAR`, `core._TYPE_IDS_ONLY_CLOUDPICKLE_PICKLES`). The search for
-    a module version's namespace judges by type too (`core._of_type`) and reads each module's
-    dictionary through `core._MODULE_DICT`. Guards:
+    (`core._CLASS_FUNCTION_OR_TYPEVAR`, `core._TYPE_IDS_ONLY_CLOUDPICKLE_PICKLES`), and the search
+    for a module version's namespace (`core._imported_namespace`, `core._module_version`,
+    `core._code_reached`) judges by type too (`core._of_type`). `core.py` reads every module
+    dictionary it keeps, makes for a job or sends through `core._MODULE_DICT`. Guards:
     `test_a_stage_pool_pickles_an_object_whose_class_read_raises_as_the_standard_library_does`,
     `test_a_stage_pool_hashes_the_type_of_what_it_leaves_to_the_standard_library_as_it_does`,
     `test_a_module_whose_dict_read_raises_takes_what_its_version_loads_next`.
-  - Change nothing `core.Pickler` defines, its `reducer_override` and probes
-    (`core._SubclassProbe`) included: the coordinator sends each stage with it, and
-    `core._JobPickler` inherits it, so a worker sends by value by the rule the coordinator sent by.
-    `core._sent_by_value` and `core._module_holding` keep cloudpickle's `isinstance` reads
-    (`test_sent_by_value_agrees_with_what_cloudpickle_sends`).
-  - `core._JobPickler` keeps the reducers of the `ForkingPickler` dump it serves, so a captured
-    `Queue` or `Pipe` passes its descriptors, but not its reducer of `functools.partial` (its
-    docstring says why).
-  - A worker keeps a module version's namespace and module only for the length of a job and none
-    outside one (`core._job_scope`, `core._namespace_of_version`). A pool's `spawn` or
-    `forkserver` child keeps one per version (`core._MODULES`). A load sets only the names a
-    namespace did not hold before its message (`core._names_not_held`,
-    `core._HELD_BEFORE_MESSAGE`).
+  - `core._JobPickler` subclasses `core.Pickler` and keeps the `reducer_override` it inherits,
+    whose class state goes through `core._class_state_in_two_steps` and `core._SubclassProbe`, so a
+    worker sends by value by the rule the coordinator sent by: a change to `core.Pickler` changes
+    both what the coordinator sends and what a worker's pools send by value. `core._sent_by_value`,
+    which the coordinator's pickler, `job_reducers` and the override share, answers as cloudpickle
+    would (`test_sent_by_value_agrees_with_what_cloudpickle_sends`); it and `core._module_holding`
+    read `__class__` through `isinstance`, as cloudpickle does, which no test pins.
+  - `core._JobPickler` uses the reducers of the `ForkingPickler` dump it serves, but not its
+    reducer of `functools.partial` (its docstring says why):
+    `test_a_stage_pool_sends_a_connection_a_copy_captures_as_the_standard_library_does`,
+    `test_a_stage_pool_sends_a_partial_a_copy_holds_with_its_attributes`.
+  - A worker keeps nothing for a module version outside a job, and a pool's `spawn` or
+    `forkserver` child keeps one namespace per version, which its loads share:
+    `test_a_worker_between_jobs_keeps_nothing_it_loads`,
+    `test_a_module_global_an_initializer_sets_is_the_one_its_tasks_read`.
 
-  What a pool's child gets: a `memoryview` as `bytes`; a `weakref.WeakSet` with only the members
-  the loading process already holds by another reference (a function or an instance sent beside
-  it in the same message is another copy, which it does not keep); a text file open for reading
-  only as an `io.StringIO` of its whole decoded text at the character the sender had read to
-  (`core._reduce_text_file`, `core._copy_splitting_as`); a `typing.TypeVar` that no module holds by
-  its name, by value (`core._sent_by_value`). `sys.stdin`, `sys.stdout` and `sys.stderr` keep
-  cloudpickle's handling. Any other text file whose mode holds `+` is refused: `TypeError` where
-  the override meets it, `pickle.PicklingError` holding that message inside what goes by value.
+  What a pool's child gets for the listed types: a `memoryview` as `bytes`; an
+  `abc.abstractproperty` as a `property`; a `weakref.WeakSet` with only the members the loading
+  process already holds by another reference (a function or an instance sent beside it in the same
+  message is another copy, which it does not keep); a text file open for reading only as an
+  `io.StringIO` of its whole decoded text at the character the sender had read to
+  (`core._reduce_text_file`, `core._copy_splitting_as`); every other listed type as an object of
+  its own type, as the samples in `_ONLY_CLOUDPICKLE_PICKLES` of `test_worker_pickling.py` check.
+  A `typing.TypeVar` that no module holds by its name goes by value (`core._sent_by_value`).
+  `sys.stdin`, `sys.stdout` and `sys.stderr` keep cloudpickle's handling. Any other text file
+  whose mode holds `+` is refused: `TypeError` where the override meets it, `pickle.PicklingError`
+  holding that message inside what goes by value.
   `test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles` holds
   `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` to cloudpickle's table less the types plain
   `ForkingPickler` pickles, so it fails on a cloudpickle release that adds a type to that table,
@@ -135,12 +146,11 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     goes as that function
     (`test_the_pickler_sends_a_wrapt_wrapped_global_function_as_cloudpickle_does`), and a lazy
     proxy loads its target (`core._of_type` says why the override's own reads avoid it).
-  - `core.py` also reads cloudpickle's private reduce value of a function
-    (`Pickler._dynamic_function_reduce`, `core._FunctionReduce`), `_make_function`,
-    `_function_setstate` and `_module_reduce`, and refuses at import a release without them, as
-    for the class tracker (the comment below `core._SUPPORTED_CLOUDPICKLE`).
-    `test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_reads` fails on a
-    release that changes the reduce value of a function.
+  - The override does not reach loky's own queues and process start, which use loky's pickler.
+
+  Tests: `tests/execution/test_worker_pickling.py` (the override's unit tests) and
+  `tests/integration/test_stage_process_pools.py` (each kind of pool a stage can start, under
+  `pivot repro` and `pivot run`).
 - A job waits for its process pools and child processes right after the stage function returns or
   raises, before outputs are read or written (`worker._wait_for_stage_pools`). How it drains
   executors, pools and children: the docstrings of `worker._drain_executors`,
@@ -154,19 +164,21 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   - Read candidate children before their owners, and an executor's workers under the lock
     `worker._EXECUTOR_MODULES` names. Leave every `LokyProcess` alone, of loky and of joblib's
     copy. Never import joblib, and read nothing of its copy but that class.
-  - `test_job_end_wait_executor_record_cases_cover_every_executor_module`,
-    `test_job_end_wait_process_executor_private_records_match_cpython_and_loky`,
+  - A module added to `worker._EXECUTOR_MODULES` needs a case in `_EXECUTOR_RECORD_CASES` of
+    `test_worker_pickling.py`
+    (`test_job_end_wait_executor_record_cases_cover_every_executor_module`).
+  - `test_job_end_wait_process_executor_private_records_match_cpython_and_loky`,
     `test_job_end_wait_process_pool_private_records_match_cpython` and
     `test_job_end_wait_process_manager_private_records_match_cpython` check the CPython 3.13 and
-    supported loky records; run them before moving those version bounds.
+    supported loky records on live executors, pools and managers; run them before moving those
+    version bounds.
 
   Its four limits, stated in that section: a thread that outlives its stage; module state in the
   children of a pool kept open across jobs; a message a child left in a queue, pipe or connection
   that outlives the job; and loky processes outside a `loky` executor the stage shut down.
 
-  Tests: `tests/execution/test_worker_pickling.py` (the override's and the wait's unit tests) and
-  `tests/integration/test_stage_process_pools.py` (each kind of pool a stage can start, under
-  `pivot repro` and `pivot run`).
+  Tests: the job-end wait's unit tests in `tests/execution/test_worker_pickling.py`, and
+  `tests/integration/test_stage_process_pools.py`.
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker
