@@ -217,7 +217,8 @@ REMEDY_LOCK_LISTING = (
     + "writes a new current lock, with its listings, for a\nstage the pipeline still has. If no "
     + "copy is left and no pipeline declares the lock's\nstage, the last way out is to remove the "
     + "lock named above. A collection can then remove\neach object that only that lock named. Then "
-    + "collect again."
+    + "collect again. A run-cache row of the same\nstage can still name that directory: the "
+    + "collection then refuses over the row and gives\nthe steps for it."
 )
 REMEDY_ROW_LISTING = (
     _LISTING_BACK

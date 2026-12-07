@@ -658,6 +658,7 @@ def _helper_overcount(
                 "If no copy is left and no pipeline declares the lock's stage",
                 "When `pivot status` reads such a stage",
                 "or the directory `.pivot/stages` when every lock there is older",
+                "A run-cache row of the same stage can still name that directory",
             ),
             id="lock",
         ),
