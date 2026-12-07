@@ -58,8 +58,13 @@ All commands support:
   shows only `<scheme>://***`, or `***` when it has no `://` or the text before it is not a
   scheme, with no bucket or prefix, whatever the reason Pivot refuses it. These remote masks
   also apply to raw config inspection. Refused remote values that are neither text nor bytes
-  show only their kind in validation errors (see `config list`).
-  An scp-like `git@host:path` is not a URL and prints as typed.
+  show only their kind in validation errors (see `config list`). An scp-like `git@host:path` is
+  not a URL: the URL rule leaves it as typed, but as a remote URL or a remote name it shows as
+  `***` (`***:<n>` for the name of a `remotes` entry in a raw listing). A remote name that no
+  remote has, given to `--remote` or read from `default_remote` (in this project, or in the
+  source repository of `pivot import`), shows as `***` in the error when it holds `@`, `:`, `/`
+  or a control character, and as written otherwise:
+  `pivot push --remote 's3://u:pw@bucket/x'` prints `Error: Remote '***' not found`.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
   character as visible text (`\x1b`), tab and newline included, so one value stays on one line
@@ -1177,8 +1182,12 @@ or it has no `://`. A list, mapping or YAML `!!set` used as a remote value shows
 including a whole `remotes` list or set; its contents are not parsed. A set shows as `a set`.
 Bytes and YAML-tagged scalars are checked through their URL text: valid URLs stay whole, and
 unsafe ones are masked. Bytes keep the `b'...'` text form, such as `b's3://good/x'` or
-`b's3://***'`. Other stored values keep the free-text URL redaction described under
-[Global Options](#global-options).
+`b's3://***'`. The `default_remote` value follows the remote name rule in `config set`,
+`config get` and `config list`, text and JSON, merged or raw: text that holds `@`, `:`, `/` or a
+control character shows as `***`, other text as written, and a value that is not text, such as a
+list or a mapping, only its kind, as one value, also in a merged-config refusal; the merged
+configuration reads bytes as text. The file keeps the value as written. Other stored values keep
+the free-text URL redaction described under [Global Options](#global-options).
 
 `--json` writes text, numbers, booleans, null, lists and mappings as JSON (a non-finite float as
 `"NaN"`, `"Infinity"` or `"-Infinity"`), and every other value, such as bytes, a YAML-tagged
@@ -1266,7 +1275,8 @@ A missing value stays `(not set)` in text and `null` in JSON. `--json` writes th
 rule of [`config list --json`](#pivot-config-list): a value JSON cannot hold, such as bytes, a
 YAML-tagged scalar, a date, a timestamp or a set, as the exact text ordinary output shows,
 including the `b'...'` wrapper for bytes, and a mapping key that is not text or that holds `://`
-as that rule writes it.
+as that rule writes it. A `default_remote` value that is not text, bytes and tagged scalars
+included, shows only its kind in text and JSON (see [`pivot config list`](#pivot-config-list)).
 
 ---
 

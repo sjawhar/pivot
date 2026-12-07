@@ -339,10 +339,13 @@ def _format_config_validation_error(
     it. The project file is named when ``project_data`` (the project file's data as its read
     returned it) holds the location, else the global file. Control characters in a key or a
     rule are escaped, so the words stay on one line. A value under ``remotes``, the whole field
-    or one entry, shows as ``_shown_remote`` gives it, and any other value as
-    ``display.config_value_repr`` gives it. A remote's rule shows a refused URL as
-    ``display.redact_remote_url`` gives it (``remote.config.validate_remote_url``). Other URLs
-    follow ``display.redact_url_credentials``'s policy. These apply to library callers too.
+    or one entry, shows as ``_shown_remote`` gives it; a value at ``default_remote``, which the
+    model refuses only when it is not text, shows by its kind alone
+    (``display.remote_value_kind``): a list or a mapping can hold a URL whose credentials no
+    redaction of its text finds. Any other value shows as ``display.config_value_repr`` gives
+    it. A remote's rule shows a refused URL as ``display.redact_remote_url`` gives it
+    (``remote.config.validate_remote_url``). Other URLs follow
+    ``display.redact_url_credentials``'s policy. These apply to library callers too.
     """
     refusals = list[_Refusal]()
     # Each mapping field met, and whether the refusals of its entries stand for its errors
@@ -362,11 +365,12 @@ def _format_config_validation_error(
     clauses = list[str]()
     for location, value, rule in refusals:
         path = project_path if _holds_location(project_data, location) else global_path
-        shown = (
-            _shown_remote(value)
-            if location[:1] == ("remotes",)
-            else display.config_value_repr(value)
-        )
+        if location[:1] == ("remotes",):
+            shown = _shown_remote(value)
+        elif location == ("default_remote",):
+            shown = display.remote_value_kind(value)
+        else:
+            shown = display.config_value_repr(value)
         clauses.append(
             f"Invalid config {_config_key(location)} in {path}: {shown}; "
             + display.escape_control(rule)

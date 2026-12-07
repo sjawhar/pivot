@@ -101,7 +101,7 @@ def add_remote(name: str, url: str) -> None:
     validate_remote_url(url)
     key = f"remotes.{name}"
     config_io.set_config_value(key, config_models.validate_config_value(key, url))
-    logger.info(f"Added remote '{name}': {url}")
+    logger.info(f"Added remote '{display.redact_remote_name(name)}': {url}")
 
 
 def remove_remote(name: str) -> None:
@@ -109,24 +109,27 @@ def remove_remote(name: str) -> None:
     names that remote, in one locked edit of the project file. A name the project file does
     not hold is refused, and the file is left as it is; when the global file holds it, the error
     names that file and the command that removes the remote there. A global file a config read
-    refuses is refused with that read's ``ConfigError``, which names the file."""
+    refuses is refused with that read's ``ConfigError``, which names the file. Each message
+    shows the name as ``display.redact_remote_name`` gives it."""
+    shown = display.redact_remote_name(name)
     with config_io.edit_config() as data:
         if not config_io.unset_nested(data, ["remotes", name]):
             _, source = config_io.get_path_value(("remotes", name))
             if source is config_models.ConfigSource.GLOBAL:
                 global_path = config_files.get_global_config_path()
                 raise exceptions.RemoteNotFoundError(
-                    f"Remote '{name}' is set in the global config {global_path}, not in the "
-                    + f"project config; remove it with 'pivot config unset --global remotes.{name}'"
+                    f"Remote '{shown}' is set in the global config {global_path}, not in the "
+                    + "project config; remove it with 'pivot config unset --global "
+                    + f"remotes.{shown}'"
                 )
-            raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
+            raise exceptions.RemoteNotFoundError(f"Remote '{shown}' not found")
         cleared = data.get("default_remote") == name
         if cleared:
             del data["default_remote"]
 
     if cleared:
-        logger.info(f"Cleared default remote (was '{name}')")
-    logger.info(f"Removed remote '{name}'")
+        logger.info(f"Cleared default remote (was '{shown}')")
+    logger.info(f"Removed remote '{shown}'")
 
 
 def list_remotes() -> dict[str, str]:
@@ -135,7 +138,8 @@ def list_remotes() -> dict[str, str]:
 
 
 def get_remote_url(name: str | None = None) -> str:
-    """Get URL for named remote or default remote."""
+    """Get URL for named remote or default remote; a name no remote has is refused, shown as
+    ``display.redact_remote_name`` gives it."""
     remotes, default = _load_remotes()
 
     if not remotes:
@@ -156,19 +160,23 @@ def get_remote_url(name: str | None = None) -> str:
                 )
 
     if name not in remotes:
-        raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
+        raise exceptions.RemoteNotFoundError(
+            f"Remote '{display.redact_remote_name(name)}' not found"
+        )
 
     return remotes[name]
 
 
 def set_default_remote(name: str) -> None:
     """Set the default remote in the project config; a name no remote has is refused before
-    anything is written."""
+    anything is written. Each message shows the name as ``display.redact_remote_name`` gives
+    it, and the file holds it as written."""
+    shown = display.redact_remote_name(name)
     if name not in list_remotes():
-        raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
+        raise exceptions.RemoteNotFoundError(f"Remote '{shown}' not found")
 
     config_io.set_config_value("default_remote", name)
-    logger.info(f"Set default remote to '{name}'")
+    logger.info(f"Set default remote to '{shown}'")
 
 
 def get_default_remote() -> str | None:
