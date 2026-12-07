@@ -4292,7 +4292,10 @@ def test_job_end_wait_joins_a_shutting_down_executor_without_reading_its_futures
 
 
 def _helper_assert_wakeup_lock(wakes_under_lock: bool, lock: threading.Lock) -> None:
-    assert lock.locked() is wakes_under_lock, "loky wakes under its shutdown lock"
+    assert lock.locked() is wakes_under_lock, (
+        "the job-end wait should hold the shutdown lock exactly when the _threads_wakeups entry "
+        "carries one"
+    )
 
 
 @pytest.mark.parametrize(
@@ -4638,10 +4641,10 @@ def _helper_start_executor(
     managers: list[_HelperManagerLoop],
     connections: list[multiprocessing.connection._ConnectionBase[Any, Any]],
 ) -> tuple[_HelperExecutor, multiprocessing.connection._ConnectionBase[Any, Any]]:
-    """Start a ``_HelperExecutor`` and its ``_HelperManagerLoop``, which the job-end wait finds in
-    ``concurrent.futures.process._threads_wakeups``, noting them and both ends of its results pipe
-    in ``executors``, ``managers`` and ``connections``; return the executor and the pipe end on
-    which the test sends its results."""
+    """Make a ``_HelperExecutor`` and start its ``_HelperManagerLoop``, which the job-end wait
+    finds in ``concurrent.futures.process._threads_wakeups``, noting them and both ends of its
+    results pipe in ``executors``, ``managers`` and ``connections``; return the executor and the
+    pipe end on which the test sends its results."""
     executor = _HelperExecutor()
     results, worker_end = multiprocessing.connection.Pipe(duplex=False)
     manager = _HelperManagerLoop(executor, results)
@@ -4655,31 +4658,33 @@ def _helper_start_executor(
     return executor, worker_end
 
 
+# What A's done callback puts on the test's queue: B's future, C's future and C's pipe end.
+type _HelperFollowUp = tuple[
+    concurrent.futures.Future[Any],
+    concurrent.futures.Future[Any],
+    multiprocessing.connection._ConnectionBase[Any, Any],
+]
+
+
 def _helper_submit_elsewhere(
     earlier: _HelperExecutor,
-    executors: list[_HelperExecutor],
-    managers: list[_HelperManagerLoop],
-    connections: list[multiprocessing.connection._ConnectionBase[Any, Any]],
+    start_executor: Callable[
+        [], tuple[_HelperExecutor, multiprocessing.connection._ConnectionBase[Any, Any]]
+    ],
     running: threading.Event,
     release: threading.Event,
     finished: threading.Event,
-    follow_ups: queue.SimpleQueue[
-        tuple[
-            concurrent.futures.Future[Any],
-            concurrent.futures.Future[Any],
-            multiprocessing.connection._ConnectionBase[Any, Any],
-        ]
-    ],
+    follow_ups: queue.SimpleQueue[_HelperFollowUp],
     _future: object,
 ) -> None:
     """A done callback that holds the manager thread until ``release``, then submits a task to
-    ``earlier`` and one to a new executor (``_helper_start_executor``) and puts both futures, with
-    the new executor's pipe end, on ``follow_ups``; it sets ``finished`` however it ends."""
+    ``earlier`` and one to a new executor and puts both futures, with the new executor's pipe end,
+    on ``follow_ups``; it sets ``finished`` however it ends."""
     running.set()
     try:
         assert release.wait(_BOUND_S), "the test should release A's callback"
         earlier_future = earlier.submit(str)
-        created, created_end = _helper_start_executor(executors, managers, connections)
+        created, created_end = start_executor()
         follow_ups.put((earlier_future, created.submit(str), created_end))
     finally:
         finished.set()
@@ -4702,22 +4707,14 @@ def test_job_end_wait_drains_work_a_done_callback_submits_to_another_or_new_exec
     callback_running = threading.Event()
     release_callback = threading.Event()
     callback_finished = threading.Event()
-    follow_ups: queue.SimpleQueue[
-        tuple[
-            concurrent.futures.Future[Any],
-            concurrent.futures.Future[Any],
-            multiprocessing.connection._ConnectionBase[Any, Any],
-        ]
-    ] = queue.SimpleQueue()
+    follow_ups = queue.SimpleQueue[_HelperFollowUp]()
 
     first = source.submit(str)
     first.add_done_callback(
         functools.partial(
             _helper_submit_elsewhere,
             earlier,
-            executors,
-            managers,
-            connections,
+            start_executor,
             callback_running,
             release_callback,
             callback_finished,
