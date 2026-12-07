@@ -42,7 +42,8 @@ def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
     gives a key none of them holds.
     """
     taken = {key for key in mapping if isinstance(key, str)}
-    # Per text, the next `n` to try: a key once taken stays taken, so a search resumes there.
+    # Per text, where its last search stopped: every `n` below it is taken, and a key once taken
+    # stays taken, so the next search for that text starts there and the work stays linear.
     next_number = dict[str, int]()
     entries = list[tuple[str, object, Any]]()
     for key, value in mapping.items():
@@ -52,13 +53,11 @@ def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
         base = _json_scalar_key(key)
         if base is None:
             base = _format_value(key)
-        shown = base
-        if shown in taken:
-            number = next_number.get(base, 1)
-            while f"{base}:{number}" in taken:
-                number += 1
-            next_number[base] = number + 1
+        shown, number = base, next_number.get(base, 1)
+        while shown in taken:
             shown = f"{base}:{number}"
+            number += 1
+        next_number[base] = number
         taken.add(shown)
         entries.append((shown, key, value))
     return entries
@@ -224,7 +223,8 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             remotes_dict = cast("dict[object, Any]", value)
             for position, (remote_name, remote_url) in enumerate(remotes_dict.items(), start=1):
                 if merged_listing:
-                    _, source = config.get_path_value(("remotes", remote_name))
+                    # The model accepts only text remote names
+                    _, source = config.get_path_value(("remotes", cast("str", remote_name)))
                 else:
                     source = scope_source
                 name = display.redact_remote_name(

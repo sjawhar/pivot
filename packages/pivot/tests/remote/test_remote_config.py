@@ -621,46 +621,60 @@ def test_add_remote_keeps_the_indent_of_the_first_comment(
     )
 
 
+@pytest.mark.parametrize(
+    ("stored", "name"),
+    [
+        pytest.param("g", "g", id="plain-name"),
+        pytest.param("'my.remote'", "my.remote", id="name-with-a-period"),
+    ],
+)
 def test_remove_remote_held_by_the_global_file_names_it_and_changes_no_file(
-    config_project: Path,
+    config_project: Path, stored: str, name: str
 ) -> None:
     """A remote only the global file holds is not in the project file: the error names the
-    global file and the command that removes the remote there, and neither file changes."""
+    global file and the command that removes the remote there, and neither file changes. The
+    global file is asked for the remote by its whole name, never split at a period."""
     global_path = config_files.get_global_config_path()
     global_path.parent.mkdir(parents=True)
-    global_path.write_text("remotes:\n  g: s3://g/p\n")
+    global_text = f"remotes:\n  {stored}: s3://g/p\n"
+    global_path.write_text(global_text)
     project_path = config_project / ".pivot" / "config.yaml"
     project_path.write_text("remotes:\n  origin: s3://b/p\n")
 
     with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
-        remote_config.remove_remote("g")
+        remote_config.remove_remote(name)
 
     message = str(exc_info.value)
     assert str(global_path) in message, message
-    assert "pivot config unset --global remotes.g" in message, message
-    assert global_path.read_bytes() == b"remotes:\n  g: s3://g/p\n"
+    assert f"pivot config unset --global remotes.{name}" in message, message
+    assert global_path.read_text() == global_text
     assert project_path.read_bytes() == b"remotes:\n  origin: s3://b/p\n"
 
 
-def test_remove_remote_held_by_the_global_file_under_a_dotted_name_names_it(
-    config_project: Path,
+@pytest.mark.parametrize(
+    ("global_bytes", "error"),
+    [
+        pytest.param(b"- g\n", "Invalid config in {}: its top level is not a mapping", id="list"),
+        pytest.param(b"remotes:\n  g: s3://\xff/p\n", "{} is not valid UTF-8", id="not-utf-8"),
+    ],
+)
+def test_remove_remote_refuses_a_global_file_it_cannot_read(
+    config_project: Path, global_bytes: bytes, error: str
 ) -> None:
-    """The global file is asked for the remote by its whole name, never split at a period: a
-    remote it holds as `my.remote` gets the error that names the global file and the command that
-    removes the remote there, and neither file changes."""
+    """Asked whether the global file holds a remote the project file lacks, a global file that
+    is not a mapping or not UTF-8 is refused in one line naming it, as every config read refuses
+    it, and neither file changes."""
     global_path = config_files.get_global_config_path()
     global_path.parent.mkdir(parents=True)
-    global_path.write_text("remotes:\n  'my.remote': s3://g/p\n")
+    global_path.write_bytes(global_bytes)
     project_path = config_project / ".pivot" / "config.yaml"
     project_path.write_text("remotes:\n  origin: s3://b/p\n")
 
-    with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
-        remote_config.remove_remote("my.remote")
+    with pytest.raises(exceptions.ConfigError) as exc_info:
+        remote_config.remove_remote("g")
 
-    message = str(exc_info.value)
-    assert str(global_path) in message, message
-    assert "pivot config unset --global remotes.my.remote" in message, message
-    assert global_path.read_bytes() == b"remotes:\n  'my.remote': s3://g/p\n"
+    assert str(exc_info.value) == error.format(global_path)
+    assert global_path.read_bytes() == global_bytes
     assert project_path.read_bytes() == b"remotes:\n  origin: s3://b/p\n"
 
 

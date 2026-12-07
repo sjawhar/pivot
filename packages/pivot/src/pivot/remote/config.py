@@ -108,7 +108,9 @@ def remove_remote(name: str) -> None:
     """Remove a remote from the project config, and the project's default remote when it
     names that remote, in one locked edit of the project file. A name the project file does
     not hold is refused, and the file is left as it is; when the global file holds it, the error
-    names that file and the command that removes the remote there."""
+    names that file and the command that removes the remote there. A global file that cannot be
+    read as a config (its top level is not a mapping, or it is not UTF-8) is refused with the
+    ``ConfigError`` naming it that every config read gives."""
     with config_io.edit_config() as data:
         if not config_io.unset_nested(data, ["remotes", name]):
             _, source = config_io.get_path_value(("remotes", name))

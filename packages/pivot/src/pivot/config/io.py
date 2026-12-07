@@ -444,18 +444,17 @@ def project_bound(root: pathlib.Path) -> Generator[None]:
             _merged_config_cache = previous
 
 
-def _resource_value(resources: dict[object, object], name: object) -> object:
+def _resource_value(resources: dict[object, object], name: str) -> object:
     """The value of the text key of ``resources`` that names the resource ``name`` under the
     model's resource-name rule, or ``config_files.NOT_FOUND``."""
-    if isinstance(name, str):
-        wanted = models.normalize_resource_name(name)
-        for key, value in resources.items():
-            if isinstance(key, str) and models.normalize_resource_name(key) == wanted:
-                return value
+    wanted = models.normalize_resource_name(name)
+    for key, value in resources.items():
+        if isinstance(key, str) and models.normalize_resource_name(key) == wanted:
+            return value
     return config_files.NOT_FOUND
 
 
-def _file_value(data: dict[str, Any], path: tuple[object, ...]) -> object:
+def _file_value(data: dict[str, Any], path: tuple[str, ...]) -> object:
     """The value at ``path`` in one config file's ``data``, or ``config_files.NOT_FOUND``."""
     current: object = data
     for index, part in enumerate(path):
@@ -469,14 +468,14 @@ def _file_value(data: dict[str, Any], path: tuple[object, ...]) -> object:
     return current
 
 
-def get_path_value(path: tuple[object, ...]) -> tuple[Any, models.ConfigSource]:
+def get_path_value(path: tuple[str, ...]) -> tuple[Any, models.ConfigSource]:
     """The value at the key path ``path`` and its source: the project file's, else the global
     file's (the merge takes the project file's value over the global file's), else the default.
 
-    Each key is compared as YAML read it, never split at a period, except a resource name (the
-    key under ``resources``): it matches a text key the model's resource-name rule gives the same
-    name. A global ``core.state_dir`` is reported with source ``global, ignored``, and the
-    ignored-value warning is issued.
+    Each key is looked up whole, never split at a period, except a resource name (the key under
+    ``resources``): it matches a text key the model's resource-name rule gives the same name. A
+    global ``core.state_dir`` is reported with source ``global, ignored``, and the ignored-value
+    warning is issued.
     """
     if path == ("core", "state_dir"):
         state_dir_mod.report_ignored_global_state_dir()
@@ -493,9 +492,8 @@ def get_path_value(path: tuple[object, ...]) -> tuple[Any, models.ConfigSource]:
 
     if path == ("cache", "dir"):
         return _default_cache_dir(), models.ConfigSource.DEFAULT
-    text_parts = [part for part in path if isinstance(part, str)]
-    key = ".".join(text_parts)
-    if len(text_parts) == len(path) and key in models.CONFIG_KEY_DESCRIPTIONS:
+    key = ".".join(path)
+    if key in models.CONFIG_KEY_DESCRIPTIONS:
         return models.get_config_default(key), models.ConfigSource.DEFAULT
 
     return None, models.ConfigSource.UNKNOWN
