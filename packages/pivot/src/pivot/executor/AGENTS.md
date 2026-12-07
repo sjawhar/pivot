@@ -106,9 +106,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     function's defaults, keyword defaults, attributes, globals and closure, and a class's
     namespace and bases: no subclass iteration method, reader or truth test runs. A class's
     namespace and bases are read through `type`'s own descriptors and each class is recorded by
-    its id, so a metaclass's `__getattribute__` and `__hash__` do not run for them; the class
-    rule (`core._sent_by_value`) still reads `__module__`, `__qualname__` and `__class__` as
-    cloudpickle does. This includes `OrderedDict`, `defaultdict` and list/dict subclasses.
+    its id, so a metaclass's `__getattribute__` and `__hash__` do not run for them. This includes
+    `OrderedDict`, `defaultdict` and list/dict subclasses.
     By-value container subclasses retain instance-state traversal too. Where the search finds
     no namespace or module, the job makes one. All are dropped when the job ends. Outside a job,
     each versioned function or module the worker loads gets a new namespace or module, which
@@ -187,7 +186,15 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     about a class, a function or a `TypeVar`, keeps `isinstance`, as `core.Pickler`'s probe and
     `job_reducers` share it; so does `core._module_holding`, for the entries of `sys.modules`, as
     cloudpickle's `_whichmodule` does: it resolves the module that holds an object, not a
-    payload's type.
+    payload's type. The override's second gate tells the types only cloudpickle pickles apart by
+    their ids (`_TYPE_IDS_ONLY_CLOUDPICKLE_PICKLES`), so the override hashes no type itself and
+    `ForkingPickler`'s own dispatch hashes the type of what it is left once. `core.py` reads the
+    dictionary of each module it keeps for a version, makes for a job or sends through
+    `ModuleType`'s own `__dict__` descriptor (`core._MODULE_DICT`), since a task can change a kept
+    module's class. `docs/architecture/execution.md` names where a handed-over object's code still
+    runs, among them the two reads accepted as a limit: `core._sent_by_value`'s reads of a class's
+    or a function's metadata (through a class's metaclass) and the string methods it calls on them,
+    and a stored key's `__eq__` when a lookup by name meets a key of the same hash.
   - The namespaces read cloudpickle internals: the reduce value its private
     `Pickler._dynamic_function_reduce` gives a function (`core._FunctionReduce`), which
     `core._JobPickler` overrides and, for a function that has a version, refuses with a

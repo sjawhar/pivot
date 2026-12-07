@@ -151,10 +151,9 @@ The search reads container elements through base implementations, including dict
 values, a function's defaults, keyword defaults, attributes, globals and closure, and a class's
 namespace and bases, without invoking a subclass's iteration methods, readers or truth tests. It
 reads a class's namespace and bases through `type`'s own descriptors and records each class by
-its id, so a metaclass's `__getattribute__` and `__hash__` do not run for them; the class rule
-still reads a class's `__module__`, `__qualname__` and `__class__` as cloudpickle does. This
-includes `OrderedDict`, `defaultdict` and list/dict subclasses. By-value container subclasses also
-retain instance-state traversal.
+its id, so a metaclass's `__getattribute__` and `__hash__` do not run for them. This includes
+`OrderedDict`, `defaultdict` and list/dict subclasses. By-value container subclasses also retain
+instance-state traversal.
 The returned code and an instance the stage built read the stage's current module values.
 Where the search finds no namespace or module of a version, the job makes one. Its end drops
 the namespaces and modules it found or made. Outside a job, each versioned function or module
@@ -169,6 +168,23 @@ that defines `__dict__` itself without a base descriptor, or a class whose only 
 `asyncio.Future`.
 A class sent by value gets the sender's class attributes on each load, undoing a task's change
 to one.
+
+The override sorts an object by `type(obj)`, never by its `__class__`, and hashes no type itself:
+it tells the types it sends with cloudpickle apart by their ids, so `ForkingPickler`'s own dispatch
+hashes the type of what the override leaves to it once, as without the override. Pivot reads the
+dictionary of each module it keeps for a version, makes for a job or sends through `ModuleType`'s
+own `__dict__` descriptor, since a task can change a kept module's class. Code of what a stage
+hands over still runs in these places: the pickle of what goes by value, which runs the reducers
+of what it reaches, as cloudpickle's does; the text-file rule above, which reads a file's `mode`
+and `name`; the error that names an object whose pickle by value failed; and two reads that Pivot
+accepts as a limit, although plain `ForkingPickler` or plain Python can succeed where they fail.
+To decide whether a function, a class or a `TypeVar` goes by value, in the override, and for a
+class or an instance's class in the search, `core._sent_by_value` reads its `__module__`, its
+`__qualname__` or `__name__` and its `__class__` through its metaclass, and calls the methods of
+the strings it reads (`==`, `hash`, `split`), as cloudpickle does, where plain pickling reads only
+a class's `__module__` and `__qualname__`. A lookup of `__name__`, `__dict__` or `__slots__` in a
+dictionary a stage handed over (a function's globals, a class's namespace) compares a stored key
+of the same hash by that key's own `__eq__`.
 
 A `fork` child copies the worker, its job (`core._job`) included, and never runs the job's end,
 so for its life what it loads goes into that job's namespaces and modules, not into ones of its

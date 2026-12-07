@@ -511,6 +511,12 @@ _TYPES_ONLY_CLOUDPICKLE_PICKLES: Final[frozenset[type]] = frozenset(
         type(collections.OrderedDict[str, int]().items()),
     }
 )
+# The ids of those types, which ``_forking_reducer_override`` looks ``type(obj)`` up by: a lookup of
+# an ``int`` hashes no type, so the override hashes no type itself, and ``ForkingPickler``'s own
+# dispatch hashes the type of what the override leaves to it once, as without the override; a
+# metaclass's ``__hash__`` can answer once and fail the next time. Each listed type is held by
+# ``_TYPES_ONLY_CLOUDPICKLE_PICKLES`` for the life of the process, so its id names no other object.
+_TYPE_IDS_ONLY_CLOUDPICKLE_PICKLES: Final = frozenset(map(id, _TYPES_ONLY_CLOUDPICKLE_PICKLES))
 
 
 def _in_builtins(code: type | _stdlib_types.FunctionType | typing.TypeVar) -> bool:
@@ -562,7 +568,7 @@ def _forking_reducer_override(
         code = cast("type | _stdlib_types.FunctionType | typing.TypeVar", obj)
         if _in_builtins(code) or not _sent_by_value(code):
             return NotImplemented
-    elif type(obj) not in _TYPES_ONLY_CLOUDPICKLE_PICKLES:
+    elif id(type(obj)) not in _TYPE_IDS_ONLY_CLOUDPICKLE_PICKLES:
         return NotImplemented
     elif type(obj) is io.TextIOWrapper:
         _refuse_file_open_for_update(obj)
@@ -717,7 +723,7 @@ class _Job:
     def namespace(self, version: _ModuleVersion) -> dict[str, object]:
         """The namespace of ``version`` during the job."""
         namespace = self._reached["namespaces"].get(version)
-        return self._made_module(version).__dict__ if namespace is None else namespace
+        return _MODULE_DICT(self._made_module(version)) if namespace is None else namespace
 
     def module(self, version: _ModuleVersion) -> _stdlib_types.ModuleType:
         """The module of ``version`` during the job."""
@@ -784,7 +790,10 @@ type _MemberRead = typing.Callable[[object], object]
 # The C members that ``_code_reached`` reads, each through the descriptor of the base type that
 # owns it: read through the object, an attribute would run a ``__getattribute__`` that a subclass
 # defines, as ``importlib.util._LazyModule``'s, which loads its module there, or that a class's
-# metaclass defines.
+# metaclass defines. This module reads the dictionary of each module it keeps, makes or sends
+# through ``_MODULE_DICT``: a module this process keeps for a version (``_MODULES``) or makes for a
+# job (``_Job``) loads back to a task or a stage, which can set its ``__class__`` to a ``ModuleType``
+# subclass whose ``__dict__`` runs code.
 _MODULE_DICT: Final = cast(
     "typing.Callable[[object], dict[str, object]]",
     vars(_stdlib_types.ModuleType)["__dict__"].__get__,
@@ -859,7 +868,7 @@ def _module_version(namespace: dict[str, object]) -> _ModuleVersion | None:
     # A snapshot, which ``tuple`` builds in C under the GIL: a pool's result thread in this process
     # can unpickle a function or a module of another version, and so add one, meanwhile.
     for version, module in tuple(_MODULES.items()):
-        if module.__dict__ is namespace:
+        if _MODULE_DICT(module) is namespace:
             return version
     record = loaded_source.coordinator_record(name)
     return None if record is None else (name, record)
@@ -1058,7 +1067,7 @@ def _empty_module(name: str) -> _stdlib_types.ModuleType:
     module = _stdlib_types.ModuleType(name)
     # ``ModuleType`` also sets ``__doc__``, ``__package__``, ``__loader__`` and ``__spec__`` to
     # None, which would count as held and keep out the values a load carries for them.
-    module.__dict__.clear()
+    _MODULE_DICT(module).clear()
     return module
 
 
@@ -1086,7 +1095,7 @@ def _namespace_of_version(version: _ModuleVersion) -> dict[str, object]:
     elif loaded_source.is_worker():
         namespace = dict[str, object]()
     else:
-        namespace = _kept_module(version).__dict__
+        namespace = _MODULE_DICT(_kept_module(version))
     _record_held_before(namespace)
     return namespace
 
@@ -1104,7 +1113,7 @@ def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
         module = _empty_module(version[0])
     else:
         module = _kept_module(version)
-    _record_held_before(module.__dict__)
+    _record_held_before(_MODULE_DICT(module))
     return module
 
 
@@ -1182,12 +1191,13 @@ def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
     task sent apart whose globals hold a project module read and set one module, as in an imported
     program; during a worker's job, the job's own copy of it. Its contents go in the state for
     ``_set_module_contents`` to set once they have unpickled (``_HELD_BEFORE_MESSAGE`` says why)."""
-    version = _module_version(module.__dict__)
+    namespace = _MODULE_DICT(module)
+    version = _module_version(namespace)
     if version is None:
         return _MODULE_REDUCE(module)
     # The contents cloudpickle sends of a module it sends by value, as its ``_module_reduce``
     # (3.1.2) makes them: ``state = obj.__dict__.copy(); state.pop("__builtins__", None)``.
-    contents = module.__dict__.copy()
+    contents = namespace.copy()
     contents.pop("__builtins__", None)
     return (_module_of_version, (version,), contents, None, None, _set_module_contents)
 
@@ -1197,7 +1207,7 @@ def _set_module_contents(module: _stdlib_types.ModuleType, contents: dict[str, o
     ``module`` each name of ``contents``, the sent module's, that its dictionary did not hold
     before the message being loaded touched it (``_HELD_BEFORE_MESSAGE``), and ``__builtins__`` as
     cloudpickle's ``dynamic_subimport`` sets it."""
-    namespace = module.__dict__
+    namespace = _MODULE_DICT(module)
     _, held = _HELD_BEFORE_MESSAGE.get()[id(namespace)]
     namespace.update(_names_not_held(contents, held))
     namespace["__builtins__"] = builtins.__dict__
