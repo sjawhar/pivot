@@ -17,11 +17,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   pydantic model's classmethod validator, held in its own schema, is not there yet. The
   executor's `job_reducers` (`core._reduce_bound_method`), which loky also uses for results,
   pickle a bound method as cloudpickle does when cloudpickle sends its class by value
-  (`core._sent_by_value`, which judges a function as well as a class: `__main__`, a registered
-  module, or a class or function no module holds by its qualified name), unless the first class
-  of its MRO that defines the name is sent by reference and gives this method by that name: while
-  the worker rebuilds a subclass that the dictionary of a base sent by value reaches, the base
-  still lacks the attributes that reach it (next item).
+  (`core._sent_by_value`: `__main__`, a registered module, or a class no module holds by its
+  qualified name), unless the first class of its MRO that defines the name is sent by reference
+  and gives this method by that name: while the worker rebuilds a subclass that the dictionary
+  of a base sent by value reaches, the base still lacks the attributes that reach it (next item).
   Every other bound method keeps loky's form, since a Cython classmethod such as
   `pd.Timestamp.now` pickles no other way.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
@@ -67,39 +66,38 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   class, which any other form leaves alone, and its private class tracker
   `_DYNAMIC_CLASS_TRACKER_BY_ID`, which `core.py` reads at import, refusing a release without it
   with an `ImportError` that names the supported range (`core._SUPPORTED_CLOUDPICKLE`).
-  `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them and for the function
-  internals that the comments around `core._SUPPORTED_CLOUDPICKLE` name (keep that constant in
+  `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them and for the internals of a
+  function's and a module's reduce that `core.py` reads (`core._FunctionReduce`,
+  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`; keep that constant in
   step); check each before widening it.
-  `test_worker_pickling.py` fails on a cloudpickle release that changes either, and its control
-  fails on one that builds such a class by itself.
+  `test_worker_pickling.py` fails on a cloudpickle release that changes either class internal or a
+  function's reduce, and its control fails on one that builds such a class by itself.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
   stage's pools pickle. How they work and their limits: their docstrings and
-  `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a stage's pool"). Rules an
+  `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a stage's pool"). Each kind of
+  pool a stage can start is tested in `tests/integration/test_stage_process_pools.py`. Rules an
   agent would miss:
-  - The override returns `NotImplemented` for every object it does not send by value, and loky's
-    own queues and process start never reach it.
-  - The override and the job-code search judge an object by `type(obj)` alone (`core._of_type`),
-    and `core.py` reads the dictionary of each module it keeps, makes for a job or sends only
-    through `core._MODULE_DICT`.
+  - The override and the job-code search (`core._code_reached`) sort an object by `type(obj)`
+    alone (`core._of_type`), but `core._sent_by_value`, which the coordinator's pickler shares,
+    reads `__class__` as cloudpickle does, which no test pins. `core.py` reads the dictionary of
+    each module it keeps, makes for a job or sends only through `core._MODULE_DICT`.
   - `core._JobPickler` subclasses `core.Pickler`, so a change to `core.Pickler` changes both what
     the coordinator sends and what a worker's pools send by value.
-  - Each type of `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` arrives as an object of its own type, but a
-    `memoryview` as `bytes`, an `abc.abstractproperty` as a `property` and a text file open for
-    reading only as an `io.StringIO`, and a `weakref.WeakSet` with only the members the loading
-    process already holds by another reference.
+  - Each type of `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` arrives in a pool's child as an object of
+    its own type, but a `memoryview` as `bytes`, an `abc.abstractproperty` as a `property` and a
+    text file open for reading only as an `io.StringIO`, and a `weakref.WeakSet` with only the
+    members the loading process already holds by another reference (an object sent beside it in
+    the same message arrives as another copy).
+  - loky's own queues and process start use loky's pickler, so the override never reaches them.
 - A job waits for its process pools and child processes right after the stage function returns or
   raises, before outputs are read or written (`worker._wait_for_stage_pools`). How it works and
   its limits: `docs/architecture/execution.md`, "Waiting for a stage's pools and children". Rules
   an agent would miss: keep the wait inside `_stop.stage_running`, so a stop interrupts it; leave
   open executors and pools open; never set `_global_shutdown` or run a finalizer; leave every
-  `LokyProcess` alone, of loky and of joblib's copy, and never import joblib. A module added to
+  `LokyProcess` alone, of loky and of joblib's copy, without importing joblib. A module added to
   `worker._EXECUTOR_MODULES` needs a case in the executor record cases of
-  `test_worker_pickling.py`, and its private-record tests run before the CPython or loky bounds
-  move.
-
-  Tests: `tests/execution/test_worker_pickling.py` and
-  `tests/integration/test_stage_process_pools.py`.
+  `test_worker_pickling.py`.
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker
@@ -118,8 +116,11 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   arguments differ; `core._init_worker`'s arguments carry the digests of the loaded user code,
   so a worker never runs an edited module's old code.
 - `core.py` reads loky internals (`_executor` on 3.5.6 and 3.6, `_executor_storage` on 3.7,
-  `_max_workers`, `_flags`, `queue_size`). Check them against a new loky release before
-  widening `loky>=3.5.6,<3.8` in `packages/pivot/pyproject.toml`.
+  `_max_workers`, `_flags`, `queue_size`), and the job-end wait reads private records of loky's and
+  CPython's executors and CPython's pools and managers (`worker._EXECUTOR_MODULES` among them).
+  Check them, and run the private-record tests of
+  `test_worker_pickling.py`, before widening `loky>=3.5.6,<3.8` or `requires-python` in
+  `packages/pivot/pyproject.toml`.
 
 ## Nested parallelism
 
