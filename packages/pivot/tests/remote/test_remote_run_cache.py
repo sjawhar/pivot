@@ -62,7 +62,7 @@ from pivot.engine import engine as engine_mod
 from pivot.engine import sources, worker_pool
 from pivot.engine.types import EngineState
 from pivot.executor import worker
-from pivot.remote import gcs, keys, protocol, run_cache, storage
+from pivot.remote import blobs, gcs, keys, protocol, run_cache, storage
 from pivot.storage import artifact_lock, cache, listing, lock, naming, state
 from tests import conftest, test_reads
 from tests.cli import test_shared_run_cache as shared
@@ -2508,7 +2508,7 @@ class _Ran(NamedTuple):
     key: str  # the stage's 64-hex run key
     entry: run_history.RunCacheEntry  # the local row
     body: bytes  # the row's bytes (``serialize_to_bytes``)
-    objects: list[str]  # the stage's objects (``run_cache.stage_objects`` of its lock), sorted
+    objects: list[str]  # the stage's objects (``blobs.stage_objects`` of its lock), sorted
 
 
 def _ran(
@@ -2522,7 +2522,7 @@ def _ran(
     entry = _row(result)
     locked = _lock(clone)
     assert locked is not None
-    objects = run_cache.stage_objects(locked, info["outs"], _stage_lock(clone), clone.files)
+    objects = blobs.stage_objects(locked, info["outs"], _stage_lock(clone), clone.files)
     assert objects == _objects(entry, clone), "the stage's objects are the ones its row names"
     return _Ran(_run_key(clone, info), entry, run_history.serialize_to_bytes(entry), objects)
 

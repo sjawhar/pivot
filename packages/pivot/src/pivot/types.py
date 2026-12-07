@@ -17,8 +17,6 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from pivot import loaders as loaders_module
     from pivot.run_history import RunCacheEntry
 
@@ -660,11 +658,10 @@ class StageExplanation(TypedDict, total=False):
     source: RunCacheSource  # set under `--remote-run-cache` alone, for a stage that will not run
 
 
-def is_remote_hit(info: Mapping[str, object]) -> bool:
-    """Whether a stage's explanation or status row (``StageExplanation``, ``PipelineStatusInfo``,
-    ``ExplainStageJson``) says the remote's run-cache row resolves the stage: ``source`` is
-    ``remote``."""
-    return info.get("source") == "remote"
+def is_remote_hit(info: StageExplanation | PipelineStatusInfo) -> bool:
+    """Whether a stage's explanation or status row says the remote's run-cache row resolves the
+    stage: ``source`` is ``remote``."""
+    return "source" in info and info["source"] == "remote"
 
 
 # =============================================================================

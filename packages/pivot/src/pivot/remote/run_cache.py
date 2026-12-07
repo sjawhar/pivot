@@ -520,55 +520,12 @@ class StageRow(NamedTuple):
     """What a push of one stage sends, read from its lock (``stage_row``): its 64-hex run key,
     rebuilt from the lock (empty when the lock records no hash of a dependency the stage
     declares); its local row at that key, or None when it has none to push, and then why
-    (``cause``, empty otherwise); and its objects (``stage_objects``)."""
+    (``cause``, empty otherwise); and its objects (``blobs.stage_objects``)."""
 
     run_key: str
     entry: run_history.RunCacheEntry | None
     objects: list[str]
     cause: str
-
-
-def stage_objects(
-    lock_data: types.LockData,
-    outs: list[types.ArtifactRef],
-    stage_lock: lock.StageLock,
-    cache_dir: pathlib.Path,
-    *,
-    require_members: bool = True,
-    unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
-) -> list[str]:
-    """A stage's objects as its lock records them, sorted: each output but a metric (metrics are
-    git-tracked), each directory's listing (its committed listing file beside ``stage_lock``,
-    else the cache's object at ``cache_dir``, the object root) and the files it lists, and each
-    object the run read by hash. ``outs`` are the stage's declared outputs.
-
-    A listing the cache lacks is stored in it from the committed file, so a push can send it;
-    with ``unstored`` (a dry run) its hash is added there instead. A directory whose listing
-    neither holds raises (``CorruptListingError``, ``ListingMissingError``) with
-    ``require_members``; without it, it names its listing alone and is added to ``unlisted``
-    (``blobs.blob_hashes``). ``sync.get_target_hashes`` takes a stage target's objects from
-    this."""
-    metrics = {
-        types.identity_key(out.identity) for out in outs if out.tag is types.ArtifactTag.METRIC
-    }
-    hashes = set[str]()
-    for identity, output_hash in lock_data["output_hashes"].items():
-        if types.identity_key(identity) not in metrics:
-            hashes |= blobs.output_blobs(
-                output_hash,
-                stage_lock,
-                identity,
-                cache_dir,
-                lock_data,
-                require_members=require_members,
-                unlisted=unlisted,
-                unstored=unstored,
-            )
-    # The objects the stage read by hash are always cache objects
-    if "reads" in lock_data:
-        hashes.update(lock_data["reads"])
-    return sorted(hashes)
 
 
 def _unreadable_lock(path: pathlib.Path) -> str | None:
@@ -605,11 +562,11 @@ def stage_row(
     """What a push of ``stage_name`` sends, as its lock in ``state_dir`` (the stage's state
     directory) records it: its run key, rebuilt from the lock's code manifest, params and
     dependency hashes with the stage's declared ``deps`` and ``outs`` (the key the worker computed
-    in the run that wrote the lock); its objects (``stage_objects``, at ``cache_dir``, the object
-    root; ``unstored`` as there); and its local row at that key. A stage with a metric output
-    has no row to push: no restore reads one. Nor has a stage whose local row at that key names
-    outputs or reads other than its lock's: the push confirms the lock's objects alone, so that
-    row would name objects the remote may lack.
+    in the run that wrote the lock); its objects (``blobs.stage_objects``, at ``cache_dir``, the
+    object root; ``unstored`` as there); and its local row at that key. A stage with a metric
+    output has no row to push: no restore reads one. Nor has a stage whose local row at that key
+    names outputs or reads other than its lock's: the push confirms the lock's objects alone, so
+    that row would name objects the remote may lack.
 
     None when the stage has no lock: nothing of it is pushed. A ``failed`` push, naming what and
     why, when its lock, a directory listing it records or its local row cannot be read."""
@@ -619,7 +576,7 @@ def stage_row(
         why = _unreadable_lock(lock.resolve_stage_lock_path(stage_lock.stages_dir, stage_name))
         return None if why is None else RowPush("failed", 0, why)
     try:
-        objects = stage_objects(lock_data, outs, stage_lock, cache_dir, unstored=unstored)
+        objects = blobs.stage_objects(lock_data, outs, stage_lock, cache_dir, unstored=unstored)
     except (exceptions.CorruptListingError, exceptions.ListingMissingError) as e:
         return RowPush("failed", 0, safe_detail(exceptions.describe_error(e)))
     declared = list(deps)
@@ -837,11 +794,11 @@ async def push_row(
     jobs: int,
 ) -> RowPush:
     """Push the row of ``stage_name`` at ``run_key`` (its 64-hex run key) to ``remote``: first each
-    of ``objects`` (``stage_objects``), confirmed by the remote itself (``bulk_exists``, never
-    the ``remote:`` index) and uploaded from the cache at ``cache_dir`` (the object root) when it
-    lacks one; then, once the remote holds them all, ``entry`` as a create-only row (None: the
-    stage has no row, ``no_row``, and ``run_key`` is not read). ``jobs`` bounds the requests at
-    once.
+    of ``objects`` (``blobs.stage_objects``), confirmed by the remote itself (``bulk_exists``,
+    never the ``remote:`` index) and uploaded from the cache at ``cache_dir`` (the object root)
+    when it lacks one; then, once the remote holds them all, ``entry`` as a create-only row (None:
+    the stage has no row, ``no_row``, and ``run_key`` is not read). ``jobs`` bounds the requests
+    at once.
 
     A row already at the key is read with its version. The same bytes are ``already`` there
     (``repaired`` when this push sent objects they name). Other bytes are read as a restore reads

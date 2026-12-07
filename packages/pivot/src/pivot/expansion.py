@@ -410,14 +410,14 @@ def expand_current(
     them in, and the result holds them in the pipeline's order. Each template expands all or
     nothing (``registry.StageRegistry.expand``); a refusal leaves it unexpanded with the reason,
     and names it in ``refused`` unless its producer is in ``pulled`` and no listing could be
-    read. ``resolved`` looks up a checked run-cache walk listing for the source of a producer
-    whose lock the walk synthesized from a row. That listing takes priority over the committed
-    file and the cache: a committed file of the producer's older lock can hash to another
-    record. ``fetched`` holds listings read from the remote for a pull dry run, by directory
-    hash, consulted only when neither the committed file nor the cache holds the listing (a
-    corrupt committed listing still refuses). If none of these holds the listing, it is named
-    in ``listings`` for every template mapped over that source, the ones that reuse its read
-    included.
+    read. ``resolved`` looks up the run-cache walk's listing for the source of a producer whose
+    lock the walk synthesized from a row (``explain.WalkListing``): the listing it read, else
+    the cache's object, as a restore of the row reads it; never the committed file, which is the
+    producer's older lock's and can hash to another record. ``fetched`` holds listings read from
+    the remote for a pull dry run, by directory hash, consulted only when neither the committed
+    file nor the cache holds the listing (a corrupt committed listing still refuses). If none of
+    these holds the listing, it is named in ``listings`` for every template mapped over that
+    source, the ones that reuse its read included.
     ``checks``, when given, are a run's: each template adds the instances ``plan_instances``
     plans over them, or fails with its reason, recorded as any other refusal (the dry run of
     ``pivot repro --all --keep-going`` passes the run's own). ``pulled`` names the producers of
@@ -552,18 +552,22 @@ def _source_keys(
     workspace: store_mod.WorkspaceStore | None,
 ) -> _SourceKeys:
     """The (key, file key) of each file of directory output ``source`` of ``producer``, whose
-    lock is ``lock_data``, as ``expand_current`` reads them: from ``resolved`` when it holds the
-    listing of the directory the lock records (beating an older committed file of the producer);
-    else ``read_keys``, then ``workspace`` or (for a missing listing only) ``fetched``. Or why its
-    templates cannot expand, with the record of a listing that none holds."""
+    lock is ``lock_data``, as ``expand_current`` reads them: for a producer the run-cache walk
+    resolved from a row (``resolved``, ``explain.WalkListing``), from the listing the walk read,
+    else the cache's object, as a restore of the row reads it, never an older lock's committed
+    file; for any other, ``read_keys``. Then ``workspace`` or (for a missing listing only)
+    ``fetched``. Or why its templates cannot expand, with the record of a listing that none
+    holds."""
     record = recorded_directory(source, lock_data)
-    members = None if record is None or resolved is None else resolved(source, record["hash"])
-    if members is not None:
-        try:
-            return _SourceKeys(keys_of(members), None)
-        except exceptions.PipelineConfigError as error:
-            return _SourceKeys(error, None)
+    walked = None if record is None or resolved is None else resolved(source, record["hash"])
     try:
+        if record is not None and walked is not None:
+            members = (
+                walked.members
+                if walked.members is not None
+                else listing.read(None, record, cache_dir)
+            )
+            return _SourceKeys(keys_of(members), None)
         return _SourceKeys(
             read_keys(
                 source,

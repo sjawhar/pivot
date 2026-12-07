@@ -1163,6 +1163,47 @@ def test_pull_that_fetches_a_listing_to_expand_asks_an_unreachable_remote_once(
     assert result.exit_code == 1, result.output
 
 
+def test_pull_decides_again_a_producer_its_first_walk_left_stale_for_a_missing_listing(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    bucket: shared._Bucket,
+) -> None:
+    """L11, a stage the expansion decides again: clone A ran the tree project with `pivot repro
+    --push`. Clone B holds p/plan's lock alone (``_plan_lock_alone``) and the cache objects of
+    p/plan's files, not its listing. The first walk of `pivot pull --remote-run-cache p/cut`
+    finds p/plan's outputs unavailable, as no listing names its files, and calls it stale, its
+    outputs left to the pull. Once the pull fetched that listing, the expansion's second walk
+    decides p/plan again (``WalkResult.settled`` keeps no stale stage), cached now that the cache
+    holds its listing and its files, so each instance of p/cut is keyed below it: the pull reads
+    each instance's row once and fetches it."""
+    url = bucket.remote.url
+    clone_a = _pushed_clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES)
+    (record,) = shared._lock_data(clone_a, "p/plan")["output_hashes"].values()
+    assert types.is_dir_hash(record)
+    files_a = clone_a / ".pivot" / "cache" / "files"
+    members = listing.read(None, record, files_a)
+    instances = ["p/cut@a", "p/cut@b"]
+    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
+        _plan_lock_alone(clone_a, root)
+        for member in members["files"]:
+            held = cache.get_cache_path(root / ".pivot" / "cache" / "files", member["hash"])
+            held.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cache.get_cache_path(files_a, member["hash"]), held)
+        assert record["hash"] not in shared._cache_objects(root)
+        calls = _record(mocker, url)
+        result = _invoke(runner, "pull", "--remote-run-cache", "p/cut")
+
+    lines = result.stdout.splitlines()
+    assert shared._row_counts(2, 0, 0) in lines, result.stdout
+    assert sorted(line for line in lines if line.startswith("  ")) == [
+        shared._fetched_note(stage) for stage in instances
+    ], result.stdout
+    assert sorted(restores._rows_read(calls)) == [
+        (stage, shared._run_key(clone_a, stage)) for stage in instances
+    ]
+
+
 @pytest.mark.parametrize("tracked", [False, True], ids=["plain", "tracked"])
 def test_walk_a_missing_input_is_stale_as_today(
     runner: click.testing.CliRunner,

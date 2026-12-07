@@ -272,14 +272,18 @@ it writes no lock and checks out nothing for that stage, and the next `pivot rep
 with no run. Its row step keeps to the pull's limit on requests at once, `--jobs`, else
 `remote.jobs`: the walk that reads each row asks whether its objects exist and reads its
 directory listings within it, and so do the walk that expands a mapped stage and the downloads
-of each row's objects. A stage it fetches no row for is named with why (the stale stage above
-it, or its own reason), with each URL's credentials shown as `***`. With no targets, the file
+of each row's objects. `pivot repro --remote-run-cache` keeps to neither: each worker restores
+its stage from the remote's row with the backends' default of 20 requests at once. A stage the
+pull fetches no row for is named with why (the stale stage above it, or its own reason), with
+each URL's credentials shown as `***`. The pull's row line counts the stages whose rows it
+fetched, those with no row it can fetch, and those whose row it found but whose objects it could
+not fetch, which it names with why and which fail the pull (exit 1). With no targets, the file
 transfer before the rows fetches only what the clone references, nothing of a stage with no
 lock, so here the objects come with the rows:
 
 ```
 Fetched from 'origin': 0 transferred, 0 skipped, 0 failed
-Run-cache rows from 'origin': 2 fetched, 0 without a row
+Run-cache rows from 'origin': 2 fetched, 0 without a row, 0 failed
   p/first: row fetched; pivot repro restores it with no run
   p/second: row fetched; pivot repro restores it with no run
 ```
@@ -311,13 +315,15 @@ its first 16 characters.
 - A stage pushed with no row to send, for example no local row at its lock's run key, a local
   row there that names other outputs or reads than the lock (the push confirms only the lock's
   objects), a lock that records no hash of a dependency added since the stage last ran, or a
-  metric output, counts as `without a row`. A request for the row that fails, or an object in
-  neither the local cache nor the remote, fails the push (exit 1), naming the stage and why;
-  `pivot push` names every such stage. A row at the key that no restore reads is left and
-  counted `unreadable`, never `already on the remote` (see below): one this Pivot cannot read (it
-  does not parse, it is over 16 MiB, or the objects it names cannot be known: an older Pivot's
-  inline directory listing that is malformed, a directory record without its size), or one that
-  names other outputs than the stage declares.
+  metric output, counts as `without a row`. A request for the row that fails, an object in
+  neither the local cache nor the remote, or a lock, a directory listing it records or a local
+  row that cannot be read fails the push (exit 1), naming the stage and why; `pivot push` names
+  every such stage, and `pivot push --dry-run` names each stage whose records cannot be read the
+  same way and exits 1. A row at the key that no restore reads is left and counted
+  `unreadable`, never `already on the remote` (see below): one this Pivot cannot read (it does
+  not parse, it is over 16 MiB, or the objects it names cannot be known: an older Pivot's inline
+  directory listing that is malformed, a directory record without its size), or one that names
+  other outputs than the stage declares.
 - `pivot push --remote-run-cache` and `pivot repro --push` push several stages at once and share
   one limit on requests at once between them: `pivot push`'s `--jobs`, else `remote.jobs`, and
   `remote.jobs` for `pivot repro --push`. About its square root of stages go at once, each with

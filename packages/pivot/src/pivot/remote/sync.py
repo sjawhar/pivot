@@ -5,7 +5,7 @@ import logging
 import os
 import pathlib
 import tempfile
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict
 
 from pivot import config, exceptions, expansion, metrics, names, project, registry, types
 from pivot import state_dir as state_dir_mod
@@ -334,7 +334,7 @@ def get_target_hashes(
                 lock_data = stage_lock.read(cache_dir=files_dir)
                 if lock_data is not None:
                     hashes.update(
-                        run_cache_mod.stage_objects(
+                        blobs.stage_objects(
                             lock_data,
                             stage_info["outs"],
                             stage_lock,
@@ -559,11 +559,21 @@ class PushSummary(TransferSummary):
     rows: NotRequired[dict[str, run_cache_mod.RowPush]]
 
 
-class PushDryRunSummary(TransferSummary):
-    """What ``push`` would do: its object transfer, and, with ``run_cache``, each stage whose row
-    it would push (one with a lock and a local row at its lock's key), in target order."""
+class RowsToPush(NamedTuple):
+    """What a push's row step would do (``push_dry_run``), each in target order: the stages whose
+    rows it would push (each with a lock and a local row at its lock's key), and the ``failed``
+    push of each stage whose records cannot be read, as ``run_cache.stage_row`` returned it and
+    ``push`` returns it too, naming what and why."""
 
-    rows: NotRequired[list[str]]
+    stages: list[str]
+    failed: dict[str, run_cache_mod.RowPush]
+
+
+class PushDryRunSummary(TransferSummary):
+    """What ``push`` would do: its object transfer, and, with ``run_cache``, its row step
+    (``RowsToPush``)."""
+
+    rows: NotRequired[RowsToPush]
 
 
 def row_stages(targets: list[str] | None, all_stages: dict[str, RegistryStageInfo]) -> list[str]:
@@ -803,7 +813,8 @@ def push_dry_run(
 ) -> PushDryRunSummary:
     """What ``push`` would do, uploading nothing and leaving the remote index as it is:
     ``transferred`` counts the objects it would upload, ``failed`` and ``errors`` the objects
-    it could not send, and, with ``run_cache``, ``rows`` the stages whose rows it would push.
+    it could not send, and, with ``run_cache``, ``rows`` the stages whose rows it would push and
+    each whose row push would fail.
 
     ``state_db`` is read only, None when the project has none. Its index answers for the
     remote as it does for ``push``: unless it records another URL for this remote, which
@@ -837,7 +848,7 @@ def push_dry_run(
         )
     if run_cache:
         summary["rows"] = (
-            []
+            RowsToPush([], {})
             if all_stages is None
             else _rows_to_push(targets, all_stages, state_dir, cache_dir, unstored)
         )
@@ -850,15 +861,20 @@ def _rows_to_push(
     state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
     unstored: set[str],
-) -> list[str]:
-    """Each stage of ``targets`` (``row_stages``) whose row a push would send, in target order:
-    one with a lock and a local row at its lock's key, read writing nothing (``unstored``)."""
-    rows = list[str]()
+) -> RowsToPush:
+    """What a push of the rows of ``targets`` (``row_stages``) would do, each stage read as
+    ``push`` reads it (``_stage_row``), writing nothing (``unstored``): it would push the row of
+    a stage with a lock and a local row at its lock's key, and fail the push of a stage whose
+    lock, directory listing or local row cannot be read."""
+    stages = list[str]()
+    failed = dict[str, run_cache_mod.RowPush]()
     for stage_name in row_stages(targets, all_stages):
         row = _stage_row(stage_name, all_stages, state_dir, cache_dir, unstored=unstored)
-        if isinstance(row, run_cache_mod.StageRow) and row.entry is not None:
-            rows.append(stage_name)
-    return rows
+        if isinstance(row, run_cache_mod.RowPush):
+            failed[stage_name] = row
+        elif row is not None and row.entry is not None:
+            stages.append(stage_name)
+    return RowsToPush(stages, failed)
 
 
 def _locked_stage_names(stages_dir: pathlib.Path) -> set[str]:

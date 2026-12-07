@@ -103,8 +103,21 @@ type ReadListings = dict[
 """Each directory listing read (``listing.read``), by its committed listing file and its
 directory hash: the listing, or why it could not be read (``listed_file_hashes``)."""
 
-type ResolvedListingLookup = Callable[[ArtifactIdentity, str], listing.DirListing | None]
-"""Look up a run-cache walk listing by directory identity and hash."""
+
+class WalkListing(NamedTuple):
+    """What the run-cache walk holds of the listing of a directory whose producer it resolved
+    from a row (``ResolvedListingLookup``)."""
+
+    members: listing.DirListing | None
+    """The listing the walk read from the remote or decoded from an inline row; None when it
+    read none, and a reader takes the cache's object, which a restore of the row reads: the
+    listing file beside the producer's lock is an older lock's, which the restore replaces."""
+
+
+type ResolvedListingLookup = Callable[[ArtifactIdentity, str], WalkListing | None]
+"""Look up, by directory identity and hash, the run-cache walk's listing of a directory whose
+producer it resolved from a row (``WalkListing``); None for a producer no row resolved, whose
+listing is read as without the walk."""
 
 
 def _current_stage_lock(stage_name: str, state_dir: pathlib.Path) -> lock.StageLock:
@@ -158,17 +171,17 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     directory's record in ``outputs`` (its producer's lock in ``locks``, merged by
     ``merged_output_hashes``).
 
-    The file's hash is in the directory's listing: first from ``resolved`` for a producer whose
-    lock the walk synthesized from a row, else its committed listing file beside the producer's
-    current lock (``lock.current_stages_dir`` of its configured directory in ``stages_dirs``),
-    else the cache's object. A committed file of a producer's older lock can hash to another
-    record, so the walk's checked listing takes priority for that producer. A listing is read
-    only for a dependency on one of its directory's files, once per directory, so a fresh
-    clone needs no pull; ``read``, when given, keeps each listing read, so a caller that asks
-    for many stages reads each one once. If the listing is missing or its committed file
-    cannot be used (``listing.read``), the files are left to be hashed on disk. For an
-    unusable committed listing, ``unreadable`` receives the reason for each dependency on it.
-    It is the consumer's problem, not every stage's.
+    The file's hash is in the directory's listing: for a producer whose lock the walk
+    synthesized from a row, from ``resolved`` (``WalkListing``): the walk's listing, else the
+    cache's object, as a restore of the row reads it, never the committed listing file of the
+    producer's older lock. For any other producer, its committed listing file beside its current
+    lock (``lock.current_stages_dir`` of its configured directory in ``stages_dirs``), else the
+    cache's object. A listing is read only for a dependency on one of its directory's files,
+    once per directory, so a fresh clone needs no pull; ``read``, when given, keeps each listing
+    read, so a caller that asks for many stages reads each one once. If the listing is missing
+    or its committed file cannot be used (``listing.read``), the files are left to be hashed on
+    disk. For an unusable committed listing, ``unreadable`` receives the reason for each
+    dependency on it. It is the consumer's problem, not every stage's.
     """
     hashes = dict[ArtifactIdentity, HashInfo]()
     wanted = dict[ArtifactIdentity, set[ArtifactIdentity]]()
@@ -179,21 +192,20 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         record = outputs.get(directory)
         if record is None or not types.is_dir_hash(record) or directory.producer not in stages_dirs:
             continue
-        members = None if resolved is None else resolved(directory, record["hash"])
+        walked = None if resolved is None else resolved(directory, record["hash"])
+        members = None if walked is None else walked.members
         if members is None:
-            committed = listing.output_listing_path(
-                lock.current_stages_dir(stages_dirs[directory.producer], directory.producer),
-                directory,
-            )
-            producer_lock = locks.get(directory.producer)
-            found = _read_listing(
-                committed
-                if producer_lock is None
-                else lock.committed_listing(producer_lock, committed),
-                record,
-                cache_dir,
-                read,
-            )
+            # None, the cache's object, for a producer a row resolved: what its restore reads
+            committed: pathlib.Path | None = None
+            if walked is None:
+                committed = listing.output_listing_path(
+                    lock.current_stages_dir(stages_dirs[directory.producer], directory.producer),
+                    directory,
+                )
+                producer_lock = locks.get(directory.producer)
+                if producer_lock is not None:
+                    committed = lock.committed_listing(producer_lock, committed)
+            found = _read_listing(committed, record, cache_dir, read)
             if isinstance(found, exceptions.ListingMissingError):
                 continue
             if isinstance(found, exceptions.CorruptListingError):

@@ -1,28 +1,24 @@
 """The cache objects that store an output: what a push sends, a pull fetches and a run-cache row
-names."""
+names; and a stage's, as its lock records them (``stage_objects``)."""
 
 from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
 
-from pivot import exceptions
+from pivot import exceptions, types
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock
-from pivot.types import is_dir_hash
 
 if TYPE_CHECKING:
     import pathlib
     from collections.abc import Callable
 
-    from pivot import types
-    from pivot.types import HashInfo, LockData
-
 logger = logging.getLogger(__name__)
 
 
 def blob_hashes(
-    hash_info: HashInfo,
+    hash_info: types.HashInfo,
     read_members: Callable[[types.DirHash], listing.DirListing],
     files_dir: pathlib.Path,
     *,
@@ -47,7 +43,7 @@ def blob_hashes(
     listing object that is not there — there is nothing to send for it, and reporting it
     skipped would read as success.
     """
-    if not is_dir_hash(hash_info):
+    if not types.is_dir_hash(hash_info):
         return {hash_info["hash"]}
     try:
         members = read_members(hash_info)
@@ -73,11 +69,11 @@ def blob_hashes(
 
 
 def output_blobs(
-    hash_info: HashInfo,
+    hash_info: types.HashInfo,
     stage_lock: lock.StageLock,
     identity: types.ArtifactIdentity,
     files_dir: pathlib.Path,
-    lock_data: LockData | None,
+    lock_data: types.LockData | None,
     *,
     require_members: bool = False,
     unlisted: dict[str, types.DirHash] | None = None,
@@ -114,3 +110,46 @@ def output_blobs(
         unlisted=unlisted,
         unstored=unstored,
     )
+
+
+def stage_objects(
+    lock_data: types.LockData,
+    outs: list[types.ArtifactRef],
+    stage_lock: lock.StageLock,
+    cache_dir: pathlib.Path,
+    *,
+    require_members: bool = True,
+    unlisted: dict[str, types.DirHash] | None = None,
+    unstored: set[str] | None = None,
+) -> list[str]:
+    """A stage's objects as its lock records them, sorted: each output but a metric (metrics are
+    git-tracked), each directory's listing (its committed listing file beside ``stage_lock``,
+    else the cache's object at ``cache_dir``, the object root) and the files it lists, and each
+    object the run read by hash. ``outs`` are the stage's declared outputs.
+
+    A listing the cache lacks is stored in it from the committed file, so a push can send it;
+    with ``unstored`` (a dry run) its hash is added there instead. A directory whose listing
+    neither holds raises (``CorruptListingError``, ``ListingMissingError``) with
+    ``require_members``; without it, it names its listing alone and is added to ``unlisted``
+    (``blob_hashes``). A push of a stage's row sends these (``run_cache.stage_row``), and
+    ``sync.get_target_hashes`` takes a stage target's objects from them."""
+    metrics = {
+        types.identity_key(out.identity) for out in outs if out.tag is types.ArtifactTag.METRIC
+    }
+    hashes = set[str]()
+    for identity, output_hash in lock_data["output_hashes"].items():
+        if types.identity_key(identity) not in metrics:
+            hashes |= output_blobs(
+                output_hash,
+                stage_lock,
+                identity,
+                cache_dir,
+                lock_data,
+                require_members=require_members,
+                unlisted=unlisted,
+                unstored=unstored,
+            )
+    # The objects the stage read by hash are always cache objects
+    if "reads" in lock_data:
+        hashes.update(lock_data["reads"])
+    return sorted(hashes)
