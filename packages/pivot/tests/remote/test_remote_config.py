@@ -688,8 +688,7 @@ _PASSWORD_SPACE = "s3://u:SEC RET@bucket/x"
 def test_an_unknown_url_remote_name_is_refused_as_masked(
     config_project: Path, call: Callable[[str], None], name: str
 ) -> None:
-    """Row 11 of the BET-2462 Design table: `remove_remote` and `set_default_remote` refuse a
-    URL no remote has, showing it as ***."""
+    """`remove_remote` and `set_default_remote` refuse a URL no remote has, showing it as ***."""
     (config_project / ".pivot" / "config.yaml").write_text(_ORIGIN_CONFIG)
 
     with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
@@ -701,8 +700,8 @@ def test_an_unknown_url_remote_name_is_refused_as_masked(
 def test_remove_remote_logs_a_url_remote_name_as_masked(
     config_project: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Row 12 of the BET-2462 Design table: removing a remote named by a URL, which is also the
-    default, removes both keys and logs the name as ***."""
+    """Removing a remote named by a URL, which is also the default, removes both keys and logs
+    the name as ***."""
     project_path = config_project / ".pivot" / "config.yaml"
     project_path.write_text(
         f'remotes:\n  "{_PASSWORD_SPACE}": s3://good/y\ndefault_remote: "{_PASSWORD_SPACE}"\n'
@@ -721,8 +720,8 @@ def test_remove_remote_logs_a_url_remote_name_as_masked(
 def test_remove_remote_held_by_the_global_file_masks_its_name_in_the_error_and_the_hint(
     config_project: Path,
 ) -> None:
-    """Row 13 of the BET-2462 Design table: a remote named `a:b` that only the global file holds
-    shows as *** in the error and in the hint that names the command to remove it."""
+    """A remote named `a:b` that only the global file holds shows as *** in the error and in the
+    hint that names the command to remove it."""
     global_path = config_files.get_global_config_path()
     global_path.parent.mkdir(parents=True)
     global_path.write_text('remotes:\n  "a:b": s3://good/y\n')
@@ -740,8 +739,9 @@ def test_remove_remote_held_by_the_global_file_masks_its_name_in_the_error_and_t
 def test_add_remote_logs_a_name_with_a_control_character_as_masked(
     config_project: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """R1 of BET-2462, a log message `remote/config.py` makes from a name its caller gives:
-    `add_remote` logs a name ending in a newline as ***."""
+    r"""`add_remote` logs a name ending in a newline as ***. The name `origin\n` reaches the log
+    only because `VALID_REMOTE_NAME`'s `$` also matches just before a final newline, so this test
+    changes when the name check matches the whole name."""
     with caplog.at_level(logging.INFO, logger="pivot.remote.config"):
         remote_config.add_remote("origin\n", "s3://good/x")
 
@@ -753,8 +753,9 @@ def test_add_remote_logs_a_name_with_a_control_character_as_masked(
 def test_set_default_remote_logs_a_name_with_a_control_character_as_masked(
     config_project: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """R1 of BET-2462, a log message `remote/config.py` makes from a name its caller gives:
-    `set_default_remote` logs a name ending in a newline as ***."""
+    r"""`set_default_remote` logs a name ending in a newline as ***. The name `origin\n` reaches
+    the log only because `VALID_REMOTE_NAME`'s `$` also matches just before a final newline, so
+    this test changes when the name check matches the whole name."""
     (config_project / ".pivot" / "config.yaml").write_text('remotes:\n  "origin\\n": s3://good/x\n')
 
     with caplog.at_level(logging.INFO, logger="pivot.remote.config"):

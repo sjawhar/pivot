@@ -398,9 +398,8 @@ def test_import_names_a_default_remote_that_is_not_text_by_its_kind(
     default_remote: str,
     kind: str,
 ) -> None:
-    """Row 15 of the BET-2462 Design table: a source `default_remote` that is not text is ignored
-    with a warning that names its kind, not its items, and with two remotes there is then no
-    default to import from."""
+    """A source `default_remote` that is not text is ignored with a warning that names its kind,
+    not its items, and with two remotes there is then no default to import from."""
     source.write(
         ".pivot/config.yaml",
         "remotes:\n  origin: s3://b/p\n  backup: s3://c/p\n"

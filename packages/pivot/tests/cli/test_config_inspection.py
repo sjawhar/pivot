@@ -410,6 +410,64 @@ def test_raw_config_list_shows_a_whole_remotes_container_by_its_kind(
     assert {path: path.read_bytes() for path in before} == before, "Inspection rewrote config"
 
 
+@pytest.mark.parametrize(("scope", "options", "source"), _RAW_READ_SCOPES)
+@pytest.mark.parametrize(
+    ("raw_config", "kind"),
+    [
+        pytest.param(b"default_remote: ['s3://u:SEC RET@bucket/x']\n", "a list", id="list"),
+        pytest.param(
+            b"default_remote: {'s3://u:SEC RET@bucket/x': "
+            + b"'s3://AKID:wJalr/K7MDENG@bucket/x'}\n",
+            "a mapping",
+            id="mapping",
+        ),
+    ],
+)
+def test_raw_config_inspection_shows_a_default_remote_that_is_not_text_by_its_kind(
+    tmp_path: pathlib.Path,
+    scope: str,
+    options: tuple[str, ...],
+    source: str,
+    raw_config: bytes,
+    kind: str,
+) -> None:
+    """A `default_remote` list or mapping shows as one `default_remote` value naming its kind in
+    `config get` and `config list`, text and JSON: no item shows, and no key of a mapping becomes
+    part of a shown key."""
+    root, home, before = _helper_raw_config_project(tmp_path, raw_config, scope)
+
+    text = helpers.run_pivot(root, home, "config", "get", *options, "default_remote")
+    as_json = helpers.run_pivot(root, home, "config", "get", *options, "--json", "default_remote")
+    listed = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
+    listed_json = helpers.run_pivot(root, home, "config", "list", f"--{scope}", "--json")
+
+    assert text.returncode == 0, text.stdout + text.stderr
+    assert text.stdout == f"default_remote = {kind} ({source})\n", text.stdout
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert json.loads(as_json.stdout) == {
+        "key": "default_remote",
+        "value": kind,
+        "source": source,
+    }, as_json.stdout
+    assert listed.returncode == 0, listed.stdout + listed.stderr
+    assert listed.stdout == f"default_remote = {kind} ({scope})\n", listed.stdout
+    assert listed_json.returncode == 0, listed_json.stdout + listed_json.stderr
+    assert json.loads(listed_json.stdout) == {"default_remote": kind}, listed_json.stdout
+    output = (
+        text.stdout
+        + text.stderr
+        + as_json.stdout
+        + as_json.stderr
+        + listed.stdout
+        + listed.stderr
+        + listed_json.stdout
+        + listed_json.stderr
+    )
+    assert [part for part in ("SEC", "RET", "wJalr", "K7MDENG") if part in output] == [], output
+    assert "Unexpected" not in output, output
+    assert {path: path.read_bytes() for path in before} == before, "Inspection rewrote config"
+
+
 @pytest.mark.parametrize(
     ("scope", "options"),
     [
@@ -557,6 +615,32 @@ def test_raw_config_get_keeps_an_absent_remote_absent(
     }, as_json.stdout
     output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
     assert [part for part in ("SEC", "RET") if part in output] == [], output
+    assert "Unexpected" not in output, output
+    assert {path: path.read_bytes() for path in before} == before, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_raw_config_get_keeps_an_absent_default_remote_absent(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """A scoped read of a file that holds no `default_remote` shows it as not set, and JSON as
+    null."""
+    root, home, before = _helper_raw_config_project(tmp_path, b"{}\n", scope)
+
+    text = helpers.run_pivot(root, home, "config", "get", f"--{scope}", "default_remote")
+    as_json = helpers.run_pivot(
+        root, home, "config", "get", f"--{scope}", "--json", "default_remote"
+    )
+
+    assert text.returncode == 0, text.stdout + text.stderr
+    assert text.stdout == f"default_remote = (not set) ({scope})\n", text.stdout
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert json.loads(as_json.stdout) == {
+        "key": "default_remote",
+        "value": None,
+        "source": scope,
+    }, as_json.stdout
+    output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
     assert "Unexpected" not in output, output
     assert {path: path.read_bytes() for path in before} == before, "Inspection rewrote config"
 
