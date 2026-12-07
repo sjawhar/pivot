@@ -355,10 +355,11 @@ def test_complete_config_keys_filters_invalid_remote_names(
     mock_param: mock.MagicMock,
     mocker: MockerFixture,
 ) -> None:
-    """Filters out remote names with invalid characters."""
+    """Filters out remote names with invalid characters, a final newline included."""
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "remotes:\n  valid-name: s3://a\n  'has.dot': s3://b\n  'has space': s3://c\n"
+        + '  "origin\\n": s3://d\n'
     )
     mocker.patch.object(
         completion,
@@ -371,6 +372,7 @@ def test_complete_config_keys_filters_invalid_remote_names(
     assert "remotes.valid-name" in values
     assert "remotes.has.dot" not in values
     assert "remotes.has space" not in values
+    assert "remotes.origin\n" not in values
 
 
 def test_complete_config_keys_returns_empty_on_exception(

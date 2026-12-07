@@ -7,7 +7,7 @@ import pathlib
 import signal
 import subprocess
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pydantic
 import pytest
@@ -23,6 +23,8 @@ from pivot.storage import restore
 from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import click.testing
     from pytest_mock import MockerFixture
 
@@ -581,20 +583,134 @@ def test_import_normalizes_or_ignores_source_state_dir(
         assert resolved["stage"] == "test/writes_state"
 
 
+def _helper_ignored_warning(shown: str) -> str:
+    """The warning that ignores the core.state_dir of the source `/source`, shown as ``shown``."""
+    return (
+        f"Ignoring core.state_dir in .pivot/config.yaml of /source: {shown} is not a path inside "
+        + "the repo; reading its locks from the default .pivot"
+    )
+
+
 @pytest.mark.parametrize(
-    "value",
-    ["", 5, ["a"], "/abs/state", "../outside"],
-    ids=["empty", "integer", "list", "absolute", "escaping"],
+    ("value", "shown"),
+    [
+        pytest.param("''", "''", id="empty"),
+        pytest.param("5", "an integer", id="integer"),
+        pytest.param("[a]", "a list", id="list"),
+        pytest.param("/abs/state", "'/abs/state'", id="absolute"),
+        pytest.param("../outside", "'../outside'", id="escaping"),
+        pytest.param("1.5", "a float", id="float"),
+        pytest.param("true", "a boolean", id="boolean"),
+        pytest.param("{a: 1}", "a mapping", id="mapping"),
+        pytest.param("!!set {a}", "a set", id="set"),
+        pytest.param("!!binary czM6Ly9nb29kL3g=", "a value of type bytes", id="bytes"),
+        pytest.param("!!str s3://good/x", "a tagged value", id="tagged"),
+    ],
 )
 def test_import_ignores_a_source_state_dir_that_is_not_a_repo_path(
-    value: object, caplog: pytest.LogCaptureFixture
+    value: str, shown: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """0.5.2 read every source's locks from `.pivot`; an unusable value is reported, not refused."""
+    """0.5.2 read every source's locks from `.pivot`; an unusable value is reported, not refused.
+    Text is shown as the path it is meant to be, and any other value by its kind."""
+    source_config = config_io.parse_config_yaml(
+        f"core:\n  state_dir: {value}\n".encode(), "source config"
+    )
+
     with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
-        state_dir = import_artifact._remote_state_dir("/source", {"core": {"state_dir": value}})
+        state_dir = import_artifact._remote_state_dir(
+            "/source", cast("dict[str, object]", source_config)
+        )
 
     assert state_dir == ".pivot"
-    assert f"Ignoring core.state_dir in .pivot/config.yaml of /source: {value!r}" in caplog.text
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        _helper_ignored_warning(shown)
+    ]
+
+
+@pytest.mark.parametrize(
+    "source_config",
+    [
+        pytest.param({}, id="no-core"),
+        pytest.param({"core": 5}, id="core-not-a-mapping"),
+        pytest.param({"core": {}}, id="no-state-dir"),
+        pytest.param({"core": {"state_dir": None}}, id="null-state-dir"),
+    ],
+)
+def test_import_reads_pivot_when_the_source_names_no_state_dir(
+    source_config: dict[str, object], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A source config that names no state directory has its locks read from `.pivot`, with no
+    warning."""
+    with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
+        state_dir = import_artifact._remote_state_dir("/source", source_config)
+
+    assert state_dir == ".pivot"
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+# A URL whose password holds a "/": as a path it is `s3:/u:wJalr/K7MDENG@bucket/x`
+_CREDENTIAL_TEXT = "s3://u:wJalr/K7MDENG@bucket/x"
+
+
+def _helper_trap_mapping_state_dir(calls: list[str]) -> dict[str, object]:
+    """A source config whose core.state_dir is a mapping that fails the test as text."""
+    return {"core": {"state_dir": helpers.TrapMapping(calls, {_CREDENTIAL_TEXT: 1})}}
+
+
+def _helper_trap_list_state_dir(calls: list[str]) -> dict[str, object]:
+    """A source config whose core.state_dir is a list that fails the test as text."""
+    return {"core": {"state_dir": helpers.TrapList(calls, [_CREDENTIAL_TEXT])}}
+
+
+def _helper_alias_chain_state_dir(calls: list[str]) -> dict[str, object]:
+    """A source config, parsed from YAML, whose core.state_dir is an 18-level doubling alias
+    chain: a list of 2**18 copies of a URL with a password."""
+    text = helpers.doubling_alias_chain(18, _CREDENTIAL_TEXT) + "core:\n  state_dir: *l17\n"
+    return cast("dict[str, object]", config_io.parse_config_yaml(text.encode(), "source config"))
+
+
+def _helper_text_state_dir(calls: list[str]) -> dict[str, object]:
+    """A source config whose core.state_dir is the text of a URL with a password."""
+    return {"core": {"state_dir": _CREDENTIAL_TEXT}}
+
+
+@pytest.mark.parametrize(
+    ("source_config", "state_dir", "warnings"),
+    [
+        pytest.param(
+            _helper_trap_mapping_state_dir,
+            ".pivot",
+            [_helper_ignored_warning("a mapping")],
+            id="mapping",
+        ),
+        pytest.param(
+            _helper_trap_list_state_dir, ".pivot", [_helper_ignored_warning("a list")], id="list"
+        ),
+        pytest.param(
+            _helper_alias_chain_state_dir,
+            ".pivot",
+            [_helper_ignored_warning("a list")],
+            id="alias-chain",
+        ),
+        pytest.param(_helper_text_state_dir, "s3:/u:wJalr/K7MDENG@bucket/x", [], id="url-text"),
+    ],
+)
+def test_import_names_a_source_state_dir_that_is_not_text_by_its_kind(
+    source_config: Callable[[list[str]], dict[str, object]],
+    state_dir: str,
+    warnings: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A source core.state_dir that is not text is ignored with a warning that names its kind,
+    with no `str()`, `repr()` or `format()` of it; a text value is a path, read as today."""
+    calls = list[str]()
+
+    with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
+        found = import_artifact._remote_state_dir("/source", source_config(calls))
+
+    assert found == state_dir
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == warnings
+    assert calls == []
 
 
 _YAML_1_1_SOURCE_CONFIG = (

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import pytest
@@ -190,6 +191,24 @@ _REFUSED_REMOTE_NAMES = [
         id="name-c1",
     ),
     pytest.param(
+        b'remotes:\n  "origin\\n": s3://good/x\n',
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("origin",),
+        id="name-final-newline",
+    ),
+    pytest.param(
+        b'remotes:\n  "origin\\r": s3://good/x\n',
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("origin",),
+        id="name-final-carriage-return",
+    ),
+    pytest.param(
+        b'remotes:\n  "SEC\\u202eRET": s3://good/x\n',
+        _UNSAFE_REMOTE_NAME_CLAUSE,
+        ("SEC", "RET"),
+        id="name-layout-control",
+    ),
+    pytest.param(
         b"remotes:\n  'my.remote!': s3://good/x\n",
         "Invalid config remotes.my.remote! in {file}: 's3://***'; "
         + "Invalid remote name 'my.remote!': must be alphanumeric, hyphens, or underscores",
@@ -250,8 +269,34 @@ _REFUSED_REMOTE_NAME_ARGUMENTS = [
     pytest.param("SEC\nRET", "***", ("SEC", "RET"), id="c0-newline"),
     pytest.param("SEC\x7fRET", "***", ("SEC", "RET"), id="del"),
     pytest.param("SEC\x9bRET", "***", ("SEC", "RET"), id="c1"),
+    pytest.param("origin\n", "***", ("origin",), id="c0-final-newline"),
+    pytest.param("SEC\u202eRET", "***", ("SEC", "RET"), id="layout-control"),
+    pytest.param("", "", (), id="empty"),
     pytest.param("bad name", "bad name", (), id="harmless-space"),
     pytest.param("[key]", "[key]", (), id="harmless-brackets"),
+]
+
+
+# Remote URLs holding a control character that a command line can carry, each with its scheme and
+# what no output may hold: the character, unless a line break, and its escaped form.
+_CONTROL_CHARACTER_URL_ARGUMENTS = [
+    pytest.param("s3://bucket\n", "s3", ("\\x0a",), id="bucket-final-newline"),
+    pytest.param("s3://buc\nket/x", "s3", ("\\x0a",), id="bucket-newline"),
+    pytest.param("s3://bucket\t/x", "s3", ("\t", "\\x09"), id="bucket-tab"),
+    pytest.param("s3://bu\x85ck/x", "s3", ("\x85", "\\x85"), id="bucket-c1"),
+    pytest.param("s3://bucket\x7f/x", "s3", ("\x7f", "\\x7f"), id="bucket-del"),
+    pytest.param("s3://bucket\x1b/x", "s3", ("\x1b", "\\x1b"), id="bucket-esc"),
+    pytest.param("s3://b/pre\n", "s3", ("\\x0a",), id="prefix-final-newline"),
+    pytest.param("s3://b/pre\nfix", "s3", ("\\x0a",), id="prefix-newline"),
+    pytest.param("gs://bucket\n", "gs", ("\\x0a",), id="gs-bucket-final-newline"),
+    pytest.param("gs://b/pre\n", "gs", ("\\x0a",), id="gs-prefix-final-newline"),
+    pytest.param("gs://good/pre\x9bfix", "gs", ("\x9b", "\\x9b"), id="gs-prefix-c1"),
+    pytest.param("s3://bu\u202eck/x", "s3", ("\u202e", "\\u202e"), id="bucket-layout-control"),
+]
+# No command line can hold a NUL byte (execve refuses it); a config file can
+_CONTROL_CHARACTER_URLS = [
+    *_CONTROL_CHARACTER_URL_ARGUMENTS,
+    pytest.param("s3://b/pre\x00", "s3", ("\x00", "\\x00"), id="prefix-nul"),
 ]
 
 
@@ -788,3 +833,55 @@ def test_config_commands_can_repair_a_refused_remote_url(tmp_path: pathlib.Path)
     assert removal.returncode == 0, removal.stdout + removal.stderr
     stored = config.load_config_file(config_path)
     assert stored == {}, "Unsetting the repaired remote must remove the entry"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("status",), id="status"),
+        pytest.param(("remote", "list"), id="remote-list"),
+        pytest.param(("config", "list"), id="config-list"),
+    ],
+)
+@pytest.mark.parametrize(("url", "scheme", "hidden"), _CONTROL_CHARACTER_URLS)
+def test_a_remote_url_holding_a_control_character_is_refused(
+    tmp_path: pathlib.Path, args: tuple[str, ...], url: str, scheme: str, hidden: tuple[str, ...]
+) -> None:
+    """A remote URL in the project config that holds a control character anywhere, a final
+    newline included, is refused as a URL Pivot cannot parse, shown by its scheme alone."""
+    # A JSON string is a YAML double-quoted scalar, so every character is written as an escape
+    root, home, config_path = _helper_project(
+        tmp_path, b"remotes:\n  origin: " + json.dumps(url).encode() + b"\n"
+    )
+    before = config_path.read_bytes()
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_refused(
+        proc,
+        f"Error: Invalid config remotes.origin in {config_path}: '{scheme}://***'; "
+        + f"Remote 'origin': Invalid remote URL: {scheme}://***. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+        hidden,
+    )
+    assert config_path.read_bytes() == before, "Reading refused config must not rewrite it"
+
+
+@pytest.mark.parametrize(("url", "scheme", "hidden"), _CONTROL_CHARACTER_URL_ARGUMENTS)
+def test_config_set_refuses_a_remote_url_holding_a_control_character(
+    tmp_path: pathlib.Path, url: str, scheme: str, hidden: tuple[str, ...]
+) -> None:
+    """`config set` refuses a remote URL that holds a control character anywhere, shown by its
+    scheme alone, and leaves the file unchanged."""
+    config_bytes = b"core:\n  max_workers: 2\n"
+    root, home, config_path = _helper_project(tmp_path, config_bytes)
+
+    proc = helpers.run_pivot(root, home, "config", "set", "remotes.origin", url)
+
+    _helper_refused(
+        proc,
+        f"Error: 'remotes.origin': Invalid remote URL: {scheme}://***. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+        hidden,
+    )
+    assert config_path.read_bytes() == config_bytes, "config set wrote the file"

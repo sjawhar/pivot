@@ -137,6 +137,15 @@ def _write_remote_config(root: pathlib.Path, url: str) -> None:
     )
 
 
+# A cache directory whose name holds ESC: the config model accepts it, and every command reads it
+_ESC_CACHE_DIR = "ca\x1b[31mche"
+
+
+def _write_cache_dir_config(root: pathlib.Path, cache_dir: str) -> None:
+    (root / ".pivot").mkdir(exist_ok=True)
+    (root / ".pivot" / "config.yaml").write_text(yaml.safe_dump({"cache": {"dir": cache_dir}}))
+
+
 # =============================================================================
 # URL credentials
 # =============================================================================
@@ -367,31 +376,42 @@ def test_remote_list_escapes_a_control_character_in_a_remote_name(
     assert "31mgin" not in result.output, result.output
 
 
-def test_config_list_escapes_a_control_character_in_a_remote_url(
+def test_config_list_escapes_a_control_character_in_a_config_value(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """A config value is escaped before `pivot config list` prints it."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _write_remote_config(cwd, "s3://bucket/pre\x1b[31mfix")
+        _write_cache_dir_config(cwd, _ESC_CACHE_DIR)
 
         result = runner.invoke(cli.cli, ["config", "list"])
 
     assert result.exit_code == 0, result.output
     assert _CONTROL.search(result.stdout) is None, repr(result.stdout)
-    assert "pre\\x1b[31mfix" in result.stdout, result.stdout
+    assert "cache.dir = ca\\x1b[31mche (local)" in result.stdout.splitlines(), result.stdout
 
 
 def test_a_log_line_cannot_carry_a_control_character_to_the_terminal(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The CLI's log handler escapes every record, whichever module logged it."""
+    """The CLI's log handler escapes every record, whichever module logged it: the warning that
+    names a cache directory with no ignore file holds the ESC of that directory's name, and the
+    terminal gets it escaped."""
+    # The CLI's logging setup takes every handler off the root logger, caplog's among them
+    monkeypatch.setattr(logging.getLogger("pivot"), "handlers", [caplog.handler])
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        (cwd / "pipeline.py").write_text("raise SystemExit\n")
-        _write_remote_config(cwd, "s3://bucket/pre\x1b[31mfix")
+        _write_cache_dir_config(cwd, _ESC_CACHE_DIR)
+        (cwd / _ESC_CACHE_DIR).mkdir()
+        (cwd / "data.txt").write_text("data\n")
 
-        result = runner.invoke(cli.cli, ["--verbose", "config", "list"])
+        result = runner.invoke(cli.cli, ["--verbose", "track", "data.txt"])
 
+    held = [record.getMessage() for record in caplog.records if "\x1b" in record.getMessage()]
+    assert held != [], "No record held the control character, so the handler escaped nothing"
     assert _CONTROL.search(result.stderr) is None, repr(result.stderr)
+    assert "ca\\x1b[31mche has no .gitignore" in result.stderr, result.stderr
 
 
 def test_an_error_message_cannot_carry_a_control_character_to_the_terminal(

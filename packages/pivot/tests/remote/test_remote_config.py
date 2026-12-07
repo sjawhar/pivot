@@ -12,7 +12,7 @@ import pytest
 import yaml
 from hypothesis import strategies as st
 
-from pivot import config_files, exceptions, project
+from pivot import config_files, display, exceptions, project
 from pivot.remote import config as remote_config
 from tests import helpers
 
@@ -108,7 +108,6 @@ def test_validate_remote_url_accepts_every_scheme(scheme: remote_config.RemoteSc
         pytest.param("gs://bucket./p", id="trailing-dot"),
         pytest.param("gs://buck%2Fet/p", id="percent"),
         pytest.param("gs://my bucket/p", id="space"),
-        pytest.param("gs://bucket\n", id="trailing-newline"),
     ],
 )
 def test_validate_remote_url_rejects_gs_bucket_names_outside_gcs_rules(url: str) -> None:
@@ -171,7 +170,6 @@ def _base_parse(url: str) -> tuple[str, str]:
         pytest.param("s3://bucket#frag/p", id="fragment"),
         pytest.param("s3://buck%2Fet/p", id="percent"),
         pytest.param("s3://my bucket/p", id="space"),
-        pytest.param("s3://bucket\n", id="trailing-newline"),
     ],
 )
 def test_validate_remote_url_parses_s3_as_before(url: str) -> None:
@@ -189,10 +187,15 @@ _BASE_S3_URL_WITHOUT_USER_INFO = re.compile(r"^s3://([^/@:]+)(/.*)?$")
 
 
 @hypothesis.settings(deadline=None)
-@hypothesis.given(url=st.from_regex(_BASE_S3_URL_WITHOUT_USER_INFO, fullmatch=True))
+@hypothesis.given(
+    url=st.from_regex(_BASE_S3_URL_WITHOUT_USER_INFO, fullmatch=True).filter(
+        lambda url: display.CONTROL_CHARACTER.search(url) is None
+    )
+)
 def test_every_s3_url_the_old_grammar_accepted_parses_the_same(url: str) -> None:
-    """What the old grammar accepted, with no user-info in the bucket part, parses to the same
-    parts."""
+    """What the old grammar accepted, with no user-info in the bucket part and no control
+    character, parses to the same parts. A URL holding a control character is refused
+    (`test_validate_remote_url_refuses_every_c0_del_and_c1_character`)."""
     assert remote_config.validate_remote_url(url) == (
         remote_config.RemoteScheme.S3,
         *_base_parse(url),
@@ -312,6 +315,65 @@ def test_invalid_remote_url_suggests_only_supported_schemes() -> None:
     with pytest.raises(exceptions.InvalidRemoteURLError) as exc_info:
         remote_config.validate_remote_url("/local/path")
     assert exc_info.value.get_suggestion() == "Use format: s3://bucket/prefix or gs://bucket/prefix"
+
+
+# Unicode category Cc: the C0 controls, DEL and the C1 controls
+_C0_DEL_C1 = [*range(0x20), *range(0x7F, 0xA0)]
+
+# An otherwise good URL holding one such character in its bucket, or apart in its prefix, for each
+# scheme; then a final newline after the bucket, which the gs:// naming-rule test and the s3://
+# parse test held when the old grammar's `$` let it through
+_URLS_HOLDING_A_C0_DEL_OR_C1_CHARACTER = [
+    *(
+        pytest.param(
+            shape.format(scheme=scheme, character=chr(code)),
+            scheme,
+            id=f"{scheme}-{place}-{code:02x}",
+        )
+        for scheme in ("s3", "gs")
+        for place, shape in (
+            ("bucket", "{scheme}://bu{character}ck/x"),
+            ("prefix", "{scheme}://b/pre{character}fix"),
+        )
+        for code in _C0_DEL_C1
+    ),
+    pytest.param("s3://bucket\n", "s3", id="s3-bucket-final-newline"),
+    pytest.param("gs://bucket\n", "gs", id="gs-bucket-final-newline"),
+]
+
+
+@pytest.mark.parametrize(("url", "scheme"), _URLS_HOLDING_A_C0_DEL_OR_C1_CHARACTER)
+def test_validate_remote_url_refuses_every_c0_del_and_c1_character(url: str, scheme: str) -> None:
+    """A URL holding a C0, DEL or C1 character anywhere is refused as a URL Pivot cannot parse,
+    for s3:// and gs:// alike, shown by its scheme alone."""
+    with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
+        remote_config.validate_remote_url(url)
+    assert str(raised.value) == (
+        f"Invalid remote URL: {scheme}://***. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
+    )
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param("{scheme}://bu{character}ck/x", id="bucket"),
+        pytest.param("{scheme}://b/pre{character}", id="prefix"),
+    ],
+)
+@pytest.mark.parametrize("scheme", ["s3", "gs"])
+@pytest.mark.parametrize("character", helpers.LAYOUT_CONTROLS)
+def test_validate_remote_url_refuses_each_layout_control(
+    shape: str, scheme: str, character: str
+) -> None:
+    """A URL holding a character that reorders or breaks a line is refused as one holding a C0
+    or C1 control is."""
+    with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
+        remote_config.validate_remote_url(shape.format(scheme=scheme, character=character))
+    assert str(raised.value) == (
+        f"Invalid remote URL: {scheme}://***. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -736,34 +798,69 @@ def test_remove_remote_held_by_the_global_file_masks_its_name_in_the_error_and_t
     )
 
 
-def test_add_remote_logs_a_name_with_a_control_character_as_masked(
+def test_add_remote_refuses_a_name_with_a_final_newline(
     config_project: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    r"""`add_remote` logs a name ending in a newline as ***. The name `origin\n` reaches the log
-    only because `VALID_REMOTE_NAME`'s `$` also matches just before a final newline, so this test
-    changes when the name check matches the whole name."""
-    with caplog.at_level(logging.INFO, logger="pivot.remote.config"):
+    r"""`add_remote` refuses the name `origin\n` as it refuses `origin!`, shown as ***, before it
+    writes or logs anything."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(_COMMENTED_CONFIG)
+
+    with (
+        caplog.at_level(logging.INFO, logger="pivot.remote.config"),
+        pytest.raises(exceptions.ConfigValidationError) as raised,
+    ):
         remote_config.add_remote("origin\n", "s3://good/x")
 
-    assert [r.getMessage() for r in caplog.records if r.name == "pivot.remote.config"] == [
-        "Added remote '***': s3://good/x"
-    ]
+    assert str(raised.value) == (
+        "Invalid remote name '***': must be alphanumeric, hyphens, or underscores"
+    )
+    assert config_path.read_bytes() == _COMMENTED_CONFIG.encode(), "A refused name wrote the file"
+    assert [r.getMessage() for r in caplog.records if r.name == "pivot.remote.config"] == []
 
 
-def test_set_default_remote_logs_a_name_with_a_control_character_as_masked(
+def test_add_remote_refuses_a_url_holding_a_control_character(
     config_project: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    r"""`set_default_remote` logs a name ending in a newline as ***. The name `origin\n` reaches
-    the log only because `VALID_REMOTE_NAME`'s `$` also matches just before a final newline, so
-    this test changes when the name check matches the whole name."""
-    (config_project / ".pivot" / "config.yaml").write_text('remotes:\n  "origin\\n": s3://good/x\n')
+    r"""`add_remote` refuses the URL `s3://bucket\n` as a URL Pivot cannot parse, shown by its
+    scheme alone, before it writes or logs anything."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text(_COMMENTED_CONFIG)
 
-    with caplog.at_level(logging.INFO, logger="pivot.remote.config"):
+    with (
+        caplog.at_level(logging.INFO, logger="pivot.remote.config"),
+        pytest.raises(exceptions.InvalidRemoteURLError) as raised,
+    ):
+        remote_config.add_remote("origin", "s3://bucket\n")
+
+    assert str(raised.value) == (
+        "Invalid remote URL: s3://***. Expected format: s3://bucket/prefix or gs://bucket/prefix"
+    )
+    assert config_path.read_bytes() == _COMMENTED_CONFIG.encode(), "A refused URL wrote the file"
+    assert [r.getMessage() for r in caplog.records if r.name == "pivot.remote.config"] == []
+
+
+def test_set_default_remote_refuses_a_config_whose_remote_name_has_a_final_newline(
+    config_project: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    r"""A project config whose remote is named `origin\n` is refused when `set_default_remote`
+    reads it, the name shown as ***, and the file is left as it is."""
+    config_path = config_project / ".pivot" / "config.yaml"
+    config_path.write_text('remotes:\n  "origin\\n": s3://good/x\n')
+    before = config_path.read_bytes()
+
+    with (
+        caplog.at_level(logging.INFO, logger="pivot.remote.config"),
+        pytest.raises(exceptions.ConfigValidationError) as raised,
+    ):
         remote_config.set_default_remote("origin\n")
 
-    assert [r.getMessage() for r in caplog.records if r.name == "pivot.remote.config"] == [
-        "Set default remote to '***'"
-    ]
+    assert str(raised.value) == (
+        f"Invalid config remotes.*** in {config_path}: 's3://***'; "
+        + "Invalid remote name '***': must be alphanumeric, hyphens, or underscores"
+    )
+    assert config_path.read_bytes() == before, "A refused config was rewritten"
+    assert [r.getMessage() for r in caplog.records if r.name == "pivot.remote.config"] == []
 
 
 # -----------------------------------------------------------------------------

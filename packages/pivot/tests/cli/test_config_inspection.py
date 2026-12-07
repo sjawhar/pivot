@@ -169,6 +169,20 @@ _RAW_REMOTE_VALUES = [
         ("SEC", "RET", "bucket/x"),
         id="entry-set",
     ),
+    pytest.param(
+        b'remotes:\n  origin: "s3://bucket\\n"\n',
+        "origin",
+        "s3://***",
+        ("bucket", "\\x0a"),
+        id="bucket-final-newline",
+    ),
+    pytest.param(
+        b'remotes:\n  origin: "s3://bu\\u202eck/x"\n',
+        "origin",
+        "s3://***",
+        ("ck/x", "\u202e", "\\u202e"),
+        id="bucket-layout-control",
+    ),
 ]
 
 _RAW_REMOTE_NAMES = [
@@ -220,6 +234,20 @@ _RAW_REMOTE_NAMES = [
         "s3://good/x",
         ("SEC", "RET"),
         id="name-c1",
+    ),
+    pytest.param(
+        b'remotes:\n  "origin\\n": s3://good/x\n',
+        "***:1",
+        "s3://good/x",
+        ("origin",),
+        id="name-final-newline",
+    ),
+    pytest.param(
+        b'remotes:\n  "SEC\\u202eRET": s3://good/x\n',
+        "***:1",
+        "s3://good/x",
+        ("SEC", "RET"),
+        id="name-layout-control",
     ),
     pytest.param(
         b"remotes:\n  's3://u:SEC RET@bucket.example/x': s3://good/x\n",
