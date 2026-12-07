@@ -1,9 +1,11 @@
 """Two clones of one project share run-cache rows through the remote: the subprocess rows of
 Tables A (A21, A23, A25, A28), B (pushing a stage's row: B3, B9's command half, B13-B15, B19-B23,
-B27-B29's end-to-end halves, B36, B46-B48), C (``pivot status --remote-run-cache`` agrees with the
-run it predicts), D (``pivot pull --remote-run-cache``, with L10, the requests at once of its
-walk and downloads, and U4, a URL credential in its line for a stage it fetches no row for) and G
-(a restored row's run id and prune).
+B27-B29's end-to-end halves, B36, B46-B48, and P19, a dry run that names each row push that would
+fail), C (``pivot status --remote-run-cache`` agrees with the run it predicts, and C24, warns of
+no listing file that a producer's restore from a local row replaces), D (``pivot pull
+--remote-run-cache``, with L10, the requests at once of its walk and downloads, L12, its count of
+a row whose objects failed to download, and U4, a URL credential in its line for a stage it
+fetches no row for) and G (a restored row's run id and prune).
 
 Each test drives the installed ``pivot`` (``helpers.run_pivot``) as a user does. The project is
 committed with its remote (``.pivot/config.yaml``) and no lock, cache or state; clone A, at one
@@ -1596,6 +1598,68 @@ def test_a_push_names_each_stage_whose_row_push_fails(
     assert _bucket_keys(bucket, f"{_PREFIX}ac/") == []
 
 
+def _newer_pivot_lock(made: _Clones) -> str:
+    """Make p/second's lock in clone A one a newer pivot wrote (its ``schema_version`` above
+    this pivot's); returns why a push of p/second's row fails."""
+    path = _stage_lock_path(made.a, "p/second")
+    document = yaml.safe_load(path.read_text())
+    document["schema_version"] = lock.SCHEMA_VERSION + 1
+    path.write_text(yaml.safe_dump(document))
+    return f"the lock {path} was written by a newer pivot"
+
+
+def _unreadable_local_row(made: _Clones) -> str:
+    """Make p/second's local run-cache row at its lock's key in clone A not JSON; returns why a
+    push of p/second's row fails."""
+    key = _run_key(made.a, "p/second")[:16]
+    with state.StateDB(made.a / ".pivot") as db:
+        db.put_raw(f"runcache:p/second:{key}".encode(), b"not json")
+    return f"the local run-cache row p/second:{key} cannot be read: " + _json_error(b"not json")
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(_newer_pivot_lock, id="newer-pivot-lock"),
+        pytest.param(_unreadable_local_row, id="unreadable-row"),
+    ],
+)
+def test_push_dry_run_names_each_stage_whose_row_push_would_fail(
+    tmp_path: pathlib.Path, moto_services: dict[str, str], spoil: Callable[[_Clones], str]
+) -> None:
+    """P19: clone A ran the chain; then a newer pivot wrote p/second's lock, or p/second's local
+    row at its lock's key is not JSON. `pivot push --remote-run-cache --dry-run` of the chain
+    names p/second on stderr with the detail the push of the chain that follows it gives, still
+    names p/first and p/third as the stages whose rows it would push, writes nothing on the
+    remote, and exits 1, as that push does."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path)
+    error = f"  Error: p/second: {spoil(made)}"
+    would_push = "Would push run-cache rows to 'origin': p/first, p/third"
+
+    dry = helpers.run_pivot(
+        made.a,
+        made.home,
+        "push",
+        "--remote-run-cache",
+        "--dry-run",
+        *_CHAIN,
+        extra_env=bucket.remote.env,
+    )
+    after_dry = _bucket_keys(bucket, _PREFIX)
+    pushed = helpers.run_pivot(
+        made.a, made.home, "push", "--remote-run-cache", *_CHAIN, extra_env=bucket.remote.env
+    )
+
+    assert pushed.returncode == 1, pushed.stdout + pushed.stderr
+    assert pushed.stdout.splitlines()[-1] == rows_line("origin", created=2, failed=1)
+    assert _lines_starting(pushed.stderr, "  Error: ") == [error], pushed.stderr
+    assert after_dry == [], "the dry run writes nothing on the remote"
+    assert dry.stdout.splitlines()[-1] == would_push, dry.stdout
+    assert dry.returncode == 1, dry.stdout + dry.stderr
+    assert _lines_starting(dry.stderr, "  Error: ") == [error], dry.stderr
+
+
 def test_a_lost_object_is_resent_and_the_next_clone_restores(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
@@ -2010,6 +2074,63 @@ def test_status_and_repro_agree_when_an_older_listing_of_a_remote_producer_is_on
     assert observed == expected, ran.stdout
 
 
+# What the warning says that a read passed over a committed listing file, which does not hash to
+# its lock's record, for the cache's copy (``listing._warn_stale``), before it prescribes a rewrite
+_STALE_LISTING = "using the cache's copy of that listing"
+
+
+def _stale_listing_warnings(stderr: str) -> list[str]:
+    """Each line of ``stderr`` that warns of a committed listing file passed over."""
+    return [line for line in stderr.splitlines() if _STALE_LISTING in line]
+
+
+def test_reporting_warns_of_no_listing_file_a_local_row_restore_of_its_producer_replaces(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """C24, a producer a local row restores: clone A ran the mapped project, then p/plan alone on
+    other values, which left p/plan's lock and listing file of that run, and then took the first
+    values again. p/plan's lock is stale and its local row of the first run restores it, that
+    run's listing in the cache; p/pick and each instance of p/cut key on their files of p/plan's
+    directory as that restore writes it, so their locks match. `pivot status --remote-run-cache
+    --json`, `status --explain` and `repro --dry-run` with it predict as much, and none warns
+    that p/plan's listing file on disk hashes to another record than the restored lock's: the
+    restore replaces that file, and none of them reads it. `pivot repro --remote-run-cache` then
+    does what they predicted, with no such warning either."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _MAPPED_PIPELINE, _MAPPED_FILES)
+    values = made.a / "data" / "raw" / "plan.yaml"
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
+    values.write_text("a: 7\nb: 8\n")
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", "p/plan", extra_env=bucket.remote.env))
+    values.write_text(_MAPPED_FILES["data/raw/plan.yaml"])
+
+    reports = [
+        helpers.run_pivot(
+            made.a, made.home, *command, "--remote-run-cache", "--json", extra_env=bucket.remote.env
+        )
+        for command in (("status",), ("status", "--explain"), ("repro", "--dry-run"))
+    ]
+    ran = _repro(made.a, made, bucket.remote, "--remote-run-cache")
+
+    for report in reports:
+        helpers.ok(report)
+        assert _stale_listing_warnings(report.stderr) == [], report.stderr
+    assert _stale_listing_warnings(ran.stderr) == [], ran.stderr
+    expected = {"p/plan": _LOCAL_ROW, "p/pick": _LOCK, "p/cut@a": _LOCK, "p/cut@b": _LOCK}
+    status, explained, dry_run = (json.loads(report.stdout)["stages"] for report in reports)
+    assert {str(row["name"]): _predicted(row) for row in status} == expected, reports[0].stdout
+    assert {str(row["name"]): _predicted(row) for row in explained} == expected, reports[1].stdout
+    assert dry_run == {
+        "p/plan": {"would_run": False, "reason": "local run cache", "source": "local"},
+        **dict.fromkeys(
+            ("p/pick", "p/cut@a", "p/cut@b"),
+            {"would_run": False, "reason": "unchanged", "source": "local"},
+        ),
+    }, reports[2].stdout
+    observed = {stage: _observed(outcome) for stage, outcome in _outcomes(ran.stdout).items()}
+    assert observed == expected, ran.stdout
+
+
 # =============================================================================
 # Table D: `pivot pull --remote-run-cache <stage>`
 # =============================================================================
@@ -2018,9 +2139,14 @@ def test_status_and_repro_agree_when_an_older_listing_of_a_remote_producer_is_on
 _FETCHED_NOTHING = "Fetched from 'origin': 0 transferred, 0 skipped, 0 failed"
 
 
-def _row_counts(fetched: int, without: int) -> str:
-    """The line `pivot pull --remote-run-cache` prints after its object line."""
-    return f"Run-cache rows from 'origin': {fetched} fetched, {without} without a row"
+def _row_counts(fetched: int, without: int, failed: int) -> str:
+    """The line `pivot pull --remote-run-cache` prints after its object line: how many stages it
+    fetched the row of, how many have no row it can fetch, and how many have a row it found whose
+    fetch failed."""
+    return (
+        f"Run-cache rows from 'origin': {fetched} fetched, {without} without a row, "
+        + f"{failed} failed"
+    )
 
 
 def _fetched_note(stage: str) -> str:
@@ -2110,7 +2236,7 @@ def test_pull_of_a_stage_with_no_lock_fetches_its_row_and_objects(
     helpers.ok(pulled)
     assert pulled.stdout.splitlines() == [
         _FETCHED_NOTHING,
-        _row_counts(1, 0),
+        _row_counts(1, 0, 0),
         _fetched_note("p/first"),
     ]
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, ["p/first"])
@@ -2140,7 +2266,7 @@ def test_pull_of_a_downstream_stage_fetches_only_its_own_row(
     helpers.ok(pulled)
     assert pulled.stdout.splitlines() == [
         _FETCHED_NOTHING,
-        _row_counts(1, 0),
+        _row_counts(1, 0, 0),
         _fetched_note("p/third"),
     ]
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, ["p/third"])
@@ -2172,7 +2298,7 @@ def test_pull_with_no_row_names_the_stage_and_fetches_nothing(
     pulled = _pull(made.b, made, bucket, "--remote-run-cache", target)
 
     helpers.ok(pulled)
-    assert pulled.stdout.splitlines() == [_FETCHED_NOTHING, _row_counts(0, 1), line]
+    assert pulled.stdout.splitlines() == [_FETCHED_NOTHING, _row_counts(0, 1, 0), line]
     assert _filed_rows(made.b) == {}
     assert _cache_objects(made.b) == set()
 
@@ -2199,15 +2325,29 @@ def _object_corrupt(made: _Clones, bucket: _Bucket) -> tuple[str, ...]:
 
 
 @pytest.mark.parametrize(
-    ("spoil", "head", "exit_code"),
+    ("spoil", "head", "exit_code", "row_line"),
     [
         pytest.param(
-            _row_not_json, "  p/first: No previous run; remote run cache: ", 0, id="unreadable"
+            _row_not_json,
+            "  p/first: No previous run; remote run cache: ",
+            0,
+            _row_counts(0, 1, 0),
+            id="unreadable",
         ),
         pytest.param(
-            _object_lost, "  p/first: No previous run; remote run cache: ", 0, id="object-missing"
+            _object_lost,
+            "  p/first: No previous run; remote run cache: ",
+            0,
+            _row_counts(0, 1, 0),
+            id="object-missing",
         ),
-        pytest.param(_object_corrupt, "  p/first: remote run cache: ", 1, id="object-corrupt"),
+        pytest.param(
+            _object_corrupt,
+            "  p/first: remote run cache: ",
+            1,
+            _row_counts(0, 0, 1),
+            id="object-corrupt",
+        ),
     ],
 )
 def test_pull_of_a_bad_row_files_nothing(
@@ -2216,11 +2356,13 @@ def test_pull_of_a_bad_row_files_nothing(
     spoil: Callable[[_Clones, _Bucket], tuple[str, ...]],
     head: str,
     exit_code: int,
+    row_line: str,
 ) -> None:
     """D5: clone B has no lock, and the remote's row of p/first is not JSON, or names an object
     the remote lost, or one whose bytes on the remote hash to another key. The pull files no row
-    and names the cause on the stage's line; the walk saw the first two, and the pull exits 0 as
-    a pull that fetches nothing; the third fails its download, and the pull exits 1, as a pull
+    and names the cause on the stage's line; the walk saw the first two, so the row line counts
+    p/first without a row, and the pull exits 0 as a pull that fetches nothing; the third fails
+    its download, so the row line counts p/first failed (L12), and the pull exits 1, as a pull
     whose download failed."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
@@ -2231,12 +2373,38 @@ def test_pull_of_a_bad_row_files_nothing(
 
     assert pulled.returncode == exit_code, pulled.stdout + pulled.stderr
     lines = pulled.stdout.splitlines()
-    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(0, 1)], pulled.stdout
+    assert lines[:2] == [_FETCHED_NOTHING, row_line], pulled.stdout
     (line,) = lines[2:]
     assert line.startswith(head), line
     for text in named:
         assert text in line, (text, line)
     assert _filed_rows(made.b) == {}
+
+
+def test_pull_counts_a_row_whose_object_fails_to_download_as_failed(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """L12: clone B has no lock; the remote's object of p/first holds bytes that hash to another
+    key, and the remote lost p/third's row. `pivot pull --remote-run-cache` of the chain finds
+    the rows of p/first and p/second, whose objects the remote holds, and none of p/third. It
+    fetches and files p/second's row, fails p/first's download, naming the object, and names
+    p/third, which has no row; its row line counts one stage fetched, one without a row and one
+    failed, and it exits 1, as a pull whose download failed."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _pushed(made, bucket)
+    (corrupt,) = _object_corrupt(made, bucket)
+    bucket.client.delete_object(Bucket=bucket.name, Key=_row_on_remote(made, "p/third"))
+
+    pulled = _pull(made.b, made, bucket, "--remote-run-cache", *_CHAIN)
+
+    assert pulled.returncode == 1, pulled.stdout + pulled.stderr
+    lines = pulled.stdout.splitlines()
+    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(1, 1, 1)], pulled.stdout
+    assert lines[2].startswith("  p/first: remote run cache: "), pulled.stdout
+    assert corrupt in lines[2], pulled.stdout
+    assert lines[3:] == [_fetched_note("p/second"), "  p/third: No previous run"], pulled.stdout
+    assert _filed_rows(made.b) == _filed_as_remote(bucket, made, ["p/second"])
 
 
 def test_pull_dry_run_names_the_row_it_would_fetch(
@@ -2301,7 +2469,7 @@ def test_untargeted_pull_files_the_rows_of_every_stage_without_a_lock(
     helpers.ok(pulled)
     assert pulled.stdout.splitlines() == [
         "Fetched from 'origin': 0 transferred, 0 skipped, 0 failed",
-        _row_counts(3, 0),
+        _row_counts(3, 0, 0),
         *(_fetched_note(stage) for stage in _CHAIN),
     ]
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, _CHAIN)
@@ -2358,7 +2526,11 @@ def test_pull_of_an_output_of_a_stage_with_no_lock_fetches_its_stages_row(
     pulled = _pull(made.b, made, bucket, "--remote-run-cache", target)
 
     helpers.ok(pulled)
-    assert pulled.stdout.splitlines() == [_FETCHED_NOTHING, _row_counts(1, 0), _fetched_note(stage)]
+    assert pulled.stdout.splitlines() == [
+        _FETCHED_NOTHING,
+        _row_counts(1, 0, 0),
+        _fetched_note(stage),
+    ]
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, [stage])
     assert _cache_objects(made.b) == _output_hashes(made.a, stage)
 
@@ -2572,7 +2744,7 @@ def test_row_enabled_pull_honors_the_download_jobs_limit(
 
     helpers.ok(pulled)
     lines = pulled.stdout.splitlines()
-    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(2, 0)], pulled.stdout
+    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(2, 0, 0)], pulled.stdout
     assert sorted(lines[2:]) == [_fetched_note(stage) for stage in _WIDE_STAGES], pulled.stdout
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, _WIDE_STAGES)
     assert _object_keys(_cache_objects(made.b)) == _bucket_keys(bucket, f"{_PREFIX}files/")
@@ -2704,7 +2876,7 @@ def test_row_enabled_pull_of_a_mapped_stage_honors_the_download_jobs_limit_in_it
 
     helpers.ok(pulled)
     lines = pulled.stdout.splitlines()
-    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(3, 0)], pulled.stdout
+    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(3, 0, 0)], pulled.stdout
     assert sorted(lines[2:]) == [_fetched_note(stage) for stage in _THREE_CUTS], pulled.stdout
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, _THREE_CUTS)
     assert _cache_objects(made.b) == set[str]().union(

@@ -1,6 +1,7 @@
 """The walk of the run-cache tiers that `pivot status`, `status --explain`, `repro --explain` and
 `repro --dry-run` take under `--remote-run-cache` (``status.walk_run_cache``): the in-process rows
-of Table C (C1-C23), and the renderings inventory.
+of Table C (C1-C23), L11 (`pivot pull --remote-run-cache` of a mapped stage whose listing it
+fetches to expand it walks each producer once), and the renderings inventory.
 
 Each test runs in this process. A project here is the chain of ``test_shared_run_cache``
 (p/first -> p/second -> p/third over in.txt), or a project of its own, with one remote, ``origin``,
@@ -1031,10 +1032,135 @@ def test_pull_walks_the_run_cache_tiers_once(
         (stage, shared._run_key(clone_a, stage)) for stage in _CHAIN
     ]
     lines = result.stdout.splitlines()
-    assert shared._row_counts(3, 0) in lines, result.stdout
+    assert shared._row_counts(3, 0, 0) in lines, result.stdout
     assert [line for line in lines if line.startswith("  ")] == [
         shared._fetched_note(stage) for stage in _CHAIN
     ]
+
+
+# Two mapped stages over plan.yaml's entries, each over the directory of a producer of its own:
+# p/cut over p/plan's, and p/trim over p/other's, whose files hold other values
+_TWO_TREES_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, directory, loaders, stage
+
+
+@stage
+def plan(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value} for name, value in entries.items()}
+
+
+@stage
+def other(
+    entries: dict[str, int],
+) -> Annotated[dict[str, dict[str, int]], directory, loaders.YAML[dict[str, int]]()]:
+    return {f"{name}.yaml": {"value": value + 10} for name, value in entries.items()}
+
+
+@stage
+def cut(entry: dict[str, int]) -> dict[str, int]:
+    return {"cut": entry["value"] * 2}
+
+
+@stage
+def trim(entry: dict[str, int]) -> dict[str, int]:
+    return {"trim": entry["value"] - 10}
+
+
+with Pipeline("p") as pipeline:
+    entries = pipeline.input("plan.yaml", t=dict[str, int])
+    cut(pipeline.map(plan(entries)))
+    trim(pipeline.map(other(entries)))
+"""
+
+
+def _plan_lock_alone(clone_a: pathlib.Path, root: pathlib.Path) -> None:
+    """Give the clone at ``root`` p/plan's lock from ``clone_a`` and nothing else of p/plan: no
+    listing file beside it, no cache object and no output, as if its listing was never
+    committed. p/plan is then current by its lock, its outputs left to a pull, and a pull of
+    p/cut fetches p/plan's listing to expand p/cut."""
+    held = shared._stage_lock_path(root, "p/plan")
+    held.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(shared._stage_lock_path(clone_a, "p/plan"), held)
+
+
+def _rows_as_pushed(bucket: shared._Bucket, clone_a: pathlib.Path) -> None:
+    """Leave the remote's rows as clone A pushed them."""
+
+
+def _other_row_not_json(bucket: shared._Bucket, clone_a: pathlib.Path) -> None:
+    """Make the remote's row of p/other not JSON."""
+    row = _row_key("p/other", shared._run_key(clone_a, "p/other"))
+    bucket.client.put_object(Bucket=bucket.name, Key=row, Body=b"not json")
+
+
+@pytest.mark.parametrize(
+    ("spoil", "misses"),
+    [
+        pytest.param(_rows_as_pushed, 0, id="hit"),
+        pytest.param(_other_row_not_json, 1, id="miss"),
+    ],
+)
+def test_pull_that_fetches_a_listing_to_expand_reads_each_producer_row_once(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    bucket: shared._Bucket,
+    spoil: Callable[[shared._Bucket, pathlib.Path], None],
+    misses: int,
+) -> None:
+    """L11: clone A ran ``_TWO_TREES_PIPELINE`` with `pivot repro --push`; the remote's row of
+    p/other is as pushed, or not JSON. Clone B holds p/plan's lock alone (``_plan_lock_alone``)
+    and no lock of p/other. `pivot pull --remote-run-cache p/cut` walks the producers to expand
+    p/cut, fetches p/plan's listing, which that expansion lacks, and expands p/cut over it from
+    what that walk decided: it reads p/other's row once, and no row twice, and names a miss of
+    that row once on stderr."""
+    url = bucket.remote.url
+    clone_a = _pushed_clone(runner, tmp_path, url, _TWO_TREES_PIPELINE, _TREE_FILES)
+    (record,) = shared._lock_data(clone_a, "p/plan")["output_hashes"].values()
+    other = ("p/other", shared._run_key(clone_a, "p/other"))
+    spoil(bucket, clone_a)
+    with _clone(runner, tmp_path, url, _TWO_TREES_PIPELINE, _TREE_FILES) as root:
+        _plan_lock_alone(clone_a, root)
+        calls = _record(mocker, url)
+        result = _invoke(runner, "pull", "--remote-run-cache", "p/cut")
+
+    read = restores._rows_read(calls)
+    assert other in read, read
+    assert len(read) == len(set(read)), f"a row was read twice: {read}"
+    assert len(_miss_lines(result.stderr)) == misses, result.stderr
+    assert record["hash"] in restores._downloaded(calls), "the pull fetched p/plan's listing"
+    for instance in ("p/cut@a", "p/cut@b"):
+        assert f"  {instance}: " in result.stdout, result.stdout
+
+
+def test_pull_that_fetches_a_listing_to_expand_asks_an_unreachable_remote_once(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    bucket: shared._Bucket,
+) -> None:
+    """L11, an unreachable remote: as above, and then the remote refuses every connection. `pivot
+    pull --remote-run-cache p/cut` reads p/other's row once, which finds the remote unreachable,
+    and names the remote once on stderr; it cannot fetch p/plan's listing either, so p/cut
+    cannot expand, and it exits 1."""
+    url = bucket.remote.url
+    clone_a = _pushed_clone(runner, tmp_path, url, _TWO_TREES_PIPELINE, _TREE_FILES)
+    with _clone(runner, tmp_path, url, _TWO_TREES_PIPELINE, _TREE_FILES) as root:
+        _plan_lock_alone(clone_a, root)
+        monkeypatch.setenv("AWS_ENDPOINT_URL", restores._REFUSED)
+        calls = _record(mocker, url)
+        result = runner.invoke(cli.cli, ["pull", "--remote-run-cache", "p/cut"])
+
+    assert restores._rows_read(calls) == [("p/other", shared._run_key(clone_a, "p/other"))]
+    head = f"Remote '{_REMOTE}' ({url}) cannot be reached: "
+    warnings = [line for line in result.stderr.splitlines() if line.startswith(head)]
+    assert len(warnings) == 1, result.stderr
+    assert result.exit_code == 1, result.output
 
 
 @pytest.mark.parametrize("tracked", [False, True], ids=["plain", "tracked"])
