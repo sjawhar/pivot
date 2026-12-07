@@ -671,8 +671,8 @@ _REFUSAL_CASES = (
         break_listing=_helper_forge_the_listing,
         cause=_M,
         reason=_UNUSABLE + "{cache}: line 1: bad hash 'not'",
-        step=_helper_take_no_step,
-        after=_M,
+        step=_helper_remove_the_record,
+        after=None,
         rows={"default": "L12", "moved": "L12"},
     ),
     _RefusalCase(
