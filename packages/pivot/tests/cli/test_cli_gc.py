@@ -650,7 +650,7 @@ def test_gc_refuses_a_pvt_whose_directory_listing_cannot_be_looked_up_or_read(
     assert "pivot repro --force <stage>" in flat, result.output
     assert "pivot track --force <path>" in flat, result.output
     assert "pivot pull --all" in flat, result.output
-    assert ".pivot/state.lmdb" in flat, result.output
+    assert "remove the directory `.pivot/state.lmdb` itself" in flat, result.output
     assert " ".join(gc.REMEDY_ACCESS.split()) not in flat, "a readable project's remedy is named"
     assert " ".join(gc.REMEDY_TREE_LINK.split()) not in flat, "a .pvt is not a workspace tree link"
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"
