@@ -79,7 +79,8 @@ INT_TAGGED_TEXT_HOLDING_A_PASSWORD = b"foo: !!int 's3://u:SEC RET@b/x'\n"
 # alias, in an ordered map a merge key inside `remotes` gives it, and in a mapping and in an
 # ordered map inside a list that such a merge key's list holds, which ruamel builds before it
 # refuses to merge a list; then under the `remotes` of a mapping and of an ordered map inside a
-# list that the top level's merge list holds
+# list that the top level's merge list holds; then in a mapping that an entry of an ordered map
+# that is `remotes` merges, and in a mapping inside a list inside a list that is `remotes`
 REMOTE_NAME_TWICE_THROUGH_A_MERGE = (
     b"<<: {remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}\n"
 )
@@ -106,6 +107,12 @@ REMOTE_NAME_TWICE_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST = (
 )
 REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST = (
     b"<<: [[!!omap [{remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}]]]\n"
+)
+REMOTE_NAME_TWICE_MERGED_INTO_AN_ORDERED_MAP_AT_REMOTES = (
+    b"remotes: !!omap [{<<: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}]\n"
+)
+REMOTE_NAME_TWICE_IN_A_LIST_OF_A_LIST_AT_REMOTES = (
+    b"remotes: [[{'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}]]\n"
 )
 # A text of 10,000 characters under the anchor `s`, then under `foo` a key that is a list of 50
 # aliases of that text, at line 3 and again at line 5: built whole, the key holds 500,000

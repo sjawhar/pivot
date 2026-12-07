@@ -106,6 +106,21 @@ def test_parse_dotted_key_remotes() -> None:
             id="key-twice-under-remotes-below-a-top-level-key-by-the-key-rule",
         ),
         pytest.param(
+            config_file_cases.REMOTE_NAME_TWICE_MERGED_INTO_AN_ORDERED_MAP_AT_REMOTES,
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-in-a-mapping-an-entry-of-an-ordered-map-at-remotes-merges",
+        ),
+        pytest.param(
+            config_file_cases.REMOTE_NAME_TWICE_IN_A_LIST_OF_A_LIST_AT_REMOTES,
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-in-a-mapping-a-list-of-a-list-at-remotes-holds",
+        ),
+        pytest.param(
+            b"remotes: [{x: {'a:b': 1, 'a:b': 2}}]\n",
+            'duplicate key "a:b" at line 1',
+            id="key-twice-under-a-key-of-a-mapping-a-list-at-remotes-holds-by-the-key-rule",
+        ),
+        pytest.param(
             b"foo: !!omap\n- a: 's3://u:SEC RET@b/x'\n- a: !!int 's3://u:SEC RET@b/y'\n",
             'duplicate key "a" at lines 2 and 3',
             id="ordered-map-key-twice-refused-before-its-second-value-is-built",

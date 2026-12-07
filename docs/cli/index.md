@@ -1119,8 +1119,8 @@ one mapping, set or ordered map (`!!omap`) holds twice, the words are
 key shown by the key rule below (a remote name by the remote name rule, also under a `remotes`
 the top level gets through a merge key `<<`, or from a list in that key's list at any depth, or
 holds as an ordered map, `--- !!omap`, and in a mapping or an ordered map that a merge key
-inside `remotes` gives it, or that a list in such a merge key's list holds at any depth) and no
-value; a key
+inside `remotes` gives it, that a list in such a merge key's list holds at any depth, or that a
+`remotes` written as a list or an ordered map holds or merges) and no value; a key
 written as a list or a mapping, as YAML writes it (an ordered map is written as a list), shows by
 its kind alone, unquoted: `duplicate key (a list) at lines <a> and <b>`, or `(a mapping)`. An
 ordered map refuses a key it holds twice before it builds that entry's value. Pairs

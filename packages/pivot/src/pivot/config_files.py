@@ -281,9 +281,9 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
 
     def _top_level_remotes(self, root: ruamel.yaml.nodes.Node) -> set[ruamel.yaml.nodes.Node]:
         """The nodes whose keys are remote names: the value node of each top-level key of the
-        document ``root`` that is ``remotes`` (``_names_remotes``) and, for a mapping value, each
-        mapping or list it merges (``_merged_collections``), which ruamel builds as a mapping or
-        an ordered map of its own; read from the nodes before any is built, as a key can fail to
+        document ``root`` that is ``remotes`` (``_names_remotes``) when it is a mapping or a list
+        (an ordered map included), and each mapping or list it merges or holds through lists
+        (``_merged_collections``); read from the nodes before any is built, as a key can fail to
         build and ruamel deletes a merge key's entry from its mapping before it builds the merge.
         The top-level keys are those of a mapping ``root`` and of each mapping it merges, read by
         the same walk; or those of each one-entry mapping of a sequence ``root``, as an ordered
@@ -301,12 +301,8 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
                     ]
         remotes = set[ruamel.yaml.nodes.Node]()
         for key, value in entries:
-            if not self._names_remotes(key):
-                continue
-            if isinstance(value, ruamel.yaml.nodes.MappingNode):
+            if self._names_remotes(key):
                 remotes |= _merged_collections(value)
-            else:
-                remotes.add(value)
         return remotes
 
     def _names_remotes(self, node: ruamel.yaml.nodes.Node) -> bool:
@@ -336,13 +332,12 @@ _ConfigConstructor.add_constructor(_OMAP_TAG, _ConfigConstructor.construct_yaml_
 _ConfigConstructor.add_constructor(_PAIRS_TAG, _ConfigConstructor.construct_yaml_pairs)
 
 
-def _merged_collections(
-    node: ruamel.yaml.nodes.MappingNode,
-) -> set[ruamel.yaml.nodes.CollectionNode]:
-    """``node`` and each mapping or list it merges, at any depth: the value of each merge key
-    (``<<``) of a mapping among them, and each mapping or list such a list holds, at any depth, as
-    ruamel builds the whole of a merge list before it refuses one that holds other than mappings.
-    Each is read once however many merge keys name it; no other value of a mapping is read."""
+def _merged_collections(node: ruamel.yaml.nodes.Node) -> set[ruamel.yaml.nodes.CollectionNode]:
+    """``node``, when it is a mapping or a list, and each mapping or list it merges or holds
+    through lists, at any depth: the value of each merge key (``<<``) of a mapping among them, and
+    each item of a list among them, as ruamel builds the whole of a merge list before it refuses
+    one that holds other than mappings. Each is read once however many merge keys name it; no
+    other value of a mapping is read."""
     read = set[ruamel.yaml.nodes.CollectionNode]()
     pending: list[ruamel.yaml.nodes.Node] = [node]
     while pending:
