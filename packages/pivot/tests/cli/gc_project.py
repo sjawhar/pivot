@@ -227,11 +227,11 @@ def members(hashed: listing.HashedDirectory) -> set[str]:
     return {entry["hash"] for entry in hashed["listing"]["files"]}
 
 
-def not_a_listing(value: str) -> bytes:
+def _not_a_listing(value: str) -> bytes:
     """Bytes no listing decodes from: one line of four words, the last ``value``."""
     return f"not a listing {value}\n".encode()
 
 
 def undecodable_bytes_of(hashed: listing.HashedDirectory) -> bytes:
-    """``not_a_listing`` bytes that hash to ``hashed``'s directory (``xxh64_forge``)."""
-    return not_a_listing(xxh64_forge.forge_value(not_a_listing, hashed["record"]["hash"]))
+    """``_not_a_listing`` bytes that hash to ``hashed``'s directory (``xxh64_forge``)."""
+    return _not_a_listing(xxh64_forge.forge_value(_not_a_listing, hashed["record"]["hash"]))
