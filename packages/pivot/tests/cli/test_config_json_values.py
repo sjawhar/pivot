@@ -6,34 +6,17 @@ from typing import TYPE_CHECKING
 import pytest
 
 from tests import helpers
+from tests.cli import config_file_cases
 
 if TYPE_CHECKING:
     import pathlib
 
 
-_TIMESTAMPS = b"remotes:\n  a: 2026-01-01T00:00:00Z\nfoo: 2026-01-01T00:00:00Z\n"
-_URL_KEY_RESOURCES = b"resources:\n  'https://someuser@h': 1\n"
-_URL_KEYS_AT_TOP_AND_IN_A_LIST = (
-    b"'https://someuser@h': 1\nresources:\n  a: [{'https://someuser@h': 2}]\n"
-)
-# A set and a mapping inside a value, each holding a key under a tag YAML does not define, which
-# ruamel reads as a `TaggedScalar`, and the same under the text tag `!!str`
-_TAGGED_KEYS_INSIDE_A_VALUE = (
-    b"resources: {inner: [!!set {!custom 's3://u:SEC RET@b/x': null}],"
-    + b" b: [{!custom 's3://u:SEC RET@b/y': 1}]}\n"
-)
-_STR_TAGGED_KEYS_INSIDE_A_VALUE = (
-    b"resources: {inner: [!!set {!!str 's3://u:SEC RET@b/x': null}],"
-    + b" b: [{!!str 's3://u:SEC RET@b/y': 1}]}\n"
-)
 _TAGGED_REMOTES_KEY = b"!custom remotes: {'u:pw@h': s3://good/x}\n"
 _STR_TAGGED_REMOTES_KEY = b"!!str remotes: {'u:pw@h': s3://good/x}\n"
-_TAGGED_DEFAULT_REMOTE_KEY = b"!custom default_remote: origin\n"
 # A remote URL holding a password, under `remotes` tagged `!!str` and under a lone `!custom remotes`
 _STR_TAGGED_REMOTES_URL = b"!!str remotes: {origin: 's3://u:SEC RET@b/x'}\n"
 _TAGGED_REMOTES_URL = b"!custom remotes: {origin: 's3://u:SEC RET@b/x'}\n"
-# One mapping that two keys hold by an alias: shared, it holds no key that leads back to it
-_SHARED_MAPPING = b"d: &d {a: 1}\nx: *d\ny: *d\n"
 
 
 def test_merged_config_list_json_refuses_a_value_the_model_refuses(tmp_path: pathlib.Path) -> None:
@@ -216,7 +199,7 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
-            _TIMESTAMPS,
+            config_file_cases.TIMESTAMPS,
             "foo = 2026-01-01T00:00:00+00:00 (local)\n"
             + "remotes.a = 2026-01-01T00:00:00+00:00 (local)\n",
             [
@@ -300,7 +283,7 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
-            _URL_KEYS_AT_TOP_AND_IN_A_LIST,
+            config_file_cases.URL_KEYS_AT_TOP_AND_IN_A_LIST,
             "https://*** = 1 (local)\nresources.a = {'https://***': 2} (local)\n",
             [("https://***", 1), ("resources", [("a", [[("https://***", 2)]])])],
             ("someuser",),
@@ -374,7 +357,15 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
-            _TAGGED_KEYS_INSIDE_A_VALUE,
+            b"foo: !!pairs [{'s3://u:SEC RET@b/x': 1}, {a: {'s3://u:sec ret@b/y': 2}}]\n",
+            "foo = ('s3://***', 1), ('a', {'s3://***': 2}) (local)\n",
+            [("foo", ["('s3://***', 1)", "('a', {'s3://***': 2})"])],
+            ("SEC", "RET", "sec ret", "b/x", "b/y"),
+            id="pairs-keys-by-the-key-rule",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.TAGGED_KEYS_INSIDE_A_VALUE,
             "resources.b = {'s3://***': 1} (local)\nresources.inner = {'s3://***'} (local)\n",
             [("resources", [("inner", ["{'s3://***'}"]), ("b", [[("s3://***", 1)]])])],
             ("SEC", "RET", "b/x", "b/y", "TaggedScalar"),
@@ -382,7 +373,7 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
-            _STR_TAGGED_KEYS_INSIDE_A_VALUE,
+            config_file_cases.STR_TAGGED_KEYS_INSIDE_A_VALUE,
             "resources.b = {'s3://***': 1} (local)\nresources.inner = {'s3://***'} (local)\n",
             [("resources", [("inner", ["{'s3://***'}"]), ("b", [[("s3://***", 1)]])])],
             ("SEC", "RET", "b/x", "b/y", "TaggedScalar"),
@@ -509,7 +500,7 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
-            _TAGGED_DEFAULT_REMOTE_KEY,
+            config_file_cases.TAGGED_DEFAULT_REMOTE_KEY,
             "default_remote = origin (local)\n",
             [("default_remote", "origin")],
             (),
@@ -582,8 +573,8 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         pytest.param(
             "local",
             b"!!str default_remote: 'https://someuser@host/x'\n",
-            "default_remote = https://***@host/x (local)\n",
-            [("default_remote", "https://***@host/x")],
+            "default_remote = *** (local)\n",
+            [("default_remote", "***")],
             ("someuser",),
             id="url-value-under-a-str-tagged-key",
         ),
@@ -613,7 +604,7 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "global",
-            _URL_KEY_RESOURCES,
+            config_file_cases.URL_KEY_RESOURCES,
             "resources.https://*** = 1 (global)\n",
             [("resources", [("https://***", 1)])],
             ("someuser",),
@@ -629,7 +620,7 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
-            _SHARED_MAPPING,
+            config_file_cases.SHARED_MAPPING,
             "d.a = 1 (local)\nx.a = 1 (local)\ny.a = 1 (local)\n",
             [("d", [("a", 1)]), ("x", [("a", 1)]), ("y", [("a", 1)])],
             (),
@@ -637,7 +628,7 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "global",
-            _SHARED_MAPPING,
+            config_file_cases.SHARED_MAPPING,
             "d.a = 1 (global)\nx.a = 1 (global)\ny.a = 1 (global)\n",
             [("d", [("a", 1)]), ("x", [("a", 1)]), ("y", [("a", 1)])],
             (),
@@ -671,9 +662,10 @@ def test_scoped_config_list_shows_each_key_by_the_key_rule_in_both_forms(
 ) -> None:
     """A scoped listing shows a key that holds `://` as its text up to the first `://`, then
     `***`: in each key of a row's key path, in each `--json` key at any depth, and in each
-    mapping key and set member inside a row's value, which shows a set as `{<member>, …}` in
-    file order and keeps every member. `--json` writes a value JSON cannot hold as it is (a
-    date, a timestamp, a set) as the text its plain row shows, and a non-finite float as `"NaN"`
+    mapping key, set member and pair key inside a row's value, which shows a set as
+    `{<member>, …}` in file order, keeping every member, and a `!!pairs` pair as
+    `(<key>, <value>)`. `--json` writes a value JSON cannot hold as it is (a date, a timestamp,
+    a set, a pair) as the text its plain row shows, and a non-finite float as `"NaN"`
     or `"Infinity"`. Every key under a tag (`!custom a`), at any depth, is read as its text, so
     a tagged `remotes` is masked as `remotes` is and a tagged `core.state_dir` of the global file
     is ignored as that key is; a tagged key whose text its mapping already holds, before or
@@ -702,7 +694,7 @@ def test_scoped_config_list_shows_each_key_by_the_key_rule_in_both_forms(
     ("raw_config", "row", "resources", "hidden"),
     [
         pytest.param(
-            _URL_KEY_RESOURCES,
+            config_file_cases.URL_KEY_RESOURCES,
             "resources.https://*** = 1",
             {"https://***": 1},
             ("someuser",),

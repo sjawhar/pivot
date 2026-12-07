@@ -47,14 +47,26 @@ def test_parse_dotted_key_remotes() -> None:
             "cannot build the value at line 1",
             id="value-that-cannot-be-built",
         ),
+        pytest.param(
+            b"<<: {remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}\n",
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-under-remotes-a-merge-key-gives-the-top-level",
+        ),
+        pytest.param(
+            b"--- !!omap\n- remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}\n",
+            'duplicate key "***" at line 2',
+            id="remote-name-twice-under-remotes-of-an-ordered-map",
+        ),
     ],
 )
 def test_parse_yaml_refuses_bytes_in_words_whose_error_chain_shows_no_value(
     raw_config: bytes, words: str
 ) -> None:
-    """Bytes, as `parse_config_yaml` passes them, holding a key twice or a value YAML cannot
-    build: the error gives the words alone, and its cause is an error holding those words, so
-    the chain a traceback prints shows no value, and no text of the failure that showed it."""
+    """Bytes, as `parse_config_yaml` passes them for `pivot import`, holding a key twice (a
+    remote name of the top level's `remotes` masked, also where a merge key or an ordered map
+    gives it) or a value YAML cannot build: the error gives the words alone, and its cause is an
+    error holding those words, so the chain a traceback prints shows no value, and no text of
+    the failure that showed it."""
     with pytest.raises(exceptions.ConfigError) as exc_info:
         config_files.parse_yaml(raw_config, "remote config", as_dict=False)
 

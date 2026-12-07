@@ -6,12 +6,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 from tests import helpers
+from tests.cli import config_file_cases
 
 if TYPE_CHECKING:
     import pathlib
 
 
-_TAGGED_DEFAULT_REMOTE_KEY = b"!custom default_remote: origin\n"
 _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: {b: s3://good/b}\n"
 
 
@@ -42,7 +42,7 @@ _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: 
         ),
         pytest.param(
             "local",
-            b"remotes:\n  a: 2026-01-01T00:00:00Z\nfoo: 2026-01-01T00:00:00Z\n",
+            config_file_cases.TIMESTAMPS,
             (),
             "remotes.a",
             "2026-01-01T00:00:00+00:00",
@@ -163,7 +163,7 @@ _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: 
         ),
         pytest.param(
             "local",
-            b"resources:\n  'https://someuser@h': 1\n",
+            config_file_cases.URL_KEY_RESOURCES,
             (),
             "resources",
             "{'https://***': 1}",
@@ -185,7 +185,7 @@ _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: 
         ),
         pytest.param(
             "local",
-            b"'https://someuser@h': 1\nresources:\n  a: [{'https://someuser@h': 2}]\n",
+            config_file_cases.URL_KEYS_AT_TOP_AND_IN_A_LIST,
             (),
             "resources",
             "{'a': [{'https://***': 2}]}",
@@ -219,10 +219,29 @@ _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: 
         ),
         pytest.param(
             "local",
-            # A set and a mapping inside a value, each holding a key under a tag YAML does not
-            # define, which ruamel reads as a `TaggedScalar`
-            b"resources: {inner: [!!set {!custom 's3://u:SEC RET@b/x': null}],"
-            + b" b: [{!custom 's3://u:SEC RET@b/y': 1}]}\n",
+            b"resources: !!pairs [{'s3://u:SEC RET@b/x': 1}]\n",
+            (),
+            "resources",
+            "('s3://***', 1)",
+            ["('s3://***', 1)"],
+            "local",
+            ("SEC", "RET", "b/x"),
+            id="pairs",
+        ),
+        pytest.param(
+            "local",
+            b"resources: {a: !!pairs [{'s3://u:SEC RET@b/x': 1}]}\n",
+            (),
+            "resources",
+            "{'a': [('s3://***', 1)]}",
+            {"a": ["('s3://***', 1)"]},
+            "local",
+            ("SEC", "RET", "b/x"),
+            id="pairs-in-a-mapping",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.TAGGED_KEYS_INSIDE_A_VALUE,
             (),
             "resources",
             "{'inner': [{'s3://***'}], 'b': [{'s3://***': 1}]}",
@@ -233,8 +252,7 @@ _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: 
         ),
         pytest.param(
             "local",
-            b"resources: {inner: [!!set {!!str 's3://u:SEC RET@b/x': null}],"
-            + b" b: [{!!str 's3://u:SEC RET@b/y': 1}]}\n",
+            config_file_cases.STR_TAGGED_KEYS_INSIDE_A_VALUE,
             (),
             "resources",
             "{'inner': [{'s3://***'}], 'b': [{'s3://***': 1}]}",
@@ -245,7 +263,7 @@ _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: 
         ),
         pytest.param(
             "local",
-            _TAGGED_DEFAULT_REMOTE_KEY,
+            config_file_cases.TAGGED_DEFAULT_REMOTE_KEY,
             ("--local",),
             "default_remote",
             "origin",
@@ -333,7 +351,7 @@ _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: 
         ),
         pytest.param(
             "global",
-            _TAGGED_DEFAULT_REMOTE_KEY,
+            config_file_cases.TAGGED_DEFAULT_REMOTE_KEY,
             ("--global",),
             "default_remote",
             "origin",
@@ -344,7 +362,7 @@ _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: 
         ),
         pytest.param(
             "local",
-            _TAGGED_DEFAULT_REMOTE_KEY,
+            config_file_cases.TAGGED_DEFAULT_REMOTE_KEY,
             (),
             "default_remote",
             "",
@@ -371,11 +389,11 @@ def test_config_get_writes_every_value_and_key_inside_a_value_in_both_forms(
     `"Infinity"`, and every other value as JSON. A key YAML reads as a date, and a date inside a
     list, show as their text, and each key and set member that holds `://` as its text up to the
     first `://`, then `***`, through every mapping, list and set of the value, a tagged key or
-    member (`!custom a`) as its text first. A set shows as `{<member>, …}`, which `--json` writes
-    as text. `--local` and `--global` try, for each part of the key, the text key of that text
-    first, then each tagged key whose text it is, in file order, and take the first that leads
-    to the rest of the key (a null value is found); the merged read without a scope keeps a
-    tagged key apart from its text. Both exit 0."""
+    member (`!custom a`) as its text first. A set shows as `{<member>, …}`, and a `!!pairs` pair
+    as `(<key>, <value>)`, which `--json` writes as text. `--local` and `--global` try, for each
+    part of the key, the text key of that text first, then each tagged key whose text it is, in
+    file order, and take the first that leads to the rest of the key (a null value is found);
+    the merged read without a scope keeps a tagged key apart from its text. Both exit 0."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
     text = helpers.run_pivot(root, home, "config", "get", *options, key)
@@ -395,13 +413,25 @@ def test_config_get_writes_every_value_and_key_inside_a_value_in_both_forms(
     assert paths[scope].read_bytes() == raw_config, "Inspection rewrote config"
 
 
-# The keys of a project file of 101 lines that nests block mappings 100 levels deep under `cache`,
-# one more indent each line, its last line `v: 1`
-_KEYS_100_LEVELS_DEEP = ("cache", *(f"k{level}" for level in range(1, 100)), "v")
-_NESTED_100_LEVELS_DEEP = (
-    "".join(f"{'  ' * depth}{key}:\n" for depth, key in enumerate(_KEYS_100_LEVELS_DEEP[:-1]))
-    + f"{'  ' * 100}v: 1\n"
-).encode()
+def _helper_nested_keys(levels: int) -> tuple[str, ...]:
+    """The keys of a project file that nests block mappings ``levels`` deep under `cache`, one
+    key a line: `cache`, `k1` and on, then `v`."""
+    return ("cache", *(f"k{level}" for level in range(1, levels)), "v")
+
+
+def _helper_nested_block_mappings(levels: int) -> bytes:
+    """A project file of ``levels`` + 1 lines that nests block mappings ``levels`` deep under
+    `cache`, one more indent each line, its last line `v: 1`."""
+    keys = _helper_nested_keys(levels)
+    return (
+        "".join(f"{'  ' * depth}{key}:\n" for depth, key in enumerate(keys[:-1]))
+        + f"{'  ' * levels}v: 1\n"
+    ).encode()
+
+
+_KEYS_100_LEVELS_DEEP = _helper_nested_keys(100)
+_NESTED_100_LEVELS_DEEP = _helper_nested_block_mappings(100)
+_NESTED_400_LEVELS_DEEP = _helper_nested_block_mappings(400)
 
 
 def test_scoped_reads_read_a_file_nested_100_levels_deep(tmp_path: pathlib.Path) -> None:
@@ -426,3 +456,59 @@ def test_scoped_reads_read_a_file_nested_100_levels_deep(tmp_path: pathlib.Path)
     output = listing.stdout + listing.stderr + as_json.stdout + as_json.stderr
     assert "Unexpected" not in output, output
     assert paths["local"].read_bytes() == _NESTED_100_LEVELS_DEEP, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize(
+    ("command", "line"),
+    [
+        pytest.param(("config", "list", "--local"), 324, id="scoped-config-list"),
+        pytest.param(("status",), 322, id="status"),
+    ],
+)
+def test_reads_refuse_a_file_nested_400_levels_deep_naming_the_line_where_the_read_stopped(
+    tmp_path: pathlib.Path, command: tuple[str, ...], line: int
+) -> None:
+    """A project file that nests block mappings 400 levels deep, deeper than the parser's stack
+    can read, fails `config list --local` and `status` with one error, `cannot build the value at
+    line <n>`, the line where the read stopped, never `Unexpected`, exit 1 each. The line is the
+    one each command's stack reaches."""
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {"local": _NESTED_400_LEVELS_DEEP}
+    )
+
+    proc = helpers.run_pivot(root, home, *command)
+
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1, output
+    assert proc.stdout == "", output
+    errors = [found for found in proc.stderr.splitlines() if found.startswith("Error")]
+    assert errors == [
+        f"Error: Invalid YAML in {paths['local']}: cannot build the value at line {line}"
+    ], output
+    assert "Unexpected" not in output, output
+    assert paths["local"].read_bytes() == _NESTED_400_LEVELS_DEEP, "The read rewrote config"
+
+
+# A project file whose key `x` holds 600 lists chained by aliases, each holding the one before
+# it, and whose key `foo` holds the last
+_LISTS_CHAINED_600_LEVELS_DEEP = (
+    "x:\n  a0: &a0 [1]\n"
+    + "".join(f"  a{level}: &a{level} [*a{level - 1}]\n" for level in range(1, 600))
+    + "foo: *a599\n"
+).encode()
+
+
+def test_scoped_listing_shows_lists_aliases_chain_600_levels_deep(tmp_path: pathlib.Path) -> None:
+    """`config list --local` shows lists that aliases nest 600 levels deep, exit 0: the row of
+    `foo` shows the 599 lists inside its own around the `1`."""
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {"local": _LISTS_CHAINED_600_LEVELS_DEEP}
+    )
+
+    listing = helpers.run_pivot(root, home, "config", "list", "--local")
+
+    output = listing.stdout + listing.stderr
+    assert listing.returncode == 0, output[-2000:]
+    assert f"foo = {'[' * 599}1{']' * 599} (local)" in listing.stdout.splitlines(), output[-2000:]
+    assert "Unexpected" not in output, output[-2000:]
+    assert paths["local"].read_bytes() == _LISTS_CHAINED_600_LEVELS_DEEP, "The read rewrote config"

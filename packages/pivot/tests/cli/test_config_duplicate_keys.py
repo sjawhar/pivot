@@ -1,13 +1,24 @@
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 import pytest
 
 from tests import helpers
+from tests.cli import config_file_cases
 
 if TYPE_CHECKING:
     import pathlib
+
+# A remote name that holds a password, twice under the `remotes` the top level gets through a
+# merge key, and under the `remotes` of a top level that is an ordered map
+_REMOTE_NAME_TWICE_THROUGH_A_MERGE = (
+    b"<<: {remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}\n"
+)
+_REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP = (
+    b"--- !!omap\n- remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}\n"
+)
 
 
 def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str, tuple[str, ...]]:
@@ -73,6 +84,41 @@ def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str,
             'duplicate key "***" at line 1',
             ("pw",),
             id="masked-remote-name-in-a-mapping-a-value-tagged-remotes-key-shares",
+        ),
+        pytest.param(
+            "local",
+            _REMOTE_NAME_TWICE_THROUGH_A_MERGE,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-under-remotes-a-merge-key-gives-the-top-level",
+        ),
+        pytest.param(
+            "global",
+            _REMOTE_NAME_TWICE_THROUGH_A_MERGE,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-under-remotes-a-merge-key-gives-the-top-level-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
+            b"<<: [{a: 1}, {<<: {remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}}]\n",
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-under-remotes-a-merged-mapping-of-a-merge-list-merges",
+        ),
+        pytest.param(
+            "local",
+            _REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP,
+            'duplicate key "***" at line 2',
+            ("pw",),
+            id="masked-remote-name-under-remotes-of-an-ordered-map",
+        ),
+        pytest.param(
+            "global",
+            _REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP,
+            'duplicate key "***" at line 2',
+            ("pw",),
+            id="masked-remote-name-under-remotes-of-an-ordered-map-in-the-global-file",
         ),
         pytest.param(
             "local",
@@ -419,7 +465,8 @@ def test_a_duplicate_key_or_a_value_that_cannot_be_built_fails_each_read_naming_
     first entry and of the duplicate, from 1 (`at line <a>` when both are on one line, an alias
     key at its anchor), the key as a row shows it (a remote name, under a `remotes` key matched
     by its text, a key tagged `!!str` or under a tag the loader has no constructor for, such as
-    `!custom`, `!!foo` or `!!value`, by the remote name rule, any other key by the config key
+    `!custom`, `!!foo` or `!!value`, of the top level, of a mapping a merge key gives it, or of
+    a top level that is an ordered map, by the remote name rule, any other key by the config key
     rule), and no value, at any depth, in a mapping that is itself a key included. A key tagged
     `!!str`, and a key YAML reads as `=` or tagged `!!value`, is the same key as its text, and a
     second merge key is a duplicate whatever the first one merges. A value or key YAML cannot
@@ -506,10 +553,10 @@ def test_an_anchor_given_twice_warns_once_naming_it_by_the_key_rule(
 
 
 @pytest.mark.parametrize(
-    ("command", "files", "distinct", "shown", "repeats", "hidden"),
+    ("reader", "files", "distinct", "shown", "repeats", "hidden"),
     [
         pytest.param(
-            ("status",),
+            "status",
             {"local": _PLAIN_ANCHOR_TWICE, "global": _PLAIN_ANCHOR_TWICE},
             {"local": _DISTINCT_ANCHORS, "global": _DISTINCT_ANCHORS},
             "'plain'",
@@ -518,7 +565,7 @@ def test_an_anchor_given_twice_warns_once_naming_it_by_the_key_rule(
             id="status-anchor-twice-in-each-file",
         ),
         pytest.param(
-            ("status",),
+            "status",
             {"local": b"a: &plain 1\nb: &plain 2\nc: &plain 3\n"},
             {"local": _THREE_DISTINCT_ANCHORS},
             "'plain'",
@@ -527,7 +574,7 @@ def test_an_anchor_given_twice_warns_once_naming_it_by_the_key_rule(
             id="status-anchor-three-times-in-one-file",
         ),
         pytest.param(
-            ("status",),
+            "status",
             {"local": _URL_ANCHOR_TWICE, "global": _URL_ANCHOR_TWICE},
             {"local": _DISTINCT_ANCHORS, "global": _DISTINCT_ANCHORS},
             "'s3://***'",
@@ -536,7 +583,7 @@ def test_an_anchor_given_twice_warns_once_naming_it_by_the_key_rule(
             id="status-anchor-holding-a-url-twice-in-each-file",
         ),
         pytest.param(
-            ("config", "list", "--local"),
+            "scoped-config-list",
             {"local": _URL_ANCHOR_THREE_TIMES},
             {"local": _THREE_DISTINCT_ANCHORS},
             "'s3://***'",
@@ -545,7 +592,7 @@ def test_an_anchor_given_twice_warns_once_naming_it_by_the_key_rule(
             id="scoped-config-list-anchor-holding-a-url-three-times-in-one-file",
         ),
         pytest.param(
-            ("config", "list", "--local"),
+            "scoped-config-list",
             {"local": b"a: &a'b 1\nb: &a'b 2\n"},
             {"local": _DISTINCT_ANCHORS},
             '"a\'b"',
@@ -557,7 +604,7 @@ def test_an_anchor_given_twice_warns_once_naming_it_by_the_key_rule(
 )
 def test_each_repeat_of_an_anchor_warns_once(
     tmp_path: pathlib.Path,
-    command: tuple[str, ...],
+    reader: str,
     files: dict[str, bytes],
     distinct: dict[str, bytes],
     shown: str,
@@ -568,8 +615,9 @@ def test_each_repeat_of_an_anchor_warns_once(
     config file more than once: one for each file that repeats it, and one for each repeat
     after the first, which names the anchor's line before it, the anchor's name shown by the
     config key rule and quoted as Python quotes text. Its stdout is that of the same files with
-    an anchor of their own for each value, exit 0."""
+    an anchor of their own for each value, exit 0. The scoped listing reads the project file."""
     root, home, paths = helpers.git_project_with_config(tmp_path, files)
+    command = _helper_config_readers("local")[reader]
 
     warned = helpers.run_pivot(root, home, *command)
     assert {scope: paths[scope].read_bytes() for scope in files} == files, "The read rewrote config"
@@ -587,10 +635,6 @@ def test_each_repeat_of_an_anchor_warns_once(
         assert warned.stderr.count(warning) == 1, warned.stderr
     output = warned.stdout + warned.stderr
     assert [part for part in hidden if part in output] == [], output
-
-
-# One mapping that two keys hold by an alias: shared, it holds no key that leads back to it
-_SHARED_MAPPING = b"d: &d {a: 1}\nx: *d\ny: *d\n"
 
 
 @pytest.mark.parametrize("scope", ["local", "global"])
@@ -642,7 +686,9 @@ def test_every_config_reader_reads_a_mapping_two_keys_share(
 ) -> None:
     """A mapping that two keys hold by an alias holds no key that leads back to it: every
     command that reads the file reads it, exit 0, with nothing on stderr."""
-    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _SHARED_MAPPING})
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {scope: config_file_cases.SHARED_MAPPING}
+    )
 
     procs = {
         reader: helpers.run_pivot(root, home, *command)
@@ -651,4 +697,91 @@ def test_every_config_reader_reads_a_mapping_two_keys_share(
 
     got = {reader: (proc.returncode, proc.stderr) for reader, proc in procs.items()}
     assert got == dict.fromkeys(procs, (0, "")), got
-    assert paths[scope].read_bytes() == _SHARED_MAPPING, "Inspection rewrote config"
+    assert paths[scope].read_bytes() == config_file_cases.SHARED_MAPPING, (
+        "Inspection rewrote config"
+    )
+
+
+# A list of 40 lists, each holding the one before it twice through aliases: about 750 bytes that
+# hold no mapping or list that holds itself, and 2^40 paths through the aliases
+_DOUBLING_CHAIN = (
+    "[&a0 [x, x], "
+    + ", ".join(f"&a{level} [*a{level - 1}, *a{level - 1}]" for level in range(1, 40))
+    + "]"
+)
+_DOUBLING_CHAIN_UNDER_FOO = f"cache: {{dir: /tmp/c}}\nfoo: {_DOUBLING_CHAIN}\n".encode()
+_DOUBLING_CHAIN_UNDER_REMOTES = (
+    f"cache: {{dir: /tmp/c}}\nremotes: {{origin: {_DOUBLING_CHAIN}}}\n".encode()
+)
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "command", "answer"),
+    [
+        pytest.param(
+            _DOUBLING_CHAIN_UNDER_FOO,
+            ("status",),
+            (
+                0,
+                "Pipeline Status\n  No stages registered\n\nTracked Files\n  No tracked files\n",
+                "",
+            ),
+            id="unknown-key-status",
+        ),
+        pytest.param(
+            _DOUBLING_CHAIN_UNDER_FOO,
+            ("config", "get", "--local", "cache.dir"),
+            (0, "cache.dir = /tmp/c (local)\n", ""),
+            id="unknown-key-scoped-config-get",
+        ),
+        pytest.param(
+            _DOUBLING_CHAIN_UNDER_REMOTES,
+            ("status",),
+            (
+                1,
+                "",
+                "Error: Invalid config remotes.origin in {file}: a list; "
+                + "expected Input should be a valid string\n",
+            ),
+            id="remote-status",
+        ),
+        pytest.param(
+            _DOUBLING_CHAIN_UNDER_REMOTES,
+            ("config", "get", "--local", "remotes.origin"),
+            (0, "remotes.origin = a list (local)\n", ""),
+            id="remote-scoped-config-get",
+        ),
+        pytest.param(
+            _DOUBLING_CHAIN_UNDER_REMOTES,
+            ("config", "list", "--local", "--json"),
+            (
+                0,
+                '{\n  "cache": {\n    "dir": "/tmp/c"\n  },\n'
+                + '  "remotes": {\n    "origin": "a list"\n  }\n}\n',
+                "",
+            ),
+            id="remote-scoped-config-list-json",
+        ),
+    ],
+)
+def test_a_file_whose_aliases_double_at_each_level_reads_within_30_seconds(
+    tmp_path: pathlib.Path,
+    raw_config: bytes,
+    command: tuple[str, ...],
+    answer: tuple[int, str, str],
+) -> None:
+    """A project file of 40 lists, each holding the one before it twice through aliases, holds
+    no mapping or list that holds itself: a read visits each node once, not each of its 2^40
+    paths, so each command gives its answer, a refusal of the list under `remotes` included,
+    within 30 seconds."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {"local": raw_config})
+    returncode, stdout, stderr = answer
+
+    start = time.monotonic()
+    proc = helpers.run_pivot(root, home, *command)
+    took = time.monotonic() - start
+
+    got = (proc.returncode, proc.stdout, proc.stderr)
+    assert got == (returncode, stdout, stderr.format(file=paths["local"])), got
+    assert took < 30, f"{command} took {took:.1f} s"
+    assert paths["local"].read_bytes() == raw_config, "The read rewrote config"

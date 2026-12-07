@@ -538,6 +538,99 @@ def test_a_refused_set_shows_each_member_up_to_its_first_scheme_separator(
     assert [part for part in _URL_KEY_PARTS if part in output] == [], output
 
 
+# Resource names the model refuses as keys, as they are not text, each holding a URL whose
+# password holds a space: a name under a tag YAML does not define, and a complex key, a list or
+# a mapping, which ruamel reads as a tuple and as a mapping
+_TAGGED_URL_RESOURCE_NAME = b"resources:\n  !custom 's3://u:SEC RET@b/x': 1\n"
+_LIST_URL_RESOURCE_NAME = b"resources:\n  ? ['a', 's3://u:SEC RET@b/x']\n  : 1\n"
+_MAPPING_URL_RESOURCE_NAME = b"resources:\n  ? {'s3://u:SEC RET@b/x': 1}\n  : 1\n"
+_NOT_A_RESOURCE = b"core:\n  max_workers: 2\n"
+_NAME_RULE = "expected Input should be a valid string"
+
+
+@pytest.mark.parametrize("args", _MERGED_READERS)
+@pytest.mark.parametrize(
+    ("project_config", "global_config", "clause"),
+    [
+        pytest.param(
+            _TAGGED_URL_RESOURCE_NAME,
+            None,
+            f"Invalid config resources in {{project_file}}: 's3://***'; {_NAME_RULE}",
+            id="tagged-name",
+        ),
+        pytest.param(
+            _NOT_A_RESOURCE,
+            _TAGGED_URL_RESOURCE_NAME,
+            f"Invalid config resources in {{global_file}}: 's3://***'; {_NAME_RULE}",
+            id="tagged-name-in-the-global-file",
+        ),
+        pytest.param(
+            _LIST_URL_RESOURCE_NAME,
+            None,
+            f"Invalid config resources in {{project_file}}: ('a', 's3://***; {_NAME_RULE}",
+            id="list-name",
+        ),
+        pytest.param(
+            _NOT_A_RESOURCE,
+            _LIST_URL_RESOURCE_NAME,
+            f"Invalid config resources in {{global_file}}: ('a', 's3://***; {_NAME_RULE}",
+            id="list-name-in-the-global-file",
+        ),
+        pytest.param(
+            _MAPPING_URL_RESOURCE_NAME,
+            None,
+            "Invalid config resources in {project_file}: "
+            + f"ordereddict({{{{'s3://***; {_NAME_RULE}",
+            id="mapping-name",
+        ),
+    ],
+)
+def test_a_refused_resource_name_that_is_not_text_shows_by_the_key_rule(
+    tmp_path: pathlib.Path,
+    args: tuple[str, ...],
+    project_config: bytes,
+    global_config: bytes | None,
+    clause: str,
+) -> None:
+    """The model refuses a resource name that is not text as a key, and each command that reads
+    the merged configuration shows that key as the value refused by the config key rule, a
+    tagged name as its text first: no part of a URL after its first `://` shows, whichever file
+    holds it."""
+    root, home = _helper_project(tmp_path, project_config, global_config)
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_fails_with(
+        proc,
+        "Error: "
+        + clause.format(
+            project_file=_helper_project_file(root), global_file=_helper_global_file(home)
+        ),
+    )
+    output = proc.stdout + proc.stderr
+    assert [part for part in _URL_KEY_PARTS if part in output] == [], output
+
+
+@pytest.mark.parametrize("args", _MERGED_READERS)
+def test_a_refused_pairs_value_shows_each_pair_s_key_by_the_key_rule(
+    tmp_path: pathlib.Path, args: tuple[str, ...]
+) -> None:
+    """A refused YAML `!!pairs`, which ruamel reads as a list of (key, value) pairs, shows each
+    pair as `(<key>, <value>)`, its key by the config key rule, in each command that reads the
+    merged configuration."""
+    root, home = _helper_project(tmp_path, b"resources: !!pairs [{'s3://u:SEC RET@b/x': 1}]\n")
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config resources in {_helper_project_file(root)}: "
+        + "[('s3://***', 1)]; expected Input should be a valid dictionary",
+    )
+    output = proc.stdout + proc.stderr
+    assert [part for part in _URL_KEY_PARTS if part in output] == [], output
+
+
 @pytest.mark.parametrize(
     "args",
     [

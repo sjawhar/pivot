@@ -237,6 +237,11 @@ def _helper_load(text: str) -> object:
             id="keys-not-text",
         ),
         pytest.param(
+            "!!pairs [{'s3://u:SEC RET@b/x': 1}, {a: {'s3://u:sec ret@b/y': 2}}]",
+            "[('s3://***', 1), ('a', {'s3://***': 2})]",
+            id="pair-keys",
+        ),
+        pytest.param(
             "{a: 'https://someuser@h/p'}",
             "{'a': 'https://someuser@h/p'}",
             id="value-left-to-the-value-rule",
@@ -246,9 +251,9 @@ def _helper_load(text: str) -> object:
 def test_config_value_repr_shows_each_key_and_set_member_by_the_key_rule(
     text: str, shown: str
 ) -> None:
-    """A value's ``repr()``, each mapping key and set member at any depth through
+    """A value's ``repr()``, each mapping key, set member and pair key at any depth through
     ``redact_config_key`` (a tagged one as its text first), every entry kept in file order; a
-    set as ``{<member>, …}``, an empty set as ``set()``."""
+    set as ``{<member>, …}``, an empty set as ``set()``, a pair as ``(<key>, <value>)``."""
     assert display.config_value_repr(_helper_load(text)) == shown
 
 
