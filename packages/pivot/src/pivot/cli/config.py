@@ -33,26 +33,38 @@ def _json_scalar_key(key: object) -> str | None:
     return None
 
 
+def _json_key_text(key: object) -> str:
+    """A mapping key's text before the ``:<n>`` rule: a text key with URL user-info hidden, a
+    null, boolean, integer or float key as JSON writes it as a key, any other key as the plain
+    form shows it."""
+    if isinstance(key, str):
+        return display.redact_url_credentials(key)
+    text = _json_scalar_key(key)
+    if text is None:
+        return _format_value(key)
+    return text
+
+
 def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
     """Each entry of ``mapping``, in order, as (the key JSON writes, the key, the value).
 
-    A text key is written as it is; a null, boolean, integer or float key as JSON writes it as a
-    key; any other key as the plain form shows it. A key that is not text, whose text a text key
-    of the mapping or a key already written holds, gets ``:<n>``: the smallest ``n`` from 1 that
-    gives a key none of them holds.
+    A key's text is ``_json_key_text``'s. A text key equal to its text is written as it is. Any
+    other key (a text key whose URL user-info that text hides, or a key that is not text) is
+    written as its text, or, when a text key written as it is or a key already written holds
+    that text, as the text followed by ``:<n>``: the smallest ``n`` from 1 that gives a key none
+    of them holds.
     """
-    taken = {key for key in mapping if isinstance(key, str)}
+    texts = [(_json_key_text(key), key, value) for key, value in mapping.items()]
+    # A text key written as it is holds its text wherever it stands in the mapping
+    taken = {text for text, key, _ in texts if isinstance(key, str) and text == key}
     # Per text, where its last search stopped: every `n` below it is taken, and a key once taken
     # stays taken, so the next search for that text starts there and the work stays linear.
     next_number = dict[str, int]()
     entries = list[tuple[str, object, Any]]()
-    for key, value in mapping.items():
-        if isinstance(key, str):
-            entries.append((key, key, value))
+    for base, key, value in texts:
+        if isinstance(key, str) and base == key:
+            entries.append((base, key, value))
             continue
-        base = _json_scalar_key(key)
-        if base is None:
-            base = _format_value(key)
         shown, number = base, next_number.get(base, 1)
         while shown in taken:
             shown = f"{base}:{number}"
@@ -243,7 +255,10 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                     source = config.ConfigSource.GLOBAL_IGNORED
             if key == "remotes":
                 value = _redact_remote_value(value)
-            row = f"{display.escape_control(key)} = {_format_value(value)} ({source})"
+            # Only the row hides a key's URL user-info: the sort and the source lookup above read
+            # the key path as the file holds it.
+            shown_key = display.redact_url_credentials(display.escape_control(key))
+            row = f"{shown_key} = {_format_value(value)} ({source})"
             if (
                 merged_listing
                 and key == "core.state_dir"

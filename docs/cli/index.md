@@ -1165,13 +1165,20 @@ unsafe ones are masked. Bytes keep the `b'...'` text form, such as `b's3://good/
 
 `--json` writes text, numbers, booleans, null, lists and mappings as JSON (a non-finite float as
 `"NaN"`, `"Infinity"` or `"-Infinity"`), and every other value, such as bytes, a YAML-tagged
-scalar, a date, a timestamp or a set, as the text ordinary output shows for it. A mapping key that
-is a number, a boolean or null is written as JSON writes it as a key (`5`, `true`, `null`), and
-any other key that is not text, such as a date, as ordinary output shows it. When that text is a
-text key of the same mapping or a key already written, the key gets `:<n>`, the smallest `n` from
-1 that gives a key no text key of the mapping and no key already written holds:
-`resources: {5: 1, '5': 2}` writes the keys `"5:1"` and `"5"`. The keys of `remotes` keep the
-`***:<n>` rule above.
+scalar, a date, a timestamp or a set, as the text ordinary output shows for it. A mapping key at
+any depth that holds a URL with user-info shows `***` in place of the user-info, in text and in
+`--json`, as a value does, and the file keeps the key as written: a project
+`resources: {'https://someuser@host': 1}` lists as `resources.https://***@host = 1 (local)` and
+writes the key `"https://***@host"`. In `--json` a text key that holds no such user-info is
+written as it is.
+A mapping key that is a number, a boolean or null is written as JSON writes it as a key (`5`,
+`true`, `null`), and any other key that is not text, such as a date, as ordinary output shows
+it. When the text of such a key, or of a key whose user-info `***` replaced, is a text key of
+the same mapping written as it is or a key already written, the key gets `:<n>`, the smallest
+`n` from 1 that gives a key no text key written as it is and no key already written holds:
+`resources: {5: 1, '5': 2}` writes the keys `"5:1"` and `"5"`, and
+`foo: {'https://someuser@host': 1, 'https://otheruser@host': 2}` the keys `"https://***@host"`
+and `"https://***@host:1"`. The keys of `remotes` keep the `***:<n>` rule above.
 
 ---
 
@@ -1204,8 +1211,8 @@ under valid keys; invalid keys remain errors with exit 1. An unsafe remote name 
 A missing value stays `(not set)` in text and `null` in JSON. `--json` writes the value by the
 rule of [`config list --json`](#pivot-config-list): a value JSON cannot hold, such as bytes, a
 YAML-tagged scalar, a date, a timestamp or a set, as the exact text ordinary output shows,
-including the `b'...'` wrapper for bytes, and a mapping key that is not text as that rule writes
-it.
+including the `b'...'` wrapper for bytes, and a mapping key that is not text or that holds a URL
+with user-info as that rule writes it.
 
 ---
 
