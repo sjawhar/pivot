@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import datetime
 import functools
 import logging
@@ -60,6 +61,7 @@ logger = logging.getLogger(__name__)
 _POLLER_CONNECT_ATTEMPTS = 30
 _POLLER_CONNECT_RETRY_S = 1.0
 _POLLER_STOP_CHECK_S = 0.05
+_ENGINE_STOP_CHECK_S = 0.05
 POLLER_THREAD_NAME = "pivot-tui-event-poller"
 JSONL_SCHEMA_VERSION = 4
 
@@ -107,7 +109,8 @@ class _HoldWhileTuiRuns(logging.Filter):
 
     @override
     def filter(self, record: logging.LogRecord) -> bool:
-        """Pass through before/after the TUI; hold new warning-or-higher records during it."""
+        """Before and after the TUI, pass each record but a warning or error equal to one
+        already printed; during it, hold new warning-or-higher records."""
         printing = self._released or not self._tui_started.is_set()
         # A record with a traceback (--verbose logs a failed stage's at DEBUG) is held for after
         # the TUI like a warning; any other sub-warning record prints only outside the TUI.
@@ -608,6 +611,62 @@ def convert_results(
 # ---------------------------------------------------------------------------
 
 
+@dataclasses.dataclass
+class _EngineRecord:
+    """What the engine thread records: the value ``engine_fn`` returned, or the exception that
+    ended the engine other than a stop's cancel, raised once the TUI has exited; and whether
+    ``engine_fn``'s task has ended, which ends the stop check."""
+
+    results: list[Any] = dataclasses.field(default_factory=list[Any])
+    errors: list[BaseException] = dataclasses.field(default_factory=list[BaseException])
+    ended: bool = False
+
+
+async def _run_engine_fn(
+    engine_fn: Callable[[threading.Event], Coroutine[Any, Any, Any]],
+    socket_ready: threading.Event,
+    record: _EngineRecord,
+) -> None:
+    """Record what ``engine_fn`` returns or raises, and that it has ended."""
+    try:
+        record.results.append(await engine_fn(socket_ready))
+    except Exception as e:
+        # Kept here, so the task group wraps no exception group around it
+        record.errors.append(e)
+    finally:
+        record.ended = True
+
+
+async def _cancel_on_stop(
+    stop_engine: threading.Event, record: _EngineRecord, scope: anyio.CancelScope
+) -> None:
+    """Cancel ``scope`` once ``stop_engine`` is set, unless ``engine_fn`` has ended first."""
+    # Started after engine_fn's task, and checks it before each sleep: an engine_fn that ends
+    # before this task first runs keeps no sleep waiting.
+    while not record.ended:
+        if stop_engine.is_set():
+            scope.cancel()
+            return
+        await anyio.sleep(_ENGINE_STOP_CHECK_S)
+
+
+async def _run_engine(
+    engine_fn: Callable[[threading.Event], Coroutine[Any, Any, Any]],
+    socket_ready: threading.Event,
+    stop_engine: threading.Event | None,
+    record: _EngineRecord,
+) -> None:
+    """Run ``engine_fn`` until it ends, or, in run mode (``stop_engine`` given), until
+    ``stop_engine`` is set, which cancels it."""
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_run_engine_fn, engine_fn, socket_ready, record)
+        if stop_engine is not None:
+            tg.start_soon(_cancel_on_stop, stop_engine, record, tg.cancel_scope)
+    if not (record.results or record.errors or tg.cancel_scope.cancelled_caught):
+        # A cancel that no stop asked for ended engine_fn, which left no result
+        raise RuntimeError("The engine was cancelled before its run ended")
+
+
 def run_tui_with_engine(
     app: Any,
     engine_fn: Callable[[threading.Event], Coroutine[Any, Any, Any]],
@@ -627,13 +686,22 @@ def run_tui_with_engine(
     ``poller_stop`` is set when the engine finishes or the TUI exits. It stops a connected
     poller and ends retries when a one-shot engine has already removed its socket.
 
+    In run mode (``result_future`` given), once the TUI has exited the command waits for the
+    engine thread with no time limit, so no stage runs on after it returns. It stops the engine
+    first only on a person's quit (``app.exit_message`` set, or ``app.quit_requested`` true), an
+    exception from ``app.run()``, or a KeyboardInterrupt while it waits: the engine thread then
+    cancels ``engine_fn``, and the engine stops its running stages as on Ctrl+C. After such a
+    stop it raises ``KeyboardInterrupt`` (or the engine's own error, or the app's exception), so
+    each command ends as it ends on Ctrl+C; after a confirmed quit it first prints
+    ``exit_message`` on stderr.
+
     Args:
         app: PivotApp instance (connects its own client on mount)
         engine_fn: Async function that runs the engine. Receives socket_ready Event.
                    Must call ``socket_ready.set()`` after RPC socket is listening.
         socket_path: Path to Unix socket
-        result_future: Optional Future for returning engine results to caller.
-                       If provided, engine thread joins after TUI exits.
+        result_future: Run mode. Gets what ``engine_fn`` returned or raised, unless already
+                       done; it is done when this function returns.
         conditions: Current engine conditions used to leave out superseded held records.
         oneshot: If True, poller stops on connection close (run mode).
                  If False, poller retries on disconnect (watch mode).
@@ -646,24 +714,28 @@ def run_tui_with_engine(
     executor_core.start_resource_trackers()
     socket_ready = threading.Event()
     poller_stop = threading.Event()
-    # The exception that ended the engine; raised once the TUI has exited.
-    engine_errors = list[BaseException]()
+    # Set only in run mode, to stop the engine: the engine thread then cancels engine_fn.
+    stop_engine = threading.Event()
+    engine_record = _EngineRecord()
 
     def engine_thread_target() -> None:
         """Run the async Engine in a background thread with its own event loop."""
-        error_text: str | None = None
+        # Only run mode sets stop_engine: watch mode keeps no check waking up
+        run_mode_stop = None if result_future is None else stop_engine
         try:
-            result = anyio.run(engine_fn, socket_ready)
-            if result_future is not None and not result_future.done():
-                result_future.set_result(result)
+            anyio.run(_run_engine, engine_fn, socket_ready, run_mode_stop, engine_record)
         except BaseException as e:
-            error_text = f"{type(e).__name__}: {e}"
-            engine_errors.append(e)
-            if result_future is not None and not result_future.done():
-                result_future.set_exception(e)
+            engine_record.errors.append(e)
         finally:
+            if result_future is not None and not result_future.done():
+                if engine_record.errors:
+                    result_future.set_exception(engine_record.errors[0])
+                elif engine_record.results:
+                    result_future.set_result(engine_record.results[0])
             socket_ready.set()  # Unblock main thread even on failure
             poller_stop.set()
+            error = engine_record.errors[0] if engine_record.errors else None
+            error_text = None if error is None else f"{type(error).__name__}: {error}"
             # Signal TUI to exit when engine completes (success or failure)
             with contextlib.suppress(Exception):
                 app.post_message(tui_run.TuiShutdown(error=error_text))
@@ -726,6 +798,8 @@ def run_tui_with_engine(
     poller_thread = threading.Thread(
         target=poller_thread_target, name=POLLER_THREAD_NAME, daemon=True
     )
+    # In run mode, the exception app.run() raised: raised again once the engine has stopped.
+    app_error: BaseException | None = None
     # Console handlers print as usual until the TUI starts and remember what they printed, so a
     # warning the engine logs both before the TUI starts and while it runs reaches the terminal
     # once. A "Pipeline invalid" record held while the TUI ran prints only if ``conditions``
@@ -745,16 +819,52 @@ def run_tui_with_engine(
                     app.run()
             else:
                 app.run()
+        except BaseException as e:
+            if result_future is None:
+                raise
+            app_error = e
         finally:
             poller_stop.set()
 
-    poller_thread.join()
-    if result_future is not None:
-        engine_thread.join(timeout=5.0)
+    if result_future is None:
+        # Watch mode: the engine thread ends with the process.
+        poller_thread.join()
+    else:
+        # Only a person's quit stops the run: a confirmed quit prompt sets exit_message, and the
+        # TUI sets quit_requested as it exits on a quit. A TUI that ended on TuiShutdown, crashed
+        # or ended on its own, or a pivot-tui without quit_requested, leaves the run to end.
+        exit_message: str | None = getattr(app, "exit_message", None)
+        quit_requested = exit_message is not None or bool(getattr(app, "quit_requested", False))
+        if quit_requested or app_error is not None:
+            stop_engine.set()
+        try:
+            poller_thread.join()
+            engine_thread.join()
+        except KeyboardInterrupt:
+            # Ctrl+C while the command waits (poller_stop is set already): stop the engine and
+            # wait for both threads through each further Ctrl+C, so the engine stops its stages
+            # before the command ends as it ends on Ctrl+C.
+            stop_engine.set()
+            for thread in (poller_thread, engine_thread):
+                while thread.is_alive():
+                    with contextlib.suppress(KeyboardInterrupt):
+                        thread.join()
+            if exit_message is not None:
+                click.echo(exit_message, err=True)
+            raise
+        if app_error is not None:
+            raise app_error
+        if exit_message is not None:
+            click.echo(exit_message, err=True)
+        # A quit ends as Ctrl+C does, after a confirmed prompt whether or not the run ended first,
+        # else when the quit's cancel stopped the run; the engine's error, raised below, wins
+        stopped_by_quit = exit_message is not None or (quit_requested and not engine_record.results)
+        if stopped_by_quit and not engine_record.errors:
+            raise KeyboardInterrupt
 
     # A crashed engine fails the command with its own error, not the TUI's return code.
-    if engine_errors:
-        raise engine_errors[0]
+    if engine_record.errors:
+        raise engine_record.errors[0]
 
     # Textual sets a non-zero return code when the app exits on an unhandled exception;
     # surface it so callers (scripts, agents) can tell the TUI died.

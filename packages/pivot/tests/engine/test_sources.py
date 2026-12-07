@@ -9,7 +9,8 @@ import anyio
 import pytest
 import watchfiles
 
-from pivot.engine import sources, types
+from pivot.engine import engine, sources, types
+from pivot.types import OnError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -55,6 +56,57 @@ def test_async_oneshot_source_conforms_to_protocol() -> None:
     # Protocol conformance: has async run(send)
     _source: types.EventSource = source
     assert _source is source
+
+
+async def _helper_emitted(source: sources.OneShotSource) -> types.InputEvent:
+    """The one event ``source`` sends."""
+    send, receive = anyio.create_memory_object_stream[types.InputEvent](1)
+    with send, receive:
+        await source.run(send)
+        return receive.receive_nowait()
+
+
+async def test_one_shot_source_request_carries_no_id_and_no_reply() -> None:
+    """A one-shot run (``pivot run``, a watch session's startup run) carries no run id and no
+    reply stream, whether built from its options or copied from the session's request
+    (``Engine.session_request``): the engine makes its id when it starts the run. The session's
+    request leaves its error mode to the session (None), which the engine gives it when it takes
+    the request; the one built from its options carries its own."""
+    request = types.RunRequested(
+        type="run_requested",
+        stages=["train"],
+        force=False,
+        reason="cli",
+        single_stage=False,
+        parallel=True,
+        max_workers=None,
+        resource_capacity={},
+        no_commit=False,
+        on_error=OnError.FAIL,
+        cache_dir=None,
+        allow_uncached_incremental=False,
+        checkout_missing=False,
+        run_id=None,
+        reply=None,
+    )
+    session = engine.Engine()
+
+    copied = await _helper_emitted(
+        sources.OneShotSource.from_request(
+            session.session_request(["train"], force=False, reason="cli")
+        )
+    )
+    built = await _helper_emitted(
+        sources.OneShotSource(stages=["train"], force=False, reason="cli")
+    )
+
+    session_built = request.copy()
+    session_built["on_error"] = None
+    assert copied == session_built, (
+        "from_request sends the session's request as it is, with no run id, no reply and its"
+        + " error mode left to the session"
+    )
+    assert built == request, "the source sends its options with no run id and no reply"
 
 
 # =============================================================================

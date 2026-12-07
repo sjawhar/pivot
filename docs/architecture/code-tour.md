@@ -142,6 +142,7 @@ The TUI is a **pure RPC client** in a separate package (`pivot-tui`). It has zer
 - `packages/pivot-tui/src/pivot_tui/screens/` - Modal screens (help, history, confirm dialogs)
 - `packages/pivot-tui/src/pivot_tui/testing/fake_server.py` - FakeRpcServer test double
 - `packages/pivot/src/pivot/engine/agent_rpc.py` - JSON-RPC server (engine side)
+- `packages/pivot/src/pivot/engine/rpc_wire.py` - Events as RPC clients receive them, and the 1 MiB bound of an `events_since` reply
 - `packages/pivot/src/pivot/cli/_run_common.py` - 3-thread TUI launch coordinator
 
 **How it works:**

@@ -131,6 +131,20 @@ whole process group) shuts the `pivot` command's server down, removes the socket
 Run in-process through `pivot.cli.main()`, serve leaves the caller's signal handlers alone, so
 the caller decides what SIGTERM does.
 
+A client can stay silent for any length of time; the server closes a connection only in the cases of the [connection rule](../architecture/agent-server.md#protocol).
+
+One server serves the socket of a project. While a server answers on the socket, a second `pivot repro --watch --serve` in the same project exits 1 before it starts a worker, and its message names the socket. A `pivot repro --tui`, `pivot run --tui` or `pivot repro --watch --tui` in that project does the same. The first server keeps its socket and its clients. When no server listens on the socket, for example after a SIGKILL, the new server removes the old socket file and starts.
+
+What a client can rely on:
+
+- `run` with `"return_run_id": true` replies with the id of its run, and every event of that run carries that id in its `run_id` field. [Waiting on a run](../architecture/agent-server.md#waiting-on-a-run) tells how to find the end of the run, also after an edit that leaves `pipeline.py` broken.
+- `status` names the running and pending stages of the run in progress.
+- `set_on_error` sets the error mode of each run that starts after its reply, the runs that file changes start included. The run in progress keeps its mode.
+- `events_since` sends at most 1 MiB in each reply. To get the next events, poll again from the reply's `version`. An event too large for one reply comes with its long text values shortened, or as an `engine_diagnostic` event in its place.
+- A line that holds only white space gets no reply. Any other line that is not JSON, or not a valid JSON-RPC 2.0 request object, gets an error reply with `"id": null`. A notification (a request without an `id` member) gets no reply.
+
+[Agent Server](../architecture/agent-server.md) describes each method.
+
 ## Error Handling
 
 By default, watch mode stops on the first failure (`--fail-fast`). Use `--keep-going` to continue running independent stages after a failure — only downstream dependents of the failed stage are skipped:

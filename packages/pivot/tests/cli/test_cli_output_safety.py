@@ -1215,32 +1215,48 @@ def _helper_absent_rpc_wire() -> list[dict[str, object]]:
     ]
 
 
-def _helper_events_reply(wire: list[dict[str, object]]) -> dict[str, object]:
-    """The reply to ``events_since`` from version 0 of a buffer that holds ``wire``'s events."""
-    events = [{"version": version, "event": event} for version, event in enumerate(wire, start=1)]
-    return {"jsonrpc": "2.0", "result": {"version": len(wire), "events": events}, "id": 1}
+def _helper_events_reply(wire: list[dict[str, object]]) -> list[dict[str, object]]:
+    """The events, each with its version, that a client polling from version 0 gets of a buffer
+    that holds ``wire``'s events."""
+    return [{"version": version, "event": event} for version, event in enumerate(wire, start=1)]
 
 
 def _drive_rpc_events(text: str | None, env: _Env) -> _Shown:
     """Buffer an event of each kind that holds ``text`` (with no text, events that leave out each
-    optional reason, error and explanation) and read them back as a client polls. A stage's own
-    output line is sent as the stage printed it, as on the console, so no secret is looked for in
-    it."""
+    optional reason, error and explanation) and read them back as a client polls: from version 0,
+    then from the version of the last event each reply held, until a reply holds none (a reply
+    holds at most 1 MiB, so long texts come in more than one). Each reply must move the version
+    forward, so a reply that repeats events fails instead of polling forever. A stage's own
+    output line is sent as the stage printed it, as on the console, so no secret is looked for
+    in it."""
     events = _helper_absent_rpc_events() if text is None else _helper_rpc_events(text)
     buffer = agent_rpc.EventBuffer()
     for event in events:
         buffer.handle_sync(event)
     handler = agent_rpc.AgentRpcHandler(engine=MagicMock(), event_buffer=buffer)
-    request: dict[str, object] = {
-        "jsonrpc": "2.0",
-        "method": "events_since",
-        "params": {"version": 0},
-        "id": 1,
-    }
-    reply = _drive_rpc(handler, request, env)
-    polled = cast("list[dict[str, dict[str, object]]]", _dig(reply.printed[0], "result", "events"))
-    reasons = [item for item in polled if item["event"]["type"] != "log_line"]
-    return reply._replace(inputs=[events], output=repr(reasons))
+    polled = list[dict[str, object]]()
+    version = 0
+    while True:
+        request: dict[str, object] = {
+            "jsonrpc": "2.0",
+            "method": "events_since",
+            "params": {"version": version},
+            "id": 1,
+        }
+        reply = _drive_rpc(handler, request, env)
+        batch = cast("list[dict[str, object]]", _dig(reply.printed[0], "result", "events"))
+        if not batch:
+            break
+        last = batch[-1]["version"]
+        assert isinstance(last, int) and last > version, (
+            f"the reply from version {version} ends at version {last!r}, not after it"
+        )
+        polled.extend(batch)
+        version = last
+    reasons = [
+        item for item in polled if cast("dict[str, object]", item["event"])["type"] != "log_line"
+    ]
+    return _Shown(printed=[polled], inputs=[events], stream="", output=repr(reasons))
 
 
 def _want_rpc_events(shown: str | None, text: str | None) -> _Wanted:
