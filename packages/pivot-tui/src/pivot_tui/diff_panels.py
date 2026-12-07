@@ -291,7 +291,8 @@ class _SelectableExpandablePanel(textual.containers.Horizontal):
                 ]
             )
         else:
-            lines.append(markup.content(_format_hash_change(old_hash, new_hash, change_type)))
+            hash_display = _format_hash_change(old_hash, new_hash, change_type)
+            lines.append(markup.content("$hashes", hashes=hash_display))
             lines.extend([textual.content.Content(), markup.content(_EXPAND_HINT)])
 
 
@@ -372,8 +373,9 @@ class InputDiffPanel(_SelectableExpandablePanel):
                         change["change_type"],
                     )
                     return markup.content(
-                        f"{prefix}{indicator} $key {hash_display}{suffix}",
+                        f"{prefix}{indicator} $key $hashes{suffix}",
                         key=str(change["key"]).ljust(25),
+                        hashes=hash_display,
                     )
                 return markup.content(
                     f"{prefix}{_INDICATOR_UNCHANGED} $key (unknown){suffix}",
@@ -391,8 +393,9 @@ class InputDiffPanel(_SelectableExpandablePanel):
                         change["change_type"],
                     )
                     return markup.content(
-                        f"{prefix}{indicator} $key {hash_display}{suffix}",
+                        f"{prefix}{indicator} $key $hashes{suffix}",
                         key=item_key.ljust(25),
+                        hashes=hash_display,
                     )
                 # Unchanged dep
                 return markup.content(
@@ -630,7 +633,9 @@ class OutputDiffPanel(_SelectableExpandablePanel):
         )
 
         key = types.identity_key(change["identity"])
-        return markup.content(f"{prefix}{indicator} $key {hash_display}{suffix}", key=key.ljust(25))
+        return markup.content(
+            f"{prefix}{indicator} $key $hashes{suffix}", key=key.ljust(25), hashes=hash_display
+        )
 
     @override
     def _render_detail_content(self, item_id: str) -> textual.content.Content:

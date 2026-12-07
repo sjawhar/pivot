@@ -91,6 +91,16 @@ def _helper_case(show: _Show, runs: _Runs) -> _Case:
     return _Case(show, functools.partial(_helper_fixed, runs))
 
 
+async def _helper_drawn(case: _Case) -> tuple[object, object]:
+    """The runs a case's mounted widget draws, and the runs it must draw."""
+    app = textual.app.App[None](css_path=run_tui.PivotApp.CSS_PATH)
+    async with app.run_test(size=_SIZE) as pilot:
+        widget = await case.show(app, pilot)
+        await pilot.pause()
+        drawn, expected = _helper_runs(widget), _helper_expected(case.expected(widget))
+    return drawn, expected
+
+
 def _helper_snapshot(
     *,
     code: list[CodeChange] | None = None,
@@ -115,12 +125,15 @@ async def _helper_input(
     *,
     snapshot: StageExplanation,
     part: str,
+    down: int = 0,
     expanded: bool = False,
 ) -> textual.widgets.Static:
     panel = diff_panels.InputDiffPanel()
     await app.mount(panel)
     await pilot.pause()
     panel.set_from_snapshot(snapshot)
+    for _ in range(down):
+        panel.select_next()
     if expanded:
         panel.expand_details()
     return panel.query_one(part, textual.widgets.Static)
@@ -699,11 +712,7 @@ _CASES = [
 @pytest.mark.parametrize("case", _CASES)
 async def test_each_widget_shows_a_text_as_given(case: _Case) -> None:
     """Each mounted Static draws the text and every style after it, not its markup source."""
-    app = textual.app.App[None](css_path=run_tui.PivotApp.CSS_PATH)
-    async with app.run_test(size=_SIZE) as pilot:
-        widget = await case.show(app, pilot)
-        await pilot.pause()
-        drawn, expected = _helper_runs(widget), _helper_expected(case.expected(widget))
+    drawn, expected = await _helper_drawn(case)
     assert drawn == expected, "the widget's exact text and styles, including those after the text"
 
 
@@ -812,3 +821,169 @@ async def test_a_long_text_shows_in_under_a_second(
     seconds, drawn, expected = await measure(text, tmp_path)
     assert seconds < _SECONDS, f"the surface took {seconds:.2f} s"
     assert drawn == expected, "the long text shows whole, with its styles and the styles after it"
+
+
+@dataclasses.dataclass(frozen=True)
+class _CodeHashes:
+    """A code change's two hashes and the text each view of the change must show for them."""
+
+    old: str | None
+    new: str | None
+    change_type: ChangeType
+    # The text a row and a collapsed detail show for both hashes
+    compact: str
+    # The text an expanded detail shows for each hash
+    old_expanded: str
+    new_expanded: str
+
+
+# Each change type's row mark and color, and its detail status in that color
+_CHANGE_LOOKS = {
+    ChangeType.MODIFIED: ("~", "yellow", "Modified"),
+    ChangeType.ADDED: ("+", "green", "Added"),
+    ChangeType.REMOVED: ("-", "red", "Removed"),
+}
+# Each text a lock's code manifest can hold as a hash, the first 8 characters of it that a row and
+# a collapsed detail show, and the whole text an expanded detail shows. The cut comes before each
+# control character shows as ``\xNN`` text. An empty hash shows nothing compact and NONE_SHOWN
+# expanded. A captured constant's hash is its repr, or the JSON form of a tuple or a pattern.
+_HASH_TEXTS = {
+    "hex": ("0123456789abcdef", "01234567", "0123456789abcdef"),
+    "empty": ("", "", markup_rows.NONE_SHOWN),
+    "tag": ("[bold]x99", "[bold]x9", "[bold]x99"),
+    "tag-repr": ("'[bold]x99'", "'[bold]x", "'[bold]x99'"),
+    "upper": ("a[A]b", "a[A]b", "a[A]b"),
+    "close": ("a[/]b", "a[/]b", "a[/]b"),
+    "close-prefix": ("[/]abcdef", "[/]abcde", "[/]abcdef"),
+    "close-repr": ("'[/]'", "'[/]'", "'[/]'"),
+    "dollars-key": ("$key $v", "$key $v", "$key $v"),
+    "dollars-braced": ("${key}", "${key}", "${key}"),
+    "dollars-hashes": ("$hashes", "$hashes", "$hashes"),
+    "slash-bracket": ("a\\[b", "a\\[b", "a\\[b"),
+    # The cut keeps 1, 2 and 3 backslashes of a longer run
+    "slash1": ("abcdefg\\\\\\", "abcdefg\\", "abcdefg\\\\\\"),
+    "slash2": ("abcdef\\\\\\\\", "abcdef\\\\", "abcdef\\\\\\\\"),
+    "slash3": ("abcde\\\\\\\\\\", "abcde\\\\\\", "abcde\\\\\\\\\\"),
+    # 7, 8 and 9 characters with a backslash at the end or at the cut
+    "cut7": ("123456\\", "123456\\", "123456\\"),
+    "cut8": ("1234567\\", "1234567\\", "1234567\\"),
+    "cut9": ("1234567\\9", "1234567\\", "1234567\\9"),
+    "tab": ("a\tb", "a\\x09b", "a\\x09b"),
+    "esc": ("a\x1b[31mb", "a\\x1b[31mb", "a\\x1b[31mb"),
+    "cut-control": ("1234567\tZ", "1234567\\x09", "1234567\\x09Z"),
+    "long": (markup_rows.BACKSLASHES, "\\" * 8, markup_rows.BACKSLASHES),
+    "manifest-json": ('["re.Pattern", "x", 32]', '["re.Pat', '["re.Pattern", "x", 32]'),
+}
+
+
+def _helper_old_hash(text: str, cut: str, whole: str) -> _CodeHashes:
+    return _CodeHashes(
+        text, _NEW_HASH, ChangeType.MODIFIED, f"{cut} -> {_NEW_HASH}", whole, _NEW_HASH
+    )
+
+
+def _helper_new_hash(text: str, cut: str, whole: str) -> _CodeHashes:
+    return _CodeHashes(
+        _OLD_HASH, text, ChangeType.MODIFIED, f"{_OLD_HASH} -> {cut}", _OLD_HASH, whole
+    )
+
+
+_CODE_HASHES = {
+    **{f"old-{case}": _helper_old_hash(*texts) for case, texts in _HASH_TEXTS.items()},
+    **{f"new-{case}": _helper_new_hash(*texts) for case, texts in _HASH_TEXTS.items()},
+    # An added code entry has no old hash, and a removed one no new hash
+    "old-none": _CodeHashes(
+        old=None,
+        new=_NEW_HASH,
+        change_type=ChangeType.ADDED,
+        compact=f"(none)   -> {_NEW_HASH}",
+        old_expanded=markup_rows.NONE_SHOWN,
+        new_expanded=_NEW_HASH,
+    ),
+    "new-none": _CodeHashes(
+        old=_OLD_HASH,
+        new=None,
+        change_type=ChangeType.REMOVED,
+        compact=f"{_OLD_HASH} -> (deleted)",
+        old_expanded=_OLD_HASH,
+        new_expanded=markup_rows.NONE_SHOWN,
+    ),
+    # A lock's rerun mark is a code entry with an empty hash, which the current code does not hold
+    "old-empty-removed": _CodeHashes(
+        old="",
+        new=None,
+        change_type=ChangeType.REMOVED,
+        compact=" -> (deleted)",
+        old_expanded=markup_rows.NONE_SHOWN,
+        new_expanded=markup_rows.NONE_SHOWN,
+    ),
+}
+
+
+def _helper_code_snapshot(hashes: _CodeHashes) -> StageExplanation:
+    change = CodeChange(
+        key="hash", old_hash=hashes.old, new_hash=hashes.new, change_type=hashes.change_type
+    )
+    other = CodeChange(
+        key="other", old_hash=_OLD_HASH, new_hash=_NEW_HASH, change_type=ChangeType.MODIFIED
+    )
+    return _helper_snapshot(code=[change, other])
+
+
+def _helper_code_rows(hashes: _CodeHashes, *, selected: bool) -> _Case:
+    # The hash's row is the first, so it is selected until one move down selects the other row
+    mark, color, _ = _CHANGE_LOOKS[hashes.change_type]
+    row = _helper_item("hash".ljust(25), hashes.compact, mark=mark, color=color, selected=selected)
+    other = _helper_item("other".ljust(25), _HASH_CHANGE, selected=not selected)
+    return _helper_case(
+        functools.partial(
+            _helper_input,
+            snapshot=_helper_code_snapshot(hashes),
+            part="#item-list",
+            down=0 if selected else 1,
+        ),
+        [*row, ("\n", ""), *other],
+    )
+
+
+def _helper_code_detail(hashes: _CodeHashes, *, expanded: bool) -> _Case:
+    _, color, status = _CHANGE_LOOKS[hashes.change_type]
+    value = (
+        f"Old hash: {hashes.old_expanded}\nNew hash: {hashes.new_expanded}"
+        if expanded
+        else hashes.compact
+    )
+    return _helper_case(
+        functools.partial(
+            _helper_input,
+            snapshot=_helper_code_snapshot(hashes),
+            part="#detail-pane",
+            expanded=expanded,
+        ),
+        _helper_detail(
+            "hash", "Code fingerprint", value, expanded=expanded, status=status, color=color
+        ),
+    )
+
+
+_HASH_VIEWS = {
+    "selected": functools.partial(_helper_code_rows, selected=True),
+    "unselected": functools.partial(_helper_code_rows, selected=False),
+    "collapsed": functools.partial(_helper_code_detail, expanded=False),
+    "expanded": functools.partial(_helper_code_detail, expanded=True),
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(build(hashes), id=f"{view}-{name}")
+        for view, build in _HASH_VIEWS.items()
+        for name, hashes in _CODE_HASHES.items()
+    ],
+)
+async def test_code_hash_text_is_literal(case: _Case) -> None:
+    """Each view draws a code hash as text, no part of it read as markup or as a variable: a row
+    and a collapsed detail draw its first 8 characters, an expanded detail all of them."""
+    drawn, expected = await _helper_drawn(case)
+    assert drawn == expected, "the view's exact text and styles, including those after the hash"
