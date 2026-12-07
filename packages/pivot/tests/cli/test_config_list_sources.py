@@ -178,6 +178,12 @@ def test_merged_config_list_refuses_a_remote_name_the_model_refuses(
             ["cache.dir = my-cache (local)"],
             id="str-tagged-key",
         ),
+        pytest.param(
+            {"local": b"!custom resources:\n  gpu: 2\n", "global": b"resources:\n  gpu: 1\n"},
+            "resources.",
+            ["resources.gpu = 1 (global)"],
+            id="tagged-key-kept-apart-from-its-text",
+        ),
     ],
 )
 def test_merged_config_list_labels_each_row_with_the_file_in_effect(
@@ -186,7 +192,8 @@ def test_merged_config_list_labels_each_row_with_the_file_in_effect(
     """The merged listing labels a remote with the file that holds its whole name, the project
     file first, and a resource with the file that holds a key naming it after the model's
     resource-name rule (`strip()`, then `casefold()`), the project file first. A key tagged
-    `!!str` is read as its text."""
+    `!!str` is read as its text; a key under another tag (`!custom resources`) is a key of its
+    own, which neither the model nor a row's label reads as its text."""
     root, home, paths = helpers.git_project_with_config(tmp_path, files)
 
     text = helpers.run_pivot(root, home, "config", "list")

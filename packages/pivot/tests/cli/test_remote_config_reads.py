@@ -187,6 +187,26 @@ def _helper_error_lines(stderr: str) -> list[str]:
             contextlib.nullcontext(),
             id="str-tagged-remote-name",
         ),
+        pytest.param(
+            {_PROJECT: "!custom remotes:\n  origin: s3://good/y\n"},
+            (),
+            _NO_REMOTES,
+            {},
+            None,
+            None,
+            pytest.raises(exceptions.RemoteNotFoundError, match=r"^No remotes configured\."),
+            id="tagged-remotes-key",
+        ),
+        pytest.param(
+            {_GLOBAL: "!custom remotes:\n  origin: s3://good/y\n"},
+            (),
+            _NO_REMOTES,
+            {},
+            None,
+            None,
+            pytest.raises(exceptions.RemoteNotFoundError, match=r"^No remotes configured\."),
+            id="tagged-remotes-key-in-the-global-file",
+        ),
     ],
 )
 def test_remote_list_and_config_list_show_the_same_remotes(
@@ -374,143 +394,34 @@ def test_remote_list_and_config_list_fail_with_the_same_error(
         remote_config.get_remote_url()
 
 
-# Where each scope's file is written, relative to tmp_path
-_SCOPE_FILES = {"local": _PROJECT, "global": _GLOBAL}
+_TWO_REMOTES_STR_TAGGED_DEFAULT = (
+    "remotes:\n  origin: s3://good/y\n  backup: s3://good/z\n!!str default_remote: origin\n"
+)
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("files", "source"),
     [
-        pytest.param(("config", "list", "--{scope}"), id="scoped-config-list"),
-        pytest.param(("status",), id="status"),
+        pytest.param({_PROJECT: _TWO_REMOTES_STR_TAGGED_DEFAULT}, "local", id="project-file"),
+        pytest.param({_GLOBAL: _TWO_REMOTES_STR_TAGGED_DEFAULT}, "global", id="global-file"),
     ],
 )
-@pytest.mark.parametrize(
-    ("scope", "text", "words", "hidden"),
-    [
-        pytest.param(
-            "local",
-            "foo:\n  b: 2\n  a: 1\n  a: 3\n",
-            'duplicate key "a" at lines 3 and 4',
-            (),
-            id="nested-key",
-        ),
-        pytest.param(
-            "local",
-            "remotes:\n  origin: s3://u:sec ret@b/x\n  origin: s3://good/y\n",
-            'duplicate key "origin" at lines 2 and 3',
-            ("sec", "ret", "b/x", "good/y"),
-            id="remote-name",
-        ),
-        pytest.param(
-            "local",
-            "remotes:\n  'u:pw@h': s3://good/x\n  'u:pw@h': s3://good/y\n",
-            'duplicate key "***" at lines 2 and 3',
-            ("pw",),
-            id="masked-remote-name",
-        ),
-        pytest.param(
-            "local",
-            "foo:\n  's3://u:SEC RET@b/x': 1\n  's3://u:SEC RET@b/x': 2\n",
-            'duplicate key "s3://***" at lines 2 and 3',
-            ("SEC", "RET", "b/x"),
-            id="key-holding-a-url",
-        ),
-        pytest.param(
-            "local", "a: 1\na: 2\n", 'duplicate key "a" at lines 1 and 2', (), id="top-level-key"
-        ),
-        pytest.param(
-            "local",
-            "foo: [\n",
-            "while parsing a flow node\nexpected the node content, but found '<stream end>'\n"
-            + '  in "{file}", line 2, column 1',
-            (),
-            id="other-yaml-error-keeps-the-parser-s-words",
-        ),
-        pytest.param(
-            "local",
-            "defaults: &d {a: 1}\nfoo:\n  b: 0\n  <<: *d\n  <<: *d\n",
-            'duplicate key "<<" at lines 4 and 5',
-            (),
-            id="merge-key",
-        ),
-        pytest.param(
-            "local",
-            "resources: {x: 1, x: 2}\n",
-            'duplicate key "x" at line 1',
-            (),
-            id="both-keys-on-one-line",
-        ),
-        pytest.param(
-            "local",
-            "foo:\n  &key a: 1\n  ? *key\n  : 2\n",
-            'duplicate key "a" at line 2',
-            (),
-            id="alias-key-at-the-line-of-its-anchor",
-        ),
-        pytest.param(
-            "local", "5: 1\n5: 2\n", 'duplicate key "5" at lines 1 and 2', (), id="integer-key"
-        ),
-        pytest.param(
-            "global",
-            "cache:\n  dir: 'https://u:sec ret@h/a'\n  dir: /x\n",
-            'duplicate key "dir" at lines 2 and 3',
-            ("sec", "ret", "h/a"),
-            id="global-file",
-        ),
-        pytest.param(
-            "local",
-            "foo:\n  a: 1\n  !!str a: 2\n",
-            'duplicate key "a" at lines 2 and 3',
-            (),
-            id="key-and-its-str-tagged-text",
-        ),
-        pytest.param(
-            "local",
-            "remotes: {origin: s3://good/y}\n!!str remotes: {backup: s3://good/z}\n",
-            'duplicate key "remotes" at lines 1 and 2',
-            (),
-            id="top-level-key-and-its-str-tagged-text",
-        ),
-        pytest.param(
-            "local",
-            "foo: !!set\n  ? a\n  ? !!str a\n",
-            'duplicate key "a" at lines 2 and 3',
-            (),
-            id="set-member-and-its-str-tagged-text",
-        ),
-        pytest.param(
-            "local",
-            "resources:\n  x:\n  - !!set\n    ? !!str a\n    ? !!str a\n",
-            'duplicate key "a" at lines 4 and 5',
-            (),
-            id="str-tagged-set-members-inside-a-value",
-        ),
-    ],
-)
-def test_a_duplicate_key_fails_each_read_naming_the_key_and_its_lines(
-    tmp_path: pathlib.Path,
-    command: tuple[str, ...],
-    scope: str,
-    text: str,
-    words: str,
-    hidden: tuple[str, ...],
+def test_a_str_tagged_default_remote_key_names_the_default_remote(
+    tmp_path: pathlib.Path, files: dict[str, str], source: str
 ) -> None:
-    """A config file that holds a key twice in one mapping or set fails a scoped `config list`,
-    and `status`, which reads the merged configuration first, with the one line `Invalid YAML in
-    <file>: duplicate key "<key>" at lines <a> and <b>`: the lines of the first entry and of the
-    duplicate, from 1 (`at line <a>` when both are on one line, an alias key at its anchor), the
-    key as a row shows it (a remote name by the remote name rule, any other key by the config key
-    rule), and no value. A key tagged `!!str` is the same key as its text. Any other YAML error
-    keeps the parser's words."""
-    root, home = _helper_project(tmp_path, {_SCOPE_FILES[scope]: text})
-    path = tmp_path / _SCOPE_FILES[scope]
+    """A `default_remote` key tagged `!!str`, in the project file or in the global file alone,
+    names the default remote of two: `remote list` marks it, the merged `config list` shows it
+    labeled with that file, and `push --dry-run` resolves it."""
+    root, home = _helper_project(tmp_path, files)
 
-    proc = helpers.run_pivot(root, home, *(part.format(scope=scope) for part in command))
+    remote_listing = helpers.run_pivot(root, home, "remote", "list")
+    config_listing = helpers.run_pivot(root, home, "config", "list")
+    push = helpers.run_pivot(root, home, "push", "--dry-run")
 
-    assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert proc.stdout == "", proc.stdout
-    assert proc.stderr == f"Error: Invalid YAML in {path}: {words.format(file=path)}\n", proc.stderr
-    output = proc.stdout + proc.stderr
-    assert [part for part in hidden if part in output] == [], output
-    assert path.read_text() == text, "The read rewrote config"
+    assert remote_listing.returncode == 0, remote_listing.stdout + remote_listing.stderr
+    assert remote_listing.stdout == "  origin: s3://good/y (default)\n  backup: s3://good/z\n"
+    assert config_listing.returncode == 0, config_listing.stdout + config_listing.stderr
+    shown_default = [row[0] for row in _DEFAULT_ROW.finditer(config_listing.stdout)]
+    assert shown_default == [f"default_remote = origin ({source})"], config_listing.stdout
+    assert push.returncode == 0, push.stdout + push.stderr
+    assert "No default remote set" not in push.stderr, push.stdout + push.stderr

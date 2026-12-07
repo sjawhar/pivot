@@ -9,9 +9,8 @@ import re
 from typing import TYPE_CHECKING
 
 import pytest
-import ruamel.yaml
 
-from pivot import display
+from pivot import config_files, display
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -198,8 +197,9 @@ def test_redact_config_key_leaves_a_key_without_a_scheme_separator(key: str) -> 
 
 
 def _helper_load(text: str) -> object:
-    """``text`` as a config file read loads it (YAML 1.2, round trip)."""
-    return ruamel.yaml.YAML(typ="rt").load(text)
+    """``text`` as Pivot reads a config file (``config_files.parse_yaml``): YAML 1.2, round trip,
+    a key tagged ``!!str`` as its text, a key under any other tag as a ``TaggedScalar``."""
+    return config_files.parse_yaml(text, "test", as_dict=False)
 
 
 @pytest.mark.parametrize(

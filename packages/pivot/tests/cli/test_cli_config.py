@@ -441,40 +441,60 @@ def test_config_set_global_writes_through_a_linked_global_file(tmp_path: pathlib
 
 
 @pytest.mark.parametrize(
-    ("before", "args", "after"),
+    ("before", "args", "after", "output", "listed"),
     [
         pytest.param(
             "!!str core:\n  run_history_retention: 5\n",
             ("set", "core.max_workers", "2"),
             "core:\n  run_history_retention: 5\n  max_workers: 2\n",
+            "Set core.max_workers = 2 in local config\n",
+            "core.max_workers = 2 (local)\ncore.run_history_retention = 5 (local)\n",
             id="set-under-a-str-tagged-key",
+        ),
+        pytest.param(
+            "!!str remotes:\n  origin: s3://good/y\n",
+            ("set", "remotes.backup", "s3://good/z"),
+            "remotes:\n  origin: s3://good/y\n  backup: s3://good/z\n",
+            "Set remotes.backup = s3://good/z in local config\n",
+            "remotes.origin = s3://good/y (local)\nremotes.backup = s3://good/z (local)\n",
+            id="set-remote-under-a-str-tagged-remotes-key",
         ),
         pytest.param(
             "!!str remotes:\n  origin: s3://good/y\n  backup: s3://good/z\n",
             ("unset", "remotes.origin"),
             "remotes:\n  backup: s3://good/z\n",
+            "Removed remotes.origin from local config\n",
+            "remotes.backup = s3://good/z (local)\n",
             id="unset-under-a-str-tagged-key",
         ),
         pytest.param(
             "!!str remotes:\n  origin: s3://good/y\ncache:\n  dir: x\n",
             ("unset", "cache.dir"),
             "remotes:\n  origin: s3://good/y\n",
+            "Removed cache.dir from local config\n",
+            "remotes.origin = s3://good/y (local)\n",
             id="unset-beside-a-str-tagged-key",
         ),
     ],
 )
 def test_config_edit_writes_a_str_tagged_key_as_its_text(
-    tmp_path: pathlib.Path, before: str, args: tuple[str, ...], after: str
+    tmp_path: pathlib.Path, before: str, args: tuple[str, ...], after: str, output: str, listed: str
 ) -> None:
     """`config set` and `config unset` read a key tagged `!!str` as its text: the edit finds the
-    key, and the file it writes holds that key with no tag and every other entry."""
+    key and says what it did, and the file it writes holds that key with no tag and every other
+    entry, which `config list --local` then lists."""
     root, home = helpers.git_project(tmp_path)
     config_path = root / ".pivot" / "config.yaml"
     config_path.write_text(before)
 
-    helpers.ok(helpers.run_pivot(root, home, "config", *args))
+    edit = helpers.run_pivot(root, home, "config", *args)
+    listing = helpers.run_pivot(root, home, "config", "list", "--local")
 
+    assert edit.returncode == 0, edit.stdout + edit.stderr
+    assert edit.stdout == output, edit.stdout
     assert config_path.read_text() == after
+    assert listing.returncode == 0, listing.stdout + listing.stderr
+    assert listing.stdout == listed, listing.stdout
 
 
 # --- config help tests ---

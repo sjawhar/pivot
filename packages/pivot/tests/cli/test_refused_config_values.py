@@ -477,14 +477,16 @@ def test_a_refused_value_whose_key_holds_a_newline_stays_on_one_line(
     )
 
 
+@pytest.mark.parametrize("args", _MERGED_READERS)
 def test_a_refused_value_whose_key_holds_a_url_names_the_key_up_to_its_first_scheme_separator(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, args: tuple[str, ...]
 ) -> None:
-    """A refused resource whose name holds `://` is named by its text up to the first `://`,
-    then `***`: no part of the URL after it shows, a password holding a space included."""
+    """Each command that reads the merged configuration names a refused resource whose name holds
+    `://` by its text up to the first `://`, then `***`: no part of the URL after it shows, a
+    password holding a space included."""
     root, home = _helper_project(tmp_path, b"resources:\n  's3://u:SEC RET@b/x': notint\n")
 
-    proc = helpers.run_pivot(root, home, "config", "list")
+    proc = helpers.run_pivot(root, home, *args)
 
     _helper_fails_with(
         proc,
@@ -495,17 +497,19 @@ def test_a_refused_value_whose_key_holds_a_url_names_the_key_up_to_its_first_sch
     assert [part for part in _URL_KEY_PARTS if part in output] == [], output
 
 
+@pytest.mark.parametrize("args", _MERGED_READERS)
 def test_a_refused_mapping_shows_each_key_up_to_its_first_scheme_separator(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, args: tuple[str, ...]
 ) -> None:
-    """A refused resource mapping shows each of its keys that holds `://` by its text up to the
-    first `://`, then `***`, keeping every entry, and so does the rule that names a resource
-    declared twice."""
+    """A refused resource mapping, two names the model's resource-name rule makes equal, shows
+    each of its keys that holds `://` by its text up to the first `://`, then `***`, keeping
+    every entry, and so does the rule that names a resource declared twice, in each command
+    that reads the merged configuration."""
     root, home = _helper_project(
         tmp_path, b"resources:\n  's3://u:SEC RET@b/x': 1\n  's3://u:sec ret@b/x': 2\n"
     )
 
-    proc = helpers.run_pivot(root, home, "config", "list")
+    proc = helpers.run_pivot(root, home, *args)
 
     _helper_fails_with(
         proc,
