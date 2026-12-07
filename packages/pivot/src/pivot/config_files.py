@@ -33,17 +33,18 @@ _MERGE_TAG = "tag:yaml.org,2002:merge"
 
 class _DuplicateKeyError(ruamel.yaml.YAMLError):
     """A key a mapping or set of a config file holds twice, in the words ``parse_yaml`` shows:
-    ``duplicate key "<key>" at lines <a> and <b>``, no value."""
+    ``duplicate key "<key>" at lines <a> and <b>``, or ``duplicate key (a list) …`` and
+    ``(a mapping)`` for a key written as a list or a mapping, no value."""
 
 
 class _BuildError(ruamel.yaml.YAMLError):
     """A node of a config file that YAML cannot build, or a file nested too deep to read, in the
-    words ``parse_yaml`` shows: ``cannot build the value at line <n>``, the line from 1 of
-    ``mark``, the node's start or where the read stopped, with no value and no text of the
-    failure, which can show one."""
+    words ``parse_yaml`` shows: ``cannot build the value at line <line>``, ``line`` from 1 (the
+    node's start, or where the read stopped), with no value and no text of the failure, which
+    can show one."""
 
-    def __init__(self, mark: ruamel.yaml.error.StreamMark) -> None:
-        super().__init__(f"cannot build the value at line {mark.line + 1}")
+    def __init__(self, line: int) -> None:
+        super().__init__(f"cannot build the value at line {line}")
 
 
 class _HoldsItselfError(ruamel.yaml.YAMLError):
@@ -86,7 +87,7 @@ class _ConfigComposer(ruamel.yaml.composer.Composer):
         try:
             return super().compose_document()
         except RecursionError:
-            raise _BuildError(self.parser.last_event.start_mark) from None
+            raise _BuildError(self.parser.last_event.start_mark.line + 1) from None
 
     @override
     def compose_node(self, parent: Any, index: Any) -> Any:
@@ -125,9 +126,10 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
     The duplicate check refuses a second merge key (``<<``) of a mapping before any key of it is
     built, whatever the first one merges (ruamel refuses one only after a first that merged a
     mapping), then each key as it is built (``=`` and a key tagged ``!!value`` as their text).
-    Its words name the line of the key's first entry and of the duplicate, and show the key as
-    a ``config list`` row shows it: directly under a top-level key that is ``remotes``
-    (``_top_level_remotes``), by ``display.redact_remote_name``; anywhere else, by
+    Its words name the line of the key's first entry and of the duplicate, and show a key
+    written as a list or a mapping by its kind alone, ``(a list)`` or ``(a mapping)``, and any
+    other key as a ``config list`` row shows it: directly under a top-level key that is
+    ``remotes`` (``_top_level_remotes``), by ``display.redact_remote_name``; anywhere else, by
     ``_shown_key``.
 
     Every node is built inside ``construct_object``, so any other failure of a node's build, a
@@ -159,7 +161,7 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         try:
             return super().construct_object(node, deep=deep)
         except Exception:
-            raise self._refusal_of(_BuildError(node.start_mark)) from None
+            raise self._refusal_of(_BuildError(node.start_mark.line + 1)) from None
 
     @override
     def construct_mapping(
@@ -226,17 +228,26 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         first: ruamel.yaml.nodes.Node,
         duplicate: ruamel.yaml.nodes.Node,
     ) -> str:
-        """``duplicate key "<key>" at lines <a> and <b>`` for ``key``, which the mapping or set
+        """``duplicate key <key> at lines <a> and <b>`` for ``key``, which the mapping or set
         ``node`` holds at ``first`` and again at ``duplicate``: the lines from 1, or
-        ``at line <b>`` when both are on one line."""
-        if node in self._remotes:
-            shown = display.redact_remote_name(str(key))
+        ``at line <b>`` when both are on one line.
+
+        A key written as a list or a mapping (a sequence or mapping node) shows by its kind
+        alone, ``(a list)`` or ``(a mapping)``: ruamel builds such a key whole, each alias in it
+        expanded, so its text can be many times the file's size. Any other key shows in double
+        quotes, as a row shows it."""
+        if isinstance(duplicate, ruamel.yaml.nodes.SequenceNode):
+            shown = "(a list)"
+        elif isinstance(duplicate, ruamel.yaml.nodes.MappingNode):
+            shown = "(a mapping)"
+        elif node in self._remotes:
+            shown = f'"{display.redact_remote_name(str(key))}"'
         else:
-            shown = _shown_key(str(key))
+            shown = f'"{_shown_key(str(key))}"'
         line = duplicate.start_mark.line + 1
         first_line = first.start_mark.line + 1
         where = f"line {line}" if first_line == line else f"lines {first_line} and {line}"
-        return f'duplicate key "{shown}" at {where}'
+        return f"duplicate key {shown} at {where}"
 
     def _top_level_remotes(self, root: ruamel.yaml.nodes.Node) -> set[ruamel.yaml.nodes.Node]:
         """The value node of each top-level key of the document ``root`` that is ``remotes``
@@ -429,6 +440,13 @@ def not_utf8_error(path: pathlib.Path) -> exceptions.ConfigError:
     and ``state_dir.global_state_dir_refusal`` raise this error in its place.
     """
     return exceptions.ConfigError(f"{path} is not valid UTF-8")
+
+
+def unbuildable_value_error(source: object, line: int) -> exceptions.ConfigError:
+    """The refusal of a value of the config file ``source`` that a reader cannot build, at
+    ``line`` from 1, in the words ``parse_yaml`` refuses a node YAML cannot build with:
+    ``Invalid YAML in <source>: cannot build the value at line <line>``."""
+    return exceptions.ConfigError(f"Invalid YAML in {source}: {_BuildError(line)}")
 
 
 def comment_lines(path: pathlib.Path) -> str:

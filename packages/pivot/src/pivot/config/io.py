@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin
 
 import pydantic
 import ruamel.yaml
+import ruamel.yaml.comments
 
 from pivot import config_files, display, exceptions, project
 from pivot import state_dir as state_dir_mod
@@ -212,16 +213,47 @@ def unset_nested(data: dict[str, Any], keys: list[str]) -> bool:
     return True
 
 
-def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """Merge override into base, recursively for nested dicts."""
-    result = copy.deepcopy(base)
+def deep_merge(
+    base: dict[str, Any], override: dict[str, Any], *, source: pathlib.Path
+) -> dict[str, Any]:
+    """``base`` with ``override``, the data of the config file ``source``, merged into it, as a
+    new dict; neither changes. A mapping both hold is merged key by key, recursively, into a new
+    mapping; every other value of ``override`` replaces ``base``'s with a copy of it. ``base``'s
+    other values are kept as they are, not copied, so a value one file gave a merge is not copied
+    again when the next file merges.
+
+    A value of ``override`` nested deeper than Python's stack can copy (lists or mappings that
+    aliases nest hundreds of levels deep; the parser refuses lists or mappings written that deep)
+    is refused as ``Invalid YAML in <source>: cannot build the value at line <n>``
+    (``config_files.unbuildable_value_error``), ``<n>`` as ``_value_line`` gives it.
+    """
+    result = dict(base)
     for key, val in override.items():
         if key in result and isinstance(result[key], dict) and isinstance(val, dict):
             nested_override = cast("dict[str, Any]", val)
-            result[key] = deep_merge(result[key], nested_override)
+            result[key] = deep_merge(result[key], nested_override, source=source)
         else:
-            result[key] = copy.deepcopy(val)
+            try:
+                result[key] = copy.deepcopy(val)
+            except RecursionError:
+                line = _value_line(val, override)
+                raise config_files.unbuildable_value_error(source, line) from None
     return result
+
+
+def _value_line(value: object, mapping: object) -> int:
+    """The line from 1 where ``value``, a value of the config file mapping ``mapping``, starts.
+
+    ruamel records it, from 0 (``.lc.line``), on each list, mapping, set and ordered map it
+    builds, and an alias's value is its anchor's, so the line is the anchor's. A value it builds
+    as a plain list, a ``!!pairs`` value, records none: it takes the line where ``mapping``
+    starts, and at the top level, which ``load_config_file`` gives as a plain dict with no line,
+    line 1.
+    """
+    for node in (value, mapping):
+        if isinstance(node, ruamel.yaml.comments.CommentedBase) and node.lc.line is not None:
+            return node.lc.line + 1
+    return 1
 
 
 def _default_cache_dir() -> str:
@@ -395,10 +427,10 @@ def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
     global_path = config_files.get_global_config_path()
     global_data = load_config_file(global_path)
     unset_nested(global_data, ["core", "state_dir"])
-    merged = deep_merge(defaults, global_data)
+    merged = deep_merge(defaults, global_data, source=global_path)
     project_path = get_local_config_path(root)
     project_data = load_config_file(project_path)
-    merged = deep_merge(merged, project_data)
+    merged = deep_merge(merged, project_data, source=project_path)
     try:
         return models.PivotConfig.model_validate(merged)
     except pydantic.ValidationError as e:
@@ -416,13 +448,14 @@ def get_merged_config() -> models.PivotConfig:
 
     A global ``core.state_dir`` is left out, so the merged config is the one in effect. A value
     the config model refuses raises ``ConfigValidationError`` naming its key, its file and the
-    rule (``_format_config_validation_error``), and a config file that is not UTF-8 raises a
-    ``ConfigError`` naming the file. Results are cached to avoid repeated disk I/O within a
-    single command. Call clear_config_cache() to reset (e.g., in tests). The cache is
-    process-wide, so it holds nothing derived from the state directory: an unset ``cache.dir``
-    keeps the model default and stays out of ``cache.model_fields_set``, and the cache in effect
-    is then ``<state dir>/cache``, derived from the current state-directory record where it is
-    used (``locate_cache_dir``).
+    rule (``_format_config_validation_error``), a config file that is not UTF-8 raises a
+    ``ConfigError`` naming the file, and so does a value too deep to copy (``deep_merge``).
+    Results are cached to avoid repeated disk I/O within a single command. Call
+    clear_config_cache() to reset (e.g., in tests). The cache is process-wide, so it holds
+    nothing derived from the state directory: an unset ``cache.dir`` keeps the model default and
+    stays out of ``cache.model_fields_set``, and the cache in effect is then
+    ``<state dir>/cache``, derived from the current state-directory record where it is used
+    (``locate_cache_dir``).
     """
     global _merged_config_cache
     if _merged_config_cache is not None:

@@ -1117,13 +1117,18 @@ the same commands in one line, `Invalid YAML in <file>: ` and the parser's words
 one mapping or set holds twice, the words are `duplicate key "<key>" at lines <a> and <b>`
 (`at line <a>` when both keys are on one line), the key shown by the key rule below (a remote
 name by the remote name rule, also under a `remotes` the top level gets through a merge key `<<`
-or holds as an ordered map, `--- !!omap`) and no value; for a value or a key YAML cannot build,
-such as `!!int abc`, `!!timestamp` on text that is not a date, an ordered map (`!!omap`) that
-holds a key twice or a key that cannot be hashed, the words are
-`cannot build the value at line <n>`, the line where the value that failed starts (for a key that
-cannot be hashed, the mapping that holds it), with neither the value nor the reason. A file
-nested too deep to read, such as block mappings 400 levels deep, fails with the same words, `<n>`
-the line where the read stopped; 100 levels read. The name of an alias that names no anchor, in
+or holds as an ordered map, `--- !!omap`) and no value; a key written as a list or a mapping
+shows by its kind alone, unquoted: `duplicate key (a list) at lines <a> and <b>`, or
+`(a mapping)`. For a value or a key YAML cannot build, such as `!!int abc`, `!!timestamp` on
+text that is not a date, an ordered map (`!!omap`) that holds a key twice or a key that cannot be
+hashed, the words are `cannot build the value at line <n>`, the line where the value that failed
+starts (for a key that cannot be hashed, the mapping that holds it), with neither the value nor
+the reason. A file nested too deep to read, such as block mappings 400 levels deep, fails with
+the same words, `<n>` the line where the read stopped; 100 levels read. A value that aliases nest
+deeper than the merged configuration can copy, such as lists 600 levels deep, fails each command
+that reads the merged configuration with the same words, `<n>` the line where that value starts
+(an alias's value starts at its anchor); `config list --local` and `--global` show it. The name
+of an alias that names no anchor, in
 `found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
 `found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
 the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`). A config
