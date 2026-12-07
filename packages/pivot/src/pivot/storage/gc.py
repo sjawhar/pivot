@@ -205,10 +205,11 @@ REMEDY_LISTING = (
     + "For a\nmissing or corrupt listing, remove the cache's copy if it is corrupt. Restore the "
     + "listing\nwith `git checkout <revision> -- <file>` from a revision that holds it. If git "
     + "has no copy,\n`pivot repro --force <stage>` rewrites a stage's current listing. For a "
-    + "tracked directory,\n`pivot track --force <path>` writes its current listing again. A "
-    + "run-cache row may name an\nolder listing: restore that listing from a backup, or run its "
-    + "stage with code, inputs and\nparameters that reproduce the recorded directory. Then "
-    + "collect again."
+    + "tracked directory,\nmove its committed listing, the `.pvt.listing` file beside its "
+    + "`.pvt`, aside if that file\nis corrupt. Then, with the directory present, "
+    + "`pivot track --force <path>` writes its\ncurrent listing again. A run-cache row may name "
+    + "an older listing: restore that listing from\na backup, or run its stage with code, inputs "
+    + "and parameters that reproduce the recorded\ndirectory. Then collect again."
 )
 REMEDY_TREE_LINK = (
     "That directory's files are unknown until its listing can be read. Remove the workspace "
@@ -1048,6 +1049,10 @@ def _pvt_keys(
         try:
             members = track.tracked_members(track.get_data_path(path), data, object_root)
         except OSError as e:
+            # The reread of the .pvt itself, or an error that names no path, is not known to
+            # be the listing's: collect_roots refuses it as a record it cannot read.
+            if e.filename is None or pathlib.Path(os.fsdecode(e.filename)) == path:
+                raise
             raise exceptions.CorruptListingError(
                 f"{path} records the directory {record['hash']}, whose listing cannot be read: "
                 + exceptions.describe_error(e)
