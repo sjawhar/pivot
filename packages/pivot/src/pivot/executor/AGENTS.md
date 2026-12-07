@@ -4,8 +4,7 @@ Runs stages in worker processes from loky's reusable executor; `WorkerPool`
 (`engine/worker_pool.py`) owns the pool for an Engine's lifetime. Pool sizing, idle timeouts,
 warm workers and stopping mid-stage: `docs/architecture/execution.md`.
 
-Tests: `uv run pytest packages/pivot/tests/execution -n auto`; a stage's process pools and the
-job-end wait end to end: `packages/pivot/tests/integration/test_stage_process_pools.py`.
+Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 
 ## Contracts
 
@@ -76,8 +75,9 @@ job-end wait end to end: `packages/pivot/tests/integration/test_stage_process_po
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
   stage's pools pickle. How they work and their limits: their docstrings and
-  `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a stage's pool"). Rules an
-  agent would miss:
+  `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a stage's pool"). Their tests:
+  `tests/execution/test_worker_pickling.py` and `tests/integration/test_stage_process_pools.py`.
+  Rules an agent would miss:
   - The override and the job-code search (`core._code_reached`) sort an object by `type(obj)`
     alone (`core._of_type`), but `core._sent_by_value`, which the coordinator's pickler shares,
     reads `__class__` as cloudpickle does, which no test pins. `core.py` reads the dictionary of
@@ -92,12 +92,14 @@ job-end wait end to end: `packages/pivot/tests/integration/test_stage_process_po
   - loky's own queues and process start use loky's pickler, so the override never reaches them.
 - A job waits for its process pools and child processes right after the stage function returns or
   raises, before outputs are read or written (`worker._wait_for_stage_pools`). How it works and
-  its limits: `docs/architecture/execution.md`, "Waiting for a stage's pools and children". Rules
-  an agent would miss: keep the wait inside `_stop.stage_running`, so a stop interrupts it; leave
-  open executors and pools open; never set `_global_shutdown` or run a finalizer; leave every
-  `LokyProcess` alone, of loky and of joblib's copy, without importing joblib. A module added to
+  its limits: `docs/architecture/execution.md`, "Waiting for a stage's pools and children";
+  `tests/integration/test_stage_process_pools.py` runs it end to end. Rules an agent would miss:
+  keep the wait inside `_stop.stage_running`, so a stop interrupts it; leave open executors and
+  pools open; never set `_global_shutdown` or run a finalizer; leave every `LokyProcess` alone, of
+  loky and of joblib's copy, without importing joblib. A module added to
   `worker._EXECUTOR_MODULES` needs a case in the executor record cases of
-  `test_worker_pickling.py`.
+  `test_worker_pickling.py`; run that file's private-record tests before the CPython
+  (`requires-python`) or loky bound in `packages/pivot/pyproject.toml` moves.
 - A worker takes its paths from `WorkerStageInfo`: it changes into `project_root` and opens
   `state_dir`. `cache_dir` is a separate `execute_stage()` argument; derive no path from another.
 - Workers open StateDB read-only and return `DeferredWrites` for the coordinator to apply; the one direct worker
@@ -116,11 +118,8 @@ job-end wait end to end: `packages/pivot/tests/integration/test_stage_process_po
   arguments differ; `core._init_worker`'s arguments carry the digests of the loaded user code,
   so a worker never runs an edited module's old code.
 - `core.py` reads loky internals (`_executor` on 3.5.6 and 3.6, `_executor_storage` on 3.7,
-  `_max_workers`, `_flags`, `queue_size`), and the job-end wait reads private records of loky's and
-  CPython's executors, whose table is `worker._EXECUTOR_MODULES`, and of CPython's pools and
-  managers. Check them, and run the private-record tests of
-  `test_worker_pickling.py`, before widening `loky>=3.5.6,<3.8` or `requires-python` in
-  `packages/pivot/pyproject.toml`.
+  `_max_workers`, `_flags`, `queue_size`). Check them against a new loky release before
+  widening `loky>=3.5.6,<3.8` in `packages/pivot/pyproject.toml`.
 
 ## Nested parallelism
 
