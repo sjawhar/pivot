@@ -675,7 +675,7 @@ def _helper_overcount(
 def test_gc_refuses_a_record_whose_directory_listing_cannot_be_read(
     workspace: gc_project.Workspace,
     runner: click.testing.CliRunner,
-    name_directory: Callable[[gc_project.Workspace, listing.HashedDirectory], str],
+    name_directory: _NameDirectory,
     remedy: str,
     pinned: tuple[str, ...],
 ) -> None:
