@@ -4,7 +4,8 @@ Runs stages in worker processes from loky's reusable executor; `WorkerPool`
 (`engine/worker_pool.py`) owns the pool for an Engine's lifetime. Pool sizing, idle timeouts,
 warm workers and stopping mid-stage: `docs/architecture/execution.md`.
 
-Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
+Tests: `uv run pytest packages/pivot/tests/execution -n auto`; a stage's process pools and the
+job-end wait end to end: `packages/pivot/tests/integration/test_stage_process_pools.py`.
 
 ## Contracts
 
@@ -68,15 +69,14 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   with an `ImportError` that names the supported range (`core._SUPPORTED_CLOUDPICKLE`).
   `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them and for the internals of a
   function's and a module's reduce that `core.py` reads (`core._FunctionReduce`,
-  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`; keep that constant in
-  step); check each before widening it.
+  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`; keep
+  `core._SUPPORTED_CLOUDPICKLE` in step); check each before widening it.
   `test_worker_pickling.py` fails on a cloudpickle release that changes either class internal or a
   function's reduce, and its control fails on one that builds such a class by itself.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
   stage's pools pickle. How they work and their limits: their docstrings and
-  `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a stage's pool"). Each kind of
-  pool a stage can start is tested in `tests/integration/test_stage_process_pools.py`. Rules an
+  `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a stage's pool"). Rules an
   agent would miss:
   - The override and the job-code search (`core._code_reached`) sort an object by `type(obj)`
     alone (`core._of_type`), but `core._sent_by_value`, which the coordinator's pickler shares,
@@ -87,8 +87,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   - Each type of `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` arrives in a pool's child as an object of
     its own type, but a `memoryview` as `bytes`, an `abc.abstractproperty` as a `property` and a
     text file open for reading only as an `io.StringIO`, and a `weakref.WeakSet` with only the
-    members the loading process already holds by another reference (an object sent beside it in
-    the same message arrives as another copy).
+    members the loading process already holds by another reference (a function or an instance sent
+    by value beside it in the same message arrives as another copy).
   - loky's own queues and process start use loky's pickler, so the override never reaches them.
 - A job waits for its process pools and child processes right after the stage function returns or
   raises, before outputs are read or written (`worker._wait_for_stage_pools`). How it works and
@@ -117,8 +117,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   so a worker never runs an edited module's old code.
 - `core.py` reads loky internals (`_executor` on 3.5.6 and 3.6, `_executor_storage` on 3.7,
   `_max_workers`, `_flags`, `queue_size`), and the job-end wait reads private records of loky's and
-  CPython's executors and CPython's pools and managers (`worker._EXECUTOR_MODULES` among them).
-  Check them, and run the private-record tests of
+  CPython's executors, whose table is `worker._EXECUTOR_MODULES`, and of CPython's pools and
+  managers. Check them, and run the private-record tests of
   `test_worker_pickling.py`, before widening `loky>=3.5.6,<3.8` or `requires-python` in
   `packages/pivot/pyproject.toml`.
 
