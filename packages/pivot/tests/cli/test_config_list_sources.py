@@ -11,6 +11,9 @@ if TYPE_CHECKING:
     import pathlib
 
 
+_URL_KEY_RESOURCES = b"resources:\n  'https://someuser@h': 1\n"
+
+
 @pytest.mark.parametrize(
     ("scope", "raw_config", "listed"),
     [
@@ -264,3 +267,80 @@ def test_merged_config_reads_the_project_file_before_the_global_file(
     assert {scope: paths[scope].read_bytes() for scope in files} == files, (
         "Inspection rewrote config"
     )
+
+
+@pytest.mark.parametrize(
+    ("scope", "raw_config", "listed"),
+    [
+        pytest.param(
+            "local",
+            _URL_KEY_RESOURCES,
+            "resources.https://***@h = 1 (local)\n",
+            id="project-resource-name",
+        ),
+        pytest.param(
+            "global",
+            _URL_KEY_RESOURCES,
+            "resources.https://***@h = 1 (global)\n",
+            id="global-resource-name",
+        ),
+        pytest.param(
+            "local",
+            b"foo:\n  'https://someuser@h': x\n",
+            "foo.https://***@h = x (local)\n",
+            id="unknown-key",
+        ),
+        pytest.param(
+            "local",
+            b"foo:\n  'https://someuser@h': 1\n  'https://otheruser@h': 2\n",
+            "foo.https://***@h = 2 (local)\nfoo.https://***@h = 1 (local)\n",
+            id="two-keys-hidden-to-one-text",
+        ),
+        pytest.param(
+            "local",
+            b"'https://someuser@h': 1\nresources:\n  a: [{'https://someuser@h': 2}]\n",
+            "https://***@h = 1 (local)\nresources.a = {'https://***@h': 2} (local)\n",
+            id="top-level-key-and-key-in-a-list-value",
+        ),
+        pytest.param(
+            "local",
+            b"cache:\n  dir: 'https://someuser@h/c'\nremotes:\n  'bad@name': s3://good/x\n",
+            "cache.dir = https://***@h/c (local)\nremotes.***:1 = s3://good/x (local)\n",
+            id="url-value-and-masked-remote-name",
+        ),
+    ],
+)
+def test_scoped_config_list_hides_url_user_info_in_a_key(
+    tmp_path: pathlib.Path, scope: str, raw_config: bytes, listed: str
+) -> None:
+    """A scoped listing shows `***` in place of the user-info of a URL a key holds, as it does in
+    a value, keeps the `***:<n>` form of a masked remote name, and labels each row with the file
+    it reads."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    text = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
+
+    assert text.returncode == 0, text.stdout + text.stderr
+    assert text.stdout == listed, text.stdout
+    output = text.stdout + text.stderr
+    assert "Unexpected" not in output, output
+    assert [user for user in ("someuser", "otheruser") if user in output] == [], output
+    assert paths[scope].read_bytes() == raw_config, "Inspection rewrote config"
+
+
+def test_merged_config_list_hides_url_user_info_in_a_resource_name(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The merged listing shows `***` in place of the user-info of a URL a resource name holds,
+    and labels the row with the file that holds the name as written."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {"local": _URL_KEY_RESOURCES})
+
+    text = helpers.run_pivot(root, home, "config", "list")
+
+    assert text.returncode == 0, text.stdout + text.stderr
+    shown = [line for line in text.stdout.splitlines() if line.startswith("resources.")]
+    assert shown == ["resources.https://***@h = 1 (local)"], text.stdout
+    output = text.stdout + text.stderr
+    assert "Unexpected" not in output, output
+    assert "someuser" not in output, output
+    assert paths["local"].read_bytes() == _URL_KEY_RESOURCES, "Inspection rewrote config"
