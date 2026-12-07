@@ -49,7 +49,7 @@ def _github_url_match(url: str) -> re.Match[str] | None:
 
 
 def is_github_url(url: str) -> bool:
-    """Check if *url* points to a GitHub repository: the whole of it is a GitHub HTTPS or SSH
+    """Check if *url* points to a GitHub repository: the whole of it is a GitHub HTTP, HTTPS or SSH
     URL, and it holds no control character (``display.CONTROL_CHARACTER``)."""
     return _github_url_match(url) is not None
 
