@@ -118,7 +118,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   message is another copy, which it does not keep); a text file open for reading only as an
   `io.StringIO` of its whole decoded text at the character the sender had read to
   (`core._reduce_text_file`, `core._copy_splitting_as`); every other listed type as an object of
-  its own type, as the samples in `_ONLY_CLOUDPICKLE_PICKLES` of `test_worker_pickling.py` check.
+  its own type. The samples in `_ONLY_CLOUDPICKLE_PICKLES` of `test_worker_pickling.py` check what
+  each loads as, a code object and a cell by their contents.
   A `typing.TypeVar` that no module holds by its name goes by value (`core._sent_by_value`).
   `sys.stdin`, `sys.stdout` and `sys.stderr` keep cloudpickle's handling. Any other text file
   whose mode holds `+` is refused: `TypeError` where the override meets it, `pickle.PicklingError`
