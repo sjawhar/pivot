@@ -58,12 +58,12 @@ All commands support:
   shows only `<scheme>://***`, or `***` when it has no `://` or the text before it is not a
   scheme, with no bucket or prefix, whatever the reason Pivot refuses it. These remote masks
   also apply to raw config inspection. Refused remote values that are neither text nor bytes
-  show only their kind in validation errors (see `config list`). An scp-like `git@host:path` in
-  a message is not a URL and prints as typed. A remote name that no remote has, given to
-  `--remote` or read from `default_remote` (in this project, or in the source repository of
-  `pivot import`), shows as `***` in the error when it holds `@`, `:`, `/` or a control
-  character, and as written otherwise: `pivot push --remote 's3://u:pw@bucket/x'` prints
-  `Error: Remote '***' not found`.
+  show only their kind in validation errors (see `config list`). An scp-like `git@host:path` is
+  not a URL: the URL rule leaves it as typed, but as a remote URL or a remote name it shows as
+  `***`. A remote name that no remote has, given to `--remote` or read from `default_remote` (in
+  this project, or in the source repository of `pivot import`), shows as `***` in the error when
+  it holds `@`, `:`, `/` or a control character, and as written otherwise:
+  `pivot push --remote 's3://u:pw@bucket/x'` prints `Error: Remote '***' not found`.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
   character as visible text (`\x1b`), tab and newline included, so one value stays on one line
