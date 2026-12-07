@@ -163,12 +163,7 @@ class RowChangesTable(textual.widgets.DataTable[rich.text.Text]):
                         row_data.append(display.rich_text(str(old_val), "red"))
                     case _ if old_val != new_val:
                         row_data.append(
-                            rich.text.Text.assemble(
-                                display.rich_text(str(old_val)),
-                                " -> ",
-                                display.rich_text(str(new_val)),
-                                style="yellow",
-                            )
+                            display.rich_text(f"{str(old_val)} -> {str(new_val)}", "yellow")
                         )
                     case _:
                         row_data.append(

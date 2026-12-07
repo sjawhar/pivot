@@ -125,10 +125,7 @@ class StageLogPanel(textual.widgets.RichLog):
 
     def add_log(self, line: str, is_stderr: bool, timestamp: float) -> None:  # pragma: no cover
         """Add a new log line, with search highlighting if search is active."""
-        entry = LogEntry(line, is_stderr, timestamp)
-        self._raw_logs.append(entry)
-
-        self.write(self._build_line(entry))
+        self._write_line(line, is_stderr, timestamp)
         self.refresh()
 
     def set_from_history(self, logs: list[LogEntry]) -> None:  # pragma: no cover
@@ -248,19 +245,19 @@ class StageLogPanel(textual.widgets.RichLog):
         """
         assert self._search_pattern is not None
 
-        parts = list[rich.text.Text]()
+        highlighted = rich.text.Text()
         last_end = 0
 
         for match in self._search_pattern.finditer(line):
             if match.start() > last_end:
-                parts.append(display.rich_text(line[last_end : match.start()]))
-            parts.append(display.rich_text(match.group(), "bold yellow"))
+                highlighted.append(display.rich_text(line[last_end : match.start()]))
+            highlighted.append(display.rich_text(match.group(), "bold yellow"))
             last_end = match.end()
 
         if last_end < len(line):
-            parts.append(display.rich_text(line[last_end:]))
+            highlighted.append(display.rich_text(line[last_end:]))
 
-        return rich.text.Text.assemble(*parts)
+        return highlighted
 
     def next_match(self) -> None:
         """Move to the next search match (wraps around)."""
