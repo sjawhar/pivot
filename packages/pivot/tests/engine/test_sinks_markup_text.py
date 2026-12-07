@@ -2,11 +2,11 @@ r"""Each console path prints a stage's or a user's text as given, and the style 
 
 Each character of the text prints, none added or dropped and none read as a tag or as an emoji
 code, in the style of its line, and Pivot's own words after it print in theirs. Each path runs
-the rows of ``markup_rows`` at the place where it puts its text: before its line's style closes,
-or at the end of the line. The expansion and removal lines name stages, templates and instances:
-they run the empty name, ``x``, a name that holds each of ``_ @ . / -``, and two texts no name can
-hold, ``a\[b`` and ``:smile: ok``. Both lines keep Rich's highlighter, which prints a bracket in
-bold.
+the rows of ``rich_text_rows`` at the place where it puts its text: before its line's style
+closes, or at the end of the line. The expansion and removal lines name stages, templates and
+instances: they run the empty name, ``x``, a name that holds each of ``_ @ . / -``, and two
+texts no name can hold, ``a\[b`` and ``:smile: ok``. Both lines keep Rich's highlighter, which
+prints a bracket in bold.
 
 Each case runs on both console sinks, driven by ``console_test_helpers``, and reads back
 what the console printed: its text and the SGR parameters of each run.
@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot.engine.types import InstancesRemoved, OutputEvent, StagesExpanded
-from tests import markup_rows
+from tests import rich_text_rows
 from tests.engine import console_test_helpers
 
 if TYPE_CHECKING:
@@ -170,7 +170,7 @@ _CASES = [
             id=f"{surface_id}-{row.row}",
         )
         for surface_id, surface in _SURFACES.items()
-        for row in markup_rows.ROWS
+        for row in rich_text_rows.ROWS
         if surface.place in row.places and (surface_id, row.row) != ("reason", "27")
     ),
     # The console prints each line of a reason on a line of its own (``_format_error_detail``
@@ -226,6 +226,6 @@ async def test_console_shows_a_stage_text_as_given(
     """The console prints the text as given in its line's style, and the style after it applies."""
     printed, _ = await console_test_helpers.printed(sink_type, events, show_output=show_output)
 
-    assert markup_rows.runs(printed) == markup_rows.merged(expected), (
+    assert rich_text_rows.runs(printed) == rich_text_rows.merged(expected), (
         "the text and the styles after it, as the console printed them"
     )

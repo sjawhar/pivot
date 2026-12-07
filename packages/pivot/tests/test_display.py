@@ -18,7 +18,7 @@ import rich.text
 from hypothesis import strategies as st
 
 from pivot import display
-from tests import markup_rows
+from tests import rich_text_rows
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -283,7 +283,7 @@ def _helper_line(text: rich.text.Text, place: _Place) -> rich.text.Text:
 
 def _helper_expected(shown: str, place: _Place) -> list[tuple[str, str]]:
     """The runs the console must print for a text that shows as ``shown`` at ``place``."""
-    return markup_rows.merged(
+    return rich_text_rows.merged(
         [*place.printed_before, (shown, place.printed_style), *place.printed_after]
     )
 
@@ -292,16 +292,16 @@ def _helper_expected(shown: str, place: _Place) -> list[tuple[str, str]]:
     ("text", "shown", "place"),
     [
         pytest.param(row.text, row.shown, _PLACES[place], id=f"{row.row}-{place}")
-        for row in markup_rows.ROWS
+        for row in rich_text_rows.ROWS
         for place in row.places
     ],
 )
 def test_rich_text_prints_each_row_as_given(text: str, shown: str, place: _Place) -> None:
     """Each character of the text prints, none added or dropped and none read as a tag or an
     emoji code, in the text's style, and Pivot's own parts after it print in theirs."""
-    printed = markup_rows.printed(_helper_line(display.rich_text(text, place.style), place))
+    printed = rich_text_rows.printed(_helper_line(display.rich_text(text, place.style), place))
 
-    assert markup_rows.runs(printed) == _helper_expected(shown, place), (
+    assert rich_text_rows.runs(printed) == _helper_expected(shown, place), (
         "the text and the styles after it, as the console printed them"
     )
 
@@ -311,11 +311,11 @@ def test_rich_text_prints_each_row_as_given(text: str, shown: str, place: _Place
 def test_rich_text_prints_as_the_escaped_markup_on_every_other_text(text: str) -> None:
     """A text with no backslash, no ``[`` and no ``:`` holds no escape, no tag and no emoji code,
     and prints as its escaped markup line prints: the same characters in the same styles."""
-    markup = markup_rows.printed(f"[dim red]{display.escape_markup(text)}[/dim red]")
+    markup = rich_text_rows.printed(f"[dim red]{display.escape_markup(text)}[/dim red]")
 
-    assert markup_rows.runs(
-        markup_rows.printed(display.rich_text(text, "dim red"))
-    ) == markup_rows.runs(markup), f"{text!r} prints otherwise than its escaped markup line"
+    assert rich_text_rows.runs(
+        rich_text_rows.printed(display.rich_text(text, "dim red"))
+    ) == rich_text_rows.runs(markup), f"{text!r} prints otherwise than its escaped markup line"
 
 
 def test_rich_text_prints_200000_backslashes_in_under_a_second() -> None:
@@ -324,13 +324,13 @@ def test_rich_text_prints_200000_backslashes_in_under_a_second() -> None:
     place = _PLACES["close"]
 
     start = time.perf_counter()
-    printed = markup_rows.printed(
-        _helper_line(display.rich_text(markup_rows.BACKSLASHES, place.style), place)
+    printed = rich_text_rows.printed(
+        _helper_line(display.rich_text(rich_text_rows.BACKSLASHES, place.style), place)
     )
     seconds = time.perf_counter() - start
 
     assert seconds < _SECONDS, f"printing took {seconds:.2f} s"
-    assert markup_rows.runs(printed) == _helper_expected(markup_rows.BACKSLASHES, place), (
+    assert rich_text_rows.runs(printed) == _helper_expected(rich_text_rows.BACKSLASHES, place), (
         "the backslashes print whole, and the style after them applies"
     )
 
