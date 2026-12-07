@@ -1199,7 +1199,8 @@ under valid keys; invalid keys remain errors with exit 1. An unsafe remote name 
 `Unknown config key` error shows as `remotes.***`, without an ordinal.
 A missing value stays `(not set)` in text and `null` in JSON. For bytes and YAML-tagged scalars,
 `--json` writes the exact text value that ordinary output shows, including the `b'...'`
-wrapper for bytes.
+wrapper for bytes. A `default_remote` value that is not text, bytes and tagged scalars
+included, shows only its kind in text and JSON (see [`pivot config list`](#pivot-config-list)).
 
 ---
 
