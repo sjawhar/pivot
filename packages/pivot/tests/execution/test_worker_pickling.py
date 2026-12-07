@@ -1389,7 +1389,7 @@ def test_a_stage_pool_hashes_the_type_of_what_it_leaves_to_the_standard_library_
     without = bytes(reduction.ForkingPickler.dumps(sample))
     plain_hashes = _HashedOnce.hashes
     _helper_install_override(monkeypatch)
-    _HashedOnce.hashes = 0
+    monkeypatch.setattr(_HashedOnce, "hashes", 0)
 
     sent = bytes(reduction.ForkingPickler.dumps(sample))
 
@@ -1655,17 +1655,20 @@ def test_a_function_goes_on_with_the_version_it_loaded_with(
     assert again.__globals__ is loaded.__globals__, "it should load into the namespace it came with"
 
 
+def _helper_count_dict_read(reads: list[str], module: types.ModuleType) -> NoReturn:
+    """A ``__dict__`` read of ``module`` that counts itself in ``reads``, then raises
+    (``_helper_fail_to_load``), as a lazy module's can where its load fails."""
+    reads.append(module.__name__)
+    _helper_fail_to_load(module)
+
+
 def _helper_make_dict_read_raise(module: types.ModuleType, reads: list[str]) -> None:
     """Make ``module`` an instance of a ``ModuleType`` subclass, as a pool's task can set its
     ``__class__``, whose ``__dict__`` read counts itself in ``reads``, then raises
-    (``_helper_fail_to_load``), as a lazy module's can where its load fails. An attribute of the
-    module still reads through the module's own dictionary."""
-
-    def read_dict(self: types.ModuleType) -> NoReturn:
-        reads.append(self.__name__)
-        _helper_fail_to_load(self)
-
-    module.__class__ = type("Hostile", (types.ModuleType,), {"__dict__": property(read_dict)})
+    (``_helper_count_dict_read``). An attribute of the module still reads through the module's
+    own dictionary."""
+    read_dict = property(functools.partial(_helper_count_dict_read, reads))
+    module.__class__ = type("Hostile", (types.ModuleType,), {"__dict__": read_dict})
 
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
@@ -1691,16 +1694,32 @@ def test_a_function_goes_on_with_its_version_beside_a_kept_module_whose_dict_rea
     assert reads == [], "nothing should read the kept module's __dict__"
 
 
+def _helper_no_job(monkeypatch: pytest.MonkeyPatch) -> contextlib.AbstractContextManager[None]:
+    """No job, as in a pool's ``spawn`` or ``forkserver`` child, which runs none."""
+    return contextlib.nullcontext()
+
+
+def _helper_job_of_a_stage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> contextlib.AbstractContextManager[None]:
+    """A job whose stage function is a copy of a project function, as a worker runs one
+    (``executor_core._job_scope``)."""
+    stage = _helper_held_copies(monkeypatch, "def run():\n    return 1\n", "wp_stage")
+    return executor_core._job_scope({"func": stage["run"]})
+
+
 @pytest.mark.usefixtures("override_with_no_module_versions")
 @pytest.mark.parametrize(
-    "in_worker",
+    ("scope", "in_worker"),
     [
-        pytest.param(False, id="kept-by-a-pool-child"),
-        pytest.param(True, id="made-for-a-job"),
+        pytest.param(_helper_no_job, False, id="kept-by-a-pool-child"),
+        pytest.param(_helper_job_of_a_stage, True, id="made-for-a-job"),
     ],
 )
 def test_a_module_whose_dict_read_raises_takes_what_its_version_loads_next(
-    monkeypatch: pytest.MonkeyPatch, in_worker: bool
+    monkeypatch: pytest.MonkeyPatch,
+    scope: Callable[[pytest.MonkeyPatch], contextlib.AbstractContextManager[None]],
+    in_worker: bool,
 ) -> None:
     """A module of a version that a pool's ``spawn`` or ``forkserver`` child keeps
     (``executor_core._MODULES``), or that a worker made for its job, loads back to the task or the
@@ -1711,10 +1730,7 @@ def test_a_module_whose_dict_read_raises_takes_what_its_version_loads_next(
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     records = {"wp_shared": "v1"}
     reads = list[str]()
-    with contextlib.ExitStack() as stack:
-        if in_worker:
-            stage = _helper_held_copies(monkeypatch, "def run():\n    return 1\n", "wp_stage")
-            stack.enter_context(executor_core._job_scope({"func": stage["run"]}))
+    with scope(monkeypatch):
         module = _helper_send(monkeypatch, shared, records, in_worker=in_worker)
         _helper_make_dict_read_raise(module, reads)
         module.MODEL = 3
@@ -2186,10 +2202,11 @@ def _helper_through_bound_object(step: Callable[..., object]) -> object:
     return types.MethodType(_helper_returns, _helper_through_instance(step))
 
 
-def _helper_fail_to_load(proxy: object) -> NoReturn:
+def _helper_fail_to_load(*_: object) -> NoReturn:
     """What a lazy proxy (``lazy_object_proxy.Proxy``) whose target fails to load does where its
     ``__class__`` is read, as ``isinstance`` reads it where the type does not match, its
-    ``__dict__``, or any other attribute: it loads its target there."""
+    ``__dict__``, or any other attribute: it loads its target there. It takes whatever arguments
+    the reader it stands for takes."""
     raise RuntimeError("the proxy's target failed to load")
 
 
@@ -2203,20 +2220,19 @@ def _helper_through_sequence_subclass(step: Callable[..., object], *, base: type
     return holder([step])
 
 
-def _helper_through_dict_subclass(step: Callable[..., object], *, as_key: bool) -> object:
-    """Store ``step`` in a dict whose Python readers must not run."""
-    holder = type(
-        "Holder",
-        (dict,),
-        {
-            "__iter__": _helper_fail_to_load,
-            "values": _helper_fail_to_load,
-            "keys": _helper_fail_to_load,
-            "items": _helper_fail_to_load,
-        },
-    )
-    entries: dict[object, object] = {step: "step"} if as_key else {"step": step}
+def _helper_dict_whose_readers_raise[K, V](entries: dict[K, V]) -> dict[K, V]:
+    """A ``dict`` subclass holding ``entries`` whose Python readers (``values``, ``get``, ``keys``,
+    ``items``, iteration and ``len``) raise (``_helper_fail_to_load``)."""
+    readers = ("values", "get", "keys", "items", "__iter__", "__len__")
+    holder = type("Holder", (dict,), dict.fromkeys(readers, _helper_fail_to_load))
     return holder(entries)
+
+
+def _helper_through_dict_subclass(step: Callable[..., object], *, as_key: bool) -> object:
+    """Store ``step`` in a dict whose Python readers must not run
+    (``_helper_dict_whose_readers_raise``)."""
+    entries: dict[object, object] = {step: "step"} if as_key else {"step": step}
+    return _helper_dict_whose_readers_raise(entries)
 
 
 def _helper_through_container_subclass_state(step: Callable[..., object], *, base: type) -> object:
@@ -2226,19 +2242,9 @@ def _helper_through_container_subclass_state(step: Callable[..., object], *, bas
     return holder
 
 
-@final
-class _ProxyWhoseClassReadRaises:
-    """An object whose ``__class__`` read raises (``_helper_fail_to_load``)."""
-
-    @property
-    @override
-    def __class__(self) -> type:  # pyright: ignore[reportIncompatibleMethodOverride] - read-only here
-        _helper_fail_to_load(self)
-
-
 def _helper_beside_an_object_whose_class_read_raises(step: Callable[..., object]) -> object:
-    """A list that holds ``step`` beside a ``_ProxyWhoseClassReadRaises``."""
-    return [_ProxyWhoseClassReadRaises(), step]
+    """A list that holds ``step`` beside a ``_OneWhoseClassReadRaises``."""
+    return [_OneWhoseClassReadRaises(), step]
 
 
 def _helper_beside_an_instance_whose_classes_keep_no_dict_descriptor(
@@ -2302,20 +2308,6 @@ def _helper_through_an_instance_whose_dict_values_raise(step: Callable[..., obje
     return holder
 
 
-def _helper_fail_to_read(*_: object) -> NoReturn:
-    """A Python reader of a container that must not run (``_helper_fail_to_load``), taking
-    whatever arguments the reader takes."""
-    _helper_fail_to_load(None)
-
-
-def _helper_dict_whose_readers_raise(entries: dict[str, object]) -> dict[str, object]:
-    """A ``dict`` subclass holding ``entries`` whose Python readers (``values``, ``get``, ``keys``,
-    ``items``, iteration and ``len``) raise (``_helper_fail_to_read``)."""
-    readers = ("values", "get", "keys", "items", "__iter__", "__len__")
-    holder = type("Holder", (dict,), dict.fromkeys(readers, _helper_fail_to_read))
-    return holder(entries)
-
-
 def _helper_through_kwdefaults_whose_readers_raise(step: Callable[..., object]) -> object:
     """A function of this test module whose ``__kwdefaults__``, which a stage can set, is a
     ``_helper_dict_whose_readers_raise`` that holds ``step``."""
@@ -2341,20 +2333,18 @@ def _helper_through_globals_whose_readers_raise(step: Callable[..., object]) -> 
     )
 
 
-def _helper_through_defaults_whose_readers_raise(step: Callable[..., object]) -> object:
-    """A function of this test module whose ``__defaults__``, which a stage can set, is a
-    ``tuple`` subclass that holds ``step`` and whose iteration and ``len`` raise
-    (``_helper_fail_to_read``)."""
-    readers: dict[str, object] = dict.fromkeys(("__iter__", "__len__"), _helper_fail_to_read)
-    defaults = type("Holder", (tuple,), readers)((step,))
-    return types.FunctionType(_module_level_function.__code__, globals(), "run", defaults)
-
-
 def _helper_tuple_whose_readers_raise[T](items: Iterable[T]) -> tuple[T, ...]:
     """A ``tuple`` subclass holding ``items`` whose iteration and ``len`` raise
-    (``_helper_fail_to_read``)."""
-    readers: dict[str, object] = dict.fromkeys(("__iter__", "__len__"), _helper_fail_to_read)
+    (``_helper_fail_to_load``)."""
+    readers: dict[str, object] = dict.fromkeys(("__iter__", "__len__"), _helper_fail_to_load)
     return type("Holder", (tuple,), readers)(items)
+
+
+def _helper_through_defaults_whose_readers_raise(step: Callable[..., object]) -> object:
+    """A function of this test module whose ``__defaults__``, which a stage can set, is a
+    ``_helper_tuple_whose_readers_raise`` that holds ``step``."""
+    defaults = _helper_tuple_whose_readers_raise((step,))
+    return types.FunctionType(_module_level_function.__code__, globals(), "run", defaults)
 
 
 def _helper_through_closure_whose_readers_raise(step: Callable[..., object]) -> object:
@@ -2379,27 +2369,32 @@ def _helper_through_bases_whose_readers_raise(step: Callable[..., object]) -> ob
     return type("Holder", _helper_tuple_whose_readers_raise((base,)), {})
 
 
+def _helper_getattribute_raising_for_dict_and_bases(cls: type, name: str) -> object:
+    """A metaclass's ``__getattribute__`` that raises (``_helper_fail_to_load``) for ``__dict__``
+    and ``__bases__``, the names ``vars(cls)`` and ``cls.__bases__`` read, and reads every other
+    name as ``type`` does."""
+    if name in {"__dict__", "__bases__"}:
+        _helper_fail_to_load(cls)
+    return type.__getattribute__(cls, name)
+
+
 def _helper_through_a_class_whose_metaclass_reads_of_its_dict_and_bases_raise(
     step: Callable[..., object],
 ) -> object:
     """A class sent by value, whose base has the attribute ``step``, of a metaclass whose
-    ``__getattribute__`` raises (``_helper_fail_to_load``) for ``__dict__`` and ``__bases__``, the
-    names ``vars(cls)`` and ``cls.__bases__`` read, and reads every other name as ``type`` does."""
-
-    def read(cls: type, name: str) -> object:
-        if name in {"__dict__", "__bases__"}:
-            _helper_fail_to_load(cls)
-        return type.__getattribute__(cls, name)
-
-    metaclass = type("Meta", (type,), {"__getattribute__": read})
+    ``__getattribute__`` raises for ``__dict__`` and ``__bases__`` and reads every other name as
+    ``type`` does (``_helper_getattribute_raising_for_dict_and_bases``)."""
+    metaclass = type(
+        "Meta", (type,), {"__getattribute__": _helper_getattribute_raising_for_dict_and_bases}
+    )
     return metaclass("Holder", (type("Base", (), {"step": step}),), {})
 
 
 def _helper_through_an_instance_whose_metaclass_hash_raises(step: Callable[..., object]) -> object:
     """An instance that holds ``step`` in its ``__dict__``, of a class sent by value whose
-    metaclass's ``__hash__`` and ``__eq__`` raise (``_helper_fail_to_read``), as a set or a
+    metaclass's ``__hash__`` and ``__eq__`` raise (``_helper_fail_to_load``), as a set or a
     dictionary that holds the class calls them."""
-    hooks: dict[str, object] = dict.fromkeys(("__hash__", "__eq__"), _helper_fail_to_read)
+    hooks: dict[str, object] = dict.fromkeys(("__hash__", "__eq__"), _helper_fail_to_load)
     holder = type("Meta", (type,), hooks)("Holder", (), {})()
     vars(holder)["step"] = step
     return holder
@@ -2410,9 +2405,9 @@ def _helper_through_globals_whose_name_is_a_str_whose_readers_raise(
 ) -> object:
     """A function built at run time, as a stage can build one, over globals that hold ``step``
     and whose ``__name__``, of a module no process holds, is a ``str`` subclass whose
-    ``__hash__`` and ``__eq__`` raise (``_helper_fail_to_read``), as ``sys.modules.get`` calls
+    ``__hash__`` and ``__eq__`` raise (``_helper_fail_to_load``), as ``sys.modules.get`` calls
     them."""
-    hooks: dict[str, object] = dict.fromkeys(("__hash__", "__eq__"), _helper_fail_to_read)
+    hooks: dict[str, object] = dict.fromkeys(("__hash__", "__eq__"), _helper_fail_to_load)
     name = type("Name", (str,), hooks)("wp_built_at_run_time")
     return types.FunctionType(_module_level_function.__code__, {"__name__": name, "step": step})
 
@@ -2421,9 +2416,9 @@ def _helper_through_a_class_whose_module_is_a_str_whose_ne_raises(
     step: Callable[..., object],
 ) -> object:
     """A class sent by value whose attribute is ``step`` and whose ``__module__``, of a module no
-    process holds, is a ``str`` subclass whose ``__ne__`` raises (``_helper_fail_to_read``), as
+    process holds, is a ``str`` subclass whose ``__ne__`` raises (``_helper_fail_to_load``), as
     ``!=`` calls it."""
-    module = type("Module", (str,), {"__ne__": _helper_fail_to_read})("wp_absent_module")
+    module = type("Module", (str,), {"__ne__": _helper_fail_to_load})("wp_absent_module")
     return type("Holder", (), {"__module__": module, "step": step})
 
 
@@ -2656,38 +2651,6 @@ def _helper_beside_a_lazy_module_that_fails_to_load(step: Callable[..., object])
             _helper_through_defaults_whose_readers_raise,
             id="defaults-whose-readers-raise",
         ),
-    ],
-)
-def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_any_way(
-    monkeypatch: pytest.MonkeyPatch, hold: Callable[[Callable[..., object]], object]
-) -> None:
-    """During a job whose stage function reaches a copy of a function of a module version only
-    through a class sent by value (a method, a static method, a class method, a property, a base),
-    a bound method (its function or the object it is bound to), a closure, a default,
-    ``__wrapped__``, a module copy, an item of a list, a tuple, a set, a frozenset or a dict (a
-    value or a key), a ``functools.partial`` (its function, an argument or a keyword) or an
-    instance of a class sent by value (its ``__dict__``, a slot or its class), a function of that
-    version that a pool's child sends back loads into that copy's globals. It does so too for the
-    objects here whose reads raise, as a lazy proxy's do when its target fails to load
-    (``_helper_fail_to_load``), and through a function whose defaults, keyword defaults,
-    attributes or globals a stage set to a ``tuple`` or ``dict`` subclass whose own readers raise:
-    the search avoids those reads by using object types, C descriptors and built-in operations, or
-    leaving an object's state unread."""
-    reached = _helper_job_function(monkeypatch, "get_value")
-    stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
-    stage["held"] = hold(reached)
-    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
-
-    with executor_core._job_scope({"func": stage["run"]}):
-        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
-
-    assert loaded.__globals__ is reached.__globals__, "it should load into the job's own globals"
-
-
-@pytest.mark.usefixtures("override_with_no_module_versions")
-@pytest.mark.parametrize(
-    "hold",
-    [
         pytest.param(_helper_through_closure_whose_readers_raise, id="closure-whose-readers-raise"),
         pytest.param(_helper_through_bases_whose_readers_raise, id="bases-whose-readers-raise"),
         pytest.param(
@@ -2708,18 +2671,27 @@ def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_an
         ),
     ],
 )
-def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_whose_reads_would_run_code(
+def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_any_way(
     monkeypatch: pytest.MonkeyPatch, hold: Callable[[Callable[..., object]], object]
 ) -> None:
     """During a job whose stage function reaches a copy of a function of a module version only
+    through a class sent by value (a method, a static method, a class method, a property, a base),
+    a bound method (its function or the object it is bound to), a closure, a default,
+    ``__wrapped__``, a module copy, an item of a list, a tuple, a set, a frozenset or a dict (a
+    value or a key), a ``functools.partial`` (its function, an argument or a keyword) or an
+    instance of a class sent by value (its ``__dict__``, a slot or its class), a function of that
+    version that a pool's child sends back loads into that copy's globals. It does so too for the
+    objects here whose reads raise, as a lazy proxy's do when its target fails to load
+    (``_helper_fail_to_load``), through a function whose defaults, keyword defaults, attributes
+    or globals a stage set to a ``tuple`` or ``dict`` subclass whose own readers raise, and
     through state whose own reads would run code of a stage's (a closure or a class's bases that
     is a ``tuple`` subclass whose iteration and ``len`` raise, a class whose metaclass's
     ``__getattribute__`` raises for ``__dict__`` and ``__bases__``, an instance of a class whose
     metaclass's ``__hash__`` raises, globals whose ``__name__`` is a ``str`` subclass whose
     ``__hash__`` raises, or a class whose ``__module__`` is a ``str`` subclass whose ``__ne__``
-    raises), a function of that version that a pool's child sends back loads into that copy's
-    globals: the search reads that state through the base type's own descriptors and methods,
-    compares names as exact strings and records each class by its id."""
+    raises): the search avoids those reads by using object types, C descriptors, the base type's
+    own methods and built-in operations, comparing names as exact strings and recording each
+    class by its id, or leaving an object's state unread."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(reached)
@@ -3682,40 +3654,55 @@ def _helper_shutdown_lock(executor: Any) -> threading.Lock:
     return executor._shutdown_lock
 
 
+# The executor modules whose records the job-end wait reads (`worker._EXECUTOR_MODULES`), each
+# with a factory of one of its executors, the executor's attribute for the lock under which it
+# adds a worker to `processes`, what `_threads_wakeups` holds for the executor's manager thread,
+# and the lock under which that thread's wakeup closes.
+_EXECUTOR_RECORD_CASES = (
+    pytest.param(
+        concurrent.futures.process,
+        functools.partial(concurrent.futures.ProcessPoolExecutor, 1, mp_context=_SPAWN),
+        "_shutdown_lock",
+        _helper_wakeup_alone,
+        _helper_wakeup_lock,
+        id="concurrent-futures",
+    ),
+    pytest.param(
+        loky.process_executor,
+        functools.partial(loky.ProcessPoolExecutor, max_workers=1, context=_SPAWN),
+        "_processes_management_lock",
+        _helper_shutdown_lock_and_wakeup,
+        _helper_shutdown_lock,
+        id="loky",
+    ),
+)
+
+
+def test_job_end_wait_executor_record_cases_cover_every_executor_module() -> None:
+    """``_EXECUTOR_RECORD_CASES`` has a case for each executor module whose records the job-end
+    wait reads (``worker._EXECUTOR_MODULES``), so a module added there without one fails here."""
+    covered = {case.values[0] for case in _EXECUTOR_RECORD_CASES}
+
+    assert covered == set(dict(worker._EXECUTOR_MODULES)), (
+        "each module of worker._EXECUTOR_MODULES should have a case in _EXECUTOR_RECORD_CASES"
+    )
+
+
 @pytest.mark.parametrize(
-    ("module", "create_executor", "lock_name", "executor_lock_name", "wakeup_entry", "close_lock"),
-    [
-        pytest.param(
-            concurrent.futures.process,
-            functools.partial(concurrent.futures.ProcessPoolExecutor, 1, mp_context=_SPAWN),
-            "shutdown_lock",
-            "_shutdown_lock",
-            _helper_wakeup_alone,
-            _helper_wakeup_lock,
-            id="concurrent-futures",
-        ),
-        pytest.param(
-            loky.process_executor,
-            functools.partial(loky.ProcessPoolExecutor, max_workers=1, context=_SPAWN),
-            "processes_management_lock",
-            "_processes_management_lock",
-            _helper_shutdown_lock_and_wakeup,
-            _helper_shutdown_lock,
-            id="loky",
-        ),
-    ],
+    ("module", "create_executor", "executor_lock_name", "wakeup_entry", "close_lock"),
+    _EXECUTOR_RECORD_CASES,
 )
 @pytest.mark.usefixtures("leftover_children_stopped")
 def test_job_end_wait_process_executor_private_records_match_cpython_and_loky(
     module: types.ModuleType,
     create_executor: Callable[[], concurrent.futures.Executor],
-    lock_name: str,
     executor_lock_name: str,
     wakeup_entry: Callable[[Any], object],
     close_lock: Callable[[Any], threading.Lock],
     tmp_path: pathlib.Path,
 ) -> None:
     """Live executors expose the ownership, future and wakeup records the job-end wait reads."""
+    lock_name = dict(worker._EXECUTOR_MODULES)[module]
     started, release, done = (tmp_path / name for name in ("started", "release", "done"))
     before = set(multiprocessing.active_children())
     callback_entered = queue.SimpleQueue[threading.Thread]()
@@ -3738,20 +3725,32 @@ def test_job_end_wait_process_executor_private_records_match_cpython_and_loky(
         assert isinstance(manager, threading.Thread), "the executor owns a real manager thread"
         manager_record = cast("Any", manager)
         assert manager.is_alive(), "the manager should be running"
-        assert isinstance(manager_record.executor_reference, weakref.ReferenceType)
+        assert isinstance(manager_record.executor_reference, weakref.ReferenceType), (
+            f"{module.__name__}._ExecutorManagerThread.executor_reference is a weakref"
+        )
         assert manager_record.executor_reference() is executor, "the manager refers to its executor"
         assert not manager_record.is_shutting_down(), "the live executor is open"
-        assert manager_record.pending_work_items is executor._pending_work_items
+        assert manager_record.pending_work_items is executor._pending_work_items, (
+            "_ExecutorManagerThread.pending_work_items is the executor's _pending_work_items"
+        )
         pending = tuple(manager_record.pending_work_items.values())
         assert len(pending) == 2, "the file gate keeps both submitted tasks pending"
-        assert all(isinstance(item, vars(module)["_WorkItem"]) for item in pending)
-        assert {item.future for item in pending} == {first, second}
+        assert all(isinstance(item, vars(module)["_WorkItem"]) for item in pending), (
+            f"each _ExecutorManagerThread.pending_work_items value is a {module.__name__}._WorkItem"
+        )
+        assert {item.future for item in pending} == {first, second}, (
+            "the pending _WorkItem.future records are the two submitted futures"
+        )
         assert not first.done() and not second.done(), "neither task can pass the file gate"
 
         process_lock = getattr(manager, lock_name)
-        assert process_lock is getattr(executor, executor_lock_name)
+        assert process_lock is getattr(executor, executor_lock_name), (
+            f"_ExecutorManagerThread.{lock_name} is the executor's {executor_lock_name}"
+        )
         with process_lock:
-            assert manager_record.processes is executor._processes
+            assert manager_record.processes is executor._processes, (
+                "_ExecutorManagerThread.processes is the executor's _processes"
+            )
             (child,) = manager_record.processes.values()
             assert manager_record.processes == {child.pid: child}, (
                 "workers are indexed by their pid"
@@ -3760,21 +3759,27 @@ def test_job_end_wait_process_executor_private_records_match_cpython_and_loky(
         assert child.is_alive(), "the executor's recorded worker is running"
 
         wakeups = vars(module)["_threads_wakeups"]
-        assert isinstance(wakeups, weakref.WeakKeyDictionary)
+        assert isinstance(wakeups, weakref.WeakKeyDictionary), (
+            f"{module.__name__}._threads_wakeups is a weakref.WeakKeyDictionary"
+        )
         wakeup = manager_record.thread_wakeup
-        assert wakeup is executor._executor_manager_thread_wakeup
+        assert wakeup is executor._executor_manager_thread_wakeup, (
+            "_ExecutorManagerThread.thread_wakeup is the executor's _executor_manager_thread_wakeup"
+        )
         assert wakeups[manager] == wakeup_entry(executor), "the registry entry of the manager"
         closing = close_lock(executor)
         with closing:
             assert not wakeup._closed, "the live wakeup's reader is still open"
-            assert isinstance(wakeup._reader, multiprocessing.connection.Connection)
+            assert isinstance(wakeup._reader, multiprocessing.connection.Connection), (
+                "_ThreadWakeup._reader is a multiprocessing.connection.Connection"
+            )
 
         release.touch()
         assert callback_entered.get(timeout=_BOUND_S) is manager, (
             "the actual manager must be held in the completed task's callback"
         )
         assert first.result(timeout=_BOUND_S) == "done", "the inspected task must finish correctly"
-        assert done.read_text() == "done"
+        assert done.read_text() == "done", "the first _WorkItem's task wrote its result file"
         with closing:
             assert not wakeup._reader.poll(), "the manager cleared its wakeup as its wait ended"
         # As each executor's submit() wakes its manager: under the executor's shutdown lock, and
@@ -3798,6 +3803,22 @@ def test_job_end_wait_process_executor_private_records_match_cpython_and_loky(
         _helper_bounded_wait(functools.partial(executor.shutdown, wait=True))
     assert not manager.is_alive(), "cleanup must join the manager thread"
     assert not child.is_alive(), "cleanup must join the executor's worker"
+
+
+def _helper_assert_registered_finalizer(finalizer: object, owner: object) -> None:
+    """``finalizer`` is a ``multiprocessing.util.Finalize`` that ``multiprocessing.util``'s
+    ``_finalizer_registry`` holds and whose ``_weakref`` resolves to ``owner``."""
+    registry: dict[object, object] = vars(multiprocessing.util)["_finalizer_registry"]
+    assert isinstance(registry, dict), "multiprocessing.util._finalizer_registry is a dict"
+    assert isinstance(finalizer, multiprocessing.util.Finalize), (
+        "the owner's finalizer is a multiprocessing.util.Finalize"
+    )
+    assert any(record is finalizer for record in tuple(registry.values())), (
+        "multiprocessing.util._finalizer_registry holds the finalizer"
+    )
+    assert vars(finalizer)["_weakref"]() is owner, (
+        "the finalizer's Finalize._weakref resolves to its owner"
+    )
 
 
 @pytest.mark.parametrize(
@@ -3838,49 +3859,66 @@ def test_job_end_wait_process_pool_private_records_match_cpython(
         )
         _helper_wait_for(applied_started)
 
-        registry: dict[object, object] = vars(multiprocessing.util)["_finalizer_registry"]
-        assert isinstance(registry, dict)
         finalizer = records._terminate
-        assert isinstance(finalizer, multiprocessing.util.Finalize)
-        finalizer_fields = vars(finalizer)
-        assert any(record is finalizer for record in tuple(registry.values()))
-        assert finalizer_fields["_weakref"]() is pool, (
-            "the registered finalizer refers to this pool"
+        _helper_assert_registered_finalizer(finalizer, pool)
+        callback = vars(finalizer)["_callback"]
+        assert isinstance(callback, types.MethodType), (
+            "Pool._terminate's Finalize._callback is a bound method"
         )
-        callback = finalizer_fields["_callback"]
-        assert isinstance(callback, types.MethodType)
         assert callback.__self__ is type(pool), "inherited finalizers bind the actual pool class"
         assert callback.__func__ is vars(multiprocessing.pool.Pool)["_terminate_pool"].__func__, (
             "the finalizer calls Pool's own _terminate_pool"
         )
-        assert callback == records._terminate_pool
+        assert callback == records._terminate_pool, (
+            "Pool._terminate's Finalize._callback equals the pool's _terminate_pool"
+        )
 
-        assert records._state == multiprocessing.pool.RUN
-        assert records._processes == len(records._pool) == 1
+        assert records._state == multiprocessing.pool.RUN, (
+            "Pool._state is multiprocessing.pool.RUN while the pool is open"
+        )
+        assert records._processes == len(records._pool) == 1, (
+            "Pool._processes and Pool._pool count the pool's one worker"
+        )
         (pool_worker,) = records._pool
         assert pool_worker.is_alive(), "the pool's recorded worker is running"
-        assert isinstance(records._result_handler, threading.Thread)
+        assert isinstance(records._result_handler, threading.Thread), (
+            "Pool._result_handler is a threading.Thread"
+        )
         assert records._result_handler.is_alive(), "the result handler can deliver results"
-        assert isinstance(records._worker_handler, threading.Thread)
+        assert isinstance(records._worker_handler, threading.Thread), (
+            "Pool._worker_handler is a threading.Thread"
+        )
         assert records._worker_handler.is_alive(), "the worker handler owns replacements"
 
-        assert isinstance(applied, multiprocessing.pool.ApplyResult)
+        assert isinstance(applied, multiprocessing.pool.ApplyResult), (
+            "Pool.apply_async returns a multiprocessing.pool.ApplyResult"
+        )
         assert not applied.ready(), "the file gate holds the ApplyResult in the cache"
         applied_record = cast("Any", applied)
-        assert records._cache[applied_record._job] is applied
-        assert isinstance(mapped, multiprocessing.pool.IMapIterator)
+        assert records._cache[applied_record._job] is applied, (
+            "Pool._cache holds the ApplyResult under its _job"
+        )
+        assert isinstance(mapped, multiprocessing.pool.IMapIterator), (
+            "Pool.imap returns a multiprocessing.pool.IMapIterator"
+        )
         mapped_record = cast("Any", mapped)
-        assert isinstance(mapped_record._cond, threading.Condition)
+        assert isinstance(mapped_record._cond, threading.Condition), (
+            "IMapIterator._cond is a threading.Condition"
+        )
         with mapped_record._cond:
-            assert records._cache[mapped_record._job] is mapped
-            assert applied_record._job != mapped_record._job
+            assert records._cache[mapped_record._job] is mapped, (
+                "Pool._cache holds the IMapIterator under its _job"
+            )
+            assert applied_record._job != mapped_record._job, (
+                "ApplyResult._job and IMapIterator._job are distinct Pool._cache keys"
+            )
             assert len(records._cache) == 2, "the cache holds exactly our two result records"
 
         release_applied.touch()
         applied.wait(_BOUND_S)
         assert applied.ready(), "ApplyResult.wait must observe the delivered result"
-        assert applied.get(timeout=0) == "done"
-        assert applied_done.read_text() == "done"
+        assert applied.get(timeout=0) == "done", "ApplyResult.get gives its task's result"
+        assert applied_done.read_text() == "done", "the ApplyResult's task wrote its result file"
         _helper_wait_for(mapped_started)
         with mapped_record._cond:
             assert records._cache[mapped_record._job] is mapped, (
@@ -3888,14 +3926,14 @@ def test_job_end_wait_process_pool_private_records_match_cpython(
             )
 
         release_mapped.touch()
-        assert mapped.next(timeout=_BOUND_S) == "done"
+        assert mapped.next(timeout=_BOUND_S) == "done", "IMapIterator.next gives its task's result"
         with pytest.raises(StopIteration):
             mapped.next(timeout=_BOUND_S)
         with mapped_record._cond:
             assert mapped_record._job not in records._cache, (
                 "the imap leaves the cache under its condition with its last result"
             )
-        assert mapped_done.read_text() == "done"
+        assert mapped_done.read_text() == "done", "the IMapIterator's task wrote its result file"
         assert applied_record._job not in records._cache, (
             "the ApplyResult left the cache before the imap's result was delivered"
         )
@@ -3919,16 +3957,14 @@ def test_job_end_wait_process_manager_private_records_match_cpython() -> None:
     manager = multiprocessing.managers.BaseManager(ctx=_SPAWN)
     manager.start()
     try:
-        registry: dict[object, object] = vars(multiprocessing.util)["_finalizer_registry"]
-        assert isinstance(registry, dict)
         finalizer = cast("Any", manager).shutdown
-        assert isinstance(finalizer, multiprocessing.util.Finalize)
+        _helper_assert_registered_finalizer(finalizer, manager)
         finalizer_fields = vars(finalizer)
-        assert any(record is finalizer for record in tuple(registry.values()))
-        assert finalizer_fields["_weakref"]() is manager, "the finalizer resolves to the manager"
-        assert finalizer_fields["_callback"] is cast("Any", manager)._finalize_manager
+        assert finalizer_fields["_callback"] is cast("Any", manager)._finalize_manager, (
+            "BaseManager.shutdown's Finalize._callback is BaseManager._finalize_manager"
+        )
         args = finalizer_fields["_args"]
-        assert isinstance(args, tuple)
+        assert isinstance(args, tuple), "BaseManager.shutdown's Finalize._args is a tuple"
         (server,) = _helper_children_since(before)
         assert args[0] is vars(manager)["_process"] is server, (
             "the finalizer's first argument is this manager's actual server process"
@@ -4714,19 +4750,19 @@ class _HelperReplacement:
 
 def _helper_executor_replacing(
     module: types.ModuleType,
-    lock_name: str,
     monkeypatch: pytest.MonkeyPatch,
     child: _HelperChild,
     stack: contextlib.ExitStack[bool | None],
 ) -> _HelperReplacement:
     """An open executor of ``module`` whose manager thread adds ``child`` to its ``processes``
-    under its lock ``lock_name``."""
+    under the lock that ``worker._EXECUTOR_MODULES`` names for ``module``."""
     manager = _HelperOpenManagerThread({}, {})
     wakeup = _HelperWakeup()
     entry = (threading.Lock(), wakeup) if module is loky.process_executor else wakeup
     monkeypatch.setattr(module, "_threads_wakeups", weakref.WeakKeyDictionary({manager: entry}))
     publish = functools.partial(manager.processes.__setitem__, 1, child)
-    return _HelperReplacement(child, manager, publish, getattr(manager, lock_name))
+    lock = getattr(manager, dict(worker._EXECUTOR_MODULES)[module])
+    return _HelperReplacement(child, manager, publish, lock)
 
 
 def _helper_pool_replacing(
@@ -4751,16 +4787,12 @@ def _helper_pool_replacing(
     ("replacing", "daemon"),
     [
         pytest.param(
-            functools.partial(
-                _helper_executor_replacing, concurrent.futures.process, "shutdown_lock"
-            ),
+            functools.partial(_helper_executor_replacing, concurrent.futures.process),
             False,
             id="concurrent-futures",
         ),
         pytest.param(
-            functools.partial(
-                _helper_executor_replacing, loky.process_executor, "processes_management_lock"
-            ),
+            functools.partial(_helper_executor_replacing, loky.process_executor),
             False,
             id="loky",
         ),
