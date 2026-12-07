@@ -66,7 +66,8 @@ def merged(runs: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
 
 
 def runs(printed: str) -> list[tuple[str, str]]:
-    """Decode printed SGR runs, joining folded lines and adjacent runs of the same style."""
+    """Decode printed SGR runs with every line break removed, so folded and separate lines read
+    as one sequence, and join adjacent runs of the same style."""
     pieces = _SGR.split(printed.replace("\n", ""))
     styles = ["", *("" if parameters == "0" else parameters for parameters in pieces[1::2])]
     return merged(zip(pieces[0::2], styles, strict=True))
