@@ -367,7 +367,7 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
             "local",
             b"foo: !!pairs [{'s3://u:SEC RET@b/x': 1}, {a: {'s3://u:sec ret@b/y': 2}}]\n",
             "foo = ('s3://***', 1), ('a', {'s3://***': 2}) (local)\n",
-            [("foo", ["('s3://***', 1)", "('a', {'s3://***': 2})"])],
+            [("foo", [["s3://***", 1], ["a", [("s3://***", 2)]]])],
             ("SEC", "RET", "sec ret", "b/x", "b/y"),
             id="pairs-keys-by-the-key-rule",
         ),
@@ -375,9 +375,55 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
             "local",
             b"foo: !!pairs [{!!str a: 1}, {a: 2}]\n",
             "foo = ('a', 1), ('a', 2) (local)\n",
-            [("foo", ["('a', 1)", "('a', 2)"])],
+            [("foo", [["a", 1], ["a", 2]])],
             ("TaggedScalar",),
             id="str-tagged-pair-key-and-the-pair-that-repeats-it",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!pairs\n- 5: 1\n- true: 2\n- null: 3\n- 2026-01-01: 4\n- ? {k: v}\n  : 5\n"
+            + b"- !custom t: 6\n",
+            "foo = (5, 1), (True, 2), (None, 3), (datetime.date(2026, 1, 1), 4), ({'k': 'v'}, 5),"
+            + " ('t', 6) (local)\n",
+            [
+                (
+                    "foo",
+                    [
+                        ["5", 1],
+                        ["true", 2],
+                        ["null", 3],
+                        ["2026-01-01", 4],
+                        ["{'k': 'v'}", 5],
+                        ["t", 6],
+                    ],
+                )
+            ],
+            ("TaggedScalar",),
+            id="pairs-keys-not-text",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!pairs [{'s3://u:SEC RET@b/x': 1}, {'s3://***': 2},"
+            + b" {5: 3}, {'5': 4}, {5: 5}]\n",
+            "foo = ('s3://***', 1), ('s3://***', 2), (5, 3), ('5', 4), (5, 5) (local)\n",
+            [("foo", [["s3://***", 1], ["s3://***", 2], ["5", 3], ["5", 4], ["5", 5]])],
+            ("SEC", "RET", "b/x"),
+            id="pairs-keys-shown-as-one-text-each-kept-without-a-number",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!pairs [{a: [1, {b: null}, true]},"
+            + b" {c: [!!pairs [{'s3://u:SEC RET@b/x': 2026-01-01}]]}]\n",
+            "foo = ('a', [1, {'b': None}, True]),"
+            + " ('c', [[('s3://***', datetime.date(2026, 1, 1))]]) (local)\n",
+            [
+                (
+                    "foo",
+                    [["a", [1, [("b", None)], True]], ["c", [[["s3://***", "2026-01-01"]]]]],
+                )
+            ],
+            ("SEC", "RET", "b/x"),
+            id="pairs-values-at-any-depth-and-pairs-in-a-list-in-a-pair",
         ),
         pytest.param(
             "local",
@@ -681,13 +727,15 @@ def test_scoped_config_list_shows_each_key_by_the_key_rule_in_both_forms(
     mapping key, set member and pair key inside a row's value, which shows a set as
     `{<member>, …}` in file order, keeping every member, and a `!!pairs` pair as
     `(<key>, <value>)`, a pair key tagged `!!str` as its text, every pair kept where pairs repeat
-    a key. `--json` writes a value JSON cannot hold as it is (a date, a timestamp,
-    a set, a pair) as the text its plain row shows, and a non-finite float as `"NaN"`
-    or `"Infinity"`. Every key under a tag (`!custom a`), at any depth, is read as its text, so
-    a tagged `remotes` is masked as `remotes` is and a tagged `core.state_dir` of the global file
-    is ignored as that key is; a tagged key whose text its mapping already holds, before or
-    after it, stays an entry of its own, shown as that text. Rows sort by the text they show,
-    so rows that show one text keep their file order. A `--json` key the rule changes, or a
+    a key. `--json` writes a value JSON cannot hold as it is (a date, a timestamp, a set) as the
+    text its plain row shows, a non-finite float as `"NaN"` or `"Infinity"`, and each pair as a
+    two-item array: its key's text as a mapping key's before `:<n>` (`5` as `"5"`, `true` as
+    `"true"`), never numbered, so pairs that repeat a key or show one key text all stay, and its
+    value as any value, at any depth. Every key under a tag (`!custom a`), at any depth, is read
+    as its text, so a tagged `remotes` is masked as `remotes` is and a tagged `core.state_dir` of
+    the global file is ignored as that key is; a tagged key whose text its mapping already holds,
+    before or after it, stays an entry of its own, shown as that text. Rows sort by the text they
+    show, so rows that show one text keep their file order. A `--json` key the rule changes, or a
     tagged key whose text its mapping already holds, gets `:<n>` when a key written as it is or
     a key already written holds its text. A value keeps its own mask and a remote name its
     `***:<n>` form. A mapping that two keys share by an alias lists under each of them. A key

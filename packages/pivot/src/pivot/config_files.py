@@ -133,11 +133,10 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
     mapping), then each key as it is built (``=`` and a key tagged ``!!value`` as their text); an
     ordered map's entries are built here in ruamel's order, each key checked before the entry's
     value is built, up to the first entry ruamel refuses. Its words name the line of the key's
-    first entry and of the duplicate, and show a key written as a list or a mapping by its kind
-    alone, ``(a list)`` or ``(a mapping)``, and any other key as a ``config list`` row shows it:
-    directly under a top-level key that is ``remotes``, or in a mapping or an ordered map a merge
-    key inside it names, or a list of such a merge list holds (``_top_level_remotes``), by
-    ``display.redact_remote_name``; anywhere else, by ``_shown_key``.
+    first entry and of the duplicate. A key written as a list or a mapping shows by its kind
+    alone, ``(a list)`` or ``(a mapping)``. Other keys show by ``display.redact_remote_name`` for
+    keys of the remote-name containers ``_top_level_remotes`` identifies, and by ``_shown_key``
+    elsewhere.
 
     Every node is built inside ``construct_object``, so any other failure of a node's build, a
     ``ConstructorError`` included, is a ``_BuildError`` at that node's line, unless a refusal

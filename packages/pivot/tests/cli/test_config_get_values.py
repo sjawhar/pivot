@@ -224,7 +224,7 @@ _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: 
             (),
             "resources",
             "('s3://***', 1)",
-            ["('s3://***', 1)"],
+            [["s3://***", 1]],
             "local",
             ("SEC", "RET", "b/x"),
             id="pairs",
@@ -235,10 +235,21 @@ _REMOTES_BESIDE_ITS_TAGGED_TWIN = b"remotes: {a: s3://good/a}\n!custom remotes: 
             (),
             "resources",
             "{'a': [('s3://***', 1)]}",
-            {"a": ["('s3://***', 1)"]},
+            {"a": [["s3://***", 1]]},
             "local",
             ("SEC", "RET", "b/x"),
             id="pairs-in-a-mapping",
+        ),
+        pytest.param(
+            "local",
+            b"resources: !!pairs [{5: 1}, {'5': 2}, {true: 3}, {null: 4}]\n",
+            (),
+            "resources",
+            "(5, 1), ('5', 2), (True, 3), (None, 4)",
+            [["5", 1], ["5", 2], ["true", 3], ["null", 4]],
+            "local",
+            (),
+            id="pairs-keys-not-text-and-a-key-text-repeated",
         ),
         pytest.param(
             "local",
@@ -391,10 +402,12 @@ def test_config_get_writes_every_value_and_key_inside_a_value_in_both_forms(
     list, show as their text, and each key and set member that holds `://` as its text up to the
     first `://`, then `***`, through every mapping, list and set of the value, a tagged key or
     member (`!custom a`) as its text first. A set shows as `{<member>, …}`, and a `!!pairs` pair
-    as `(<key>, <value>)`, which `--json` writes as text. `--local` and `--global` try, for each
-    part of the key, the text key of that text first, then each tagged key whose text it is, in
-    file order, and take the first that leads to the rest of the key (a null value is found);
-    the merged read without a scope keeps a tagged key apart from its text. Both exit 0."""
+    as `(<key>, <value>)`, which `--json` writes as a two-item array: the key's text as a mapping
+    key's before `:<n>` (`5` as `"5"`), never numbered, and the value as any value. `--local` and
+    `--global` try, for each part of the key, the text key of that text first, then each tagged
+    key whose text it is, in file order, and take the first that leads to the rest of the key (a
+    null value is found); the merged read without a scope keeps a tagged key apart from its text.
+    Both exit 0."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
     text = helpers.run_pivot(root, home, "config", "get", *options, key)

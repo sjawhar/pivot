@@ -47,9 +47,9 @@ def _json_scalar_key(key: object) -> str | None:
 
 
 def _json_key_text(key: object) -> str:
-    """A mapping key's text before the ``:<n>`` rule, through ``display.redact_config_key``: a
-    text key as it is, a null, boolean, integer or float key as JSON writes it as a key, any
-    other key as the plain form shows it."""
+    """A mapping key's text before the ``:<n>`` rule, and a ``!!pairs`` pair key's text, through
+    ``display.redact_config_key``: a text key as it is, a null, boolean, integer or float key as
+    JSON writes it as a key, any other key as the plain form shows it."""
     if isinstance(key, str):
         text = key
     else:
@@ -179,7 +179,9 @@ def _starts_at_state_dir(path: tuple[Any, ...]) -> bool:
 
 def _json_value(value: Any) -> Any:
     """``value`` for JSON: text with URL credentials hidden; null, booleans, numbers, lists and
-    mappings (keys from ``_json_entries``) as JSON; any other value as the plain form's text."""
+    mappings (keys from ``_json_entries``) as JSON; a ``!!pairs`` pair, a (key, value) tuple, as
+    a two-item array of its key's ``_json_key_text``, never numbered, as pairs may repeat a key,
+    and its value for JSON; any other value as the plain form's text."""
     if isinstance(value, str):
         return display.redact_url_credentials(value)
     if value is None or isinstance(value, (int, float)):
@@ -190,6 +192,11 @@ def _json_value(value: Any) -> Any:
     if isinstance(value, dict):
         mapping = cast("dict[object, Any]", value)
         return {shown: _json_value(item) for shown, _, item in _json_entries(mapping)}
+    if isinstance(value, tuple):
+        members = cast("tuple[object, ...]", value)
+        if len(members) == 2:
+            key, item = members
+            return [_json_key_text(key), _json_value(item)]
     return _format_value(value)
 
 

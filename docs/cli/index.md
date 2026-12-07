@@ -1156,8 +1156,7 @@ refused value that holds one list or mapping more than once through aliases show
 alone, `a list` or `a mapping`, since its text can be many times the file's size. A value that
 `config list` or `config get` is asked to print, in any form (scoped or merged, plain or
 `--json`), is printed at its full size, each alias expanded, under a key whose value it does not
-mask, so a value built from aliases can print many times the file's size; a refusal or another
-diagnostic stays bounded by the file. A
+mask, so a value built from aliases can print many times the file's size. A
 refused remote shows its URL as `<scheme>://***`, with no bucket, prefix or user-info, whatever
 the reason: user-info, an empty bucket part, a scheme other than `s3` or `gs`, a bucket name
 Cloud Storage does not allow, or the remote's name. This also applies to YAML `!!binary` URLs,
@@ -1238,12 +1237,16 @@ lists as `resources.b = {'s3://***': 'https://***@h/p'} (local)`. A YAML `!!set`
 text all stay: `foo: !!set {'s3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': null}` lists as
 `foo = {'s3://***', 's3://***'} (local)`, and an empty set as `foo = set() (local)`; `--json`
 writes that text. A YAML `!!pairs` shows each pair as `(<key>, <value>)`, its key by the key rule:
-`foo: !!pairs [{'s3://u:SEC RET@b/x': 1}]` lists as `foo = ('s3://***', 1) (local)`, and
-`--json` writes that text for each pair.
+`foo: !!pairs [{'s3://u:SEC RET@b/x': 1}]` lists as `foo = ('s3://***', 1) (local)`. `--json`
+writes each pair as a two-item array, at any depth: the key's text as a mapping key's before
+`:<n>` (`5` as `"5"`, `true` as `"true"`, `null` as `"null"`), never numbered, so pairs that
+repeat a key or show one key text all stay, and the value as `--json` writes any value:
+`foo: !!pairs [{'s3://u:SEC RET@b/x': 1}, {5: [true]}]` writes `[["s3://***", 1], ["5", [true]]]`.
 A key tagged `!!str` is read as its text wherever it stands, the key of an ordered map
 (`!!omap`) and of a pair (`!!pairs`) included: `!!str remotes` is the key `remotes`, a mapping,
 set or ordered map that holds both `a` and `!!str a` holds a key twice (above), and
-`foo: !!pairs [{!!str a: 1}, {a: 2}]` lists as `foo = ('a', 1), ('a', 2) (local)`. A
+`foo: !!pairs [{!!str a: 1}, {a: 2}]` lists as `foo = ('a', 1), ('a', 2) (local)`, which
+`--json` writes as `[["a", 1], ["a", 2]]`. A
 key under a tag YAML does not define, such as `!custom remotes`, is read two ways. The scoped
 forms (`config list` and `config get` with `--local` or `--global`, plain and `--json`) read
 every such key, in every mapping they reach through other mappings and lists, as its text
