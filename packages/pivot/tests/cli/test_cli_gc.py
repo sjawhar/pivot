@@ -608,6 +608,45 @@ def _helper_move_the_state_dir(space: gc_project.Workspace) -> None:
     (space["root"] / "state" / "stages").mkdir(parents=True)
 
 
+# Writes a record that names ``tree``'s directory and returns the record as a refusal names it.
+type _NameDirectory = Callable[[gc_project.Workspace, listing.HashedDirectory], str]
+
+
+def _helper_replace_cached_listing(
+    space: gc_project.Workspace, tree: listing.HashedDirectory, name_directory: _NameDirectory
+) -> str:
+    """Write the record ``name_directory`` writes for ``tree``, then replace the cache's listing
+    object of ``tree``'s directory with other bytes, by a new file renamed over it, so no hard
+    link to the object carries the change; return the record as a refusal names it. The record
+    comes first: a stage lock's write refuses a cache listing object that holds other bytes.
+    The object's prefix directory may be read-only: it is made writable, then its mode
+    restored."""
+    record = name_directory(space, tree)
+    listing_object = cache.get_cache_path(space["object_root"], tree["record"]["hash"])
+    prefix_mode = stat.S_IMODE(listing_object.parent.stat().st_mode)
+    listing_object.parent.chmod(prefix_mode | stat.S_IWUSR)
+    try:
+        other = listing_object.with_name(f"{listing_object.name}.other")
+        other.write_bytes(b"other bytes\n")
+        os.replace(other, listing_object)
+    finally:
+        listing_object.parent.chmod(prefix_mode)
+    return record
+
+
+def _helper_overcount(
+    space: gc_project.Workspace, tree: listing.HashedDirectory, name_directory: _NameDirectory
+) -> str:
+    """Write the record ``name_directory`` writes for ``tree`` with one file more than its
+    listing holds, the cache left as it is, and return the record as a refusal names it: the
+    listing's bytes still hash to the directory, but its file count is not the record's."""
+    overcounted: listing.HashedDirectory = {
+        **tree,
+        "record": {**tree["record"], "nfiles": tree["record"]["nfiles"] + 1},
+    }
+    return name_directory(space, overcounted)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file at mode 0o000")
 @pytest.mark.parametrize(
     ("name_directory", "remedy", "pinned"),
@@ -691,6 +730,13 @@ def test_gc_refuses_a_row_of_the_old_state_database_with_the_row_remedy(
 
 
 @pytest.mark.parametrize(
+    ("break_listing", "mismatch"),
+    [
+        pytest.param(_helper_replace_cached_listing, "its bytes hash to", id="other-bytes"),
+        pytest.param(_helper_overcount, "but the record holds", id="other-count"),
+    ],
+)
+@pytest.mark.parametrize(
     "layout",
     [
         pytest.param(_helper_keep_the_state_dir, id="default-layout"),
@@ -704,30 +750,25 @@ def test_gc_refuses_a_row_of_the_old_state_database_with_the_row_remedy(
         pytest.param(_helper_row_names_directory, gc.REMEDY_ROW_LISTING, id="run-cache-row"),
     ],
 )
-def test_gc_names_the_record_whose_cached_listing_holds_other_bytes(
+def test_gc_names_the_record_whose_cached_listing_does_not_match_it(
     workspace: gc_project.Workspace,
     runner: click.testing.CliRunner,
+    break_listing: Callable[[gc_project.Workspace, listing.HashedDirectory, _NameDirectory], str],
+    mismatch: str,
     layout: Callable[[gc_project.Workspace], None],
-    name_directory: Callable[[gc_project.Workspace, listing.HashedDirectory], str],
+    name_directory: _NameDirectory,
     remedy: str,
 ) -> None:
-    """The cache's listing object of the directory a stage lock or a run-cache row records holds
-    other bytes, in the default layout and in the old one a collection still reads after
-    `core.state_dir` moved. The refusal names that record and the directory it records, never
-    "its lock or .pvt", and gives that kind of record's remedy. It removes nothing."""
+    """The cache's listing object of the directory a stage lock or a run-cache row records does
+    not match that record: it holds other bytes, or its bytes hash to the directory but list
+    another file count. In the default layout and in the old one a collection still reads after
+    `core.state_dir` moved, the refusal names that record and the directory it records, never
+    "its lock or .pvt", says what does not match, and gives that kind of record's remedy. It
+    removes nothing."""
     layout(workspace)
-    tree = gc_project.publish_tree(workspace, "other-bytes-listing")
+    tree = gc_project.publish_tree(workspace, "mismatched-listing")
     gc_project.publish(workspace, "unnamed")
-    record = name_directory(workspace, tree)
-    listing_object = cache.get_cache_path(workspace["object_root"], tree["record"]["hash"])
-    prefix_mode = stat.S_IMODE(listing_object.parent.stat().st_mode)
-    listing_object.parent.chmod(prefix_mode | stat.S_IWUSR)
-    try:
-        other = listing_object.with_name(f"{listing_object.name}.other")
-        other.write_bytes(b"other bytes\n")
-        os.replace(other, listing_object)
-    finally:
-        listing_object.parent.chmod(prefix_mode)
+    record = break_listing(workspace, tree, name_directory)
     before = (gc_project.keys(workspace), gc_project.trees(workspace))
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
@@ -735,6 +776,7 @@ def test_gc_names_the_record_whose_cached_listing_holds_other_bytes(
     assert result.exit_code == 1, result.output
     flat = " ".join(result.output.split())
     assert f"{record} records the directory {tree['record']['hash']}" in flat, result.output
+    assert mismatch in flat, result.output
     assert "its lock or .pvt records" not in flat, "the refusal does not name its record"
     _helper_assert_listing_remedy(flat, remedy)
     assert (gc_project.keys(workspace), gc_project.trees(workspace)) == before, "a refusal removed"

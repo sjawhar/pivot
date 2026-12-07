@@ -386,6 +386,9 @@ CheckedBytes = NewType("CheckedBytes", bytes)
 """Listing bytes known to hash to the directory hash they were read for (``check_hash``,
 ``check``, ``read_bytes``); only these reach ``decode_from`` and ``parse``."""
 
+# Who records the directory, in a refusal whose caller does not name the record.
+_LOCK_OR_PVT_RECORDS = "its lock or .pvt records"
+
 
 def check_hash(
     data: bytes, expected: str, source: pathlib.Path | str, *, recorded_by: str
@@ -403,7 +406,7 @@ def check_hash(
 def check(data: bytes, record: DirHash, source: pathlib.Path | str) -> CheckedBytes:
     """``data`` as listing bytes for ``record``, refused, naming ``source``, unless they hash to
     ``record["hash"]``."""
-    return check_hash(data, record["hash"], source, recorded_by="its lock or .pvt records")
+    return check_hash(data, record["hash"], source, recorded_by=_LOCK_OR_PVT_RECORDS)
 
 
 class OnStale(enum.Enum):
@@ -608,7 +611,7 @@ def parse(
     record: DirHash,
     source: pathlib.Path | str,
     *,
-    recorded_by: str = "its lock or .pvt records",
+    recorded_by: str = _LOCK_OR_PVT_RECORDS,
 ) -> DirListing:
     """Decode listing bytes checked against ``record``, naming ``source`` on error. A listing
     whose file count or size is not the one ``record`` holds is refused; its message gives

@@ -211,23 +211,24 @@ REMEDY_LOCK_LISTING = (
     + "`pivot pull --all` fetches them. Restore a committed listing with\n"
     + "`git checkout <revision> -- <file>` from a revision that holds it. After\n`core.state_dir` "
     + "moved, a stage can keep an older lock in `.pivot/stages` beside its\ncurrent lock in the "
-    + "configured directory. When `pivot status` reads such a stage\n(without `--quiet`), it names "
-    + "those older locks, or the directory `.pivot/stages` when\nevery lock there is older, and "
-    + "gives the command that removes them. If no copy is left,\n`pivot repro --force <stage>` "
-    + "writes a new current lock, with its listings, for a stage\nthe pipeline still has. If no "
-    + "copy is left and no pipeline declares the lock's stage,\nthe last way out is to remove the "
-    + "lock named above. A collection can then remove each\nobject that only that lock named. Then "
+    + "configured directory. When `pivot status` reads such a stage\n(without `pivot --quiet`), it "
+    + "names those older locks, or the directory `.pivot/stages`\nwhen every lock there is older, "
+    + "and gives the command that removes them. If no copy is\nleft, `pivot repro --force <stage>` "
+    + "writes a new current lock, with its listings, for a\nstage the pipeline still has. If no "
+    + "copy is left and no pipeline declares the lock's\nstage, the last way out is to remove the "
+    + "lock named above. A collection can then remove\neach object that only that lock named. Then "
     + "collect again."
 )
 REMEDY_ROW_LISTING = (
     _LISTING_BACK
     + "Restore that listing from a backup, or rebuild the directory: with the code, inputs and\n"
-    + "parameters that produced it, `pivot repro --force <stage>` writes its listing again.\nWhen "
-    + "a pipeline run ends with more than `core.run_history_retention` runs recorded, it\ndrops "
-    + "each run-cache row older than every run it keeps. It drops rows only in the state\n"
-    + "directory the run uses, and it keeps every row whose run ID starts with `__`, such as an\n"
-    + "older pivot's `__committed__`. No command removes one run-cache row yet. After a\nrestore, "
-    + "a rebuild or a run that drops the row, collect again."
+    + "parameters that produced it, `pivot repro --force <stage>` writes its listing again when\n"
+    + "the run reproduces the directory. When a pipeline run ends with more than\n"
+    + "`core.run_history_retention` runs recorded, it drops each run-cache row older than every\n"
+    + "run it keeps. It drops rows only in the state directory the run uses, and it keeps every\n"
+    + "row whose run ID starts with `__`, such as an older pivot's `__committed__`. No command\n"
+    + "removes one run-cache row yet. After a restore, a rebuild or a run that drops the row,\n"
+    + "collect again."
 )
 REMEDY_PVT_LISTING = (
     _LISTING_BACK
@@ -942,7 +943,7 @@ class _Listings:
         data, where = self._find(record["hash"], recorder)
         try:
             checked = listing.check_hash(data, record["hash"], where, recorded_by="")
-            return listing.parse(checked, record, where, recorded_by=f"{source} records")
+            return listing.parse(checked, record, where, recorded_by="the record holds")
         except exceptions.CorruptListingError as e:
             raise exceptions.CorruptListingError(f"{recorder}: {e}") from e
 
