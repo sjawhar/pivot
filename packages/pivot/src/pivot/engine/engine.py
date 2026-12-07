@@ -1531,7 +1531,9 @@ class Engine:
     async def _handle_run_requested(
         self, event: RunRequested, *, recover_missing: bool = False
     ) -> None:
-        """Handle a RunRequested event from the input stream (``_handle_waiting_request``)."""
+        """``_handle_waiting_request`` for ``event``: a run request from the input stream, a
+        watched change's run (``_execute_affected_stages``) or the replay of a run a missing
+        input stopped (``_handle_data_artifact_changed``, with ``recover_missing``)."""
         await self._handle_waiting_request(_WaitingRequest(event), recover_missing=recover_missing)
 
     async def _handle_waiting_request(
@@ -2205,7 +2207,7 @@ class Engine:
             if not self._watches_filesystem():
                 raise missing
             # Watch mode waits for the input: a data change, such as the input's creation,
-            # checks again and replays this run (see _handle_run_requested)
+            # checks again and replays this run (see _handle_waiting_request)
             if self._running_request is None:
                 raise RuntimeError("A watch run stopped by a missing input has no run request")
             input_paths = frozenset(
