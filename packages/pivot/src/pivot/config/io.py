@@ -236,11 +236,13 @@ def _default_cache_dir() -> str:
 
 class _Refusal(NamedTuple):
     """A value the model refuses: its location (an entry of a mapping field at the entry's own
-    key object, else as pydantic gives it), the value refused, and the rule."""
+    key object, else as pydantic gives it), the value refused, the rule, and whether the value
+    refused is the entry's key, which the model refuses when it is not text."""
 
     location: tuple[object, ...]
     value: object
     rule: str
+    is_key: bool = False
 
 
 def _model_rule(detail: "pydantic_core.ErrorDetails") -> str:
@@ -273,7 +275,9 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
     model refuses no entry alone (a rule over several entries, such as a resource declared twice).
 
     The value refused is the error's input, except for a field validator's error (located at
-    ``(field,)``), whose value refused is the entry's value. The rule is ``_model_rule``'s.
+    ``(field,)``), whose value refused is the entry's value. An error of the entry's key, which
+    pydantic locates at ``(field, <the key's text>, "[key]")``, refuses the key itself, its
+    input. The rule is ``_model_rule``'s.
     """
     invalid = list[_Refusal]()
     for key, value in mapping.items():
@@ -281,10 +285,13 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
             models.PivotConfig.model_validate({field: {key: value}})
         except pydantic.ValidationError as error:
             for detail in error.errors():
+                location = detail["loc"]
                 # A field validator's error is located at the field, and its input is the whole
                 # mapping: the entry's own value is the one refused
-                refused = value if detail["loc"] == (field,) else detail["input"]
-                invalid.append(_Refusal((field, key), refused, _model_rule(detail)))
+                refused = value if location == (field,) else detail["input"]
+                invalid.append(
+                    _Refusal((field, key), refused, _model_rule(detail), location[2:] == ("[key]",))
+                )
     return invalid
 
 
@@ -342,8 +349,10 @@ def _format_config_validation_error(
     or one entry, shows as ``_shown_remote`` gives it; a value at ``default_remote``, which the
     model refuses only when it is not text, shows by its kind alone
     (``display.remote_value_kind``): a list or a mapping can hold a URL whose credentials no
-    redaction of its text finds. Any other value shows as ``display.config_value_repr`` gives
-    it. A remote's rule shows a refused URL as ``display.redact_remote_url`` gives it
+    redaction of its text finds. A refused key of any other entry, one that is not text, shows
+    as ``display.config_key_repr`` gives it, by the rule a key inside a value shows by. Any
+    other value shows as ``display.config_value_repr`` gives it. A remote's rule shows a refused
+    URL as ``display.redact_remote_url`` gives it
     (``remote.config.validate_remote_url``). Other URLs follow
     ``display.redact_url_credentials``'s policy. These apply to library callers too.
     """
@@ -363,12 +372,14 @@ def _format_config_validation_error(
                 continue
         refusals.append(_Refusal(location, detail["input"], _model_rule(detail)))
     clauses = list[str]()
-    for location, value, rule in refusals:
+    for location, value, rule, is_key in refusals:
         path = project_path if _holds_location(project_data, location) else global_path
         if location[:1] == ("remotes",):
             shown = _shown_remote(value)
         elif location == ("default_remote",):
             shown = display.remote_value_kind(value)
+        elif is_key:
+            shown = display.config_key_repr(value)
         else:
             shown = display.config_value_repr(value)
         clauses.append(

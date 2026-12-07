@@ -30,9 +30,10 @@ def _format_value(value: Any) -> str:
 
 
 def _plain_text(value: Any) -> str:
-    """A mapping, list or set as ``display.config_value_repr`` writes it (each key and set member
-    through the config key rule); any other value's ``str()``."""
-    if isinstance(value, (dict, list, collections.abc.Set)):
+    """A mapping, list, tuple (a ``!!pairs`` pair) or set as ``display.config_value_repr``
+    writes it (each key, set member and pair key through the config key rule); any other
+    value's ``str()``."""
+    if isinstance(value, (dict, list, tuple, collections.abc.Set)):
         return display.config_value_repr(cast("object", value))
     return str(value)
 

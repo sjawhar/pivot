@@ -1,10 +1,11 @@
 """Make values safe to show: hide URL credentials, escape control characters, write strict JSON.
 
 Every URL Pivot prints goes through ``redact_url_credentials``, and a remote URL it refuses
-through ``redact_remote_url``; each key of a key path read from a config file, each mapping key
-and set member inside a config value (``config_value_repr``), and a dotted key a person typed
-that Pivot refuses as unknown, goes through ``redact_config_key``, and a remote name in a key
-through ``redact_remote_name``; every value read from a file
+through ``redact_remote_url``; each key of a key path read from a config file, each mapping key,
+set member and pair key inside a config value (``config_value_repr``), a config key the config
+model refuses as a key (``config_key_repr``), and a dotted key a person typed that Pivot refuses
+as unknown, goes through ``redact_config_key``, and a remote name in a key through
+``redact_remote_name``; every value read from a file
 (``.pvt``, lock, config, remote listing) that text output prints goes through
 ``escape_control``, or ``escape_markup`` where Rich or Textual renders it; every log line and
 error message the CLI prints goes through ``safe_message``; every ``--json`` document, JSONL
@@ -85,33 +86,46 @@ def redact_config_key(key: str) -> str:
 
 
 def config_value_repr(value: object) -> str:
-    """A config value's ``repr()`` with each mapping key and set member, at any depth, through
-    ``redact_config_key``: a text key as the ``repr()`` of its shown text, a tagged key (a
-    ``TaggedScalar``) as its text first, any other key as its ``repr()`` through the rule. Every
-    other value inside shows as its ``repr()``.
+    """A config value's ``repr()`` with each mapping key, set member and pair key, at any depth,
+    as ``config_key_repr`` shows it. Every other value inside shows as its ``repr()``.
 
     A set shows as ``{<member>, …}`` in its own order (the file's), an empty set as ``set()``.
-    The text is written here, not taken from a mapping or set of changed keys, so two keys or
-    members that show one text both stay.
+    A pair of a ``!!pairs`` value, which ruamel reads as a (key, value) tuple, shows as
+    ``(<key>, <value>)``; any other tuple as its items, as a list's, inside ``(…)``. The text is
+    written here, not taken from a mapping or set of changed keys, so two keys or members that
+    show one text both stay.
     """
+    # Each `join` reads a list, not a generator: a generator's frame beside this function's would
+    # make two frames for each level of nesting, and lists that aliases nest 600 levels deep
+    # would pass Python's recursion limit.
     if isinstance(value, dict):
         mapping = cast("dict[object, object]", value)
         entries = ", ".join(
-            f"{_config_key_repr(key)}: {config_value_repr(item)}" for key, item in mapping.items()
+            [f"{config_key_repr(key)}: {config_value_repr(item)}" for key, item in mapping.items()]
         )
         return f"{{{entries}}}"
     if isinstance(value, list):
         items = cast("list[object]", value)
-        return f"[{', '.join(config_value_repr(item) for item in items)}]"
+        return f"[{', '.join([config_value_repr(item) for item in items])}]"
+    if isinstance(value, tuple):
+        members = cast("tuple[object, ...]", value)
+        if len(members) == 2:
+            key, item = members
+            return f"({config_key_repr(key)}, {config_value_repr(item)})"
+        shown = [config_value_repr(member) for member in members]
+        # A tuple of one item keeps the comma its `repr()` writes
+        return f"({shown[0]},)" if len(shown) == 1 else f"({', '.join(shown)})"
     if isinstance(value, collections.abc.Set):
         if not value:
             return "set()"
-        return f"{{{', '.join(_config_key_repr(member) for member in value)}}}"
+        return f"{{{', '.join([config_key_repr(member) for member in value])}}}"
     return repr(value)
 
 
-def _config_key_repr(key: object) -> str:
-    """A mapping key or set member as ``config_value_repr`` shows it."""
+def config_key_repr(key: object) -> str:
+    """A mapping key or set member as ``config_value_repr`` shows it, through
+    ``redact_config_key``: a text key as the ``repr()`` of its shown text, a tagged key (a
+    ``TaggedScalar``) as its text first, any other key as its ``repr()`` through the rule."""
     if isinstance(key, ruamel.yaml.comments.TaggedScalar):
         key = str(key)
     if isinstance(key, str):

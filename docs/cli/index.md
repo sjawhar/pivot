@@ -1116,17 +1116,20 @@ nothing else from it, such as `list` or `dag`, still runs. A config file YAML ca
 the same commands in one line, `Invalid YAML in <file>: ` and the parser's words; for a key that
 one mapping or set holds twice, the words are `duplicate key "<key>" at lines <a> and <b>`
 (`at line <a>` when both keys are on one line), the key shown by the key rule below (a remote
-name by the remote name rule) and no value; for a value or a key YAML cannot build, such as
-`!!int abc`, `!!timestamp` on text that is not a date, an ordered map (`!!omap`) that holds a key
-twice or a key that cannot be hashed, the words are `cannot build the value at line <n>`, the
-line where the value that failed starts (for a key that cannot be hashed, the mapping that holds
-it), with neither the value nor the reason. The name of an alias that names no anchor, in
+name by the remote name rule, also under a `remotes` the top level gets through a merge key `<<`
+or holds as an ordered map, `--- !!omap`) and no value; for a value or a key YAML cannot build,
+such as `!!int abc`, `!!timestamp` on text that is not a date, an ordered map (`!!omap`) that
+holds a key twice or a key that cannot be hashed, the words are
+`cannot build the value at line <n>`, the line where the value that failed starts (for a key that
+cannot be hashed, the mapping that holds it), with neither the value nor the reason. A file
+nested too deep to read, such as block mappings 400 levels deep, fails with the same words, `<n>`
+the line where the read stopped; 100 levels read. The name of an alias that names no anchor, in
 `found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
 `found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
-the key rule too, in double quotes when it holds a `'` (`"a'b"`). A config file in which a
-mapping or list holds itself through an alias, directly or through other mappings and lists
-(`&r` on the first line, then `core: *r` or `resources: *r`), fails the same commands in one
-line, `Invalid config in <file>: a mapping holds itself`, for a list too. A read meets every
+the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`). A config
+file in which a mapping or list holds itself through an alias, directly or through other mappings
+and lists (`&r` on the first line, then `core: *r` or `resources: *r`), fails the same commands
+in one line, `Invalid config in <file>: a mapping holds itself`, for a list too. A read meets every
 alias of a file before it builds a value, so this refusal comes before a key held twice or a
 value that cannot be built, wherever they stand, and before a syntax error after the alias. A
 value that the config model refuses
@@ -1199,7 +1202,8 @@ A config key that holds `://` shows its text up to its first `://`, then `***`, 
 the key `"s3://***"`. The rule applies to each key of a row, to each mapping key `--json` writes
 at any depth, to each mapping key and set member inside a value ordinary output shows (a row of
 `config list`, the value of `config get`, and the value a refusal of the merged configuration
-shows), to the dotted key of that refusal and the name in
+shows, which for a refused key that is not text, such as a tagged or complex resource name, is
+that key), to the dotted key of that refusal and the name in
 `resource '<name>' is declared more than once`, and to the key in the `Unknown config key` error
 of `config get`, `config set` and `config unset`: `config get 'foo.s3://u:SEC RET@b/x'` fails
 with `Unknown config key: 'foo.s3://***'`. A key without `://` shows as written. Rows sort by the
@@ -1211,7 +1215,9 @@ lists as `resources.b = {'s3://***': 'https://***@h/p'} (local)`. A YAML `!!set`
 `{<member>, …}`, its members in the file's order, each by the key rule, so members that show one
 text all stay: `foo: !!set {'s3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': null}` lists as
 `foo = {'s3://***', 's3://***'} (local)`, and an empty set as `foo = set() (local)`; `--json`
-writes that text.
+writes that text. A YAML `!!pairs` shows each pair as `(<key>, <value>)`, its key by the key rule:
+`foo: !!pairs [{'s3://u:SEC RET@b/x': 1}]` lists as `foo = ('s3://***', 1) (local)`, and
+`--json` writes that text for each pair.
 A key tagged `!!str` is read as its text wherever it stands: `!!str remotes` is the key
 `remotes`, and a mapping or set that holds both `a` and `!!str a` holds a key twice (above). A
 key under a tag YAML does not define, such as `!custom remotes`, is read two ways. The scoped

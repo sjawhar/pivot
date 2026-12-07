@@ -28,3 +28,6 @@ class CollectionNode(Node): ...
 
 class MappingNode(CollectionNode):
     value: list[tuple[Node, Node]]
+
+class SequenceNode(CollectionNode):
+    value: list[Node]
