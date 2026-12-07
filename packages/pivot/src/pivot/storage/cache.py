@@ -67,8 +67,9 @@ def restore_staging_path(path: pathlib.Path, token: str | None = None) -> pathli
 
 
 def is_restore_staging_name(name: str) -> bool:
-    """Whether ``name`` starts with Pivot's restore-staging prefix."""
-    return name.startswith(_RESTORE_TEMP_PREFIX)
+    """Whether ``name`` is a restore temporary's name: it starts with ``_RESTORE_TEMP_PREFIX``
+    and not with ``_RESTORE_LOCK_PREFIX``, the prefix of a restore lock's name."""
+    return name.startswith(_RESTORE_TEMP_PREFIX) and not name.startswith(_RESTORE_LOCK_PREFIX)
 
 
 def _get_lock_path_from_token(token: str, state_dir: pathlib.Path) -> pathlib.Path:
@@ -918,8 +919,6 @@ def _cleanup_stale_restore_temps(parent_dir: pathlib.Path) -> None:
         return
 
     for entry in os.scandir(parent_dir):
-        if entry.name.startswith(_RESTORE_LOCK_PREFIX):
-            continue
         if not is_restore_staging_name(entry.name):
             continue
         try:

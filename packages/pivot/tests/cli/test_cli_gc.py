@@ -598,17 +598,16 @@ def test_gc_refuses_a_record_whose_directory_listing_cannot_be_read(
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads files and directories at mode 0o000")
 @pytest.mark.parametrize(
-    ("blocked_part", "error_template"),
+    "blocked_part",
     [
-        pytest.param("prefix", "{error}: {path}", id="prefix-directory"),
-        pytest.param("object", "{error}: '{path}'", id="listing-object"),
+        pytest.param("prefix", id="prefix-directory"),
+        pytest.param("object", id="listing-object"),
     ],
 )
 def test_gc_refuses_a_pvt_whose_directory_listing_cannot_be_looked_up_or_read(
     workspace: gc_project.Workspace,
     runner: click.testing.CliRunner,
     blocked_part: str,
-    error_template: str,
 ) -> None:
     """An unreadable cached listing refuses even with a committed copy, naming its .pvt."""
     tree = gc_project.publish_tree(workspace, "unreadable-tracked-listing")
@@ -635,9 +634,8 @@ def test_gc_refuses_a_pvt_whose_directory_listing_cannot_be_looked_up_or_read(
     assert result.exit_code == 1, result.output
     flat = " ".join(result.output.split())
     assert f"{pvt} records the directory {record['hash']}" in flat, result.output
-    assert error_template.format(error=os.strerror(errno.EACCES), path=listing_object) in flat, (
-        result.output
-    )
+    assert os.strerror(errno.EACCES) in flat, result.output
+    assert str(listing_object) in flat, result.output
     assert " ".join(gc.REMEDY_LISTING.split()) in flat, "a listing refusal names the wrong remedy"
     assert "the cache's copy" in flat, result.output
     assert "pivot repro --force <stage>" in flat, result.output

@@ -575,15 +575,26 @@ def _helper_write_tree_output(root: pathlib.Path) -> pathlib.Path:
     return out
 
 
+@pytest.mark.parametrize(
+    "member_name",
+    [
+        pytest.param("value.txt", id="ordinary"),
+        pytest.param(".pivot_restore_lock_user", id="restore-lock-like"),
+    ],
+)
 def test_commit_reports_a_missing_member_of_a_directory_output(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    member_name: str,
 ) -> None:
     """A member removed before its copy into the cache fails the commit of its directory output,
     whose directory stays on disk: the commit reports the output missing, naming the member that
-    is gone, and writes no lock."""
+    is gone, and writes no lock. A user's member named like a restore lock is named the same
+    way, never taken for a staging file."""
     with isolated_pivot_dir(runner, tmp_path) as root:
         out = _helper_tree_output(root)
-        member = out / "value.txt"
+        member = (out / "value.txt").rename(out / member_name)
         removed = helpers.remove_before(monkeypatch, cache, "copy_to_cache", member)
 
         result = runner.invoke(cli.cli, ["commit", "demo/tree"])

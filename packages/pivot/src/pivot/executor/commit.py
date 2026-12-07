@@ -572,9 +572,9 @@ def _output_failure(
     A ``FileNotFoundError`` reports an output as missing if nothing stands at ``out_path`` or
     ``_missing_under`` identifies a missing path. The message names that path only when
     something stands at ``out_path`` and the path differs from ``out_path`` itself. A first
-    path with Pivot's restore-staging prefix is not named as a missing member: its gone
-    directory may be named instead. Other ``FileNotFoundError`` cases report the error and
-    its paths.
+    path whose name is a restore staging name (``cache.is_restore_staging_name``, which a
+    restore lock's name is not) is not named as a missing member: its gone directory may be
+    named instead. Other ``FileNotFoundError`` cases report the error and its paths.
     """
     if isinstance(exc, FileNotFoundError):
         missing = _missing_under(exc, out_path)
