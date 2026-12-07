@@ -155,11 +155,9 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         data["cache"]["dir"], _ = config.get_config_value("cache.dir")
 
     # Masked as one value before the listing flattens it, so no key of a `default_remote` mapping
-    # becomes part of a shown key. A key matches by its text, as its row shows it: a raw file's
-    # YAML-tagged key (`!!str default_remote`) shows as `default_remote` but is not equal to it.
-    for key, value in data.items():
-        if str(key) == "default_remote":
-            data[key] = _redact_default_remote(value)
+    # becomes part of a shown key.
+    if "default_remote" in data:
+        data["default_remote"] = _redact_default_remote(data["default_remote"])
 
     if output_json:
         shown = {

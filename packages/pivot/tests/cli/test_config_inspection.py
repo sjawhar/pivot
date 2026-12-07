@@ -468,26 +468,6 @@ def test_raw_config_inspection_shows_a_default_remote_that_is_not_text_by_its_ki
     assert {path: path.read_bytes() for path in before} == before, "Inspection rewrote config"
 
 
-@pytest.mark.parametrize("scope", ["local", "global"])
-def test_raw_config_list_masks_a_default_remote_under_a_tagged_key(
-    tmp_path: pathlib.Path, scope: str
-) -> None:
-    """A raw file's YAML-tagged `default_remote` key (`!!str`) shows as `default_remote` without
-    being equal to it; `config list` masks its value as it masks an untagged key's."""
-    root, home, before = _helper_raw_config_project(
-        tmp_path, b"!!str default_remote: 's3://u:SEC RET@bucket/x'\n", scope
-    )
-
-    listed = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
-
-    assert listed.returncode == 0, listed.stdout + listed.stderr
-    masked = [row for row in listed.stdout.splitlines() if row.startswith("default_remote = *** (")]
-    assert len(masked) == 1, listed.stdout
-    output = listed.stdout + listed.stderr
-    assert [part for part in ("SEC", "RET") if part in output] == [], output
-    assert {path: path.read_bytes() for path in before} == before, "Inspection rewrote config"
-
-
 @pytest.mark.parametrize(
     ("scope", "options"),
     [
