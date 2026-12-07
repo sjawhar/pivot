@@ -701,3 +701,111 @@ def test_deep_merge_merges_mappings_both_sides_chain_100_levels_deep_into_new_di
     assert merged is not base_level, "The last level is base's"
     assert merged is not override_level, "The last level is override's"
     assert merged == {"v": 1}, merged
+
+
+def test_deep_merge_without_a_source_lets_a_recursion_overflow_go_on() -> None:
+    """Mappings both sides hold at `target`, which aliases chain 1,000 levels deep, merged with
+    no file to name, pass Python's recursion limit as a `RecursionError`, which `deep_merge`
+    lets go on."""
+    chains = {prefix: config_file_cases.mappings_chained(prefix, 1000) for prefix in ("g", "l")}
+    base = config_files.parse_yaml(chains["g"], "base", as_dict=True)
+    override = config_files.parse_yaml(chains["l"], "override", as_dict=True)
+
+    with pytest.raises(RecursionError):
+        io.deep_merge(base, override)
+
+
+def test_deep_merge_merges_each_pair_of_mappings_once_into_one_new_dict() -> None:
+    """Both sides hold under `foo` mappings whose aliases double at each level
+    (`config_file_cases.mappings_doubled`), so one pair of mappings stands under `foo` and at
+    `x` and `y` of the next level's pair: `deep_merge` merges each pair once, into one new dict
+    that each place of the pair holds, neither side's, and neither input changes."""
+    raw_config = config_file_cases.mappings_doubled(3)
+    base = config_files.parse_yaml(raw_config, "base", as_dict=True)
+    override = config_files.parse_yaml(raw_config, "override", as_dict=True)
+    base_before = copy.deepcopy(base)
+    override_before = copy.deepcopy(override)
+
+    merged = io.deep_merge(base, override)["foo"]
+
+    assert base == base_before, "deep_merge changed base"
+    assert override == override_before, "deep_merge changed override"
+    for name in ("m0", "m1", "m2"):
+        assert merged[name] is not base["foo"][name], f"`{name}` is base's"
+        assert merged[name] is not override["foo"][name], f"`{name}` is override's"
+    assert merged["m0"] == {"v": 1}, merged["m0"]
+    for name, below in (("m1", "m0"), ("m2", "m1")):
+        assert merged[name]["x"] is merged[below], f"`{name}.x` merged `{below}` again"
+        assert merged[name]["y"] is merged[below], f"`{name}.y` merged `{below}` again"
+
+
+@pytest.mark.parametrize(
+    ("base_value", "override_value", "expected"),
+    [
+        pytest.param({}, {}, {}, id="both-empty"),
+        pytest.param({}, {"o": 2}, {"o": 2}, id="empty-base"),
+        pytest.param({"b": 1}, {}, {"b": 1}, id="empty-override"),
+        pytest.param(
+            {"v": 1, "b": 1}, {"v": 2, "o": 2}, {"v": 2, "b": 1, "o": 2}, id="both-nonempty"
+        ),
+    ],
+)
+def test_deep_merge_reuses_the_dict_it_merged_a_pair_into_an_empty_one_too(
+    base_value: dict[str, int], override_value: dict[str, int], expected: dict[str, int]
+) -> None:
+    """One pair of mappings both sides hold at `x` and at `y` is merged once, into one new dict
+    both keys hold, override's values winning, also when that dict is empty."""
+    base = {"x": base_value, "y": base_value}
+    override = {"x": override_value, "y": override_value}
+
+    result = io.deep_merge(base, override)
+
+    assert result == {"x": expected, "y": expected}, result
+    assert result["x"] is result["y"], "The pair was merged twice"
+    assert result["x"] is not base_value, "The merged dict is base's"
+    assert result["x"] is not override_value, "The merged dict is override's"
+
+
+def test_deep_merge_merges_each_distinct_pair_into_a_dict_of_its_own() -> None:
+    """Pairs of mappings both sides hold that differ in a side, in order, or in an object of
+    equal value are each merged into a new dict of their own, the pair's override winning, while
+    a pair given again reuses its dict: `a` then `b` twice, `a` then a mapping equal to `b`, `b`
+    then `a`, and `c` then `b`."""
+    a = {"v": 1, "a": 1}
+    b = {"v": 2, "b": 2}
+    b_equal = {"v": 2, "b": 2}
+    c = {"v": 3}
+    base = {"ab": a, "ab_again": a, "ab_equal": a, "ba": b, "cb": c}
+    override = {"ab": b, "ab_again": b, "ab_equal": b_equal, "ba": a, "cb": b}
+
+    result = io.deep_merge(base, override)
+
+    assert result == {
+        "ab": {"v": 2, "a": 1, "b": 2},
+        "ab_again": {"v": 2, "a": 1, "b": 2},
+        "ab_equal": {"v": 2, "a": 1, "b": 2},
+        "ba": {"v": 1, "b": 2, "a": 1},
+        "cb": {"v": 2, "b": 2},
+    }, result
+    assert result["ab_again"] is result["ab"], "The pair `a`, `b` was merged twice"
+    distinct = [result[key] for key in ("ab", "ab_equal", "ba", "cb")]
+    assert len({id(merged) for merged in distinct}) == len(distinct), "Two pairs share a dict"
+    inputs = (a, b, b_equal, c)
+    assert not any(merged is value for merged in distinct for value in inputs), "An input's dict"
+    assert inputs == ({"v": 1, "a": 1}, {"v": 2, "b": 2}, {"v": 2, "b": 2}, {"v": 3}), inputs
+
+
+def test_deep_merge_merges_a_pair_anew_in_each_call() -> None:
+    """A pair of mappings both sides hold, which one call of `deep_merge` merges once, is merged
+    anew by the next call with the same inputs: no call reuses a dict an earlier call made."""
+    a = {"v": 1}
+    b = {"v": 2}
+    base = {"x": a, "y": a}
+    override = {"x": b, "y": b}
+
+    first = io.deep_merge(base, override)
+    second = io.deep_merge(base, override)
+
+    assert second == first == {"x": {"v": 2}, "y": {"v": 2}}, second
+    assert second["x"] is second["y"], "The second call merged the pair twice"
+    assert second["x"] is not first["x"], "The second call reused the first call's dict"

@@ -216,26 +216,46 @@ def deep_merge(
 ) -> dict[str, Any]:
     """``base`` with ``override`` merged into it, as a new dict; neither changes. A mapping both
     hold is merged key by key, recursively, into a new dict; every other value of ``override``
-    replaces ``base``'s. Every value not merged (a list, a scalar, a mapping one side holds) is
-    shared as it is, not copied: nothing changes the merged config, which the model validates
-    into values of its own, and a copy of a value that aliases nest hundreds of levels deep
-    would pass Python's recursion limit. Mappings both hold that nest too deep to merge pass it
-    too: given ``source``, the config file ``override`` was read from, they are refused as
-    ``config_files.unbuildable_value_error`` at the line where ``override``'s top-level value
-    that holds them starts (``config_files.value_line``); with no file the error goes on."""
+    replaces ``base``'s. Each pair of mappings both hold, ``base``'s then ``override``'s, is
+    merged once per call, into one new dict that each place of the pair holds, so mappings whose
+    aliases double at each level cost one merge per pair, not one per path. Every value not
+    merged (a list, a scalar, a mapping one side holds) is shared as it is, not copied: nothing
+    changes the merged config, which the model validates into values of its own, and a copy of a
+    value that aliases nest hundreds of levels deep would pass Python's recursion limit. Mappings
+    both hold that nest too deep to merge pass it too: given ``source``, the config file
+    ``override`` was read from, they are refused as ``config_files.unbuildable_value_error`` at
+    the line where ``override``'s top-level value that holds them starts
+    (``config_files.value_line``); with no file the error goes on."""
+    return _merged(base, override, dict[tuple[int, int], dict[str, Any]](), source)
+
+
+def _merged(
+    base: dict[str, Any],
+    override: dict[str, Any],
+    merged: dict[tuple[int, int], dict[str, Any]],
+    source: pathlib.Path | None,
+) -> dict[str, Any]:
+    """``deep_merge(base, override, source=source)`` with ``merged``, the new dict of each pair
+    of mappings both hold that this merge has merged, keyed by the ids of the pair's mapping of
+    ``base``, then of ``override``. Each id stays unique while the merge runs, as both inputs
+    keep their mappings alive."""
     result = dict(base)
     for key, val in override.items():
         if key in result and isinstance(result[key], dict) and isinstance(val, dict):
+            nested_base = result[key]
             nested_override = cast("dict[str, Any]", val)
-            try:
-                result[key] = deep_merge(result[key], nested_override)
-            except RecursionError:
-                # Only the top-level call has the file, where the stack has unwound to word it
-                if source is None:
-                    raise
-                raise config_files.unbuildable_value_error(
-                    source, config_files.value_line(nested_override)
-                ) from None
+            pair = (id(nested_base), id(nested_override))
+            if pair not in merged:
+                try:
+                    merged[pair] = _merged(nested_base, nested_override, merged, None)
+                except RecursionError:
+                    # Only the top-level call has the file, where the stack has unwound to word it
+                    if source is None:
+                        raise
+                    raise config_files.unbuildable_value_error(
+                        source, config_files.value_line(nested_override)
+                    ) from None
+            result[key] = merged[pair]
         else:
             result[key] = val
     return result

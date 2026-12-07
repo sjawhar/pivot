@@ -231,6 +231,64 @@ def test_a_file_whose_aliases_double_at_each_level_reads_within_30_seconds(
     assert paths["local"].read_bytes() == raw_config, "The read rewrote config"
 
 
+# 40 mappings under `foo`, each holding the one before it twice through aliases: about 1.2 KB,
+# with 2^39 paths from the last to the first
+_MAPPINGS_DOUBLED_40_LEVELS = config_file_cases.mappings_doubled(40).encode()
+# The same, then the last of them, `m39`, as `cache.dir`, which the model refuses as not text
+_CACHE_DIR_MAPPINGS_DOUBLED_40_LEVELS = _MAPPINGS_DOUBLED_40_LEVELS + b"cache: {dir: *m39}\n"
+
+
+def test_status_merges_mappings_whose_aliases_double_in_both_files_within_30_seconds(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The project file and the global file each hold under `foo`, a key the model ignores, 40
+    mappings, each holding the one before it twice through aliases: the merge merges each pair
+    of mappings the two files hold once, not once per path through the aliases, so `pivot
+    status` succeeds within 30 seconds, exit 0 with nothing on stderr, and leaves both files as
+    they were."""
+    files = {"global": _MAPPINGS_DOUBLED_40_LEVELS, "local": _MAPPINGS_DOUBLED_40_LEVELS}
+    root, home, paths = helpers.git_project_with_config(tmp_path, files)
+
+    start = time.monotonic()
+    proc = helpers.run_pivot(root, home, "status", timeout=None)
+    took = time.monotonic() - start
+
+    assert (proc.returncode, proc.stderr) == (0, ""), (proc.returncode, proc.stderr[-300:])
+    assert took < 30, f"status took {took:.1f} s"
+    read_back = {scope: paths[scope].read_bytes() for scope in files}
+    assert read_back == files, "The read rewrote config"
+
+
+def test_status_refuses_a_mapping_whose_aliases_double_in_both_files_by_its_kind_in_30_seconds(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The project file and the global file each hold the 40 mappings of
+    `_MAPPINGS_DOUBLED_40_LEVELS` and the last of them as `cache.dir`, which the model refuses:
+    the merge merges each pair once, so the merged `cache.dir` holds one merged mapping more
+    than once, and `pivot status` refuses it by its kind alone, naming the project file, whose
+    value is the one in effect, within 30 seconds, exit 1, nothing on stdout, and leaves both
+    files as they were."""
+    files = {
+        "global": _CACHE_DIR_MAPPINGS_DOUBLED_40_LEVELS,
+        "local": _CACHE_DIR_MAPPINGS_DOUBLED_40_LEVELS,
+    }
+    root, home, paths = helpers.git_project_with_config(tmp_path, files)
+
+    start = time.monotonic()
+    proc = helpers.run_pivot(root, home, "status", timeout=None)
+    took = time.monotonic() - start
+
+    got = (proc.returncode, proc.stdout, proc.stderr)
+    refusal = (
+        f"Error: Invalid config cache.dir in {paths['local']}: a mapping; "
+        + "expected Input should be a valid string\n"
+    )
+    assert got == (1, "", refusal), got
+    assert took < 30, f"status took {took:.1f} s"
+    read_back = {scope: paths[scope].read_bytes() for scope in files}
+    assert read_back == files, "The read rewrote config"
+
+
 @pytest.mark.parametrize("scope", ["local", "global"])
 @pytest.mark.parametrize(
     ("command", "prefix"),

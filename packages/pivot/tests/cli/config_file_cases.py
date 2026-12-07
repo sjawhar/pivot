@@ -41,6 +41,16 @@ def mappings_chained(prefix: str, levels: int) -> str:
     )
 
 
+def mappings_doubled(levels: int) -> str:
+    """``levels`` mappings under `foo`, a key the model ignores: `m0` holds `v: 1`, and each
+    `m<n>` after it holds `m<n - 1>` by aliases at `x` and at `y`, so the file grows by one line
+    a level and `m<n>` holds 2^n paths to `m0`."""
+    return "foo:\n  m0: &m0 {v: 1}\n" + "".join(
+        f"  m{level}: &m{level} {{x: *m{level - 1}, y: *m{level - 1}}}\n"
+        for level in range(1, levels)
+    )
+
+
 TIMESTAMPS = b"remotes:\n  a: 2026-01-01T00:00:00Z\nfoo: 2026-01-01T00:00:00Z\n"
 URL_KEY_RESOURCES = b"resources:\n  'https://someuser@h': 1\n"
 URL_KEYS_AT_TOP_AND_IN_A_LIST = (
