@@ -99,7 +99,7 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Iterable
 
     from pytest_mock import MockerFixture
 
@@ -2232,6 +2232,83 @@ def _helper_through_defaults_whose_readers_raise(step: Callable[..., object]) ->
     return types.FunctionType(_module_level_function.__code__, globals(), "run", defaults)
 
 
+def _helper_tuple_whose_readers_raise[T](items: Iterable[T]) -> tuple[T, ...]:
+    """A ``tuple`` subclass holding ``items`` whose iteration and ``len`` raise
+    (``_helper_fail_to_read``)."""
+    readers: dict[str, object] = dict.fromkeys(("__iter__", "__len__"), _helper_fail_to_read)
+    return type("Holder", (tuple,), readers)(items)
+
+
+def _helper_through_closure_whose_readers_raise(step: Callable[..., object]) -> object:
+    """A function of this test module whose closure, which a stage gives
+    ``types.FunctionType`` as it builds a function, is a ``_helper_tuple_whose_readers_raise``
+    that holds the cell of ``step``."""
+
+    def run() -> object:
+        return step()
+
+    cells = run.__closure__
+    assert cells is not None
+    closure = _helper_tuple_whose_readers_raise(cells)
+    return types.FunctionType(run.__code__, globals(), "run", None, closure)
+
+
+def _helper_through_bases_whose_readers_raise(step: Callable[..., object]) -> object:
+    """A class sent by value whose ``__bases__``, which a stage gives ``type`` as it builds a
+    class, is a ``_helper_tuple_whose_readers_raise`` that holds a class whose attribute is
+    ``step``."""
+    base = type("Base", (), {"step": step})
+    return type("Holder", _helper_tuple_whose_readers_raise((base,)), {})
+
+
+def _helper_through_a_class_whose_metaclass_reads_of_its_dict_and_bases_raise(
+    step: Callable[..., object],
+) -> object:
+    """A class sent by value, whose base has the attribute ``step``, of a metaclass whose
+    ``__getattribute__`` raises (``_helper_fail_to_load``) for ``__dict__`` and ``__bases__``, the
+    names ``vars(cls)`` and ``cls.__bases__`` read, and reads every other name as ``type`` does."""
+
+    def read(cls: type, name: str) -> object:
+        if name in {"__dict__", "__bases__"}:
+            _helper_fail_to_load(cls)
+        return type.__getattribute__(cls, name)
+
+    metaclass = type("Meta", (type,), {"__getattribute__": read})
+    return metaclass("Holder", (type("Base", (), {"step": step}),), {})
+
+
+def _helper_through_an_instance_whose_metaclass_hash_raises(step: Callable[..., object]) -> object:
+    """An instance that holds ``step`` in its ``__dict__``, of a class sent by value whose
+    metaclass's ``__hash__`` and ``__eq__`` raise (``_helper_fail_to_read``), as a set or a
+    dictionary that holds the class calls them."""
+    hooks: dict[str, object] = dict.fromkeys(("__hash__", "__eq__"), _helper_fail_to_read)
+    holder = type("Meta", (type,), hooks)("Holder", (), {})()
+    vars(holder)["step"] = step
+    return holder
+
+
+def _helper_through_globals_whose_name_is_a_str_whose_readers_raise(
+    step: Callable[..., object],
+) -> object:
+    """A function built at run time, as a stage can build one, over globals that hold ``step``
+    and whose ``__name__``, of a module no process holds, is a ``str`` subclass whose
+    ``__hash__`` and ``__eq__`` raise (``_helper_fail_to_read``), as ``sys.modules.get`` calls
+    them."""
+    hooks: dict[str, object] = dict.fromkeys(("__hash__", "__eq__"), _helper_fail_to_read)
+    name = type("Name", (str,), hooks)("wp_built_at_run_time")
+    return types.FunctionType(_module_level_function.__code__, {"__name__": name, "step": step})
+
+
+def _helper_through_a_class_whose_module_is_a_str_whose_ne_raises(
+    step: Callable[..., object],
+) -> object:
+    """A class sent by value whose attribute is ``step`` and whose ``__module__``, of a module no
+    process holds, is a ``str`` subclass whose ``__ne__`` raises (``_helper_fail_to_read``), as
+    ``!=`` calls it."""
+    module = type("Module", (str,), {"__ne__": _helper_fail_to_read})("wp_absent_module")
+    return type("Holder", (), {"__module__": module, "step": step})
+
+
 @final
 class _StaticmethodWhoseAttributeReadsRaise(staticmethod):  # pyright: ignore[reportMissingTypeArgument] - not subscriptable at run time
     """A ``staticmethod`` whose every attribute read raises (``_helper_fail_to_load``)."""
@@ -2478,6 +2555,53 @@ def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_an
     attributes or globals a stage set to a ``tuple`` or ``dict`` subclass whose own readers raise:
     the search avoids those reads by using object types, C descriptors and built-in operations, or
     leaving an object's state unread."""
+    reached = _helper_job_function(monkeypatch, "get_value")
+    stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
+    stage["held"] = hold(reached)
+    sent = _helper_held_copies(monkeypatch, _JOB_GLOBALS, "wp_job")
+
+    with executor_core._job_scope({"func": stage["run"]}):
+        loaded = _helper_send(monkeypatch, sent["get_both"], {"wp_job": "v1"}, in_worker=True)
+
+    assert loaded.__globals__ is reached.__globals__, "it should load into the job's own globals"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+@pytest.mark.parametrize(
+    "hold",
+    [
+        pytest.param(_helper_through_closure_whose_readers_raise, id="closure-whose-readers-raise"),
+        pytest.param(_helper_through_bases_whose_readers_raise, id="bases-whose-readers-raise"),
+        pytest.param(
+            _helper_through_a_class_whose_metaclass_reads_of_its_dict_and_bases_raise,
+            id="class-whose-metaclass-reads-of-its-dict-and-bases-raise",
+        ),
+        pytest.param(
+            _helper_through_an_instance_whose_metaclass_hash_raises,
+            id="class-whose-metaclass-hash-raises",
+        ),
+        pytest.param(
+            _helper_through_globals_whose_name_is_a_str_whose_readers_raise,
+            id="globals-whose-name-is-a-str-whose-readers-raise",
+        ),
+        pytest.param(
+            _helper_through_a_class_whose_module_is_a_str_whose_ne_raises,
+            id="class-whose-module-is-a-str-whose-ne-raises",
+        ),
+    ],
+)
+def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_whose_reads_would_run_code(
+    monkeypatch: pytest.MonkeyPatch, hold: Callable[[Callable[..., object]], object]
+) -> None:
+    """During a job whose stage function reaches a copy of a function of a module version only
+    through state whose own reads would run code of a stage's (a closure or a class's bases that
+    is a ``tuple`` subclass whose iteration and ``len`` raise, a class whose metaclass's
+    ``__getattribute__`` raises for ``__dict__`` and ``__bases__``, an instance of a class whose
+    metaclass's ``__hash__`` raises, globals whose ``__name__`` is a ``str`` subclass whose
+    ``__hash__`` raises, or a class whose ``__module__`` is a ``str`` subclass whose ``__ne__``
+    raises), a function of that version that a pool's child sends back loads into that copy's
+    globals: the search reads that state through the base type's own descriptors and methods,
+    compares names as exact strings and records each class by its id."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(reached)
