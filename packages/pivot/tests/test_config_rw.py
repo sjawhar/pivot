@@ -1,3 +1,4 @@
+import copy
 import os
 import pathlib
 import stat
@@ -11,6 +12,7 @@ import ruamel.yaml.error
 from pivot import config_files, exceptions, project
 from pivot.config import io, models
 from tests import helpers
+from tests.cli import config_file_cases
 
 # --- parse_dotted_key tests ---
 
@@ -38,24 +40,34 @@ def test_parse_dotted_key_remotes() -> None:
     ("raw_config", "words"),
     [
         pytest.param(
-            b"foo:\n  b: 2\n  a: 1\n  a: 3\n",
+            config_file_cases.KEY_TWICE_IN_A_NESTED_MAPPING,
             'duplicate key "a" at lines 3 and 4',
             id="duplicate-key",
         ),
         pytest.param(
-            b"foo: !!int 's3://u:SEC RET@b/x'\n",
+            config_file_cases.INT_TAGGED_TEXT_HOLDING_A_PASSWORD,
             "cannot build the value at line 1",
             id="value-that-cannot-be-built",
         ),
         pytest.param(
-            b"<<: {remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}\n",
+            config_file_cases.REMOTE_NAME_TWICE_THROUGH_A_MERGE,
             'duplicate key "***" at line 1',
             id="remote-name-twice-under-remotes-a-merge-key-gives-the-top-level",
         ),
         pytest.param(
-            b"--- !!omap\n- remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}\n",
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP,
             'duplicate key "***" at line 2',
             id="remote-name-twice-under-remotes-of-an-ordered-map",
+        ),
+        pytest.param(
+            config_file_cases.REMOTE_NAME_TWICE_MERGED_INTO_REMOTES,
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-in-a-mapping-a-merge-key-inside-remotes-gives-it",
+        ),
+        pytest.param(
+            config_file_cases.REMOTE_NAME_TWICE_MERGED_INTO_REMOTES_BY_AN_ALIAS,
+            'duplicate key "***" at line 1',
+            id="remote-name-twice-in-a-mapping-a-merge-key-inside-remotes-names-by-an-alias",
         ),
     ],
 )
@@ -64,18 +76,17 @@ def test_parse_yaml_refuses_bytes_in_words_whose_error_chain_shows_no_value(
 ) -> None:
     """Bytes, as `parse_config_yaml` passes them for `pivot import`, holding a key twice (a
     remote name of the top level's `remotes` masked, also where a merge key or an ordered map
-    gives it) or a value YAML cannot build: the error gives the words alone, and its cause is an
-    error holding those words, so the chain a traceback prints shows no value, and no text of
-    the failure that showed it."""
+    gives it, and in a mapping a merge key inside it gives it) or a value YAML cannot build: the
+    error gives the words alone, and its cause is an error holding those words, so the chain a
+    traceback prints shows no value, and no text of the failure that showed it."""
     with pytest.raises(exceptions.ConfigError) as exc_info:
         config_files.parse_yaml(raw_config, "remote config", as_dict=False)
 
     assert str(exc_info.value) == f"Invalid YAML in remote config: {words}"
     assert str(exc_info.value.__cause__) == words, exc_info.value.__cause__
     printed = "".join(traceback.format_exception(exc_info.value))
-    assert [part for part in ("SEC RET", "original value", "int()") if part in printed] == [], (
-        printed
-    )
+    hidden = ("SEC RET", "pw@h", "original value", "int()")
+    assert [part for part in hidden if part in printed] == [], printed
 
 
 # An alias that names no anchor, by a name holding a password
@@ -592,7 +603,7 @@ def test_deep_merge_combines_dicts() -> None:
     base = {"a": 1, "b": {"c": 2}}
     override = {"b": {"d": 3}, "e": 4}
 
-    result = io.deep_merge(base, override, source=pathlib.Path("config.yaml"))
+    result = io.deep_merge(base, override)
 
     assert result == {"a": 1, "b": {"c": 2, "d": 3}, "e": 4}
 
@@ -601,54 +612,47 @@ def test_deep_merge_override_wins() -> None:
     base = {"a": 1}
     override = {"a": 2}
 
-    result = io.deep_merge(base, override, source=pathlib.Path("config.yaml"))
+    result = io.deep_merge(base, override)
 
     assert result == {"a": 2}
 
 
-def test_deep_merge_does_not_modify_base() -> None:
-    base = {"a": {"b": 1}}
-    override = {"a": {"c": 2}}
+def test_deep_merge_changes_neither_input_and_shares_every_value_it_does_not_merge() -> None:
+    """`deep_merge` changes neither input: it builds a new dict for each mapping both sides
+    hold, at every level, and shares every other value as it is, not a copy: a list (one side
+    or both), a scalar, and a mapping only one side holds."""
+    base: dict[str, Any] = {
+        "a": {"b": {"c": 1, "l": [1, [2]]}, "only_base": {"k": 1}},
+        "l": [3],
+        "s": "x",
+    }
+    override: dict[str, Any] = {
+        "a": {"b": {"d": 2, "l": [4]}, "only_override": {"k": 2}},
+        "l": [5, {"m": 6}],
+        "t": "y",
+    }
+    base_before = copy.deepcopy(base)
+    override_before = copy.deepcopy(override)
 
-    io.deep_merge(base, override, source=pathlib.Path("config.yaml"))
+    result = io.deep_merge(base, override)
 
-    assert base == {"a": {"b": 1}}
-
-
-# 600 lists chained by aliases under `x`, each holding the one before it; the last, `a599`,
-# starts on line 601
-_LISTS_CHAINED_600_LEVELS_DEEP = "x:\n  a0: &a0 [1]\n" + "".join(
-    f"  a{level}: &a{level} [*a{level - 1}]\n" for level in range(1, 600)
-)
-
-
-@pytest.mark.parametrize(
-    ("base", "tail", "line"),
-    [
-        pytest.param({}, "foo: *a599\n", 601, id="list-at-its-anchor"),
-        pytest.param({}, "foo:\n  bar: *a599\n", 603, id="mapping-copied-whole"),
-        pytest.param({"foo": {}}, "foo:\n  bar: *a599\n", 601, id="list-in-a-merged-mapping"),
-        pytest.param(
-            {"foo": {}}, "foo:\n  bar: !!pairs [{k: *a599}]\n", 603, id="pairs-in-a-mapping"
-        ),
-        pytest.param({}, "foo: !!pairs [{k: *a599}]\n", 1, id="pairs-at-the-top-level"),
-    ],
-)
-def test_deep_merge_refuses_a_value_too_deep_to_copy_at_the_line_where_it_starts(
-    base: dict[str, Any], tail: str, line: int
-) -> None:
-    """A value of the file that Python's stack cannot copy is refused in the build error's words,
-    at the line where the value starts, ruamel's record of it: a list's, its anchor's for an
-    alias; a mapping's, copied whole when the base holds none at its key. A `!!pairs` value,
-    which ruamel builds as a plain list with no line, takes the line of the mapping that holds
-    it, and line 1 at the top level, which `load_config_file` gives as a plain dict."""
-    data = config_files.parse_yaml(
-        _LISTS_CHAINED_600_LEVELS_DEEP + tail, "config.yaml", as_dict=True
-    )
-
-    with pytest.raises(exceptions.ConfigError) as raised:
-        io.deep_merge(base, data, source=pathlib.Path("config.yaml"))
-
-    assert (
-        str(raised.value) == f"Invalid YAML in config.yaml: cannot build the value at line {line}"
-    )
+    assert base == base_before, base
+    assert override == override_before, override
+    assert result == {
+        "a": {
+            "b": {"c": 1, "l": [4], "d": 2},
+            "only_base": {"k": 1},
+            "only_override": {"k": 2},
+        },
+        "l": [5, {"m": 6}],
+        "s": "x",
+        "t": "y",
+    }, result
+    assert result is not base and result is not override, result
+    assert result["a"] is not base["a"] and result["a"] is not override["a"], result
+    assert result["a"]["b"] is not base["a"]["b"], result
+    assert result["a"]["b"] is not override["a"]["b"], result
+    assert result["l"] is override["l"], result
+    assert result["a"]["b"]["l"] is override["a"]["b"]["l"], result
+    assert result["a"]["only_base"] is base["a"]["only_base"], result
+    assert result["a"]["only_override"] is override["a"]["only_override"], result

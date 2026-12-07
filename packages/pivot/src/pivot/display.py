@@ -133,6 +133,35 @@ def config_key_repr(key: object) -> str:
     return redact_config_key(repr(key))
 
 
+def holds_a_container_twice(value: object) -> bool:
+    """Whether ``value`` holds one list or mapping more than once, ``value`` itself included, as
+    aliases of a config file share one: through every list, tuple (a ``!!pairs`` pair), set,
+    and mapping's keys and values. Repeating a tuple, set or scalar alone does not count.
+
+    One walk with a stack of its own reads each list, mapping and set once, stopping at the
+    first repeated list or mapping. A value whose text would write one list 2^40 times answers
+    at once, and a value nested deeper than Python's stack cannot overflow the walk.
+    """
+    seen = set[int]()
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (collections.abc.Mapping, list, collections.abc.Set)):
+            identity = id(cast("object", item))
+            if identity in seen:
+                if isinstance(item, (collections.abc.Mapping, list)):
+                    return True
+                continue
+            seen.add(identity)
+        if isinstance(item, collections.abc.Mapping):
+            mapping = cast("collections.abc.Mapping[object, object]", item)
+            pending += mapping.keys()
+            pending += mapping.values()
+        elif isinstance(item, (list, tuple, collections.abc.Set)):
+            pending += cast("collections.abc.Iterable[object]", item)
+    return False
+
+
 def remote_name_placeholder(position: int | None) -> str:
     """The text a hidden remote name shows: ``***``, or ``***:<n>`` with its file position."""
     return "***" if position is None else f"***:{position}"

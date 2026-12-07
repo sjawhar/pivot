@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import platform
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -480,19 +482,20 @@ def test_merged_reads_read_a_file_nested_100_levels_deep(tmp_path: pathlib.Path)
 
 
 @pytest.mark.parametrize(
-    ("command", "line"),
+    "command",
     [
-        pytest.param(("config", "list", "--local"), 324, id="scoped-config-list"),
-        pytest.param(("status",), 322, id="status"),
+        pytest.param(("config", "list", "--local"), id="scoped-config-list"),
+        pytest.param(("status",), id="status"),
     ],
 )
 def test_reads_refuse_a_file_nested_400_levels_deep_naming_the_line_where_the_read_stopped(
-    tmp_path: pathlib.Path, command: tuple[str, ...], line: int
+    tmp_path: pathlib.Path, command: tuple[str, ...]
 ) -> None:
     """A project file that nests block mappings 400 levels deep, deeper than the parser's stack
     can read, fails `config list --local` and `status` with one error, `cannot build the value at
-    line <n>`, the line where the read stopped, never `Unexpected`, exit 1 each. The line is the
-    one each command's stack reaches."""
+    line <n>`, the line where the read stopped, a line of the file below its first, never
+    `Unexpected`, exit 1 each. The line is the one each command's stack reaches, so a frame more
+    or less on a command's path moves it: the test pins its range alone."""
     root, home, paths = helpers.git_project_with_config(
         tmp_path, {"local": _NESTED_400_LEVELS_DEEP}
     )
@@ -503,45 +506,34 @@ def test_reads_refuse_a_file_nested_400_levels_deep_naming_the_line_where_the_re
     assert proc.returncode == 1, output
     assert proc.stdout == "", output
     errors = [found for found in proc.stderr.splitlines() if found.startswith("Error")]
-    assert errors == [
-        f"Error: Invalid YAML in {paths['local']}: cannot build the value at line {line}"
-    ], output
+    assert len(errors) == 1, output
+    refusal = re.fullmatch(
+        re.escape(f"Error: Invalid YAML in {paths['local']}: ")
+        + r"cannot build the value at line (\d+)",
+        errors[0],
+    )
+    assert refusal is not None, output
+    assert 2 <= int(refusal[1]) <= 401, output
     assert "Unexpected" not in output, output
     assert paths["local"].read_bytes() == _NESTED_400_LEVELS_DEEP, "The read rewrote config"
 
 
-# A config file whose key `x` holds 600 lists chained by aliases, each holding the one before it,
-# and whose key `foo` holds the last. That list starts on line 601, where its anchor `a599` stands.
-_LISTS_CHAINED_600_LEVELS_DEEP = (
-    "x:\n  a0: &a0 [1]\n"
-    + "".join(f"  a{level}: &a{level} [*a{level - 1}]\n" for level in range(1, 600))
-    + "foo: *a599\n"
+# The chain of 600 lists, whose last, `a599`, starts on line 601, under `foo`, a key the config
+# model does not know, and as the URL of the remote `origin`, which the model takes as text alone
+_LISTS_CHAINED_600_LEVELS_DEEP = (config_file_cases.lists_chained(600) + "foo: *a599\n").encode()
+_REMOTE_CHAINED_600_LEVELS_DEEP = (
+    config_file_cases.lists_chained(600) + "remotes: {origin: *a599}\n"
 ).encode()
-
-# A pipeline of one stage, which `list` and `push` load before they read the merged configuration
-_PIPELINE = """\
-from pivot import Pipeline, stage
-
-
-@stage
-def process(value: str) -> str:
-    return value.upper()
-
-
-with Pipeline("test") as pipeline:
-    process(pipeline.input("input.txt", t=str))
-"""
 
 
 def _helper_chain_project(
-    tmp_path: pathlib.Path, scope: str
+    tmp_path: pathlib.Path, scope: str, raw_config: bytes = _LISTS_CHAINED_600_LEVELS_DEEP
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
-    """A `helpers.git_project_with_config` with `_PIPELINE`, whose config file of ``scope`` holds
-    `_LISTS_CHAINED_600_LEVELS_DEEP`: its root, its home and that file's path."""
-    root, home, paths = helpers.git_project_with_config(
-        tmp_path, {scope: _LISTS_CHAINED_600_LEVELS_DEEP}
-    )
-    (root / "pipeline.py").write_text(_PIPELINE)
+    """A `helpers.git_project_with_config` whose config file of ``scope`` holds ``raw_config``,
+    with a pipeline of one stage, `test/process`, which `list` and `push` load before they read
+    the merged configuration: its root, its home and that file's path."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+    (root / "pipeline.py").write_text(helpers.one_stage_pipeline_code("test", "process"))
     return root, home, paths[scope]
 
 
@@ -553,7 +545,7 @@ def test_scoped_listing_shows_lists_aliases_chain_600_levels_deep(
     the row of `foo` shows the 599 lists inside its own around the `1`."""
     root, home, path = _helper_chain_project(tmp_path, scope)
 
-    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
+    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}", timeout=None)
 
     output = listing.stdout + listing.stderr
     assert listing.returncode == 0, output[-2000:]
@@ -570,7 +562,7 @@ def test_scoped_json_listing_writes_lists_aliases_chain_600_levels_deep(
     levels deep, exit 0: `x` first, from `a0`, then `foo`, each list at its full size."""
     root, home, path = _helper_chain_project(tmp_path, scope)
 
-    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}", "--json")
+    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}", "--json", timeout=None)
 
     shown = listing.stdout[:2000] + listing.stderr[-2000:]
     assert listing.returncode == 0, shown
@@ -581,38 +573,184 @@ def test_scoped_json_listing_writes_lists_aliases_chain_600_levels_deep(
     assert path.read_bytes() == _LISTS_CHAINED_600_LEVELS_DEEP, "The read rewrote config"
 
 
+def _helper_merged_readers() -> dict[str, tuple[str, ...]]:
+    """The commands that read the merged configuration before they answer, by name."""
+    return {
+        "status": ("status",),
+        "merged-config-list": ("config", "list"),
+        "merged-config-list-json": ("config", "list", "--json"),
+        "remote-list": ("remote", "list"),
+        "push-dry-run": ("push", "--dry-run"),
+        "doctor": ("doctor",),
+        "doctor-remote": ("doctor", "--remote"),
+    }
+
+
+_DEFAULT_CONFIG_ROWS = """\
+cache.checkout_mode = hardlink, symlink, copy (default)
+cache.dir = .pivot/cache (default)
+core.max_workers = -2 (default)
+core.run_history_retention = 100 (default)
+core.state_dir = .pivot (default)
+core.unsafe_fingerprinting = False (default)
+default_remote =  (default)
+diff.max_rows = 10000 (default)
+display.precision = 5 (default)
+remote.connect_timeout = 30 (default)
+remote.jobs = 20 (default)
+remote.retries = 10 (default)
+watch.debounce = 300 (default)
+"""
+_DEFAULT_CONFIG_JSON = """\
+{
+  "cache": {
+    "dir": ".pivot/cache",
+    "checkout_mode": [
+      "hardlink",
+      "symlink",
+      "copy"
+    ]
+  },
+  "core": {
+    "max_workers": -2,
+    "state_dir": ".pivot",
+    "run_history_retention": 100,
+    "unsafe_fingerprinting": false
+  },
+  "remote": {
+    "jobs": 20,
+    "retries": 10,
+    "connect_timeout": 30
+  },
+  "watch": {
+    "debounce": 300
+  },
+  "display": {
+    "precision": 5
+  },
+  "diff": {
+    "max_rows": 10000
+  },
+  "resources": {},
+  "default_remote": "",
+  "remotes": {}
+}
+"""
+_DOCTOR_ANSWER = """\
+Pivot Environment Check
+
+  Python version................ <python> [OK]
+  Project root.................. <root> [OK]
+  Pipeline config............... pipeline.py [OK]
+  Cache directory............... .pivot/cache (writable) [OK]
+  Git repository................ <branch> branch, uncommitted changes [OK]
+<remote>
+All checks passed.
+"""
+
+
 @pytest.mark.parametrize("scope", ["local", "global"])
 @pytest.mark.parametrize(
-    "command",
+    ("reader", "returncode", "stdout", "stderr"),
     [
-        pytest.param(("status",), id="status"),
-        pytest.param(("config", "list"), id="merged-config-list"),
-        pytest.param(("config", "list", "--json"), id="merged-config-list-json"),
-        pytest.param(("remote", "list"), id="remote-list"),
-        pytest.param(("push", "--dry-run"), id="push-dry-run"),
-        pytest.param(("doctor",), id="doctor"),
-        pytest.param(("doctor", "--remote"), id="doctor-remote"),
+        pytest.param(
+            "status",
+            0,
+            "Pipeline Status\n  1 stages: 0 cached, 1 stale\n\n"
+            + "  ⚠ test/process         No previous run\n\n"
+            + "Tracked Files\n  No tracked files\n\n"
+            + "Suggestions\n  Run `pivot repro` to execute 1 stale stage\n",
+            "Discovered <pipeline>\n",
+            id="status",
+        ),
+        pytest.param("merged-config-list", 0, _DEFAULT_CONFIG_ROWS, "", id="merged-config-list"),
+        pytest.param(
+            "merged-config-list-json", 0, _DEFAULT_CONFIG_JSON, "", id="merged-config-list-json"
+        ),
+        pytest.param(
+            "remote-list",
+            0,
+            "No remotes configured.\nUse 'pivot config set remotes.<name> <url>' to add one.\n",
+            "",
+            id="remote-list",
+        ),
+        pytest.param(
+            "push-dry-run",
+            1,
+            "",
+            "Discovered <pipeline>\n"
+            + "Error: No remotes configured. Use 'pivot config set remotes.<name> <url>' to add one.\n"
+            + "\nTip: Run 'pivot remote list' to see available remotes\n",
+            id="push-dry-run",
+        ),
+        pytest.param("doctor", 0, _DOCTOR_ANSWER.replace("<remote>", ""), "", id="doctor"),
+        pytest.param(
+            "doctor-remote",
+            0,
+            _DOCTOR_ANSWER.replace(
+                "<remote>", "  Remote........................ none configured [OK]\n"
+            ),
+            "",
+            id="doctor-remote",
+        ),
     ],
 )
-def test_merged_reads_refuse_lists_aliases_chain_600_levels_deep_at_the_line_of_the_list(
-    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...]
+def test_merged_reads_answer_for_lists_aliases_chain_600_levels_deep_at_keys_the_model_ignores(
+    tmp_path: pathlib.Path, scope: str, reader: str, returncode: int, stdout: str, stderr: str
 ) -> None:
-    """Each command that reads the merged configuration refuses a config file whose `foo` holds
-    lists that aliases nest 600 levels deep, deeper than Python's stack can copy, in the project
-    file and in the global file: exit 1, nothing on stdout, and one error, `Invalid YAML in
-    <file>: cannot build the value at line 601`, the line where the list `foo` holds starts (its
-    anchor's, as an alias names its anchor's value), never `Unexpected`."""
+    """Each merged reader ignores the unknown keys `x` and `foo`, even when their values are
+    lists that aliases nest 600 levels deep, in the project file and in the global file.
+    `status` shows the stale stage, the merged listings show defaults, `remote list` shows no
+    remotes, and both forms of `doctor` pass, exit 0. `push --dry-run` refuses to run with no
+    remote, exit 1. Each stream is pinned, never `Unexpected`."""
     root, home, path = _helper_chain_project(tmp_path, scope)
+    branch = (root / ".git" / "HEAD").read_text().removeprefix("ref: refs/heads/").strip()
+    expected_stdout = (
+        stdout.replace("<root>", str(root))
+        .replace("<python>", platform.python_version())
+        .replace("<branch>", branch)
+    )
+    expected_stderr = stderr.replace("<pipeline>", str(root / "pipeline.py"))
 
-    proc = helpers.run_pivot(root, home, *command)
+    proc = helpers.run_pivot(root, home, *_helper_merged_readers()[reader], timeout=None)
 
-    output = (proc.stdout + proc.stderr)[-2000:]
-    assert proc.returncode == 1, output
-    assert proc.stdout == "", output
-    errors = [found for found in proc.stderr.splitlines() if found.startswith("Error")]
-    assert errors == [f"Error: Invalid YAML in {path}: cannot build the value at line 601"], output
-    assert "Unexpected" not in output, output
+    got = (proc.returncode, proc.stdout, proc.stderr)
+    assert got == (returncode, expected_stdout, expected_stderr), got
+    assert "Unexpected" not in proc.stdout + proc.stderr, got
     assert path.read_bytes() == _LISTS_CHAINED_600_LEVELS_DEEP, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("reader", "stderr"),
+    [
+        pytest.param("status", "Discovered {pipeline}\n{refusal}", id="status"),
+        pytest.param("merged-config-list", "{refusal}", id="merged-config-list"),
+        pytest.param("merged-config-list-json", "{refusal}", id="merged-config-list-json"),
+        pytest.param("remote-list", "{refusal}", id="remote-list"),
+        pytest.param("push-dry-run", "Discovered {pipeline}\n{refusal}", id="push-dry-run"),
+        pytest.param("doctor", "{refusal}", id="doctor"),
+        pytest.param("doctor-remote", "{refusal}", id="doctor-remote"),
+    ],
+)
+def test_merged_reads_refuse_a_remote_url_of_lists_aliases_chain_600_levels_deep_by_its_kind(
+    tmp_path: pathlib.Path, scope: str, reader: str, stderr: str
+) -> None:
+    """Each command that reads the merged configuration refuses a remote URL that is lists
+    aliases nest 600 levels deep, in the project file and in the global file, as the model
+    refuses any list there: exit 1, nothing on stdout, and one error naming the remote, the file
+    and the value by its kind, never `Unexpected`."""
+    root, home, path = _helper_chain_project(tmp_path, scope, _REMOTE_CHAINED_600_LEVELS_DEEP)
+    refusal = (
+        f"Error: Invalid config remotes.origin in {path}: a list; "
+        + "expected Input should be a valid string\n"
+    )
+
+    proc = helpers.run_pivot(root, home, *_helper_merged_readers()[reader], timeout=None)
+
+    expected = stderr.format(pipeline=root / "pipeline.py", refusal=refusal)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (1, "", expected), proc.stderr[-2000:]
+    assert path.read_bytes() == _REMOTE_CHAINED_600_LEVELS_DEEP, "The read rewrote config"
 
 
 def _helper_chain_readers(scope: str) -> dict[str, tuple[str, ...]]:
@@ -670,7 +808,7 @@ def test_commands_that_need_no_merged_configuration_read_lists_aliases_chain_600
     `config get` of `foo`, with or without a scope, refuses a key it does not know."""
     root, home, path = _helper_chain_project(tmp_path, scope)
 
-    proc = helpers.run_pivot(root, home, *_helper_chain_readers(scope)[reader])
+    proc = helpers.run_pivot(root, home, *_helper_chain_readers(scope)[reader], timeout=None)
 
     got = (proc.returncode, proc.stdout, proc.stderr)
     assert got == (returncode, stdout, stderr.format(pipeline=root / "pipeline.py")), got

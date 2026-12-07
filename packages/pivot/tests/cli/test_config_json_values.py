@@ -357,6 +357,14 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
+            b"foo:\n  ? [a, b, c]\n  : 1\n  ? [d]\n  : 2\n",
+            "foo.('a', 'b', 'c') = 1 (local)\nfoo.('d',) = 2 (local)\n",
+            [("foo", [("('a', 'b', 'c')", 1), ("('d',)", 2)])],
+            (),
+            id="list-keys-of-three-items-and-of-one",
+        ),
+        pytest.param(
+            "local",
             b"foo: !!pairs [{'s3://u:SEC RET@b/x': 1}, {a: {'s3://u:sec ret@b/y': 2}}]\n",
             "foo = ('s3://***', 1), ('a', {'s3://***': 2}) (local)\n",
             [("foo", ["('s3://***', 1)", "('a', {'s3://***': 2})"])],
@@ -673,7 +681,8 @@ def test_scoped_config_list_shows_each_key_by_the_key_rule_in_both_forms(
     so rows that show one text keep their file order. A `--json` key the rule changes, or a
     tagged key whose text its mapping already holds, gets `:<n>` when a key written as it is or
     a key already written holds its text. A value keeps its own mask and a remote name its
-    `***:<n>` form. A mapping that two keys share by an alias lists under each of them."""
+    `***:<n>` form. A mapping that two keys share by an alias lists under each of them. A key
+    written as a list shows as its items inside `(…)`, one item with a comma after it."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
     text = helpers.run_pivot(root, home, "config", "list", f"--{scope}")

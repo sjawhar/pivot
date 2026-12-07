@@ -366,6 +366,17 @@ def test_a_refused_key_whose_value_is_a_mapping_is_named_in_its_file(
             + "resource 'GPU' is declared more than once",
             id="validator-rule-over-several-entries",
         ),
+        pytest.param(
+            b"cache: {dir: !!pairs [{a: &x [1]}, {b: *x}]}\n",
+            "Invalid config cache.dir in {file}: a list; expected Input should be a valid string",
+            id="value-holding-one-list-twice-by-its-kind",
+        ),
+        pytest.param(
+            b"cache: {dir: [&x sharedscalarname, *x]}\n",
+            "Invalid config cache.dir in {file}: ['sharedscalarname', 'sharedscalarname']; "
+            + "expected Input should be a valid string",
+            id="value-holding-one-text-twice-as-written",
+        ),
     ],
 )
 def test_a_refused_value_is_named_by_its_key_value_and_rule(
@@ -374,7 +385,9 @@ def test_a_refused_value_is_named_by_its_key_value_and_rule(
     """The key is the value's path up to its first list index (a list item is named by its
     list's key), the value is the one refused, and the rule is pydantic's message after
     `expected`, or a message one of Pivot's own validators raises alone, without pydantic's
-    `Value error, `."""
+    `Value error, `. A value that holds one list or mapping more than once, through aliases, at
+    any depth (in a `!!pairs` pair too), shows by its kind alone; one that holds one text twice
+    shows whole."""
     root, home = _helper_project(tmp_path, project_config)
 
     proc = helpers.run_pivot(root, home, "status")

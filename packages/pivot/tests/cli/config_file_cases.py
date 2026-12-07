@@ -1,4 +1,13 @@
-"""Config file bytes that more than one test module of the config commands reads."""
+"""Shared config fixtures and related variants used by config command tests."""
+
+
+def lists_chained(levels: int) -> str:
+    """``levels`` lists under `x`, each holding the one before it by an alias: `a0` holds `1` on
+    line 2, and `a<n>` starts on line `n + 2`, so the last list nests ``levels`` deep."""
+    return "x:\n  a0: &a0 [1]\n" + "".join(
+        f"  a{level}: &a{level} [*a{level - 1}]\n" for level in range(1, levels)
+    )
+
 
 TIMESTAMPS = b"remotes:\n  a: 2026-01-01T00:00:00Z\nfoo: 2026-01-01T00:00:00Z\n"
 URL_KEY_RESOURCES = b"resources:\n  'https://someuser@h': 1\n"
@@ -18,6 +27,26 @@ STR_TAGGED_KEYS_INSIDE_A_VALUE = (
 TAGGED_DEFAULT_REMOTE_KEY = b"!custom default_remote: origin\n"
 # One mapping that two keys hold by an alias: shared, it holds no key that leads back to it
 SHARED_MAPPING = b"d: &d {a: 1}\nx: *d\ny: *d\n"
+# A key held twice by a mapping below the top level, at lines 3 and 4
+KEY_TWICE_IN_A_NESTED_MAPPING = b"foo:\n  b: 2\n  a: 1\n  a: 3\n"
+# A text holding a password under the tag `!!int`, which YAML cannot build as a number
+INT_TAGGED_TEXT_HOLDING_A_PASSWORD = b"foo: !!int 's3://u:SEC RET@b/x'\n"
+# A remote name that holds a password, twice under the `remotes` the top level gets through a
+# merge key, under the `remotes` of a top level that is an ordered map, in a mapping a merge key
+# inside `remotes` gives it, and in that mapping under a key of its own that the merge key names
+# by an alias
+REMOTE_NAME_TWICE_THROUGH_A_MERGE = (
+    b"<<: {remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}\n"
+)
+REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP = (
+    b"--- !!omap\n- remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}\n"
+)
+REMOTE_NAME_TWICE_MERGED_INTO_REMOTES = (
+    b"remotes: {<<: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}\n"
+)
+REMOTE_NAME_TWICE_MERGED_INTO_REMOTES_BY_AN_ALIAS = (
+    b"m: &m {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}\nremotes: {<<: *m}\n"
+)
 # A text of 10,000 characters under the anchor `s`, then under `foo` a key that is a list of 50
 # aliases of that text, at line 3 and again at line 5: built whole, the key holds 500,000
 # characters, so a message that writes it is 50 times the file's size

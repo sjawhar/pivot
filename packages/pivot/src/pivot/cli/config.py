@@ -1,4 +1,5 @@
 import collections.abc
+import contextlib
 import pathlib
 from typing import Any, cast
 
@@ -92,30 +93,38 @@ def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
     return entries
 
 
-def _scoped_config(path: pathlib.Path) -> dict[str, Any]:
+def _scoped_config(path: pathlib.Path) -> tuple[dict[str, Any], dict[int, int]]:
     """The config file at ``path`` as ``--local`` and ``--global`` read it: every key under a tag
     (a ``TaggedScalar``) of every mapping reached through mappings and lists, as its text,
     unhidden (a key is hidden where it is shown). A tagged key whose text its mapping already
     holds keeps its object, so no entry is lost; it shows as that text, and
-    ``config_files.key_text`` matches it by it."""
-    return cast("dict[str, Any]", _keys_as_text(config.load_config_file(path), {}))
+    ``config_files.key_text`` matches it by it. Also the line from 1 where each mapping and list
+    of it starts in the file, by the ``id`` of the read one (``_keys_as_text``)."""
+    lines = dict[int, int]()
+    data = _keys_as_text(config.load_config_file(path), {}, lines, file=path)
+    return cast("dict[str, Any]", data), lines
 
 
-def _keys_as_text(value: Any, copies: dict[int, Any]) -> Any:
+def _keys_as_text(
+    value: Any, copies: dict[int, Any], lines: dict[int, int], *, file: pathlib.Path | None = None
+) -> Any:
     """``value`` with the keys of each mapping reached through mappings and lists as
     ``_scoped_config`` reads them. ``copies`` holds the copy of each mapping and list already
     read, by the ``id`` of the original: one that several keys share through aliases is read
     once and its copy shared as the original is, so the read stays linear in the file's size
     however many aliases name one node. The walk ends, as ``config_files.parse_yaml`` refuses a
-    mapping or list that holds itself."""
+    mapping or list that holds itself. ``lines`` gets the line where each original starts
+    (``config_files.value_line``), by the ``id`` of its copy. At the top level alone, ``file`` is
+    supplied so each entry's walk can refuse a value too deep, naming that value's line."""
     if not isinstance(value, (dict, list)):
         return value
     original = cast("dict[object, Any] | list[Any]", value)
     if id(original) in copies:
         return copies[id(original)]
     if isinstance(original, list):
-        read_items = [_keys_as_text(item, copies) for item in original]
+        read_items = [_keys_as_text(item, copies, lines) for item in original]
         copies[id(original)] = read_items
+        lines[id(read_items)] = config_files.value_line(original)
         return read_items
     held = {key for key in original if isinstance(key, str)}
     read = dict[object, Any]()
@@ -123,9 +132,43 @@ def _keys_as_text(value: Any, copies: dict[int, Any]) -> Any:
         as_text = isinstance(key, ruamel.yaml.comments.TaggedScalar) and str(key) not in held
         if as_text:
             held.add(str(key))
-        read[str(key) if as_text else key] = _keys_as_text(item, copies)
+        if file is None:
+            item = _keys_as_text(item, copies, lines)
+        else:
+            with _refusing_too_deep(file, config_files.value_line(item)):
+                item = _keys_as_text(item, copies, lines)
+        read[str(key) if as_text else key] = item
     copies[id(original)] = read
+    lines[id(read)] = config_files.value_line(original)
     return read
+
+
+@contextlib.contextmanager
+def _refusing_too_deep(file: pathlib.Path | None, line: int) -> collections.abc.Generator[None]:
+    """Refuse a walk in the block that passes Python's recursion limit, of a value of the config
+    file ``file`` that starts at ``line``, in the words ``config_files.parse_yaml`` refuses a
+    value it cannot build with (``config_files.unbuildable_value_error``): each walk that shows
+    or writes a value takes a frame for each level, and lists that aliases nest about 1,000
+    levels deep pass the limit. With no file (a value of the validated model, which holds none
+    that deep) the error goes on."""
+    try:
+        yield
+    except RecursionError:
+        if file is None:
+            raise
+        raise config_files.unbuildable_value_error(file, line) from None
+
+
+def _merged_value_file(source: config.ConfigSource) -> pathlib.Path | None:
+    """The config file a value ``config.get_config_value`` gives with ``source`` comes from;
+    None for a default, which no file holds."""
+    match source:
+        case config.ConfigSource.LOCAL:
+            return config.get_local_config_path()
+        case config.ConfigSource.GLOBAL | config.ConfigSource.GLOBAL_IGNORED:
+            return config_files.get_global_config_path()
+        case _:
+            return None
 
 
 def _starts_at_state_dir(path: tuple[Any, ...]) -> bool:
@@ -254,10 +297,16 @@ def config_cmd() -> None:
 def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     """Display all configuration values."""
     data: dict[str, Any]
+    # The file a scoped listing reads, and the line where each of its mappings and lists starts;
+    # the merged listing reads the validated model
+    file: pathlib.Path | None = None
+    lines = dict[int, int]()
     if use_global:
-        data = _scoped_config(config_files.get_global_config_path())
+        file = config_files.get_global_config_path()
+        data, lines = _scoped_config(file)
     elif use_local:
-        data = _scoped_config(config.get_local_config_path())
+        file = config.get_local_config_path()
+        data, lines = _scoped_config(file)
     else:
         merged = config.get_merged_config()
         data = merged.model_dump()
@@ -272,20 +321,27 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             data[name] = _redact_default_remote(data[name])
 
     if output_json:
-        # The top-level keys are whatever YAML read, as the keys of every nested mapping are.
-        entries = _json_entries(cast("dict[object, Any]", data))
-        shown = {
-            written: (
-                _redact_remotes(value, raw_listing=use_global or use_local)
-                if config_files.key_text(key) == "remotes"
-                else _json_value(value)
-            )
-            for written, key, value in entries
-        }
-        click.echo(display.to_json(shown, indent=2))
+        # Encode each top-level entry alone: both the value conversion and the JSON encoder walk
+        # it, and either can pass Python's recursion limit. Keep the line of that entry's value
+        # for either failure, then join the entries without walking them again.
+        shown = list[str]()
+        for written, key, value in _json_entries(cast("dict[object, Any]", data)):
+            with _refusing_too_deep(file, lines.get(id(value), 1)):
+                converted = (
+                    _redact_remotes(value, raw_listing=use_global or use_local)
+                    if config_files.key_text(key) == "remotes"
+                    else _json_value(value)
+                )
+                entry = display.to_json({written: converted}, indent=2)
+            # The single-entry document's outer "{\n" and "\n}" belong to the full document.
+            shown.append(entry[2:-2])
+        click.echo("{\n" + ",\n".join(shown) + "\n}" if shown else "{}")
         return
 
-    flat = _flatten_config(data)
+    flat = dict[tuple[Any, ...], Any]()
+    for key, value in data.items():
+        with _refusing_too_deep(file, lines.get(id(value), 1)):
+            flat.update(_flatten_config({key: value}))
 
     if not flat:
         click.echo("No configuration set")
@@ -305,7 +361,9 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         and state_dir_mod.report_ignored_global_state_dir()
     )
     # Rows sort by the key text they show, so their order tells nothing of a hidden part, and
-    # rows that show one text keep their file order (the sort is stable)
+    # rows that show one text keep their file order (the sort is stable). Each is written before
+    # any is printed, so a value too deep to show leaves no row printed.
+    rows = list[str]()
     for path in sorted(flat, key=_render_key):
         key = _render_key(path)
         value = flat[path]
@@ -324,28 +382,36 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                     str(remote_name), position=None if merged_listing else position
                 )
                 shown_value = _format_value(_redact_remote_value(remote_url))
-                click.echo(f"remotes.{name} = {shown_value} ({source})")
+                rows.append(f"remotes.{name} = {shown_value} ({source})")
         else:
+            value_file = file
             if merged_listing:
                 # The source lookup reads the key path unhidden; the merged listing's path holds
                 # the model's resource names
                 configured_value, source = config.get_path_value(path)
                 if source == config.ConfigSource.GLOBAL_IGNORED:
                     value = configured_value
+                    value_file = config_files.get_global_config_path()
             else:
                 source = scope_source
                 if global_state_dir_ignored and _starts_at_state_dir(path):
                     source = config.ConfigSource.GLOBAL_IGNORED
             if key == "remotes":
                 value = _redact_remote_value(value)
-            row = f"{display.escape_control(key)} = {_format_value(value)} ({source})"
+            with _refusing_too_deep(
+                value_file, lines.get(id(value), config_files.value_line(value))
+            ):
+                shown_value = _format_value(value)
+            row = f"{display.escape_control(key)} = {shown_value} ({source})"
             if (
                 merged_listing
                 and key == "core.state_dir"
                 and not state_dir_mod.is_valid_state_dir_value(value)
             ):
                 row += " invalid: core.state_dir must be a path"
-            click.echo(row)
+            rows.append(row)
+    for row in rows:
+        click.echo(row)
 
 
 def _get_nested_value(data: dict[str, Any], key: str) -> Any:
@@ -396,9 +462,12 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
     if not config.is_valid_key(key):
         raise click.ClickException(f"Unknown config key: '{_redact_key(key)}'")
 
+    file: pathlib.Path | None
     if use_global:
-        data = _scoped_config(config_files.get_global_config_path())
+        file = config_files.get_global_config_path()
+        data, lines = _scoped_config(file)
         value = _get_nested_value(data, key)
+        line = lines.get(id(value), 1)
         source = config.ConfigScope.GLOBAL
         # Outside a project nothing ignores the value. An unreadable local config only drops
         # the warning: labeling a global value never needs the local file.
@@ -406,24 +475,27 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
         if global_state_dir and state_dir_mod.report_ignored_global_state_dir():
             source = config.ConfigSource.GLOBAL_IGNORED
     elif use_local:
-        data = _scoped_config(config.get_local_config_path())
+        file = config.get_local_config_path()
+        data, lines = _scoped_config(file)
         value = _get_nested_value(data, key)
+        line = lines.get(id(value), 1)
         source = config.ConfigScope.LOCAL
     else:
         value, source = config.get_config_value(key)
+        file = _merged_value_file(source)
+        line = config_files.value_line(value)
 
     if key.startswith("remotes."):
         value = _redact_remote_value(value)
     elif key == "default_remote":
         value = _redact_default_remote(value)
 
-    if output_json:
-        click.echo(
-            display.to_json({"key": key, "value": _json_value(value), "source": str(source)})
-        )
-        return
-
-    click.echo(f"{key} = {_format_value(value)} ({source})")
+    with _refusing_too_deep(file, line):
+        if output_json:
+            text = display.to_json({"key": key, "value": _json_value(value), "source": str(source)})
+        else:
+            text = f"{key} = {_format_value(value)} ({source})"
+    click.echo(text)
 
 
 @config_cmd.command("set")

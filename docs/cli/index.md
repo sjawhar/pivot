@@ -1117,18 +1117,21 @@ the same commands in one line, `Invalid YAML in <file>: ` and the parser's words
 one mapping or set holds twice, the words are `duplicate key "<key>" at lines <a> and <b>`
 (`at line <a>` when both keys are on one line), the key shown by the key rule below (a remote
 name by the remote name rule, also under a `remotes` the top level gets through a merge key `<<`
-or holds as an ordered map, `--- !!omap`) and no value; a key written as a list or a mapping
+or holds as an ordered map, `--- !!omap`, and in a mapping a merge key inside `remotes` gives
+it) and no value; a key written as a list or a mapping
 shows by its kind alone, unquoted: `duplicate key (a list) at lines <a> and <b>`, or
 `(a mapping)`. For a value or a key YAML cannot build, such as `!!int abc`, `!!timestamp` on
 text that is not a date, an ordered map (`!!omap`) that holds a key twice or a key that cannot be
 hashed, the words are `cannot build the value at line <n>`, the line where the value that failed
 starts (for a key that cannot be hashed, the mapping that holds it), with neither the value nor
 the reason. A file nested too deep to read, such as block mappings 400 levels deep, fails with
-the same words, `<n>` the line where the read stopped; 100 levels read. A value that aliases nest
-deeper than the merged configuration can copy, such as lists 600 levels deep, fails each command
-that reads the merged configuration with the same words, `<n>` the line where that value starts
-(an alias's value starts at its anchor); `config list --local` and `--global` show it. The name
-of an alias that names no anchor, in
+the same words, `<n>` the line where the read stopped; 100 levels read. A command that cannot walk
+a value to show or write it also fails with these words. Lists that aliases nest 1,000 levels
+deep can cause this failure; 800 levels read. Here, `<n>` is the line where the value whose walk
+failed starts (an alias's value starts at its anchor). `config get` walks the requested value.
+A scoped `config list` walks each row's value, or with `--json` each top-level entry. A merged
+read also refuses a value too deep to show in the config model's refusal message.
+The name of an alias that names no anchor, in
 `found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
 `found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
 the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`). A config
@@ -1141,6 +1144,8 @@ value that the config model refuses
 makes each command that reads the merged configuration exit 1, in one line with one clause for each
 refused value, including each refused remote: the clause names the dotted key, the file that sets
 it (the project file when it holds the key, else the global file), the value, and the rule. A
+refused value that holds one list or mapping more than once through aliases shows by its kind
+alone, `a list` or `a mapping`, since its text can be many times the file's size. A
 refused remote shows its URL as `<scheme>://***`, with no bucket, prefix or user-info, whatever
 the reason: user-info, an empty bucket part, a scheme other than `s3` or `gs`, a bucket name
 Cloud Storage does not allow, or the remote's name. This also applies to YAML `!!binary` URLs,

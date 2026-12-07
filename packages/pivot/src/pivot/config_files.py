@@ -129,8 +129,8 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
     Its words name the line of the key's first entry and of the duplicate, and show a key
     written as a list or a mapping by its kind alone, ``(a list)`` or ``(a mapping)``, and any
     other key as a ``config list`` row shows it: directly under a top-level key that is
-    ``remotes`` (``_top_level_remotes``), by ``display.redact_remote_name``; anywhere else, by
-    ``_shown_key``.
+    ``remotes``, or in a mapping a merge key inside it gives (``_top_level_remotes``), by
+    ``display.redact_remote_name``; anywhere else, by ``_shown_key``.
 
     Every node is built inside ``construct_object``, so any other failure of a node's build, a
     ``ConstructorError`` included, is a ``_BuildError`` at that node's line, unless a refusal
@@ -250,39 +250,30 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         return f"duplicate key {shown} at {where}"
 
     def _top_level_remotes(self, root: ruamel.yaml.nodes.Node) -> set[ruamel.yaml.nodes.Node]:
-        """The value node of each top-level key of the document ``root`` that is ``remotes``
-        (``_names_remotes``), read from the nodes before any is built, as a key can fail to
-        build and ruamel deletes a merge key's entry from its mapping before it builds the
-        merge. The top-level keys are those of a mapping ``root`` and of each mapping it merges
-        (``<<``, a merge list included), at any depth, each such mapping read once however many
-        merge keys name it; or those of each one-entry mapping of a sequence ``root``, as an
-        ordered map (``!!omap``) is written."""
+        """The nodes whose keys are remote names: the value node of each top-level key of the
+        document ``root`` that is ``remotes`` (``_names_remotes``), and each mapping such a value
+        merges (``_merged_mappings``), which ruamel builds as a mapping of its own; read from the
+        nodes before any is built, as a key can fail to build and ruamel deletes a merge key's
+        entry from its mapping before it builds the merge. The top-level keys are those of a
+        mapping ``root`` and of each mapping it merges; or those of each one-entry mapping of a
+        sequence ``root``, as an ordered map (``!!omap``) is written."""
         entries = list[tuple[ruamel.yaml.nodes.Node, ruamel.yaml.nodes.Node]]()
-        pending = list[ruamel.yaml.nodes.MappingNode]()
         if isinstance(root, ruamel.yaml.nodes.SequenceNode):
             for item in root.value:
                 if isinstance(item, ruamel.yaml.nodes.MappingNode) and len(item.value) == 1:
                     entries += item.value
         elif isinstance(root, ruamel.yaml.nodes.MappingNode):
-            pending.append(root)
-        read = set[ruamel.yaml.nodes.MappingNode]()
-        while pending:
-            mapping = pending.pop()
-            if mapping in read:
+            for mapping in _merged_mappings(root):
+                entries += [(key, value) for key, value in mapping.value if key.tag != _MERGE_TAG]
+        remotes = set[ruamel.yaml.nodes.Node]()
+        for key, value in entries:
+            if not self._names_remotes(key):
                 continue
-            read.add(mapping)
-            for key, value in mapping.value:
-                if key.tag != _MERGE_TAG:
-                    entries.append((key, value))
-                elif isinstance(value, ruamel.yaml.nodes.MappingNode):
-                    pending.append(value)
-                elif isinstance(value, ruamel.yaml.nodes.SequenceNode):
-                    pending += [
-                        item
-                        for item in value.value
-                        if isinstance(item, ruamel.yaml.nodes.MappingNode)
-                    ]
-        return {value for key, value in entries if self._names_remotes(key)}
+            if isinstance(value, ruamel.yaml.nodes.MappingNode):
+                remotes |= _merged_mappings(value)
+            else:
+                remotes.add(value)
+        return remotes
 
     def _names_remotes(self, node: ruamel.yaml.nodes.Node) -> bool:
         """Whether the key node ``node`` is ``remotes`` as ``key_text`` matches a built key: the
@@ -305,6 +296,28 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         if self._refusal is None:
             self._refusal = error
         return self._refusal
+
+
+def _merged_mappings(node: ruamel.yaml.nodes.MappingNode) -> set[ruamel.yaml.nodes.MappingNode]:
+    """``node`` and each mapping it merges (``<<``, each mapping of a merge list included), at any
+    depth, each read once however many merge keys name it."""
+    read = set[ruamel.yaml.nodes.MappingNode]()
+    pending = [node]
+    while pending:
+        mapping = pending.pop()
+        if mapping in read:
+            continue
+        read.add(mapping)
+        for key, value in mapping.value:
+            if key.tag != _MERGE_TAG:
+                continue
+            if isinstance(value, ruamel.yaml.nodes.MappingNode):
+                pending.append(value)
+            elif isinstance(value, ruamel.yaml.nodes.SequenceNode):
+                pending += [
+                    item for item in value.value if isinstance(item, ruamel.yaml.nodes.MappingNode)
+                ]
+    return read
 
 
 def _is_tagged_text(node: ruamel.yaml.nodes.Node) -> TypeIs[ruamel.yaml.nodes.ScalarNode]:
@@ -443,10 +456,21 @@ def not_utf8_error(path: pathlib.Path) -> exceptions.ConfigError:
 
 
 def unbuildable_value_error(source: object, line: int) -> exceptions.ConfigError:
-    """The refusal of a value of the config file ``source`` that a reader cannot build, at
-    ``line`` from 1, in the words ``parse_yaml`` refuses a node YAML cannot build with:
-    ``Invalid YAML in <source>: cannot build the value at line <line>``."""
+    """The refusal of a value of the config file ``source`` that a reader cannot walk to its end
+    on Python's stack, at ``line`` from 1 (``value_line``), in the words ``parse_yaml`` refuses a
+    node YAML cannot build with: ``Invalid YAML in <source>: cannot build the value at line
+    <line>``."""
     return exceptions.ConfigError(f"Invalid YAML in {source}: {_BuildError(line)}")
+
+
+def value_line(value: object) -> int:
+    """The line from 1 where ``value``, read from a config file, starts: ruamel records it, from 0
+    (``.lc.line``), on each list, mapping, set and ordered map it builds, an alias's value at its
+    anchor. Any other value, a ``!!pairs`` value (a plain list) included, records none and takes
+    line 1."""
+    if isinstance(value, ruamel.yaml.comments.CommentedBase) and value.lc.line is not None:
+        return value.lc.line + 1
+    return 1
 
 
 def comment_lines(path: pathlib.Path) -> str:

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -11,14 +12,13 @@ from tests.cli import config_file_cases
 if TYPE_CHECKING:
     import pathlib
 
-# A remote name that holds a password, twice under the `remotes` the top level gets through a
-# merge key, and under the `remotes` of a top level that is an ordered map
-_REMOTE_NAME_TWICE_THROUGH_A_MERGE = (
-    b"<<: {remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}\n"
-)
-_REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP = (
-    b"--- !!omap\n- remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}\n"
-)
+# Files of a key held twice that the table of the scoped reads and the test of every reader share:
+# a remote name that holds a password, a second merge key, two keys on one line, and a key that
+# is an alias of a key of its mapping, shown at the line of its anchor
+_MASKED_REMOTE_NAME_TWICE = b"remotes:\n  'u:pw@h': s3://good/x\n  'u:pw@h': s3://good/y\n"
+_MERGE_KEY_TWICE = b"defaults: &d {a: 1}\nfoo:\n  b: 0\n  <<: *d\n  <<: *d\n"
+_KEY_TWICE_ON_ONE_LINE = b"resources: {x: 1, x: 2}\n"
+_ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
 
 
 def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str, tuple[str, ...]]:
@@ -45,7 +45,7 @@ def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str,
     [
         pytest.param(
             "local",
-            b"foo:\n  b: 2\n  a: 1\n  a: 3\n",
+            config_file_cases.KEY_TWICE_IN_A_NESTED_MAPPING,
             'duplicate key "a" at lines 3 and 4',
             (),
             id="nested-key",
@@ -59,7 +59,7 @@ def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str,
         ),
         pytest.param(
             "local",
-            b"remotes:\n  'u:pw@h': s3://good/x\n  'u:pw@h': s3://good/y\n",
+            _MASKED_REMOTE_NAME_TWICE,
             'duplicate key "***" at lines 2 and 3',
             ("pw",),
             id="masked-remote-name",
@@ -87,14 +87,14 @@ def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str,
         ),
         pytest.param(
             "local",
-            _REMOTE_NAME_TWICE_THROUGH_A_MERGE,
+            config_file_cases.REMOTE_NAME_TWICE_THROUGH_A_MERGE,
             'duplicate key "***" at line 1',
             ("pw",),
             id="masked-remote-name-under-remotes-a-merge-key-gives-the-top-level",
         ),
         pytest.param(
             "global",
-            _REMOTE_NAME_TWICE_THROUGH_A_MERGE,
+            config_file_cases.REMOTE_NAME_TWICE_THROUGH_A_MERGE,
             'duplicate key "***" at line 1',
             ("pw",),
             id="masked-remote-name-under-remotes-a-merge-key-gives-the-top-level-in-the-global-file",
@@ -108,17 +108,45 @@ def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str,
         ),
         pytest.param(
             "local",
-            _REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP,
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP,
             'duplicate key "***" at line 2',
             ("pw",),
             id="masked-remote-name-under-remotes-of-an-ordered-map",
         ),
         pytest.param(
             "global",
-            _REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP,
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP,
             'duplicate key "***" at line 2',
             ("pw",),
             id="masked-remote-name-under-remotes-of-an-ordered-map-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.REMOTE_NAME_TWICE_MERGED_INTO_REMOTES,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-a-mapping-a-merge-key-inside-remotes-gives-it",
+        ),
+        pytest.param(
+            "global",
+            config_file_cases.REMOTE_NAME_TWICE_MERGED_INTO_REMOTES,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-a-mapping-a-merge-key-inside-remotes-gives-it-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.REMOTE_NAME_TWICE_MERGED_INTO_REMOTES_BY_AN_ALIAS,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-a-mapping-a-merge-key-inside-remotes-names-by-an-alias",
+        ),
+        pytest.param(
+            "global",
+            config_file_cases.REMOTE_NAME_TWICE_MERGED_INTO_REMOTES_BY_AN_ALIAS,
+            'duplicate key "***" at line 1',
+            ("pw",),
+            id="masked-remote-name-in-a-mapping-a-merge-key-inside-remotes-names-by-an-alias-in-the-global-file",
         ),
         pytest.param(
             "local",
@@ -175,7 +203,7 @@ def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str,
         ),
         pytest.param(
             "local",
-            b"defaults: &d {a: 1}\nfoo:\n  b: 0\n  <<: *d\n  <<: *d\n",
+            _MERGE_KEY_TWICE,
             'duplicate key "<<" at lines 4 and 5',
             (),
             id="merge-key",
@@ -189,14 +217,14 @@ def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str,
         ),
         pytest.param(
             "local",
-            b"resources: {x: 1, x: 2}\n",
+            _KEY_TWICE_ON_ONE_LINE,
             'duplicate key "x" at line 1',
             (),
             id="both-keys-on-one-line",
         ),
         pytest.param(
             "local",
-            b"foo:\n  &key a: 1\n  ? *key\n  : 2\n",
+            _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING,
             'duplicate key "a" at line 2',
             (),
             id="alias-key-at-the-line-of-its-anchor",
@@ -318,14 +346,14 @@ def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str,
         ),
         pytest.param(
             "local",
-            b"foo: !!int 's3://u:SEC RET@b/x'\n",
+            config_file_cases.INT_TAGGED_TEXT_HOLDING_A_PASSWORD,
             "cannot build the value at line 1",
             ("SEC", "RET", "b/x", "int()"),
             id="int-tagged-text-holding-a-password",
         ),
         pytest.param(
             "global",
-            b"foo: !!int 's3://u:SEC RET@b/x'\n",
+            config_file_cases.INT_TAGGED_TEXT_HOLDING_A_PASSWORD,
             "cannot build the value at line 1",
             ("SEC", "RET", "b/x", "int()"),
             id="int-tagged-text-holding-a-password-in-the-global-file",
@@ -511,6 +539,102 @@ def test_a_duplicate_key_or_a_value_that_cannot_be_built_fails_each_read_naming_
     assert proc.stdout == "", proc.stdout
     expected = f"Error: Invalid YAML in {path}: {words.replace('<file>', str(path))}\n"
     assert proc.stderr == expected, proc.stderr
+    assert [part for part in hidden if part in output] == [], output
+    assert path.read_bytes() == raw_config, "The read rewrote config"
+
+
+@pytest.mark.parametrize(
+    ("scope", "raw_config", "words", "hidden"),
+    [
+        pytest.param(
+            "local",
+            b"resources:\n  's3://u:SEC RET@b/x': 1\n  's3://u:SEC RET@b/x': 2\n",
+            'duplicate key "s3://***" at lines 2 and 3',
+            ("SEC", "RET", "b/x"),
+            id="resource-name-holding-a-password",
+        ),
+        pytest.param(
+            "local",
+            b"remotes:\n  origin: 's3://u:SEC RET@b/x'\n  origin: s3://good/y\n",
+            'duplicate key "origin" at lines 2 and 3',
+            ("SEC", "RET", "b/x", "good/y"),
+            id="remote-name-whose-first-url-holds-a-password",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.KEY_TWICE_IN_A_NESTED_MAPPING,
+            'duplicate key "a" at lines 3 and 4',
+            (),
+            id="nested-key",
+        ),
+        pytest.param(
+            "local",
+            _MASKED_REMOTE_NAME_TWICE,
+            'duplicate key "***" at lines 2 and 3',
+            ("pw",),
+            id="masked-remote-name",
+        ),
+        pytest.param(
+            "local", _MERGE_KEY_TWICE, 'duplicate key "<<" at lines 4 and 5', (), id="merge-key"
+        ),
+        pytest.param(
+            "local",
+            _KEY_TWICE_ON_ONE_LINE,
+            'duplicate key "x" at line 1',
+            (),
+            id="both-keys-on-one-line",
+        ),
+        pytest.param(
+            "local",
+            _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING,
+            'duplicate key "a" at line 2',
+            (),
+            id="alias-key-at-the-line-of-its-anchor",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.INT_TAGGED_TEXT_HOLDING_A_PASSWORD,
+            "cannot build the value at line 1",
+            ("SEC", "RET", "b/x", "int()"),
+            id="int-tagged-text-holding-a-password",
+        ),
+        pytest.param(
+            "global",
+            config_file_cases.INT_TAGGED_TEXT_HOLDING_A_PASSWORD,
+            "cannot build the value at line 1",
+            ("SEC", "RET", "b/x", "int()"),
+            id="int-tagged-text-holding-a-password-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
+            b"a: 1\nb:\n  c: !!int 'x'\n",
+            "cannot build the value at line 3",
+            ("int()",),
+            id="int-tagged-text-below-the-top-level",
+        ),
+    ],
+)
+def test_every_config_reader_refuses_a_duplicate_key_or_a_value_that_cannot_be_built(
+    tmp_path: pathlib.Path, scope: str, raw_config: bytes, words: str, hidden: tuple[str, ...]
+) -> None:
+    """A config file that holds a key twice in one mapping, or a value YAML cannot build, fails
+    every command that reads it with the one line a scoped `config list` gives, `Invalid YAML in
+    <file>: duplicate key "<key>" at lines <a> and <b>` or `cannot build the value at line <n>`,
+    exit 1, nothing on stdout and no value in any stream: the scoped listing and `config get`
+    with its scope, plain and `--json`, and each read of the merged configuration (`config get`
+    and `config list` without a scope, plain and `--json`, and `status`)."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+    path = paths[scope]
+    refusal = f"Error: Invalid YAML in {path}: {words}\n"
+
+    procs = {
+        reader: helpers.run_pivot(root, home, *command, timeout=None)
+        for reader, command in _helper_config_readers(scope).items()
+    }
+
+    got = {reader: (proc.returncode, proc.stdout, proc.stderr) for reader, proc in procs.items()}
+    assert got == dict.fromkeys(procs, (1, "", refusal)), got
+    output = "".join(proc.stdout + proc.stderr for proc in procs.values())
     assert [part for part in hidden if part in output] == [], output
     assert path.read_bytes() == raw_config, "The read rewrote config"
 
@@ -726,6 +850,130 @@ def test_every_config_reader_reads_a_mapping_two_keys_share(
     )
 
 
+def _helper_nested_list(levels: int) -> str:
+    """A list nested ``levels`` deep around `1`, as `repr()` and JSON write it."""
+    return "[" * levels + "1" + "]" * levels
+
+
+def _helper_assert_nested_list(value: object, levels: int) -> None:
+    """Assert that ``value`` is ``levels`` lists, each holding the next, around the integer 1."""
+    current = value
+    for level in range(levels):
+        assert isinstance(current, list), f"Level {level} is not a list"
+        items = cast("list[object]", current)
+        assert len(items) == 1, f"Level {level} does not hold one item"
+        current = items[0]
+    assert current == 1, "The innermost value is not 1"
+
+
+# A chain of 1,000 lists under `x`, the last, `a999`, on line 1001, and a chain of 800, the last,
+# `a799`, on line 801; then the last list as the value of the resource `a`, on the next line
+_RESOURCE_CHAINED_1000_LEVELS_DEEP = (
+    config_file_cases.lists_chained(1000) + "resources: {a: *a999}\n"
+).encode()
+_RESOURCE_CHAINED_800_LEVELS_DEEP = (
+    config_file_cases.lists_chained(800) + "resources: {a: *a799}\n"
+).encode()
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_every_config_reader_refuses_lists_aliases_chain_1000_levels_deep_at_a_value_s_line(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """A config file whose `x` holds lists that aliases chain 1,000 levels deep, the last also
+    the value of the resource `a`, deeper than a walk of a value can go on Python's stack, fails
+    every command that reads it in the words of a value YAML cannot build, `Invalid YAML in
+    <file>: cannot build the value at line <n>`, exit 1, nothing on stdout, never `Unexpected`:
+    `<n>` is the line where the value whose walk failed starts. `config get` of `resources`
+    walks the mapping of `resources` (line 1002); the merged reads refuse the list at
+    `resources.a` by the model, whose words show it (the list `a999`, line 1001); the scoped
+    listing walks each top-level entry, in key order for its rows (`resources.a` first, line
+    1001) and in file order for `--json` (`x` first, its mapping on line 2)."""
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {scope: _RESOURCE_CHAINED_1000_LEVELS_DEEP}
+    )
+    path = paths[scope]
+    lines = {
+        "scoped-config-list": 1001,
+        "scoped-config-list-json": 2,
+        "scoped-config-get": 1002,
+        "scoped-config-get-json": 1002,
+        "merged-config-get": 1002,
+        "merged-config-get-json": 1002,
+        "merged-config-list": 1001,
+        "merged-config-list-json": 1001,
+        "status": 1001,
+    }
+
+    procs = {
+        reader: helpers.run_pivot(root, home, *command, timeout=None)
+        for reader, command in _helper_config_readers(scope, "resources").items()
+    }
+
+    got = {reader: (proc.returncode, proc.stdout, proc.stderr) for reader, proc in procs.items()}
+    assert got == {
+        reader: (1, "", f"Error: Invalid YAML in {path}: cannot build the value at line {line}\n")
+        for reader, line in lines.items()
+    }, {reader: (proc.returncode, proc.stderr[-300:]) for reader, proc in procs.items()}
+    assert path.read_bytes() == _RESOURCE_CHAINED_1000_LEVELS_DEEP, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_config_readers_answer_for_lists_aliases_chain_800_levels_deep(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """A config file whose `x` holds lists that aliases chain 800 levels deep, the last also the
+    value of the resource `a`, reads in full: the scoped listings write each list, `config get`
+    of `resources`, scoped and merged, plain and `--json`, writes its whole value, and the
+    merged reads refuse the list at `resources.a` by the model with the list in their words,
+    exit 1. Both files and every reader are checked."""
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {scope: _RESOURCE_CHAINED_800_LEVELS_DEEP}
+    )
+    path = paths[scope]
+    rows = {f"x.a{level}": _helper_nested_list(level) for level in range(800)}
+    rows["resources.a"] = _helper_nested_list(799)
+    listing = "".join(f"{key} = {rows[key]} ({scope})\n" for key in sorted(rows))
+    resources = f"resources = {{'a': {_helper_nested_list(800)}}} ({scope})\n"
+    resources_json = (
+        f'{{"key": "resources", "value": {{"a": {_helper_nested_list(800)}}}, '
+        + f'"source": "{scope}"}}\n'
+    )
+    refusal = (
+        f"Error: Invalid config resources.a in {path}: {_helper_nested_list(800)}; "
+        + "expected Input should be a valid integer\n"
+    )
+    answers = {
+        "scoped-config-list": (0, listing, ""),
+        "scoped-config-get": (0, resources, ""),
+        "scoped-config-get-json": (0, resources_json, ""),
+        "merged-config-get": (0, resources, ""),
+        "merged-config-get-json": (0, resources_json, ""),
+        "merged-config-list": (1, "", refusal),
+        "merged-config-list-json": (1, "", refusal),
+        "status": (1, "", refusal),
+    }
+    readers = _helper_config_readers(scope, "resources")
+
+    procs = {
+        reader: helpers.run_pivot(root, home, *readers[reader], timeout=None) for reader in answers
+    }
+
+    got = {reader: (proc.returncode, proc.stdout, proc.stderr) for reader, proc in procs.items()}
+    assert got == answers, {reader: proc.stderr[-300:] for reader, proc in procs.items()}
+    as_json = helpers.run_pivot(root, home, *readers["scoped-config-list-json"], timeout=None)
+    assert as_json.returncode == 0, as_json.stderr
+    assert as_json.stderr == "", as_json.stderr
+    listed = cast("dict[str, dict[str, object]]", json.loads(as_json.stdout))
+    assert list(listed) == ["x", "resources"], "The top-level keys changed"
+    assert list(listed["x"]) == [f"a{level}" for level in range(800)], "A chain entry changed"
+    for level in range(800):
+        _helper_assert_nested_list(listed["x"][f"a{level}"], level + 1)
+    assert list(listed["resources"]) == ["a"], "The resource key changed"
+    _helper_assert_nested_list(listed["resources"]["a"], 800)
+    assert path.read_bytes() == _RESOURCE_CHAINED_800_LEVELS_DEEP, "The read rewrote config"
+
+
 # A list of 40 lists, each holding the one before it twice through aliases: about 750 bytes that
 # hold no mapping or list that holds itself, and 2^40 paths through the aliases
 _DOUBLING_CHAIN = (
@@ -809,3 +1057,64 @@ def test_a_file_whose_aliases_double_at_each_level_reads_within_30_seconds(
     assert got == (returncode, stdout, stderr.format(file=paths["local"])), got
     assert took < 30, f"{command} took {took:.1f} s"
     assert paths["local"].read_bytes() == raw_config, "The read rewrote config"
+
+
+_DOUBLING_CHAIN_AT_CACHE_DIR = f"cache: {{dir: {_DOUBLING_CHAIN}}}\n".encode()
+_DOUBLING_CHAIN_AT_A_RESOURCE = f"resources: {{a: {_DOUBLING_CHAIN}}}\n".encode()
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("command", "prefix"),
+    [
+        pytest.param(("config", "list"), "", id="merged-config-list"),
+        pytest.param(("config", "list", "--json"), "", id="merged-config-list-json"),
+        pytest.param(("status",), "Discovered {pipeline}\n", id="status"),
+        pytest.param(("remote", "list"), "", id="remote-list"),
+        pytest.param(("push", "--dry-run"), "Discovered {pipeline}\n", id="push-dry-run"),
+        pytest.param(("doctor",), "", id="doctor"),
+        pytest.param(("doctor", "--remote"), "", id="doctor-remote"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("raw_config", "clause"),
+    [
+        pytest.param(
+            _DOUBLING_CHAIN_AT_CACHE_DIR,
+            "Invalid config cache.dir in {file}: a list; expected Input should be a valid string",
+            id="cache-dir",
+        ),
+        pytest.param(
+            _DOUBLING_CHAIN_AT_A_RESOURCE,
+            "Invalid config resources.a in {file}: a list; "
+            + "expected Input should be a valid integer",
+            id="resource",
+        ),
+    ],
+)
+def test_merged_reads_refuse_a_value_whose_aliases_double_by_its_kind_within_30_seconds(
+    tmp_path: pathlib.Path,
+    scope: str,
+    command: tuple[str, ...],
+    prefix: str,
+    raw_config: bytes,
+    clause: str,
+) -> None:
+    """A value the model refuses that holds 40 lists, each holding the one before it twice
+    through aliases, 2^40 lists as its text would write them, shows in the refusal of each
+    command that reads the merged configuration by its kind alone, as a value that holds one
+    list or mapping twice does, in the project file and in the global file: exit 1, one Error
+    line, within 30 seconds."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+    (root / "pipeline.py").write_text(helpers.one_stage_pipeline_code("test", "process"))
+    path = paths[scope]
+
+    start = time.monotonic()
+    proc = helpers.run_pivot(root, home, *command, timeout=None)
+    took = time.monotonic() - start
+
+    got = (proc.returncode, proc.stdout, proc.stderr)
+    expected = prefix.format(pipeline=root / "pipeline.py") + f"Error: {clause.format(file=path)}\n"
+    assert got == (1, "", expected), got
+    assert took < 30, f"{command} took {took:.1f} s"
+    assert path.read_bytes() == raw_config, "The read rewrote config"

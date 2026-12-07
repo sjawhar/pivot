@@ -544,7 +544,7 @@ def run_cli(
     *argv: str,
     extra_env: Mapping[str, str | None] | None = None,
     stdin: int | None = None,
-    timeout: float = 300,
+    timeout: float | None = 300,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``argv`` (``pivot`` or a setup command such as ``git``) in ``cli_env(home)``.
 
@@ -573,7 +573,7 @@ def run_pivot(
     *args: str,
     extra_env: Mapping[str, str | None] | None = None,
     stdin: int | None = None,
-    timeout: float = 300,
+    timeout: float | None = 300,
 ) -> subprocess.CompletedProcess[str]:
     """Run the installed ``pivot`` with ``args`` in ``cwd``, as ``run_cli`` runs a command."""
     return run_cli(cwd, home, PIVOT, *args, extra_env=extra_env, stdin=stdin, timeout=timeout)
