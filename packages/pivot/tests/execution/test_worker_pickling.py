@@ -1315,20 +1315,23 @@ def test_a_stage_pool_pickles_everything_else_as_the_standard_library_does(
     assert bytes(reduction.ForkingPickler.dumps(obj)) == without, "the bytes should not change"
 
 
-@final
-class _OneWhoseClassReadRaises:
-    """An object that its own ``__reduce__`` pickles as ``1``, whose ``__class__`` read counts
-    itself in ``class_reads``, then raises (``_helper_fail_to_load``), as a lazy proxy's does
-    where its target fails to load."""
+class _ClassReadRaises:
+    """An object whose ``__class__`` read counts itself in ``class_reads``, then raises
+    (``_helper_fail_to_load``), as a lazy proxy's does where its target fails to load."""
 
     def __init__(self) -> None:
-        self.class_reads = 0
+        self.class_reads: int = 0
 
     @property
     @override
     def __class__(self) -> type:  # pyright: ignore[reportIncompatibleMethodOverride] - read-only here
         self.class_reads += 1
         _helper_fail_to_load(self)
+
+
+@final
+class _OneWhoseClassReadRaises(_ClassReadRaises):
+    """A ``_ClassReadRaises`` that its own ``__reduce__`` pickles as ``1``."""
 
     @override
     def __reduce__(self) -> tuple[type[int], tuple[int]]:
@@ -2243,8 +2246,8 @@ def _helper_through_container_subclass_state(step: Callable[..., object], *, bas
 
 
 def _helper_beside_an_object_whose_class_read_raises(step: Callable[..., object]) -> object:
-    """A list that holds ``step`` beside a ``_OneWhoseClassReadRaises``."""
-    return [_OneWhoseClassReadRaises(), step]
+    """A list that holds ``step`` beside a ``_ClassReadRaises``."""
+    return [_ClassReadRaises(), step]
 
 
 def _helper_beside_an_instance_whose_classes_keep_no_dict_descriptor(
@@ -2292,19 +2295,11 @@ def _helper_through_an_instance_whose_metaclass_mro_read_raises(
     return holder
 
 
-class _DictWhoseValuesRaise(dict[str, object]):
-    """A ``dict`` whose ``values`` raises (``_helper_fail_to_load``)."""
-
-    @override
-    def values(self) -> NoReturn:
-        _helper_fail_to_load(self)
-
-
 def _helper_through_an_instance_whose_dict_values_raise(step: Callable[..., object]) -> object:
     """An instance of a class built at run time, which cloudpickle sends by value, whose
-    ``__dict__`` is a ``_DictWhoseValuesRaise`` that holds ``step``."""
+    ``__dict__`` is a ``_helper_dict_whose_readers_raise`` that holds ``step``."""
     holder = type("Holder", (), {})()
-    object.__setattr__(holder, "__dict__", _DictWhoseValuesRaise(step=step))
+    object.__setattr__(holder, "__dict__", _helper_dict_whose_readers_raise({"step": step}))
     return holder
 
 
@@ -4750,19 +4745,19 @@ class _HelperReplacement:
 
 def _helper_executor_replacing(
     module: types.ModuleType,
+    lock_name: str,
     monkeypatch: pytest.MonkeyPatch,
     child: _HelperChild,
     stack: contextlib.ExitStack[bool | None],
 ) -> _HelperReplacement:
     """An open executor of ``module`` whose manager thread adds ``child`` to its ``processes``
-    under the lock that ``worker._EXECUTOR_MODULES`` names for ``module``."""
+    under its lock ``lock_name``."""
     manager = _HelperOpenManagerThread({}, {})
     wakeup = _HelperWakeup()
     entry = (threading.Lock(), wakeup) if module is loky.process_executor else wakeup
     monkeypatch.setattr(module, "_threads_wakeups", weakref.WeakKeyDictionary({manager: entry}))
     publish = functools.partial(manager.processes.__setitem__, 1, child)
-    lock = getattr(manager, dict(worker._EXECUTOR_MODULES)[module])
-    return _HelperReplacement(child, manager, publish, lock)
+    return _HelperReplacement(child, manager, publish, getattr(manager, lock_name))
 
 
 def _helper_pool_replacing(
@@ -4787,12 +4782,16 @@ def _helper_pool_replacing(
     ("replacing", "daemon"),
     [
         pytest.param(
-            functools.partial(_helper_executor_replacing, concurrent.futures.process),
+            functools.partial(
+                _helper_executor_replacing, concurrent.futures.process, "shutdown_lock"
+            ),
             False,
             id="concurrent-futures",
         ),
         pytest.param(
-            functools.partial(_helper_executor_replacing, loky.process_executor),
+            functools.partial(
+                _helper_executor_replacing, loky.process_executor, "processes_management_lock"
+            ),
             False,
             id="loky",
         ),
