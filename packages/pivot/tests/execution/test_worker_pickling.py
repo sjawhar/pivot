@@ -2351,7 +2351,7 @@ def _helper_through_closure_whose_readers_raise(step: Callable[..., object]) -> 
         return step()
 
     cells = run.__closure__
-    assert cells is not None
+    assert cells is not None, "run should close over step"
     closure = _helper_tuple_whose_readers_raise(cells)
     return types.FunctionType(run.__code__, globals(), "run", None, closure)
 
@@ -2989,7 +2989,9 @@ def test_the_types_only_cloudpickle_pickles_are_those_of_the_samples() -> None:
     or a sample whose type it drops, fails here."""
     kinds = {kind for kind, _, _ in _ONLY_CLOUDPICKLE_PICKLES}
 
-    assert kinds == executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES
+    assert kinds == executor_core._TYPES_ONLY_CLOUDPICKLE_PICKLES, (
+        "the override's list should hold exactly the samples' types"
+    )
 
 
 def test_the_types_only_cloudpickle_pickles_are_its_table_less_what_forking_pickler_pickles() -> (
@@ -4241,15 +4243,34 @@ def _helper_job_end_records(
     monkeypatch.setattr(multiprocessing, "active_children", children)
 
 
+def _helper_wakeup_entry(_lock: threading.Lock, wakeup: _HelperWakeup) -> _HelperWakeup:
+    """The ``_threads_wakeups`` entry of a ``concurrent.futures`` manager thread: its wakeup."""
+    return wakeup
+
+
+def _helper_lock_and_wakeup_entry(
+    lock: threading.Lock, wakeup: _HelperWakeup
+) -> tuple[threading.Lock, _HelperWakeup]:
+    """The ``_threads_wakeups`` entry of a loky manager thread: its shutdown lock, under which
+    loky wakes it, and its wakeup."""
+    return lock, wakeup
+
+
 @pytest.mark.parametrize(
-    "module",
+    ("module", "make_entry", "wakes_under_lock"),
     [
-        pytest.param(concurrent.futures.process, id="concurrent-futures"),
-        pytest.param(loky.process_executor, id="loky"),
+        pytest.param(
+            concurrent.futures.process, _helper_wakeup_entry, False, id="concurrent-futures"
+        ),
+        pytest.param(loky.process_executor, _helper_lock_and_wakeup_entry, True, id="loky"),
     ],
 )
 def test_job_end_wait_joins_a_shutting_down_executor_without_reading_its_futures(
-    module: types.ModuleType, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+    module: types.ModuleType,
+    make_entry: Callable[[threading.Lock, _HelperWakeup], object],
+    wakes_under_lock: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
 ) -> None:
     manager = _HelperOpenManagerThread({0: object()}, {}, closing=True)
     _helper_job_end_records(monkeypatch, {}, list)
@@ -4259,9 +4280,9 @@ def test_job_end_wait_joins_a_shutting_down_executor_without_reading_its_futures
         wakeup,
         "wakeup",
         autospec=True,
-        side_effect=functools.partial(_helper_assert_wakeup_lock, module, lock),
+        side_effect=functools.partial(_helper_assert_wakeup_lock, wakes_under_lock, lock),
     )
-    entry = (lock, wakeup) if module is loky.process_executor else wakeup
+    entry = make_entry(lock, wakeup)
     monkeypatch.setattr(module, "_threads_wakeups", weakref.WeakKeyDictionary({manager: entry}))
 
     _helper_bounded_wait(worker._wait_for_stage_pools)
@@ -4270,8 +4291,8 @@ def test_job_end_wait_joins_a_shutting_down_executor_without_reading_its_futures
     assert manager.joined, "shutdown must join the manager rather than wait for futures"
 
 
-def _helper_assert_wakeup_lock(module: types.ModuleType, lock: threading.Lock) -> None:
-    assert lock.locked() is (module is loky.process_executor), "loky wakes under its shutdown lock"
+def _helper_assert_wakeup_lock(wakes_under_lock: bool, lock: threading.Lock) -> None:
+    assert lock.locked() is wakes_under_lock, "loky wakes under its shutdown lock"
 
 
 @pytest.mark.parametrize(
@@ -4369,7 +4390,9 @@ def test_job_end_wait_drains_pool_records_without_starting_a_pool(
         _helper_bounded_wait(worker._wait_for_stage_pools)
 
         assert applied.ready(), "the apply_async record should be ready"
-        assert applied.get(timeout=0) == "applied"
+        assert applied.get(timeout=0) == "applied", (
+            "the apply_async record should hold its task's result"
+        )
         assert mapped.next(timeout=0) == "mapped", "imap has no wait()"
         assert open_pool._state == multiprocessing.pool.RUN, "an open pool stays open"
         assert not open_pool.joined, "an open pool must never be joined"
@@ -4560,7 +4583,7 @@ def test_job_end_wait_waits_for_a_done_callback_the_manager_thread_still_runs(
     manager.start()
     try:
         worker_end.send(concurrent.futures.process._ResultItem(0, result="first"))
-        assert first.result(timeout=_BOUND_S) == "first"
+        assert first.result(timeout=_BOUND_S) == "first", "the first task's result is its own"
         assert callback_running.wait(_BOUND_S), "the manager thread should run the callback"
 
         waiter.start()
@@ -4594,8 +4617,8 @@ def test_job_end_wait_waits_for_a_done_callback_the_manager_thread_still_runs(
         waiter.join(_BOUND_S)
         assert not waiter.is_alive(), f"the wait did not end within {_BOUND_S} s"
         assert not errors, f"the wait raised {errors!r}"
-        assert follow_up.result(timeout=0) == "follow-up"
-        assert last.result(timeout=0) == "last"
+        assert follow_up.result(timeout=0) == "follow-up", "the follow-up task's result is its own"
+        assert last.result(timeout=0) == "last", "the last task's result is its own"
         assert manager.is_alive(), "an open executor's manager thread should not be joined"
     finally:
         release_callback.set()
@@ -4610,6 +4633,58 @@ def test_job_end_wait_waits_for_a_done_callback_the_manager_thread_still_runs(
         wakeup.close()
 
 
+def _helper_start_executor(
+    executors: list[_HelperExecutor],
+    managers: list[_HelperManagerLoop],
+    connections: list[multiprocessing.connection._ConnectionBase[Any, Any]],
+) -> tuple[_HelperExecutor, multiprocessing.connection._ConnectionBase[Any, Any]]:
+    """Start a ``_HelperExecutor`` and its ``_HelperManagerLoop``, which the job-end wait finds in
+    ``concurrent.futures.process._threads_wakeups``, noting them and both ends of its results pipe
+    in ``executors``, ``managers`` and ``connections``; return the executor and the pipe end on
+    which the test sends its results."""
+    executor = _HelperExecutor()
+    results, worker_end = multiprocessing.connection.Pipe(duplex=False)
+    manager = _HelperManagerLoop(executor, results)
+    executors.append(executor)
+    managers.append(manager)
+    connections.extend((results, worker_end))
+    vars(concurrent.futures.process)["_threads_wakeups"][manager] = (
+        executor._executor_manager_thread_wakeup
+    )
+    manager.start()
+    return executor, worker_end
+
+
+def _helper_submit_elsewhere(
+    earlier: _HelperExecutor,
+    executors: list[_HelperExecutor],
+    managers: list[_HelperManagerLoop],
+    connections: list[multiprocessing.connection._ConnectionBase[Any, Any]],
+    running: threading.Event,
+    release: threading.Event,
+    finished: threading.Event,
+    follow_ups: queue.SimpleQueue[
+        tuple[
+            concurrent.futures.Future[Any],
+            concurrent.futures.Future[Any],
+            multiprocessing.connection._ConnectionBase[Any, Any],
+        ]
+    ],
+    _future: object,
+) -> None:
+    """A done callback that holds the manager thread until ``release``, then submits a task to
+    ``earlier`` and one to a new executor (``_helper_start_executor``) and puts both futures, with
+    the new executor's pipe end, on ``follow_ups``; it sets ``finished`` however it ends."""
+    running.set()
+    try:
+        assert release.wait(_BOUND_S), "the test should release A's callback"
+        earlier_future = earlier.submit(str)
+        created, created_end = _helper_start_executor(executors, managers, connections)
+        follow_ups.put((earlier_future, created.submit(str), created_end))
+    finally:
+        finished.set()
+
+
 def test_job_end_wait_drains_work_a_done_callback_submits_to_another_or_new_executor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4619,21 +4694,7 @@ def test_job_end_wait_drains_work_a_done_callback_submits_to_another_or_new_exec
     executors = list[_HelperExecutor]()
     managers = list[_HelperManagerLoop]()
     connections: list[multiprocessing.connection._ConnectionBase[Any, Any]] = []
-
-    def start_executor() -> tuple[
-        _HelperExecutor, multiprocessing.connection._ConnectionBase[Any, Any]
-    ]:
-        executor = _HelperExecutor()
-        results, worker_end = multiprocessing.connection.Pipe(duplex=False)
-        manager = _HelperManagerLoop(executor, results)
-        executors.append(executor)
-        managers.append(manager)
-        connections.extend((results, worker_end))
-        vars(concurrent.futures.process)["_threads_wakeups"][manager] = (
-            executor._executor_manager_thread_wakeup
-        )
-        manager.start()
-        return executor, worker_end
+    start_executor = functools.partial(_helper_start_executor, executors, managers, connections)
 
     # Dictionary order makes B drain before the wait reaches A's blocked callback.
     earlier, earlier_end = start_executor()
@@ -4649,25 +4710,27 @@ def test_job_end_wait_drains_work_a_done_callback_submits_to_another_or_new_exec
         ]
     ] = queue.SimpleQueue()
 
-    def submit_elsewhere(_future: object) -> None:
-        callback_running.set()
-        try:
-            assert release_callback.wait(_BOUND_S), "the test should release A's callback"
-            earlier_future = earlier.submit(str)
-            created, created_end = start_executor()
-            follow_ups.put((earlier_future, created.submit(str), created_end))
-        finally:
-            callback_finished.set()
-
     first = source.submit(str)
-    first.add_done_callback(submit_elsewhere)
+    first.add_done_callback(
+        functools.partial(
+            _helper_submit_elsewhere,
+            earlier,
+            executors,
+            managers,
+            connections,
+            callback_running,
+            release_callback,
+            callback_finished,
+            follow_ups,
+        )
+    )
     errors = list[Exception]()
     waiter = threading.Thread(
         target=_helper_record_errors, args=(worker._wait_for_stage_pools, errors), daemon=True
     )
     try:
         source_end.send(concurrent.futures.process._ResultItem(0, result="source"))
-        assert first.result(timeout=_BOUND_S) == "source"
+        assert first.result(timeout=_BOUND_S) == "source", "A's first task's result is its own"
         assert callback_running.wait(_BOUND_S), "A's manager should be running its callback"
 
         waiter.start()
@@ -4680,7 +4743,9 @@ def test_job_end_wait_drains_work_a_done_callback_submits_to_another_or_new_exec
         assert waiter.is_alive(), "the job must wait for the callback's work in B and C"
 
         earlier_end.send(concurrent.futures.process._ResultItem(0, result="earlier"))
-        assert earlier_future.result(timeout=_BOUND_S) == "earlier"
+        assert earlier_future.result(timeout=_BOUND_S) == "earlier", (
+            "the result of the task A's callback submitted to B is its own"
+        )
         waiter.join(_SETTLE_S)
         assert waiter.is_alive(), "the job must also wait for the newly created executor C"
 
@@ -4688,7 +4753,9 @@ def test_job_end_wait_drains_work_a_done_callback_submits_to_another_or_new_exec
         waiter.join(_BOUND_S)
         assert not waiter.is_alive(), f"the wait did not end within {_BOUND_S} s"
         assert not errors, errors
-        assert created_future.result(timeout=0) == "created"
+        assert created_future.result(timeout=0) == "created", (
+            "the result of the task A's callback submitted to C is its own"
+        )
         assert all(manager.is_alive() for manager in managers), "all three executors stay open"
     finally:
         release_callback.set()
