@@ -1359,7 +1359,7 @@ class _HashesOnce(type):
     """A metaclass whose classes count each hash of themselves in ``hashes`` and raise
     (``_helper_fail_to_load``) from the second on, as a ``__hash__`` that depends on state can."""
 
-    hashes = 0
+    hashes: int = 0
 
     @override
     def __hash__(cls) -> int:
