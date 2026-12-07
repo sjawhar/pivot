@@ -332,7 +332,7 @@ def test_import_under_the_old_name_of_a_directory_file_names_the_new_one(
         ),
         pytest.param(
             "remotes:\n  a: https://example.com/c\n",
-            "Invalid remote URL: https://example.com/c. "
+            "Invalid remote URL: https://***. "
             + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
             id="unsupported-scheme",
         ),

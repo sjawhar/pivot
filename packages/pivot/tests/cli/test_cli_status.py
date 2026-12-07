@@ -809,7 +809,7 @@ def test_status_remote_with_unusable_remote_url_fails(
 
     assert result.exit_code != 0
     assert (
-        "Remote 'origin': Invalid remote URL: https://x/c. "
+        "Remote 'origin': Invalid remote URL: https://***. "
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
     ) in result.output
 

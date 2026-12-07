@@ -3016,8 +3016,9 @@ def test_doctor_reports_invalid_remote_with_one_actionable_line(tmp_path: pathli
 
     assert result.returncode == 1, output
     assert output.strip() == (
-        "Error: Invalid config remotes.broken: 'not-a-remote'; "
-        + "Remote 'broken': Invalid remote URL: not-a-remote. "
+        f"Error: Invalid config remotes.broken in {root / '.pivot' / 'config.yaml'}: "
+        + "'***'; "
+        + "Remote 'broken': Invalid remote URL: ***. "
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
     )
 
@@ -3035,8 +3036,9 @@ def test_doctor_identifies_invalid_remote_after_valid_remote(tmp_path: pathlib.P
 
     assert result.returncode == 1, output
     assert output.strip() == (
-        "Error: Invalid config remotes.broken: 'not-a-remote'; "
-        + "Remote 'broken': Invalid remote URL: not-a-remote. "
+        f"Error: Invalid config remotes.broken in {root / '.pivot' / 'config.yaml'}: "
+        + "'***'; "
+        + "Remote 'broken': Invalid remote URL: ***. "
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
     )
 
@@ -3052,7 +3054,8 @@ def test_doctor_reports_remote_name_validation_rule(tmp_path: pathlib.Path) -> N
 
     assert result.returncode == 1, output
     assert output.strip() == (
-        "Error: Invalid config remotes.bad name: 's3://valid-bucket/prefix'; "
+        f"Error: Invalid config remotes.bad name in {root / '.pivot' / 'config.yaml'}: "
+        + "'s3://***'; "
         + "Invalid remote name 'bad name': must be alphanumeric, hyphens, or underscores"
     )
 

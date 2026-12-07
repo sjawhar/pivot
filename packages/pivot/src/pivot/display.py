@@ -1,6 +1,7 @@
 """Make values safe to show: hide URL credentials, escape control characters, write strict JSON.
 
-Every URL Pivot prints goes through ``redact_url_credentials``; every value read from a file
+Every URL Pivot prints goes through ``redact_url_credentials``, and a remote URL it refuses
+through ``redact_remote_url``; every value read from a file
 (``.pvt``, lock, config, remote listing) that text output prints goes through
 ``escape_control``, or ``escape_markup`` where Rich or Textual renders it; every log line and
 error message the CLI prints goes through ``safe_message``; every ``--json`` document, JSONL
@@ -9,19 +10,22 @@ line and agent RPC message is encoded by ``to_json``.
 
 from __future__ import annotations
 
+import collections.abc
 import json
 import math
 import re
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
+import ruamel.yaml.comments
 
 # A scheme and "://", then the authority up to its last "@": the user-info. The authority ends
-# at the first "/", "?", "#" or space, so an "@" in a path, query or fragment, or further
-# along a message, is not user-info. Every other character, a control character included,
-# stays inside the authority, so a carriage return in a credential cannot end it early and
-# leave the rest of the secret shown. Text without URL user-info comes back unchanged.
+# at the first "/" or space, so an "@" in a path, or further along a message, is not user-info.
+# A "?" or "#" does not end it, as git reads a URL ("@ past the first slash does not count",
+# git's transport.c, transport_anonymize_url): a password holding a raw "?" or "#" is hidden
+# whole, and an "@" in a query or fragment before any "/" hides the text up to it, more than
+# needed but never less. Every other character, a control character included, stays inside the
+# authority, so a carriage return in a credential cannot end it early and leave the rest of the
+# secret shown. Text without URL user-info comes back unchanged.
 #
 # A scheme is a letter, then letters, digits, "+", "." and "-": without the lookbehind, a search
 # tries a scheme at each letter of a run of those characters, and each try reads to the end of
@@ -29,13 +33,13 @@ if TYPE_CHECKING:
 # end of a run, so the run's first letter is the only start that can match. The lookbehind
 # tries a scheme only where a run starts, and the first group keeps the run's leading digits,
 # "+", "." and "-", which cannot start a scheme.
-_URL_USER_INFO = re.compile(
-    r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-9+.\-]*://)[^/?# ]*@"
-)
+_URL_USER_INFO = re.compile(r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-9+.\-]*://)[^/ ]*@")
 
 # Unicode category Cc is exactly these code points: C0 controls, DEL and C1 controls.
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CONTROL_CHARACTER_BUT_NEWLINE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
 
 
 def redact_url_credentials(text: str) -> str:
@@ -47,6 +51,55 @@ def redact_url_credentials(text: str) -> str:
     the SSH login, not a secret.
     """
     return _URL_USER_INFO.sub(r"\1\2***@", text)
+
+
+def redact_remote_url(url: str) -> str:
+    """Show a refused remote URL as ``<scheme>://***``: no text after its scheme shows.
+
+    The bucket, the prefix and any user-info can each hold part of a password, so none shows,
+    whatever they hold. When the text before the first ``://`` is not a scheme, or there is no
+    ``://``, the URL shows as ``***``. This is an output helper for a URL already refused: it
+    decides no acceptance.
+    """
+    head, separator, _ = url.partition("://")
+    if separator and _SCHEME.fullmatch(head):
+        return f"{head}://***"
+    return "***"
+
+
+def remote_name_placeholder(position: int | None) -> str:
+    """The text a hidden remote name shows: ``***``, or ``***:<n>`` with its file position."""
+    return "***" if position is None else f"***:{position}"
+
+
+def redact_remote_name(name: str, *, position: int | None = None) -> str:
+    """Hide an unsafe remote name, using its file position only for raw inspection."""
+    if "@" in name or ":" in name or "/" in name or CONTROL_CHARACTER.search(name):
+        return remote_name_placeholder(position)
+    return name
+
+
+def remote_value_kind(value: object) -> str:
+    """Describe a refused remote value without showing or parsing its contents."""
+    match value:
+        case None:
+            return "null"
+        case bool():
+            return "a boolean"
+        case int():
+            return "an integer"
+        case float():
+            return "a float"
+        case list():
+            return "a list"
+        case dict():
+            return "a mapping"
+        case collections.abc.Set():
+            return "a set"
+        case ruamel.yaml.comments.TaggedScalar():
+            return "a tagged value"
+        case _:
+            return f"a value of type {type(value).__name__}"
 
 
 def escape_control(text: str, *, keep_newlines: bool = False) -> str:
@@ -90,7 +143,7 @@ def to_json(
     value: object,
     *,
     indent: int | None = None,
-    default: Callable[[object], object] | None = None,
+    default: collections.abc.Callable[[object], object] | None = None,
     sort_keys: bool = False,
 ) -> str:
     """Encode ``value`` as one RFC 8259 JSON text.
@@ -112,7 +165,9 @@ def to_json(
     )
 
 
-def _finite_default(default: Callable[[object], object]) -> Callable[[object], object]:
+def _finite_default(
+    default: collections.abc.Callable[[object], object],
+) -> collections.abc.Callable[[object], object]:
     return lambda obj: _finite(default(obj))
 
 
