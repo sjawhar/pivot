@@ -14,6 +14,7 @@ import conftest
 from pivot import import_artifact
 from pivot.remote import github
 from tests import helpers
+from tests.cli import config_file_cases
 
 if TYPE_CHECKING:
     import pathlib
@@ -306,6 +307,13 @@ def test_import_refuses_a_source_config_with_a_duplicate_key(
             ),
             id="parser-error",
         ),
+        pytest.param(
+            config_file_cases.LIST_KEY_OF_A_LONG_TEXT_TWICE.decode(),
+            re.escape(
+                "Error: Invalid YAML in remote config: duplicate key (a list) at lines 3 and 5\n"
+            ),
+            id="list-key-twice-named-by-its-kind",
+        ),
     ],
 )
 def test_import_marks_a_source_config_error_by_line_and_column_alone(
@@ -313,8 +321,9 @@ def test_import_marks_a_source_config_error_by_line_and_column_alone(
 ) -> None:
     """`pivot import` reads the source config as a config file is read: an undefined alias, an
     anchor given twice and a parser error name each line and column they mark and show no line
-    of the config, so an alias's or anchor's name shows by the config key rule alone. The import
-    fails, exit 1, with nothing on stdout, and reads no lock."""
+    of the config, so an alias's or anchor's name shows by the config key rule alone, and a key
+    that is a list, held twice, shows by its kind and its lines alone. The import fails, exit 1,
+    with nothing on stdout, and reads no lock."""
     result, consumer = _helper_import(tmp_path, text)
 
     assert result.returncode == 1, result.stdout + result.stderr

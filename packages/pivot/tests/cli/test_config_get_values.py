@@ -458,6 +458,27 @@ def test_scoped_reads_read_a_file_nested_100_levels_deep(tmp_path: pathlib.Path)
     assert paths["local"].read_bytes() == _NESTED_100_LEVELS_DEEP, "Inspection rewrote config"
 
 
+def test_merged_reads_read_a_file_nested_100_levels_deep(tmp_path: pathlib.Path) -> None:
+    """A project file that nests block mappings 100 levels deep under `cache` reads in the merged
+    configuration too: `status` runs, and `config get cache.dir`, which the file does not set,
+    gives the default, exit 0 each."""
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {"local": _NESTED_100_LEVELS_DEEP}
+    )
+
+    status = helpers.run_pivot(root, home, "status")
+    cache_dir = helpers.run_pivot(root, home, "config", "get", "cache.dir")
+
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert status.stderr == "", status.stderr
+    assert cache_dir.returncode == 0, cache_dir.stdout + cache_dir.stderr
+    assert cache_dir.stdout == "cache.dir = .pivot/cache (default)\n", cache_dir.stdout
+    assert cache_dir.stderr == "", cache_dir.stderr
+    output = status.stdout + status.stderr + cache_dir.stdout + cache_dir.stderr
+    assert "Unexpected" not in output, output
+    assert paths["local"].read_bytes() == _NESTED_100_LEVELS_DEEP, "Inspection rewrote config"
+
+
 @pytest.mark.parametrize(
     ("command", "line"),
     [
@@ -489,26 +510,168 @@ def test_reads_refuse_a_file_nested_400_levels_deep_naming_the_line_where_the_re
     assert paths["local"].read_bytes() == _NESTED_400_LEVELS_DEEP, "The read rewrote config"
 
 
-# A project file whose key `x` holds 600 lists chained by aliases, each holding the one before
-# it, and whose key `foo` holds the last
+# A config file whose key `x` holds 600 lists chained by aliases, each holding the one before it,
+# and whose key `foo` holds the last. That list starts on line 601, where its anchor `a599` stands.
 _LISTS_CHAINED_600_LEVELS_DEEP = (
     "x:\n  a0: &a0 [1]\n"
     + "".join(f"  a{level}: &a{level} [*a{level - 1}]\n" for level in range(1, 600))
     + "foo: *a599\n"
 ).encode()
 
+# A pipeline of one stage, which `list` and `push` load before they read the merged configuration
+_PIPELINE = """\
+from pivot import Pipeline, stage
 
-def test_scoped_listing_shows_lists_aliases_chain_600_levels_deep(tmp_path: pathlib.Path) -> None:
-    """`config list --local` shows lists that aliases nest 600 levels deep, exit 0: the row of
-    `foo` shows the 599 lists inside its own around the `1`."""
+
+@stage
+def process(value: str) -> str:
+    return value.upper()
+
+
+with Pipeline("test") as pipeline:
+    process(pipeline.input("input.txt", t=str))
+"""
+
+
+def _helper_chain_project(
+    tmp_path: pathlib.Path, scope: str
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """A `helpers.git_project_with_config` with `_PIPELINE`, whose config file of ``scope`` holds
+    `_LISTS_CHAINED_600_LEVELS_DEEP`: its root, its home and that file's path."""
     root, home, paths = helpers.git_project_with_config(
-        tmp_path, {"local": _LISTS_CHAINED_600_LEVELS_DEEP}
+        tmp_path, {scope: _LISTS_CHAINED_600_LEVELS_DEEP}
     )
+    (root / "pipeline.py").write_text(_PIPELINE)
+    return root, home, paths[scope]
 
-    listing = helpers.run_pivot(root, home, "config", "list", "--local")
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_scoped_listing_shows_lists_aliases_chain_600_levels_deep(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """`config list --local` and `--global` show lists that aliases nest 600 levels deep, exit 0:
+    the row of `foo` shows the 599 lists inside its own around the `1`."""
+    root, home, path = _helper_chain_project(tmp_path, scope)
+
+    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
 
     output = listing.stdout + listing.stderr
     assert listing.returncode == 0, output[-2000:]
-    assert f"foo = {'[' * 599}1{']' * 599} (local)" in listing.stdout.splitlines(), output[-2000:]
+    assert f"foo = {'[' * 599}1{']' * 599} ({scope})" in listing.stdout.splitlines(), output[-2000:]
     assert "Unexpected" not in output, output[-2000:]
-    assert paths["local"].read_bytes() == _LISTS_CHAINED_600_LEVELS_DEEP, "The read rewrote config"
+    assert path.read_bytes() == _LISTS_CHAINED_600_LEVELS_DEEP, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_scoped_json_listing_writes_lists_aliases_chain_600_levels_deep(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """`config list --local --json` and `--global --json` write lists that aliases nest 600
+    levels deep, exit 0: `x` first, from `a0`, then `foo`, each list at its full size."""
+    root, home, path = _helper_chain_project(tmp_path, scope)
+
+    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}", "--json")
+
+    shown = listing.stdout[:2000] + listing.stderr[-2000:]
+    assert listing.returncode == 0, shown
+    assert listing.stderr == "", shown
+    assert listing.stdout.startswith('{\n  "x": {\n    "a0": [\n      1\n    ],\n'), shown
+    assert '\n  },\n  "foo": [\n' in listing.stdout, shown
+    assert listing.stdout.endswith("\n  ]\n}\n"), listing.stdout[-2000:]
+    assert path.read_bytes() == _LISTS_CHAINED_600_LEVELS_DEEP, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(("status",), id="status"),
+        pytest.param(("config", "list"), id="merged-config-list"),
+        pytest.param(("config", "list", "--json"), id="merged-config-list-json"),
+        pytest.param(("remote", "list"), id="remote-list"),
+        pytest.param(("push", "--dry-run"), id="push-dry-run"),
+        pytest.param(("doctor",), id="doctor"),
+        pytest.param(("doctor", "--remote"), id="doctor-remote"),
+    ],
+)
+def test_merged_reads_refuse_lists_aliases_chain_600_levels_deep_at_the_line_of_the_list(
+    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...]
+) -> None:
+    """Each command that reads the merged configuration refuses a config file whose `foo` holds
+    lists that aliases nest 600 levels deep, deeper than Python's stack can copy, in the project
+    file and in the global file: exit 1, nothing on stdout, and one error, `Invalid YAML in
+    <file>: cannot build the value at line 601`, the line where the list `foo` holds starts (its
+    anchor's, as an alias names its anchor's value), never `Unexpected`."""
+    root, home, path = _helper_chain_project(tmp_path, scope)
+
+    proc = helpers.run_pivot(root, home, *command)
+
+    output = (proc.stdout + proc.stderr)[-2000:]
+    assert proc.returncode == 1, output
+    assert proc.stdout == "", output
+    errors = [found for found in proc.stderr.splitlines() if found.startswith("Error")]
+    assert errors == [f"Error: Invalid YAML in {path}: cannot build the value at line 601"], output
+    assert "Unexpected" not in output, output
+    assert path.read_bytes() == _LISTS_CHAINED_600_LEVELS_DEEP, "The read rewrote config"
+
+
+def _helper_chain_readers(scope: str) -> dict[str, tuple[str, ...]]:
+    """The commands that need no merged configuration, by name, the scoped ones with the scope
+    ``scope``."""
+    return {
+        "list": ("list",),
+        "merged-config-get": ("config", "get", "foo"),
+        "merged-config-get-cache-dir": ("config", "get", "cache.dir"),
+        "scoped-config-get": ("config", "get", f"--{scope}", "foo"),
+        "scoped-config-get-json": ("config", "get", f"--{scope}", "--json", "foo"),
+    }
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("reader", "returncode", "stdout", "stderr"),
+    [
+        pytest.param(
+            "list",
+            0,
+            "Registered stages (1):\n  test/process\n",
+            "Discovered {pipeline}\n",
+            id="list",
+        ),
+        pytest.param(
+            "merged-config-get", 1, "", "Error: Unknown config key: 'foo'\n", id="merged-config-get"
+        ),
+        pytest.param(
+            "merged-config-get-cache-dir",
+            0,
+            "cache.dir = .pivot/cache (default)\n",
+            "",
+            id="merged-config-get-cache-dir",
+        ),
+        pytest.param(
+            "scoped-config-get", 1, "", "Error: Unknown config key: 'foo'\n", id="scoped-config-get"
+        ),
+        pytest.param(
+            "scoped-config-get-json",
+            1,
+            "",
+            "Error: Unknown config key: 'foo'\n",
+            id="scoped-config-get-json",
+        ),
+    ],
+)
+def test_commands_that_need_no_merged_configuration_read_lists_aliases_chain_600_levels_deep(
+    tmp_path: pathlib.Path, scope: str, reader: str, returncode: int, stdout: str, stderr: str
+) -> None:
+    """The commands that need no merged configuration answer for a config file whose `foo` holds
+    lists that aliases nest 600 levels deep as for any other file, in the project file and in the
+    global file: `list`, which needs no cache (a config that names none refuses no path), lists
+    the stages, `config get` of `cache.dir`, which reads each file alone, gives the default, and
+    `config get` of `foo`, with or without a scope, refuses a key it does not know."""
+    root, home, path = _helper_chain_project(tmp_path, scope)
+
+    proc = helpers.run_pivot(root, home, *_helper_chain_readers(scope)[reader])
+
+    got = (proc.returncode, proc.stdout, proc.stderr)
+    assert got == (returncode, stdout, stderr.format(pipeline=root / "pipeline.py")), got
+    assert path.read_bytes() == _LISTS_CHAINED_600_LEVELS_DEEP, "The read rewrote config"

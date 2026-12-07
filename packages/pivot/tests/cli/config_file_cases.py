@@ -18,3 +18,17 @@ STR_TAGGED_KEYS_INSIDE_A_VALUE = (
 TAGGED_DEFAULT_REMOTE_KEY = b"!custom default_remote: origin\n"
 # One mapping that two keys hold by an alias: shared, it holds no key that leads back to it
 SHARED_MAPPING = b"d: &d {a: 1}\nx: *d\ny: *d\n"
+# A text of 10,000 characters under the anchor `s`, then under `foo` a key that is a list of 50
+# aliases of that text, at line 3 and again at line 5: built whole, the key holds 500,000
+# characters, so a message that writes it is 50 times the file's size
+_LONG_TEXT = "x" * 10_000
+_LIST_OF_ALIASES = "[" + ", ".join(["*s"] * 50) + "]"
+LIST_KEY_OF_A_LONG_TEXT_TWICE = (
+    f"s: &s {_LONG_TEXT}\nfoo:\n  ? {_LIST_OF_ALIASES}\n  : 1\n  ? {_LIST_OF_ALIASES}\n  : 2\n"
+).encode()
+# The same file with a key that is a mapping holding one alias of the text
+MAPPING_KEY_OF_A_LONG_TEXT_TWICE = (
+    f"s: &s {_LONG_TEXT}\nfoo:\n  ? {{a: *s}}\n  : 1\n  ? {{a: *s}}\n  : 2\n"
+).encode()
+# A part of the text, which no message of these files shows
+LONG_TEXT_PART = _LONG_TEXT[:100]

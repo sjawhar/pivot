@@ -592,7 +592,7 @@ def test_deep_merge_combines_dicts() -> None:
     base = {"a": 1, "b": {"c": 2}}
     override = {"b": {"d": 3}, "e": 4}
 
-    result = io.deep_merge(base, override)
+    result = io.deep_merge(base, override, source=pathlib.Path("config.yaml"))
 
     assert result == {"a": 1, "b": {"c": 2, "d": 3}, "e": 4}
 
@@ -601,7 +601,7 @@ def test_deep_merge_override_wins() -> None:
     base = {"a": 1}
     override = {"a": 2}
 
-    result = io.deep_merge(base, override)
+    result = io.deep_merge(base, override, source=pathlib.Path("config.yaml"))
 
     assert result == {"a": 2}
 
@@ -610,6 +610,45 @@ def test_deep_merge_does_not_modify_base() -> None:
     base = {"a": {"b": 1}}
     override = {"a": {"c": 2}}
 
-    io.deep_merge(base, override)
+    io.deep_merge(base, override, source=pathlib.Path("config.yaml"))
 
     assert base == {"a": {"b": 1}}
+
+
+# 600 lists chained by aliases under `x`, each holding the one before it; the last, `a599`,
+# starts on line 601
+_LISTS_CHAINED_600_LEVELS_DEEP = "x:\n  a0: &a0 [1]\n" + "".join(
+    f"  a{level}: &a{level} [*a{level - 1}]\n" for level in range(1, 600)
+)
+
+
+@pytest.mark.parametrize(
+    ("base", "tail", "line"),
+    [
+        pytest.param({}, "foo: *a599\n", 601, id="list-at-its-anchor"),
+        pytest.param({}, "foo:\n  bar: *a599\n", 603, id="mapping-copied-whole"),
+        pytest.param({"foo": {}}, "foo:\n  bar: *a599\n", 601, id="list-in-a-merged-mapping"),
+        pytest.param(
+            {"foo": {}}, "foo:\n  bar: !!pairs [{k: *a599}]\n", 603, id="pairs-in-a-mapping"
+        ),
+        pytest.param({}, "foo: !!pairs [{k: *a599}]\n", 1, id="pairs-at-the-top-level"),
+    ],
+)
+def test_deep_merge_refuses_a_value_too_deep_to_copy_at_the_line_where_it_starts(
+    base: dict[str, Any], tail: str, line: int
+) -> None:
+    """A value of the file that Python's stack cannot copy is refused in the build error's words,
+    at the line where the value starts, ruamel's record of it: a list's, its anchor's for an
+    alias; a mapping's, copied whole when the base holds none at its key. A `!!pairs` value,
+    which ruamel builds as a plain list with no line, takes the line of the mapping that holds
+    it, and line 1 at the top level, which `load_config_file` gives as a plain dict."""
+    data = config_files.parse_yaml(
+        _LISTS_CHAINED_600_LEVELS_DEEP + tail, "config.yaml", as_dict=True
+    )
+
+    with pytest.raises(exceptions.ConfigError) as raised:
+        io.deep_merge(base, data, source=pathlib.Path("config.yaml"))
+
+    assert (
+        str(raised.value) == f"Invalid YAML in config.yaml: cannot build the value at line {line}"
+    )

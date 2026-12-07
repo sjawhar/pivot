@@ -437,6 +437,27 @@ def _helper_config_readers(scope: str, key: str = "core.state_dir") -> dict[str,
         ),
         pytest.param(
             "local",
+            config_file_cases.LIST_KEY_OF_A_LONG_TEXT_TWICE,
+            "duplicate key (a list) at lines 3 and 5",
+            (config_file_cases.LONG_TEXT_PART,),
+            id="list-key-of-a-long-text-twice",
+        ),
+        pytest.param(
+            "local",
+            config_file_cases.MAPPING_KEY_OF_A_LONG_TEXT_TWICE,
+            "duplicate key (a mapping) at lines 3 and 5",
+            (config_file_cases.LONG_TEXT_PART,),
+            id="mapping-key-of-a-long-text-twice",
+        ),
+        pytest.param(
+            "local",
+            b"foo:\n  ? {a: 1}\n  : 1\n  ? {a: 1}\n  : 2\n",
+            "duplicate key (a mapping) at lines 2 and 4",
+            ("ordereddict", "{'a'"),
+            id="mapping-key-twice",
+        ),
+        pytest.param(
+            "local",
             b"foo: !custom\n  a: 1\n  b: !!int nope\n",
             "cannot build the value at line 3",
             ("nope", "!custom"),
@@ -467,9 +488,11 @@ def test_a_duplicate_key_or_a_value_that_cannot_be_built_fails_each_read_naming_
     by its text, a key tagged `!!str` or under a tag the loader has no constructor for, such as
     `!custom`, `!!foo` or `!!value`, of the top level, of a mapping a merge key gives it, or of
     a top level that is an ordered map, by the remote name rule, any other key by the config key
-    rule), and no value, at any depth, in a mapping that is itself a key included. A key tagged
-    `!!str`, and a key YAML reads as `=` or tagged `!!value`, is the same key as its text, and a
-    second merge key is a duplicate whatever the first one merges. A value or key YAML cannot
+    rule), and no value, at any depth, in a mapping that is itself a key included; a key that is
+    a list or a mapping shows by its kind alone, `(a list)` or `(a mapping)`, unquoted, so the
+    output stays short whatever the key holds. A key tagged `!!str`, and a key YAML reads as `=`
+    or tagged `!!value`, is the same key as its text, and a second merge key is a duplicate
+    whatever the first one merges. A value or key YAML cannot
     build, whatever the failure (a text its tag does not fit, a list under a scalar's tag, an
     ordered map that holds a key twice, a key that cannot be hashed), fails the same reads with
     `cannot build the value at line <n>`, the line of that node, and neither the value nor the
@@ -482,11 +505,12 @@ def test_a_duplicate_key_or_a_value_that_cannot_be_built_fails_each_read_naming_
 
     proc = helpers.run_pivot(root, home, *_helper_config_readers(scope)[reader])
 
-    assert proc.returncode == 1, proc.stdout + proc.stderr
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1, output[:1_000]
+    assert len(output) < 1_000, output[:1_000]
     assert proc.stdout == "", proc.stdout
     expected = f"Error: Invalid YAML in {path}: {words.replace('<file>', str(path))}\n"
     assert proc.stderr == expected, proc.stderr
-    output = proc.stdout + proc.stderr
     assert [part for part in hidden if part in output] == [], output
     assert path.read_bytes() == raw_config, "The read rewrote config"
 
