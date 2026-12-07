@@ -7,11 +7,12 @@ from typing import TYPE_CHECKING, ClassVar, override
 import textual.app
 import textual.binding
 import textual.containers
+import textual.content
 import textual.css.query
 import textual.screen
 import textual.widgets
 
-from pivot import display
+from pivot_tui import markup
 from pivot_tui.widgets import status
 
 if TYPE_CHECKING:
@@ -62,20 +63,25 @@ class HistoryListScreen(textual.screen.ModalScreen[int | None]):
     def compose(self) -> textual.app.ComposeResult:  # pragma: no cover
         with textual.containers.Container(id="history-dialog"):
             yield textual.widgets.Static(
-                f"[bold]History: {display.escape_markup(self._stage_name)}[/]", id="history-title"
+                markup.content("[bold]History: $name[/]", name=self._stage_name),
+                id="history-title",
             )
             yield textual.widgets.Static(self._render_table(), id="history-table")
-            yield textual.widgets.Static("[j/k] navigate  [Enter] select  [G] live  [Esc] cancel")
+            yield textual.widgets.Static(
+                "[j/k] navigate  [Enter] select  [G] live  [Esc] cancel", markup=False
+            )
 
-    def _render_table(self) -> str:  # pragma: no cover
-        """Render history entries as Rich markup table."""
+    def _render_table(self) -> textual.content.Content:
+        """Render history entries as a table of Textual content."""
         if not self._history:
-            return "[dim]No history entries[/]"
+            return markup.content("[dim]No history entries[/]")
 
-        lines = list[str]()
+        lines = list[textual.content.Content]()
         # Header
-        lines.append("[dim]  #  │ Time     │ Duration │ Status  │ Reason[/]")
-        lines.append("[dim]─────┼──────────┼──────────┼─────────┼────────────────────[/]")
+        lines.append(markup.content("[dim]  #  │ Time     │ Duration │ Status  │ Reason[/]"))
+        lines.append(
+            markup.content("[dim]─────┼──────────┼──────────┼─────────┼────────────────────[/]")
+        )
 
         for idx, entry in enumerate(self._history):
             # Format time as HH:MM:SS
@@ -89,7 +95,6 @@ class HistoryListScreen(textual.screen.ModalScreen[int | None]):
 
             # Truncate reason
             reason = entry.reason[:20] if len(entry.reason) > 20 else entry.reason
-            reason_escaped = display.escape_markup(reason)
 
             # Selection indicator
             is_selected = idx == self._selected_idx
@@ -106,10 +111,12 @@ class HistoryListScreen(textual.screen.ModalScreen[int | None]):
 
             # Build row
             num_str = f"{idx + 1:3}"
-            row = f"{prefix}{num_str} │ {time_str} │ {duration_str} │ {status_str} │ {reason_escaped}{suffix}"
-            lines.append(row)
+            row = (
+                f"{prefix}{num_str} │ {time_str} │ {duration_str} │ {status_str} │ $reason{suffix}"
+            )
+            lines.append(markup.content(row, reason=reason))
 
-        return "\n".join(lines)
+        return textual.content.Content("\n").join(lines)
 
     def _update_table(self) -> None:  # pragma: no cover
         """Update the table display after selection change."""

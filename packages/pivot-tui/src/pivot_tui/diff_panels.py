@@ -15,14 +15,14 @@ from typing import Literal, assert_never, override
 
 import textual.app
 import textual.containers
+import textual.content
 import textual.css.query
 import textual.widgets
 
-from pivot import display, types
+from pivot import types
 from pivot.types import (
     ChangeType,
     CodeChange,
-    DataDiffResult,
     DepChange,
     MetricValue,
     OutputChange,
@@ -30,6 +30,7 @@ from pivot.types import (
     StageExplanation,
     StageStatus,
 )
+from pivot_tui import markup
 
 logger = logging.getLogger(__name__)
 
@@ -56,16 +57,6 @@ def _get_indicator(change_type: ChangeType | None) -> str:
             return _INDICATOR_REMOVED
         case _ as unreachable:  # pyright: ignore[reportUnnecessaryComparison]
             assert_never(unreachable)
-
-
-def _escape_padded(text: str, width: int) -> str:
-    """Pad text to width, then escape for Rich markup.
-
-    Uses simple ljust() padding - works for ASCII/typical paths. For proper handling
-    of multi-cell characters (emojis, CJK), use rich.cells.cell_len() instead.
-    Kept simple since paths/identifiers rarely contain wide characters.
-    """
-    return display.escape_markup(text.ljust(width))
 
 
 def _truncate_hash(hash_str: str | None, length: int = 8) -> str:
@@ -227,11 +218,11 @@ class _SelectableExpandablePanel(textual.containers.Horizontal):
         if not self._item_ids:
             item_list.update(self._render_empty_state())
         else:
-            lines = list[str]()
+            lines = list[textual.content.Content]()
             for idx, item_id in enumerate(self._item_ids):
                 is_selected = idx == self._selected_idx
                 lines.append(self._render_item_row(item_id, is_selected))
-            item_list.update("\n".join(lines))
+            item_list.update(textual.content.Content("\n").join(lines))
 
         # Update detail pane
         if not self._item_ids:
@@ -245,11 +236,11 @@ class _SelectableExpandablePanel(textual.containers.Horizontal):
         """Build and return list of item IDs in display order."""
         raise NotImplementedError
 
-    def _render_item_row(self, _item_id: str, _is_selected: bool) -> str:
+    def _render_item_row(self, _item_id: str, _is_selected: bool) -> textual.content.Content:
         """Render a single item row for the list."""
         raise NotImplementedError
 
-    def _render_detail_content(self, _item_id: str) -> str:
+    def _render_detail_content(self, _item_id: str) -> textual.content.Content:
         """Render detail content for the selected item."""
         raise NotImplementedError
 
@@ -273,7 +264,7 @@ class _SelectableExpandablePanel(textual.containers.Horizontal):
 
     def _append_hash_detail(
         self,
-        lines: list[str],
+        lines: list[textual.content.Content],
         old_hash: str | None,
         new_hash: str | None,
         change_type: ChangeType | None,
@@ -282,13 +273,13 @@ class _SelectableExpandablePanel(textual.containers.Horizontal):
         if self._detail_expanded:
             lines.extend(
                 [
-                    f"Old hash: {display.escape_markup(old_hash or '(none)')}",
-                    f"New hash: {display.escape_markup(new_hash or '(none)')}",
+                    markup.content("Old hash: $old", old=old_hash or "(none)"),
+                    markup.content("New hash: $new", new=new_hash or "(none)"),
                 ]
             )
         else:
-            lines.append(_format_hash_change(old_hash, new_hash, change_type))
-            lines.extend(["", "[dim]\\[Enter] Expand[/]"])
+            lines.append(markup.content(_format_hash_change(old_hash, new_hash, change_type)))
+            lines.extend([textual.content.Content(), markup.content("[dim]\\[Enter] Expand[/]")])
 
 
 class InputDiffPanel(_SelectableExpandablePanel):
@@ -350,7 +341,7 @@ class InputDiffPanel(_SelectableExpandablePanel):
         return items
 
     @override
-    def _render_item_row(self, item_id: str, is_selected: bool) -> str:  # pragma: no cover
+    def _render_item_row(self, item_id: str, is_selected: bool) -> textual.content.Content:
         """Render a single item row."""
         prefix = "[reverse]" if is_selected else ""
         suffix = "[/]" if is_selected else ""
@@ -367,8 +358,14 @@ class InputDiffPanel(_SelectableExpandablePanel):
                         change["new_hash"],
                         change["change_type"],
                     )
-                    return f"{prefix}{indicator} {_escape_padded(str(change['key']), 25)} {hash_display}{suffix}"
-                return f"{prefix}{_INDICATOR_UNCHANGED} {_escape_padded(item_key, 25)} (unknown){suffix}"
+                    return markup.content(
+                        f"{prefix}{indicator} $key {hash_display}{suffix}",
+                        key=str(change["key"]).ljust(25),
+                    )
+                return markup.content(
+                    f"{prefix}{_INDICATOR_UNCHANGED} $key (unknown){suffix}",
+                    key=item_key.ljust(25),
+                )
 
             case "dep":
                 change = self._find_dep_change(item_key)
@@ -380,11 +377,15 @@ class InputDiffPanel(_SelectableExpandablePanel):
                         change["new_hash"],
                         change["change_type"],
                     )
-                    return (
-                        f"{prefix}{indicator} {_escape_padded(item_key, 25)} {hash_display}{suffix}"
+                    return markup.content(
+                        f"{prefix}{indicator} $key {hash_display}{suffix}",
+                        key=item_key.ljust(25),
                     )
                 # Unchanged dep
-                return f"{prefix}{_INDICATOR_UNCHANGED} {_escape_padded(item_key, 25)} (unchanged){suffix}"
+                return markup.content(
+                    f"{prefix}{_INDICATOR_UNCHANGED} $key (unchanged){suffix}",
+                    key=item_key.ljust(25),
+                )
 
             case "param":
                 change = self._find_param_change(item_key)
@@ -398,21 +399,29 @@ class InputDiffPanel(_SelectableExpandablePanel):
                     )
                     match change["change_type"]:
                         case ChangeType.ADDED:
-                            val_display = f"(none) -> {display.escape_markup(new_val)}"
+                            val_display = "(none) -> $new"
                         case ChangeType.REMOVED:
-                            val_display = f"{display.escape_markup(old_val)} -> (deleted)"
+                            val_display = "$old -> (deleted)"
                         case ChangeType.MODIFIED:
-                            val_display = f"{display.escape_markup(old_val)} -> {display.escape_markup(new_val)}"
+                            val_display = "$old -> $new"
                         case _ as unreachable:  # pyright: ignore[reportUnnecessaryComparison]
                             assert_never(unreachable)
-                    return f"{prefix}{indicator} {_escape_padded(str(change['key']), 25)} {val_display}{suffix}"
-                return f"{prefix}{_INDICATOR_UNCHANGED} {_escape_padded(item_key, 25)} (unknown){suffix}"
+                    return markup.content(
+                        f"{prefix}{indicator} $key {val_display}{suffix}",
+                        key=str(change["key"]).ljust(25),
+                        old=old_val,
+                        new=new_val,
+                    )
+                return markup.content(
+                    f"{prefix}{_INDICATOR_UNCHANGED} $key (unknown){suffix}",
+                    key=item_key.ljust(25),
+                )
 
             case _:
-                return f"{prefix}{display.escape_markup(item_id)}{suffix}"
+                return markup.content(f"{prefix}$item{suffix}", item=item_id)
 
     @override
-    def _render_detail_content(self, item_id: str) -> str:  # pragma: no cover
+    def _render_detail_content(self, item_id: str) -> textual.content.Content:
         """Render detail content for the selected item."""
         item_type, item_key = item_id.split(":", 1)
 
@@ -424,69 +433,71 @@ class InputDiffPanel(_SelectableExpandablePanel):
             case "param":
                 return self._render_param_detail(item_key)
             case _:
-                return "[dim]Unknown item type[/]"
+                return markup.content("[dim]Unknown item type[/]")
 
-    def _render_code_detail(self, key: str) -> str:  # pragma: no cover
+    def _render_code_detail(self, key: str) -> textual.content.Content:
         """Render detail for a code change."""
         change = self._find_code_change(key)
         if not change:
-            return "[dim]No changes[/]"
+            return markup.content("[dim]No changes[/]")
 
         lines = [
-            f"[bold]{display.escape_markup(str(change['key']))}[/]",
-            "",
-            "Type: Code fingerprint",
-            f"Status: {self._format_status(change['change_type'])}",
-            "",
+            markup.content("[bold]$key[/]", key=str(change["key"])),
+            textual.content.Content(),
+            textual.content.Content("Type: Code fingerprint"),
+            markup.content(f"Status: {self._format_status(change['change_type'])}"),
+            textual.content.Content(),
         ]
         self._append_hash_detail(
             lines, change["old_hash"], change["new_hash"], change["change_type"]
         )
-        return "\n".join(lines)
+        return textual.content.Content("\n").join(lines)
 
-    def _render_dep_detail(self, path: str) -> str:  # pragma: no cover
+    def _render_dep_detail(self, path: str) -> textual.content.Content:
         """Render detail for a dependency change."""
         change = self._find_dep_change(path)
 
         if not change:
-            return f"[bold]{display.escape_markup(path)}[/]\n\n[dim]No changes[/]"
+            return markup.content("[bold]$path[/]\n\n[dim]No changes[/]", path=path)
 
         lines = [
-            f"[bold]{display.escape_markup(path)}[/]",
-            "",
-            "Type: Dependency",
-            f"Status: {self._format_status(change['change_type'])}",
-            "",
+            markup.content("[bold]$path[/]", path=path),
+            textual.content.Content(),
+            textual.content.Content("Type: Dependency"),
+            markup.content(f"Status: {self._format_status(change['change_type'])}"),
+            textual.content.Content(),
         ]
         self._append_hash_detail(
             lines, change["old_hash"], change["new_hash"], change["change_type"]
         )
-        return "\n".join(lines)
+        return textual.content.Content("\n").join(lines)
 
-    def _render_param_detail(self, key: str) -> str:  # pragma: no cover
+    def _render_param_detail(self, key: str) -> textual.content.Content:
         """Render detail for a parameter change."""
         change = self._find_param_change(key)
 
         if not change:
-            return f"[bold]{display.escape_markup(key)}[/]\n\n[dim]No changes[/]"
+            return markup.content("[bold]$key[/]\n\n[dim]No changes[/]", key=key)
 
         lines = [
-            f"[bold]{display.escape_markup(str(change['key']))}[/]",
-            "",
-            "Type: Parameter",
-            f"Status: {self._format_status(change['change_type'])}",
-            "",
+            markup.content("[bold]$key[/]", key=str(change["key"])),
+            textual.content.Content(),
+            textual.content.Content("Type: Parameter"),
+            markup.content(f"Status: {self._format_status(change['change_type'])}"),
+            textual.content.Content(),
         ]
 
         old_val = change["old_value"]
         new_val = change["new_value"]
+        old_display = repr(old_val) if old_val is not None else "(none)"
+        new_display = repr(new_val) if new_val is not None else "(none)"
 
         if self._detail_expanded:
             # Show full values in expanded view
             lines.extend(
                 [
-                    f"Old value: {display.escape_markup(repr(old_val)) if old_val is not None else '(none)'}",
-                    f"New value: {display.escape_markup(repr(new_val)) if new_val is not None else '(none)'}",
+                    markup.content("Old value: $value", value=old_display),
+                    markup.content("New value: $value", value=new_display),
                 ]
             )
             # Add delta for numeric values
@@ -499,16 +510,14 @@ class InputDiffPanel(_SelectableExpandablePanel):
                 else:
                     pct = 0.0  # 0 -> 0 is no change
                 sign = "+" if delta >= 0 else ""
-                lines.append(f"Delta: {sign}{delta} ({sign}{pct:.1f}%)")
+                lines.append(textual.content.Content(f"Delta: {sign}{delta} ({sign}{pct:.1f}%)"))
         else:
-            old_display = display.escape_markup(repr(old_val)) if old_val is not None else "(none)"
-            new_display = display.escape_markup(repr(new_val)) if new_val is not None else "(none)"
-            lines.append(f"{old_display} -> {new_display}")
+            lines.append(markup.content("$old -> $new", old=old_display, new=new_display))
 
         if not self._detail_expanded:
-            lines.extend(["", "[dim]\\[Enter] Expand[/]"])
+            lines.extend([textual.content.Content(), markup.content("[dim]\\[Enter] Expand[/]")])
 
-        return "\n".join(lines)
+        return textual.content.Content("\n").join(lines)
 
     @override
     def _is_changed(self, item_id: str) -> bool:
@@ -605,7 +614,7 @@ class OutputDiffPanel(_SelectableExpandablePanel):
         return items
 
     @override
-    def _render_item_row(self, item_id: str, is_selected: bool) -> str:  # pragma: no cover
+    def _render_item_row(self, item_id: str, is_selected: bool) -> textual.content.Content:
         """Render a single item row."""
         prefix = "[reverse]" if is_selected else ""
         suffix = "[/]" if is_selected else ""
@@ -615,8 +624,9 @@ class OutputDiffPanel(_SelectableExpandablePanel):
 
         if not change:
             # Paths from RPC events are already relative
-            return (
-                f"{prefix}{_INDICATOR_UNCHANGED} {_escape_padded(item_path, 25)} (unknown){suffix}"
+            return markup.content(
+                f"{prefix}{_INDICATOR_UNCHANGED} $key (unknown){suffix}",
+                key=item_path.ljust(25),
             )
 
         indicator = _get_indicator(change["change_type"])
@@ -624,28 +634,28 @@ class OutputDiffPanel(_SelectableExpandablePanel):
             change["old_hash"], change["new_hash"], change["change_type"]
         )
 
-        display = types.identity_key(change["identity"])
-        return f"{prefix}{indicator} {_escape_padded(display, 25)} {hash_display}{suffix}"
+        key = types.identity_key(change["identity"])
+        return markup.content(f"{prefix}{indicator} $key {hash_display}{suffix}", key=key.ljust(25))
 
     @override
-    def _render_detail_content(self, item_id: str) -> str:  # pragma: no cover
+    def _render_detail_content(self, item_id: str) -> textual.content.Content:
         """Render detail content for the selected item."""
         _, item_path = item_id.split(":", 1)
         change = self._find_output_change(item_path)
 
         if not change:
-            return "[dim]No changes[/]"
+            return markup.content("[dim]No changes[/]")
 
         # item_type is always one of OutputType values from _build_items
         item_type: OutputType = change["output_type"]
         type_label = self._get_type_label(item_type)
 
         lines = [
-            f"[bold]{display.escape_markup(types.identity_key(change['identity']))}[/]",
-            "",
-            f"Type: {type_label}",
-            f"Status: {self._format_status(change['change_type'])}",
-            "",
+            markup.content("[bold]$key[/]", key=types.identity_key(change["identity"])),
+            textual.content.Content(),
+            textual.content.Content(f"Type: {type_label}"),
+            markup.content(f"Status: {self._format_status(change['change_type'])}"),
+            textual.content.Content(),
         ]
 
         self._append_hash_detail(
@@ -654,10 +664,10 @@ class OutputDiffPanel(_SelectableExpandablePanel):
 
         # TODO: data-level diff via RPC (PivotClient.diff_output)
         if self._detail_expanded and change["change_type"] is not None:
-            lines.append("")
-            lines.append("[dim]Data-level diff available via `pivot diff`[/]")
+            lines.append(textual.content.Content())
+            lines.append(markup.content("[dim]Data-level diff available via `pivot diff`[/]"))
 
-        return "\n".join(lines)
+        return textual.content.Content("\n").join(lines)
 
     @override
     def _is_changed(self, item_id: str) -> bool:
@@ -701,95 +711,6 @@ class OutputDiffPanel(_SelectableExpandablePanel):
                 return f"[dim]({sign}{delta:.4f})[/]"
             return f"[dim]({sign}{delta})[/]"
         return ""
-
-    def _format_diff_result(
-        self, result: DataDiffResult, change: OutputChange
-    ) -> str:  # pragma: no cover
-        """Format DataDiffResult as Rich markup text."""
-        lines = list[str]()
-
-        # Header
-        lines.append(f"[bold]{display.escape_markup(result['path'])}[/]")
-        lines.append("")
-        lines.append(f"Type: {self._get_type_label(change['output_type'])}")
-        lines.append(f"Status: {self._format_status(change['change_type'])}")
-        lines.append("")
-
-        # Summary
-        old_rows = result["old_rows"]
-        new_rows = result["new_rows"]
-        if old_rows is not None and new_rows is not None:
-            delta = new_rows - old_rows
-            sign = "+" if delta >= 0 else ""
-            lines.append(f"[bold]Rows:[/] {old_rows} → {new_rows} ({sign}{delta})")
-        elif old_rows is None and new_rows is not None:
-            lines.append(f"[bold]Rows:[/] (new) {new_rows}")
-        elif old_rows is not None and new_rows is None:
-            lines.append(f"[bold]Rows:[/] {old_rows} → (deleted)")
-
-        # Column changes
-        old_cols = result["old_cols"]
-        new_cols = result["new_cols"]
-        if old_cols is not None and new_cols is not None:
-            old_count = len(old_cols)
-            new_count = len(new_cols)
-            if old_count != new_count:
-                delta = new_count - old_count
-                sign = "+" if delta >= 0 else ""
-                lines.append(f"[bold]Columns:[/] {old_count} → {new_count} ({sign}{delta})")
-
-        # Reorder only
-        if result["reorder_only"]:
-            lines.append("")
-            lines.append("[yellow]Row order changed (content identical)[/]")
-
-        # Schema changes
-        if result["schema_changes"]:
-            lines.append("")
-            lines.append("[bold]Schema Changes:[/]")
-            for schema_change in result["schema_changes"][:20]:
-                indicator = _get_indicator(schema_change["change_type"])
-                col = display.escape_markup(str(schema_change["column"]))
-                old_dtype = schema_change["old_dtype"] or "(none)"
-                new_dtype = schema_change["new_dtype"] or "(none)"
-                match schema_change["change_type"]:
-                    case ChangeType.ADDED:
-                        lines.append(f"  {indicator} {col} [dim](new: {new_dtype})[/]")
-                    case ChangeType.REMOVED:
-                        lines.append(f"  {indicator} {col} [dim](was: {old_dtype})[/]")
-                    case ChangeType.MODIFIED:
-                        lines.append(f"  {indicator} {col} [dim]{old_dtype} → {new_dtype}[/]")
-                    case _ as unreachable:  # pyright: ignore[reportUnnecessaryComparison]
-                        assert_never(unreachable)
-            if len(result["schema_changes"]) > 20:
-                lines.append(f"  [dim]... and {len(result['schema_changes']) - 20} more[/]")
-
-        # Row changes
-        if result["row_changes"]:
-            lines.append("")
-            total = len(result["row_changes"])
-            lines.append(f"[bold]Row Changes:[/] ({total} shown)")
-            for row_change in result["row_changes"][:50]:
-                indicator = _get_indicator(row_change["change_type"])
-                key = display.escape_markup(str(row_change["key"]))
-                lines.append(f"  {indicator} {key}")
-            if total > 50:
-                lines.append(f"  [dim]... and {total - 50} more[/]")
-
-        # Truncation notice
-        if result["truncated"]:
-            lines.append("")
-            lines.append("[dim]Large file - showing sample only[/]")
-
-        if result["summary_only"]:
-            lines.append("")
-            lines.append("[dim]No row-level diff available for this file type[/]")
-
-        # Navigation hint
-        lines.append("")
-        lines.append("[dim]n/N: next/prev change │ Esc: close[/]")
-
-        return "\n".join(lines)
 
     @override
     def _render_empty_state(self) -> str:

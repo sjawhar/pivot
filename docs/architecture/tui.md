@@ -183,6 +183,17 @@ The Input and Output tabs show changes with a split-view layout:
 
 Change indicators: `[~]` modified, `[+]` added, `[-]` removed, `[ ]` unchanged
 
+## Text from outside the TUI
+
+Stage names, log lines, paths, parameter values, history reasons, filters, watch messages and server errors use literal text. Existing truncation, padding, parameter `repr()` and filter lower-casing still apply. Each reader uses its own route:
+
+- **Rich:** the log panel and data-diff tables use `pivot.display.rich_text` to build `rich.text.Text` values. Rich does not parse these values for markup or emoji codes.
+- **Textual:** the stage list, detail header, Input and Output panels, history screen and data-diff summary use `textual.content.Content`. `pivot_tui.markup.content` parses a template that contains only Pivot's own markup. Outside values enter through `$name` variables after that parse, so their characters cannot become markup.
+- **The window title:** Textual displays titles without markup. Watch messages use `pivot.display.escape_control` alone.
+- **Notifications:** dynamic messages pass `markup=False`. Server errors use `pivot.display.escape_control` with line breaks kept.
+
+These helpers show control characters as visible `\xNN` text. Notifications retain the line breaks in server errors.
+
 ## Keyboard Shortcuts
 
 ### Stage Navigation
