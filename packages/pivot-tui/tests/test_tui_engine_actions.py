@@ -8,9 +8,15 @@ from typing import TYPE_CHECKING, Literal, cast, final
 
 import anyio
 import pytest
+import textual.content
+import textual.style
+import textual.widgets
 
+import markup_rows
 import pivot_tui.client
 import pivot_tui.rpc_client_impl
+import pivot_tui.testing
+import pivot_tui_test_helpers
 from pivot.types import (
     StageExplanation,
     StageStatus,
@@ -732,3 +738,148 @@ async def test_keep_going_prefix_stays_on_every_watch_title(
         await app.workers.wait_for_complete()
 
         assert app.title == _KEEP_GOING_PREFIX + title, "the new title keeps the prefix"
+
+
+# =============================================================================
+# A watch message in the title and a server's error text in a notification
+# =============================================================================
+
+
+@dataclasses.dataclass(frozen=True)
+class _WatchTitle:
+    """A watch status whose message the window title shows, after the title's own mark."""
+
+    status: WatchStatus
+    mark: str
+
+
+_WATCH_TITLES = {
+    "detecting": _WatchTitle(WatchStatus.DETECTING, "[▶] "),
+    "error": _WatchTitle(WatchStatus.ERROR, "[!] "),
+}
+
+
+async def _helper_title_shown(
+    status: WatchStatus, message: str
+) -> tuple[float, textual.content.Content]:
+    """Seconds from the post of a watch message of ``status`` and ``message`` until the header
+    shows the title, and the title it shows: the app runs in watch mode, and the message comes
+    as the event poller posts it."""
+    app = run_tui.PivotApp(stage_names=_STAGES, watch_mode=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _helper_settle(app, pilot)
+        start = time.perf_counter()
+        await _helper_posting(_helper_watch(status, message))(app)
+        await pilot.pause()
+        title = app.query_one("HeaderTitle", textual.widgets.Static).visual
+        seconds = time.perf_counter() - start
+    assert isinstance(title, textual.content.Content), f"the header draws {title!r}"
+    return seconds, title
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("title", "message", "shown"),
+    [
+        pytest.param(title, row.text, row.shown, id=f"{title_id}-{row.row}")
+        for title_id, title in _WATCH_TITLES.items()
+        for row in markup_rows.AT_THE_END
+    ],
+)
+async def test_a_watch_message_shows_in_the_title_as_given(
+    title: _WatchTitle, message: str, shown: str
+) -> None:
+    """The window title shows the watch message as given after its mark: the title reads no
+    markup, so no character of the message is read as a tag and none is added to it."""
+    _, drawn = await _helper_title_shown(title.status, message)
+
+    assert markup_rows.merged(drawn.render(end="")) == [
+        (f"{title.mark}{shown}", textual.style.Style.null())
+    ], "the title's text and styles, as the header draws them"
+
+
+@dataclasses.dataclass(frozen=True)
+class _Refusal:
+    """A request that an action sends in watch mode, and the words the notification of the
+    engine's refusal shows before the engine's error text."""
+
+    method: str
+    action: str
+    words: str
+
+
+_REFUSALS = {
+    "on-error": _Refusal("set_on_error", "toggle_keep_going", "Keep-going toggle failed: "),
+    "commit": _Refusal("commit", "commit", "Commit failed: "),
+    "run": _Refusal("run", "force_rerun_stage", ""),
+}
+# The JSON-RPC code of an engine's own error
+_SERVER_ERROR = -32000
+
+
+async def _helper_error_notification(
+    socket_path: pathlib.Path, refusal: _Refusal, text: str
+) -> tuple[float, textual.content.Content]:
+    """Seconds from the action until the notification of the engine's refusal mounts and renders,
+    and what that notification draws: the app runs in watch mode against a fake server, which
+    answers the request with ``text`` as its error's message."""
+    server = pivot_tui.testing.FakeRpcServer()
+    server.inject_error(refusal.method, _SERVER_ERROR, text)
+    await server.start(socket_path)
+    try:
+        await pivot_tui_test_helpers.wait_for_socket(socket_path)
+        app = run_tui.PivotApp(stage_names=_STAGES, watch_mode=True, socket_path=socket_path)
+        async with app.run_test(size=(120, 40), notifications=True) as pilot:
+            await _helper_settle(app, pilot)
+            start = time.perf_counter()
+            await app.run_action(refusal.action)
+            await app.workers.wait_for_complete()
+            # Yield until ToastRack mounts the Toast without waiting for the compositor to wrap
+            # a 200,000-character Toast into thousands of 60-column screen lines.
+            deadline = time.monotonic() + _WAIT_SECONDS
+            toasts = list(app.screen.query("Toast.-error"))
+            while not toasts:
+                if time.monotonic() > deadline:
+                    pytest.fail(f"Timed out after {_WAIT_SECONDS} s waiting for error toast")
+                await anyio.sleep(0)
+                toasts = list(app.screen.query("Toast.-error"))
+            drawn = [toast.render() for toast in toasts]
+            seconds = time.perf_counter() - start
+    finally:
+        await server.stop()
+    assert len(drawn) == 1, f"one error notification, got {drawn!r}"
+    notification = drawn[0]
+    assert isinstance(notification, textual.content.Content), f"it draws {notification!r}"
+    return seconds, notification
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "text", "notified"),
+    [
+        *(
+            pytest.param(refusal, row.text, row.notified, id=f"{refusal_id}-{row.row}")
+            for refusal_id, refusal in _REFUSALS.items()
+            for row in markup_rows.AT_THE_END
+        ),
+        *(
+            pytest.param(
+                refusal,
+                markup_rows.EMPTY_SERVER_TEXT.text,
+                markup_rows.EMPTY_SERVER_TEXT.shown,
+                id=f"{refusal_id}-{markup_rows.EMPTY_SERVER_TEXT.case}",
+            )
+            for refusal_id, refusal in _REFUSALS.items()
+        ),
+    ],
+)
+async def test_a_server_error_shows_in_its_notification_as_given(
+    tmp_path: pathlib.Path, refusal: _Refusal, text: str, notified: str
+) -> None:
+    """The notification of the engine's refusal shows the engine's error text as given after its
+    own words, with each line break it holds, and drawing it raises nothing."""
+    _, drawn = await _helper_error_notification(tmp_path / "pivot.sock", refusal, text)
+
+    assert markup_rows.merged(drawn.render(end="")) == markup_rows.merged(
+        [(f"{refusal.words}{notified}", textual.style.Style.null())]
+    ), "the notification's text and styles, as it draws them"
