@@ -154,8 +154,13 @@ says its order of forms and questions.
   what a stale one does: `REFUSE` for `pivot verify`, `QUIET` for a stage the command does not run.
   Where a cache was read and could not give the listing, the refusal is
   `ListingUnavailableError` (its docstring says where), which a restore under
-  `repro --all --keep-going` tolerates (`executor/tracked_restore.py`); every other refusal is a
-  plain `CorruptListingError`.
+  `repro --all --keep-going` tolerates (`executor/tracked_restore.py`). Every other refusal is a
+  `CorruptListingError` of its own kind: `ListingCollisionError` when the committed listing and
+  the cache's copy both hash to the record and differ, `CachedListingHashError` when the cache's
+  copy does not hash to the hash it is stored under, `ListingRecordMismatchError` when the bytes
+  hash to the record but do not decode or do not hold its file count and size (`listing.parse`),
+  and a plain `CorruptListingError` when a committed listing is refused with no cache or at once
+  (`REFUSE`). A prefix directory of the cache that cannot be searched raises its `OSError`.
 
 ### Objects read by hash
 

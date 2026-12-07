@@ -430,13 +430,27 @@ class ListingUnavailableError(CorruptListingError):
 
 class ListingCollisionError(CorruptListingError):
     """A committed listing file and the cache's listing object both hash to the directory hash
-    but hold different bytes: pivot cannot tell which one is the directory's listing."""
+    but hold different bytes: pivot cannot tell which one is the directory's listing. Every
+    handler of ``CorruptListingError`` catches it; only ``repro --tui``'s shutdown text, which
+    names the error's class (``cli._run_common.run_tui_with_engine``), shows
+    ``ListingCollisionError`` where earlier releases showed ``CorruptListingError``."""
+
+
+class CachedListingHashError(CorruptListingError):
+    """The cache's listing object holds bytes that do not hash to the directory hash it is
+    stored under (``storage.listing``). Every handler of ``CorruptListingError`` catches it;
+    only ``repro --tui``'s shutdown text, which names the error's class
+    (``cli._run_common.run_tui_with_engine``), shows ``CachedListingHashError`` where earlier
+    releases showed ``CorruptListingError``."""
 
 
 class ListingRecordMismatchError(CorruptListingError):
     """The listing's bytes hash to the directory hash its record names, but they do not decode,
     or they list another file count or size than the record holds: the listing is that
-    directory's, and the record (or this pivot) is what does not fit."""
+    directory's, and the record (or this pivot) is what does not fit. Every handler of
+    ``CorruptListingError`` catches it; only ``repro --tui``'s shutdown text, which names the
+    error's class (``cli._run_common.run_tui_with_engine``), shows
+    ``ListingRecordMismatchError`` where earlier releases showed ``CorruptListingError``."""
 
 
 class ListingMissingError(CacheError):

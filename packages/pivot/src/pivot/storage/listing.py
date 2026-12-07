@@ -447,7 +447,9 @@ def _read_cached(
     its bytes checked against ``record`` (``check``), or None with no cache or no such object.
     The lookup's ``OSError`` (a prefix directory this user cannot search) is raised as it is,
     as 0.10.4 raised it. An object that cannot be read raises ``ListingUnavailableError`` from
-    the ``OSError``, with the message 0.10.4's ``CorruptListingError`` gave."""
+    the ``OSError``, with the message 0.10.4's ``CorruptListingError`` gave. An object whose
+    bytes do not hash to ``record`` raises ``CachedListingHashError``, with ``check``'s
+    message."""
     if cache_dir is None:
         return None
     cached = cache.resolve_cache_object_path(cache_dir, record["hash"], notice=notice)
@@ -460,7 +462,11 @@ def _read_cached(
         return None
     except OSError as e:
         raise exceptions.ListingUnavailableError(f"{cached}: cannot be read ({e})") from e
-    return _CachedListing(check(data, record, cached), cached)
+    try:
+        checked = check(data, record, cached)
+    except exceptions.CorruptListingError as e:
+        raise exceptions.CachedListingHashError(str(e)) from e
+    return _CachedListing(checked, cached)
 
 
 def _resolve(
@@ -489,8 +495,8 @@ def _resolve(
     ``ListingUnavailableError`` (whose docstring says where); without one, the committed file's
     own refusal is raised. The cache object's lookup raises its ``OSError`` as it is
     (``_read_cached``). Every other refusal, a collision (``ListingCollisionError``), a cache
-    object whose bytes do not hash to ``record``, or a committed file refused at once, is a
-    ``CorruptListingError`` of its own kind.
+    object whose bytes do not hash to ``record`` (``CachedListingHashError``), or a committed
+    file refused at once, is a ``CorruptListingError`` of its own kind.
     """
     notice = on_stale is not OnStale.QUIET
     if found is not None:

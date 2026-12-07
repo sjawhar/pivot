@@ -2,8 +2,9 @@
 
 A test publishes objects and whole-directory trees as a stage does (``publish``,
 ``publish_tree``), links an output to a tree as a whole-directory symlink checkout does
-(``link_tree``), writes the records that name them (``write_lock``), runs `pivot gc` through
-the CLI (``run``, ``run_json``) and reads what the cache still holds (``keys``, ``trees``).
+(``link_tree``), writes the records that name them (``write_lock``, ``write_run_cache_row``)
+and the runs a history prune counts (``record_runs``), runs `pivot gc` through the CLI
+(``run``, ``run_json``) and reads what the cache still holds (``keys``, ``trees``).
 """
 
 from __future__ import annotations
@@ -11,8 +12,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, TypedDict
 
-from pivot import cli, project, types
-from pivot.storage import cache, gc, listing, lock, naming
+from pivot import cli, project, run_history, types
+from pivot.storage import cache, gc, listing, lock, naming, state
 
 if TYPE_CHECKING:
     import pathlib
@@ -136,6 +137,48 @@ def write_lock(
         hashed_dirs=hashed_dirs,
         cache_dir=space["object_root"],
     )
+
+
+def write_run_cache_row(
+    space: Workspace, hash_info: types.HashInfo, run_id: str | None = None
+) -> None:
+    """Write a run-cache row as `pivot commit` files one: under a run ID that no recorded run
+    has, ``run_id`` or else a new one (``run_history.generate_run_id``)."""
+    with state.StateDB(space["state_dir"]) as db:
+        db.apply_deferred_writes(
+            STAGE,
+            [],
+            types.DeferredWrites(
+                run_cache_input_hash="0123456789abcdef",
+                run_cache_entry=run_history.RunCacheEntry(
+                    run_id=run_id or run_history.generate_run_id(),
+                    output_hashes=[
+                        run_history.output_hash_to_entry("data/demo/train.txt", hash_info)
+                    ],
+                ),
+            ),
+        )
+
+
+# Three runs to record, two seconds apart and in order, as `generate_run_id` names them; a
+# retention below 3 prunes the oldest and keeps the newest `retention` of them.
+AGED_RUNS = ("20260101_000001_00000001", "20260101_000003_00000003", "20260101_000005_00000005")
+
+
+def record_runs(space: Workspace, run_ids: tuple[str, ...]) -> None:
+    """Record one empty run (``run_history.RunManifest``) under each of ``run_ids``."""
+    with state.StateDB(space["state_dir"]) as db:
+        for run_id in run_ids:
+            db.write_run(
+                run_history.RunManifest(
+                    run_id=run_id,
+                    started_at="2026-01-01T00:00:00Z",
+                    ended_at="2026-01-01T00:00:01Z",
+                    targeted_stages=[],
+                    execution_order=[],
+                    stages={},
+                )
+            )
 
 
 def run(runner: click.testing.CliRunner, *args: str) -> click.testing.Result:
