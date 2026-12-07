@@ -153,6 +153,45 @@ def test_redact_remote_url_shows_nothing_without_a_scheme(url: str) -> None:
 
 
 # =============================================================================
+# redact_config_key
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("key", "shown"),
+    [
+        pytest.param("https://someuser@h", "https://***", id="user-only"),
+        pytest.param("s3://u:SEC RET@b/x", "s3://***", id="password-holding-a-space"),
+        pytest.param("s3://AKID:wJalr/K7MDENG@bucket/x", "s3://***", id="password-holding-a-slash"),
+        pytest.param("foo.s3://u:SEC RET@b/x", "foo.s3://***", id="dotted-key"),
+        pytest.param("https://h/x", "https://***", id="no-user-info"),
+        pytest.param("a.b://c.d://e", "a.b://***", id="first-separator"),
+        pytest.param("://x", "://***", id="nothing-before-the-separator"),
+    ],
+)
+def test_redact_config_key_shows_the_text_up_to_the_first_scheme_separator(
+    key: str, shown: str
+) -> None:
+    """A key that holds ``://`` shows its text up to the first ``://``, then ``***``: nothing
+    after it shows, whatever it holds."""
+    assert display.redact_config_key(key) == shown
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("resources.gpu", id="dotted-key"),
+        pytest.param("git@github.com:org/repo", id="scp-like"),
+        pytest.param("s3:/b/x", id="one-slash-after-scheme"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_redact_config_key_leaves_a_key_without_a_scheme_separator(key: str) -> None:
+    """A key that holds no ``://`` keeps its text."""
+    assert display.redact_config_key(key) == key
+
+
+# =============================================================================
 # escape_control
 # =============================================================================
 

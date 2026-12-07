@@ -240,25 +240,40 @@ def test_local_config_list_json_writes_every_value_and_key_of_the_project_file(
 
 
 @pytest.mark.parametrize(
-    ("raw_config", "value"),
+    ("raw_config", "value", "hidden"),
     [
         pytest.param(
             b"resources:\n  2026-01-01: 1\n",
             {"2026-01-01": 1},
+            (),
             id="date-resource-name",
         ),
         pytest.param(
             b"resources:\n  a: [2026-01-01, {2026-01-02: 1}]\n",
             {"a": ["2026-01-01", {"2026-01-02": 1}]},
+            (),
             id="date-and-date-key-in-a-list",
+        ),
+        pytest.param(
+            _URL_KEY_RESOURCES,
+            {"https://***": 1},
+            ("someuser",),
+            id="url-resource-name",
+        ),
+        pytest.param(
+            _URL_KEYS_AT_TOP_AND_IN_A_LIST,
+            {"a": [{"https://***": 2}]},
+            ("someuser",),
+            id="url-key-in-a-list",
         ),
     ],
 )
 def test_config_get_json_writes_every_value_and_key_inside_a_value(
-    tmp_path: pathlib.Path, raw_config: bytes, value: dict[str, object]
+    tmp_path: pathlib.Path, raw_config: bytes, value: dict[str, object], hidden: tuple[str, ...]
 ) -> None:
     """`config get --json` writes a key YAML reads as a date, and a date inside a list, as their
-    text, through every mapping and list of the value, and exits 0."""
+    text, and a key that holds `://` as its text up to the first `://`, then `***`, through every
+    mapping and list of the value, and exits 0."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {"local": raw_config})
 
     as_json = helpers.run_pivot(root, home, "config", "get", "--json", "resources")
@@ -269,7 +284,9 @@ def test_config_get_json_writes_every_value_and_key_inside_a_value(
         "value": value,
         "source": "local",
     }, as_json.stdout
-    assert "Unexpected" not in as_json.stdout + as_json.stderr, as_json.stdout + as_json.stderr
+    output = as_json.stdout + as_json.stderr
+    assert "Unexpected" not in output, output
+    assert [part for part in hidden if part in output] == [], output
     assert paths["local"].read_bytes() == raw_config, "Inspection rewrote config"
 
 
@@ -351,106 +368,126 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
 
 
 @pytest.mark.parametrize(
-    ("scope", "raw_config", "pairs"),
+    ("scope", "raw_config", "rows", "pairs", "hidden"),
     [
         pytest.param(
             "local",
-            b"foo:\n  'https://someuser@h': 1\n  'https://otheruser@h': 2\n",
-            [("foo", [("https://***@h", 1), ("https://***@h:1", 2)])],
-            id="two-keys-hidden-to-one-text",
+            b"foo:\n  's3://u:SEC RET@b/x': 1\n  's3://AKID:wJalr/K7MDENG@bucket/x': 2\n",
+            "foo.s3://*** = 1 (local)\nfoo.s3://*** = 2 (local)\n",
+            [("foo", [("s3://***", 1), ("s3://***:1", 2)])],
+            ("SEC", "RET", "wJalr", "K7MDENG", "b/x", "bucket/x"),
+            id="two-credential-keys-shown-as-one-text",
         ),
         pytest.param(
             "local",
-            b"foo:\n  'https://someuser@h': 1\n  'https://***@h': 2\n",
-            [("foo", [("https://***@h:1", 1), ("https://***@h", 2)])],
-            id="hidden-text-a-later-key-holds",
+            b"foo:\n  'https://someuser@h':\n    bar: 3\n",
+            "foo.https://***.bar = 3 (local)\n",
+            [("foo", [("https://***", [("bar", 3)])])],
+            ("someuser",),
+            id="user-only-key-above-a-mapping",
         ),
         pytest.param(
-            "local", b"'https://someuser@h': 1\n", [("https://***@h", 1)], id="top-level-key"
+            "local",
+            b"foo:\n  'https://h/x': 1\n  'https://h/y': 2\n",
+            "foo.https://*** = 1 (local)\nfoo.https://*** = 2 (local)\n",
+            [("foo", [("https://***", 1), ("https://***:1", 2)])],
+            ("h/x", "h/y"),
+            id="keys-without-user-info-shown-as-one-text",
         ),
         pytest.param(
-            "global",
-            _URL_KEY_RESOURCES,
-            [("resources", [("https://***@h", 1)])],
-            id="global-resource-name",
+            "local",
+            b"foo:\n  'https://h/x': 1\n  'https://***': 2\n",
+            "foo.https://*** = 1 (local)\nfoo.https://*** = 2 (local)\n",
+            [("foo", [("https://***:1", 1), ("https://***", 2)])],
+            ("h/x",),
+            id="shown-text-a-later-key-holds-as-written",
         ),
         pytest.param(
             "local",
             _URL_KEYS_AT_TOP_AND_IN_A_LIST,
-            [("https://***@h", 1), ("resources", [("a", [[("https://***@h", 2)]])])],
+            "https://*** = 1 (local)\nresources.a = {'https://***@h': 2} (local)\n",
+            [("https://***", 1), ("resources", [("a", [[("https://***", 2)]])])],
+            ("someuser",),
             id="top-level-key-and-key-in-a-list-value",
         ),
         pytest.param(
             "local",
+            b"core:\n  default_remote:\n    's3://u:SEC RET@b/x': 1\n",
+            "core.default_remote.s3://*** = 1 (local)\n",
+            [("core", [("default_remote", [("s3://***", 1)])])],
+            ("SEC", "RET", "b/x"),
+            id="key-under-a-known-key",
+        ),
+        pytest.param(
+            "local",
+            b"resources:\n  's3://bucket/x': 1\n",
+            "resources.s3://*** = 1 (local)\n",
+            [("resources", [("s3://***", 1)])],
+            ("bucket/x",),
+            id="resource-name-holding-a-url-without-user-info",
+        ),
+        pytest.param(
+            "global",
+            _URL_KEY_RESOURCES,
+            "resources.https://*** = 1 (global)\n",
+            [("resources", [("https://***", 1)])],
+            ("someuser",),
+            id="global-resource-name",
+        ),
+        pytest.param(
+            "local",
             b"cache:\n  dir: 'https://someuser@h/c'\nremotes:\n  'bad@name': s3://good/x\n",
+            "cache.dir = https://***@h/c (local)\nremotes.***:1 = s3://good/x (local)\n",
             [("cache", [("dir", "https://***@h/c")]), ("remotes", [("***:1", "s3://good/x")])],
+            ("someuser", "bad@name"),
             id="url-value-and-masked-remote-name",
         ),
     ],
 )
-def test_scoped_config_list_json_hides_url_user_info_in_a_key(
-    tmp_path: pathlib.Path, scope: str, raw_config: bytes, pairs: list[tuple[str, object]]
+def test_scoped_config_list_shows_a_key_up_to_its_first_scheme_separator(
+    tmp_path: pathlib.Path,
+    scope: str,
+    raw_config: bytes,
+    rows: str,
+    pairs: list[tuple[str, object]],
+    hidden: tuple[str, ...],
 ) -> None:
-    """A scoped JSON listing writes `***` in place of the user-info of a URL a text key holds, at
-    any depth; when a text key written as it is or a key already written holds that text, the
-    key gets `:<n>`, as a key that is not text does. A value keeps its own mask and a remote name
-    its `***:<n>` form. Every entry stays, in file order."""
+    """A scoped listing shows a key that holds `://` as its text up to the first `://`, then
+    `***`, in each key of a row's key path and in each `--json` key at any depth. Rows sort by
+    the text they show, so rows that show one text keep their file order. A `--json` key the rule
+    changes gets `:<n>` when a key written as it is or a key already written holds its text. A
+    value keeps its own mask and a remote name its `***:<n>` form."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
+    text = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
     as_json = helpers.run_pivot(root, home, "config", "list", f"--{scope}", "--json")
 
+    assert text.returncode == 0, text.stdout + text.stderr
+    assert text.stdout == rows, text.stdout
     assert as_json.returncode == 0, as_json.stdout + as_json.stderr
     assert json.loads(as_json.stdout, object_pairs_hook=list) == pairs, as_json.stdout
-    output = as_json.stdout + as_json.stderr
+    output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
     assert "Unexpected" not in output, output
-    assert [user for user in ("someuser", "otheruser") if user in output] == [], output
+    assert [part for part in hidden if part in output] == [], output
     assert paths[scope].read_bytes() == raw_config, "Inspection rewrote config"
 
 
-@pytest.mark.parametrize(
-    ("raw_config", "value"),
-    [
-        pytest.param(_URL_KEY_RESOURCES, {"https://***@h": 1}, id="resource-name"),
-        pytest.param(
-            _URL_KEYS_AT_TOP_AND_IN_A_LIST,
-            {"a": [{"https://***@h": 2}]},
-            id="key-in-a-list-value",
-        ),
-    ],
-)
-def test_config_get_json_hides_url_user_info_in_a_key_inside_the_value(
-    tmp_path: pathlib.Path, raw_config: bytes, value: dict[str, object]
-) -> None:
-    """`config get --json resources` writes `***` in place of the user-info of a URL a key of the
-    value holds, through every mapping and list of the value."""
-    root, home, paths = helpers.git_project_with_config(tmp_path, {"local": raw_config})
-
-    got = helpers.run_pivot(root, home, "config", "get", "--json", "resources")
-
-    assert got.returncode == 0, got.stdout + got.stderr
-    assert json.loads(got.stdout) == {
-        "key": "resources",
-        "value": value,
-        "source": "local",
-    }, got.stdout
-    output = got.stdout + got.stderr
-    assert "Unexpected" not in output, output
-    assert "someuser" not in output, output
-    assert paths["local"].read_bytes() == raw_config, "Inspection rewrote config"
-
-
-def test_merged_config_list_json_hides_url_user_info_in_a_resource_name(
+def test_merged_config_list_shows_a_resource_name_up_to_its_first_scheme_separator(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The merged `config list --json` writes `***` in place of the user-info of a URL a project
-    resource name holds."""
+    """The merged listing and its `--json` show a project resource name that holds `://` as its
+    text up to the first `://`, then `***`, and the row is labeled with the project file."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {"local": _URL_KEY_RESOURCES})
 
-    listed = helpers.run_pivot(root, home, "config", "list", "--json")
+    text = helpers.run_pivot(root, home, "config", "list")
+    as_json = helpers.run_pivot(root, home, "config", "list", "--json")
 
-    assert listed.returncode == 0, listed.stdout + listed.stderr
-    assert json.loads(listed.stdout)["resources"] == {"https://***@h": 1}, listed.stdout
-    output = listed.stdout + listed.stderr
+    assert text.returncode == 0, text.stdout + text.stderr
+    shown = [line for line in text.stdout.splitlines() if line.startswith("resources.")]
+    assert shown == ["resources.https://*** = 1 (local)"], text.stdout
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    assert json.loads(as_json.stdout)["resources"] == {"https://***": 1}, as_json.stdout
+    output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
     assert "Unexpected" not in output, output
     assert "someuser" not in output, output
     assert paths["local"].read_bytes() == _URL_KEY_RESOURCES, "Inspection rewrote config"

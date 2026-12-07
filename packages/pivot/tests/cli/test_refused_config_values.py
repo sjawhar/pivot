@@ -43,6 +43,12 @@ _WORKERS_CLAUSE = (
     + "expected Input should be a valid integer, unable to parse string as an integer"
 )
 
+# A key holding a URL whose password holds a space, where the URL user-info rule
+# (`display.redact_url_credentials`) ends the URL and hides nothing, and the parts of it no output
+# may show
+_URL_KEY = "foo.s3://u:SEC RET@b/x"
+_URL_KEY_PARTS = ("SEC", "RET", "b/x")
+
 _NO_REMOTES = "No remotes configured.\nUse 'pivot config set remotes.<name> <url>' to add one.\n"
 
 # Text no failing command prints: the CLI's words for an exception it does not handle, and
@@ -469,6 +475,71 @@ def test_a_refused_value_whose_key_holds_a_newline_stays_on_one_line(
         f"Error: Invalid config remotes.*** in {project_file}: 's3://***'; "
         + "Invalid remote name '***': must be alphanumeric, hyphens, or underscores",
     )
+
+
+def test_a_refused_value_whose_key_holds_a_url_names_the_key_up_to_its_first_scheme_separator(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A refused resource whose name holds `://` is named by its text up to the first `://`,
+    then `***`: no part of the URL after it shows, a password holding a space included."""
+    root, home = _helper_project(tmp_path, b"resources:\n  's3://u:SEC RET@b/x': notint\n")
+
+    proc = helpers.run_pivot(root, home, "config", "list")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config resources.s3://*** in {_helper_project_file(root)}: 'notint'; "
+        + "expected Input should be a valid integer, unable to parse string as an integer",
+    )
+    output = proc.stdout + proc.stderr
+    assert [part for part in _URL_KEY_PARTS if part in output] == [], output
+
+
+def test_a_refused_mapping_shows_each_key_up_to_its_first_scheme_separator(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A refused resource mapping shows each of its keys that holds `://` by its text up to the
+    first `://`, then `***`, keeping every entry, and so does the rule that names a resource
+    declared twice."""
+    root, home = _helper_project(
+        tmp_path, b"resources:\n  's3://u:SEC RET@b/x': 1\n  's3://u:sec ret@b/x': 2\n"
+    )
+
+    proc = helpers.run_pivot(root, home, "config", "list")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config resources in {_helper_project_file(root)}: "
+        + "{'s3://***': 1, 's3://***': 2}; resource 's3://***' is declared more than once",
+    )
+    output = proc.stdout + proc.stderr
+    assert [part for part in (*_URL_KEY_PARTS, "sec ret") if part in output] == [], output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("get", _URL_KEY), id="get"),
+        pytest.param(("set", _URL_KEY, "v"), id="set"),
+        pytest.param(("unset", _URL_KEY), id="unset"),
+    ],
+)
+def test_an_unknown_key_that_holds_a_url_is_named_up_to_its_first_scheme_separator(
+    tmp_path: pathlib.Path, args: tuple[str, ...]
+) -> None:
+    """`config get`, `config set` and `config unset` refuse a key they do not know, naming it by
+    its text up to the first `://`, then `***`, and change neither file."""
+    project_config = b"core:\n  max_workers: 2\n"
+    global_config = b"core:\n  max_workers: 3\n"
+    root, home = _helper_project(tmp_path, project_config, global_config)
+
+    proc = helpers.run_pivot(root, home, "config", *args)
+
+    _helper_fails_with(proc, "Error: Unknown config key: 'foo.s3://***'")
+    output = proc.stdout + proc.stderr
+    assert [part for part in _URL_KEY_PARTS if part in output] == [], output
+    assert _helper_project_file(root).read_bytes() == project_config, "Refusal wrote config"
+    assert _helper_global_file(home).read_bytes() == global_config, "Refusal wrote config"
 
 
 def test_a_value_the_model_takes_leaves_each_command_as_it_was(
