@@ -265,9 +265,10 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         data["cache"]["dir"], _ = config.get_config_value("cache.dir")
 
     # Masked as one value before the listing flattens it, so no key of a `default_remote` mapping
-    # becomes part of a shown key.
-    if "default_remote" in data:
-        data["default_remote"] = _redact_default_remote(data["default_remote"])
+    # becomes part of a shown key; a scoped read's tagged twin of the key (`key_text`) too.
+    for name in data:
+        if config_files.key_text(name) == "default_remote":
+            data[name] = _redact_default_remote(data[name])
 
     if output_json:
         # The top-level keys are whatever YAML read, as the keys of every nested mapping are.

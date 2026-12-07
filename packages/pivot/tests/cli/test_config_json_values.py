@@ -517,6 +517,22 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
         pytest.param(
             "local",
+            b"default_remote: origin\n!custom default_remote: 'u:pw@h'\n",
+            "default_remote = origin (local)\ndefault_remote = *** (local)\n",
+            [("default_remote", "origin"), ("default_remote:1", "***")],
+            ("pw@h",),
+            id="tagged-default-remote-key-beside-its-text",
+        ),
+        pytest.param(
+            "global",
+            b"default_remote: origin\n!custom default_remote: [s3://good/x]\n",
+            "default_remote = origin (global)\ndefault_remote = a list (global)\n",
+            [("default_remote", "origin"), ("default_remote:1", "a list")],
+            ("good",),
+            id="tagged-default-remote-key-beside-its-text-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
             b"!custom foo: 1\n",
             "foo = 1 (local)\n",
             [("foo", 1)],
