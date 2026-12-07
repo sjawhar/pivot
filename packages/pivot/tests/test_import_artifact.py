@@ -275,6 +275,42 @@ def test_read_remote_config_refuses_a_source_config_it_cannot_use(
         asyncio.run(import_artifact.read_remote_config("https://github.com/org/repo", "main", None))
 
 
+def test_read_remote_config_refuses_a_url_default_remote_as_masked(mocker: MockerFixture) -> None:
+    """Row 14 of the BET-2462 Design table: a source `default_remote` that names no remote, a
+    URL, shows as *** in the refusal."""
+    raw = (
+        b"remotes:\n  origin: s3://b/p\n  backup: s3://c/p\n"
+        + b'default_remote: "s3://u:SEC RET@bucket/x"\n'
+    )
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
+
+    with pytest.raises(exceptions.RemoteError) as exc_info:
+        asyncio.run(import_artifact.read_remote_config("https://github.com/org/repo", "main", None))
+
+    assert str(exc_info.value) == "Default remote '***' not found in config"
+
+
+def test_read_remote_config_names_a_default_remote_that_is_not_text_by_its_kind(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Row 15 of the BET-2462 Design table, at the library: a source `default_remote` list is
+    ignored with a warning that names its kind, not its items, and the sole remote is used."""
+    raw = b'remotes:\n  origin: s3://b/p\ndefault_remote: ["s3://u:SEC RET@bucket/x"]\n'
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
+        url, _ = asyncio.run(
+            import_artifact.read_remote_config("https://github.com/org/repo", "main", None)
+        )
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == [
+        "Remote config default_remote in https://github.com/org/repo must be a remote name, "
+        + "got a list; ignoring it"
+    ]
+    assert url == "s3://b/p"
+
+
 async def test_import_artifact_creates_pvt(
     tmp_path: pathlib.Path,
     mocker: MockerFixture,

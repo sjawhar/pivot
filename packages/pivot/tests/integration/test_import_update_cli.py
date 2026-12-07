@@ -384,6 +384,44 @@ def test_import_warns_on_non_string_default_remote(
 
 
 @pytest.mark.parametrize(
+    ("default_remote", "kind"),
+    [
+        pytest.param('["s3://u:SEC RET@bucket/x"]', "a list", id="list"),
+        pytest.param("7", "an integer", id="integer"),
+    ],
+)
+def test_import_names_a_default_remote_that_is_not_text_by_its_kind(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    consumer: pathlib.Path,
+    default_remote: str,
+    kind: str,
+) -> None:
+    """Row 15 of the BET-2462 Design table: a source `default_remote` that is not text is ignored
+    with a warning that names its kind, not its items, and with two remotes there is then no
+    default to import from."""
+    source.write(
+        ".pivot/config.yaml",
+        "remotes:\n  origin: s3://b/p\n  backup: s3://c/p\n"
+        + f"default_remote: {default_remote}\n",
+    )
+    source.commit("default_remote that is not a name")
+
+    result = runner.invoke(cli.cli, ["import", str(source.root), "x", "--rev", "HEAD"])
+
+    warning = (
+        f"Remote config default_remote in {source.root} must be a remote name, "
+        + f"got {kind}; ignoring it"
+    )
+    lines = result.output.splitlines()
+    assert result.exit_code == 1, result.output
+    assert "Error: Remote config has multiple remotes but no default_remote" in lines, result.output
+    assert warning in lines, result.output
+    assert [part for part in ("SEC", "RET") if part in result.output] == [], result.output
+    assert not (consumer / "x").exists(), "a failed import writes nothing"
+
+
+@pytest.mark.parametrize(
     ("stage_files", "message"),
     [
         pytest.param({}, "Remote repo has no .pivot/stages directory", id="no-stages-dir"),

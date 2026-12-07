@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import re
 import stat
@@ -660,6 +661,108 @@ def test_remove_remote_names_the_global_file_while_another_project_value_is_inva
     assert str(global_path) in message, message
     assert "pivot config unset --global remotes.g" in message, message
     assert project_path.read_bytes() == b"core:\n  max_workers: abc\n"
+
+
+# -----------------------------------------------------------------------------
+# Remote Names Shown Masked
+# -----------------------------------------------------------------------------
+
+_ORIGIN_CONFIG = "remotes:\n  origin: s3://good/x\n"
+_PASSWORD_SPACE = "s3://u:SEC RET@bucket/x"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(remote_config.remove_remote, id="remove_remote"),
+        pytest.param(remote_config.set_default_remote, id="set_default_remote"),
+    ],
+)
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(_PASSWORD_SPACE, id="password-space"),
+        pytest.param("s3://AKID:wJalr/K7MDENG@bucket/x", id="password-slash"),
+    ],
+)
+def test_an_unknown_url_remote_name_is_refused_as_masked(
+    config_project: Path, call: Callable[[str], None], name: str
+) -> None:
+    """Row 11 of the BET-2462 Design table: `remove_remote` and `set_default_remote` refuse a
+    URL no remote has, showing it as ***."""
+    (config_project / ".pivot" / "config.yaml").write_text(_ORIGIN_CONFIG)
+
+    with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
+        call(name)
+
+    assert str(exc_info.value) == "Remote '***' not found"
+
+
+def test_remove_remote_logs_a_url_remote_name_as_masked(
+    config_project: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Row 12 of the BET-2462 Design table: removing a remote named by a URL, which is also the
+    default, removes both keys and logs the name as ***."""
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text(
+        f'remotes:\n  "{_PASSWORD_SPACE}": s3://good/y\ndefault_remote: "{_PASSWORD_SPACE}"\n'
+    )
+
+    with caplog.at_level(logging.INFO, logger="pivot.remote.config"):
+        remote_config.remove_remote(_PASSWORD_SPACE)
+
+    assert project_path.read_text() == "{}\n", "Both the remote and the default are removed"
+    assert [r.getMessage() for r in caplog.records if r.name == "pivot.remote.config"] == [
+        "Cleared default remote (was '***')",
+        "Removed remote '***'",
+    ]
+
+
+def test_remove_remote_held_by_the_global_file_masks_its_name_in_the_error_and_the_hint(
+    config_project: Path,
+) -> None:
+    """Row 13 of the BET-2462 Design table: a remote named `a:b` that only the global file holds
+    shows as *** in the error and in the hint that names the command to remove it."""
+    global_path = config_files.get_global_config_path()
+    global_path.parent.mkdir(parents=True)
+    global_path.write_text('remotes:\n  "a:b": s3://good/y\n')
+    (config_project / ".pivot" / "config.yaml").write_text(_ORIGIN_CONFIG)
+
+    with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
+        remote_config.remove_remote("a:b")
+
+    assert str(exc_info.value) == (
+        f"Remote '***' is set in the global config {global_path}, not in the project config; "
+        + "remove it with 'pivot config unset --global remotes.***'"
+    )
+
+
+def test_add_remote_logs_a_name_with_a_control_character_as_masked(
+    config_project: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R1 of BET-2462, a log message `remote/config.py` makes from a name its caller gives:
+    `add_remote` logs a name ending in a newline as ***."""
+    with caplog.at_level(logging.INFO, logger="pivot.remote.config"):
+        remote_config.add_remote("origin\n", "s3://good/x")
+
+    assert [r.getMessage() for r in caplog.records if r.name == "pivot.remote.config"] == [
+        "Added remote '***': s3://good/x"
+    ]
+
+
+def test_set_default_remote_logs_a_name_with_a_control_character_as_masked(
+    config_project: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R1 of BET-2462, a log message `remote/config.py` makes from a name its caller gives:
+    `set_default_remote` logs a name ending in a newline as ***."""
+    (config_project / ".pivot" / "config.yaml").write_text('remotes:\n  "origin\\n": s3://good/x\n')
+
+    with caplog.at_level(logging.INFO, logger="pivot.remote.config"):
+        remote_config.set_default_remote("origin\n")
+
+    assert [r.getMessage() for r in caplog.records if r.name == "pivot.remote.config"] == [
+        "Set default remote to '***'"
+    ]
 
 
 # -----------------------------------------------------------------------------
