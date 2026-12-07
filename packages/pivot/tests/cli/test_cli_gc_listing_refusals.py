@@ -23,7 +23,6 @@ import conftest
 from pivot import cli, types
 from pivot.cli import gc as gc_cli
 from pivot.storage import cache, gc, listing, state, track
-from tests import xxh64_forge
 from tests.cli import gc_project
 
 if TYPE_CHECKING:
@@ -201,18 +200,6 @@ def _helper_write_link(space: gc_project.Workspace, tree: listing.HashedDirector
 _OTHER_BYTES = b"other bytes\n"
 
 
-def _helper_not_a_listing(value: str) -> bytes:
-    """Bytes no listing decodes from: one line of four words, the last ``value``."""
-    return f"not a listing {value}\n".encode()
-
-
-def _helper_undecodable_bytes_of(tree: listing.HashedDirectory) -> bytes:
-    """``_helper_not_a_listing`` bytes that hash to ``tree``'s directory (``xxh64_forge``)."""
-    return _helper_not_a_listing(
-        xxh64_forge.forge_value(_helper_not_a_listing, tree["record"]["hash"])
-    )
-
-
 def _helper_cache_copy(space: gc_project.Workspace, tree: listing.HashedDirectory) -> pathlib.Path:
     """The cache's listing object of ``tree``'s directory."""
     return cache.get_cache_path(space["object_root"], tree["record"]["hash"])
@@ -367,7 +354,7 @@ def _helper_forge_the_committed_copy(
     """Write the record, then put bytes that hash to the directory, and decode as no listing,
     in its committed listing: it and the cache's copy both hash to the directory and differ."""
     written = write(space, tree)
-    written.committed.write_bytes(_helper_undecodable_bytes_of(tree))
+    written.committed.write_bytes(gc_project.undecodable_bytes_of(tree))
     return written
 
 
@@ -378,7 +365,7 @@ def _helper_forge_the_listing(
     hash to the directory and decode as no listing."""
     written = write(space, tree)
     written.committed.unlink(missing_ok=True)
-    _helper_put_in_the_cache(space, tree, _helper_undecodable_bytes_of(tree))
+    _helper_put_in_the_cache(space, tree, gc_project.undecodable_bytes_of(tree))
     return written
 
 
@@ -1006,11 +993,6 @@ _REMEDY_PINS: dict[tuple[str, gc._ListingCause], tuple[str, ...]] = {
     ),
 }
 
-# Whether a lock of the test's stage is in `state/stages`, for each row whose meaning turns on
-# it: the stage's lock in `.pivot/stages` is then an older one (L6b, L11b), else its current
-# one (L11c)
-_STATE_STAGES_LOCK = {"L6b": True, "L11b": True, "L11c": False}
-
 _ROOT_READS_ANY_MODE = pytest.mark.skipif(
     os.geteuid() == 0, reason="root reads and searches whatever the mode"
 )
@@ -1065,10 +1047,10 @@ def test_gc_listing_refusal_by_kind_and_cause(
     tree = gc_project.publish_tree(workspace, "listing")
     gc_project.publish(workspace, "unnamed")
     written = case.break_listing(workspace, tree, case.write)
-    row = case.rows[layout]
-    if row in _STATE_STAGES_LOCK:
+    if layout != "default":
+        # A lock of the stage in `state/stages` makes the one in `.pivot/stages` an older lock
         current = workspace["root"] / "state" / "stages" / f"{gc_project.STAGE}.lock"
-        assert current.exists() is _STATE_STAGES_LOCK[row], f"{row} is not the layout it names"
+        assert current.exists() is (layout == "moved-older-lock"), "the layout is not its name's"
     before = (gc_project.keys(workspace), gc_project.trees(workspace))
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
@@ -1083,13 +1065,10 @@ def test_gc_listing_refusal_by_kind_and_cause(
         denied=os.strerror(errno.EACCES),
         other=listing.digest(_OTHER_BYTES),
     )
-    assert reason in flat, result.output
-    if case.reason == _COMMITTED_UNREADABLE:
-        # Each committed listing that cannot be read is named once, though a stages
-        # directory's listing is found by the walk of its state directory and of the project
-        assert flat.count(str(written.committed)) == 1, result.output
     remedy = gc._listing_remedy(case.kind, case.cause)
-    assert flat.endswith(f"{' '.join(remedy.split())} Nothing was removed."), result.output
+    # The reason is the line above the remedy. A committed listing that cannot be read is named
+    # once, though a stages directory's listing is found by two walks.
+    assert flat.endswith(f"{reason} {' '.join(remedy.split())} Nothing was removed."), result.output
     _helper_assert_listing_remedy(flat, remedy)
     assert " ".join(gc.REMEDY_ACCESS.split()) not in flat, "a readable project's remedy is named"
     for phrase in _REMEDY_PINS[(case.kind, case.cause)]:

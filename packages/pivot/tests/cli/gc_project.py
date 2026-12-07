@@ -4,7 +4,8 @@ A test publishes objects and whole-directory trees as a stage does (``publish``,
 ``publish_tree``), links an output to a tree as a whole-directory symlink checkout does
 (``link_tree``), writes the records that name them (``write_lock``, ``write_run_cache_row``)
 and the runs a history prune counts (``record_runs``), runs `pivot gc` through the CLI
-(``run``, ``run_json``) and reads what the cache still holds (``keys``, ``trees``).
+(``run``, ``run_json``) and reads what the cache still holds (``keys``, ``trees``). A listing
+that hashes to its directory but decodes as none is ``undecodable_bytes_of``.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 from pivot import cli, project, run_history, types
 from pivot.storage import cache, gc, listing, lock, naming, state
+from tests import xxh64_forge
 
 if TYPE_CHECKING:
     import pathlib
@@ -223,3 +225,13 @@ def trees(space: Workspace) -> set[str]:
 def members(hashed: listing.HashedDirectory) -> set[str]:
     """The key of each member object ``hashed``'s listing names."""
     return {entry["hash"] for entry in hashed["listing"]["files"]}
+
+
+def not_a_listing(value: str) -> bytes:
+    """Bytes no listing decodes from: one line of four words, the last ``value``."""
+    return f"not a listing {value}\n".encode()
+
+
+def undecodable_bytes_of(hashed: listing.HashedDirectory) -> bytes:
+    """``not_a_listing`` bytes that hash to ``hashed``'s directory (``xxh64_forge``)."""
+    return not_a_listing(xxh64_forge.forge_value(not_a_listing, hashed["record"]["hash"]))

@@ -110,7 +110,8 @@ hash to the directory and hold other bytes refuse until the user moves aside the
 not list the directory's files. A tree a workspace link names is read by its key the same way,
 and one whose listing is in neither place refuses the collection, naming the link. A `.pvt`
 that a stage wrote into its own directory output is the stage's data, not a record; its objects
-are kept, but a listing it lacks does not refuse. A
+are kept, but a listing it lacks or cannot use does not refuse; only a cache prefix directory
+that cannot be searched does. A
 lock an older pivot wrote lists each directory's files inline, and those, with the directory
 hash it recorded, are kept as they are. An entry a killed run left beside an output
 (`.pivot_backup_<token>.*`) is walked like any other, so the links it still holds keep their

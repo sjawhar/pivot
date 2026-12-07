@@ -986,7 +986,18 @@ class _ListingRefusalError(Exception):
         self.cause = cause
 
 
-def _mismatch_refusal(recorder: str, error: Exception) -> _ListingRefusalError:
+def _unreadable_refusal(recorder: str, error: OSError) -> _ListingRefusalError:
+    """The ``UNAVAILABLE`` refusal of the directory ``recorder`` names, the phrase that names
+    who records it: looking up or reading its listing raised ``error``."""
+    return _ListingRefusalError(
+        f"{recorder}, whose listing cannot be read: {exceptions.describe_error(error)}",
+        _ListingCause.UNAVAILABLE,
+    )
+
+
+def _mismatch_refusal(
+    recorder: str, error: exceptions.ListingRecordMismatchError
+) -> _ListingRefusalError:
     """The ``MISMATCH`` refusal of the directory ``recorder`` names, the phrase that names who
     records it: the listing's bytes hash to that directory, and ``error`` says why this pivot
     cannot use them."""
@@ -1085,10 +1096,7 @@ class _Listings:
             if committed is not None:
                 return _FoundListing(committed.read_bytes(), committed, cached=False)
         except OSError as e:
-            raise _ListingRefusalError(
-                f"{recorder}, whose listing cannot be read: {exceptions.describe_error(e)}",
-                _ListingCause.UNAVAILABLE,
-            ) from e
+            raise _unreadable_refusal(recorder, e) from e
         message = (
             f"{recorder}, and no readable listing of it is in the cache "
             + f"({cache.get_cache_path(self._object_root, key)}) or committed in this project; "
@@ -1225,8 +1233,9 @@ def _pvt_keys(
 
     A ``.pvt`` a stage wrote into its own directory output (``stage_member``) is that
     stage's data, not a record: nothing restores from it. One that parses keeps its keys, but a
-    listing it lacks does not refuse; one that does not parse names nothing. Every other ``.pvt``
-    is a tracked file's record.
+    listing it lacks or cannot use does not refuse; only a cache prefix directory that cannot be
+    searched does. One that does not parse names nothing. Every other ``.pvt`` is a tracked
+    file's record.
     """
     try:
         with open(path) as f:
@@ -1293,10 +1302,7 @@ def _pvt_listing_refusal(
     recorder = f"{path} records the directory {directory}"
     match error:
         case OSError():
-            return _ListingRefusalError(
-                f"{recorder}, whose listing cannot be read: {exceptions.describe_error(error)}",
-                _ListingCause.UNAVAILABLE,
-            )
+            return _unreadable_refusal(recorder, error)
         case exceptions.ListingRecordMismatchError():
             return _mismatch_refusal(recorder, error)
         case exceptions.ListingCollisionError():

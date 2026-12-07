@@ -27,7 +27,7 @@ import pytest
 
 from pivot import project, types
 from pivot.storage import cache, gc, listing, naming
-from tests import helpers, xxh64_forge
+from tests import helpers
 from tests.cli import gc_project
 
 if TYPE_CHECKING:
@@ -637,24 +637,12 @@ def _helper_another_listing(hashed: listing.HashedDirectory) -> bytes:
     return listing.encode(listing.DirListing(files=hashed["listing"]["files"][:1], empty_dirs=[]))
 
 
-def _helper_not_a_listing(value: str) -> bytes:
-    """Bytes no listing decodes from: one line of four words, the last ``value``."""
-    return f"not a listing {value}\n".encode()
-
-
-def _helper_forged_bytes_of_its_key(hashed: listing.HashedDirectory) -> bytes:
-    """``_helper_not_a_listing`` bytes that hash to ``hashed``'s key (``xxh64_forge``)."""
-    return _helper_not_a_listing(
-        xxh64_forge.forge_value(_helper_not_a_listing, hashed["record"]["hash"])
-    )
-
-
 @pytest.mark.parametrize(
     ("corrupt", "remedy"),
     [
         pytest.param(_helper_another_listing, gc.REMEDY_TREE_LINK, id="wrong_hash"),
         pytest.param(
-            _helper_forged_bytes_of_its_key, gc.REMEDY_TREE_LINK_MISMATCH, id="undecodable"
+            gc_project.undecodable_bytes_of, gc.REMEDY_TREE_LINK_MISMATCH, id="undecodable"
         ),
     ],
 )
