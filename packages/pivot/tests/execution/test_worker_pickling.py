@@ -1355,6 +1355,49 @@ def test_a_stage_pool_pickles_an_object_whose_class_read_raises_as_the_standard_
     assert sample.class_reads == 0, "neither should read its __class__"
 
 
+class _HashesOnce(type):
+    """A metaclass whose classes count each hash of themselves in ``hashes`` and raise
+    (``_helper_fail_to_load``) from the second on, as a ``__hash__`` that depends on state can."""
+
+    hashes = 0
+
+    @override
+    def __hash__(cls) -> int:
+        cls.hashes += 1
+        if cls.hashes > 1:
+            _helper_fail_to_load(cls)
+        return type.__hash__(cls)
+
+
+@final
+class _HashedOnce(metaclass=_HashesOnce):
+    """A class of this test module, which pickle sends by reference, whose metaclass's
+    ``__hash__`` answers once (``_HashesOnce``)."""
+
+
+def test_a_stage_pool_hashes_the_type_of_what_it_leaves_to_the_standard_library_as_it_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An object whose type's metaclass defines a ``__hash__`` that answers once and then raises
+    pickles with the override as plain ``ForkingPickler`` pickles it, which hashes that type once,
+    to look it up in its dispatch table: the override sorts what it leaves to ``ForkingPickler``
+    without a hash of the type of its own, so the bytes are those ``ForkingPickler`` makes
+    without the override and the type is hashed once in each."""
+    sample = _HashedOnce()
+    monkeypatch.delattr(reduction.ForkingPickler, "reducer_override", raising=False)
+    monkeypatch.setattr(_HashedOnce, "hashes", 0)
+    without = bytes(reduction.ForkingPickler.dumps(sample))
+    plain_hashes = _HashedOnce.hashes
+    _helper_install_override(monkeypatch)
+    _HashedOnce.hashes = 0
+
+    sent = bytes(reduction.ForkingPickler.dumps(sample))
+
+    assert sent == without, "the bytes should not change"
+    assert type(pickle.loads(sent)) is _HashedOnce, "it should load as an instance of its class"
+    assert _HashedOnce.hashes == plain_hashes == 1, "each should hash the type once"
+
+
 @pytest.mark.parametrize(
     "source",
     [
@@ -1610,6 +1653,42 @@ def test_a_function_goes_on_with_the_version_it_loaded_with(
     again = pickle.loads(reduction.ForkingPickler.dumps(loaded))
 
     assert again.__globals__ is loaded.__globals__, "it should load into the namespace it came with"
+
+
+def _helper_make_dict_read_raise(module: types.ModuleType, reads: list[str]) -> None:
+    """Make ``module`` an instance of a ``ModuleType`` subclass, as a pool's task can set its
+    ``__class__``, whose ``__dict__`` read counts itself in ``reads``, then raises
+    (``_helper_fail_to_load``), as a lazy module's can where its load fails. An attribute of the
+    module still reads through the module's own dictionary."""
+
+    def read_dict(self: types.ModuleType) -> NoReturn:
+        reads.append(self.__name__)
+        _helper_fail_to_load(self)
+
+    module.__class__ = type("Hostile", (types.ModuleType,), {"__dict__": property(read_dict)})
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_function_goes_on_with_its_version_beside_a_kept_module_whose_dict_read_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pool's ``spawn`` or ``forkserver`` child keeps the one module of each version it loads
+    (``executor_core._MODULES``), which a task it ran can make an instance of a ``ModuleType``
+    subclass whose ``__dict__`` read raises: a function that the child loaded still goes on with
+    the version it came with when the child sends it, as a task's result, so it loads into the
+    namespace it loaded into before, and nothing reads that module's ``__dict__``."""
+    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
+    get_value = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")["get_value"]
+    kept = _helper_send(monkeypatch, shared, {"wp_shared": "v1"})
+    loaded = _helper_send(monkeypatch, get_value, {"wp_versioned": "v1"})
+    reads = list[str]()
+    _helper_make_dict_read_raise(kept, reads)
+
+    again = pickle.loads(reduction.ForkingPickler.dumps(loaded))
+
+    assert again.__globals__ is loaded.__globals__, "it should load into the namespace it came with"
+    assert kept.MODEL == 0, "the module should still read its own values"
+    assert reads == [], "nothing should read the kept module's __dict__"
 
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
