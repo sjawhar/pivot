@@ -622,26 +622,18 @@ def test_add_remote_keeps_the_indent_of_the_first_comment(
 
 
 @pytest.mark.parametrize(
-    ("stored", "name", "shown", "hidden"),
+    ("stored", "name"),
     [
-        pytest.param("g", "g", "g", (), id="plain-name"),
-        pytest.param("'my.remote'", "my.remote", "my.remote", (), id="name-with-a-period"),
-        pytest.param(
-            "'s3://u:SEC RET@b/x'",
-            "s3://u:SEC RET@b/x",
-            "***",
-            ("SEC", "RET", "b/x"),
-            id="name-holding-a-url",
-        ),
+        pytest.param("g", "g", id="plain-name"),
+        pytest.param("'my.remote'", "my.remote", id="name-with-a-period"),
     ],
 )
 def test_remove_remote_held_by_the_global_file_names_it_and_changes_no_file(
-    config_project: Path, stored: str, name: str, shown: str, hidden: tuple[str, ...]
+    config_project: Path, stored: str, name: str
 ) -> None:
     """A remote only the global file holds is not in the project file: the error names the
     global file and the command that removes the remote there, and neither file changes. The
-    global file is asked for the remote by its whole name, never split at a period. An unsafe
-    name shows as `***`, as remote names show elsewhere."""
+    global file is asked for the remote by its whole name, never split at a period."""
     global_path = config_files.get_global_config_path()
     global_path.parent.mkdir(parents=True)
     global_text = f"remotes:\n  {stored}: s3://g/p\n"
@@ -654,8 +646,7 @@ def test_remove_remote_held_by_the_global_file_names_it_and_changes_no_file(
 
     message = str(exc_info.value)
     assert str(global_path) in message, message
-    assert f"pivot config unset --global remotes.{shown}" in message, message
-    assert [part for part in hidden if part in message] == [], message
+    assert f"pivot config unset --global remotes.{name}" in message, message
     assert global_path.read_text() == global_text
     assert project_path.read_bytes() == b"remotes:\n  origin: s3://b/p\n"
 

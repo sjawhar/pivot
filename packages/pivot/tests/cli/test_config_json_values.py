@@ -16,6 +16,13 @@ _URL_KEY_RESOURCES = b"resources:\n  'https://someuser@h': 1\n"
 _URL_KEYS_AT_TOP_AND_IN_A_LIST = (
     b"'https://someuser@h': 1\nresources:\n  a: [{'https://someuser@h': 2}]\n"
 )
+# A set and a mapping inside a value, each holding a key under a tag YAML does not define, which
+# ruamel reads as a `TaggedScalar`
+_TAGGED_KEYS_INSIDE_A_VALUE = (
+    b"resources: {inner: [!!set {!custom 's3://u:SEC RET@b/x': null}],"
+    + b" b: [{!custom 's3://u:SEC RET@b/y': 1}]}\n"
+)
+_TAGGED_REMOTES_KEY = b"!custom remotes: {'u:pw@h': s3://good/x}\n"
 
 
 @pytest.mark.parametrize(
@@ -39,9 +46,16 @@ _URL_KEYS_AT_TOP_AND_IN_A_LIST = (
         pytest.param(
             "local",
             b"foo: !!set {a: null, b: null}\n",
-            "foo = set(odict_keys(['a', 'b'])) (local)\n",
-            {"foo": "set(odict_keys(['a', 'b']))"},
+            "foo = {'a', 'b'} (local)\n",
+            {"foo": "{'a', 'b'}"},
             id="set",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!set {}\n",
+            "foo = set() (local)\n",
+            {"foo": "set()"},
+            id="empty-set",
         ),
         pytest.param(
             "global",
@@ -240,51 +254,86 @@ def test_local_config_list_json_writes_every_value_and_key_of_the_project_file(
 
 
 @pytest.mark.parametrize(
-    ("raw_config", "value", "hidden"),
+    ("raw_config", "shown", "value", "hidden"),
     [
         pytest.param(
             b"resources:\n  2026-01-01: 1\n",
+            "{datetime.date(2026, 1, 1): 1}",
             {"2026-01-01": 1},
             (),
             id="date-resource-name",
         ),
         pytest.param(
             b"resources:\n  a: [2026-01-01, {2026-01-02: 1}]\n",
+            "{'a': [datetime.date(2026, 1, 1), {datetime.date(2026, 1, 2): 1}]}",
             {"a": ["2026-01-01", {"2026-01-02": 1}]},
             (),
             id="date-and-date-key-in-a-list",
         ),
         pytest.param(
             _URL_KEY_RESOURCES,
+            "{'https://***': 1}",
             {"https://***": 1},
             ("someuser",),
             id="url-resource-name",
         ),
         pytest.param(
+            b"resources:\n  's3://u:SEC RET@b/x': 1\n",
+            "{'s3://***': 1}",
+            {"s3://***": 1},
+            ("SEC", "RET", "b/x"),
+            id="resource-name-holding-a-password-with-a-space",
+        ),
+        pytest.param(
             _URL_KEYS_AT_TOP_AND_IN_A_LIST,
+            "{'a': [{'https://***': 2}]}",
             {"a": [{"https://***": 2}]},
             ("someuser",),
             id="url-key-in-a-list",
         ),
+        pytest.param(
+            b"resources: {a: {inner:"
+            + b" [!!set {'s3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': null}]}}\n",
+            "{'a': {'inner': [{'s3://***', 's3://***'}]}}",
+            {"a": {"inner": ["{'s3://***', 's3://***'}"]}},
+            ("SEC", "RET", "sec ret", "b/x", "b/y"),
+            id="set-in-a-list-in-a-mapping",
+        ),
+        pytest.param(
+            _TAGGED_KEYS_INSIDE_A_VALUE,
+            "{'inner': [{'s3://***'}], 'b': [{'s3://***': 1}]}",
+            {"inner": ["{'s3://***'}"], "b": [{"s3://***": 1}]},
+            ("SEC", "RET", "b/x", "b/y", "TaggedScalar"),
+            id="tagged-set-member-and-tagged-key",
+        ),
     ],
 )
-def test_config_get_json_writes_every_value_and_key_inside_a_value(
-    tmp_path: pathlib.Path, raw_config: bytes, value: dict[str, object], hidden: tuple[str, ...]
+def test_config_get_writes_every_value_and_key_inside_a_value_in_both_forms(
+    tmp_path: pathlib.Path,
+    raw_config: bytes,
+    shown: str,
+    value: dict[str, object],
+    hidden: tuple[str, ...],
 ) -> None:
-    """`config get --json` writes a key YAML reads as a date, and a date inside a list, as their
-    text, and a key that holds `://` as its text up to the first `://`, then `***`, through every
-    mapping and list of the value, and exits 0."""
+    """Plain `config get` and `config get --json` write a key YAML reads as a date, and a date
+    inside a list, as their text, and each key and set member that holds `://` as its text up to
+    the first `://`, then `***`, through every mapping, list and set of the value, a tagged key
+    or member (`!custom a`) as its text first. A set shows as `{<member>, …}`, which `--json`
+    writes as text. Both exit 0."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {"local": raw_config})
 
+    text = helpers.run_pivot(root, home, "config", "get", "resources")
     as_json = helpers.run_pivot(root, home, "config", "get", "--json", "resources")
 
+    assert text.returncode == 0, text.stdout + text.stderr
+    assert text.stdout == f"resources = {shown} (local)\n", text.stdout
     assert as_json.returncode == 0, as_json.stdout + as_json.stderr
     assert json.loads(as_json.stdout) == {
         "key": "resources",
         "value": value,
         "source": "local",
     }, as_json.stdout
-    output = as_json.stdout + as_json.stderr
+    output = text.stdout + text.stderr + as_json.stdout + as_json.stderr
     assert "Unexpected" not in output, output
     assert [part for part in hidden if part in output] == [], output
     assert paths["local"].read_bytes() == raw_config, "Inspection rewrote config"
@@ -405,10 +454,107 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         pytest.param(
             "local",
             _URL_KEYS_AT_TOP_AND_IN_A_LIST,
-            "https://*** = 1 (local)\nresources.a = {'https://***@h': 2} (local)\n",
+            "https://*** = 1 (local)\nresources.a = {'https://***': 2} (local)\n",
             [("https://***", 1), ("resources", [("a", [[("https://***", 2)]])])],
             ("someuser",),
             id="top-level-key-and-key-in-a-list-value",
+        ),
+        pytest.param(
+            "local",
+            b"resources:\n  a: [{'s3://u:SEC RET@b/x': 2}]\n",
+            "resources.a = {'s3://***': 2} (local)\n",
+            [("resources", [("a", [[("s3://***", 2)]])])],
+            ("SEC", "RET", "b/x"),
+            id="key-in-a-mapping-in-a-list-value",
+        ),
+        pytest.param(
+            "local",
+            b"resources:\n  a: [{x: 2}, [1, b]]\n",
+            "resources.a = {'x': 2}, [1, 'b'] (local)\n",
+            [("resources", [("a", [[("x", 2)], [1, "b"]])])],
+            (),
+            id="mapping-and-list-in-a-list-value",
+        ),
+        pytest.param(
+            "local",
+            b"resources:\n  b: [{'s3://u:SEC RET@b/x': 'https://someuser@h/p'}]\n",
+            "resources.b = {'s3://***': 'https://***@h/p'} (local)\n",
+            [("resources", [("b", [[("s3://***", "https://***@h/p")]])])],
+            ("SEC", "RET", "b/x", "someuser"),
+            id="url-value-under-a-key-in-a-list-value",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!set {'s3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': null}\n",
+            "foo = {'s3://***', 's3://***'} (local)\n",
+            [("foo", "{'s3://***', 's3://***'}")],
+            ("SEC", "RET", "sec ret", "b/x", "b/y"),
+            id="set-members-shown-as-one-text",
+        ),
+        pytest.param(
+            "local",
+            b"foo: !!set {5: null, true: null, null: null, 2026-01-01: null,"
+            + b" 's3://u:SEC RET@b/x': null}\n",
+            "foo = {5, True, None, datetime.date(2026, 1, 1), 's3://***'} (local)\n",
+            [("foo", "{5, True, None, datetime.date(2026, 1, 1), 's3://***'}")],
+            ("SEC", "RET", "b/x"),
+            id="set-members-not-text",
+        ),
+        pytest.param(
+            "local",
+            b"resources:\n  a: [!!set {a: null}, {k: !!set {b: null}}]\n",
+            "resources.a = {'a'}, {'k': {'b'}} (local)\n",
+            [("resources", [("a", ["{'a'}", [("k", "{'b'}")]])])],
+            ("odict_keys",),
+            id="sets-in-a-list-and-in-a-mapping",
+        ),
+        pytest.param(
+            "local",
+            _TAGGED_KEYS_INSIDE_A_VALUE,
+            "resources.b = {'s3://***': 1} (local)\nresources.inner = {'s3://***'} (local)\n",
+            [("resources", [("inner", ["{'s3://***'}"]), ("b", [[("s3://***", 1)]])])],
+            ("SEC", "RET", "b/x", "b/y", "TaggedScalar"),
+            id="tagged-set-member-and-tagged-key-in-a-value",
+        ),
+        pytest.param(
+            "local",
+            _TAGGED_REMOTES_KEY,
+            "remotes.***:1 = s3://good/x (local)\n",
+            [("remotes", [("***:1", "s3://good/x")])],
+            ("pw@h",),
+            id="tagged-remotes-key",
+        ),
+        pytest.param(
+            "global",
+            _TAGGED_REMOTES_KEY,
+            "remotes.***:1 = s3://good/x (global)\n",
+            [("remotes", [("***:1", "s3://good/x")])],
+            ("pw@h",),
+            id="tagged-remotes-key-in-the-global-file",
+        ),
+        pytest.param(
+            "local",
+            b"foo: {a: 1, !custom a: 2}\n",
+            "foo.a = 1 (local)\nfoo.a = 2 (local)\n",
+            [("foo", [("a", 1), ("a:1", 2)])],
+            (),
+            id="tagged-key-beside-its-text",
+        ),
+        pytest.param(
+            "local",
+            b"!custom default_remote: origin\n",
+            "default_remote = origin (local)\n",
+            [("default_remote", "origin")],
+            (),
+            id="tagged-default-remote-key",
+        ),
+        pytest.param(
+            "local",
+            b"foo: {!custom b: 1}\n",
+            "foo.b = 1 (local)\n",
+            [("foo", [("b", 1)])],
+            (),
+            id="tagged-key-one-level-down",
         ),
         pytest.param(
             "local",
@@ -444,7 +590,7 @@ def test_local_config_list_json_gives_every_mapping_key_a_text_of_its_own(
         ),
     ],
 )
-def test_scoped_config_list_shows_a_key_up_to_its_first_scheme_separator(
+def test_scoped_config_list_shows_each_key_by_the_key_rule_in_both_forms(
     tmp_path: pathlib.Path,
     scope: str,
     raw_config: bytes,
@@ -453,10 +599,13 @@ def test_scoped_config_list_shows_a_key_up_to_its_first_scheme_separator(
     hidden: tuple[str, ...],
 ) -> None:
     """A scoped listing shows a key that holds `://` as its text up to the first `://`, then
-    `***`, in each key of a row's key path and in each `--json` key at any depth. Rows sort by
-    the text they show, so rows that show one text keep their file order. A `--json` key the rule
-    changes gets `:<n>` when a key written as it is or a key already written holds its text. A
-    value keeps its own mask and a remote name its `***:<n>` form."""
+    `***`: in each key of a row's key path, in each `--json` key at any depth, and in each
+    mapping key and set member inside a row's value, which shows a set as `{<member>, …}` in
+    file order and keeps every member. A tagged key or set member (`!custom a`) is its text
+    first, so a tagged `remotes` is masked as `remotes` is. Rows sort by the text they show, so
+    rows that show one text keep their file order. A `--json` key the rule changes gets `:<n>`
+    when a key written as it is or a key already written holds its text. A value keeps its own
+    mask and a remote name its `***:<n>` form."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
     text = helpers.run_pivot(root, home, "config", "list", f"--{scope}")

@@ -516,6 +516,24 @@ def test_a_refused_mapping_shows_each_key_up_to_its_first_scheme_separator(
     assert [part for part in (*_URL_KEY_PARTS, "sec ret") if part in output] == [], output
 
 
+def test_a_refused_set_shows_each_member_up_to_its_first_scheme_separator(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A refused YAML `!!set` shows as `{<member>, …}`, each member that holds `://` by its text
+    up to the first `://`, then `***`."""
+    root, home = _helper_project(tmp_path, b"default_remote: !!set {'s3://u:SEC RET@b/x': null}\n")
+
+    proc = helpers.run_pivot(root, home, "config", "list")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config default_remote in {_helper_project_file(root)}: "
+        + "{'s3://***'}; expected Input should be a valid string",
+    )
+    output = proc.stdout + proc.stderr
+    assert [part for part in _URL_KEY_PARTS if part in output] == [], output
+
+
 @pytest.mark.parametrize(
     "args",
     [

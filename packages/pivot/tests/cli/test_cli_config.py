@@ -440,6 +440,43 @@ def test_config_set_global_writes_through_a_linked_global_file(tmp_path: pathlib
     assert target.read_text() == "# mine\ncore:\n  max_workers: 2\nremotes:\n  g: s3://g/p\n"
 
 
+@pytest.mark.parametrize(
+    ("before", "args", "after"),
+    [
+        pytest.param(
+            "!!str core:\n  run_history_retention: 5\n",
+            ("set", "core.max_workers", "2"),
+            "core:\n  run_history_retention: 5\n  max_workers: 2\n",
+            id="set-under-a-str-tagged-key",
+        ),
+        pytest.param(
+            "!!str remotes:\n  origin: s3://good/y\n  backup: s3://good/z\n",
+            ("unset", "remotes.origin"),
+            "remotes:\n  backup: s3://good/z\n",
+            id="unset-under-a-str-tagged-key",
+        ),
+        pytest.param(
+            "!!str remotes:\n  origin: s3://good/y\ncache:\n  dir: x\n",
+            ("unset", "cache.dir"),
+            "remotes:\n  origin: s3://good/y\n",
+            id="unset-beside-a-str-tagged-key",
+        ),
+    ],
+)
+def test_config_edit_writes_a_str_tagged_key_as_its_text(
+    tmp_path: pathlib.Path, before: str, args: tuple[str, ...], after: str
+) -> None:
+    """`config set` and `config unset` read a key tagged `!!str` as its text: the edit finds the
+    key, and the file it writes holds that key with no tag and every other entry."""
+    root, home = helpers.git_project(tmp_path)
+    config_path = root / ".pivot" / "config.yaml"
+    config_path.write_text(before)
+
+    helpers.ok(helpers.run_pivot(root, home, "config", *args))
+
+    assert config_path.read_text() == after
+
+
 # --- config help tests ---
 
 

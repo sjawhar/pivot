@@ -9,6 +9,7 @@ import re
 from typing import TYPE_CHECKING
 
 import pytest
+import ruamel.yaml
 
 from pivot import display
 
@@ -189,6 +190,86 @@ def test_redact_config_key_shows_the_text_up_to_the_first_scheme_separator(
 def test_redact_config_key_leaves_a_key_without_a_scheme_separator(key: str) -> None:
     """A key that holds no ``://`` keeps its text."""
     assert display.redact_config_key(key) == key
+
+
+# =============================================================================
+# config_value_repr
+# =============================================================================
+
+
+def _helper_load(text: str) -> object:
+    """``text`` as a config file read loads it (YAML 1.2, round trip)."""
+    return ruamel.yaml.YAML(typ="rt").load(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        pytest.param(
+            "{'s3://u:SEC RET@b/x': 1, 's3://u:sec ret@b/y': 2}",
+            "{'s3://***': 1, 's3://***': 2}",
+            id="keys-that-show-one-text-both-stay",
+        ),
+        pytest.param(
+            "{a: [{'https://someuser@h': {'s3://u:SEC RET@b/x': x}}]}",
+            "{'a': [{'https://***': {'s3://***': 'x'}}]}",
+            id="key-at-any-depth",
+        ),
+        pytest.param(
+            "!!set {b: null, a: null, 's3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': null}",
+            "{'b', 'a', 's3://***', 's3://***'}",
+            id="set-members-in-file-order",
+        ),
+        pytest.param("!!set {}", "set()", id="empty-set"),
+        pytest.param(
+            "!!set {5: null, true: null, null: null, 2026-01-01: null}",
+            "{5, True, None, datetime.date(2026, 1, 1)}",
+            id="set-members-not-text",
+        ),
+        pytest.param(
+            "{!custom 's3://u:SEC RET@b/x': [!!set {!custom a: null}]}",
+            "{'s3://***': [{'a'}]}",
+            id="tagged-key-and-tagged-member-as-text",
+        ),
+        pytest.param(
+            "{2026-01-01: 1, ? [a, b] : 2}",
+            "{datetime.date(2026, 1, 1): 1, ('a', 'b'): 2}",
+            id="keys-not-text",
+        ),
+        pytest.param(
+            "{a: 'https://someuser@h/p'}",
+            "{'a': 'https://someuser@h/p'}",
+            id="value-left-to-the-value-rule",
+        ),
+    ],
+)
+def test_config_value_repr_shows_each_key_and_set_member_by_the_key_rule(
+    text: str, shown: str
+) -> None:
+    """A value's ``repr()``, each mapping key and set member at any depth through
+    ``redact_config_key`` (a tagged one as its text first), every entry kept in file order; a
+    set as ``{<member>, …}``, an empty set as ``set()``."""
+    assert display.config_value_repr(_helper_load(text)) == shown
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(_helper_load("{x: 2}"), id="mapping"),
+        pytest.param(_helper_load("[1, b]"), id="list"),
+        pytest.param(
+            _helper_load("{a: [{x: 2}, [1, b]], c: {d: null, e: 2026-01-01}}"), id="nested"
+        ),
+        pytest.param(_helper_load("[{2026-01-01: 1.5}, q, {}, []]"), id="date-key-and-empties"),
+        pytest.param({"a": [1, "b"], "c": {"d": None}}, id="plain-dict"),
+        pytest.param([{"x": 2}, [1, "b"]], id="plain-list"),
+    ],
+)
+def test_config_value_repr_of_a_value_without_a_scheme_separator_is_its_str(
+    value: object,
+) -> None:
+    """A mapping or list that holds no ``://`` and no set shows as ``str()`` shows it."""
+    assert display.config_value_repr(value) == str(value)
 
 
 # =============================================================================

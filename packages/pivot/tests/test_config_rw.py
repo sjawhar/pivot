@@ -4,8 +4,9 @@ import stat
 from typing import Any
 
 import pytest
+import ruamel.yaml.comments
 
-from pivot import config_files, project
+from pivot import config_files, exceptions, project
 from pivot.config import io, models
 from tests import helpers
 
@@ -26,6 +27,49 @@ def test_parse_dotted_key_top_level() -> None:
 
 def test_parse_dotted_key_remotes() -> None:
     assert config_files.parse_dotted_key("remotes.origin") == ["remotes", "origin"]
+
+
+# --- parse_yaml tests ---
+
+
+def test_parse_yaml_names_a_duplicate_key_in_bytes_by_its_two_lines() -> None:
+    """Bytes, as `parse_config_yaml` passes them, holding a key twice: the error names the key
+    and the lines of its two entries, no value, and carries no ruamel error, whose text shows
+    the values."""
+    with pytest.raises(exceptions.ConfigError) as exc_info:
+        config_files.parse_yaml(b"foo:\n  b: 2\n  a: 1\n  a: 3\n", "remote config", as_dict=False)
+
+    assert str(exc_info.value) == (
+        'Invalid YAML in remote config: duplicate key "a" at lines 3 and 4'
+    )
+    assert exc_info.value.__cause__ is None, exc_info.value.__cause__
+    assert exc_info.value.__context__ is None, exc_info.value.__context__
+
+
+def test_parse_yaml_reads_a_str_tagged_key_as_its_text_at_every_depth() -> None:
+    """A key tagged `!!str` is read as its text, a `str`: at the top level, in a nested mapping,
+    in a mapping inside a list and as a set member. A value tagged `!!str` and a key under a tag
+    YAML does not define keep their tag."""
+    data = config_files.parse_yaml(
+        b"!!str a:\n"
+        + b"  !!str b: {!!str c: 1}\n"
+        + b"  l: [{!!str d: 2}]\n"
+        + b"  s: !!set {!!str e: null}\n"
+        + b"  v: !!str x\n"
+        + b"  !custom t: 3\n",
+        "test",
+        as_dict=True,
+    )
+
+    nested = data["a"]
+    assert [type(key) for key in data] == [str], data
+    assert [type(key) for key in nested["b"]] == [str], nested
+    assert [type(key) for key in nested["l"][0]] == [str], nested
+    assert [type(key) for key in nested["s"]] == [str], nested
+    assert list(nested)[:4] == ["b", "l", "s", "v"], nested
+    assert [type(key) for key in list(nested)[:4]] == [str, str, str, str], nested
+    assert isinstance(list(nested)[4], ruamel.yaml.comments.TaggedScalar), nested
+    assert isinstance(nested["v"], ruamel.yaml.comments.TaggedScalar), nested
 
 
 # --- get_nested / set_nested / unset_nested tests ---
