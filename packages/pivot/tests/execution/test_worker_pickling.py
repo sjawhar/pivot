@@ -2184,6 +2184,54 @@ def _helper_through_an_instance_whose_dict_values_raise(step: Callable[..., obje
     return holder
 
 
+def _helper_fail_to_read(*_: object) -> NoReturn:
+    """A Python reader of a container that must not run (``_helper_fail_to_load``), taking
+    whatever arguments the reader takes."""
+    _helper_fail_to_load(None)
+
+
+def _helper_dict_whose_readers_raise(entries: dict[str, object]) -> dict[str, object]:
+    """A ``dict`` subclass holding ``entries`` whose Python readers (``values``, ``get``, ``keys``,
+    ``items``, iteration and ``len``) raise (``_helper_fail_to_read``)."""
+    readers = ("values", "get", "keys", "items", "__iter__", "__len__")
+    holder = type("Holder", (dict,), dict.fromkeys(readers, _helper_fail_to_read))
+    return holder(entries)
+
+
+def _helper_through_kwdefaults_whose_readers_raise(step: Callable[..., object]) -> object:
+    """A function of this test module whose ``__kwdefaults__``, which a stage can set, is a
+    ``_helper_dict_whose_readers_raise`` that holds ``step``."""
+    holder = types.FunctionType(_module_level_function.__code__, globals(), "run")
+    holder.__kwdefaults__ = _helper_dict_whose_readers_raise({"step": step})
+    return holder
+
+
+def _helper_through_attributes_whose_readers_raise(step: Callable[..., object]) -> object:
+    """A function of this test module whose attribute dictionary, which a stage can set, is a
+    ``_helper_dict_whose_readers_raise`` that holds ``step``."""
+    holder = types.FunctionType(_module_level_function.__code__, globals(), "run")
+    holder.__dict__ = _helper_dict_whose_readers_raise({"step": step})
+    return holder
+
+
+def _helper_through_globals_whose_readers_raise(step: Callable[..., object]) -> object:
+    """A function built at run time, as a stage can build one, whose globals are a
+    ``_helper_dict_whose_readers_raise`` that holds ``step``, of a module no process holds."""
+    entries: dict[str, object] = {"__name__": "wp_built_at_run_time", "step": step}
+    return types.FunctionType(
+        _module_level_function.__code__, _helper_dict_whose_readers_raise(entries)
+    )
+
+
+def _helper_through_defaults_whose_readers_raise(step: Callable[..., object]) -> object:
+    """A function of this test module whose ``__defaults__``, which a stage can set, is a
+    ``tuple`` subclass that holds ``step`` and whose iteration and ``len`` raise
+    (``_helper_fail_to_read``)."""
+    readers: dict[str, object] = dict.fromkeys(("__iter__", "__len__"), _helper_fail_to_read)
+    defaults = type("Holder", (tuple,), readers)((step,))
+    return types.FunctionType(_module_level_function.__code__, globals(), "run", defaults)
+
+
 @final
 class _StaticmethodWhoseAttributeReadsRaise(staticmethod):  # pyright: ignore[reportMissingTypeArgument] - not subscriptable at run time
     """A ``staticmethod`` whose every attribute read raises (``_helper_fail_to_load``)."""
@@ -2397,6 +2445,22 @@ def _helper_beside_a_lazy_module_that_fails_to_load(step: Callable[..., object])
             _helper_beside_a_lazy_module_that_fails_to_load,
             id="beside-a-lazy-module-that-fails-to-load",
         ),
+        pytest.param(
+            _helper_through_kwdefaults_whose_readers_raise,
+            id="kwdefaults-whose-readers-raise",
+        ),
+        pytest.param(
+            _helper_through_attributes_whose_readers_raise,
+            id="attributes-whose-readers-raise",
+        ),
+        pytest.param(
+            _helper_through_globals_whose_readers_raise,
+            id="globals-whose-readers-raise",
+        ),
+        pytest.param(
+            _helper_through_defaults_whose_readers_raise,
+            id="defaults-whose-readers-raise",
+        ),
     ],
 )
 def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_any_way(
@@ -2410,8 +2474,10 @@ def test_a_function_a_pool_returns_loads_into_the_globals_of_job_code_reached_an
     instance of a class sent by value (its ``__dict__``, a slot or its class), a function of that
     version that a pool's child sends back loads into that copy's globals. It does so too for the
     objects here whose reads raise, as a lazy proxy's do when its target fails to load
-    (``_helper_fail_to_load``): the search avoids those reads by using object types, C descriptors
-    and built-in operations, or leaving an object's state unread."""
+    (``_helper_fail_to_load``), and through a function whose defaults, keyword defaults,
+    attributes or globals a stage set to a ``tuple`` or ``dict`` subclass whose own readers raise:
+    the search avoids those reads by using object types, C descriptors and built-in operations, or
+    leaving an object's state unread."""
     reached = _helper_job_function(monkeypatch, "get_value")
     stage = _helper_held_copies(monkeypatch, "def run():\n    return held\n", "wp_stage")
     stage["held"] = hold(reached)
