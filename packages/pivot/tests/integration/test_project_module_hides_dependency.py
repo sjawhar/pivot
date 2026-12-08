@@ -128,6 +128,7 @@ def _assert_refused(
         assert "working directory" in error.lower(), error
         assert "project folder" in error.lower(), error
         assert "could not" not in error.lower(), error
+        assert _STAGE not in proc.stdout, proc.stdout
         assert not (root / "data" / "test" / f"use.{extension}").exists(), proc.stdout
 
 

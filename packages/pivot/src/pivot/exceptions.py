@@ -700,9 +700,8 @@ class PipelineNotFoundError(PivotError):
 
 
 class HiddenDependencyError(PivotError):
-    """Raised before Pivot starts workers when a top-level file or folder of the project would
-    replace, in every worker, a module Pivot's workers import
-    (``discovery.refuse_hidden_dependencies``)."""
+    """A project module would hide a module imported by Pivot's child processes
+    (``loaded_source.refuse_hidden_dependencies``)."""
 
 
 def describe_error(error: BaseException) -> str:

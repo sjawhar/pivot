@@ -1448,7 +1448,7 @@ def test_hidden_child_dependency_names_the_entry_and_library(
         loaders.YAML.imports_on_save if direction == "yaml-save" else loaders.Text.imports_on_save
     )
     root = _hidden_project(tmp_path, monkeypatch, files, cwd)
-    _assert_hidden(root, tuple(cast("frozenset[str]", modules)), items)
+    _assert_hidden(root, tuple(modules), items)
 
 
 @pytest.mark.parametrize(
@@ -1499,6 +1499,77 @@ def test_the_managers_main_imports_are_checked(
     )
     root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
     _assert_hidden(root, (), [item])
+
+
+def _helper_main_from_path(main: pathlib.Path) -> dict[str, str]:
+    return {"init_main_from_path": str(main)}
+
+
+def _helper_main_from_name(main: pathlib.Path) -> dict[str, str]:
+    return {"init_main_from_name": main.stem}
+
+
+@pytest.mark.parametrize(
+    "preparation",
+    [
+        pytest.param(_helper_main_from_path, id="from-path"),
+        pytest.param(_helper_main_from_name, id="from-name"),
+    ],
+)
+def test_an_edited_main_is_probed_again(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preparation: Callable[[pathlib.Path], dict[str, str]],
+) -> None:
+    """Rows 12 and 34: the next manager replays the main source as it is then, so the kept
+    names follow that source's content, not only its name or path."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    mains = tmp_path / "mains"
+    mains.mkdir()
+    main = mains / f"pivot_edited_main_{uuid.uuid4().hex}.py"
+    main.write_text("pass\n")
+    monkeypatch.setattr(loaded_source, "_main_preparation", lambda: preparation(main))
+    root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
+    monkeypatch.syspath_prepend(mains)
+    monkeypatch.syspath_prepend(root)
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    main.write_text("import click\n")
+    _assert_hidden(root, (), [item])
+
+
+def test_an_edited_helper_of_main_is_probed_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Rows 12 and 34: the manager replays a main that imports a helper from outside the project
+    and every library, so kept names are reused while both are unchanged and probed again when
+    only the helper's content changes."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    helper_dir = tmp_path / "driver"
+    helper_dir.mkdir()
+    helper = helper_dir / "driver_helper.py"
+    helper.write_text("pass\n")
+    main = tmp_path / "main.py"
+    main.write_text("import driver_helper\n")
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
+    monkeypatch.setenv("PYTHONPATH", str(helper_dir))
+    monkeypatch.syspath_prepend(helper_dir)
+    monkeypatch.syspath_prepend(root)
+    # Sources written just now may be kept too, so only a check of the helper's content can
+    # make the third call probe again.
+    monkeypatch.setattr(loaded_source, "_CHANGE_TIME_SLACK_NS", 0)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    for _ in range(2):
+        assert (
+            loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+        )
+    assert spy.call_count == 1, "unchanged sources reuse the kept names"
+    helper.write_text("import click\n")
+    _assert_hidden(root, (), [item])
+    assert spy.call_count == 2, "the helper's edit probes the manager again"
+    assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
 
 
 def test_a_venv_under_the_root_is_not_removed_from_the_library_path(

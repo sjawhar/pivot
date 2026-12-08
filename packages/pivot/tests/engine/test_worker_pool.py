@@ -156,7 +156,7 @@ def test_idle_workers_exit_while_another_stage_runs(tmp_path: pathlib.Path) -> N
     release = tmp_path / "release"
     pool = WorkerPool()
     try:
-        pool.start(max_workers=4, idle_timeout_s=idle_timeout_s)
+        pool.start(max_workers=4, loader_modules=(), idle_timeout_s=idle_timeout_s)
         # A worker that loses loky's process-lock race when its timeout fires waits one more
         # timeout (loky `_process_worker`); the slow stage outlives both.
         slow = pool.submit(_helper_sleep, 2 * idle_timeout_s + 5)
@@ -196,11 +196,11 @@ def test_restart_from_another_thread_stops_the_pools_previous_workers() -> None:
     must still be stopped even when loky keeps its reusable executor per thread."""
     pool = WorkerPool()
     try:
-        pool.start(max_workers=2, idle_timeout_s=None)
+        pool.start(max_workers=2, loader_modules=(), idle_timeout_s=None)
         old_pids = {pool.submit(_helper_pid).result(timeout=60) for _ in range(2)}
         pool.end_run()
 
-        restarted = threading.Thread(target=lambda: pool.restart(max_workers=2))
+        restarted = threading.Thread(target=lambda: pool.restart(max_workers=2, loader_modules=()))
         restarted.start()
         restarted.join(timeout=120)
         assert not restarted.is_alive(), "restart did not finish"
@@ -222,14 +222,20 @@ def test_timeout_change_after_a_reload_restart_stops_the_restarts_worker() -> No
     pool = WorkerPool()
     reload_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
-        pool.start(max_workers=2, idle_timeout_s=None)
+        pool.start(max_workers=2, loader_modules=(), idle_timeout_s=None)
         pool.end_run()
-        reload_thread.submit(lambda: pool.restart(max_workers=2)).result(timeout=120)
-        pool.start(max_workers=2, idle_timeout_s=None)
+        reload_thread.submit(lambda: pool.restart(max_workers=2, loader_modules=())).result(
+            timeout=120
+        )
+        pool.start(max_workers=2, loader_modules=(), idle_timeout_s=None)
         restart_pid = pool.submit(_helper_pid).result(timeout=60)
         pool.end_run()
 
-        pool.start(max_workers=2, idle_timeout_s=executor_core.ONE_SHOT_WORKER_IDLE_TIMEOUT_S)
+        pool.start(
+            max_workers=2,
+            loader_modules=(),
+            idle_timeout_s=executor_core.ONE_SHOT_WORKER_IDLE_TIMEOUT_S,
+        )
 
         deadline = time.monotonic() + 10
         while psutil.pid_exists(restart_pid) and time.monotonic() < deadline:
@@ -273,7 +279,7 @@ def test_reload_restart_whose_fresh_worker_dies_leaves_the_pool_able_to_run(
     marker = tmp_path / "die-once"
     pool = WorkerPool()
     try:
-        pool.start(max_workers=2)
+        pool.start(max_workers=2, loader_modules=())
         assert pool.submit(_helper_pid).result(timeout=60) > 0
         pool.end_run()
 
@@ -281,7 +287,7 @@ def test_reload_restart_whose_fresh_worker_dies_leaves_the_pool_able_to_run(
 
         def _reload_restart() -> None:
             try:
-                _ = pool.restart(max_workers=2)
+                _ = pool.restart(max_workers=2, loader_modules=())
             except Exception as exc:  # the Engine catches and logs this
                 failures.append(exc)
 
@@ -300,7 +306,7 @@ def test_reload_restart_whose_fresh_worker_dies_leaves_the_pool_able_to_run(
         assert failures, "the restart's dead worker never reached the caller"
 
         for run in range(2):
-            pool.start(max_workers=2)
+            pool.start(max_workers=2, loader_modules=())
             assert pool.submit(_helper_pid).result(timeout=60) > 0, f"re-run {run} failed"
             pool.end_run()
     finally:
@@ -321,17 +327,17 @@ def test_failed_reload_restart_leaves_no_worker_beyond_the_cap(
     pool = WorkerPool()
     reload_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
-        pool.start(max_workers=cap, idle_timeout_s=None)
+        pool.start(max_workers=cap, loader_modules=(), idle_timeout_s=None)
         assert pool.submit(_helper_pid).result(timeout=60) > 0
         pool.end_run()
 
         with monkeypatch.context() as patched:
             patched.setattr(executor_core, "_noop", _helper_fail_warm_up)
-            restart = reload_thread.submit(lambda: pool.restart(max_workers=cap))
+            restart = reload_thread.submit(lambda: pool.restart(max_workers=cap, loader_modules=()))
             with pytest.raises(OSError, match="injected warm-up failure"):
                 _ = restart.result(timeout=120)
 
-        pool.start(max_workers=cap, idle_timeout_s=None)
+        pool.start(max_workers=cap, loader_modules=(), idle_timeout_s=None)
         running = [
             pool.submit(_helper_wait_for_release, str(ready_dir), str(release)) for _ in range(cap)
         ]
@@ -356,7 +362,7 @@ def test_run_after_an_idle_worker_died_between_runs_still_runs() -> None:
     as loky's own reuse test (``_flags.broken``) does, rather than keep the broken one."""
     pool = WorkerPool()
     try:
-        pool.start(max_workers=2)
+        pool.start(max_workers=2, loader_modules=())
         assert pool.submit(_helper_pid).result(timeout=60) > 0
         pool.end_run()
         assert pool._executor is not None
@@ -369,7 +375,7 @@ def test_run_after_an_idle_worker_died_between_runs_still_runs() -> None:
             time.sleep(0.05)
 
         for run in range(2):
-            pool.start(max_workers=2)
+            pool.start(max_workers=2, loader_modules=())
             assert pool.submit(_helper_pid).result(timeout=60) > 0, f"run {run} after the kill"
             pool.end_run()
     finally:
@@ -386,7 +392,7 @@ def test_start_replaces_workers_that_started_with_other_loaded_source_records(
     path = tmp_path / f"{name}.py"
     pool = WorkerPool()
     try:
-        pool.start(max_workers=1, idle_timeout_s=None)
+        pool.start(max_workers=1, loader_modules=(), idle_timeout_s=None)
         first = pool.submit(_helper_pid).result(timeout=60)
         assert name not in pool.submit(_helper_coordinator_records).result(timeout=60)
         pool.end_run()
@@ -397,7 +403,7 @@ def test_start_replaces_workers_that_started_with_other_loaded_source_records(
         monkeypatch.setitem(sys.modules, name, module)
         loaded_source.record(str(path), name, b"VALUE = 1\n")
 
-        pool.start(max_workers=1, idle_timeout_s=None)
+        pool.start(max_workers=1, loader_modules=(), idle_timeout_s=None)
         assert pool.submit(_helper_pid).result(timeout=60) != first
         assert name in pool.submit(_helper_coordinator_records).result(timeout=60)
         pool.end_run()
@@ -460,14 +466,14 @@ def test_wider_run_after_a_narrow_one_starts_its_stages_together(
     executor_core._cleanup_worker_pool()
     pool = WorkerPool()
     try:
-        pool.start(max_workers=1)
+        pool.start(max_workers=1, loader_modules=())
         assert pool.submit(_helper_identity, 1).result(timeout=60) == 1
         pool.end_run()
         narrow = pool._executor
         assert narrow is not None
         assert narrow.queue_size < width, "precondition: the narrow run's queue fits the wide run"
 
-        pool.start(max_workers=width)
+        pool.start(max_workers=width, loader_modules=())
         executor = pool._executor
         assert executor is not None
         assert executor.queue_size >= width, (
@@ -507,7 +513,7 @@ def test_run_after_a_reload_restart_starts_its_stages_together(
     pool = WorkerPool()
     reload_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
-        pool.start(max_workers=width)
+        pool.start(max_workers=width, loader_modules=())
         assert pool.submit(_helper_identity, 1).result(timeout=60) == 1
         pool.end_run()
 
@@ -516,8 +522,10 @@ def test_run_after_a_reload_restart_starts_its_stages_together(
                 "PYTHONPATH",
                 os.pathsep.join(filter(None, [str(hook), os.environ.get("PYTHONPATH")])),
             )
-            reload_thread.submit(lambda: pool.restart(max_workers=width)).result(timeout=120)
-            pool.start(max_workers=width)
+            reload_thread.submit(lambda: pool.restart(max_workers=width, loader_modules=())).result(
+                timeout=120
+            )
+            pool.start(max_workers=width, loader_modules=())
             futures = [pool.submit(_helper_started_at, _STAGE_S) for _ in range(width)]
             starts = sorted(future.result(timeout=120) for future in futures)
         pool.end_run()
@@ -530,13 +538,13 @@ def test_run_after_a_reload_restart_starts_its_stages_together(
 
 
 def _helper_narrow_run(pool: WorkerPool) -> None:
-    pool.start(max_workers=1, idle_timeout_s=None)
+    pool.start(max_workers=1, loader_modules=(), idle_timeout_s=None)
     assert pool.submit(_helper_identity, 1).result(timeout=60) == 1
     pool.end_run()
 
 
 def _helper_wide_queue_size(pool: WorkerPool) -> int:
-    pool.start(max_workers=_WIDER_THAN_A_NARROW_QUEUE, idle_timeout_s=None)
+    pool.start(max_workers=_WIDER_THAN_A_NARROW_QUEUE, loader_modules=(), idle_timeout_s=None)
     assert pool._executor is not None
     return pool._executor.queue_size
 
@@ -569,7 +577,7 @@ def test_second_pool_after_a_wide_run_gets_a_queue_that_fits() -> None:
     """A wide run's last submission lowers loky's ``_max_workers``; a later pool must still get
     a queue that fits its own width."""
     first = WorkerPool()
-    first.start(max_workers=_WIDER_THAN_A_NARROW_QUEUE, idle_timeout_s=None)
+    first.start(max_workers=_WIDER_THAN_A_NARROW_QUEUE, loader_modules=(), idle_timeout_s=None)
     assert first.submit(_helper_identity, 1).result(timeout=60) == 1
     first.end_run()
     first.shutdown()
@@ -627,7 +635,7 @@ def test_argument_changed_singleton_gets_a_queue_that_fits(
     assert before._max_workers == 1
     pool = WorkerPool()
     try:
-        pool.start(max_workers=width, idle_timeout_s=10.0)
+        pool.start(max_workers=width, loader_modules=(), idle_timeout_s=10.0)
         assert pool._executor is not None
         assert pool._executor is not before
         assert pool._executor.queue_size >= width
@@ -651,7 +659,7 @@ def test_warm_workers_survive_lokys_default_idle_timeout() -> None:
 
 def test_worker_pool_stop_accepting_rejects_new_submissions() -> None:
     pool = WorkerPool()
-    pool.start(max_workers=1)
+    pool.start(max_workers=1, loader_modules=())
 
     future = pool.submit(_helper_identity, 1)
     # The first result includes spawning a fresh worker process (several seconds under load).
@@ -666,7 +674,7 @@ def test_worker_pool_stop_accepting_rejects_new_submissions() -> None:
 
 def test_worker_pool_hard_cancel_blocks_new_submissions() -> None:
     pool = WorkerPool()
-    pool.start(max_workers=1)
+    pool.start(max_workers=1, loader_modules=())
 
     pool.submit(_helper_sleep, 5)
     pool.hard_cancel()
@@ -706,7 +714,7 @@ def test_failed_manager_replacement_does_not_poison_later_runs(
     """A run whose new manager fails to start leaves the pool able to start the next run."""
     pool = WorkerPool()
     try:
-        pool.start(max_workers=1)
+        pool.start(max_workers=1, loader_modules=())
         pool.end_run()
         manager = pool._manager
         assert manager is not None
@@ -726,9 +734,9 @@ def test_failed_manager_replacement_does_not_poison_later_runs(
 
         monkeypatch.setattr(executor_core, "create_manager", _fail_once)
         with pytest.raises(OSError, match="Resource temporarily unavailable"):
-            pool.start(max_workers=1)
+            pool.start(max_workers=1, loader_modules=())
 
-        pool.start(max_workers=1)
+        pool.start(max_workers=1, loader_modules=())
         pool.output_queue().put_nowait(None)
         assert pool.output_queue().get(timeout=10) is None
     finally:

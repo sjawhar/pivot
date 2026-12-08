@@ -1433,14 +1433,8 @@ def _get_executor(
     worker never runs an edited module's previous code; loky replaces a live pool whose
     initializer arguments differ. loky pickles each call and result with ``Pickler``: its
     pickler is process-wide, and each call carries its name to the worker.
-
-    Before all this, while the session lasts, it refuses a project whose top-level file or
-    folder would replace a module the workers import (``discovery.refuse_hidden_dependencies``),
-    since each worker starts with the project root first on its import path.
     """
     root = discovery.import_session_root()
-    if root is not None:
-        discovery.refuse_hidden_dependencies(root)
     _ensure_deterministic_environment()
     _ensure_cleanup_registered()
     loky.set_loky_pickler(__name__)
@@ -1496,6 +1490,34 @@ def submit_to_live_workers[T](
 def idle_worker_count(pool: loky.ProcessPoolExecutor) -> int:
     """Return how many live workers have no submitted work."""
     return max(0, len(pool._processes) - len(pool._pending_work_items))
+
+
+# These entry imports follow multiprocessing's manager and trackers, loky's worker entry,
+# _init_manager and _init_worker. First-use imports follow worker's stage execution and loaders.
+# Keep start-path imports separate: only managers and workers later take the coordinator's path.
+CHILD_MODULES: Final[Mapping[str, loaded_source.ChildModules]] = {
+    "manager": loaded_source.ChildModules(
+        start=("multiprocessing.spawn",),
+        other=("multiprocessing.managers", "pivot.executor.core"),
+        runs_main=True,
+    ),
+    "worker": loaded_source.ChildModules(
+        start=("argparse", "loky.backend.popen_loky_posix"),
+        other=(
+            "loky.process_executor",
+            "cloudpickle",
+            "pivot.executor.core",
+            "pivot.executor.worker",
+        ),
+        optional=("numpy", "joblib"),
+        loaders=True,
+    ),
+    "trackers": loaded_source.ChildModules(
+        start=("loky.backend.resource_tracker", "multiprocessing.resource_tracker"), other=()
+    ),
+}
+POOL_CHILDREN: Final = CHILD_MODULES
+TRACKER_CHILDREN: Final = {"trackers": CHILD_MODULES["trackers"]}
 
 
 def _init_worker(
