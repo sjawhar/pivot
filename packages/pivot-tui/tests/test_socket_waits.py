@@ -216,10 +216,10 @@ async def _helper_thread_receives_after_the_app_exits(
 
 
 async def _helper_app_receives_after_the_thread_exits(
-    path: pathlib.Path, worker: asyncio.Task[socket_waits.SocketWaits]
+    directory: pathlib.Path, worker: asyncio.Task[socket_waits.SocketWaits]
 ) -> None:
     await worker
-    await _helper_receive_data(path / "app-after.sock", b"app-after")
+    await _helper_receive_data(directory / "app-after.sock", b"app-after")
 
 
 async def _helper_overlapping_thread(

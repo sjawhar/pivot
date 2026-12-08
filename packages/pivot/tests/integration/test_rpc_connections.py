@@ -471,6 +471,8 @@ async def test_accept_failures_log_one_warning_until_an_accept_succeeds(
         await serve_test_support.Connection.open(socket_path) as connection,
     ):
         replies = await connection.replies_before_probe()
+        # The server attempts an accept only for a queued connection, so the second client
+        # drives the next accept failure.
         async with await serve_test_support.Connection.open(socket_path) as second:
             second_replies = await second.replies_before_probe()
         records = _helper_accept_records(caplog)

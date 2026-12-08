@@ -222,9 +222,8 @@ async def test_a_stop_while_the_engine_is_silent_ends_the_call_within_2_s(
     await _helper_delayed_stop(tmp_path / "silent.sock", 60, _Session.stop)
 
 
-def _helper_release_and_end(s: _Session, original: object) -> None:
+def _helper_release_and_end(s: _Session, original: Callable[[], None]) -> None:
     assert s.server.release_held() == 1, "only end_calls may release this reply"
-    assert callable(original)
     original()
 
 
@@ -248,40 +247,34 @@ async def test_a_reply_and_the_pollers_own_end_of_stream_in_one_loop_turn(
                 assert s.posts == [], "the same-turn reply was posted after the stop"
 
 
-def _helper_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-
-
-async def _helper_stop_then_close(s: _Session, caplog: pytest.LogCaptureFixture) -> list[str]:
-    """Stop, then close the connection; return the warnings logged before the stop."""
-    before_stop = _helper_warnings(caplog)
-    s.stop()
-    s.server.close_connections()
-    return before_stop
-
-
-async def _helper_close_then_stop(s: _Session, caplog: pytest.LogCaptureFixture) -> list[str]:
-    """Close the connection and let the poller read its end, then stop and close again."""
+async def _helper_close_and_let_the_poller_read_its_end(s: _Session) -> None:
     s.server.close_connections()
     await anyio.sleep(0.05)
-    return await _helper_stop_then_close(s, caplog)
+
+
+async def _helper_keep_the_call_waiting(_s: _Session) -> None:
+    """Stop while the call still waits for its held reply; the close follows the stop."""
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("oneshot", "stop_and_close", "warning_count"),
+    ("oneshot", "before_stop", "warning_count"),
     [
-        pytest.param(False, _helper_close_then_stop, 0, id="watch-close-then-stop"),
-        pytest.param(False, _helper_stop_then_close, 0, id="watch-stop-then-close"),
-        pytest.param(True, _helper_close_then_stop, 1, id="oneshot-close-then-stop"),
-        pytest.param(True, _helper_stop_then_close, 0, id="oneshot-stop-then-close"),
+        pytest.param(
+            False, _helper_close_and_let_the_poller_read_its_end, 0, id="watch-close-then-stop"
+        ),
+        pytest.param(False, _helper_keep_the_call_waiting, 0, id="watch-stop-then-close"),
+        pytest.param(
+            True, _helper_close_and_let_the_poller_read_its_end, 1, id="oneshot-close-then-stop"
+        ),
+        pytest.param(True, _helper_keep_the_call_waiting, 0, id="oneshot-stop-then-close"),
     ],
 )
 async def test_a_stop_and_a_closed_connection_make_no_retry(
     tmp_path: pathlib.Path,
     caplog: pytest.LogCaptureFixture,
     oneshot: bool,
-    stop_and_close: Callable[[_Session, pytest.LogCaptureFixture], Awaitable[list[str]]],
+    before_stop: Callable[[_Session], Awaitable[None]],
     warning_count: int,
 ) -> None:
     caplog.set_level(logging.WARNING, logger=event_poller.__name__)
@@ -289,10 +282,15 @@ async def test_a_stop_and_a_closed_connection_make_no_retry(
         s.server.hold_reply("events_since")
         s.start()
         await _helper_waiting(s)
-        before_stop = await stop_and_close(s, caplog)
+        await before_stop(s)
+        warnings_before_stop = [
+            r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+        ]
+        s.stop()
+        s.server.close_connections()
         await s.join()
-        warnings = _helper_warnings(caplog)
-        assert warnings == before_stop, "stop itself logged a warning"
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert warnings == warnings_before_stop, "stop itself logged a warning"
         assert len(warnings) == warning_count, warnings
         assert all("Event stream closed in oneshot mode" in w for w in warnings), warnings
         assert len(s.server.request_times("events_since")) == 1, "a stopped connection retried"

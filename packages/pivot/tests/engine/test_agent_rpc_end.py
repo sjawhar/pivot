@@ -33,7 +33,6 @@ if TYPE_CHECKING:
     import pytest_mock
     from anyio.streams.memory import MemoryObjectSendStream
 
-    from pivot.engine.types import InputEvent
     from pivot.registry import PipelineLike
 
 
@@ -59,7 +58,7 @@ class _ObservedSource(agent_rpc.AgentRpcSource):
 
     @override
     async def _handle_connection(
-        self, conn: anyio.abc.SocketStream, send: MemoryObjectSendStream[InputEvent]
+        self, conn: anyio.abc.SocketStream, send: MemoryObjectSendStream[engine_types.InputEvent]
     ) -> None:
         # Retain references even after row 18a removes its stream from the production open set.
         self.connections.append(conn)
@@ -72,7 +71,7 @@ class _ObservedSource(agent_rpc.AgentRpcSource):
             self.handler_tasks.remove(task)
 
     @override
-    async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
+    async def run(self, send: MemoryObjectSendStream[engine_types.InputEvent]) -> None:
         try:
             await super().run(send)
         finally:
@@ -94,7 +93,7 @@ class _FailureSource:
     def __init__(self) -> None:
         self.trigger = anyio.Event()
 
-    async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
+    async def run(self, send: MemoryObjectSendStream[engine_types.InputEvent]) -> None:
         await self.trigger.wait()
         raise RuntimeError("failure beside the RPC source")
 
@@ -339,6 +338,7 @@ _INJECTED_DRAIN_LIMIT = 8
 # hang the test. At 0.03 s each, 70 refills outlast the 2 s end bound.
 _REFILLS = 70
 _REFILL_DELAY = 0.03
+# Far below the listener's queue capacity, so every nonblocking connect queues.
 _LARGE_BACKLOG = 100
 
 
@@ -710,7 +710,7 @@ async def test_a_cancel_of_the_serve_task_group_cancels_no_wait(
         async with _helper_server(set_project_root, mode="serve") as server:
             client = await server.connect()
             await server.accepted()
-            client.raw_socket.sendall(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
+            client.raw_socket.sendall(_STATUS_REQUEST)
             # This is the cancel repro's stop task makes of the group holding _serve.
             await server.end()
             await server.joined()
@@ -818,32 +818,13 @@ def _helper_listen_at(newer: socket.socket, target: pathlib.Path) -> None:
     newer.listen()
 
 
-def _helper_leave_the_path_absent(path: pathlib.Path, newer: socket.socket) -> None:
-    _helper_listen_at(newer, path.with_name("new.sock"))
-
-
-def _helper_replace_with_a_socket(path: pathlib.Path, newer: socket.socket) -> os.stat_result:
-    _helper_listen_at(newer, path)
-    return path.lstat()
-
-
-def _helper_replace_with_a_symlink(path: pathlib.Path, newer: socket.socket) -> os.stat_result:
-    target = path.with_name("new.sock")
-    _helper_listen_at(newer, target)
-    path.symlink_to(target)
-    return path.lstat()
-
-
-def _helper_nothing_recreated(
-    path: pathlib.Path, _newer: socket.socket, _identity: os.stat_result | None
-) -> None:
+def _helper_path_stays_absent(path: pathlib.Path) -> None:
     assert not path.exists(), "stop recreated an absent path"
 
 
 def _helper_replacement_kept(
-    path: pathlib.Path, newer: socket.socket, identity: os.stat_result | None
+    path: pathlib.Path, newer: socket.socket, identity: os.stat_result
 ) -> None:
-    assert identity is not None, "the replacement must exist before the stop"
     current = path.lstat()
     assert (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino), (
         "stop removed or replaced the newer socket path"
@@ -856,23 +837,35 @@ def _helper_replacement_kept(
         accepted.close()
 
 
+def _helper_leave_the_path_absent(path: pathlib.Path, newer: socket.socket) -> Callable[[], None]:
+    _helper_listen_at(newer, path.with_name("new.sock"))
+    return functools.partial(_helper_path_stays_absent, path)
+
+
+def _helper_replace_with_a_socket(path: pathlib.Path, newer: socket.socket) -> Callable[[], None]:
+    _helper_listen_at(newer, path)
+    return functools.partial(_helper_replacement_kept, path, newer, path.lstat())
+
+
+def _helper_replace_with_a_symlink(path: pathlib.Path, newer: socket.socket) -> Callable[[], None]:
+    target = path.with_name("new.sock")
+    _helper_listen_at(newer, target)
+    path.symlink_to(target)
+    return functools.partial(_helper_replacement_kept, path, newer, path.lstat())
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("replace", "observe"),
+    "replace",
     [
-        pytest.param(_helper_leave_the_path_absent, _helper_nothing_recreated, id="path-absent"),
-        pytest.param(
-            _helper_replace_with_a_socket, _helper_replacement_kept, id="replacement-socket"
-        ),
-        pytest.param(
-            _helper_replace_with_a_symlink, _helper_replacement_kept, id="replacement-symlink"
-        ),
+        pytest.param(_helper_leave_the_path_absent, id="path-absent"),
+        pytest.param(_helper_replace_with_a_socket, id="replacement-socket"),
+        pytest.param(_helper_replace_with_a_symlink, id="replacement-symlink"),
     ],
 )
 async def test_stop_preserves_a_replacement_and_drains_only_its_old_listener(
     set_project_root: pathlib.Path,
-    replace: Callable[[pathlib.Path, socket.socket], os.stat_result | None],
-    observe: Callable[[pathlib.Path, socket.socket, os.stat_result | None], None],
+    replace: Callable[[pathlib.Path, socket.socket], Callable[[], None]],
 ) -> None:
     with socket_waits.record_socket_waits() as waits:
         async with _helper_server(set_project_root) as server:
@@ -882,11 +875,11 @@ async def test_stop_preserves_a_replacement_and_drains_only_its_old_listener(
             path.unlink()
             with socket.socket(socket.AF_UNIX) as newer:
                 newer.settimeout(1)
-                identity = replace(path, newer)
+                observe = replace(path, newer)
                 await server.end()
                 await server.joined()
                 assert await _helper_raw_eof(client) == b"", "the old backlog did not read EOF"
-                observe(path, newer, identity)
+                observe()
     waits.assert_clean()
 
 
@@ -1314,6 +1307,23 @@ def _helper_symlink_kept(path: pathlib.Path, identity: os.stat_result) -> None:
     )
 
 
+def _helper_drained_to_the_work_limit(drained: int) -> None:
+    assert drained == _INJECTED_DRAIN_LIMIT, "the work limit did not end the drain"
+
+
+def _helper_drained_until_the_deadline(_drained: int) -> None:
+    """The deadline, not a count, ends this drain; the timing and refill checks observe it."""
+
+
+def _helper_bound_by_the_work_limit(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
+    monkeypatch.setattr(unix_socket, "_DRAIN_LIMIT", _INJECTED_DRAIN_LIMIT)
+    return _helper_drained_to_the_work_limit
+
+
+def _helper_bound_by_the_deadline(_monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
+    return _helper_drained_until_the_deadline
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("second_path", "observe_path"),
@@ -1325,15 +1335,10 @@ def _helper_symlink_kept(path: pathlib.Path, identity: os.stat_result) -> None:
     ],
 )
 @pytest.mark.parametrize(
-    ("limit", "delay", "expected_drained"),
+    ("bound", "delay"),
     [
-        pytest.param(
-            _INJECTED_DRAIN_LIMIT,
-            0,
-            range(_INJECTED_DRAIN_LIMIT, _INJECTED_DRAIN_LIMIT + 1),
-            id="work-limit",
-        ),
-        pytest.param(unix_socket._DRAIN_LIMIT, _REFILL_DELAY, range(1, _REFILLS), id="time-limit"),
+        pytest.param(_helper_bound_by_the_work_limit, 0, id="work-limit"),
+        pytest.param(_helper_bound_by_the_deadline, _REFILL_DELAY, id="time-limit"),
     ],
 )
 async def test_stop_bounds_a_drain_that_another_path_refills(
@@ -1343,11 +1348,10 @@ async def test_stop_bounds_a_drain_that_another_path_refills(
     caplog: pytest.LogCaptureFixture,
     second_path: Callable[[pathlib.Path], pathlib.Path],
     observe_path: Callable[[pathlib.Path, os.stat_result], None],
-    limit: int,
+    bound: Callable[[pytest.MonkeyPatch], Callable[[int], None]],
     delay: float,
-    expected_drained: range,
 ) -> None:
-    monkeypatch.setattr(unix_socket, "_DRAIN_LIMIT", limit)
+    observe_drained = bound(monkeypatch)
     with socket_waits.record_socket_waits() as waits:
         async with _helper_server(set_project_root) as server:
             await anyio.wait_all_tasks_blocked()
@@ -1382,7 +1386,7 @@ async def test_stop_bounds_a_drain_that_another_path_refills(
             drained = accepts.call_count
             assert len(attempts) < len(candidates), "the drain ran until the test stopped refilling"
             assert attempts == [0] * drained, "an accept did not refill through the second path"
-            assert drained in expected_drained, "the drain did not end at its limit"
+            observe_drained(drained)
             assert await _helper_raw_eof(first) == b"", "an accepted client was reset"
             for client in candidates[: drained - 1]:
                 assert await _helper_raw_eof(client) == b"", "an accepted client was reset"

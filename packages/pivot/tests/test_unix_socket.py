@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import functools
 import os
 import pathlib
 import shutil
@@ -18,7 +19,7 @@ import pytest
 from anyio.abc import SocketAttribute
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Awaitable, Callable, Iterator
 
 import pivot_tui.unix_socket
 from pivot import unix_socket
@@ -243,62 +244,69 @@ async def _helper_receive_to_end(stream: anyio.abc.SocketStream) -> bytes:
     return result
 
 
-async def _helper_end_stream(
-    client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream, case: str
-) -> bytes:
-    match case:
-        case "empty-receive" | "queued-reply" | "half-reply":
-            task = asyncio.create_task(_helper_receive_to_end(client))
-            await anyio.wait_all_tasks_blocked()
-            reply = {"empty-receive": b"", "queued-reply": b'{"id": 1}\n', "half-reply": b'{"id":'}[
-                case
-            ]
-            raw_peer = peer.extra(anyio.abc.SocketAttribute.raw_socket)
-            if reply:
-                assert raw_peer.send(reply) == len(reply), "queue the whole test reply in this turn"
-            unix_socket.end_waits(client)
-            assert await task == reply, "shutdown must preserve bytes already queued before EOF"
-            assert await _helper_receive_to_end(peer) == b"", "the peer must see EOF too"
-            return reply
-        case "blocked-send":
-            raw = client.extra(anyio.abc.SocketAttribute.raw_socket)
-            raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-            task = asyncio.create_task(client.send(b"x" * (1024 * 1024)))
-            await anyio.wait_all_tasks_blocked()
-            assert not task.done(), "the send must be blocked on the full socket buffer"
-            unix_socket.end_waits(client)
-            with pytest.raises(anyio.BrokenResourceError) as failure:
-                await task
-            cause = failure.value.__cause__
-            assert isinstance(cause, OSError) and cause.errno == errno.EPIPE, cause
-            assert await _helper_receive_to_end(peer), "the peer must drain queued data before EOF"
-            return b""
-        case "later-call":
-            unix_socket.end_waits(client)
-            with pytest.raises(anyio.BrokenResourceError):
-                await client.send(b"later")
-            with pytest.raises(anyio.BrokenResourceError):
-                await peer.send(b"later")
-            assert await _helper_receive_to_end(client) == b"", "a later receive must see EOF"
-            assert await _helper_receive_to_end(peer) == b"", "the peer must see EOF"
-            return b""
-        case _:
-            raise AssertionError(case)
+async def _helper_end_a_waiting_receive(
+    reply: bytes, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> None:
+    task = asyncio.create_task(_helper_receive_to_end(client))
+    await anyio.wait_all_tasks_blocked()
+    raw_peer = peer.extra(anyio.abc.SocketAttribute.raw_socket)
+    assert raw_peer.send(reply) == len(reply), "queue the whole test reply in this turn"
+    unix_socket.end_waits(client)
+    assert await task == reply, "shutdown must preserve bytes already queued before EOF"
+    assert await _helper_receive_to_end(peer) == b"", "the peer must see EOF too"
+
+
+async def _helper_end_a_blocked_send(
+    client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> None:
+    raw = client.extra(anyio.abc.SocketAttribute.raw_socket)
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    task = asyncio.create_task(client.send(b"x" * (1024 * 1024)))
+    await anyio.wait_all_tasks_blocked()
+    assert not task.done(), "the send must be blocked on the full socket buffer"
+    unix_socket.end_waits(client)
+    with pytest.raises(anyio.BrokenResourceError) as failure:
+        await task
+    cause = failure.value.__cause__
+    assert isinstance(cause, OSError) and cause.errno == errno.EPIPE, cause
+    assert await _helper_receive_to_end(peer), "the peer must drain queued data before EOF"
+
+
+async def _helper_end_before_a_later_call(
+    client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> None:
+    unix_socket.end_waits(client)
+    with pytest.raises(anyio.BrokenResourceError):
+        await client.send(b"later")
+    with pytest.raises(anyio.BrokenResourceError):
+        await peer.send(b"later")
+    assert await _helper_receive_to_end(client) == b"", "a later receive must see EOF"
+    assert await _helper_receive_to_end(peer) == b"", "the peer must see EOF"
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("case", "expected"),
+    "end",
     [
-        pytest.param("empty-receive", b"", id="waiting-receive-no-reply"),
-        pytest.param("queued-reply", b'{"id": 1}\n', id="reply-already-on-socket"),
-        pytest.param("half-reply", b'{"id":', id="half-reply-then-eof"),
-        pytest.param("blocked-send", b"", id="send-buffer-full"),
-        pytest.param("later-call", b"", id="no-call-then-a-call"),
+        pytest.param(
+            functools.partial(_helper_end_a_waiting_receive, b""),
+            id="waiting-receive-no-reply",
+        ),
+        pytest.param(
+            functools.partial(_helper_end_a_waiting_receive, b'{"id": 1}\n'),
+            id="reply-already-on-socket",
+        ),
+        pytest.param(
+            functools.partial(_helper_end_a_waiting_receive, b'{"id":'),
+            id="half-reply-then-eof",
+        ),
+        pytest.param(_helper_end_a_blocked_send, id="send-buffer-full"),
+        pytest.param(_helper_end_before_a_later_call, id="no-call-then-a-call"),
     ],
 )
 async def test_end_waits_ends_a_waiting_receive_and_send(
-    tmp_path: pathlib.Path, case: str, expected: bytes
+    tmp_path: pathlib.Path,
+    end: Callable[[anyio.abc.SocketStream, anyio.abc.SocketStream], Awaitable[None]],
 ) -> None:
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         path = tmp_path / "end.sock"
@@ -307,37 +315,47 @@ async def test_end_waits_ends_a_waiting_receive_and_send(
             await unix_socket.connect_unix(path) as client,
             await listener.accept() as peer,
         ):
-            assert await _helper_end_stream(client, peer, case) == expected, case
+            await end(client, peer)
     waits.assert_clean()
 
 
-async def _helper_abandon_stream(
-    client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream, case: str
-) -> None:
-    match case:
-        case "twice":
-            unix_socket.end_waits(client)
-        case "peer-closed":
-            await peer.aclose()
-        case "closed":
-            await client.aclose()
-        case _:
-            raise AssertionError(case)
+async def _helper_end_the_stream_first(
+    client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> anyio.abc.SocketStream:
     unix_socket.end_waits(client)
-    unix_socket.end_waits(client)
+    return peer
+
+
+async def _helper_close_the_peer(
+    client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> anyio.abc.SocketStream:
+    await peer.aclose()
+    return client
+
+
+async def _helper_close_the_stream(
+    client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> anyio.abc.SocketStream:
+    await client.aclose()
+    return peer
+
+
+type _Abandon = Callable[
+    [anyio.abc.SocketStream, anyio.abc.SocketStream], Awaitable[anyio.abc.SocketStream]
+]
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "case",
+    "abandon",
     [
-        pytest.param("twice", id="called-twice"),
-        pytest.param("peer-closed", id="peer-already-closed"),
-        pytest.param("closed", id="stream-closed"),
+        pytest.param(_helper_end_the_stream_first, id="called-twice"),
+        pytest.param(_helper_close_the_peer, id="peer-already-closed"),
+        pytest.param(_helper_close_the_stream, id="stream-closed"),
     ],
 )
-async def test_end_waits_on_a_closed_or_abandoned_stream_raises_nothing(
-    tmp_path: pathlib.Path, case: str
+async def test_end_waits_on_a_closed_or_abandoned_stream_leaves_the_open_end_reading_eof(
+    tmp_path: pathlib.Path, abandon: _Abandon
 ) -> None:
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         path = tmp_path / "abandoned.sock"
@@ -346,7 +364,10 @@ async def test_end_waits_on_a_closed_or_abandoned_stream_raises_nothing(
             await unix_socket.connect_unix(path) as client,
             await listener.accept() as peer,
         ):
-            await _helper_abandon_stream(client, peer, case)
+            still_open = await abandon(client, peer)
+            unix_socket.end_waits(client)
+            unix_socket.end_waits(client)
+            assert await _helper_receive_to_end(still_open) == b"", "the open end must read EOF"
     waits.assert_clean()
 
 
@@ -398,85 +419,129 @@ def _helper_connect_and_wake(
     wake.set()
 
 
-async def _helper_listener_case(
-    listener: anyio.abc.SocketListener, path: pathlib.Path, case: str
-) -> bool | str:
-    wake = anyio.Event()
-    loop = asyncio.get_running_loop()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.setblocking(False)
-        match case:
-            case "queued":
-                client.connect(str(path))
-                return await unix_socket.wait_for_connection(listener, wake)
-            case "connect":
-                loop.call_soon(client.connect, str(path))
-                return await unix_socket.wait_for_connection(listener, wake)
-            case "wake":
-                loop.call_soon(wake.set)
-                return await unix_socket.wait_for_connection(listener, wake)
-            case "pre-wake":
-                client.connect(str(path))
-                wake.set()
-                result = True
-                with anyio.CancelScope() as scope:
-                    scope.cancel()
-                    result = await unix_socket.wait_for_connection(listener, wake)
-                assert not scope.cancelled_caught, "a pre-set wake must return without a checkpoint"
-            case "connect-and-wake":
-                loop.call_soon(_helper_connect_and_wake, client, path, wake)
-                result = await unix_socket.wait_for_connection(listener, wake)
-            case "cancelled":
-                task = asyncio.create_task(unix_socket.wait_for_connection(listener, wake))
-                await anyio.wait_all_tasks_blocked()
-                client.connect(str(path))
-                loop.call_soon(task.cancel)
-                with pytest.raises(asyncio.CancelledError):
-                    await task
-                async with await listener.accept():
-                    pass
-                return "cancelled"
-            case "late-events":
-                wake.set()
-                result = await unix_socket.wait_for_connection(listener, wake)
-                wake.set()
-                client.connect(str(path))
-            case "closed":
-                closed = await unix_socket.create_unix_listener(path.with_name("closed.sock"))
-                await closed.aclose()
-                with pytest.raises(anyio.ClosedResourceError):
-                    await unix_socket.wait_for_connection(closed, wake)
-                return "ClosedResourceError"
-            case _:
-                raise AssertionError(case)
-        async with await listener.accept():
-            pass
-        return result
+async def _helper_accept_and_close(listener: anyio.abc.SocketListener) -> None:
+    async with await listener.accept():
+        pass
+
+
+async def _helper_wait_with_a_queued_connection(
+    listener: anyio.abc.SocketListener, path: pathlib.Path, client: socket.socket, wake: anyio.Event
+) -> bool:
+    client.connect(str(path))
+    return await unix_socket.wait_for_connection(listener, wake)
+
+
+async def _helper_wait_for_a_connect(
+    listener: anyio.abc.SocketListener, path: pathlib.Path, client: socket.socket, wake: anyio.Event
+) -> bool:
+    asyncio.get_running_loop().call_soon(client.connect, str(path))
+    return await unix_socket.wait_for_connection(listener, wake)
+
+
+async def _helper_wait_for_the_wake(
+    listener: anyio.abc.SocketListener,
+    _path: pathlib.Path,
+    _client: socket.socket,
+    wake: anyio.Event,
+) -> bool:
+    asyncio.get_running_loop().call_soon(wake.set)
+    return await unix_socket.wait_for_connection(listener, wake)
+
+
+async def _helper_wait_after_the_wake(
+    listener: anyio.abc.SocketListener, path: pathlib.Path, client: socket.socket, wake: anyio.Event
+) -> bool:
+    client.connect(str(path))
+    wake.set()
+    result = True
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        result = await unix_socket.wait_for_connection(listener, wake)
+    assert not scope.cancelled_caught, "a pre-set wake must return without a checkpoint"
+    await _helper_accept_and_close(listener)
+    return result
+
+
+async def _helper_wait_for_a_connect_and_wake(
+    listener: anyio.abc.SocketListener, path: pathlib.Path, client: socket.socket, wake: anyio.Event
+) -> bool:
+    asyncio.get_running_loop().call_soon(_helper_connect_and_wake, client, path, wake)
+    result = await unix_socket.wait_for_connection(listener, wake)
+    await _helper_accept_and_close(listener)
+    return result
+
+
+async def _helper_cancel_the_wait(
+    listener: anyio.abc.SocketListener, path: pathlib.Path, client: socket.socket, wake: anyio.Event
+) -> str:
+    task = asyncio.create_task(unix_socket.wait_for_connection(listener, wake))
+    await anyio.wait_all_tasks_blocked()
+    client.connect(str(path))
+    asyncio.get_running_loop().call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await _helper_accept_and_close(listener)
+    return "cancelled"
+
+
+async def _helper_wait_before_late_events(
+    listener: anyio.abc.SocketListener, path: pathlib.Path, client: socket.socket, wake: anyio.Event
+) -> bool:
+    wake.set()
+    result = await unix_socket.wait_for_connection(listener, wake)
+    wake.set()
+    client.connect(str(path))
+    await _helper_accept_and_close(listener)
+    return result
+
+
+async def _helper_wait_on_a_closed_listener(
+    _listener: anyio.abc.SocketListener,
+    path: pathlib.Path,
+    _client: socket.socket,
+    wake: anyio.Event,
+) -> str:
+    closed = await unix_socket.create_unix_listener(path.with_name("closed.sock"))
+    await closed.aclose()
+    with pytest.raises(anyio.ClosedResourceError):
+        await unix_socket.wait_for_connection(closed, wake)
+    return "ClosedResourceError"
+
+
+type _ListenerWait = Callable[
+    [anyio.abc.SocketListener, pathlib.Path, socket.socket, anyio.Event], Awaitable[bool | str]
+]
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("case", "expected"),
+    ("wait", "expected"),
     [
-        pytest.param("queued", True, id="connection-queued"),
-        pytest.param("connect", True, id="client-connects"),
-        pytest.param("wake", False, id="wake-set"),
-        pytest.param("pre-wake", False, id="wake-before-call-keeps-backlog"),
-        pytest.param("connect-and-wake", False, id="connect-and-wake-in-one-turn"),
-        pytest.param("cancelled", "cancelled", id="cancelled"),
-        pytest.param("late-events", False, id="second-wake-and-late-connection"),
-        pytest.param("closed", "ClosedResourceError", id="closed-listener"),
+        pytest.param(_helper_wait_with_a_queued_connection, True, id="connection-queued"),
+        pytest.param(_helper_wait_for_a_connect, True, id="client-connects"),
+        pytest.param(_helper_wait_for_the_wake, False, id="wake-set"),
+        pytest.param(_helper_wait_after_the_wake, False, id="wake-before-call-keeps-backlog"),
+        pytest.param(_helper_wait_for_a_connect_and_wake, False, id="connect-and-wake-in-one-turn"),
+        pytest.param(_helper_cancel_the_wait, "cancelled", id="cancelled"),
+        pytest.param(_helper_wait_before_late_events, False, id="second-wake-and-late-connection"),
+        pytest.param(
+            _helper_wait_on_a_closed_listener, "ClosedResourceError", id="closed-listener"
+        ),
     ],
 )
 async def test_wait_for_connection_ends_on_a_connection_or_on_its_wake(
-    private_tmp: pathlib.Path, case: str, expected: bool | str
+    private_tmp: pathlib.Path, wait: _ListenerWait, expected: bool | str
 ) -> None:
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         loop = asyncio.get_running_loop()
         path = private_tmp / "listener.sock"
         async with await unix_socket.create_unix_listener(path) as listener:
             fd = listener.extra(anyio.abc.SocketAttribute.raw_socket).fileno()
-            assert await _helper_listener_case(listener, path, case) == expected, case
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.setblocking(False)
+                assert await wait(listener, path, client, anyio.Event()) == expected, (
+                    "wait_for_connection ended with the wrong outcome"
+                )
             await asyncio.sleep(0)
             await asyncio.sleep(0)
             assert not loop.remove_reader(fd), "wait_for_connection left a reader on the listener"
