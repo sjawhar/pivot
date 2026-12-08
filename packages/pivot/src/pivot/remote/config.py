@@ -140,7 +140,9 @@ def remove_remote(name: str) -> None:
             raise exceptions.RemoteNotFoundError(f"Remote '{shown}' not found")
         cleared = data.get("default_remote") == name
         if cleared:
-            del data["default_remote"]
+            # Through the unset, as `config unset default_remote` removes it, so a default the
+            # file merges takes the removed override's place
+            config_io.unset_nested(data, ["default_remote"])
 
     if cleared:
         logger.info(f"Cleared default remote (was '{shown}')")

@@ -95,11 +95,52 @@ def redact_config_key(key: str) -> str:
     return key
 
 
+# Parsed complex keys hold hashable scalars or other immutable keys, not ordinary mutable
+# mappings, lists or sets; copying keys must not walk those config value containers.
+_COMPLEX_KEYS = (ruamel.yaml.comments.CommentedKeySeq, ruamel.yaml.comments.CommentedKeyMap)
+
+
+def _boolean_for_display(value: object) -> object:
+    """An anchored YAML boolean (a ``ScalarBoolean``, which is an int) as a bool; any other value
+    as it is."""
+    return bool(value) if isinstance(value, ruamel.yaml.scalarbool.ScalarBoolean) else value
+
+
 def config_scalar_for_display(value: object) -> object:
-    """Show an anchored YAML boolean as a bool without changing the stored scalar or its anchor."""
-    if isinstance(value, ruamel.yaml.scalarbool.ScalarBoolean):
-        return bool(value)
-    return value
+    """Show an anchored YAML boolean as a bool, and a key written as a sequence or a mapping (a
+    ``CommentedKeySeq`` or ``CommentedKeyMap``) as a new key of its class whose anchored booleans
+    are bools, in it and in each such key it holds at any depth (a key written as a mapping can
+    have such keys), so each shows as the unanchored one does, without changing the stored
+    scalars, keys or anchors (``_key_for_display``). Any other value, an ordinary mapping, list
+    or set of the config included, comes back as it is, unread."""
+    if isinstance(value, _COMPLEX_KEYS):
+        return _key_for_display(value, {})
+    return _boolean_for_display(value)
+
+
+def _key_for_display(value: object, shown: dict[int, object]) -> object:
+    """``value``, a key written as a sequence or a mapping or an item one holds, as
+    ``config_scalar_for_display`` shows it. ``shown`` holds the copy of each such key made so
+    far, by the ``id`` of the original, so a key that aliases share in several places is copied
+    once."""
+    if not isinstance(value, _COMPLEX_KEYS):
+        return _boolean_for_display(value)
+    copy = shown.get(id(value))
+    if copy is not None:
+        return copy
+    if isinstance(value, ruamel.yaml.comments.CommentedKeySeq):
+        copy = ruamel.yaml.comments.CommentedKeySeq(
+            [_key_for_display(item, shown) for item in value]
+        )
+    else:
+        copy = ruamel.yaml.comments.CommentedKeyMap(
+            [
+                (_key_for_display(key, shown), _key_for_display(item, shown))
+                for key, item in value.items()
+            ]
+        )
+    shown[id(value)] = copy
+    return copy
 
 
 def config_value_repr(value: object) -> str:
@@ -143,7 +184,9 @@ def config_value_repr(value: object) -> str:
 def config_key_repr(key: object) -> str:
     """A mapping key or set member as ``config_value_repr`` shows it, through
     ``redact_config_key``: a text key as the ``repr()`` of its shown text, a tagged key (a
-    ``TaggedScalar``) as its text first, any other key as its ``repr()`` through the rule."""
+    ``TaggedScalar``) as its text first, any other key as the ``repr()`` of its shown form
+    (``config_scalar_for_display``: an anchored boolean, alone or in a key written as a sequence
+    or a mapping, as the unanchored one) through the rule."""
     if isinstance(key, ruamel.yaml.comments.TaggedScalar):
         key = str(key)
     if isinstance(key, str):
@@ -217,8 +260,9 @@ def redact_remote_name(name: str, *, position: int | None = None) -> str:
 
 
 def remote_value_kind(value: object) -> str:
-    """Describe a refused remote value without showing or parsing its contents."""
-    match config_scalar_for_display(value):
+    """Describe a refused remote value without showing or parsing its contents: an anchored
+    boolean by its meaning (``_boolean_for_display``), any other value by its own class."""
+    match _boolean_for_display(value):
         case None:
             return "null"
         case bool():

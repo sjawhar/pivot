@@ -540,6 +540,12 @@ _ALIAS_KEY = b"foo: {&k a: 1}\nbar: {*k : 2}\n"
             + "d.checkout_mode = copy ({scope})\nd.dir = x ({scope})\n",
             id="unset-an-inherited-key-beside-another",
         ),
+        pytest.param(
+            b"d: &d {dir: x}\ncache: {<<: *d, checkout_mode: [copy]}\n",
+            ("unset", "cache.dir"),
+            "cache.checkout_mode = copy ({scope})\ncache.dir = x ({scope})\nd.dir = x ({scope})\n",
+            id="unset-an-inherited-key-beside-an-own-key",
+        ),
     ],
 )
 def test_config_edit_refuses_text_that_reads_back_as_another_file(
@@ -724,6 +730,22 @@ def test_config_edit_refuses_text_that_reads_back_as_another_file(
             "b.dir = x ({scope})\ncache.checkout_mode = copy ({scope})\n"
             + "cache.dir = x ({scope})\nd.checkout_mode = copy ({scope})\nd.dir = x ({scope})\n",
             id="unset-an-own-key-over-a-merge-of-a-merge",
+        ),
+        pytest.param(
+            b"base: &b\n  cache: {dir: x}\n<<: *b\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"base: &b\n  cache: {}\n<<: *b\n",
+            "No configuration set\n",
+            id="unset-the-last-key-of-a-mapping-a-merge-key-gives",
+        ),
+        pytest.param(
+            b"base: &b\n  remotes: {origin: s3://good/x}\n<<: *b\n",
+            ("unset", "remotes.origin"),
+            "Removed remotes.origin from {scope} config\n",
+            b"base: &b\n  remotes: {}\n<<: *b\n",
+            "base.remotes = {{}} ({scope})\n",
+            id="unset-the-last-remote-of-remotes-a-merge-key-gives",
         ),
     ],
 )

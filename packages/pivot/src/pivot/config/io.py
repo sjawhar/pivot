@@ -111,11 +111,9 @@ def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
     ruamel writes an alias used as a key of a flow mapping as an alias of another name
     (``{*k: 2}``, the alias ``k:``). Pairs (``!!pairs``, ``config_files.Pairs``) are written as
     lists with aliases intact, so the read-back check refuses their changed YAML kind, even
-    when empty, without expanding a shared graph into ruamel's error text. After an edit,
-    ``set_nested`` and ``unset_nested`` form merging mappings from their own entries and their
-    updated sources, in reader order, without restoring a key an unset removed from a mapping
-    that only inherited it. The read back warns of nothing: the read of the file gave each
-    warning for an anchor given twice, which the text gives again."""
+    when empty, without expanding a shared graph into ruamel's error text. The read back warns of
+    nothing: the read of the file gave each warning for an anchor given twice, which the text
+    gives again."""
     yaml = ruamel.yaml.YAML(typ="rt")
     yaml.Representer = _ConfigRepresenter
     yaml.default_flow_style = False
@@ -223,8 +221,8 @@ def load_config_file(path: pathlib.Path) -> dict[str, Any]:
 def set_nested(data: dict[str, Any], keys: list[str], value: Any) -> None:
     """Set a nested value, replacing non-dict intermediates with empty dicts as needed.
 
-    Form each merging mapping from its own entries and its updated sources, sources first,
-    so mappings that merge an edited mapping hold the entries a reader gets, in reader order.
+    Then each mapping that merges others is formed again (``_form_merge``), its sources before
+    it, so a mapping that merges an edited mapping holds the entries a reader gets.
     """
     if not keys:
         raise ValueError("keys cannot be empty")
@@ -235,104 +233,150 @@ def set_nested(data: dict[str, Any], keys: list[str], value: Any) -> None:
             current[k] = {}
         current = current[k]
     current[keys[-1]] = value
-    _reform_merges(data)
+    for container in _children_first(data):
+        if isinstance(container, ruamel.yaml.comments.CommentedMap):
+            _form_merge(container, config_files.NOT_FOUND)
 
 
 def unset_nested(data: dict[str, Any], keys: list[str]) -> bool:
-    """Remove a nested key and empty parents, returning whether the key was present.
+    """Remove a nested key and each parent it leaves empty, returning whether the key was
+    present. Then each mapping that merges others is formed again (``_form_merge``), its sources
+    before it, so a mapping that merges an edited mapping gets its edited entries.
 
-    Removing an own key reveals any inherited value, in reader order; mappings that merge
-    an edited mapping get its edited entries. A key the mapping only inherits stays removed,
-    so the read-back check refuses text that would restore it, unless empty-parent cleanup
-    removes the mapping itself.
+    Removing an own key reveals any inherited value. A key the mapping only inherits stays
+    removed, so the read-back check refuses text that would restore it, unless the mapping is
+    left empty and removed itself. A parent left empty is removed only from a mapping that holds
+    it as its own entry: a mapping that only inherits it keeps it, as its merge source gives it.
     """
     if not keys:
         return False
 
-    path = list[tuple[dict[str, Any], str]]()
+    # The key of the path below each parent of the target mapping, by the parent's id
+    parent_keys = dict[int, str]()
     current = data
     for key in keys[:-1]:
         if key not in current or not isinstance(current[key], dict):
             return False
-        path.append((current, key))
+        parent_keys[id(current)] = key
         current = current[key]
     if keys[-1] not in current:
         return False
-    path.append((current, keys[-1]))
+    target = current
 
-    _reform_merges(data, unset_path=path)
+    for container in _children_first(data):
+        if not isinstance(container, dict):
+            continue
+        mapping = cast("dict[str, Any]", container)
+        excluded: object = config_files.NOT_FOUND
+        if mapping is target:
+            excluded = _remove_entry(mapping, keys[-1])
+        elif id(mapping) in parent_keys:
+            key = parent_keys[id(mapping)]
+            if not mapping[key] and not _inherited_only(mapping, key):
+                _remove_entry(mapping, key)
+        if isinstance(mapping, ruamel.yaml.comments.CommentedMap):
+            _form_merge(mapping, excluded)
     return True
 
 
-def _reform_merges(
-    data: dict[str, Any],
-    *,
-    unset_path: collections.abc.Sequence[tuple[dict[str, Any], str]] = (),
-) -> None:
-    """Apply an unset and empty-parent cleanup bottom-up; form merges as the reader does.
-
-    Each container is visited once, however many aliases share it. A mapping's children and
-    merge sources are finished before it, so cleanup sees their edited entries and sources
-    that merge other sources supply their updated entries in reader order.
-    """
-    removals = {id(parent): key for parent, key in unset_path}
-    target = id(unset_path[-1][0]) if unset_path else None
+def _children_first(data: object) -> Generator[object]:
+    """Each mapping, list and tuple of ``data``, ``data`` included, once however many aliases
+    share it, after each one it holds: a mapping's keys, values and merge sources, and a list's
+    or a tuple's items. That order holds for a config file as ``config_files.parse_yaml`` reads
+    it, which refuses a mapping or list that holds itself, so its graph has no cycle. The walk
+    keeps a stack of its own, so it stays linear in a graph that aliases share, and no depth of
+    nesting overflows Python's stack."""
     visited = set[int]()
     pending: list[tuple[object, bool]] = [(data, False)]
     while pending:
-        value, formed_children = pending.pop()
+        value, held_done = pending.pop()
         value_id = id(value)
         if not isinstance(value, (collections.abc.Mapping, list, tuple)):
             continue
-        if not formed_children:
-            if value_id in visited:
-                continue
-            visited.add(value_id)
-            pending.append((cast("object", value), True))
-            if isinstance(value, collections.abc.Mapping):
-                mapping = cast("collections.abc.Mapping[object, object]", value)
-                pending.extend((item, False) for pair in mapping.items() for item in pair)
-                if isinstance(value, ruamel.yaml.comments.CommentedMap):
-                    pending.extend((source, False) for source in value.merge)
-            else:
-                pending.extend(
-                    (item, False) for item in cast("list[object] | tuple[object, ...]", value)
-                )
+        if held_done:
+            yield value
             continue
-
-        inherited_unset: object = config_files.NOT_FOUND
-        if isinstance(value, dict) and value_id in removals:
-            key = removals[value_id]
-            if value_id == target or not value[key]:
-                if isinstance(value, ruamel.yaml.comments.CommentedMap):
-                    if not any(own_key == key for own_key, _ in value.non_merged_items()):
-                        inherited_unset = key
-                    # ruamel 0.19.1 comments.py:937-938 calls update_key_value, which still
-                    # expects tuple sources (:1018); keep its delete bookkeeping but form
-                    # referents ourselves below instead of calling that broken update.
-                    referents = value._ref
-                    saved = referents[:]
-                    referents.clear()
-                    try:
-                        del value[key]
-                    finally:
-                        referents.extend(saved)
-                else:
-                    del value[key]
-
-        if not isinstance(value, ruamel.yaml.comments.CommentedMap) or not value.merge:
+        if value_id in visited:
             continue
-        own = list(value.non_merged_items())
-        # ruamel 0.19.1 comments.py:1009-1012 fills inherited entries through the ordered
-        # base, not __setitem__ (:876), which would make them own keys. The base clear
-        # also leaves merge positions, comments, anchors and own-key bookkeeping intact.
-        collections.OrderedDict[Any, Any].clear(value)
-        for key, item in own:
-            collections.OrderedDict[Any, Any].__setitem__(value, key, item)
-        for source in value.merge:
-            for key, item in source.items():
-                if key not in value and key != inherited_unset:
-                    collections.OrderedDict[Any, Any].__setitem__(value, key, item)
+        visited.add(value_id)
+        pending.append((cast("object", value), True))
+        if isinstance(value, collections.abc.Mapping):
+            mapping = cast("collections.abc.Mapping[object, object]", value)
+            pending.extend((item, False) for pair in mapping.items() for item in pair)
+            if isinstance(value, ruamel.yaml.comments.CommentedMap):
+                pending.extend((source, False) for source in _merge_sources(value))
+        else:
+            pending.extend(
+                (item, False) for item in cast("list[object] | tuple[object, ...]", value)
+            )
+
+
+def _merge_sources(
+    mapping: ruamel.yaml.comments.CommentedMap,
+) -> collections.abc.Sequence[ruamel.yaml.comments.CommentedMap]:
+    """The mappings ``mapping``'s merge key (``<<``) gives, in its order; none without one. Read
+    from ruamel's attribute, not its ``merge`` property, which sets an empty list on each mapping
+    it reads that has no merge key."""
+    return getattr(mapping, ruamel.yaml.comments.merge_attrib, ())
+
+
+def _inherited_only(mapping: dict[str, Any], key: str) -> bool:
+    """Whether ``mapping`` holds ``key`` only from a merge key (``<<``), as no entry of its own."""
+    return isinstance(mapping, ruamel.yaml.comments.CommentedMap) and not any(
+        own_key == key for own_key, _ in mapping.non_merged_items()
+    )
+
+
+def _remove_entry(mapping: dict[str, Any], key: str) -> object:
+    """Delete ``key`` from ``mapping``. Return it when the mapping only inherited it
+    (``_inherited_only``), as a key the mapping's merge must not give back (``_form_merge``);
+    else ``config_files.NOT_FOUND``."""
+    if not isinstance(mapping, ruamel.yaml.comments.CommentedMap):
+        del mapping[key]
+        return config_files.NOT_FOUND
+    inherited = _inherited_only(mapping, key)
+    # ruamel 0.19.1 comments.py:937-938 calls update_key_value, which still expects tuple
+    # sources (:1018); keep its delete bookkeeping, and leave the mappings that merge this one to
+    # `_form_merge` instead of that broken update.
+    referents = mapping._ref
+    saved = referents[:]
+    referents.clear()
+    try:
+        del mapping[key]
+    finally:
+        referents.extend(saved)
+    return key if inherited else config_files.NOT_FOUND
+
+
+# The ordered dict ruamel's CommentedMap is built on: its methods change the entries alone,
+# without the CommentedMap's own-key bookkeeping
+_ORDERED_BASE = collections.OrderedDict[Any, Any]
+
+
+def _form_merge(mapping: ruamel.yaml.comments.CommentedMap, excluded: object) -> None:
+    """Form ``mapping``'s entries as the reader forms a mapping with a merge key (``<<``): its
+    own entries first, in their order, then the entries of its merge sources, source by source
+    in the merge key's order, each whose key the mapping does not hold yet, so the first source
+    that holds a key gives it. ``excluded`` (else ``config_files.NOT_FOUND``) is a key an unset
+    removed from ``mapping``, which only inherited it: no source gives it back.
+
+    Each source must be formed before ``mapping``, so a source that merges others gives its own
+    formed entries. A mapping without a merge key is left as it is.
+    """
+    sources = _merge_sources(mapping)
+    if not sources:
+        return
+    own = list(mapping.non_merged_items())
+    # ruamel 0.19.1 comments.py:1009-1012 fills inherited entries through the ordered base, not
+    # __setitem__ (:876), which would make them own keys. The base clear also leaves merge
+    # positions, comments, anchors and own-key bookkeeping intact.
+    _ORDERED_BASE.clear(mapping)
+    for key, item in own:
+        _ORDERED_BASE.__setitem__(mapping, key, item)
+    for source in sources:
+        for key, item in source.items():
+            if key not in mapping and key != excluded:
+                _ORDERED_BASE.__setitem__(mapping, key, item)
 
 
 def deep_merge(
@@ -743,17 +787,6 @@ def project_bound(root: pathlib.Path) -> Generator[None]:
             _merged_config_cache = previous
 
 
-def _file_value(data: dict[str, Any], path: tuple[str, ...]) -> object:
-    """The value at ``path`` in one config file's ``data``, or ``config_files.NOT_FOUND``."""
-    current: object = data
-    for part in path:
-        if not isinstance(current, dict):
-            return config_files.NOT_FOUND
-        mapping = cast("dict[object, object]", current)
-        current = mapping.get(part, config_files.NOT_FOUND)
-    return current
-
-
 def get_path_value(
     path: tuple[str, ...], files: ConfigFiles | None = None
 ) -> tuple[Any, models.ConfigSource]:
@@ -783,7 +816,7 @@ def get_path_value(
     project_data = (
         load_config_file(get_local_config_path()) if files is None else files.project_file.data
     )
-    local_value = _file_value(project_data, path)
+    local_value = config_files.get_nested(project_data, path)
     if local_value is not config_files.NOT_FOUND:
         return local_value, models.ConfigSource.LOCAL
 
@@ -792,7 +825,7 @@ def get_path_value(
         if files is None
         else files.global_file.data
     )
-    global_value = _file_value(global_data, path)
+    global_value = config_files.get_nested(global_data, path)
     if global_value is not config_files.NOT_FOUND:
         if path == ("core", "state_dir"):
             return global_value, models.ConfigSource.GLOBAL_IGNORED

@@ -19,6 +19,17 @@ _CONTAINER_CONFIG = (
     b"qux: !!omap [{&d true: 1}]\nquux: [{&e false: *e}]\n"
     b"remotes: {&f true: s3://good/y}\n"
 )
+# Keys written as sequences: an anchored boolean member, a False one beside an integer, and an
+# integer beside an anchored boolean
+_SEQUENCE_KEY_CONFIG = b"foo: {? [&a true, x] : 1, ? [&b false, 0] : 2, ? [1, &c true] : 3}\n"
+_SEQUENCE_KEY_RESOURCES = b"resources: {? [&a true] : 1, ? [&b false, 0] : 2}\n"
+# Keys written as mappings: an anchored boolean as a value, as a key, and as a False key beside an
+# integer
+_MAPPING_KEY_CONFIG = b"foo: {? {k: &a true} : 1, ? {&b true: x} : 2, ? {&c false: 0} : 3}\n"
+_MAPPING_KEY_RESOURCES = b"resources: {? {k: &a true} : 1, ? {&b false: 0} : 2}\n"
+# Keys written as mappings whose own key is written as a sequence, or as a mapping
+_NESTED_SEQUENCE_KEY_CONFIG = b"foo: {? {? [&a true] : 1} : 2}\n"
+_NESTED_MAPPING_KEY_CONFIG = b"foo: {? {? {k: &a true} : 1} : 2}\n"
 _SCOPES = ["local", "global"]
 _READS = [
     pytest.param("local", ("--local",), id="project-scoped"),
@@ -56,6 +67,29 @@ def _helper_project(
             b"remotes: {origin: &a true}\n",
             "remotes.origin = True ({scope})\n",
             id="remote-value",
+        ),
+        pytest.param(
+            _SEQUENCE_KEY_CONFIG,
+            "foo.(1, True) = 3 ({scope})\nfoo.(False, 0) = 2 ({scope})\n"
+            + "foo.(True, 'x') = 1 ({scope})\n",
+            id="sequence-key-members",
+        ),
+        pytest.param(
+            _MAPPING_KEY_CONFIG,
+            "foo.ordereddict({{'k': True}}) = 1 ({scope})\n"
+            + "foo.ordereddict({{False: 0}}) = 3 ({scope})\n"
+            + "foo.ordereddict({{True: 'x'}}) = 2 ({scope})\n",
+            id="mapping-key-members",
+        ),
+        pytest.param(
+            _NESTED_SEQUENCE_KEY_CONFIG,
+            "foo.ordereddict({{(True,): 1}}) = 2 ({scope})\n",
+            id="sequence-key-in-a-mapping-key",
+        ),
+        pytest.param(
+            _NESTED_MAPPING_KEY_CONFIG,
+            "foo.ordereddict({{ordereddict({{'k': True}}): 1}}) = 2 ({scope})\n",
+            id="mapping-key-in-a-mapping-key",
         ),
     ],
 )
@@ -106,6 +140,27 @@ def test_config_list_displays_anchored_booleans_as_plain_booleans(
             '{"foo":[0,1,false,true],"bar":{"0":"zero","1":"one"}}',
             id="integers-and-plain-booleans-unchanged",
         ),
+        pytest.param(
+            _SEQUENCE_KEY_CONFIG,
+            '{"foo":{"(True, \'x\')":1,"(False, 0)":2,"(1, True)":3}}',
+            id="sequence-key-members",
+        ),
+        pytest.param(
+            _MAPPING_KEY_CONFIG,
+            '{"foo":{"ordereddict({\'k\': True})":1,"ordereddict({True: \'x\'})":2,'
+            + '"ordereddict({False: 0})":3}}',
+            id="mapping-key-members",
+        ),
+        pytest.param(
+            _NESTED_SEQUENCE_KEY_CONFIG,
+            '{"foo":{"ordereddict({(True,): 1})":2}}',
+            id="sequence-key-in-a-mapping-key",
+        ),
+        pytest.param(
+            _NESTED_MAPPING_KEY_CONFIG,
+            '{"foo":{"ordereddict({ordereddict({\'k\': True}): 1})":2}}',
+            id="mapping-key-in-a-mapping-key",
+        ),
     ],
 )
 def test_config_list_json_displays_anchored_booleans_as_json_booleans(
@@ -116,9 +171,9 @@ def test_config_list_json_displays_anchored_booleans_as_json_booleans(
     proc = helpers.run_pivot(root, home, "config", "list", f"--{scope}", "--json")
 
     assert (proc.returncode, proc.stderr) == (0, ""), proc.stdout + proc.stderr
-    actual = json.dumps(json.loads(proc.stdout), sort_keys=True, separators=(",", ":"))
-    expected = json.dumps(json.loads(expected), sort_keys=True, separators=(",", ":"))
-    assert actual == expected
+    actual_json = json.dumps(json.loads(proc.stdout), sort_keys=True, separators=(",", ":"))
+    expected_json = json.dumps(json.loads(expected), sort_keys=True, separators=(",", ":"))
+    assert actual_json == expected_json
     assert path.read_bytes() == before
 
 
@@ -158,6 +213,39 @@ def test_config_get_json_displays_an_anchored_boolean_as_a_json_boolean(
     assert path.read_bytes() == _BOOLEAN_CONFIG
 
 
+@pytest.mark.parametrize(
+    ("scope", "scope_args"),
+    [
+        pytest.param("local", ("--local",), id="project-scoped"),
+        pytest.param("global", ("--global",), id="global-scoped"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("before", "shown"),
+    [
+        pytest.param(_SEQUENCE_KEY_RESOURCES, "{(True,): 1, (False, 0): 2}", id="sequence-keys"),
+        pytest.param(
+            _MAPPING_KEY_RESOURCES,
+            "{ordereddict({'k': True}): 1, ordereddict({False: 0}): 2}",
+            id="mapping-keys",
+        ),
+    ],
+)
+def test_config_get_displays_anchored_booleans_in_complex_keys_as_plain_booleans(
+    tmp_path: pathlib.Path, scope: str, scope_args: tuple[str, ...], before: bytes, shown: str
+) -> None:
+    root, home, path = _helper_project(tmp_path, scope, before)
+
+    proc = helpers.run_pivot(root, home, "config", "get", *scope_args, "resources")
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        0,
+        f"resources = {shown} ({scope})\n",
+        "",
+    )
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("scope", _SCOPES)
 def test_merged_config_list_keeps_the_models_boolean(tmp_path: pathlib.Path, scope: str) -> None:
     root, home, path = _helper_project(tmp_path, scope, _BOOLEAN_CONFIG)
@@ -182,6 +270,18 @@ def test_merged_config_list_keeps_the_models_boolean(tmp_path: pathlib.Path, sco
             b"resources: {true: 1}\n",
             "True; expected Input should be a valid string",
             id="resource-key",
+        ),
+        pytest.param(
+            _SEQUENCE_KEY_RESOURCES,
+            b"resources: {? [true] : 1, ? [false, 0] : 2}\n",
+            "(True,); expected Input should be a valid string",
+            id="resource-sequence-keys",
+        ),
+        pytest.param(
+            _MAPPING_KEY_RESOURCES,
+            b"resources: {? {k: true} : 1, ? {false: 0} : 2}\n",
+            "ordereddict({'k': True}); expected Input should be a valid string",
+            id="resource-mapping-keys",
         ),
         pytest.param(
             b"remotes: {origin: &a true}\n",

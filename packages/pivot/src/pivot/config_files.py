@@ -6,6 +6,7 @@ A leaf outside the ``pivot.config`` package: it imports nothing from pivot but `
 merged config in ``pivot.config.io`` imports ``pivot.state_dir`` without an import cycle.
 """
 
+import collections.abc
 import contextlib
 import io
 import itertools
@@ -556,7 +557,7 @@ def parse_dotted_key(key: str) -> list[str]:
     return key.split(".")
 
 
-def get_nested(data: dict[str, Any], keys: list[str]) -> Any:
+def get_nested(data: dict[str, Any], keys: collections.abc.Sequence[str]) -> Any:
     """Traverse nested dict by key path, returns the NOT_FOUND sentinel if not found."""
     current: Any = data
     for k in keys:

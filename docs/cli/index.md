@@ -1253,8 +1253,10 @@ the free-text URL redaction described under [Global Options](#global-options).
 set, as the text ordinary output shows for it.
 
 A boolean with a YAML anchor displays as a boolean without one, including in a key, set member
-or pair. For example, the scalar `&a false` shows as `False` in text and `false` in JSON, not
-`0`. A refused remote value or name of this kind shows as `a boolean`, not `an integer`.
+or pair, and in a key written as a sequence or a mapping, at any depth of the keys it holds. For
+example, the scalar `&a false` shows as `False` in text and `false` in JSON, not `0`, and the key
+`? [&a true, x]` shows as `(True, 'x')`, not `(1, 'x')`. A refused remote value or name of this
+kind shows as `a boolean`, not `an integer`.
 Only output is converted: the loaded document keeps its boolean anchors and aliases, and an
 unrelated `config set` keeps them in the file. Integers `0` and `1` remain integers.
 
@@ -1380,8 +1382,11 @@ the file byte for byte as it was. An unset that removes nothing writes nothing.
 
 Removing a mapping's own override reveals the inherited value. Changing a merge source updates
 the mappings that merge it, including when adding or removing an entry. Removing an inherited-only
-key beside other inherited entries still refuses: the unchanged merge would bring that key back
-when the file is read again.
+key still refuses while its mapping holds any other entry, its own or inherited: the unchanged
+merge would bring that key back when the file is read again. When the removal leaves the mapping
+empty, `config unset` removes the whole mapping and its merge key instead. A mapping that a
+removal leaves empty is removed from the mapping that holds it as its own entry, but stays, empty,
+where only a merge key gives it, as its merge source still holds it.
 
 ```bash
 pivot config set KEY VALUE [OPTIONS]

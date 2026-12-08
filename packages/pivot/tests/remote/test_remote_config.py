@@ -760,6 +760,52 @@ def test_remove_remote_names_the_global_file_while_another_project_value_is_inva
     assert project_path.read_bytes() == b"core:\n  max_workers: abc\n"
 
 
+# A project's own default overrides the default its top-level merge key gives
+_MERGED_DEFAULT_CONFIG = (
+    "base: &b {default_remote: backup}\n<<: *b\n"
+    + "remotes: {origin: s3://good/x, backup: s3://good/y}\ndefault_remote: origin\n"
+)
+
+
+def test_remove_remote_named_by_the_own_default_reveals_the_merged_default(
+    config_project: Path,
+) -> None:
+    """Removing the remote the project file's own `default_remote` names removes that override,
+    as `config unset default_remote` does, so the default its merge key gives is in effect."""
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text(_MERGED_DEFAULT_CONFIG)
+
+    remote_config.remove_remote("origin")
+
+    assert project_path.read_text() == (
+        "base: &b {default_remote: backup}\n<<: *b\nremotes: {backup: s3://good/y}\n"
+    )
+    assert remote_config.get_default_remote() == "backup"
+
+
+def test_remove_remote_held_by_a_merging_global_file_names_it_and_changes_no_file(
+    config_project: Path,
+) -> None:
+    """The removal edits the project file alone: with the merge fixture in the global file and
+    an empty project file, the remote is refused, naming the global file and the command that
+    removes it there, and neither file changes."""
+    global_path = config_files.get_global_config_path()
+    global_path.parent.mkdir(parents=True)
+    global_path.write_text(_MERGED_DEFAULT_CONFIG)
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text("")
+
+    with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
+        remote_config.remove_remote("origin")
+
+    assert str(exc_info.value) == (
+        f"Remote 'origin' is set in the global config {global_path}, not in the project config; "
+        + "remove it with 'pivot config unset --global remotes.origin'"
+    )
+    assert global_path.read_text() == _MERGED_DEFAULT_CONFIG
+    assert project_path.read_text() == ""
+
+
 # -----------------------------------------------------------------------------
 # Remote Names Shown Masked
 # -----------------------------------------------------------------------------

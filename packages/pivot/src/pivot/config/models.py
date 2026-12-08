@@ -158,7 +158,7 @@ def _validate_remote_url(url: str) -> str:
     return url
 
 
-def normalize_resource_name(name: str) -> str:
+def _normalize_resource_name(name: str) -> str:
     """The model's name for resource ``name``: white space stripped from each end, case-folded."""
     return name.strip().casefold()
 
@@ -171,12 +171,12 @@ _ENTRY_KEY = pydantic.TypeAdapter(str)
 def entry_name(field: str, key: object) -> str | None:
     """The name the model gives the key ``key`` of an entry of its mapping field ``field``: the
     key's text as pydantic's ``str`` conversion gives it (``_ENTRY_KEY``), a resource's then
-    through ``normalize_resource_name``; None for a key that conversion refuses."""
+    through ``_normalize_resource_name``; None for a key that conversion refuses."""
     try:
         name = _ENTRY_KEY.validate_python(key)
     except pydantic.ValidationError:
         return None
-    return normalize_resource_name(name) if field == "resources" else name
+    return _normalize_resource_name(name) if field == "resources" else name
 
 
 class PivotConfig(pydantic.BaseModel):
@@ -214,7 +214,7 @@ class PivotConfig(pydantic.BaseModel):
         """Normalize case-insensitive resource names and reject ambiguous entries."""
         normalized = dict[str, int]()
         for name, capacity in v.items():
-            normalized_name = normalize_resource_name(name)
+            normalized_name = _normalize_resource_name(name)
             if not normalized_name:
                 raise ValueError("resource names must not be empty")
             if normalized_name in normalized:

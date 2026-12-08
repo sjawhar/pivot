@@ -9,7 +9,7 @@ import pathlib
 import subprocess
 import sys
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import hypothesis
 import pytest
@@ -209,6 +209,12 @@ def _helper_load(text: str) -> object:
     return config_files.parse_yaml(text, "test", as_dict=False)
 
 
+def _helper_only_key(text: str) -> object:
+    """The one key of the mapping ``text`` as ``_helper_load`` reads it."""
+    (key,) = cast("dict[object, object]", _helper_load(text))
+    return key
+
+
 @pytest.mark.parametrize(
     ("text", "shown"),
     [
@@ -323,6 +329,98 @@ def test_config_key_repr_shows_boolean_meaning_without_changing_the_scalar(
 
     assert display.config_key_repr(value) == shown
     assert str(value) == stored
+
+
+_SEQUENCE_KEY_KIND = "a value of type CommentedKeySeq"
+_MAPPING_KEY_KIND = "a value of type CommentedKeyMap"
+
+
+@pytest.mark.parametrize(
+    ("text", "shown", "stored", "kind"),
+    [
+        pytest.param(
+            "{? [&a true, x] : 1}", "(True, 'x')", "(1, 'x')", _SEQUENCE_KEY_KIND, id="seq-true"
+        ),
+        pytest.param(
+            "{? [&a false, 0] : 1}",
+            "(False, 0)",
+            "(0, 0)",
+            _SEQUENCE_KEY_KIND,
+            id="seq-false-beside-an-integer",
+        ),
+        pytest.param(
+            "{? [true, x] : 1}", "(True, 'x')", "(True, 'x')", _SEQUENCE_KEY_KIND, id="seq-plain"
+        ),
+        pytest.param("{? [1, 0] : 1}", "(1, 0)", "(1, 0)", _SEQUENCE_KEY_KIND, id="seq-integers"),
+        pytest.param(
+            "{? {k: &a true} : 1}",
+            "ordereddict({'k': True})",
+            "ordereddict({'k': 1})",
+            _MAPPING_KEY_KIND,
+            id="map-true-value",
+        ),
+        pytest.param(
+            "{? {&a false: 0} : 1}",
+            "ordereddict({False: 0})",
+            "ordereddict({0: 0})",
+            _MAPPING_KEY_KIND,
+            id="map-false-key-beside-an-integer",
+        ),
+        pytest.param(
+            "{? {true: x} : 1}",
+            "ordereddict({True: 'x'})",
+            "ordereddict({True: 'x'})",
+            _MAPPING_KEY_KIND,
+            id="map-plain",
+        ),
+        pytest.param(
+            "{? {1: 0} : 1}",
+            "ordereddict({1: 0})",
+            "ordereddict({1: 0})",
+            _MAPPING_KEY_KIND,
+            id="map-integers",
+        ),
+        pytest.param(
+            "{? {? [&a true] : 1} : 2}",
+            "ordereddict({(True,): 1})",
+            "ordereddict({(1,): 1})",
+            _MAPPING_KEY_KIND,
+            id="seq-in-map",
+        ),
+        pytest.param(
+            "{? {? [&a false, 0] : 1} : 2}",
+            "ordereddict({(False, 0): 1})",
+            "ordereddict({(0, 0): 1})",
+            _MAPPING_KEY_KIND,
+            id="seq-in-map-false-beside-an-integer",
+        ),
+        pytest.param(
+            "{? {? {k: &a true} : 1} : 2}",
+            "ordereddict({ordereddict({'k': True}): 1})",
+            "ordereddict({ordereddict({'k': 1}): 1})",
+            _MAPPING_KEY_KIND,
+            id="map-in-map",
+        ),
+        pytest.param(
+            "{? {? {? [&a true] : 1} : 2} : 3}",
+            "ordereddict({ordereddict({(True,): 1}): 2})",
+            "ordereddict({ordereddict({(1,): 1}): 2})",
+            _MAPPING_KEY_KIND,
+            id="seq-in-map-in-map",
+        ),
+    ],
+)
+def test_config_key_repr_shows_boolean_members_of_a_complex_key_without_changing_the_key(
+    text: str, shown: str, stored: str, kind: str
+) -> None:
+    """A key written as a sequence or a mapping shows each anchored boolean in it, at any depth
+    of the keys it holds, as the unanchored key shows it, while the stored key keeps its scalars,
+    and its kind is described as before."""
+    key = _helper_only_key(text)
+
+    assert display.config_key_repr(key) == shown
+    assert str(key) == stored
+    assert display.remote_value_kind(key) == kind
 
 
 @pytest.mark.parametrize(
