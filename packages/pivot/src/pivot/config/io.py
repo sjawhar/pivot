@@ -339,10 +339,10 @@ def _children_first(data: object) -> Generator[object]:
 
 
 # The ruamel.yaml 0.19 internals this module's config edits read: the merge key's attribute
-# (``merge_attrib``, a list of mappings, which the representer reads with a default, so deleting
-# it drops the merge key), each mapping's private ``_ref`` (``_remove_entry``) and the
-# ``OrderedDict`` base (``_ORDERED_BASE``). ``packages/pivot/pyproject.toml`` caps ruamel.yaml
-# below 0.20 for them.
+# (``merge_attrib``, a ``MergeValue`` of the merged mappings with their position and written
+# list, which the representer reads with a default, so deleting it drops the merge key), each
+# mapping's private ``_ref`` (``_remove_entry``) and the ``OrderedDict`` base (``_ORDERED_BASE``).
+# ``packages/pivot/pyproject.toml`` caps ruamel.yaml below 0.20 for them.
 def _merge_sources(
     mapping: ruamel.yaml.comments.CommentedMap,
 ) -> collections.abc.Sequence[ruamel.yaml.comments.CommentedMap]:
