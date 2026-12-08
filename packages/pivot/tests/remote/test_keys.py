@@ -111,6 +111,21 @@ def test_validate_hash_valid() -> None:
     keys.validate_hash("ffffffffffffffff")
 
 
+def test_validate_hash_refuses_a_hash_with_a_final_newline() -> None:
+    """A valid hash with a newline after it is not 16 lowercase hex characters."""
+    with pytest.raises(exceptions.RemoteError) as raised:
+        keys.validate_hash("0123456789abcdef\n")
+    assert str(raised.value) == (
+        "Invalid cache hash '0123456789abcdef\n': expected 16 lowercase hex characters"
+    )
+
+
+def test_key_to_hash_refuses_a_key_with_a_final_newline() -> None:
+    """A cache object's key with a newline after it is not a cache object's key."""
+    assert keys.key_to_hash("p/", "p/files/01/23456789abcdef") == "0123456789abcdef"
+    assert keys.key_to_hash("p/", "p/files/01/23456789abcdef\n") is None
+
+
 # -----------------------------------------------------------------------------
 # Run-cache row keys: <prefix>ac/<stage name>/<64-hex run key>.json
 # -----------------------------------------------------------------------------

@@ -4031,7 +4031,7 @@ def _function_defaults(func: Callable[..., Any]) -> list[tuple[str, Any]]:
     return pairs
 
 
-_LOADER_METHOD_KEY = re.compile(r":loader:[^:]+:(?:load|save|empty)$")
+_LOADER_METHOD_KEY = re.compile(r":loader:[^:]+:(?:load|save|empty)\Z")
 
 _OBJECT_KEY_KINDS = frozenset({"func", "class", "schema", "ext", "const", "default"})
 

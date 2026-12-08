@@ -131,9 +131,10 @@ plain `remotes.***`, as the merged-config refusal does; a `config set remotes.<n
 shows it as `'***'`.
 
 Raw output keeps valid URLs whole and shows refused or unparsed URLs by their scheme and
-`***` alone. A name holding `@`, `:`, `/` or any control character shows as `***:<n>` in raw
-listings, where `<n>` is its 1-based position among all entries in that file's `remotes`
-mapping. Text and JSON use the same positions. Harmless names, including a literal `***`, stay
+`***` alone. A name holding `@`, `:`, `/` or any
+[control character](../cli/index.md#global-options) shows as `***:<n>` in raw listings, where
+`<n>` is its 1-based position among all entries in that file's `remotes` mapping. Text and JSON
+use the same positions. Harmless names, including a literal `***`, stay
 visible. A literal `***:2` is itself masked with its actual position, so name masking cannot
 overwrite another entry in the JSON object. In JSON, a name whose text an earlier entry already
 holds, such as a YAML integer `7` and a string `'7'`, also shows as `***:<n>`. Refusal errors

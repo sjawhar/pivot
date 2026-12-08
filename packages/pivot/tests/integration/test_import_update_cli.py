@@ -384,6 +384,42 @@ def test_import_warns_on_non_string_default_remote(
     assert pvt_data["source"]["remote"] == bucket.url
 
 
+# A source default remote that YAML reads as text, written in a form whose round-trip value is a
+# subclass of str (an anchor, an alias of one, a block scalar that strips its final newline). The
+# source project's own reads take each one (`pivot remote list` lists it).
+_SOURCE_REMOTE_AS_YAML_TEXT = pytest.mark.parametrize(
+    "config_text",
+    [
+        pytest.param("remotes:\n  origin: &url {url}\n", id="anchored"),
+        pytest.param("url: &url {url}\nremotes:\n  origin: *url\n", id="alias"),
+        pytest.param("remotes:\n  origin: |-\n    {url}\n", id="literal-block"),
+        pytest.param("remotes:\n  origin: >-\n    {url}\n", id="folded-block"),
+    ],
+)
+
+
+@_SOURCE_REMOTE_AS_YAML_TEXT
+def test_import_reads_a_source_default_remote_written_in_any_yaml_text_form(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    bucket: _Bucket,
+    consumer: pathlib.Path,
+    config_text: str,
+) -> None:
+    """The import downloads from such a remote and records it in the .pvt as its text."""
+    source.write(".pivot/config.yaml", config_text.format(url=bucket.url))
+    source.write_lock("smoke/total", {None: types.FileHash(hash=bucket.put(b"text remote"))})
+    head = source.commit("default remote as YAML text")
+
+    data_path = _helper_import(runner, source, "smoke/total", "total.txt")
+
+    assert data_path.read_bytes() == b"text remote"
+    pvt_data = track.read_pvt_file(track.get_pvt_path(data_path))
+    assert pvt_data is not None and "source" in pvt_data
+    assert pvt_data["source"]["remote"] == bucket.url
+    assert pvt_data["source"]["rev_lock"] == head
+
+
 @pytest.mark.parametrize(
     ("default_remote", "kind"),
     [
@@ -737,6 +773,33 @@ def test_update_records_new_revision_without_download_when_content_is_unchanged(
     assert f"Metadata updated: {data_path} ({old_head[:8]} → {new_head[:8]})" in result.output
     assert data_path.read_bytes() == b"v1"
     assert _helper_rev_lock(data_path) == new_head
+
+
+@_SOURCE_REMOTE_AS_YAML_TEXT
+def test_update_reads_a_source_default_remote_written_in_any_yaml_text_form(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    bucket: _Bucket,
+    consumer: pathlib.Path,
+    config_text: str,
+) -> None:
+    """An update of an import whose source now writes its default remote in such a form
+    downloads the new content and records the remote as its text."""
+    _helper_publish(source, bucket, "smoke/total", b"v1", "v1")
+    data_path = _helper_import(runner, source, "smoke/total", "total.txt")
+    source.write(".pivot/config.yaml", config_text.format(url=bucket.url))
+    source.write_lock("smoke/total", {None: types.FileHash(hash=bucket.put(b"version two"))})
+    new_head = source.commit("v2, default remote as YAML text")
+
+    result = runner.invoke(cli.cli, ["update", "total.txt"])
+
+    assert result.exit_code == 0, result.output
+    assert f"Updated: {data_path}" in result.output
+    assert data_path.read_bytes() == b"version two"
+    pvt_data = track.read_pvt_file(track.get_pvt_path(data_path))
+    assert pvt_data is not None and "source" in pvt_data
+    assert pvt_data["source"]["remote"] == bucket.url
+    assert pvt_data["source"]["rev_lock"] == new_head
 
 
 def test_update_downloads_changed_content_and_restores_a_deleted_file(

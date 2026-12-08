@@ -4,15 +4,28 @@ from typing import TYPE_CHECKING, Annotated, Any, Self, cast
 
 import pydantic
 
-from pivot import display, exceptions
+from pivot import config_files, display, exceptions
 
 if TYPE_CHECKING:
     import pydantic_core
 
 _REMOTES_PREFIX = "remotes."
 
-# Valid remote name pattern (alphanumeric, hyphens, underscores) - public for completion module
-VALID_REMOTE_NAME = re.compile(r"^[a-zA-Z0-9_-]+$")
+# The pattern is matched against the whole name (`fullmatch`), so no other character, a final
+# newline included, passes it.
+_VALID_REMOTE_NAME = re.compile(r"[a-zA-Z0-9_-]+")
+
+
+def remote_name_error(name: str) -> str | None:
+    """The refusal of a remote name that ``_VALID_REMOTE_NAME`` does not match whole, the name
+    shown as ``display.redact_remote_name`` gives it; None for a valid name."""
+    if _VALID_REMOTE_NAME.fullmatch(name) is None:
+        return (
+            f"Invalid remote name '{display.redact_remote_name(name)}': "
+            + "must be alphanumeric, hyphens, or underscores"
+        )
+    return None
+
 
 ConfigValue = bool | str | int | list[str] | dict[str, str] | dict[str, int] | None
 
@@ -144,12 +157,9 @@ class PivotConfig(pydantic.BaseModel):
     def validate_remotes(cls, v: dict[str, str]) -> dict[str, str]:
         """Validate remote names and URLs."""
         for name, url in v.items():
-            if not VALID_REMOTE_NAME.match(name):
-                shown_name = display.redact_remote_name(name)
-                raise ValueError(
-                    f"Invalid remote name '{shown_name}': "
-                    + "must be alphanumeric, hyphens, or underscores"
-                )
+            name_error = remote_name_error(name)
+            if name_error is not None:
+                raise ValueError(name_error)
             try:
                 _validate_remote_url(url)
             except ValueError as e:
@@ -207,8 +217,7 @@ def is_valid_key(key: str) -> bool:
     if key in _KNOWN_KEYS:
         return True
     if key.startswith(_REMOTES_PREFIX):
-        remote_name = key[len(_REMOTES_PREFIX) :]
-        return bool(VALID_REMOTE_NAME.match(remote_name))
+        return remote_name_error(key[len(_REMOTES_PREFIX) :]) is None
     return False
 
 
@@ -238,22 +247,14 @@ def get_config_default(key: str) -> ConfigValue:
     return None
 
 
-_INT_VALIDATION_SPECS: dict[str, tuple[type[pydantic.BaseModel], str, str]] = {
-    "core.run_history_retention": (
-        CoreConfig,
-        "run_history_retention",
-        "must be a positive integer",
-    ),
-    "remote.jobs": (RemoteTransferConfig, "jobs", "must be a positive integer"),
-    "remote.retries": (RemoteTransferConfig, "retries", "must be a non-negative integer"),
-    "remote.connect_timeout": (
-        RemoteTransferConfig,
-        "connect_timeout",
-        "must be a positive integer",
-    ),
-    "watch.debounce": (WatchConfig, "debounce", "must be a non-negative integer"),
-    "display.precision": (DisplayConfig, "precision", "must be a non-negative integer"),
-    "diff.max_rows": (DiffConfig, "max_rows", "must be a positive integer"),
+_INT_VALIDATION_SPECS: dict[str, str] = {
+    "core.run_history_retention": "must be a positive integer",
+    "remote.jobs": "must be a positive integer",
+    "remote.retries": "must be a non-negative integer",
+    "remote.connect_timeout": "must be a positive integer",
+    "watch.debounce": "must be a non-negative integer",
+    "display.precision": "must be a non-negative integer",
+    "diff.max_rows": "must be a positive integer",
 }
 
 
@@ -271,28 +272,12 @@ def _refused(key: str, error: pydantic.ValidationError) -> exceptions.ConfigVali
     return exceptions.ConfigValidationError(f"'{key}': {msg}")
 
 
-def _validate_int_field(
-    key: str, value: Any, model_cls: type[pydantic.BaseModel], field: str, error_msg: str
-) -> int:
-    """Validate an integer field using a Pydantic model."""
-    try:
-        instance = model_cls(**{field: value})
-        result = getattr(instance, field)
-        return cast("int", result)
-    except (pydantic.ValidationError, TypeError):
-        raise exceptions.ConfigValidationError(f"'{key}' {error_msg}") from None
-
-
 def validate_config_value(key: str, value: Any) -> ConfigValue:
-    """Validate and coerce a config value based on key."""
+    """Validate with the config model and return plain values, keeping stricter writer rules."""
     if key.startswith(_REMOTES_PREFIX):
-        remote_name = key[len(_REMOTES_PREFIX) :]
-        if not VALID_REMOTE_NAME.match(remote_name):
-            shown_name = display.redact_remote_name(remote_name)
-            raise exceptions.ConfigValidationError(
-                f"Invalid remote name '{shown_name}': "
-                + "must be alphanumeric, hyphens, or underscores"
-            )
+        name_error = remote_name_error(key[len(_REMOTES_PREFIX) :])
+        if name_error is not None:
+            raise exceptions.ConfigValidationError(name_error)
         if not isinstance(value, str):
             raise exceptions.ConfigValidationError(f"'{key}' must be a string")
         try:
@@ -303,46 +288,27 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
     if not is_valid_key(key):
         raise exceptions.ConfigValidationError(f"Unknown config key: '{key}'")
 
-    if key in _INT_VALIDATION_SPECS:
-        model_cls, field, error_msg = _INT_VALIDATION_SPECS[key]
-        return _validate_int_field(key, value, model_cls, field, error_msg)
+    if key == "core.state_dir" and isinstance(value, str) and not value:
+        raise exceptions.ConfigValidationError("'core.state_dir' must be a path")
+    if key in (
+        "core.unsafe_fingerprinting",
+        "remote.run_cache",
+        "remote.push_on_repro",
+    ) and not (
+        isinstance(value, bool) or isinstance(value, str) and value.lower() in ("true", "false")
+    ):
+        raise exceptions.ConfigValidationError(f"'{key}' must be true or false")
 
-    match key:
-        case "core.state_dir":
-            state_dir = str(value) if not isinstance(value, str) else value
-            if not state_dir:
-                raise exceptions.ConfigValidationError("'core.state_dir' must be a path")
-            return state_dir
-        case "cache.dir" | "default_remote":
-            return str(value) if not isinstance(value, str) else value
-
-        case "cache.checkout_mode":
-            try:
-                config = CacheConfig(checkout_mode=value)
-                return [str(m) for m in config.checkout_mode]
-            except pydantic.ValidationError as e:
-                raise _refused(key, e) from None
-
-        case "core.max_workers":
-            try:
-                config = CoreConfig(max_workers=value)
-                return config.max_workers
-            except pydantic.ValidationError as e:
-                raise _refused(key, e) from None
-            except TypeError:
-                raise exceptions.ConfigValidationError(f"'{key}': must be an integer") from None
-        case "resources":
-            try:
-                return PivotConfig(resources=value).resources
-            except pydantic.ValidationError as e:
-                raise _refused(key, e) from None
-
-        case "core.unsafe_fingerprinting" | "remote.run_cache" | "remote.push_on_repro":
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, str) and value.lower() in ("true", "false"):
-                return value.lower() == "true"
-            raise exceptions.ConfigValidationError(f"'{key}' must be true or false")
-
-        case _:
-            raise exceptions.ConfigValidationError(f"Unknown config key: '{key}'")
+    parts = config_files.parse_dotted_key(key)
+    nested: object = value
+    for part in reversed(parts):
+        nested = {part: nested}
+    try:
+        config = PivotConfig.model_validate(nested)
+    except pydantic.ValidationError as e:
+        if key in _INT_VALIDATION_SPECS:
+            raise exceptions.ConfigValidationError(
+                f"'{key}' {_INT_VALIDATION_SPECS[key]}"
+            ) from None
+        raise _refused(key, e) from None
+    return config_files.get_nested(config.model_dump(mode="json"), parts)
