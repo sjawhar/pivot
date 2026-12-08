@@ -591,8 +591,8 @@ def test_watch_survives_a_refusal_and_runs_after_the_rename(tmp_path: pathlib.Pa
     try:
         watch_helpers._wait_for(proc, log, lambda: _output_is(output, "ran"), "startup run")
         offset = log.stat().st_size
-        (root / "random.py").write_text("")
-        pipeline.write_text(original.replace('"ran"', '"second"'))
+        helpers.publish_file(root / "random.py", "", staging=tmp_path)
+        helpers.publish_file(pipeline, original.replace('"ran"', '"second"'), staging=tmp_path)
         item = _items([("random.py", "random")])[0]
         watch_helpers._wait_for(
             proc,
@@ -613,7 +613,7 @@ def test_watch_survives_a_refusal_and_runs_after_the_rename(tmp_path: pathlib.Pa
         assert not _output_is(output, "second"), refused
         assert proc.poll() is None, refused
         (root / "random.py").rename(root / "random_tools.py")
-        pipeline.write_text(original.replace('"ran"', '"third"'))
+        helpers.publish_file(pipeline, original.replace('"ran"', '"third"'), staging=tmp_path)
         watch_helpers._wait_for(proc, log, lambda: _output_is(output, "third"), "fixed run")
         proc.send_signal(signal.SIGINT)
         proc.wait(timeout=60)
@@ -680,7 +680,7 @@ def test_watch_runs_after_a_link_to_pyyaml_is_added(tmp_path: pathlib.Path) -> N
         watch_helpers._wait_for(proc, log, lambda: _output_is(output, "ran"), "startup run")
         offset = log.stat().st_size
         _helper_link_pyyaml(root)
-        pipeline.write_text(original.replace('"ran"', '"second"'))
+        helpers.publish_file(pipeline, original.replace('"ran"', '"second"'), staging=tmp_path)
         watch_helpers._wait_for(
             proc,
             log,
