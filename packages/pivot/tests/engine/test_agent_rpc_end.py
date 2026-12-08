@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import builtins
 import contextlib
 import dataclasses
+import errno
+import functools
+import os
 import pathlib
+import resource
 import socket
 import threading
 import time
-from typing import TYPE_CHECKING, final, override
+from typing import TYPE_CHECKING, BinaryIO, Literal, final, override
 
 import anyio
 import anyio.abc
@@ -17,6 +22,7 @@ import pytest
 from pivot import compose, types, unix_socket
 from pivot.cli import _run_common
 from pivot.engine import agent_rpc, engine, stage_queries
+from pivot.engine import types as engine_types
 from pivot.executor import commit
 from pivot.show import data
 from pivot_tui.testing import socket_waits
@@ -24,8 +30,9 @@ from tests import helpers
 from tests.integration import serve_test_support as support
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable, Iterator
 
+    import pytest_mock
     from anyio.streams.memory import MemoryObjectSendStream
 
     from pivot.engine.types import InputEvent
@@ -304,6 +311,106 @@ def _helper_raw_connect(server: _Server, *, request: bool) -> socket.socket:
     if request:
         raw.sendall(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
     return raw
+
+
+@contextlib.contextmanager
+def _helper_descriptor_pressure() -> Iterator[None]:
+    original = resource.getrlimit(resource.RLIMIT_NOFILE)
+    highest = max(int(path.name) for path in pathlib.Path("/dev/fd").iterdir())
+    fillers = list[int]()
+    try:
+        soft = highest + 16
+        if original[0] != resource.RLIM_INFINITY:
+            soft = min(original[0], soft)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, original[1]))
+        for _ in range(256):
+            try:
+                fillers.append(os.open(os.devnull, os.O_RDONLY))
+            except OSError as error:
+                assert error.errno == errno.EMFILE, "descriptor pressure failed for another reason"
+                break
+        else:
+            pytest.fail("256 owned fillers did not exhaust the lowered descriptor limit")
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, original)
+        for descriptor in fillers:
+            os.close(descriptor)
+
+
+def _helper_refill_accept(
+    original: Callable[[socket.socket], tuple[socket.socket, object]],
+    listener_fd: int,
+    path: pathlib.Path,
+    candidates: list[socket.socket],
+    attempts: list[int],
+    raw: socket.socket,
+) -> tuple[socket.socket, object]:
+    accepted = original(raw)
+    if raw.fileno() == listener_fd and len(attempts) < len(candidates):
+        # At most four connections, placed exactly where another process could refill the queue.
+        candidate = candidates[len(attempts)]
+        with unix_socket._address(path) as address:
+            attempts.append(candidate.connect_ex(address))
+    return accepted
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "with_request", [pytest.param(False, id="silent"), pytest.param(True, id="with_a_request")]
+)
+async def test_queued_clients_read_eof_under_descriptor_pressure(
+    set_project_root: pathlib.Path, with_request: bool
+) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root) as server:
+            await anyio.wait_all_tasks_blocked()
+            clients = [_helper_raw_connect(server, request=with_request) for _ in range(3)]
+            with _helper_descriptor_pressure():
+                await server.end()
+                await server.joined()
+                for client in clients:
+                    assert await _helper_raw_eof(client) == b"", "a queued client received a reply"
+            assert not server.source._socket_path.exists(), "stop left the listener published"
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_stop_withdraws_the_path_before_clients_can_replenish_the_backlog(
+    set_project_root: pathlib.Path, mocker: pytest_mock.MockerFixture
+) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root) as server:
+            await anyio.wait_all_tasks_blocked()
+            client = _helper_raw_connect(server, request=True)
+            candidates = [socket.socket(socket.AF_UNIX) for _ in range(4)]
+            server.raw_clients.extend(candidates)
+            for candidate in candidates:
+                candidate.setblocking(False)
+            listener = server.source.listener
+            assert listener is not None, "the ready server has no listener"
+            raw_listener = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+            attempts = list[int]()
+            mocker.patch.object(
+                socket.socket,
+                "accept",
+                autospec=True,
+                side_effect=functools.partial(
+                    _helper_refill_accept,
+                    socket.socket.accept,
+                    raw_listener.fileno(),
+                    server.source._socket_path,
+                    candidates,
+                    attempts,
+                ),
+            )
+            await server.end()
+            await server.joined()
+            assert await _helper_raw_eof(client) == b"", "the queued request did not end by EOF"
+            assert attempts == [errno.ENOENT], (
+                f"a client could replenish the backlog during the serial drain: {attempts!r}"
+            )
+    waits.assert_clean()
 
 
 @pytest.mark.anyio
@@ -738,7 +845,7 @@ async def test_with_no_end_the_server_answers_each_request(set_project_root: pat
                     )
                     reply = await connection.reply()
                     assert reply["id"] == method and "result" in reply, reply
-            waits.assert_clean()
+        waits.assert_clean()
 
 
 @pytest.mark.anyio
@@ -766,3 +873,138 @@ async def test_the_backstop_ends_a_wait_that_the_end_missed(set_project_root: pa
     assert all(
         isinstance(report.get("exception"), asyncio.InvalidStateError) for report in waits.reports
     ), waits.reports
+
+
+def _helper_open_reserve(opened: list[BinaryIO], path: str, mode: Literal["rb"]) -> BinaryIO:
+    stream = builtins.open(path, mode)  # noqa: SIM115 - the server owns and closes this file
+    opened.append(stream)
+    return stream
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        pytest.param("absent", id="path-absent"),
+        pytest.param("socket", id="replacement-socket"),
+        pytest.param("symlink", id="replacement-symlink"),
+    ],
+)
+async def test_stop_preserves_a_replacement_and_drains_only_its_old_listener(
+    set_project_root: pathlib.Path, replacement: str
+) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root) as server:
+            await anyio.wait_all_tasks_blocked()
+            client = _helper_raw_connect(server, request=True)
+            path = server.source._socket_path
+            path.unlink()
+            with socket.socket(socket.AF_UNIX) as newer:
+                newer.settimeout(1)
+                target = path if replacement == "socket" else set_project_root / "new.sock"
+                with unix_socket._address(target) as address:
+                    newer.bind(address)
+                newer.listen()
+                if replacement == "symlink":
+                    path.symlink_to(target)
+                identity = None if replacement == "absent" else path.lstat()
+                await server.end()
+                await server.joined()
+                assert await _helper_raw_eof(client) == b"", "the old backlog did not read EOF"
+                if identity is None:
+                    assert not path.exists(), "stop recreated an absent path"
+                else:
+                    current = path.lstat()
+                    assert (current.st_dev, current.st_ino) == (
+                        identity.st_dev,
+                        identity.st_ino,
+                    ), "stop removed or replaced the newer socket path"
+                    with socket.socket(socket.AF_UNIX) as probe:
+                        probe.settimeout(1)
+                        with unix_socket._address(path) as address:
+                            probe.connect(address)
+                        accepted, _ = newer.accept()
+                        accepted.close()
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_stop_without_queued_clients_closes_the_reserved_file(
+    set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = list[BinaryIO]()
+    monkeypatch.setattr(
+        agent_rpc, "open", functools.partial(_helper_open_reserve, opened), raising=False
+    )
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root) as server:
+            assert len(opened) == 1 and not opened[0].closed, "serving must own one reserve"
+            listener = server.source.listener
+            assert listener is not None, "the ready server has no listener"
+            raw_listener = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+            reserved = os.fstat(opened[0].fileno())
+            listening = os.fstat(raw_listener.fileno())
+            assert (reserved.st_dev, reserved.st_ino) != (listening.st_dev, listening.st_ino), (
+                "the reserve must own a separate file, not alias the listener"
+            )
+            await server.end()
+            await server.joined()
+            assert opened[0].closed, "an empty backlog leaked the reserved file"
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_reserve_allocation_failure_does_not_publish_readiness(
+    set_project_root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    failure = OSError(errno.EMFILE, "reserve allocation failed")
+    monkeypatch.setattr(
+        agent_rpc, "open", mocker.create_autospec(builtins.open, side_effect=failure), raising=False
+    )
+    path = set_project_root / "failed.sock"
+    ready = threading.Event()
+    source = agent_rpc.AgentRpcSource(socket_path=path, ready=ready)
+    send, receive = anyio.create_memory_object_stream[engine_types.InputEvent]()
+    with anyio.fail_after(10):
+        async with send, receive:
+            with pytest.raises(OSError) as raised:
+                await source.run(send)
+    assert raised.value is failure, "startup replaced the reserve allocation error"
+    assert not ready.is_set(), "failed startup published readiness"
+    assert not path.exists(), "failed startup published a socket path"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure_target",
+    [
+        pytest.param("pivot.engine.agent_rpc.unix_socket.create_unix_listener", id="bind"),
+        pytest.param("pathlib.Path.chmod", id="permissions"),
+    ],
+)
+async def test_startup_failure_closes_the_reserved_file_and_preserves_the_error(
+    set_project_root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    failure_target: str,
+) -> None:
+    opened = list[BinaryIO]()
+    monkeypatch.setattr(
+        agent_rpc, "open", functools.partial(_helper_open_reserve, opened), raising=False
+    )
+    failure = OSError(errno.EACCES, "startup failed")
+    mocker.patch(failure_target, autospec=True, side_effect=failure)
+    path = set_project_root / "failed.sock"
+    ready = threading.Event()
+    source = agent_rpc.AgentRpcSource(socket_path=path, ready=ready)
+    send, receive = anyio.create_memory_object_stream[engine_types.InputEvent]()
+    with anyio.fail_after(10):
+        async with send, receive:
+            with pytest.raises(OSError) as raised:
+                await source.run(send)
+    assert raised.value is failure, "startup replaced its original error"
+    assert len(opened) == 1 and opened[0].closed, "failed startup leaked its reserve"
+    assert not ready.is_set(), "failed startup published readiness"
+    assert not path.exists(), "failed startup left its socket path"

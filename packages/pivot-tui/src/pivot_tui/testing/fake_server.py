@@ -11,10 +11,10 @@ import asyncio
 import contextlib
 import json
 import math
+import os
 import socket
 import time
-from pathlib import Path  # noqa: TC003 - used at runtime
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, TypedDict, cast
 
 import anyio  # type: ignore[reportMissingImports] - runtime dependency
 import anyio.abc
@@ -22,6 +22,7 @@ import anyio.abc
 from pivot_tui import unix_socket
 
 if TYPE_CHECKING:
+    import pathlib
     from collections.abc import Iterator
 
     from anyio.abc import SocketListener, SocketStream, TaskGroup
@@ -72,7 +73,7 @@ class _HeldReply(TypedDict):
 class FakeRpcServer:
     """Configurable JSON-RPC replies, arrival tracking, and readiness-driven socket teardown."""
 
-    _socket_path: Path | None
+    _socket_path: pathlib.Path | None
     _listener: SocketListener | None
     _task_group: TaskGroup | None
     _committed: list[str]
@@ -219,20 +220,33 @@ class FakeRpcServer:
         for conn in self._connections:
             unix_socket.end_waits(conn)
 
-    async def start(self, socket_path: Path) -> None:
+    async def start(self, socket_path: pathlib.Path) -> None:
         if self._task is not None:
             raise RuntimeError("Server already started")
-        self._socket_path = socket_path
-        with contextlib.suppress(OSError):
-            if socket_path.exists():
-                socket_path.unlink()
-        listener = self._listener = await unix_socket.create_unix_listener(socket_path)
-        self._stopping = False
-        self._deadline = math.inf
-        self._wake = anyio.Event()
-        self._arrived = anyio.Event()
-        # Keep the server's cancel scope out of the caller's task and client task groups.
-        self._task = asyncio.create_task(self._serve(listener, self._wake))
+        with anyio.CancelScope(shield=True):
+            async with contextlib.AsyncExitStack() as startup:
+                # Unlike a dup of the listener, this reserves a separate file-table entry too.
+                reserve = startup.enter_context(
+                    open(os.devnull, "rb")  # noqa: SIM115 - startup closes failure; _serve owns success
+                )
+                with contextlib.suppress(OSError):
+                    if socket_path.exists():
+                        socket_path.unlink()
+                listener = await startup.enter_async_context(
+                    await unix_socket.create_unix_listener(socket_path)
+                )
+                bound = socket_path.lstat()
+                self._socket_path = socket_path
+                startup.callback(self._withdraw_socket, bound)
+                self._listener = listener
+                self._stopping = False
+                self._deadline = math.inf
+                self._wake = anyio.Event()
+                self._arrived = anyio.Event()
+                # Keep the server's cancel scope out of the caller's task and client task groups.
+                self._task = asyncio.create_task(self._serve(listener, self._wake, reserve, bound))
+                # _serve now owns the listener, pathname and reserve.
+                _ = startup.pop_all()
 
     async def stop(self) -> None:
         task = self._task
@@ -255,9 +269,6 @@ class FakeRpcServer:
             self._task = None
             self._task_group = None
             self._listener = None
-            if self._socket_path is not None:
-                with contextlib.suppress(OSError):
-                    self._socket_path.unlink()
             self._socket_path = None
 
     async def __aenter__(self) -> FakeRpcServer:
@@ -275,35 +286,52 @@ class FakeRpcServer:
             finally:
                 self._socket_scopes.remove(scope)
 
-    async def _serve(self, listener: SocketListener, wake: anyio.Event) -> None:
-        async with listener:
-            try:
-                async with anyio.create_task_group() as tg:
-                    self._task_group = tg
-                    while not self._stopping:
-                        conn: SocketStream | None = None
-                        with self._socket_scope():
-                            if await unix_socket.wait_for_connection(listener, wake):
-                                conn = await listener.accept()
-                        if conn is None:
-                            return
-                        self._connections.add(conn)
-                        if self._stopping:
-                            unix_socket.end_waits(conn)
-                        tg.start_soon(self._handle_connection, conn)
-            finally:
-                # A connection can be queued in the same turn that stop wakes the accept.
-                raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
-                while True:
-                    try:
-                        queued, _ = raw.accept()
-                    except BlockingIOError:
-                        break
-                    with queued:
-                        queued.shutdown(socket.SHUT_RDWR)
-                        with contextlib.suppress(OSError):
-                            while queued.recv(65536):
-                                pass
+    async def _serve(
+        self,
+        listener: SocketListener,
+        wake: anyio.Event,
+        reserve: BinaryIO,
+        bound: os.stat_result,
+    ) -> None:
+        with reserve:
+            async with listener:
+                try:
+                    async with anyio.create_task_group() as tg:
+                        self._task_group = tg
+                        while not self._stopping:
+                            conn: SocketStream | None = None
+                            with self._socket_scope():
+                                if await unix_socket.wait_for_connection(listener, wake):
+                                    conn = await listener.accept()
+                            if conn is None:
+                                return
+                            self._connections.add(conn)
+                            if self._stopping:
+                                unix_socket.end_waits(conn)
+                            tg.start_soon(self._handle_connection, conn)
+                finally:
+                    # Withdraw before draining so another process cannot refill the queue.
+                    self._withdraw_socket(bound)
+                    reserve.close()
+                    raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+                    while True:
+                        try:
+                            queued, _ = raw.accept()
+                        except BlockingIOError:
+                            break
+                        with queued:
+                            queued.shutdown(socket.SHUT_RDWR)
+                            with contextlib.suppress(OSError):
+                                while queued.recv(65536):
+                                    pass
+
+    def _withdraw_socket(self, bound: os.stat_result) -> None:
+        path = self._socket_path
+        if path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                current = path.lstat()
+                if (current.st_dev, current.st_ino) == (bound.st_dev, bound.st_ino):
+                    path.unlink()
 
     async def _handle_connection(self, conn: SocketStream) -> None:
         try:

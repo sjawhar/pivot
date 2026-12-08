@@ -4,6 +4,7 @@ import contextlib
 import itertools
 import json
 import logging
+import os
 import pathlib
 import socket
 import stat
@@ -652,56 +653,62 @@ class AgentRpcSource:
         """
         await claim_socket(self._socket_path)
 
-        listener = await self._listen()
-        self._ending = False
-        self._wake = anyio.Event()
-        async with listener:
-            bound = self._socket_path.lstat()
-            try:
-                self._socket_path.chmod(0o600)  # Owner-only access
-                if self._ready is not None:
-                    self._ready.set()
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(self._end_on_cancel)
-                    failing = False
-                    try:
-                        while True:
-                            conn: SocketStream | None = None
-                            try:
-                                with self._socket_wait() as waiting:
-                                    if waiting and await unix_socket.wait_for_connection(
-                                        listener, self._wake
-                                    ):
-                                        conn = await listener.accept()
-                            except anyio.BrokenResourceError as err:
-                                # Both anyio backends wrap an accept's OSError in this error.
-                                _logger.log(
-                                    logging.DEBUG if failing else logging.WARNING,
-                                    "Could not accept an agent connection: %s",
-                                    err.__cause__,
-                                )
-                                failing = True
-                                await anyio.sleep(_ACCEPT_RETRY_S)
-                                continue
-                            if conn is None:
-                                break
-                            failing = False
-                            self._open.add(conn)
-                            if self._ending:
-                                await self._close_connection(conn)
-                            else:
-                                tg.start_soon(self._handle_connection, conn, send)
-                    finally:
-                        self._drain_backlog(listener)
-            finally:
-                # A newer serve can take this pathname while this source still accepts clients.
-                # Unlink only the socket this source bound; lstat avoids following a replacement
-                # link. The check runs while the listener is open: the bound socket keeps its
-                # inode, so a replacement cannot be given the same inode number.
-                with contextlib.suppress(FileNotFoundError):
-                    current = self._socket_path.lstat()
-                    if (current.st_dev, current.st_ino) == (bound.st_dev, bound.st_ino):
-                        self._socket_path.unlink()
+        # A separate open file description reserves both a descriptor and a file-table entry
+        # for serial backlog accepts, even if serving later exhausts either limit.
+        with open(os.devnull, "rb") as reserve:
+            listener = await self._listen()
+            self._ending = False
+            self._wake = anyio.Event()
+            async with listener:
+                bound = self._socket_path.lstat()
+                try:
+                    self._socket_path.chmod(0o600)  # Owner-only access
+                    if self._ready is not None:
+                        self._ready.set()
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(self._end_on_cancel)
+                        failing = False
+                        try:
+                            while True:
+                                conn: SocketStream | None = None
+                                try:
+                                    with self._socket_wait() as waiting:
+                                        if waiting and await unix_socket.wait_for_connection(
+                                            listener, self._wake
+                                        ):
+                                            conn = await listener.accept()
+                                except anyio.BrokenResourceError as err:
+                                    # Both anyio backends wrap an accept's OSError in this error.
+                                    _logger.log(
+                                        logging.DEBUG if failing else logging.WARNING,
+                                        "Could not accept an agent connection: %s",
+                                        err.__cause__,
+                                    )
+                                    failing = True
+                                    await anyio.sleep(_ACCEPT_RETRY_S)
+                                    continue
+                                if conn is None:
+                                    break
+                                failing = False
+                                self._open.add(conn)
+                                if self._ending:
+                                    await self._close_connection(conn)
+                                else:
+                                    tg.start_soon(self._handle_connection, conn, send)
+                        finally:
+                            self._withdraw_socket(bound)
+                            reserve.close()
+                            self._drain_backlog(listener)
+                finally:
+                    self._withdraw_socket(bound)
+
+    def _withdraw_socket(self, bound: os.stat_result) -> None:
+        # A newer serve can take this pathname while this listener is still open. Its bound
+        # inode cannot be reused yet; lstat also preserves a replacement symbolic link.
+        with contextlib.suppress(FileNotFoundError):
+            current = self._socket_path.lstat()
+            if (current.st_dev, current.st_ino) == (bound.st_dev, bound.st_ino):
+                self._socket_path.unlink()
 
     async def _end_on_cancel(self) -> None:
         try:
