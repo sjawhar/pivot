@@ -7,7 +7,9 @@ runs `compare.py` on them, and `calibration.json` is rebuilt from them.
 Each directory is one `bench` job, named by its GitHub Actions job id. It holds the job's
 `base.jsonl` and `head.jsonl`, the rows `run.py` writes, compressed with `gzip -n -9` (no name and
 no time in the header, so the same file gives the same bytes). The sha256 values are of the
-uncompressed files.
+uncompressed files. `test_verdict_table.py` checks this table: each directory has one row, each
+row names a directory, the sha256 values are those of its files, and the Sample cell agrees with
+`calibration.json`.
 
 - Jobs 121839456956 and 121873437875 are attempts 1 and 2 of `bench (multi)` in run 40398791765,
   on pull request #526: both measured the same two builds, and attempt 1 alone reported a
@@ -18,12 +20,18 @@ uncompressed files.
   was chosen, it is the one whose median per-rep ratio of `multi/pipeline/cold` `cpu_s` is nearest
   to 1 (+0.075%, sample 3). The tests read it by its job id, so a recalibration that drops it from
   `calibration.json` keeps it here, with `—` in its Sample cell.
-- Every other job is an A/A sample of `calibration.json`, under its sample number.
+- Job 147107889680 is the `bench (multi)` job of run 47956556950 attempt 1, on pull request #617.
+  It measured base `84372e2` against GitHub's merge `fea87598`, and the gate of `84372e2` reported
+  `multi/task/touch` wall and CPU as REGRESSION. The repository keeps it as the record of that
+  result, and `test_verdict_table.py` reads it by its job id.
+- Every other job is an A/A sample of `calibration.json`. A job's Sample cell is its sample number
+  in `calibration.json`, or `—` when `calibration.json` does not hold the job.
 
 | Job | Sample | Run, attempt | Project | Source | `base.jsonl` sha256 | `head.jsonl` sha256 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 121839456956 | — | run 40398791765 attempt 1 | multi | artifact 12690838057 | `768cae643103aac36409f353edc88cfb6269698c2e4850cb8ae17d6b98c86087` | `cb806a604c91df9149cfee36e5db9849bc57ecd0b2f7523d85fb470b777cd394` |
 | 121873437875 | — | run 40398791765 attempt 2 | multi | artifact 12695463632 | `e5d6cd8b477e7276b3730c6acdd257aa37e52e48729a64a6051971261ac59aed` | `11aceae7c0c633667de345cf8647c228fd7aec2d8c5260ddd457e31221dc34e8` |
+| 147107889680 | — | run 47956556950 attempt 1 | multi | artifact 16122033518 | `35368c3526f2551a2df3c5f5593b85df09d0652e2978593bb2796f01c383511c` | `7732530525183bd8612ce03e7e34d117721b945167d851aa7aa14877541116b6` |
 | 118626773105 | 1 | run 39422515292 attempt 1 | multi | job log | `f29af416a40e0a63a5c0e5c07de47c1c7712f575369f47704971734c736e9d6f` | `791532d4e66364eeb3b9f00f9cc096b466ff82d2d8cef8c7624a72a715d0c19e` |
 | 118626773149 | 1 | run 39422515292 attempt 1 | diamond-100 | job log | `a4d8628e7279485d8990da1b9490e87f7ae5e868dd98a67655aa1138c2c06d8c` | `eb44813622f4e03a40b94c9ae2db64cbab047a7ace410a4a85b3c905d8c6dfdf` |
 | 118626773211 | 1 | run 39422515292 attempt 1 | diamond-10 | job log | `6eb8a52d01ea91d9ea9fb21ed5ca2e9278308a6b683b53f2a5394a8b5edd7266` | `3150fe292184ae40803afd03f92a65f478950e0af31a92f4897f51c74bd8f004` |

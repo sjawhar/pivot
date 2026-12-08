@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import gzip
+import hashlib
 import json
 import pathlib
 import statistics
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 
 _BENCHMARKS = pathlib.Path(__file__).parent
 _FIXTURES = _BENCHMARKS / "fixtures"
+_FIXTURES_README = _FIXTURES / "README.md"
 _THRESHOLD = _BENCHMARKS / "threshold.json"
 
 type _Metric = Literal["wall_s", "cpu_s"]
@@ -38,6 +40,9 @@ _ATTEMPT_2_JOB = 121873437875
 # multi/pipeline/cold cpu_s is nearest to 1 (+0.075%, sample 3), so a scaled head moves that ratio
 # by about the scale. The tests read it by its job id, whatever calibration.json holds.
 _SCALED_JOB = 118715583214
+# Pull request #617, job bench (multi) of run 47956556950 attempt 1: base 84372e2 against GitHub's
+# merge fea87598. The gate of 84372e2 reported multi/task/touch wall_s and cpu_s as REGRESSION.
+_RECORDED_JOB = 147107889680
 # The cpu_pct of multi/pipeline/cold in `git show e1d6d49:benchmarks/threshold.json`.
 _E1D6D49_COLD_CPU_PCT = 2
 # L of the verdict table: the limit the committed threshold.json gives multi/pipeline/cold cpu_s.
@@ -472,6 +477,62 @@ def test_every_calibration_sample_is_rebuilt_from_its_fixture(tmp_path: pathlib.
         if _helper_recorded(again) != _helper_recorded(entry)
     ]
     assert not differ, f"(sample, job) entries that their fixtures do not rebuild: {differ}"
+
+
+def _helper_readme_table() -> list[list[str]]:
+    """The cells of each line of the fixture README's table, its header line first."""
+    return [
+        [cell.strip() for cell in line.removeprefix("|").removesuffix("|").split("|")]
+        for line in _FIXTURES_README.read_text().splitlines()
+        if line.startswith("|")
+    ]
+
+
+def test_fixture_inventory_matches_the_readme(tmp_path: pathlib.Path) -> None:
+    header, separator, *rows = _helper_readme_table()
+    assert header == [
+        "Job",
+        "Sample",
+        "Run, attempt",
+        "Project",
+        "Source",
+        "`base.jsonl` sha256",
+        "`head.jsonl` sha256",
+    ], f"the columns of the table in {_FIXTURES_README}: {header}"
+    assert separator == ["---"] * len(header), f"the table's second line: {separator}"
+    short = [cells for cells in rows if len(cells) != len(header)]
+    assert not short, f"rows without one cell for each of the {len(header)} columns: {short}"
+
+    jobs = [cells[0] for cells in rows]
+    repeated = sorted({job for job in jobs if jobs.count(job) > 1})
+    assert not repeated, f"jobs with more than one row in {_FIXTURES_README}: {repeated}"
+    directories = {path.parent.name for path in _FIXTURES.glob("*/*.jsonl.gz")}
+    unlisted = sorted(directories - set(jobs))
+    assert not unlisted, f"fixture directories with no row in {_FIXTURES_README}: {unlisted}"
+    missing = sorted(set(jobs) - directories)
+    assert not missing, f"rows of {_FIXTURES_README} whose job has no fixture directory: {missing}"
+
+    read_by_id = [_ATTEMPT_1_JOB, _ATTEMPT_2_JOB, _SCALED_JOB, _RECORDED_JOB]
+    absent = [job for job in read_by_id if str(job) not in directories or str(job) not in jobs]
+    assert not absent, (
+        f"jobs that the tests read by their ids, with no fixture directory or no row: {absent}"
+    )
+
+    samples = {str(entry["job"]): str(entry["sample"]) for entry in _CALIBRATION}
+    wanted = dict[str, list[str]]()
+    for job in jobs:
+        inputs = _helper_unpack(tmp_path, int(job))
+        wanted[job] = [
+            samples.get(job, "—"),
+            f"`{hashlib.sha256(inputs['base'].read_bytes()).hexdigest()}`",
+            f"`{hashlib.sha256(inputs['head'].read_bytes()).hexdigest()}`",
+        ]
+    shown = {cells[0]: [cells[1], cells[5], cells[6]] for cells in rows}
+    differ = {job: (shown[job], wanted[job]) for job in jobs if shown[job] != wanted[job]}
+    assert not differ, (
+        "rows whose Sample and sha256 cells are not the job's sample in calibration.json (or —) "
+        f"and the sha256 values of its uncompressed files, as (cells, wanted): {differ}"
+    )
 
 
 def test_gate_compares_the_statistic_calibration_records(tmp_path: pathlib.Path) -> None:
