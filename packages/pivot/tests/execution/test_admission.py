@@ -269,6 +269,183 @@ def _probe_reason(spy: "MagicMock") -> str | None:
     return cast("tuple[object, str | None]", spy.spy_return)[1]
 
 
+@pytest.mark.parametrize(
+    ("files", "loader_modules", "refused", "probe_failed"),
+    [
+        pytest.param(
+            {
+                "joblib.py": 'raise ModuleNotFoundError("No module named \'joblib\'", name="joblib")\n'
+            },
+            (),
+            False,
+            False,
+            id="row-51-joblib-not-installed",
+        ),
+        pytest.param(
+            {"numpy.py": 'raise ModuleNotFoundError("No module named \'numpy\'", name="numpy")\n'},
+            (),
+            False,
+            False,
+            id="row-51-numpy-not-installed",
+        ),
+        pytest.param(
+            {"joblib.py": 'raise ImportError("this joblib cannot be imported")\n'},
+            (),
+            False,
+            False,
+            id="row-52-joblib-import-error",
+        ),
+        pytest.param(
+            {"numpy.py": 'raise ImportError("this numpy cannot be imported")\n'},
+            (),
+            False,
+            False,
+            id="row-52-numpy-import-error",
+        ),
+        pytest.param(
+            {"joblib.py": "import pivot_test_absent_dependency\n"},
+            (),
+            False,
+            False,
+            id="row-52-joblib-missing-dependency",
+        ),
+        pytest.param(
+            {
+                "joblib.py": (
+                    'import calendar\nraise ImportError("joblib failed after importing calendar")\n'
+                )
+            },
+            (),
+            True,
+            False,
+            id="row-52-joblib-failed-import-keeps-dependency",
+        ),
+        pytest.param(
+            {
+                "joblib.py": (
+                    "import calendar\n"
+                    'VALUE = calendar.VALUE if hasattr(calendar, "VALUE") else None\n'
+                )
+            },
+            (),
+            True,
+            False,
+            id="row-53-joblib-import-measured",
+        ),
+        pytest.param(
+            {
+                "pivot_test_required.py": 'raise ImportError("this loader module cannot be imported")\n'
+            },
+            ("pivot_test_required",),
+            True,
+            True,
+            id="row-54-required-import-error",
+        ),
+        pytest.param(
+            {},
+            ("pivot_test_not_installed",),
+            True,
+            True,
+            id="row-54-required-not-installed",
+        ),
+        pytest.param(
+            {"pivot_test_required.py": "import pivot_test_absent_dependency\n"},
+            ("pivot_test_required",),
+            True,
+            True,
+            id="row-54-required-missing-dependency",
+        ),
+        pytest.param(
+            {"joblib.py": 'raise ImportError("this joblib cannot be imported")\n'},
+            ("joblib",),
+            True,
+            True,
+            id="row-54-required-also-optional",
+        ),
+        pytest.param(
+            {"pivot_test_required.py": "import calendar\n"},
+            ("pivot_test_required",),
+            True,
+            False,
+            id="row-55-required-import-measured",
+        ),
+        pytest.param(
+            {"joblib.py": 'raise RuntimeError("this joblib fails")\n'},
+            (),
+            True,
+            True,
+            id="row-56-optional-runtime-error",
+        ),
+        pytest.param(
+            {"pivot_test_required.py": 'raise RuntimeError("this loader module fails")\n'},
+            ("pivot_test_required",),
+            True,
+            True,
+            id="row-56-required-runtime-error",
+        ),
+    ],
+)
+def test_child_admission_preserves_worker_import_policy(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    files: Mapping[str, str],
+    loader_modules: tuple[str, ...],
+    refused: bool,
+    probe_failed: bool,
+) -> None:
+    """Rows 51-56: hold the probe to the worker's fallback without hiding required failures."""
+    items = [f"calendar.py would replace module 'calendar' ({_hidden_description('calendar')})"]
+    root = _hidden_project(tmp_path, monkeypatch, {"calendar.py": ""})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for name, text in files.items():
+        (outside / name).write_text(text)
+    monkeypatch.setenv("PYTHONPATH", str(outside))
+    monkeypatch.syspath_prepend(str(outside))
+    spy = mocker.spy(admission, "_probe_children")
+
+    message: str | None = None
+    try:
+        assert (
+            admission.refuse_hidden_dependencies(root, loader_modules, executor_core.POOL_CHILDREN)
+            is None
+        )
+    except exceptions.HiddenDependencyError as error:
+        message = str(error)
+
+    assert spy.call_count == 1, "the calendar suspect must trigger the child probes"
+    reason = _probe_reason(spy)
+    if not loader_modules:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from pivot.executor import worker; "
+                    "worker._set_deterministic_seeds(); "
+                    'print(worker._execute_with_joblib_protection(lambda: "ran", {}))'
+                ),
+            ],
+            cwd=root,
+            env=dict(os.environ),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert (proc.returncode == 0 and proc.stdout.strip().endswith("ran")) == (
+            _probe_reason(spy) is None
+        ), proc.stdout + proc.stderr
+
+    assert (reason is not None) is probe_failed, reason
+    assert (message is not None) is refused, message
+    if message is not None:
+        if reason is not None:
+            assert reason.startswith("worker: "), reason
+        _assert_hidden_details(message, items, reason)
+
+
 def test_a_namespace_that_gains_an_init_is_probed_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:

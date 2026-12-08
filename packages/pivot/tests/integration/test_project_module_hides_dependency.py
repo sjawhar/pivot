@@ -231,6 +231,24 @@ def test_a_project_that_hides_no_child_import_runs(
 
 
 @pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param({"calendar.py": ""}, id="with-calendar"),
+        pytest.param({}, id="without-calendar"),
+    ],
+)
+def test_a_broken_optional_worker_import_runs_as_the_worker_does(
+    tmp_path: pathlib.Path, files: Mapping[str, str]
+) -> None:
+    """Row 52: installed CLI regression with broken optional joblib and its no-calendar control."""
+    root, home = _project(tmp_path, files)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "joblib.py").write_text('raise ImportError("this joblib cannot be imported")\n')
+    assert _run_both(root, home, env={"PYTHONPATH": str(outside)}) == ["ran", "ran"]
+
+
+@pytest.mark.parametrize(
     ("file", "shown"),
     [
         pytest.param("sub/random.py", "sub/random.py", id="row-14"),
