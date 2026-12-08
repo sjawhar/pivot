@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin
 import pydantic
 import ruamel.yaml
 import ruamel.yaml.error
+import ruamel.yaml.representer
 
 from pivot import config_files, display, exceptions, project
 from pivot import state_dir as state_dir_mod
@@ -42,6 +43,13 @@ _MAPPING_FIELDS = tuple(
     for name, info in models.PivotConfig.model_fields.items()
     if get_origin(info.annotation) is dict
 )
+
+
+class _ConfigRepresenter(ruamel.yaml.representer.RoundTripRepresenter):
+    """Write pairs as lists with aliases intact, leaving their changed kind to the read-back check."""
+
+
+_ConfigRepresenter.add_representer(config_files.Pairs, _ConfigRepresenter.represent_list)
 
 
 def get_local_config_path(root: pathlib.Path | None = None) -> pathlib.Path:
@@ -99,11 +107,13 @@ def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
     means (``round_trip.same_meaning``). Text that the read refuses, or reads as other data, is
     refused with ``Cannot write <path> without changing what it means; the file is unchanged``:
     ruamel writes an alias used as a key of a flow mapping as an alias of another name
-    (``{*k: 2}``, the alias ``k:``), and ``data`` can hold a value it cannot write, such as pairs
-    (``!!pairs``, ``config_files.Pairs``), with no pair or with many. The read back warns of
-    nothing: the read of the file gave each warning for an anchor given twice, which the text
-    gives again."""
+    (``{*k: 2}``, the alias ``k:``). Pairs (``!!pairs``, ``config_files.Pairs``) are written as
+    lists with aliases intact, so the read-back check refuses their changed YAML kind, even
+    when empty, without expanding a shared graph into ruamel's error text. The read back warns
+    of nothing: the read of the file gave each warning for an anchor given twice, which the
+    text gives again."""
     yaml = ruamel.yaml.YAML(typ="rt")
+    yaml.Representer = _ConfigRepresenter
     yaml.default_flow_style = False
     stream = io.StringIO()
     stream.write(header)

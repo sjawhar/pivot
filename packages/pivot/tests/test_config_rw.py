@@ -1,8 +1,10 @@
+import collections.abc
 import copy
 import os
 import pathlib
 import stat
 import traceback
+import tracemalloc
 from typing import Any
 
 import pytest
@@ -449,6 +451,44 @@ def test_edit_config_preserves_comments(
     content = config_file.read_text()
     assert "# Important comment" in content
     assert "/new" in content
+
+
+@pytest.mark.parametrize("scope", [models.ConfigScope.LOCAL, models.ConfigScope.GLOBAL])
+@pytest.mark.parametrize(
+    ("edit", "arguments"),
+    [
+        pytest.param(io.set_config_value, ("cache.dir", "/new"), id="set"),
+        pytest.param(io.unset_config_value, ("cache.dir",), id="unset"),
+    ],
+)
+def test_config_edit_refuses_pairs_with_doubling_aliases_in_bounded_memory(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: models.ConfigScope,
+    edit: collections.abc.Callable[..., object],
+    arguments: tuple[str, ...],
+) -> None:
+    """Twenty shared levels stay small; repr would expand them into millions of characters."""
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
+    (tmp_path / ".pivot").mkdir()
+    config_file = io.get_config_path(scope)
+    before = config_file_cases.DOUBLING_CHAIN_OF_20_LEVELS_IN_PAIRS + b"cache: {dir: /old}\n"
+    config_file.write_bytes(before)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(exceptions.ConfigError) as exc_info:
+            edit(*arguments, scope=scope)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert config_file.read_bytes() == before, "The refused edit changed the file"
+    assert str(exc_info.value) == (
+        f"Cannot write {config_file} without changing what it means; the file is unchanged"
+    )
+    assert peak < 4 * 1024 * 1024, f"Refusing a 20-level pairs graph peaked at {peak:,} bytes"
 
 
 # --- get_merged_config tests ---
