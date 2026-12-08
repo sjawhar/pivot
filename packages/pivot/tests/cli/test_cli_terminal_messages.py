@@ -283,7 +283,13 @@ def test_shared_reason_preservation(tmp_path: pathlib.Path, case: str) -> None:
         assert reply["result"]["events"][0]["event"]["display_reason"] == fixture["raw"]
         assert event["reason"] == fixture["raw"]
     else:
-        assert sinks._format_error_detail(raw, total=1) == fixture["rich_detail"]
+        detail = sinks._format_error_detail(raw, total=1)
+        assert [line.plain for line in detail] == fixture["rich_detail_plain"]
+        assert all(
+            any(span.style == "dim red" for span in line.spans)
+            for line in detail
+            if line.plain.strip()
+        )
         output = io.StringIO()
         sink = sinks.StaticConsoleSink(
             console=rich.console.Console(file=output, width=1000, color_system=None)

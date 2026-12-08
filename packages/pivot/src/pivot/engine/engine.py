@@ -2995,7 +2995,7 @@ class Engine:
                 )
                 self._first_submission_workers = 0
                 future = pool.submit(
-                    worker.execute_stage,
+                    executor_core.execute_stage_as_job,
                     stage_name,
                     worker_info,
                     cache_dir,

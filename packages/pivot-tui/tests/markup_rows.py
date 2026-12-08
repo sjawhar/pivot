@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import dataclasses
+import itertools
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+EACH = ("end", "close", "open", "inside")
+BACKSLASHES = "\\" * 200_000
+
+
+@dataclasses.dataclass(frozen=True)
+class Row:
+    """A text, the text the TUI must show for it, and the places it stands at."""
+
+    row: str
+    text: str
+    shown: str
+    places: tuple[str, ...]
+    # The text a notification shows, where it is not ``shown``: a notification keeps each line
+    # break of a server's text
+    kept_lines: str | None = None
+
+    @property
+    def notified(self) -> str:
+        """The text a notification must show for the row."""
+        return self.shown if self.kept_lines is None else self.kept_lines
+
+
+# A row runs at each place, or at the places it names. Row 13 is the text before a search match
+# ``def``, which the open place's styled text stands for.
+ROWS = [
+    Row("1", "", "", EACH),
+    Row("2", "x", "x", EACH),
+    Row("3", "x\\", "x\\", ("end",)),
+    Row("4", "x\\", "x\\", ("close",)),
+    Row("5", "x\\\\", "x\\\\", ("end",)),
+    Row("6", "x\\\\", "x\\\\", ("close",)),
+    Row("7", "x\\\\\\", "x\\\\\\", ("close",)),
+    Row("8", "a\\b", "a\\b", EACH),
+    Row("9", "[bold]x", "[bold]x", EACH),
+    Row("10", "\\[bold]", "\\[bold]", EACH),
+    Row("11", BACKSLASHES, BACKSLASHES, ("close",)),
+    Row("12", "x\\", "x\\", ("open",)),
+    Row("13", "abc\\\\\\", "abc\\\\\\", ("open",)),
+    Row("14", "a[A]b", "a[A]b", EACH),
+    Row("15", "[ERROR] boom", "[ERROR] boom", EACH),
+    Row("16", "x[a", "x[a", ("close",)),
+    Row("17", "a\\[b", "a\\[b", EACH),
+    Row("18", ":smile: ok", ":smile: ok", EACH),
+    Row("19", "a\tb", "a\\x09b", EACH),
+    Row("20", "a\x1b[31mb", "a\\x1b[31mb", ("close",)),
+    Row("21", "a[/]b", "a[/]b", EACH),
+    Row("26", "$v ${v} $$", "$v ${v} $$", EACH),
+    Row("27", "a\nb", "a\\x0ab", EACH, kept_lines="a\nb"),
+]
+BY_NUMBER = {row.row: row for row in ROWS}
+
+# The rows that run where the text ends what its reader shows, as in a window title, a
+# notification and a data-diff cell: each row at the end, and rows 11, 16 and 20, which run
+# there as well as before a closing style
+AT_THE_END = [row for row in ROWS if "end" in row.places or row.row in {"11", "16", "20"}]
+
+# A stage, template or instance name holds only letters, digits and ``_ @ . / -``
+NAME = Row("name", "demo/a-b_c@x.y", "demo/a-b_c@x.y", EACH)
+# The names a Rich place runs: the empty name, ``x``, a real name, and two texts no name can hold,
+# which Rich's markup reads as an escape and as an emoji code
+RICH_NAMES = [BY_NUMBER["1"], BY_NUMBER["2"], NAME, BY_NUMBER["17"], BY_NUMBER["18"]]
+# The names a Textual place runs: the first three, and a text no name can hold, which Textual's
+# markup reads as a tag
+TEXTUAL_NAMES = [BY_NUMBER["1"], BY_NUMBER["2"], NAME, BY_NUMBER["14"]]
+
+
+@dataclasses.dataclass(frozen=True)
+class Limit:
+    """A surface-limit text and its literal shown value after any cut, before padding."""
+
+    case: str
+    text: str
+    shown: str
+
+
+# Row 22: a history reason that ends with a backslash after the history screen cuts it to its
+# first 20 characters: 19 characters, 20, and 21 whose 20th is the backslash
+HISTORY_REASONS = [
+    Limit("22-19", "r" * 18 + "\\", "r" * 18 + "\\"),
+    Limit("22-20", "r" * 19 + "\\", "r" * 19 + "\\"),
+    Limit("22-21", "r" * 19 + "\\z", "r" * 19 + "\\"),
+]
+# Row 23: an input-diff key that ends with a backslash, of 24, 25 and 26 characters, which the
+# panel pads to 25 characters before the row's hash or value text
+INPUT_DIFF_KEYS = [
+    Limit("23-24", "k" * 23 + "\\", "k" * 23 + "\\"),
+    Limit("23-25", "k" * 24 + "\\", "k" * 24 + "\\"),
+    Limit("23-26", "k" * 25 + "\\", "k" * 25 + "\\"),
+]
+# Row 24: absent parameters and hashes show ``NONE_SHOWN``. Only a deleted parameter's new
+# value in an item row shows ``DELETED_SHOWN``; its detail pane shows ``NONE_SHOWN``.
+NONE_SHOWN = "(none)"
+DELETED_SHOWN = "(deleted)"
+# Row 25: a server's error text that is empty: the notification shows its own words and nothing
+# after them
+EMPTY_SERVER_TEXT = Limit("25", "", "")
+
+
+def merged[S](runs: Iterable[tuple[str, S]]) -> list[tuple[str, S]]:
+    """``runs`` of text and style with each empty run left out and adjacent runs of one style
+    joined, so two drawings of the same characters in the same styles read the same however
+    they cut their runs."""
+    shown = [run for run in runs if run[0]]
+    return [
+        ("".join(text for text, _ in group), style)
+        for style, group in itertools.groupby(shown, key=lambda run: run[1])
+    ]

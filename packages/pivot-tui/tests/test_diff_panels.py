@@ -200,23 +200,6 @@ def test_output_change_with_plot_type() -> None:
 
 
 # =============================================================================
-# _escape_padded Tests
-# =============================================================================
-
-
-def test_escape_padded_escapes_markup() -> None:
-    """_escape_padded escapes Rich markup characters in padded text."""
-    # Simple text without markup
-    result = diff_panels._escape_padded("simple", 10)
-    assert result == "simple    "
-    assert len(result) == 10
-
-    # Text with brackets (opening [ gets escaped as \[)
-    result_with_brackets = diff_panels._escape_padded("[test]", 20)
-    assert "\\[" in result_with_brackets
-
-
-# =============================================================================
 # _get_type_label Tests
 # =============================================================================
 

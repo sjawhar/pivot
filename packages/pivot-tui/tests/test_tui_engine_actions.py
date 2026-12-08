@@ -8,16 +8,18 @@ from typing import TYPE_CHECKING, Literal, cast, final
 
 import anyio
 import pytest
+import textual.style
 
+import markup_rows
 import pivot_tui.client
 import pivot_tui.rpc_client_impl
+import pivot_tui_test_helpers
 from pivot.types import (
     StageExplanation,
     StageStatus,
     TuiMessageType,
     TuiReloadMessage,
     TuiStatusMessage,
-    TuiWatchMessage,
     WatchStatus,
 )
 from pivot_tui import run as run_tui
@@ -29,8 +31,6 @@ if TYPE_CHECKING:
 
     from pytest_mock import MockerFixture, MockType
     from textual.pilot import Pilot
-
-    from pivot_tui.types import TuiMessage
 
 
 # =============================================================================
@@ -172,9 +172,6 @@ class _RecordingClient:
 # Helpers
 # =============================================================================
 
-_STAGES = ["demo/a", "demo/b", "demo/c"]
-# How long a test lets the app run before it calls a wait for the app's state a failure
-_WAIT_SECONDS = 10.0
 _WATCHING = "[●] Watching for changes..."
 _KEEP_GOING_PREFIX = "[keep-going] "
 _PIPELINE_ERROR = "Stage 'demo/a': captures non-scalar variable 'FACTORS' (type: tuple)."
@@ -191,8 +188,8 @@ def _helper_status(stage: str, status: StageStatus) -> run_tui.TuiUpdate:
         TuiStatusMessage(
             type=TuiMessageType.STATUS,
             stage=stage,
-            index=_STAGES.index(stage) + 1,
-            total=len(_STAGES),
+            index=pivot_tui_test_helpers.APP_STAGES.index(stage) + 1,
+            total=len(pivot_tui_test_helpers.APP_STAGES),
             status=status,
             reason="",
             elapsed=None,
@@ -201,29 +198,15 @@ def _helper_status(stage: str, status: StageStatus) -> run_tui.TuiUpdate:
     )
 
 
-def _helper_watch(status: WatchStatus, message: str) -> TuiWatchMessage:
-    return TuiWatchMessage(type=TuiMessageType.WATCH, status=status, message=message)
-
-
 def _helper_reload(error: str | None) -> TuiReloadMessage:
     return TuiReloadMessage(
         type=TuiMessageType.RELOAD,
-        stages=list(_STAGES),
+        stages=list(pivot_tui_test_helpers.APP_STAGES),
         stages_added=list[str](),
         stages_removed=list[str](),
         stages_modified=list[str](),
         error=error,
     )
-
-
-def _helper_posting(*messages: TuiMessage) -> Callable[[run_tui.PivotApp], Awaitable[None]]:
-    """A title change: post ``messages`` to the app, as the event poller does."""
-
-    async def post(app: run_tui.PivotApp) -> None:
-        for message in messages:
-            app.post_message(run_tui.TuiUpdate(message))
-
-    return post
 
 
 async def _helper_mount_again(app: run_tui.PivotApp) -> None:
@@ -233,19 +216,14 @@ async def _helper_mount_again(app: run_tui.PivotApp) -> None:
 
 
 async def _helper_wait_until(pilot: Pilot[None], done: Callable[[], bool], what: str) -> None:
-    """Let the app run until ``done()`` holds; fail, naming ``what``, if it does not hold
-    within ``_WAIT_SECONDS``."""
-    deadline = time.monotonic() + _WAIT_SECONDS
+    """Wait for ``done()``; fail with ``what`` when the shared wait limit expires."""
+    deadline = time.monotonic() + pivot_tui_test_helpers.WAIT_SECONDS
     while not done():
         if time.monotonic() > deadline:
-            pytest.fail(f"Timed out after {_WAIT_SECONDS} s waiting for {what}")
+            pytest.fail(
+                f"Timed out after {pivot_tui_test_helpers.WAIT_SECONDS} s waiting for {what}"
+            )
         await pilot.pause(0.05)
-
-
-async def _helper_settle(app: run_tui.PivotApp, pilot: Pilot[None]) -> None:
-    """Let the app finish mounting, including the ``stages`` query its mount sends."""
-    await pilot.pause()
-    await app.workers.wait_for_complete()
 
 
 async def _helper_start_run(app: run_tui.PivotApp, pilot: Pilot[None], running: list[str]) -> None:
@@ -253,7 +231,7 @@ async def _helper_start_run(app: run_tui.PivotApp, pilot: Pilot[None], running: 
 
     The pause returns once the app has handled every message posted before it.
     """
-    await _helper_settle(app, pilot)
+    await pivot_tui_test_helpers.settle(app, pilot)
     for stage in running:
         app.post_message(_helper_status(stage, StageStatus.IN_PROGRESS))
     await pilot.pause()
@@ -327,7 +305,7 @@ async def test_confirming_quit_during_a_run_sends_cancel(
     many running stages the cancel stopped."""
     client = _RecordingClient()
     client.script("cancel", _Reply(True))
-    app = run_tui.PivotApp(stage_names=_STAGES, client=client)
+    app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
         await _helper_start_run(app, pilot, running)
@@ -345,7 +323,7 @@ async def test_confirming_quit_during_a_run_sends_cancel(
 async def test_declining_quit_sends_nothing() -> None:
     """q then n while a stage runs sends no request, and the TUI stays open."""
     client = _RecordingClient()
-    app = run_tui.PivotApp(stage_names=_STAGES, client=client)
+    app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
         await _helper_start_run(app, pilot, ["demo/a"])
@@ -362,7 +340,7 @@ async def test_declined_quit_leaves_quit_requested_false() -> None:
     """After q then n the person has not quit, so the command must not cancel the run on a
     later end of the TUI."""
     client = _RecordingClient()
-    app = run_tui.PivotApp(stage_names=_STAGES, client=client)
+    app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
         await _helper_start_run(app, pilot, ["demo/a"])
@@ -375,7 +353,7 @@ async def test_declined_quit_leaves_quit_requested_false() -> None:
 async def test_quit_with_no_running_stage_sends_nothing() -> None:
     """q with no stage running exits at once: no prompt and no request."""
     client = _RecordingClient()
-    app = run_tui.PivotApp(stage_names=_STAGES, client=client)
+    app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
         await _helper_start_run(app, pilot, [])
@@ -404,7 +382,7 @@ async def test_quit_in_run_mode_sets_quit_requested(
     """A quit that exits the TUI in run mode (q with no stage running, or a confirmed prompt)
     sets quit_requested, which is false until then."""
     client = _RecordingClient()
-    app = run_tui.PivotApp(stage_names=_STAGES, client=client)
+    app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
         await _helper_start_run(app, pilot, running)
@@ -457,7 +435,7 @@ async def test_failed_cancel_still_exits_and_names_the_failure(
     """A confirmed quit whose cancel fails still exits, and the exit message names the failure."""
     client = _RecordingClient()
     client.script("cancel", outcome)
-    app = run_tui.PivotApp(stage_names=_STAGES, client=client)
+    app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
         await _helper_start_run(app, pilot, ["demo/a"])
@@ -473,7 +451,7 @@ async def test_failed_cancel_still_exits_and_names_the_failure(
 async def test_failed_cancel_without_a_client_names_it() -> None:
     """A confirmed quit with no client connection still exits, and the exit message says that
     the cancel request failed for want of a client connection."""
-    app = run_tui.PivotApp(stage_names=_STAGES)
+    app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES)
 
     async with app.run_test() as pilot:
         await _helper_start_run(app, pilot, ["demo/a"])
@@ -497,10 +475,12 @@ async def test_keep_going_toggle_sets_the_engine_mode() -> None:
     engine accepts it the title starts with the keep-going prefix."""
     client = _RecordingClient()
     client.script("set_on_error", _Reply(True))
-    app = run_tui.PivotApp(stage_names=_STAGES, watch_mode=True, client=client)
+    app = run_tui.PivotApp(
+        stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
+    )
 
     async with app.run_test() as pilot:
-        await _helper_settle(app, pilot)
+        await pivot_tui_test_helpers.settle(app, pilot)
         assert app.title == _WATCHING, "the TUI starts in fail mode, with no prefix"
         sent_before = len(client.calls)
         await pilot.press("g")
@@ -515,10 +495,12 @@ async def test_second_toggle_sends_fail_and_removes_the_prefix() -> None:
     """The second g asks for fail, and once the engine accepts it the prefix goes."""
     client = _RecordingClient()
     client.script("set_on_error", _Reply(True), _Reply(True))
-    app = run_tui.PivotApp(stage_names=_STAGES, watch_mode=True, client=client)
+    app = run_tui.PivotApp(
+        stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
+    )
 
     async with app.run_test() as pilot:
-        await _helper_settle(app, pilot)
+        await pivot_tui_test_helpers.settle(app, pilot)
         sent_before = len(client.calls)
         await pilot.press("g")
         await app.workers.wait_for_complete()
@@ -539,10 +521,12 @@ async def test_quick_toggles_send_alternate_modes_in_press_order() -> None:
     releases = [anyio.Event(), anyio.Event(), anyio.Event()]
     client = _RecordingClient()
     client.script("set_on_error", *(_Hold(release, _Reply(True)) for release in releases))
-    app = run_tui.PivotApp(stage_names=_STAGES, watch_mode=True, client=client)
+    app = run_tui.PivotApp(
+        stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
+    )
 
     async with app.run_test() as pilot:
-        await _helper_settle(app, pilot)
+        await pivot_tui_test_helpers.settle(app, pilot)
         sent_before = len(client.calls)
         await pilot.press("g", "g", "g")
         await _helper_wait_until(
@@ -597,10 +581,12 @@ async def test_failed_toggle_keeps_the_mode_and_shows_the_error(
     they were, and a notification shows the error."""
     client = _RecordingClient()
     client.script("set_on_error", outcome)
-    app = run_tui.PivotApp(stage_names=_STAGES, watch_mode=True, client=client)
+    app = run_tui.PivotApp(
+        stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
+    )
 
     async with app.run_test() as pilot:
-        await _helper_settle(app, pilot)
+        await pivot_tui_test_helpers.settle(app, pilot)
         sent_before = len(client.calls)
         notify = mocker.spy(app, "notify")
         await pilot.press("g")
@@ -620,10 +606,12 @@ async def test_toggle_after_a_failed_one_starts_from_the_accepted_mode() -> None
     one the engine accepted, not of the one that failed."""
     client = _RecordingClient()
     client.script("set_on_error", _Raise(TimeoutError()), _Reply(True))
-    app = run_tui.PivotApp(stage_names=_STAGES, watch_mode=True, client=client)
+    app = run_tui.PivotApp(
+        stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
+    )
 
     async with app.run_test() as pilot:
-        await _helper_settle(app, pilot)
+        await pivot_tui_test_helpers.settle(app, pilot)
         sent_before = len(client.calls)
         await pilot.press("g")
         await app.workers.wait_for_complete()
@@ -640,10 +628,10 @@ async def test_toggle_after_a_failed_one_starts_from_the_accepted_mode() -> None
 @pytest.mark.asyncio
 async def test_toggle_without_a_client_sends_nothing(mocker: MockerFixture) -> None:
     """g in watch mode with no client connection says so and changes nothing."""
-    app = run_tui.PivotApp(stage_names=_STAGES, watch_mode=True)
+    app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True)
 
     async with app.run_test() as pilot:
-        await _helper_settle(app, pilot)
+        await pivot_tui_test_helpers.settle(app, pilot)
         notify = mocker.spy(app, "notify")
         await pilot.press("g")
         await app.workers.wait_for_complete()
@@ -658,7 +646,7 @@ async def test_toggle_without_a_client_sends_nothing(mocker: MockerFixture) -> N
 async def test_toggle_in_run_mode_does_nothing(mocker: MockerFixture) -> None:
     """g in run mode sends no request, shows nothing and leaves the title alone."""
     client = _RecordingClient()
-    app = run_tui.PivotApp(stage_names=_STAGES, client=client)
+    app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
         await _helper_start_run(app, pilot, ["demo/a"])
@@ -678,35 +666,41 @@ async def test_toggle_in_run_mode_does_nothing(mocker: MockerFixture) -> None:
     ("change_title", "title"),
     [
         pytest.param(
-            _helper_posting(
-                _helper_watch(WatchStatus.DETECTING, "demo/a changed"),
-                _helper_watch(WatchStatus.WAITING, ""),
+            pivot_tui_test_helpers.posting(
+                pivot_tui_test_helpers.watch(WatchStatus.DETECTING, "demo/a changed"),
+                pivot_tui_test_helpers.watch(WatchStatus.WAITING, ""),
             ),
             _WATCHING,
             id="watch-waiting",
         ),
         pytest.param(
-            _helper_posting(_helper_watch(WatchStatus.RESTARTING, "")),
+            pivot_tui_test_helpers.posting(
+                pivot_tui_test_helpers.watch(WatchStatus.RESTARTING, "")
+            ),
             "[↻] Reloading code...",
             id="watch-restarting",
         ),
         pytest.param(
-            _helper_posting(_helper_watch(WatchStatus.DETECTING, "demo/a changed")),
+            pivot_tui_test_helpers.posting(
+                pivot_tui_test_helpers.watch(WatchStatus.DETECTING, "demo/a changed")
+            ),
             "[▶] demo/a changed",
             id="watch-detecting",
         ),
         pytest.param(
-            _helper_posting(_helper_watch(WatchStatus.ERROR, "Watcher stopped: disk full")),
+            pivot_tui_test_helpers.posting(
+                pivot_tui_test_helpers.watch(WatchStatus.ERROR, "Watcher stopped: disk full")
+            ),
             "[!] Watcher stopped: disk full",
             id="watch-error",
         ),
         pytest.param(
-            _helper_posting(_helper_reload(_PIPELINE_ERROR)),
+            pivot_tui_test_helpers.posting(_helper_reload(_PIPELINE_ERROR)),
             "[!] Pipeline invalid - waiting for fix",
             id="pipeline-invalid",
         ),
         pytest.param(
-            _helper_posting(_helper_reload(_PIPELINE_ERROR), _helper_reload(None)),
+            pivot_tui_test_helpers.posting(_helper_reload(_PIPELINE_ERROR), _helper_reload(None)),
             _WATCHING,
             id="pipeline-fixed",
         ),
@@ -720,10 +714,12 @@ async def test_keep_going_prefix_stays_on_every_watch_title(
     watch status, the invalid and the fixed pipeline, and the title on mount."""
     client = _RecordingClient()
     client.script("set_on_error", _Reply(True))
-    app = run_tui.PivotApp(stage_names=_STAGES, watch_mode=True, client=client)
+    app = run_tui.PivotApp(
+        stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
+    )
 
     async with app.run_test() as pilot:
-        await _helper_settle(app, pilot)
+        await pivot_tui_test_helpers.settle(app, pilot)
         await pilot.press("g")
         await app.workers.wait_for_complete()
         assert app.title == _KEEP_GOING_PREFIX + _WATCHING, "the engine accepted keep_going"
@@ -732,3 +728,66 @@ async def test_keep_going_prefix_stays_on_every_watch_title(
         await app.workers.wait_for_complete()
 
         assert app.title == _KEEP_GOING_PREFIX + title, "the new title keeps the prefix"
+
+
+# =============================================================================
+# A watch message in the title and a server's error text in a notification
+# =============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("title", "message", "shown"),
+    [
+        pytest.param(title, row.text, row.shown, id=f"{title_id}-{row.row}")
+        for title_id, title in pivot_tui_test_helpers.WATCH_TITLES.items()
+        for row in markup_rows.AT_THE_END
+    ],
+)
+async def test_a_watch_message_shows_in_the_title_as_given(
+    title: pivot_tui_test_helpers.WatchTitle, message: str, shown: str
+) -> None:
+    """The window title shows the watch message as given after its mark: the title reads no
+    markup, so no character of the message is read as a tag and none is added to it."""
+    _, drawn = await pivot_tui_test_helpers.watch_title_shown(title.status, message)
+
+    assert markup_rows.merged(drawn.render(end="")) == [
+        (f"{title.mark}{shown}", textual.style.Style.null())
+    ], "the title's text and styles, as the header draws them"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "text", "notified"),
+    [
+        # Row 1's empty text is the same input and the same notification as row 25 below, which
+        # runs it for both rows.
+        *(
+            pytest.param(refusal, row.text, row.notified, id=f"{refusal_id}-{row.row}")
+            for refusal_id, refusal in pivot_tui_test_helpers.REFUSALS.items()
+            for row in markup_rows.AT_THE_END
+            if row.row != "1"
+        ),
+        *(
+            pytest.param(
+                refusal,
+                markup_rows.EMPTY_SERVER_TEXT.text,
+                markup_rows.EMPTY_SERVER_TEXT.shown,
+                id=f"{refusal_id}-{markup_rows.EMPTY_SERVER_TEXT.case}",
+            )
+            for refusal_id, refusal in pivot_tui_test_helpers.REFUSALS.items()
+        ),
+    ],
+)
+async def test_a_server_error_shows_in_its_notification_as_given(
+    tmp_path: pathlib.Path, refusal: pivot_tui_test_helpers.Refusal, text: str, notified: str
+) -> None:
+    """The notification of the engine's refusal shows the engine's error text as given after its
+    own words, with each line break it holds, and drawing it raises nothing."""
+    _, drawn = await pivot_tui_test_helpers.error_notification(
+        tmp_path / "pivot.sock", refusal, text
+    )
+
+    assert markup_rows.merged(drawn.render(end="")) == markup_rows.merged(
+        [(f"{refusal.words}{notified}", textual.style.Style.null())]
+    ), "the notification's text and styles, as it draws them"

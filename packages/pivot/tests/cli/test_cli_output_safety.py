@@ -54,6 +54,7 @@ from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
 from pivot.storage import state, track
 from pivot.types import StageExplanation, StageStatus
+from tests import helpers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
@@ -1940,9 +1941,10 @@ def test_redaction_matches_the_reference_pattern(row: _Row, prefix: str, suffix:
 def test_redaction_time_is_linear(row: _Row) -> None:
     """A run of 200,000 scheme characters is redacted in under a second: the time grows with the
     run's length, not with its square."""
-    start = time.perf_counter()
-    redacted = display.redact_url_credentials(row.text)
-    elapsed = time.perf_counter() - start
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        redacted = display.redact_url_credentials(row.text)
+        elapsed = time.perf_counter() - start
 
     assert elapsed < 1.0, f"took {elapsed:.1f} s"
     assert redacted == row.expected
