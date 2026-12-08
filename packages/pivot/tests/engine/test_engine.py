@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import multiprocessing
 import pathlib
@@ -83,6 +84,11 @@ def _helper_cancel_third(value: str) -> str:
 @stage
 def _helper_cancel_other() -> str:
     return "other"
+
+
+async def _helper_pool(pool: WorkerPool) -> WorkerPool:
+    """`Engine._ensure_worker_pool` for a test that hands the engine its own pool."""
+    return pool
 
 
 def _helper_watch_pipeline(
@@ -922,7 +928,7 @@ async def test_engine_cancel_during_coordinator_skip_releases_resources_without_
             return False
 
         monkeypatch.setattr(engine, "_try_skip_in_coordinator", _cancel_during_skip)
-        monkeypatch.setattr(engine, "_ensure_worker_pool", lambda: pool)
+        monkeypatch.setattr(engine, "_ensure_worker_pool", functools.partial(_helper_pool, pool))
         output_recv = engine._output_recv
         output_send = engine._output_send
         assert output_recv is not None

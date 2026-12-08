@@ -19,16 +19,18 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import types
 import uuid
 import zipfile
 import zipimport
 from collections.abc import Callable, Mapping, Sequence
 from importlib import _bootstrap_external
-from typing import TYPE_CHECKING, cast, final, override
+from typing import TYPE_CHECKING, Any, cast, final, override
 
 import pytest
 import xxhash
+from packaging import specifiers, version
 from tests import helpers
 
 from pivot import discovery, exceptions, loaded_source, loaders
@@ -1553,6 +1555,9 @@ def test_an_edited_helper_of_main_is_probed_again(
     helper_dir.mkdir()
     helper = helper_dir / "driver_helper.py"
     helper.write_text("pass\n")
+    # Its bytecode as an earlier import leaves it: names measured by a probe that wrote the
+    # bytecode itself are not kept, since the probe cannot show which code it ran.
+    py_compile.compile(str(helper), invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
     main = tmp_path / "main.py"
     main.write_text("import driver_helper\n")
     monkeypatch.setattr(
@@ -1718,13 +1723,14 @@ def test_the_manager_probe_runs_main_with_the_coordinators_arguments(
     assert spy.call_count == 2, "the first arguments' names are still kept"
 
 
-def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
-) -> None:
-    """Step 3b: the manager's run of main uses the helper's bytecode, which CPython's own check
-    accepts though its source now imports click. Kept names are reused while that bytecode
-    stays; removing it, with the source unchanged, probes again and the source's import counts."""
-    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+def _helper_stale_helper_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, main_text: str
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A project with a harmless root `click/`, run by `main.py` with `main_text` from outside
+    it. Main's helper `driver/driver_helper.py`, outside every library and the project, has the
+    source `import click` and bytecode of a source of the same size with the mtime put back,
+    which CPython's own check accepts and runs instead. Returns the root and that bytecode
+    file; new files can be kept."""
     helper_dir = tmp_path / "driver"
     helper_dir.mkdir()
     helper = helper_dir / "driver_helper.py"
@@ -1738,7 +1744,7 @@ def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
     bytecode = pathlib.Path(importlib.util.cache_from_source(str(helper)))
     assert bytecode.is_file()
     main = tmp_path / "main.py"
-    main.write_text("import driver_helper\n")
+    main.write_text(main_text)
     monkeypatch.setattr(
         loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
     )
@@ -1747,6 +1753,17 @@ def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
     monkeypatch.syspath_prepend(helper_dir)
     monkeypatch.syspath_prepend(root)
     _helper_keep_new_files(monkeypatch)
+    return root, bytecode
+
+
+def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Step 3b: the manager's run of main uses the helper's bytecode, which CPython's own check
+    accepts though its source now imports click. Kept names are reused while that bytecode
+    stays; removing it, with the source unchanged, probes again and the source's import counts."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    root, bytecode = _helper_stale_helper_project(tmp_path, monkeypatch, "import driver_helper\n")
     spy = mocker.spy(loaded_source, "_probe_children")
     for _ in range(2):
         assert (
@@ -1757,6 +1774,231 @@ def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
     _assert_hidden(root, (), [item])
     assert spy.call_count == 2, "the removed bytecode probes the manager again"
     assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
+
+
+# Mains that change the helper's bytecode right after they import it, during the measured run.
+_REMOVING_MAIN = """\
+import pathlib
+import driver_helper
+pathlib.Path(driver_helper.__cached__).unlink(missing_ok=True)
+"""
+_REPLACING_MAIN = """\
+import py_compile
+import driver_helper
+# Bytecode of the helper's own source, which imports click, for the next import.
+py_compile.compile(driver_helper.__file__, cfile=driver_helper.__cached__, doraise=True)
+"""
+
+
+@pytest.mark.parametrize(
+    "main_text",
+    [
+        pytest.param(_REMOVING_MAIN, id="removed"),
+        pytest.param(_REPLACING_MAIN, id="replaced"),
+    ],
+)
+def test_a_mains_helper_bytecode_changed_by_the_measured_run_is_probed_again(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    main_text: str,
+) -> None:
+    """Step 3b: the probe's run of main imports the helper's stale bytecode, which imports no
+    click, then main removes or replaces that bytecode. The first check allows the root's
+    `click/`: the measured run imported no click. Every later manager imports the helper's
+    source, or bytecode of it, which imports click, so the names that run measured must not be
+    kept with the bytecode as main left it: the second check probes the manager again and
+    refuses `click/`."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    root, _ = _helper_stale_helper_project(tmp_path, monkeypatch, main_text)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert _probe_reason(spy) is None, "the measured run imported the stale bytecode"
+    _assert_hidden(root, (), [item])
+    assert spy.call_count == 2, "main's change of the bytecode probes the manager again"
+    assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
+
+
+def _helper_compile_stale(path: pathlib.Path, source: str, *, optimize: int) -> pathlib.Path:
+    """Leave `path` holding `source`, with bytecode of `pass` padded to the same size and the
+    mtime put back, which CPython runs in place of the source: written where `py_compile` puts
+    it now, for `optimize`. Returns that bytecode file."""
+    path.write_text("pass".ljust(len(source) - 1) + "\n")
+    compiled = py_compile.compile(
+        str(path),
+        optimize=optimize,
+        invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        doraise=True,
+    )
+    assert compiled is not None
+    stale = path.stat()
+    path.write_text(source)
+    os.utime(path, ns=(stale.st_atime_ns, stale.st_mtime_ns))
+    return pathlib.Path(compiled)
+
+
+@pytest.mark.parametrize("late", ["optimize", "pycache-prefix"])
+def test_a_main_module_runs_the_bytecode_where_its_manager_looks(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture", late: str
+) -> None:
+    """Step 3b: a main run by module name runs its bytecode from where the manager looks for
+    it, which a variable set after this process started moves: `PYTHONOPTIMIZE=1` to its
+    `opt-1` file, `PYTHONPYCACHEPREFIX` under that prefix. That bytecode, of a source of the
+    same size with the mtime put back, imports no click, though main's source does. The first
+    check allows the root's `click/`; once that bytecode is removed, with the source and the
+    environment unchanged, the next check refuses `click/`."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    mains = tmp_path / "mains"
+    mains.mkdir()
+    main = mains / f"pivot_bytecode_main_{uuid.uuid4().hex}.py"
+    prefix = tmp_path / "pycache"
+    with monkeypatch.context() as compiling:
+        if late == "pycache-prefix":
+            # Only while `py_compile` picks the file: this process keeps its own setting.
+            compiling.setattr(sys, "pycache_prefix", str(prefix))
+        bytecode = _helper_compile_stale(
+            main, "import click\n", optimize=1 if late == "optimize" else 0
+        )
+    assert bytecode.is_file()
+    if late == "optimize":
+        monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+    else:
+        monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_name": main.stem}
+    )
+    root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
+    monkeypatch.syspath_prepend(mains)
+    monkeypatch.syspath_prepend(root)
+    _helper_keep_new_files(monkeypatch)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    ), "the manager runs the bytecode, which imports no click"
+    assert _probe_reason(spy) is None, "no probe may fail"
+    bytecode.unlink()
+    _assert_hidden(root, (), [item])
+
+
+def test_kept_names_follow_a_later_change_of_the_inherited_environment(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Step 3d: main imports `html` only in safe-path mode. Two checks with no
+    `PYTHONSAFEPATH` keep the names of one probe. Once this process sets `PYTHONSAFEPATH=1`,
+    its own `sys.flags` unchanged, the next manager inherits it and starts in safe-path mode:
+    the next check probes the manager again and refuses the root's html.py."""
+    item = f"html.py would replace module 'html' ({_hidden_description('html')})"
+    main = tmp_path / "main.py"
+    main.write_text("import sys\nif sys.flags.safe_path:\n    import html\n")
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    _helper_keep_new_files(monkeypatch)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    for _ in range(2):
+        assert (
+            loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+        ), "a manager that starts without safe-path mode imports no html"
+    assert spy.call_count == 1, "an unchanged environment reuses the kept names"
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    _assert_hidden(root, (), [item])
+    assert spy.call_count == 2, "the changed environment probes again"
+    assert "manager" in spy.call_args.args[0], "the manager is probed again"
+
+
+@final
+class _LateSafePathRun:
+    """`subprocess.run`, run once this process has set `PYTHONSAFEPATH=1`: the live environment
+    changes after the check read it and before each probe starts."""
+
+    def __init__(self, patched: pytest.MonkeyPatch) -> None:
+        self._patched = patched
+        self._run = subprocess.run
+        self.started = list[None]()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self._patched.setenv("PYTHONSAFEPATH", "1")
+        self.started.append(None)
+        return self._run(*args, **kwargs)
+
+
+def test_probes_start_in_the_environment_the_check_read(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Step 3d: the check reads the environment once, and its probes start in that one. Main
+    imports `html` only in safe-path mode. This process sets `PYTHONSAFEPATH=1` only as each
+    probe starts, after the check read the environment without it: the manager's probe still
+    runs main outside safe-path mode, and the root's html.py is allowed, as it is again once
+    the variable is gone."""
+    main = tmp_path / "main.py"
+    main.write_text("import sys\nif sys.flags.safe_path:\n    import html\n")
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    _helper_keep_new_files(monkeypatch)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    with monkeypatch.context() as patched:
+        late = _LateSafePathRun(patched)
+        patched.setattr(subprocess, "run", late)
+        assert (
+            loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+        ), "the probes started in the environment the check read"
+        assert late.started, "the probes started through subprocess.run"
+    assert _probe_reason(spy) is None, "no probe may fail"
+    assert os.environ.get("PYTHONSAFEPATH") is None, "the variable is gone again"
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+
+
+def test_a_root_namespace_portion_joins_the_installed_namespace_in_mains_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Step 3c control for row 11: the root's `ruamel/`, with no `__init__.py`, is a portion of
+    the installed `ruamel` namespace package, not a module that hides it. Main, outside the
+    project, puts the root on `sys.path` and imports a helper from that portion. The manager's
+    run of main finds the helper and the installed portions in one package, no probe fails, and
+    the harmless calendar.py, which makes the probes run, is not refused."""
+    spec = importlib.util.find_spec("ruamel")
+    assert spec is not None and spec.submodule_search_locations is not None
+    installed = {os.path.realpath(entry) for entry in spec.submodule_search_locations}
+    assert installed, "ruamel is an installed namespace package"
+    helper = f"pivot_local_{uuid.uuid4().hex}"
+    observed = tmp_path / "observed"
+    main = tmp_path / "main.py"
+    main.write_text(
+        f"""\
+import sys
+
+sys.path.insert(0, {str(tmp_path / "project")!r})
+import ruamel.{helper}
+
+with open({str(observed)!r}, "w") as observed:
+    observed.write("\\n".join([ruamel.{helper}.VALUE, *ruamel.__path__]))
+
+if __name__ == "__main__":
+    raise SystemExit("the manager's run of main must not reach its guarded part")
+"""
+    )
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    root = _hidden_project(
+        tmp_path,
+        monkeypatch,
+        {"calendar.py": "VALUE = 1\n", f"ruamel/{helper}.py": 'VALUE = "local"\n'},
+    )
+    assert root == tmp_path / "project"
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert _probe_reason(spy) is None, "no probe may fail"
+    value, *portions = observed.read_text().splitlines()
+    assert value == "local", "main's run imported the helper from the root's portion"
+    joined = {os.path.realpath(portion) for portion in portions}
+    assert os.path.realpath(root / "ruamel") in joined, joined
+    assert installed <= joined, f"the installed portions {installed} joined {joined}"
 
 
 # Prepended to the probe program: each probe interpreter reports at a loopback barrier, which
@@ -1965,6 +2207,76 @@ def test_a_failed_child_probe_refuses_every_suspect(
     assert time.monotonic() - started < 15, "the one-second probe deadline was not enforced"
 
 
+@final
+class _ReusedPosix:
+    """`importlib.util.module_from_spec`, except that a spec of the built-in `posix` module gets
+    back the instance `sys.modules` already holds: no new instance starts, so nothing reads the
+    C environment again."""
+
+    def __init__(self) -> None:
+        self._module_from_spec = importlib.util.module_from_spec
+
+    def __call__(self, spec: importlib.machinery.ModuleSpec) -> types.ModuleType:
+        if spec.name == "posix":
+            return sys.modules["posix"]
+        return self._module_from_spec(spec)
+
+
+def test_a_failed_read_of_the_c_environment_refuses_every_suspect(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row 39: the manager's and the trackers' checks read the C environment through a new
+    instance of the built-in `posix` module. Here that read fails: `module_from_spec` gives back
+    the instance `sys.modules` holds, whose mapping is no new read. The check refuses every
+    suspect, row 1's `yaml/` and the harmless colorsys.py alike, names the failed read, and
+    shows no value of the environment."""
+    items = [
+        f"{shown} would replace module '{name}' ({_hidden_description(name)})"
+        for shown, name in (("colorsys.py", "colorsys"), ("yaml/", "yaml"))
+    ]
+    root = _hidden_project(tmp_path, monkeypatch, {"yaml/__init__.py": "", "colorsys.py": ""})
+    sentinel = "native-environment-sentinel"
+    monkeypatch.setenv("PIVOT_NATIVE_ENV_SENTINEL", sentinel)
+    monkeypatch.setattr(importlib.util, "module_from_spec", _ReusedPosix())
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN)
+    message = str(caught.value)
+    assert message.count(" would replace module ") == len(items), message
+    assert [message.count(item) for item in items] == [1] * len(items), message
+    assert message.count("Rename each of these files or folders.") == 1, message
+    assert "child process" in message.lower(), message
+    assert "could not" in message.lower(), message
+    assert "environment" in message.lower(), "the error names the failed read of the environment"
+    assert sentinel not in message, "the error shows no value of the environment"
+
+
+_PIVOT_PYPROJECT = pathlib.Path(__file__).resolve().parents[2] / "pyproject.toml"
+
+
+def test_the_c_environment_reader_is_pinned_to_the_python_pivot_supports() -> None:
+    """Row 40: the reader of the C environment relies on CPython 3.13's built-in `posix` module.
+    `requires-python` in Pivot's own `pyproject.toml` must admit Python 3.13 and no other
+    Python, so the reader is ported before Pivot supports another version."""
+    requirement = tomllib.loads(_PIVOT_PYPROJECT.read_text("utf-8"))["project"]["requires-python"]
+    supported = specifiers.SpecifierSet(requirement)
+    candidates = [
+        version.Version(f"{major}.{minor}.{micro}{suffix}")
+        for major in (2, 3, 4)
+        for minor in range(40)
+        for micro in (0, 1, 99)
+        for suffix in ("", "a1", "rc1")
+    ]
+    # Pre-releases count: a requirement that admits 3.14's betas already admits another Python.
+    admitted = [
+        candidate for candidate in candidates if supported.contains(candidate, prereleases=True)
+    ]
+    assert any(candidate.release[:2] == (3, 13) for candidate in admitted), (
+        f"requires-python {requirement!r} admits no Python 3.13"
+    )
+    others = sorted({str(candidate) for candidate in admitted if candidate.release[:2] != (3, 13)})
+    assert others == [], f"requires-python {requirement!r} admits Pythons other than 3.13"
+
+
 _UNGUARDED_PIVOT = """\
 import os
 import pathlib
@@ -2049,6 +2361,221 @@ def test_a_bootstrapping_process_starts_no_tracker_check(
     assert "if __name__ == '__main__':" in str(caught.value)
     scandir.assert_not_called()
     probe.assert_not_called()
+
+
+_TRACKER_CHECK = """\
+import os
+import pathlib
+import sys
+from pivot import exceptions, loaded_source
+from pivot.executor import core
+
+root = pathlib.Path(sys.argv[1])
+# As discovery puts the project on the coordinator's path; the trackers start without it.
+sys.path.insert(0, str(root))
+# Variables set here, after Pivot's imports, reach only the children this process starts.
+for assignment in sys.argv[2:]:
+    name, _, value = assignment.partition("=")
+    os.environ[name] = value
+try:
+    loaded_source.refuse_hidden_dependencies(root, (), core.TRACKER_CHILDREN)
+except exceptions.HiddenDependencyError as error:
+    print(str(error), file=sys.stderr)
+    sys.exit(1)
+core.start_resource_trackers()
+print("TRACKERS_STARTED")
+"""
+
+
+def _helper_assert_tracker_check(proc: subprocess.CompletedProcess[str], refused: bool) -> None:
+    """`_TRACKER_CHECK` refused the root's random.py by the trackers' measured imports, with no
+    failed probe, or passed and the trackers started."""
+    if refused:
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        item = f"random.py would replace module 'random' ({_hidden_description('random')})"
+        _assert_hidden_details(proc.stderr, [item])
+        assert "TRACKERS_STARTED" not in proc.stdout
+    else:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "TRACKERS_STARTED" in proc.stdout, proc.stdout + proc.stderr
+        assert "Traceback" not in proc.stderr, proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("flags", "refused"),
+    [
+        pytest.param((), True, id="no-flag"),
+        pytest.param(("-P",), False, id="safe-path"),
+        pytest.param(("-I",), False, id="isolated"),
+    ],
+)
+def test_the_trackers_start_path_follows_the_coordinators_path_flags(
+    tmp_path: pathlib.Path, flags: tuple[str, ...], refused: bool
+) -> None:
+    """Step 3b: multiprocessing's and loky's tracker launchers pass `-P` and `-I` on, so the
+    trackers start without the working directory on their path and import no cwd random.py:
+    they start. With neither flag the same check refuses random.py. The check is a script
+    outside the project, so the coordinator itself imports no random.py with either."""
+    proc = _helper_run_flagged_check(tmp_path, _TRACKER_CHECK, flags, "random.py")
+    _helper_assert_tracker_check(proc, refused)
+
+
+@pytest.mark.parametrize(
+    ("flags", "assignment", "refused"),
+    [
+        pytest.param(("-P",), "PYTHONPATH=:", True, id="safe-path-empty-pythonpath-entries"),
+        pytest.param(("-P",), "PYTHONPATH=", False, id="safe-path-empty-pythonpath"),
+        pytest.param((), "PYTHONSAFEPATH=1", False, id="late-pythonsafepath"),
+    ],
+)
+def test_the_trackers_start_path_follows_the_environment_they_inherit(
+    tmp_path: pathlib.Path, flags: tuple[str, ...], assignment: str, refused: bool
+) -> None:
+    """Step 3b: the coordinator sets one variable after Pivot's imports, so only the trackers it
+    starts read it at their start. Under `-P`, `PYTHONPATH=:` puts the working directory back
+    on their start path, as CPython reads an empty entry, and the check refuses a cwd random.py
+    by the trackers' measured imports; a wholly empty `PYTHONPATH` adds no folder, and they
+    start. `PYTHONSAFEPATH=1` with no `-P` keeps the working directory off their start path,
+    though the coordinator's own flags say nothing of it, and they start."""
+    proc = _helper_run_flagged_check(
+        tmp_path, _TRACKER_CHECK, flags, "random.py", args=(assignment,)
+    )
+    _helper_assert_tracker_check(proc, refused)
+
+
+# Prepended to `_TRACKER_CHECK`: sets `PYTHONSAFEPATH=1` only in the process's C environment,
+# which `os.environ` never shows but each child it starts inherits.
+_C_SAFE_PATH = """\
+import os
+
+os.putenv("PYTHONSAFEPATH", "1")
+"""
+
+
+def test_the_trackers_start_path_follows_the_c_environment_they_inherit(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Step 3d: the coordinator starts outside safe-path mode, then sets `PYTHONSAFEPATH=1`
+    with `os.putenv` alone. The trackers inherit it and start without the working directory on
+    their path, so they import no cwd random.py: the check passes and they start."""
+    proc = _helper_run_flagged_check(tmp_path, _C_SAFE_PATH + _TRACKER_CHECK, (), "random.py")
+    _helper_assert_tracker_check(proc, False)
+
+
+# Guarded: the manager's probe replays this script as its main.
+_POOL_CHECK = """\
+import pathlib
+import sys
+from pivot import exceptions, loaded_source
+from pivot.executor import core
+
+if __name__ == "__main__":
+    root = pathlib.Path(sys.argv[1])
+    sys.path.insert(0, str(root))
+    try:
+        loaded_source.refuse_hidden_dependencies(root, (), core.POOL_CHILDREN)
+    except exceptions.HiddenDependencyError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)
+    print("POOL_CHECK_PASSED")
+"""
+
+
+def test_a_workers_start_path_keeps_the_working_directory_under_safe_path(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Step 3b control: loky's worker launcher passes no interpreter flags, so under a `-P`
+    coordinator a worker still starts with the working directory first and imports a cwd
+    argparse.py at its start. The pool's check refuses it, though the trackers' check passes a
+    cwd random.py under the same flag."""
+    proc = _helper_run_flagged_check(tmp_path, _POOL_CHECK, ("-P",), "argparse.py")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    item = f"argparse.py would replace module 'argparse' ({_hidden_description('argparse')})"
+    _assert_hidden_details(proc.stderr, [item])
+    assert "POOL_CHECK_PASSED" not in proc.stdout
+
+
+# `_POOL_CHECK` for the worker alone, so no other child's imports decide the refusal.
+_WORKER_CHECK = """\
+import pathlib
+import sys
+from pivot import exceptions, loaded_source
+from pivot.executor import core
+
+if __name__ == "__main__":
+    root = pathlib.Path(sys.argv[1])
+    sys.path.insert(0, str(root))
+    try:
+        loaded_source.refuse_hidden_dependencies(
+            root, (), {"worker": core.CHILD_MODULES["worker"]}
+        )
+    except exceptions.HiddenDependencyError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)
+    print("POOL_CHECK_PASSED")
+"""
+
+
+def test_a_workers_start_path_ignores_the_c_environment(tmp_path: pathlib.Path) -> None:
+    """Step 3d control: loky starts each worker with a mapping built from `os.environ`, not the
+    process's C environment, so `PYTHONSAFEPATH=1` set with `os.putenv` alone does not reach a
+    worker: it still starts with the working directory first and imports a cwd argparse.py at
+    its start. The worker's own check refuses it, though the manager and the trackers inherit
+    the C environment."""
+    proc = _helper_run_flagged_check(tmp_path, _C_SAFE_PATH + _WORKER_CHECK, (), "argparse.py")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    item = f"argparse.py would replace module 'argparse' ({_hidden_description('argparse')})"
+    _assert_hidden_details(proc.stderr, [item])
+    assert "POOL_CHECK_PASSED" not in proc.stdout
+
+
+# Prepended to `_POOL_CHECK`, at module level: the manager's run of the script runs it too.
+_SAFE_PATH_MAIN = """\
+import sys
+
+if sys.flags.safe_path:
+    import html
+
+    html.escape
+"""
+
+
+def test_the_managers_run_of_main_sees_the_managers_own_flags(tmp_path: pathlib.Path) -> None:
+    """Step 3b: with no coordinator flags, multiprocessing's launcher starts the manager without
+    `-P`, so its run of this main skips the `html` import, and the root's html.py hides nothing
+    a child imports: the pool's check passes. A probe that ran main in safe-path mode would
+    measure the `html` import and refuse html.py."""
+    proc = _helper_run_flagged_check(tmp_path, _SAFE_PATH_MAIN + _POOL_CHECK, (), "html.py")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "POOL_CHECK_PASSED" in proc.stdout, proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+
+
+def _helper_run_flagged_check(
+    tmp_path: pathlib.Path,
+    program: str,
+    flags: tuple[str, ...],
+    entry: str,
+    args: Sequence[str] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Run `program` with the coordinator's `flags`, as a script outside a project whose root,
+    also the working directory, holds `entry`, given the root and then `args`. Outside it, the
+    coordinator itself imports no project module whichever flags it has."""
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / entry).write_text("VALUE = 1\n")
+    script = tmp_path / "driver" / "check.py"
+    script.parent.mkdir()
+    script.write_text(program)
+    return subprocess.run(
+        [sys.executable, *flags, str(script), str(root), *args],
+        cwd=root,
+        env=helpers.cli_env(tmp_path / "home", PYTHONPATH=None, PYTHONSAFEPATH=None),
+        capture_output=True,
+        text=True,
+        timeout=150,
+        check=False,
+    )
 
 
 @pytest.mark.parametrize("kind", ["gone", "unreadable", "file"])

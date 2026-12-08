@@ -1495,11 +1495,17 @@ def idle_worker_count(pool: loky.ProcessPoolExecutor) -> int:
 # These entry imports follow multiprocessing's manager and trackers, loky's worker entry,
 # _init_manager and _init_worker. First-use imports follow worker's stage execution and loaders.
 # Keep start-path imports separate: only managers and workers later take the coordinator's path.
+# multiprocessing's spawn launcher and both trackers' launchers pass this interpreter's flags
+# (`-O`, `-I`, ...); loky's worker launcher runs `sys.executable -m` with none. Those launchers
+# let their child inherit the C environment (`util.spawnv_passfds`), while loky gives a worker a
+# mapping it makes from `os.environ`.
 CHILD_MODULES: Final[Mapping[str, loaded_source.ChildModules]] = {
     "manager": loaded_source.ChildModules(
         start=("multiprocessing.spawn",),
         other=("multiprocessing.managers", "pivot.executor.core"),
+        environment=loaded_source.ChildEnvironment.NATIVE,
         runs_main=True,
+        launcher_flags=True,
     ),
     "worker": loaded_source.ChildModules(
         start=("argparse", "loky.backend.popen_loky_posix"),
@@ -1509,11 +1515,15 @@ CHILD_MODULES: Final[Mapping[str, loaded_source.ChildModules]] = {
             "pivot.executor.core",
             "pivot.executor.worker",
         ),
+        environment=loaded_source.ChildEnvironment.PYTHON,
         optional=("numpy", "joblib"),
         loaders=True,
     ),
     "trackers": loaded_source.ChildModules(
-        start=("loky.backend.resource_tracker", "multiprocessing.resource_tracker"), other=()
+        start=("loky.backend.resource_tracker", "multiprocessing.resource_tracker"),
+        other=(),
+        environment=loaded_source.ChildEnvironment.NATIVE,
+        launcher_flags=True,
     ),
 }
 POOL_CHILDREN: Final = CHILD_MODULES

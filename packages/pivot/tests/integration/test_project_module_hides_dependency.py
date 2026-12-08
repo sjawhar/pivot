@@ -345,7 +345,10 @@ assert pipeline is not None
 path = json.loads(sys.argv[2])
 path = [entry for entry in path if os.path.realpath(entry) != os.path.realpath(root)]
 children, reason = loaded_source._probe_children(
-    {"worker": core.CHILD_MODULES["worker"]}, path, registry.loader_modules(pipeline)
+    {"worker": core.CHILD_MODULES["worker"]},
+    path,
+    registry.loader_modules(pipeline),
+    {"worker": dict(os.environ)},
 )
 assert reason is None, reason
 names = children["worker"]
@@ -663,3 +666,116 @@ def test_a_guarded_module_main_still_refuses_a_root_package_its_manager_imports(
         assert "Traceback (most recent call last)" not in proc.stderr, proc.stderr
         assert _STAGE not in proc.stdout, proc.stdout
         assert not (root / "data" / "test" / "use.txt").exists(), proc.stdout
+
+
+# Imports `html` at its top level only under the seed Pivot gives its children when the user
+# sets none (`executor.core._ensure_deterministic_environment`).
+_HASH_SEED_DRIVER = """\
+import os
+
+if os.environ.get("PYTHONHASHSEED") == "0":
+    import html
+
+    html.escape
+from pivot import api
+
+if __name__ == "__main__":
+    api.main()
+"""
+
+
+def _helper_wrapper_project(
+    tmp_path: pathlib.Path, driver_text: str
+) -> tuple[pathlib.Path, pathlib.Path, str]:
+    """A Text pipeline with a root html.py, run by a driver holding `driver_text` outside the
+    root: the root, the home and the driver's path."""
+    root, home = _project(tmp_path, {"html.py": "VALUE = 1\n"})
+    driver = tmp_path / "driver" / "driver.py"
+    driver.parent.mkdir()
+    driver.write_text(driver_text)
+    return root, home, str(driver)
+
+
+def _helper_assert_html_refused(root: pathlib.Path, proc: subprocess.CompletedProcess[str]) -> None:
+    """One measured error named the root's html.py and the standard library's html, not a
+    failed probe, with no child traceback, and no stage ran."""
+    item = _items([("html.py", "html")])[0]
+    errors = [line for line in proc.stderr.splitlines() if line.startswith("Error: ")]
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert len(errors) == 1, proc.stderr
+    error = " ".join(errors[0].split())
+    assert error.count(" would replace module ") == 1, error
+    assert error.count(item) == 1, error
+    assert error.count("Rename each of these files or folders.") == 1, error
+    assert "could not" not in error.lower(), error
+    assert "Traceback (most recent call last)" not in proc.stderr, proc.stderr
+    assert _STAGE not in proc.stdout, proc.stdout
+    assert not (root / "data" / "test" / "use.txt").exists(), proc.stdout
+
+
+def test_a_wrapper_main_is_probed_with_the_hash_seed_its_manager_inherits(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Step 3d: with no `PYTHONHASHSEED` of the user's, the coordinator skips the driver's
+    `import html`, but Pivot gives its children `PYTHONHASHSEED=0`, so the manager's run of the
+    driver imports html, and would take the root's html.py. The manager's probe runs main with
+    the environment the manager inherits: one error names html.py and the standard library's
+    html, not a failed probe, with no child traceback, and no stage runs."""
+    root, home, driver = _helper_wrapper_project(tmp_path, _HASH_SEED_DRIVER)
+    for args in (("repro",), ("run", _STAGE)):
+        proc = helpers.run_cli(
+            root, home, sys.executable, driver, *args, extra_env={"PYTHONHASHSEED": None}
+        )
+        _helper_assert_html_refused(root, proc)
+
+
+def test_a_wrapper_main_with_the_users_hash_seed_runs(tmp_path: pathlib.Path) -> None:
+    """Step 3d control: the user's own `PYTHONHASHSEED=1` is kept for the children, so neither
+    the coordinator nor the manager imports html, and both commands run beside the root's
+    html.py."""
+    root, home, driver = _helper_wrapper_project(tmp_path, _HASH_SEED_DRIVER)
+    output = root / "data" / "test" / "use.txt"
+    for args in (("repro",), ("run", _STAGE, "--force")):
+        output.unlink(missing_ok=True)
+        proc = helpers.run_cli(
+            root, home, sys.executable, driver, *args, extra_env={"PYTHONHASHSEED": "1"}
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert output.read_text() == "ran"
+        assert " would replace module " not in proc.stderr, proc.stderr
+
+
+# Imports `html` at its top level only in safe-path mode, and, as it starts Pivot, sets
+# `PYTHONSAFEPATH=1` only in the process's C environment: `os.environ` never shows it, but each
+# child Pivot starts inherits it.
+_PUTENV_SAFE_PATH_DRIVER = """\
+import os
+import sys
+
+if sys.flags.safe_path:
+    import html
+
+    html.escape
+from pivot import api
+
+if __name__ == "__main__":
+    os.putenv("PYTHONSAFEPATH", "1")
+    api.main()
+"""
+
+
+def test_a_wrapper_mains_c_environment_reaches_the_managers_probe(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Step 3d: the coordinator starts outside safe-path mode and skips the driver's
+    `import html`; the driver then sets `PYTHONSAFEPATH=1` with `os.putenv` alone. The manager
+    inherits it, starts in safe-path mode and its run of the driver imports html, and would take
+    the root's html.py. The manager's probe starts in the environment the manager inherits:
+    one error names html.py and the standard library's html, not a failed probe, with no child
+    traceback, and no stage runs."""
+    root, home, driver = _helper_wrapper_project(tmp_path, _PUTENV_SAFE_PATH_DRIVER)
+    for args in (("repro",), ("run", _STAGE)):
+        proc = helpers.run_cli(
+            root, home, sys.executable, driver, *args, extra_env={"PYTHONSAFEPATH": None}
+        )
+        _helper_assert_html_refused(root, proc)

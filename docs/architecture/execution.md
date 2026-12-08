@@ -308,8 +308,8 @@ available. Before a later run reuses workers, Pivot replaces them if a user-code
 imported changed. A watch-mode code reload starts the reloaded run's width of fresh workers
 together, so that run starts its stages at once.
 
-Pivot refuses a project whose top-level module hides a module that its child processes import,
-because those children start with the project folder or the working directory first on their path.
+Pivot refuses top-level project modules that hide its child processes' imports when the project
+folder or working directory comes first on their path.
 
 ## Stage resources
 

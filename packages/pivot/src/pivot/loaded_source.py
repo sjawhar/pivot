@@ -38,6 +38,7 @@ from __future__ import annotations
 import _imp
 import ast
 import concurrent.futures
+import enum
 import importlib.machinery
 import importlib.util
 import inspect
@@ -48,6 +49,7 @@ import logging
 import marshal
 import multiprocessing.process
 import multiprocessing.spawn
+import multiprocessing.util
 import os
 import pathlib
 import subprocess
@@ -98,24 +100,42 @@ class WorkerSpec(NamedTuple):
     file: str | None
 
 
+class ChildEnvironment(enum.Enum):
+    """Where a kind of child's launcher takes the environment the child starts in."""
+
+    # A mapping made from `os.environ`, as loky makes a worker's.
+    PYTHON = "python"
+    # The process's C environment, which multiprocessing's launchers let the child inherit. It
+    # differs from `os.environ` after a direct `os.putenv` or `os.unsetenv`.
+    NATIVE = "native"
+
+
 class ChildModules(NamedTuple):
-    """The modules one kind of child imports on its start path and later on its worker path."""
+    """The modules one kind of child imports on its start path and later on its worker path,
+    where its launcher takes its environment (`environment`), and whether that launcher passes
+    it this interpreter's flags (`launcher_flags`)."""
 
     start: tuple[str, ...]
     other: tuple[str, ...]
+    environment: ChildEnvironment
     optional: tuple[str, ...] = ()
     loaders: bool = False
     runs_main: bool = False
+    launcher_flags: bool = False
 
 
 class _ReplayInput(NamedTuple):
     """A source that measured child names depend on: the module `name` an import finds on the
-    probe's path (empty for a main script named by its path), its resolved `file` (empty for a
-    namespace package), and the digest of its content (a namespace package's directories)."""
+    probe's replay path (empty for a main script named by its path), its resolved `file` (empty
+    for a namespace package), the digest of its content (a namespace package's directories), and
+    the bytecode file its import reads (empty for none) with that file's digest, None while it
+    is absent."""
 
     name: str
     file: str
     digest: str
+    bytecode: str
+    bytecode_digest: str | None
 
 
 class ChildNames(NamedTuple):
@@ -137,13 +157,14 @@ class _ChildCandidate(NamedTuple):
 
 class _ProbedModule(NamedTuple):
     """One module a probe interpreter held when it finished: its file (empty for none), its
-    loader (the class name of one of CPython's own, `other` for any other, empty for none), and
-    its package's directories."""
+    loader (the class name of one of CPython's own, `other` for any other, empty for none), its
+    package's directories, and the bytecode file its spec names (empty for none)."""
 
     name: str
     file: str
     loader: str
     locations: tuple[str, ...]
+    cached: str
 
 
 class _ProbeReport(NamedTuple):
@@ -155,8 +176,22 @@ class _ProbeReport(NamedTuple):
     started_ns: int
 
 
+# The environment element is the environment the child's launcher gives it (`ChildEnvironment`),
+# which can change what Python and main import at start (`PYTHONSAFEPATH`, `PYTHONPATH`, ...).
+# The main element holds the manager's replay data, the coordinator's `sys.argv` and the path
+# main runs on (`_replay_path`); the flags element the flags a child's launcher passes it.
+# The key and the probes see this process as the check finds it: a file edited, or the
+# environment changed, after the check and before Pivot starts the child is not seen. Nothing
+# holds them still until the child starts.
 type _ChildKey = tuple[
-    str, ChildModules, tuple[str, ...], str, str | None, str | None, frozenset[str]
+    str,
+    ChildModules,
+    tuple[str, ...],
+    str,
+    tuple[tuple[str, str], ...],
+    tuple[str, tuple[str, ...], tuple[str, ...]] | None,
+    tuple[str, ...],
+    frozenset[str],
 ]
 # Each child's names that can be kept (`ChildNames.inputs` not None), which every reuse checks
 # again. Unlike stage import predictions, child imports stay valid across discovery sessions.
@@ -164,6 +199,8 @@ _child_names = dict[_ChildKey, ChildNames]()
 
 # CPython's path-based loaders, whose module runs the bytes of its file.
 _PATH_LOADERS = frozenset({"SourceFileLoader", "SourcelessFileLoader", "ExtensionFileLoader"})
+# The size of each read of a file whose digest a probe's inputs record.
+_DIGEST_CHUNK = 1 << 20
 
 
 # Every recorded module with source, by the name its code carries and by its resolved path.
@@ -842,14 +879,6 @@ def refuse_hidden_dependencies(
     candidates = [candidate for folder in folders for candidate in _child_candidates(folder)]
     worker = worker_path()
     worker_folders = {pathlib.Path(entry).resolve() for entry in worker}
-    start_folders = {
-        cwd,
-        *(
-            pathlib.Path(entry).resolve()
-            for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-            if entry
-        ),
-    }
     # Remove these entries, not descendants: an installed .venv under the root stays.
     path = [entry for entry in worker if pathlib.Path(entry).resolve() not in folders]
     suspects = list[tuple[_ChildCandidate, import_origin.Origin]]()
@@ -866,7 +895,24 @@ def refuse_hidden_dependencies(
     if not suspects:
         return
 
+    # Each kind of child's environment, as its launcher gives it, read once and kept in memory
+    # only: its probe starts in it, its start folders read it and its kept names are keyed by it.
+    environments, read_failure = _child_environments(children)
+    if read_failure is not None:
+        raise _hidden_dependency_error(
+            root,
+            suspects,
+            "Pivot could not read the environment a child process inherits "
+            + f"({read_failure}), so it refuses each one. ",
+        )
+    child_environments = {name: environments[child.environment] for name, child in children.items()}
+    environment_keys = {
+        source: tuple(sorted(environment.items())) for source, environment in environments.items()
+    }
     main = _main_preparation() if any(child.runs_main for child in children.values()) else {}
+    replay_path = _replay_path(path)
+    argv = tuple(sys.argv)
+    flags = tuple(_launcher_flags())
     modules = frozenset(loader_modules)
     keys: dict[str, _ChildKey] = {
         name: (
@@ -874,8 +920,9 @@ def refuse_hidden_dependencies(
             child,
             tuple(path),
             os.getcwd(),
-            os.environ.get("PYTHONPATH"),
-            repr(sorted(main.items())) if child.runs_main else None,
+            environment_keys[child.environment],
+            (repr(sorted(main.items())), argv, tuple(replay_path)) if child.runs_main else None,
+            flags if child.launcher_flags else (),
             modules if child.loaders else frozenset(),
         )
         for name, child in children.items()
@@ -885,14 +932,14 @@ def refuse_hidden_dependencies(
         kept = _child_names.get(key)
         if kept is None:
             continue
-        if kept.inputs is not None and _inputs_unchanged(kept.inputs, path):
+        if kept.inputs is not None and _inputs_unchanged(kept.inputs, replay_path):
             known[name] = kept
         else:
             _ = _child_names.pop(key, None)
     missing = {name: child for name, child in children.items() if name not in known}
     reason = None
     if missing:
-        probed, reason = _probe_children(missing, path, modules)
+        probed, reason = _probe_children(missing, path, modules, child_environments)
         known.update(probed)
         for name, names in probed.items():
             if names.inputs is not None:
@@ -900,19 +947,37 @@ def refuse_hidden_dependencies(
     if reason is not None:
         refused = suspects
     else:
-        start_names = set[str]()
-        other_names = set[str]()
-        for names in known.values():
-            start_names.update(names.start)
-            other_names.update(names.other)
+        # Each child's start names count only in the folders its own start path holds.
+        start_folders = {
+            name: _start_folders(children[name], cwd, child_environments[name]) for name in known
+        }
         refused = [
             (candidate, origin)
             for candidate, origin in suspects
-            if (candidate.module in start_names and candidate.folder in start_folders)
-            or (candidate.module in other_names and candidate.folder in worker_folders)
+            if any(
+                (candidate.module in names.start and candidate.folder in start_folders[name])
+                or (candidate.module in names.other and candidate.folder in worker_folders)
+                for name, names in known.items()
+            )
         ]
     if not refused:
         return
+    failure = (
+        "Pivot could not start an interpreter to confirm which of them a child process imports "
+        + f"({reason}), so it refuses each one. "
+        if reason is not None
+        else ""
+    )
+    raise _hidden_dependency_error(root, refused, failure)
+
+
+def _hidden_dependency_error(
+    root: pathlib.Path | None,
+    refused: Iterable[tuple[_ChildCandidate, import_origin.Origin]],
+    failure: str,
+) -> exceptions.HiddenDependencyError:
+    """The one error that names each refused file or folder and the module it hides, with
+    `failure`, why Pivot refuses every suspect, when it does."""
     items = list[str]()
     for candidate, origin in refused:
         entry = candidate.entry
@@ -926,13 +991,7 @@ def refuse_hidden_dependencies(
         items.append(
             f"{shown} would replace module '{candidate.module}' ({import_origin.describe(origin)})"
         )
-    failure = (
-        "Pivot could not start an interpreter to confirm which of them a child process imports "
-        + f"({reason}), so it refuses each one. "
-        if reason is not None
-        else ""
-    )
-    raise exceptions.HiddenDependencyError(
+    return exceptions.HiddenDependencyError(
         "Pivot's child processes would import these files or folders of the project in place "
         + f"of the modules they hide: {'; '.join(sorted(items))}. A child process starts with "
         + "the working directory or the project folder first on its import path. "
@@ -940,18 +999,72 @@ def refuse_hidden_dependencies(
     )
 
 
+def _child_environments(
+    children: Mapping[str, ChildModules],
+) -> tuple[dict[ChildEnvironment, dict[str, str]], str | None]:
+    """The environment each launcher of `children` gives its child, read once for each source:
+    `os.environ` for `PYTHON`, the C environment for `NATIVE` (`_native_environment`); or no
+    environment and why the read of the C environment failed."""
+    sources = {child.environment for child in children.values()}
+    environments = dict[ChildEnvironment, dict[str, str]]()
+    if ChildEnvironment.PYTHON in sources:
+        environments[ChildEnvironment.PYTHON] = dict(os.environ)
+    if ChildEnvironment.NATIVE in sources:
+        native, failure = _native_environment()
+        if native is None:
+            return {}, failure
+        environments[ChildEnvironment.NATIVE] = native
+    return environments, None
+
+
+def _native_environment() -> tuple[dict[str, str] | None, str | None]:
+    """A copy of this process's C environment, or None and why it could not be read, in words
+    that hold no value of it. On CPython 3.13 a new instance of the built-in `posix` module
+    reads the C environment as it starts (`convertenviron`); it is never put in `sys.modules`,
+    and `os.environ` is left as it is. Row 40's test holds Pivot's `requires-python` to that
+    Python (`test_the_c_environment_reader_is_pinned_to_the_python_pivot_supports`). Native
+    bytes are decoded once with `os.fsdecode`: on POSIX, `subprocess` encodes them back with
+    `os.fsencode`, preserving undecodable bytes through surrogateescape."""
+    # Read at run time, not narrowed by the type checker's Python version.
+    if sys.implementation.name != "cpython" or sys.implementation.version[:2] != (3, 13):
+        return None, "Pivot reads it on CPython 3.13 only"
+    loaded = sys.modules.get("posix")
+    try:
+        spec = importlib.machinery.BuiltinImporter.find_spec("posix")
+        if spec is None or spec.loader is None:
+            return None, "there is no built-in posix module"
+        fresh = importlib.util.module_from_spec(spec)
+        # The instance this process holds keeps the environment read when Python started.
+        if fresh is loaded:
+            return None, "the built-in posix module gave back the instance this process holds"
+        spec.loader.exec_module(fresh)
+    except Exception as error:
+        return None, f"{type(error).__name__} as a new posix module started"
+    environ = vars(fresh).get("environ")
+    if loaded is not None and environ is vars(loaded).get("environ"):
+        return None, "a new posix module held the environment mapping this process holds"
+    if not isinstance(environ, dict):
+        return None, "a new posix module held no environment mapping"
+    entries = cast("dict[object, object]", environ)
+    if not all(
+        isinstance(key, bytes) and isinstance(value, bytes) for key, value in entries.items()
+    ):
+        return None, "a new posix module held an environment that is not bytes"
+    return {
+        os.fsdecode(key): os.fsdecode(value)
+        for key, value in cast("dict[bytes, bytes]", entries).items()
+    }, None
+
+
 def _child_candidates(folder: pathlib.Path) -> list[_ChildCandidate]:
     """List one folder once, retaining only top-level files and regular packages Python imports."""
-    suffixes = sorted(importlib.machinery.all_suffixes(), key=len, reverse=True)
+    suffixes = importlib.machinery.all_suffixes()
     candidates = list[_ChildCandidate]()
     try:
         with os.scandir(folder) as listing:
             for entry in listing:
                 name = entry.name
-                module = next(
-                    (name.removesuffix(suffix) for suffix in suffixes if name.endswith(suffix)),
-                    None,
-                )
+                module = inspect.getmodulename(name)
                 if module and "." not in module and os.path.isfile(entry.path):
                     candidates.append(
                         _ChildCandidate(folder, pathlib.Path(entry.path), module, False)
@@ -980,11 +1093,49 @@ def _main_preparation() -> dict[str, str]:
     }
 
 
+def _replay_path(path: list[str]) -> list[str]:
+    """Append main's own folders to the probe's path to find main and its project helpers."""
+    kept = set(path)
+    return [*path, *(entry for entry in worker_path() if entry not in kept)]
+
+
+def _launcher_flags() -> list[str]:
+    """The interpreter flags `multiprocessing`'s launchers give each child they start: the
+    output-queue manager and both resource trackers. loky's worker launcher passes none."""
+    # Typeshed does not declare the function the launchers call; read it as they do.
+    flags = cast(
+        "Callable[[], list[str]]", vars(multiprocessing.util)["_args_from_interpreter_flags"]
+    )
+    return flags()
+
+
+def _start_folders(
+    child: ChildModules, cwd: pathlib.Path, environment: Mapping[str, str]
+) -> set[pathlib.Path]:
+    """The folders ahead of the libraries on the path a child of this kind starts with: the
+    working directory, unless the child starts in safe-path mode, and `PYTHONPATH`'s entries,
+    unless it ignores the environment. A launcher that passes this interpreter's flags passes
+    those modes (`-P`, `-E`, `-I`); a child that does not ignore the environment also reads
+    `PYTHONSAFEPATH` and `PYTHONPATH` from `environment`, the one its launcher gives it."""
+    reads_environment = not (child.launcher_flags and sys.flags.ignore_environment)
+    safe_path = (child.launcher_flags and bool(sys.flags.safe_path)) or (
+        reads_environment and bool(environment.get("PYTHONSAFEPATH"))
+    )
+    folders = set[pathlib.Path]() if safe_path else {cwd}
+    pythonpath = environment.get("PYTHONPATH", "") if reads_environment else ""
+    if pythonpath:
+        # CPython reads an empty entry of a set PYTHONPATH as the working directory, even in
+        # safe-path mode; a wholly empty PYTHONPATH adds no folder.
+        folders.update((cwd / entry).resolve() for entry in pythonpath.split(os.pathsep))
+    return folders
+
+
 def _main_replay(main: Mapping[str, str], path: list[str]) -> tuple[tuple[str, str], ...] | None:
     """The source a manager replays as `__mp_main__` with `main`, as
     `multiprocessing.spawn.prepare` chooses it: `((name, file),)`, with the module name an import
     finds it by on `path` (empty for a script named by its path); `()` when it replays none; or
-    None when Pivot cannot locate a file a path-based loader runs."""
+    None when Pivot cannot locate a file a path-based loader runs. The bytecode file that run
+    reads is the probe's to report (`_replay_inputs`)."""
     name = main.get("init_main_from_name")
     if name is not None:
         if name == "__main__" or name.endswith(".__main__"):
@@ -1025,19 +1176,30 @@ def _replay_inputs(
     report: _ProbeReport, child: ChildModules, main: Mapping[str, str], path: list[str]
 ) -> tuple[_ReplayInput, ...] | None:
     """What the names `report` measured depend on besides their cache key: the main source a
-    manager replays and each module the probe held that is no library's, to check again before
-    the names are reused. Library sources are not checked. None when one cannot be checked: a
-    module outside every library that no path-based loader loaded from a file, or a file
-    changed since the probe started, whose bytes the probe may not have run."""
-    sources = list[tuple[str, str]]()
+    manager replays and each module the probe held that is no library's, each with the bytecode
+    file its import reads, to check again on `path` before the names are reused. Library sources
+    are not checked. None when one cannot be checked: a module outside every library that no
+    path-based loader loaded from a file, or a file or bytecode file changed, written or removed
+    since the probe started, whose bytes the probe may not have run."""
+    sources = list[tuple[str, str, str]]()
+    by_name = {module.name: module for module in report.modules}
     if child.runs_main:
         replay = _main_replay(main, path)
         if replay is None:
             return None
-        sources.extend(replay)
-    by_name = {module.name: module for module in report.modules}
+        # The bytecode file main's run read is the one the probe reports for `__mp_main__`,
+        # chosen by the probe's own optimization and pycache prefix; a script has none. Without
+        # that run, `__mp_main__` is `multiprocessing`'s alias of this probe's own `__main__`,
+        # a record with no file, which names no main.
+        replayed = by_name.get("__mp_main__")
+        if replay and (replayed is None or not replayed.file):
+            return None
+        for name, file in replay:
+            sources.append((name, file, replayed.cached if replayed is not None else ""))
     inputs = list[_ReplayInput]()
     for module in report.modules:
+        if module.name == "__mp_main__":
+            continue
         if not (module.file or module.loader or module.locations):
             # A module object made in place, with no spec, file or package path (Cython's
             # `cython_runtime`), was loaded from no source.
@@ -1051,10 +1213,12 @@ def _replay_inputs(
         elif library:
             continue
         elif module.loader == "NamespaceLoader":
-            inputs.append(_ReplayInput(module.name, "", _namespace_text(module.locations)))
+            inputs.append(
+                _ReplayInput(module.name, "", _namespace_text(module.locations), "", None)
+            )
         else:
-            sources.append((module.name, module.file))
-    for name, file in sources:
+            sources.append((module.name, module.file, module.cached))
+    for name, file, cached in sources:
         try:
             if fingerprint.is_library_file(file):
                 continue
@@ -1064,19 +1228,40 @@ def _replay_inputs(
         # Read before the change time: a file unchanged since before the probe started holds
         # the bytes the probe ran.
         digest = _file_digest(resolved)
-        try:
-            changed_ns = os.stat(resolved).st_ctime_ns
-        except OSError:
+        if digest is None or not _unchanged_since(resolved, report.started_ns):
             return None
-        if digest is None or changed_ns >= report.started_ns - _CHANGE_TIME_SLACK_NS:
+        bytecode = os.path.realpath(cached) if cached else ""
+        if bytecode == resolved:
+            bytecode = ""
+        # The bytecode file the import reads, or its absence, held the same way: one written,
+        # replaced or removed while the probe ran leaves the code the probe ran unknown.
+        bytecode_digest = _file_digest(bytecode) if bytecode else None
+        if bytecode and not _unchanged_since(bytecode, report.started_ns):
             return None
-        inputs.append(_ReplayInput(name, resolved, digest))
+        inputs.append(_ReplayInput(name, resolved, digest, bytecode, bytecode_digest))
     return tuple(inputs)
+
+
+def _unchanged_since(path: str, started_ns: int) -> bool:
+    """Whether `path` has not changed since before a probe that started at `started_ns`: its
+    change time is older or, when it is absent, that of the nearest folder above it that
+    exists, which the removal of an entry changes."""
+    while True:
+        try:
+            return os.stat(path).st_ctime_ns < started_ns - _CHANGE_TIME_SLACK_NS
+        except FileNotFoundError:
+            parent = os.path.dirname(path)
+            if parent == path:
+                return False
+            path = parent
+        except OSError:
+            return False
 
 
 def _inputs_unchanged(inputs: tuple[_ReplayInput, ...], path: list[str]) -> bool:
     """Whether each input of kept names is as its probe found it: an import of its module on
-    `path` still finds that file or those directories, and the file still holds those bytes."""
+    `path` still finds that file, or that namespace package's directories, and the file and its
+    bytecode file still hold those bytes, or that bytecode file is still absent."""
     for item in inputs:
         if item.name:
             try:
@@ -1086,24 +1271,34 @@ def _inputs_unchanged(inputs: tuple[_ReplayInput, ...], path: list[str]) -> bool
                 return False
             if spec is None:
                 return False
+            file = import_origin.file_of_spec(spec)
             if not item.file:
+                # A folder that gains an `__init__` runs it: it is no namespace package then.
+                if file is not None:
+                    return False
                 if _namespace_text(spec.submodule_search_locations or ()) != item.digest:
                     return False
                 continue
-            file = import_origin.file_of_spec(spec)
             if file is None or os.path.realpath(file) != item.file:
                 return False
         if _file_digest(item.file) != item.digest:
+            return False
+        if item.bytecode and _file_digest(item.bytecode) != item.bytecode_digest:
             return False
     return True
 
 
 def _file_digest(file: str) -> str | None:
+    """The xxhash64 digest of `file`'s bytes, read in bounded parts, or None when it cannot be
+    read."""
+    digest = xxhash.xxh64()
     try:
         with open(file, "rb") as source:
-            return _hash(source.read())
+            while chunk := source.read(_DIGEST_CHUNK):
+                digest.update(chunk)
     except OSError:
         return None
+    return digest.hexdigest()
 
 
 def _namespace_text(directories: Iterable[str]) -> str:
@@ -1115,6 +1310,8 @@ def _namespace_text(directories: Iterable[str]) -> str:
 # Counted NUL-separated sections need no evaluation of the parent's input.
 _CHILD_PROBE_PROGRAM = """\
 import sys
+# Kept apart first: the coordinator's main, which the manager's probe runs, may change sys.argv.
+report_fd = int(sys.argv[1])
 held = {name.split(".", 1)[0] for name in sys.modules}
 
 def names():
@@ -1131,21 +1328,51 @@ def names():
 
 fields = iter(sys.stdin.buffer.read().decode(sys.getfilesystemencoding(), "surrogateescape").split("\\0"))
 sections = []
-for _ in range(4):
+for _ in range(6):
     sections.append([next(fields) for _ in range(int(next(fields)))])
-path, start_modules, other_modules, optional_modules = sections
+path, replay_path, argv, start_modules, other_modules, optional_modules = sections
 main = dict(zip(fields, fields))
+# Before the first import that searches sys.path: the probe starts with its child's flags only,
+# so until now the working directory may be on it. (A codec the decode above loads is found in
+# the `encodings` package, not on sys.path.)
 sys.path[:] = path
 for name in start_modules:
     __import__(name)
 after_start = names()
+path_finder = sys.modules["_frozen_importlib_external"].PathFinder
+
+class CleanNamespaces:
+    # During main's run: a top-level name that `path` holds only as a namespace package stays
+    # that package, though a folder appended for main holds a module of that name. Such a
+    # project module is a suspect, measured by its library. A namespace portion appended for
+    # main still joins the package, and a name `path` lacks is found in main's folders.
+    # `PathFinder.find_spec` gives a namespace package's spec no loader; the import gives it one.
+    @staticmethod
+    def find_spec(name, target_path=None, target=None):
+        if target_path is not None:
+            return None
+        clean = path_finder.find_spec(name, path)
+        if clean is None or clean.loader is not None:
+            return None
+        found = path_finder.find_spec(name)
+        if found is None or found.loader is None:
+            return None
+        return clean
+
 if main:
+    # As `multiprocessing.spawn.prepare` runs main in the manager: with the coordinator's
+    # arguments, and with main's own folders on the path, after every folder of `path`.
     process = sys.modules["multiprocessing.process"].current_process()
     process._inheriting = True
+    sys.argv = argv
+    sys.path[:] = replay_path
+    sys.meta_path.insert(sys.meta_path.index(path_finder), CleanNamespaces)
     try:
         sys.modules["multiprocessing.spawn"].prepare(main)
     finally:
+        sys.meta_path.remove(CleanNamespaces)
         process._inheriting = False
+        sys.path[:] = path
 for name in other_modules:
     __import__(name)
 for name in optional_modules:
@@ -1155,11 +1382,14 @@ for name in optional_modules:
         if error.name is None or not (name == error.name or name.startswith(error.name + ".")):
             raise
 reported = {"start": sorted(after_start - held), "other": sorted(names() - after_start - held)}
-# Gathered after both name sets, importing nothing, so it changes neither.
+# Gathered after both name sets, importing nothing, so it changes neither. `__mp_main__` is
+# main as this probe ran it, with the bytecode file its own optimization and pycache prefix
+# chose, or, with no main run, `multiprocessing`'s alias of `__main__`, this program, which has
+# no file. `__main__`, this program or main, is left out.
 modules = []
 for name, module in list(sys.modules.items()):
     spec = getattr(module, "__spec__", None)
-    if name in ("__main__", "__mp_main__") or getattr(spec, "origin", None) in ("built-in", "frozen"):
+    if name == "__main__" or getattr(spec, "origin", None) in ("built-in", "frozen"):
         continue
     loader = getattr(spec, "loader", None)
     if loader is None:
@@ -1169,31 +1399,51 @@ for name, module in list(sys.modules.items()):
     else:
         kind = "other"
     file = getattr(module, "__file__", None)
+    cached = getattr(spec, "cached", None)
     modules.append((
         name,
         file if isinstance(file, str) else "",
         kind,
         [str(entry) for entry in getattr(spec, "submodule_search_locations", None) or ()],
+        cached if isinstance(cached, str) else "",
     ))
 reported["modules"] = modules
-with open(int(sys.argv[1]), "w", encoding="utf-8") as report:
+with open(report_fd, "w", encoding="utf-8") as report:
     report.write(repr(reported))
 """
 
 
 def _probe_children(
-    children: Mapping[str, ChildModules], path: list[str], loader_modules: Collection[str]
+    children: Mapping[str, ChildModules],
+    path: list[str],
+    loader_modules: Collection[str],
+    environments: Mapping[str, Mapping[str, str]],
 ) -> tuple[dict[str, ChildNames], str | None]:
-    """Measure each child's imports concurrently; every subprocess is waited for, even on failure."""
+    """Measure each child's imports concurrently, each probe started in that child's
+    environment (`environments`, by child name); every subprocess is waited for, even on
+    failure."""
     if not children:
         return {}, None
     main = _main_preparation() if any(child.runs_main for child in children.values()) else {}
+    replay_path = _replay_path(path)
+    argv = list(sys.argv)
+    flags = _launcher_flags()
     results = dict[str, ChildNames]()
     # Each thread supplies stdin immediately; sequential communicate(input=...) would leave
     # the other interpreters idle. subprocess.run kills and waits for its process on timeout.
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(children)) as executor:
         futures = {
-            name: executor.submit(_probe_child, child, path, loader_modules, main)
+            name: executor.submit(
+                _probe_child,
+                child,
+                path,
+                loader_modules,
+                main,
+                replay_path,
+                argv,
+                flags,
+                environments[name],
+            )
             for name, child in children.items()
         }
         for name, future in futures.items():
@@ -1202,7 +1452,9 @@ def _probe_children(
                 return {}, f"{name}: {reason}"
             assert report is not None
             results[name] = ChildNames(
-                report.start, report.other, _replay_inputs(report, children[name], main, path)
+                report.start,
+                report.other,
+                _replay_inputs(report, children[name], main, replay_path),
             )
     return results, None
 
@@ -1212,9 +1464,15 @@ def _probe_child(
     path: list[str],
     loader_modules: Collection[str],
     main: Mapping[str, str],
+    replay_path: list[str],
+    argv: list[str],
+    flags: list[str],
+    environment: Mapping[str, str],
 ) -> tuple[_ProbeReport | None, str | None]:
     sections = (
         path,
+        replay_path if child.runs_main else (),
+        argv if child.runs_main else (),
         child.start,
         child.other,
         (*child.optional, *(sorted(loader_modules) if child.loaders else ())),
@@ -1225,15 +1483,19 @@ def _probe_child(
     if child.runs_main:
         for key, value in sorted(main.items()):
             fields.extend((key, value))
+    # Exactly the flags the child's launcher gives it: main's run sees the child's own
+    # `sys.flags`. The program replaces `sys.path` before it imports any module.
+    command = [sys.executable, *(flags if child.launcher_flags else ()), "-c", _CHILD_PROBE_PROGRAM]
     started_ns = time.time_ns()
     try:
         with tempfile.TemporaryFile() as report:
             proc = subprocess.run(
-                [sys.executable, "-P", "-c", _CHILD_PROBE_PROGRAM, str(report.fileno())],
+                [*command, str(report.fileno())],
                 input=os.fsencode("\0".join(fields)),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 pass_fds=(report.fileno(),),
+                env=environment,
                 timeout=_CONFIRM_TIMEOUT_S,
                 check=False,
             )
@@ -1282,17 +1544,23 @@ def _probed_module(entry: object) -> _ProbedModule | None:
     if not isinstance(entry, tuple):
         return None
     fields = cast("tuple[object, ...]", entry)
-    if len(fields) != 4:
+    if len(fields) != 5:
         return None
-    name, file, loader, locations = fields
-    if not (isinstance(name, str) and isinstance(file, str) and isinstance(loader, str)):
+    name, file, loader, locations, cached = fields
+    if not all(isinstance(text, str) for text in (name, file, loader, cached)):
         return None
     if not isinstance(locations, list):
         return None
     directories = cast("list[object]", locations)
     if not all(isinstance(directory, str) for directory in directories):
         return None
-    return _ProbedModule(name, file, loader, tuple(cast("list[str]", directories)))
+    return _ProbedModule(
+        cast("str", name),
+        cast("str", file),
+        cast("str", loader),
+        tuple(cast("list[str]", directories)),
+        cast("str", cached),
+    )
 
 
 def _warn_unreadable(name: str, reason: str | None) -> None:

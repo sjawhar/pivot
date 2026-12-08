@@ -11,6 +11,7 @@ import time
 import typing
 from dataclasses import dataclass, field
 
+import anyio.to_thread
 import xxhash
 
 from pivot import discovery, loaded_source
@@ -94,18 +95,28 @@ class WorkerPool:
     # `loaded_source.token()` when this pool's workers were started: they hold those digests.
     _sources_token: str | None = None
 
-    def start(
+    async def start(
         self,
         *,
         max_workers: int,
         loader_modules: Collection[str],
         idle_timeout_s: float | None = None,
     ) -> None:
-        """Start a run without shrinking workers warmed by earlier runs."""
+        """Start a run without shrinking workers warmed by earlier runs.
+
+        The children's environment is prepared first, so the check of what they import
+        measures them in the environment they start in. That check, which can wait for probe
+        interpreters, runs on a worker thread, so the caller's event loop goes on. The executor
+        is acquired after it on the caller's thread: loky 3.7 keeps one per thread.
+        """
         if self._in_run:
             return
-        loaded_source.refuse_hidden_dependencies(
-            discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN
+        executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
+        await anyio.to_thread.run_sync(
+            loaded_source.refuse_hidden_dependencies,
+            discovery.import_session_root(),
+            loader_modules,
+            executor_core.POOL_CHILDREN,
         )
         self._max_workers = max(self._max_workers, max_workers)
         executor = self._executor
@@ -143,8 +154,10 @@ class WorkerPool:
 
         ``max_workers`` is the reloaded run's width; that many fresh workers start together.
         If starting them fails, the pool holds no executor and the next ``start()`` creates
-        one, as on first use.
+        one, as on first use. The children's environment is prepared before the check of what
+        they import, as in ``start()``.
         """
+        executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
         loaded_source.refuse_hidden_dependencies(
             discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN
         )

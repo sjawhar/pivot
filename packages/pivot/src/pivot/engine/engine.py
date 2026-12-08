@@ -2890,17 +2890,40 @@ class Engine:
         """Check whether a ready stage has all requested resources available."""
         return self._scheduler.can_start(stage_name)
 
-    def _ensure_worker_pool(self) -> worker_pool_mod.WorkerPool:
-        """Lazily begin this run's worker pool on first worker dispatch."""
+    async def _ensure_worker_pool(self) -> worker_pool_mod.WorkerPool:
+        """Lazily begin this run's worker pool on first worker dispatch. Its check of the
+        children's imports runs off this event loop (``WorkerPool.start``)."""
         if self._worker_pool is None:
             self._worker_pool = worker_pool_mod.WorkerPool()
         if not self._worker_pool.in_run:
-            self._worker_pool.start(
+            await self._worker_pool.start(
                 max_workers=self._effective_max_workers,
                 loader_modules=registry.loader_modules(self._require_pipeline()),
                 idle_timeout_s=self._worker_idle_timeout_s,
             )
         return self._worker_pool
+
+    async def _cancel_unsubmitted(
+        self,
+        stage_name: str,
+        results: dict[str, executor_core.ExecutionSummary],
+        run_id: str,
+    ) -> bool:
+        """End ``stage_name``, admitted but not yet submitted, as cancelled when this run is
+        cancelled, releasing its resources. A cancel can arrive while the coordinator's skip
+        check or the pool's start awaited; no stage goes to the pool after it."""
+        if not self._cancel_event.is_set():
+            return False
+        self._scheduler.release_resources(stage_name)
+        await self._set_stage_state(stage_name, StageExecutionState.COMPLETED)
+        await self._emit_terminal_stage(
+            stage_name,
+            StageStatus.CANCELLED,
+            "cancelled",
+            results,
+            run_id=run_id,
+        )
+        return True
 
     async def _start_ready_stages(
         self,
@@ -2989,22 +3012,14 @@ class Engine:
                 if skipped:
                     continue
                 # A watch event may cancel this run while its coordinator skip check awaited.
-                # Do not submit a stage to the pool after cancellation stopped admissions.
-                if self._cancel_event.is_set():
-                    self._scheduler.release_resources(stage_name)
-                    await self._set_stage_state(stage_name, StageExecutionState.COMPLETED)
-                    await self._emit_terminal_stage(
-                        stage_name,
-                        StageStatus.CANCELLED,
-                        "cancelled",
-                        results,
-                        run_id=run_id,
-                    )
+                if await self._cancel_unsubmitted(stage_name, results, run_id):
                     continue
 
                 # Stage must run — lazily create pool on first dispatch
                 started += 1
-                pool = self._ensure_worker_pool()
+                pool = await self._ensure_worker_pool()
+                if await self._cancel_unsubmitted(stage_name, results, run_id):
+                    continue
                 worker_info = executor_core.prepare_worker_info(
                     stage_info,
                     pipeline,

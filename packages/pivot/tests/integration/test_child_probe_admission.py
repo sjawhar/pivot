@@ -74,11 +74,12 @@ class _HeldProbe:
         children: Mapping[str, loaded_source.ChildModules],
         path: list[str],
         loader_modules: Collection[str],
+        environments: Mapping[str, Mapping[str, str]],
     ) -> tuple[dict[str, loaded_source.ChildNames], str | None]:
         self.entered.set()
         self.released_in_time = self.release.wait(_HOLD_S)
         try:
-            return self._probe(children, path, loader_modules)
+            return self._probe(children, path, loader_modules, environments)
         finally:
             self.returned.set()
 
