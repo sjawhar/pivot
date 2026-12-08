@@ -1880,6 +1880,111 @@ def test_a_main_module_runs_the_bytecode_where_its_manager_looks(
     _assert_hidden(root, (), [item])
 
 
+def _helper_stale_main_helper(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """`_helper_stale_helper_project` with a path main that imports its helper: the root, the
+    helper's source and its bytecode file."""
+    root, bytecode = _helper_stale_helper_project(tmp_path, monkeypatch, "import driver_helper\n")
+    return root, tmp_path / "driver" / "driver_helper.py", bytecode
+
+
+def _helper_stale_main_module(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """A project with a harmless root `click/`, run by a main module name from outside it.
+    Main's source imports click; its bytecode, where `py_compile` puts it, is of `pass` padded
+    to the same size with the mtime put back (`_helper_compile_stale`), which CPython's own
+    check accepts and runs instead. Returns the root, main's source and that bytecode file; new
+    files can be kept."""
+    mains = tmp_path / "mains"
+    mains.mkdir()
+    main = mains / f"pivot_touched_main_{uuid.uuid4().hex}.py"
+    bytecode = _helper_compile_stale(main, "import click\n", optimize=0)
+    assert bytecode.is_file()
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_name": main.stem}
+    )
+    root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
+    monkeypatch.syspath_prepend(mains)
+    monkeypatch.syspath_prepend(root)
+    _helper_keep_new_files(monkeypatch)
+    return root, main, bytecode
+
+
+@pytest.mark.parametrize(
+    "stale",
+    [
+        pytest.param(_helper_stale_main_helper, id="helper-of-main"),
+        pytest.param(_helper_stale_main_module, id="main-module"),
+    ],
+)
+def test_a_source_of_mains_run_whose_mtime_alone_moved_is_probed_again(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    stale: Callable[
+        [pathlib.Path, pytest.MonkeyPatch], tuple[pathlib.Path, pathlib.Path, pathlib.Path]
+    ],
+) -> None:
+    """The manager's run of main runs bytecode that CPython's own check accepts for a source
+    that imports click: a helper's, or that of main run by module name. That bytecode imports
+    no click, so the first check allows the root's `click/`. Then only the source's mtime moves
+    on by a second, with no byte of the source or of its bytecode file written: CPython's check
+    now refuses that bytecode, so the next manager runs the source and imports click. The next
+    check probes the manager again and refuses `click/`."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    root, source, bytecode = stale(tmp_path, monkeypatch)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    ), "the accepted bytecode imports no click"
+    contents = (source.read_bytes(), bytecode.read_bytes())
+    status = source.stat()
+    os.utime(source, ns=(status.st_atime_ns, status.st_mtime_ns + 1_000_000_000))
+    assert (source.read_bytes(), bytecode.read_bytes()) == contents, "only the mtime moved"
+    _assert_hidden(root, (), [item])
+    assert "manager" in spy.call_args.args[0], "the manager is probed again"
+
+
+# Imports click only when the data file beside it holds 1.
+_SWITCHED_MAIN = """\
+import pathlib
+
+if pathlib.Path(__file__).with_name("switch.txt").read_text() == "1":
+    import click
+"""
+
+
+def test_a_data_file_main_reads_changed_between_checks_is_probed_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Main, a script outside the project, reads a data file beside it and imports click only
+    when that file holds 1. The first check, while it holds 0, allows the root's `click/`.
+    Then only that file changes, to 1: main's source, its arguments, the interpreter flags, the
+    environment and the path stay as they were. The next manager's run of main imports click,
+    so the next check probes the manager again and refuses `click/`."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    driver = tmp_path / "driver"
+    driver.mkdir()
+    switch = driver / "switch.txt"
+    switch.write_text("0")
+    main = driver / "main.py"
+    main.write_text(_SWITCHED_MAIN)
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
+    _helper_keep_new_files(monkeypatch)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    ), "main read 0 and imported no click"
+    switch.write_text("1")
+    _assert_hidden(root, (), [item])
+    assert "manager" in spy.call_args.args[0], "the manager is probed again"
+
+
 def test_kept_names_follow_a_later_change_of_the_inherited_environment(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:

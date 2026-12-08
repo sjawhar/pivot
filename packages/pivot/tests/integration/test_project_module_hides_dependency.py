@@ -676,6 +676,91 @@ def test_a_guarded_module_main_still_refuses_a_root_package_its_manager_imports(
         _assert_process_refused(root, proc, items)
 
 
+# Guarded mains named like a standard-library package, run by module name from the root: the
+# root's `venv.py`, and `venv.runner` in the root's `venv/` package with a relative helper. The
+# manager runs the root's module as its main, as the coordinator found it, never the standard
+# library's `venv`, whose own `__main__` makes a virtual environment in each folder its
+# arguments name.
+_GUARDED_MAIN = """\
+from pivot import api
+
+if __name__ == "__main__":
+    api.main()
+"""
+_PACKAGED_RUNNER = """\
+from . import runner_helper
+from pivot import api
+
+if __name__ == "__main__":
+    api.main()
+"""
+
+
+@pytest.mark.parametrize(
+    ("files", "module"),
+    [
+        pytest.param({"venv.py": _GUARDED_MAIN}, "venv", id="module-venv"),
+        pytest.param(
+            {
+                "venv/__init__.py": "",
+                "venv/runner.py": _PACKAGED_RUNNER,
+                "venv/runner_helper.py": "VALUE = 1\n",
+            },
+            "venv.runner",
+            id="package-venv",
+        ),
+    ],
+)
+def test_a_guarded_main_named_like_a_library_module_runs_both_commands(
+    tmp_path: pathlib.Path, files: Mapping[str, str], module: str
+) -> None:
+    """A guarded wrapper of `pivot.api.main` in the root, run as `python -m venv` or as
+    `python -m venv.runner`, which imports its helper relative to the root's `venv/`. The
+    manager's probe runs the root's module as main, as the manager does, and that run starts
+    nothing: both commands run and write the stage's text, no probe fails, the root's `venv`
+    is not refused, and no `repro/` is made in the root."""
+    root, home = _project(tmp_path, files)
+    assert _run_both(root, home, prefix=(sys.executable, "-m", module)) == ["ran", "ran"]
+    assert not (root / "repro").exists(), "the standard library's venv never ran"
+
+
+# `_COLLIDING_RUNNER` as `venv.runner` in the root's `venv/` package, its helper beside it.
+_PACKAGED_COLLIDING_RUNNER = """\
+import pathlib
+
+from . import runner_util
+from pivot import api
+
+if __name__ == "__main__":
+    package = pathlib.Path(__file__).parents[1] / "yaml"
+    package.mkdir()
+    (package / "__init__.py").write_text('raise RuntimeError("the project yaml/ was imported")\\n')
+    api.main()
+"""
+
+
+def test_a_guarded_main_in_a_root_package_named_like_a_library_still_refuses_yaml(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Run as `python -m venv.runner` from the root's `venv/` package, whose relative helper
+    imports yaml, with `yaml/` in the root when the pool starts. The manager's probe runs
+    `venv.runner` from the root's package but measures PyYAML: one error names `yaml/` and
+    PyYAML, neither main's own `venv/` package nor a failed probe, and no stage runs."""
+    root, home = _project(
+        tmp_path,
+        {
+            "venv/__init__.py": "",
+            "venv/runner.py": _PACKAGED_COLLIDING_RUNNER,
+            "venv/runner_util.py": _RUNNER_UTIL,
+        },
+    )
+    items = _items([("yaml/", "yaml")])
+    for args in (("repro",), ("run", _STAGE)):
+        shutil.rmtree(root / "yaml", ignore_errors=True)
+        proc = helpers.run_cli(root, home, sys.executable, "-m", "venv.runner", *args)
+        _assert_process_refused(root, proc, items)
+
+
 # Imports `html` at its top level only under the seed Pivot gives its children when the user
 # sets none (`executor.core._ensure_deterministic_environment`).
 _HASH_SEED_DRIVER = """\
