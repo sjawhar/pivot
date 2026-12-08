@@ -525,6 +525,83 @@ def test_watch_survives_a_refusal_and_runs_after_the_rename(tmp_path: pathlib.Pa
     assert output.read_text() == "third"
 
 
+# Aliases: a root name that is a link to the very library module a child imports.
+
+
+def _helper_link_pyyaml(root: pathlib.Path) -> None:
+    """Make the root's `yaml/` a link to the installed PyYAML package."""
+    (root / "yaml").symlink_to(os.path.dirname(_description("yaml")), target_is_directory=True)
+
+
+def _helper_link_stdlib_copy(root: pathlib.Path) -> None:
+    """Make the root's `copy.py` a link to the standard library's `copy.py`."""
+    (root / "copy.py").symlink_to(_description("copy"))
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        pytest.param(_helper_link_pyyaml, id="row-P5"),
+        pytest.param(_helper_link_stdlib_copy, id="row-P6"),
+    ],
+)
+def test_a_link_to_the_library_module_a_child_imports_runs(
+    tmp_path: pathlib.Path, link: Callable[[pathlib.Path], None]
+) -> None:
+    """Rows P5 and P6: the root's `yaml/`, a link to the installed PyYAML package, or its
+    `copy.py`, a link to the standard library's, gives each child the library's own code, so
+    both commands of a project with only `Text` outputs run. The first command's children may
+    write bytecode beside the link from the same source, which the second command reads."""
+    root, home = _project(tmp_path, {})
+    link(root)
+    assert _run_both(root, home) == ["ran", "ran"]
+
+
+def test_watch_runs_after_a_link_to_pyyaml_is_added(tmp_path: pathlib.Path) -> None:
+    """Row P18: a watch session runs once beside a harmless root colorsys.py, whose check
+    probes every child. The root then gains `yaml/`, a link to the installed PyYAML package,
+    and the pipeline changes: the reload's check, which probes every child again, allows the
+    link, and the run writes the new output with no refusal."""
+    root, home = _project(tmp_path, {"colorsys.py": ""})
+    pipeline = root / "pipeline.py"
+    original = pipeline.read_text()
+    output = root / "data/test/use.txt"
+    log = tmp_path / "watch.log"
+    with log.open("wb") as stream:
+        proc = subprocess.Popen(
+            [helpers.PIVOT, "repro", "--watch", "--debounce", "100"],
+            cwd=root,
+            env=helpers.cli_env(home),
+            stdin=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        watch_helpers._wait_for(proc, log, lambda: _output_is(output, "ran"), "startup run")
+        offset = log.stat().st_size
+        _helper_link_pyyaml(root)
+        pipeline.write_text(original.replace('"ran"', '"second"'))
+        watch_helpers._wait_for(
+            proc,
+            log,
+            lambda: (
+                _output_is(output, "second") or " would replace module " in log.read_text()[offset:]
+            ),
+            "run after the link",
+        )
+        after = " ".join(log.read_text()[offset:].split())
+        assert " would replace module " not in after, after
+        assert "Traceback (most recent call last)" not in after, after
+        assert _output_is(output, "second"), after
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 0, log.read_text()
+
+
 # Guarded programs run Pivot's command line through `pivot.api.main`. Each spawn manager runs
 # such a program again as `__mp_main__`: from where the program was found, with its arguments
 # and its interpreter flags.

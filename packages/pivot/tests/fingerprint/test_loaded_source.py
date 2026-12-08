@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any, cast, final, override
 import pytest
 import xxhash
 from packaging import specifiers, version
-from tests import helpers
+from tests import helpers, installed_dists
 
 from pivot import discovery, exceptions, loaded_source, loaders
 from pivot.cli import _run_common
@@ -1548,8 +1548,8 @@ def test_an_edited_helper_of_main_is_probed_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
     """Rows 12 and 34: the manager replays a main that imports a helper from outside the project
-    and every library. Each check probes the manager again, while the worker and the trackers
-    keep their names, so the check after only the helper's content changes refuses `click/`."""
+    and every library. Each check probes every child again, so the check after only the helper's
+    content changes refuses `click/`."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     helper_dir = tmp_path / "driver"
     helper_dir.mkdir()
@@ -1569,16 +1569,15 @@ def test_an_edited_helper_of_main_is_probed_again(
         assert (
             loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
         )
-    assert spy.call_count == 2, "each check probes the manager"
-    assert set(spy.call_args.args[0]) == {"manager"}, "the worker and the trackers keep their names"
+    assert spy.call_count == 2, "each check probes"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
     helper.write_text("import click\n")
     _assert_hidden(root, (), [item])
-    assert spy.call_count == 3, "the helper's edit is measured by the next manager probe"
-    assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
+    assert spy.call_count == 3, "the helper's edit is measured by the next check's probes"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
 
 
-# The manager's run of the coordinator's main. Each check probes the manager again, while the
-# worker and the trackers keep their names.
+# The manager's run of the coordinator's main. Each check probes every child again.
 
 _HARMLESS_SUSPECTS = {"html/__init__.py": "", "colorsys.py": "", "click/__init__.py": ""}
 
@@ -1592,9 +1591,9 @@ def test_a_namespace_that_gains_an_init_is_probed_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
     """Row P1: main imports `driver_helpers`, a namespace package outside the project and every
-    library. Each check probes the manager again, while the worker and the trackers keep their
-    names; once that folder gains an `__init__.py`, whose own imports the manager then runs,
-    with the same package directories, the check refuses `click/`."""
+    library. Each check probes every child again; once that folder gains an `__init__.py`, whose
+    own imports the manager then runs, with the same package directories, the check refuses
+    `click/`."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     external = tmp_path / "external"
     (external / "driver_helpers").mkdir(parents=True)
@@ -1612,15 +1611,15 @@ def test_a_namespace_that_gains_an_init_is_probed_again(
         assert (
             loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
         )
-    assert spy.call_count == 2, "each check probes the manager"
-    assert set(spy.call_args.args[0]) == {"manager"}, "the worker and the trackers keep their names"
+    assert spy.call_count == 2, "each check probes"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
     (external / "driver_helpers" / "__init__.py").write_text("import click\nclick.echo\n")
     # A process that lives on reads the folder again once its listing changes; the test does not
     # wait for the folder's timestamp to move.
     importlib.invalidate_caches()
     _assert_hidden(root, (), [item])
-    assert spy.call_count == 3, "the namespace's new __init__.py is measured by the manager"
-    assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
+    assert spy.call_count == 3, "the namespace's new __init__.py is measured by the next check"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
 
 
 _RUNNER_FILES = {
@@ -1693,7 +1692,7 @@ def test_the_manager_probe_runs_main_with_the_coordinators_arguments(
     """Row P4: main parses `sys.argv` at its top level. The manager's probe gets the
     coordinator's arguments at each check: a later check in the same process with other
     arguments measures their import, and one with the first arguments again allows `click/`
-    again, while the worker and the trackers keep their names."""
+    again. Each check probes every child again."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     main = tmp_path / "driver.py"
     main.write_text(_ARGV_MAIN)
@@ -1707,12 +1706,12 @@ def test_the_manager_probe_runs_main_with_the_coordinators_arguments(
     assert _probe_reason(spy) is None, "the manager's run of main got the coordinator's arguments"
     monkeypatch.setattr(sys, "argv", [str(main), "run"])
     _assert_hidden(root, (), [item])
-    assert spy.call_count == 2, "other arguments probe the manager again"
-    assert set(spy.call_args.args[0]) == {"manager"}, "the worker and the trackers keep their names"
+    assert spy.call_count == 2, "other arguments are measured by the next check's probes"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
     monkeypatch.setattr(sys, "argv", [str(main), "repro"])
     assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
     assert spy.call_count == 3, "the first arguments are measured again"
-    assert set(spy.call_args.args[0]) == {"manager"}, "only the manager runs main"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
 
 
 def _helper_stale_helper_project(
@@ -1751,9 +1750,9 @@ def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
     """The manager's run of main uses the helper's bytecode, which CPython's own check
-    accepts though its source now imports click. Each check probes the manager again: while that
-    bytecode stays, the run imports no click; once it is removed, with the source unchanged, the
-    source's import counts. The worker and the trackers keep their names."""
+    accepts though its source now imports click. Each check probes every child again: while
+    that bytecode stays, the run imports no click; once it is removed, with the source
+    unchanged, the source's import counts."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     root, bytecode = _helper_stale_helper_project(tmp_path, monkeypatch, "import driver_helper\n")
     spy = mocker.spy(loaded_source, "_probe_children")
@@ -1761,12 +1760,12 @@ def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
         assert (
             loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
         ), "the accepted bytecode imports no click"
-    assert spy.call_count == 2, "each check probes the manager"
-    assert set(spy.call_args.args[0]) == {"manager"}, "the worker and the trackers keep their names"
+    assert spy.call_count == 2, "each check probes"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
     bytecode.unlink()
     _assert_hidden(root, (), [item])
-    assert spy.call_count == 3, "the removed bytecode is measured by the next manager probe"
-    assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
+    assert spy.call_count == 3, "the removed bytecode is measured by the next check's probes"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
 
 
 # Mains that change the helper's bytecode right after they import it, during the measured run.
@@ -1799,17 +1798,16 @@ def test_a_mains_helper_bytecode_changed_by_the_measured_run_is_probed_again(
     """The probe's run of main imports the helper's stale bytecode, which imports no
     click, then main removes or replaces that bytecode. The first check allows the root's
     `click/`: the measured run imported no click. Every later manager imports the helper's
-    source, or bytecode of it, which imports click, so the names that run measured must not be
-    kept with the bytecode as main left it: the second check probes the manager again and
-    refuses `click/`."""
+    source, or bytecode of it, which imports click, so no names that run measured may stand
+    for a later check: the second check probes every child again and refuses `click/`."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     root, _ = _helper_stale_helper_project(tmp_path, monkeypatch, main_text)
     spy = mocker.spy(loaded_source, "_probe_children")
     assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
     assert _probe_reason(spy) is None, "the measured run imported the stale bytecode"
     _assert_hidden(root, (), [item])
-    assert spy.call_count == 2, "main's change of the bytecode probes the manager again"
-    assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
+    assert spy.call_count == 2, "main's change of the bytecode is measured by the next check"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
 
 
 def _helper_compile_stale(path: pathlib.Path, source: str, *, optimize: int) -> pathlib.Path:
@@ -1982,7 +1980,7 @@ def test_a_worker_import_of_user_code_is_measured_at_each_check(
     The worker imports it, so the worker's names depend on user code, which can read any file,
     and are not kept. The first check, while the data file holds 0, allows the root's `click/`;
     once only that file holds 1, the next check probes the worker again and refuses `click/`.
-    The trackers, which import library code alone, keep their names."""
+    Each check probes every child again."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     loader_dir = tmp_path / "loaders"
     loader_dir.mkdir()
@@ -2003,17 +2001,83 @@ def test_a_worker_import_of_user_code_is_measured_at_each_check(
     ), "the worker read 0 and imported no click"
     switch.write_text("1")
     _assert_hidden(root, (module,), [item])
-    assert set(spy.call_args.args[0]) == {"manager", "worker"}, "the trackers keep their names"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
 
 
-def test_kept_names_follow_a_later_change_of_the_inherited_environment(
+# Run by a venv's interpreter as the coordinator: two checks in one process, with an edit of an
+# editable library's module between them. Pivot's imports stay under the guard, so the
+# manager's run of this script imports only `pathlib` and `sys`.
+_EDITED_LIBRARY_CHECK = """\
+import pathlib
+import sys
+
+if __name__ == "__main__":
+    from pivot import exceptions, loaded_source
+    from pivot.executor import core
+
+    root = pathlib.Path(sys.argv[1])
+    module = pathlib.Path(sys.argv[2])
+    # As discovery puts the project on the coordinator's path.
+    sys.path.insert(0, str(root))
+    loaders = (module.stem,)
+    loaded_source.refuse_hidden_dependencies(root, loaders, core.POOL_CHILDREN)
+    print("FIRST_CHECK_PASSED", flush=True)
+    module.write_text("import colorsys\\n\\nVALUE = colorsys.rgb_to_hls(0, 0, 0)\\n")
+    try:
+        loaded_source.refuse_hidden_dependencies(root, loaders, core.POOL_CHILDREN)
+    except exceptions.HiddenDependencyError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)
+    print("SECOND_CHECK_PASSED")
+"""
+
+
+def test_an_editable_library_edited_between_two_checks_is_probed_again(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A library installed editable outside the project, as pip's `install -e git+...` puts its
+    checkout in `<venv>/src` and names it in a `.pth` file of the venv's site-packages: under
+    the interpreter's prefix, so its module is library code. That module is a loader module of
+    the pipeline, which the worker imports. A coordinator that the venv's interpreter runs
+    checks a project with a harmless root colorsys.py twice, and between the checks the module
+    is edited to import colorsys. The second check probes every child again, the worker's
+    import of the edited module imports colorsys, and the check refuses colorsys.py."""
+    item = f"colorsys.py would replace module 'colorsys' ({_hidden_description('colorsys')})"
+    venv = installed_dists.make_venv(tmp_path / "venv")
+    module = f"pivot_editable_{uuid.uuid4().hex}"
+    checkout = tmp_path / "venv" / "src" / module
+    checkout.mkdir(parents=True)
+    source = checkout / f"{module}.py"
+    source.write_text("VALUE = 1\n")
+    (venv.site_packages / f"{module}.pth").write_text(f"{checkout}\n")
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "colorsys.py").write_text("VALUE = 1\n")
+    script = tmp_path / "driver" / "check.py"
+    script.parent.mkdir()
+    script.write_text(_EDITED_LIBRARY_CHECK)
+    proc = subprocess.run(
+        [str(venv.python), str(script), str(root), str(source)],
+        cwd=root,
+        env=helpers.cli_env(tmp_path / "home", PYTHONPATH=None, PYTHONSAFEPATH=None),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert "FIRST_CHECK_PASSED" in proc.stdout, proc.stdout + proc.stderr
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    _assert_hidden_details(proc.stderr, [item])
+    assert "SECOND_CHECK_PASSED" not in proc.stdout
+
+
+def test_a_later_change_of_the_inherited_environment_is_probed(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Main imports `html` only in safe-path mode. Two checks with no `PYTHONSAFEPATH` probe
-    the worker and the trackers once, and the manager at each check. Once this process sets
-    `PYTHONSAFEPATH=1`, its own `sys.flags` unchanged, the next manager inherits it and starts in
-    safe-path mode: the next check refuses the root's html.py, and measures the worker's and the
-    trackers' names again, which it keeps by the environment."""
+    """Main imports `html` only in safe-path mode. Two checks with no `PYTHONSAFEPATH` each
+    probe every child. Once this process sets `PYTHONSAFEPATH=1`, its own `sys.flags`
+    unchanged, the next manager inherits it and starts in safe-path mode: the next check, which
+    probes every child again in that environment, refuses the root's html.py."""
     item = f"html.py would replace module 'html' ({_hidden_description('html')})"
     main = tmp_path / "main.py"
     main.write_text("import sys\nif sys.flags.safe_path:\n    import html\n")
@@ -2027,14 +2091,12 @@ def test_kept_names_follow_a_later_change_of_the_inherited_environment(
         assert (
             loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
         ), "a manager that starts without safe-path mode imports no html"
-    assert spy.call_count == 2, "each check probes the manager"
-    assert set(spy.call_args.args[0]) == {"manager"}, "an unchanged environment keeps the rest"
+    assert spy.call_count == 2, "each check probes"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
     monkeypatch.setenv("PYTHONSAFEPATH", "1")
     _assert_hidden(root, (), [item])
-    assert spy.call_count == 3, "the changed environment probes again"
-    assert set(spy.call_args.args[0]) == {"manager", "worker", "trackers"}, (
-        "the changed environment probes every child"
-    )
+    assert spy.call_count == 3, "the changed environment is measured by the next check"
+    assert set(spy.call_args.args[0]) == set(executor_core.POOL_CHILDREN), "every child again"
 
 
 @final
@@ -2220,6 +2282,361 @@ def test_names_held_by_sitecustomize_are_not_new_child_imports(
     spy = mocker.spy(loaded_source, "_probe_children")
     assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
     assert spy.call_count == 1
+
+
+# Aliases: a top-level name of the project that is a link to the very module a child imports
+# from a library. Python's own loaders, under each child's own flags and cache prefix, decide
+# whether the link gives that child the same code as the library.
+
+
+def _helper_pyyaml_package() -> pathlib.Path:
+    """The folder of the installed PyYAML package."""
+    return pathlib.Path(_hidden_description("yaml")).parent
+
+
+def _helper_stdlib_copy() -> pathlib.Path:
+    """The standard library's `copy.py`."""
+    return pathlib.Path(_hidden_description("copy"))
+
+
+def _helper_link(folder: pathlib.Path, name: str, target: pathlib.Path) -> pathlib.Path:
+    """Make `folder / name` a symbolic link to `target`, and return it."""
+    link = folder / name
+    link.symlink_to(target, target_is_directory=target.is_dir())
+    return link
+
+
+def _helper_cache_path(
+    source: pathlib.Path, monkeypatch: pytest.MonkeyPatch, prefix: pathlib.Path | None = None
+) -> pathlib.Path:
+    """The bytecode file a child reads for `source`: where this process's own settings, which
+    the children inherit, put it, or under `prefix`, the `PYTHONPYCACHEPREFIX` the children
+    start with."""
+    with monkeypatch.context() as cached:
+        if prefix is not None:
+            cached.setattr(sys, "pycache_prefix", str(prefix))
+        return pathlib.Path(importlib.util.cache_from_source(str(source)))
+
+
+def _helper_compile_other_code(
+    source: pathlib.Path, cfile: pathlib.Path, scratch: pathlib.Path
+) -> None:
+    """Write `cfile`, bytecode that CPython's own check accepts for `source` and that holds
+    other code: compiled from `pass` padded to `source`'s size, in a file of `scratch` given
+    `source`'s mtime, as `_helper_compile_stale` makes it without writing `source`, which links
+    to a library's file."""
+    status = source.stat()
+    scratch.mkdir(exist_ok=True)
+    other = scratch / source.name
+    other.write_text("pass".ljust(status.st_size - 1) + "\n")
+    os.utime(other, ns=(status.st_atime_ns, status.st_mtime_ns))
+    py_compile.compile(
+        str(other),
+        cfile=str(cfile),
+        invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        doraise=True,
+    )
+
+
+def _helper_pyyaml_copy(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """A copy of the installed PyYAML package, without its bytecode, in a path entry of this
+    test's own ahead of the installed one, as a `--target` install is: the PyYAML each child
+    imports, which the test may change without changing the installation other tests share.
+    Returns the copy's package folder."""
+    site = tmp_path / "site"
+    package = site / "yaml"
+    shutil.copytree(_helper_pyyaml_package(), package, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.syspath_prepend(site)
+    return package
+
+
+@pytest.mark.parametrize(
+    ("name", "target"),
+    [
+        pytest.param("yaml", _helper_pyyaml_package, id="row-P5-package"),
+        pytest.param("copy.py", _helper_stdlib_copy, id="row-P6-module"),
+    ],
+)
+def test_a_link_to_the_library_module_a_child_imports_is_allowed(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    name: str,
+    target: Callable[[], pathlib.Path],
+) -> None:
+    """Rows P5 and P6: the root's `yaml/` is a link to the installed PyYAML package, or its
+    `copy.py` a link to the standard library's `copy.py`. A child imports that name, so the
+    check probes, but the link is the same import target as the library, and Python's loaders
+    give each child the same code through it: nothing is refused."""
+    linked = target()
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    _helper_link(root, name, linked)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert spy.call_count == 1, "the link is a suspect, so the check probes"
+
+
+def _helper_link_pyyaml_init_as_a_module(root: pathlib.Path) -> None:
+    _helper_link(root, "yaml.py", _helper_pyyaml_package() / "__init__.py")
+
+
+def _helper_package_linking_pyyaml_init(root: pathlib.Path) -> None:
+    (root / "yaml").mkdir()
+    _helper_link(root / "yaml", "__init__.py", _helper_pyyaml_package() / "__init__.py")
+
+
+def _helper_link_copy_as_an_extension(root: pathlib.Path) -> None:
+    _helper_link(root, _HIDDEN_EXTENSION, _helper_stdlib_copy())
+
+
+@pytest.mark.parametrize(
+    ("entry", "module", "setup"),
+    [
+        pytest.param(
+            "yaml.py", "yaml", _helper_link_pyyaml_init_as_a_module, id="row-P7-module-for-package"
+        ),
+        pytest.param(
+            "yaml/", "yaml", _helper_package_linking_pyyaml_init, id="row-P8-another-folder"
+        ),
+        pytest.param(
+            _HIDDEN_EXTENSION,
+            "copy",
+            _helper_link_copy_as_an_extension,
+            id="row-P11-another-loader",
+        ),
+    ],
+)
+def test_a_link_to_another_import_target_is_refused(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    module: str,
+    setup: Callable[[pathlib.Path], None],
+) -> None:
+    """Rows P7, P8 and P11: a link whose file resolves to the library's file but whose spec is
+    another import target is refused, as any module that hides the library's is: `yaml.py`, a
+    module, linked to PyYAML's `__init__.py`; a `yaml/` package whose `__init__.py` links there
+    but whose folder is not PyYAML's, so its submodules are not PyYAML's; `copy` with an
+    extension suffix, linked to the standard library's `copy.py`, which the extension loader
+    would load."""
+    item = f"{entry} would replace module '{module}' ({_hidden_description(module)})"
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    setup(root)
+    _assert_hidden(root, (), [item])
+
+
+def test_a_link_beside_accepted_bytecode_of_other_code_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row P9: the root's `copy.py` links to the standard library's, and the root's own bytecode
+    file for it, which CPython's check accepts for that path, holds other code. A child that
+    imports `copy` through the link runs that code, so the link is refused."""
+    item = f"copy.py would replace module 'copy' ({_hidden_description('copy')})"
+    linked = _helper_stdlib_copy()
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    link = _helper_link(root, "copy.py", linked)
+    _helper_compile_other_code(link, _helper_cache_path(link, monkeypatch), tmp_path / "scratch")
+    _assert_hidden(root, (), [item])
+
+
+def test_a_link_beside_the_bytecode_its_child_wrote_is_allowed_at_the_next_check(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row P10: P6's project, checked twice. The check itself writes no bytecode beside the
+    link. Between the checks, a child of the first run imports `copy` through the link and
+    writes the bytecode file beside it from the same source, as `py_compile` does here. The
+    second check gets the same code through the link and allows it."""
+    linked = _helper_stdlib_copy()
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    link = _helper_link(root, "copy.py", linked)
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    ), "the first run"
+    assert not _helper_cache_path(link, monkeypatch).exists(), "the check wrote no bytecode"
+    py_compile.compile(
+        str(link), invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP, doraise=True
+    )
+    assert _helper_cache_path(link, monkeypatch).is_file()
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    ), "the second run reads the bytecode its child wrote"
+
+
+def test_other_code_at_a_links_own_cache_path_under_a_prefix_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row P12: P5's project, with `PYTHONPYCACHEPREFIX` set for the children. Under a prefix,
+    each file's bytecode lies at a path of its own, so the link and the library read different
+    bytecode files. At the link's path for PyYAML's `__init__.py` lies bytecode that CPython
+    accepts for that file and that holds other code: a child that imports `yaml` through the
+    link runs it, so `yaml/` is refused."""
+    item = f"yaml/ would replace module 'yaml' ({_hidden_description('yaml')})"
+    prefix = tmp_path / "pycache"
+    linked = _helper_pyyaml_package()
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    init = _helper_link(root, "yaml", linked) / "__init__.py"
+    _helper_compile_other_code(
+        init, _helper_cache_path(init, monkeypatch, prefix), tmp_path / "scratch"
+    )
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
+    _assert_hidden(root, (), [item])
+
+
+def test_a_link_under_a_prefix_is_allowed_at_the_next_check(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row P13: P5's project under `PYTHONPYCACHEPREFIX`, checked twice. Between the checks,
+    the first run's children import PyYAML through the link and write its bytecode under the
+    prefix at the link's paths, from the same sources, as `py_compile` does here. The second
+    check gets the same code through the link and allows it."""
+    prefix = tmp_path / "pycache"
+    linked = _helper_pyyaml_package()
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    link = _helper_link(root, "yaml", linked)
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    ), "the first run"
+    for source in sorted(link.glob("*.py")):
+        py_compile.compile(
+            str(source),
+            cfile=str(_helper_cache_path(source, monkeypatch, prefix)),
+            invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+            doraise=True,
+        )
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    ), "the second run reads the bytecode its children wrote"
+
+
+def test_other_code_at_the_cache_path_of_a_submodule_no_child_imports_is_allowed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row P14: P5's project under `PYTHONPYCACHEPREFIX`, linked to a copy of PyYAML that also
+    holds `pivot_unused.py`, a submodule that no child imports. At the link's path for that
+    submodule lies bytecode that CPython accepts for its file and that holds other code. Only
+    the modules a child holds are compared, so the link is allowed."""
+    prefix = tmp_path / "pycache"
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    package = _helper_pyyaml_copy(tmp_path, monkeypatch)
+    monkeypatch.syspath_prepend(root)
+    (package / "pivot_unused.py").write_text("VALUE = 1\n")
+    unused = _helper_link(root, "yaml", package) / "pivot_unused.py"
+    _helper_compile_other_code(
+        unused, _helper_cache_path(unused, monkeypatch, prefix), tmp_path / "scratch"
+    )
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+
+
+def test_a_link_to_a_library_compiled_without_debug_ranges_is_allowed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row P15: P5's project with no cache prefix, linked to a copy of PyYAML that
+    `python -X no_debug_ranges -m compileall` compiled: the link and the library read the same
+    bytecode files, so the link is allowed."""
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    package = _helper_pyyaml_copy(tmp_path, monkeypatch)
+    monkeypatch.syspath_prepend(root)
+    compiled = subprocess.run(
+        [sys.executable, "-X", "no_debug_ranges", "-m", "compileall", "-q", str(package)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    _helper_link(root, "yaml", package)
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+
+
+def test_a_link_checked_without_debug_ranges_and_then_with_them_is_allowed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row P16: P6's project, checked once with `PYTHONNODEBUGRANGES=1` and then without it.
+    Between the checks, a child of the first run writes the bytecode file beside the link with
+    no debug ranges, as `python -m py_compile` does here under that variable. The code is
+    compared without its location table, which that variable makes smaller, so the second
+    check allows the link."""
+    linked = _helper_stdlib_copy()
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    link = _helper_link(root, "copy.py", linked)
+    monkeypatch.setenv("PYTHONNODEBUGRANGES", "1")
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    ), "the first run"
+    compiled = subprocess.run(
+        [sys.executable, "-m", "py_compile", str(link)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    assert _helper_cache_path(link, monkeypatch).is_file()
+    monkeypatch.delenv("PYTHONNODEBUGRANGES")
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    ), "the second run reads the bytecode its child wrote"
+
+
+def test_a_link_to_pyyaml_with_its_extension_module_is_allowed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row P17: P5's project, where the installed PyYAML holds its extension `yaml._yaml`,
+    which `yaml/__init__.py` imports through `yaml.cyaml`. Neither loader gives a code object
+    for an extension, and its file is the same through the link, so the link is allowed."""
+    extension = importlib.util.find_spec("yaml._yaml")
+    assert extension is not None, "the installed PyYAML holds its extension"
+    assert isinstance(extension.loader, importlib.machinery.ExtensionFileLoader), extension
+    assert getattr(importlib.import_module("yaml"), "__with_libyaml__", False), (
+        "yaml.cyaml imports the extension"
+    )
+    linked = _helper_pyyaml_package()
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    _helper_link(root, "yaml", linked)
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+
+
+def test_a_link_added_between_two_checks_is_judged_with_every_child(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row P18: the first check of a project with a harmless root colorsys.py probes every
+    child; then the root gains `yaml/`, a link to the installed PyYAML package, as between two
+    runs of a watch session. The second check probes every child again and allows the link."""
+    linked = _helper_pyyaml_package()
+    root = _hidden_project(tmp_path, monkeypatch, {"colorsys.py": ""})
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    _helper_link(root, "yaml", linked)
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    ), "the link is judged at the second check"
+    assert [set(call.args[0]) for call in spy.call_args_list] == [
+        set(executor_core.POOL_CHILDREN),
+        set(executor_core.POOL_CHILDREN),
+    ]
+
+
+def test_bytecode_of_other_code_added_after_a_check_refuses_the_next_check(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row P19: in one process, P6's project is allowed; then the root's bytecode file for the
+    link gets bytecode that CPython accepts and that holds other code. The next check probes
+    every child again and refuses `copy.py`."""
+    item = f"copy.py would replace module 'copy' ({_hidden_description('copy')})"
+    linked = _helper_stdlib_copy()
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    link = _helper_link(root, "copy.py", linked)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    _helper_compile_other_code(link, _helper_cache_path(link, monkeypatch), tmp_path / "scratch")
+    _assert_hidden(root, (), [item])
+    assert [set(call.args[0]) for call in spy.call_args_list] == [
+        set(executor_core.POOL_CHILDREN),
+        set(executor_core.POOL_CHILDREN),
+    ]
 
 
 async def _hidden_engine(_ready: object) -> None:
@@ -2741,11 +3158,10 @@ def test_an_unlistable_folder_gives_no_candidate(
     spy.assert_not_called()
 
 
-def test_child_names_are_cached_across_pool_starts(
+def test_each_pool_start_probes_every_child(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Row 34: two checks of html and colorsys start one worker probe and one tracker probe,
-    and one manager probe for each check."""
+    """Row 34: two checks of html and colorsys start one probe of each child for each check."""
     root = _hidden_project(tmp_path, monkeypatch, {"html/__init__.py": "", "colorsys.py": ""})
     spy = mocker.spy(loaded_source, "_probe_children")
     for _ in range(2):
@@ -2753,8 +3169,8 @@ def test_child_names_are_cached_across_pool_starts(
             loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
         )
     assert [set(call.args[0]) for call in spy.call_args_list] == [
-        {"manager", "worker", "trackers"},
-        {"manager"},
+        set(executor_core.POOL_CHILDREN),
+        set(executor_core.POOL_CHILDREN),
     ]
 
 
