@@ -281,6 +281,23 @@ def git_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     return root, home
 
 
+def git_project_with_config(
+    tmp_path: pathlib.Path, files: Mapping[str, bytes]
+) -> tuple[pathlib.Path, pathlib.Path, dict[str, pathlib.Path]]:
+    """A ``git_project`` whose project (``"local"``) and global (``"global"``) config files hold
+    ``files``, by scope, with no file for a scope ``files`` leaves out; its root, its home and
+    each config file's path, by scope."""
+    root, home = git_project(tmp_path)
+    paths = {
+        "local": root / ".pivot" / "config.yaml",
+        "global": home / ".config" / "pivot" / "config.yaml",
+    }
+    for scope, raw_config in files.items():
+        paths[scope].parent.mkdir(parents=True, exist_ok=True)
+        paths[scope].write_bytes(raw_config)
+    return root, home, paths
+
+
 def dry_run_keep_going(
     root: pathlib.Path, home: pathlib.Path, *args: str
 ) -> tuple[dict[str, Any], str]:

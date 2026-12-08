@@ -90,8 +90,9 @@ Bytes and YAML-tagged scalars are checked through their URL content; bytes keep 
 as `b's3://***'`. JSON writes the same text value as ordinary output for both bytes and tagged
 scalars. A remote list, mapping or YAML set shows only its kind, without parsing its contents;
 this also covers a whole `remotes` list or set. Sets show as `a set` in both raw output and
-merged-config errors. Other stored values retain general free-text URL redaction; this does
-not add JSON serialization for every YAML kind.
+merged-config errors. Other stored values retain general free-text URL redaction. JSON writes
+every other value it cannot hold, such as a date, a timestamp or a set, as the text ordinary
+output shows ([`pivot config list`](../cli/index.md#pivot-config-list)).
 
 Pivot reads no credentials from a remote URL.
 Use each cloud's standard credential chain (see [Credentials](#credentials)).

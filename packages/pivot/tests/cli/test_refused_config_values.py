@@ -43,6 +43,12 @@ _WORKERS_CLAUSE = (
     + "expected Input should be a valid integer, unable to parse string as an integer"
 )
 
+# A key holding a URL whose password holds a space, where the URL user-info rule
+# (`display.redact_url_credentials`) ends the URL and hides nothing, and the parts of it no output
+# may show
+_URL_KEY = "foo.s3://u:SEC RET@b/x"
+_URL_KEY_PARTS = ("SEC", "RET", "b/x")
+
 _NO_REMOTES = "No remotes configured.\nUse 'pivot config set remotes.<name> <url>' to add one.\n"
 
 # Text no failing command prints: the CLI's words for an exception it does not handle, and
@@ -360,6 +366,17 @@ def test_a_refused_key_whose_value_is_a_mapping_is_named_in_its_file(
             + "resource 'GPU' is declared more than once",
             id="validator-rule-over-several-entries",
         ),
+        pytest.param(
+            b"cache: {dir: !!pairs [{a: &x [1]}, {b: *x}]}\n",
+            "Invalid config cache.dir in {file}: a list; expected Input should be a valid string",
+            id="value-holding-one-list-twice-by-its-kind",
+        ),
+        pytest.param(
+            b"cache: {dir: [&x sharedscalarname, *x]}\n",
+            "Invalid config cache.dir in {file}: ['sharedscalarname', 'sharedscalarname']; "
+            + "expected Input should be a valid string",
+            id="value-holding-one-text-twice-as-written",
+        ),
     ],
 )
 def test_a_refused_value_is_named_by_its_key_value_and_rule(
@@ -368,7 +385,9 @@ def test_a_refused_value_is_named_by_its_key_value_and_rule(
     """The key is the value's path up to its first list index (a list item is named by its
     list's key), the value is the one refused, and the rule is pydantic's message after
     `expected`, or a message one of Pivot's own validators raises alone, without pydantic's
-    `Value error, `."""
+    `Value error, `. A value that holds one list or mapping more than once, through aliases, at
+    any depth (in a `!!pairs` pair too), shows by its kind alone; one that holds one text twice
+    shows whole."""
     root, home = _helper_project(tmp_path, project_config)
 
     proc = helpers.run_pivot(root, home, "status")
@@ -469,6 +488,186 @@ def test_a_refused_value_whose_key_holds_a_newline_stays_on_one_line(
         f"Error: Invalid config remotes.*** in {project_file}: 's3://***'; "
         + "Invalid remote name '***': must be alphanumeric, hyphens, or underscores",
     )
+
+
+@pytest.mark.parametrize("args", _MERGED_READERS)
+def test_a_refused_value_whose_key_holds_a_url_names_the_key_up_to_its_first_scheme_separator(
+    tmp_path: pathlib.Path, args: tuple[str, ...]
+) -> None:
+    """Each command that reads the merged configuration names a refused resource whose name holds
+    `://` by its text up to the first `://`, then `***`: no part of the URL after it shows, a
+    password holding a space included."""
+    root, home = _helper_project(tmp_path, b"resources:\n  's3://u:SEC RET@b/x': notint\n")
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config resources.s3://*** in {_helper_project_file(root)}: 'notint'; "
+        + "expected Input should be a valid integer, unable to parse string as an integer",
+    )
+    output = proc.stdout + proc.stderr
+    assert [part for part in _URL_KEY_PARTS if part in output] == [], output
+
+
+@pytest.mark.parametrize("args", _MERGED_READERS)
+def test_a_refused_mapping_shows_each_key_up_to_its_first_scheme_separator(
+    tmp_path: pathlib.Path, args: tuple[str, ...]
+) -> None:
+    """A refused resource mapping, two names the model's resource-name rule makes equal, shows
+    each of its keys that holds `://` by its text up to the first `://`, then `***`, keeping
+    every entry, and so does the rule that names a resource declared twice, in each command
+    that reads the merged configuration."""
+    root, home = _helper_project(
+        tmp_path, b"resources:\n  's3://u:SEC RET@b/x': 1\n  's3://u:sec ret@b/x': 2\n"
+    )
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config resources in {_helper_project_file(root)}: "
+        + "{'s3://***': 1, 's3://***': 2}; resource 's3://***' is declared more than once",
+    )
+    output = proc.stdout + proc.stderr
+    assert [part for part in (*_URL_KEY_PARTS, "sec ret") if part in output] == [], output
+
+
+def test_a_refused_set_shows_each_member_up_to_its_first_scheme_separator(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A refused YAML `!!set` shows as `{<member>, …}`, each member that holds `://` by its text
+    up to the first `://`, then `***`. (A refused `default_remote` shows by its kind alone.)"""
+    root, home = _helper_project(tmp_path, b"cache:\n  dir: !!set {'s3://u:SEC RET@b/x': null}\n")
+
+    proc = helpers.run_pivot(root, home, "config", "list")
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config cache.dir in {_helper_project_file(root)}: "
+        + "{'s3://***'}; expected Input should be a valid string",
+    )
+    output = proc.stdout + proc.stderr
+    assert [part for part in _URL_KEY_PARTS if part in output] == [], output
+
+
+# Resource names the model refuses as keys, as they are not text, each holding a URL whose
+# password holds a space: a name under a tag YAML does not define, and a complex key, a list or
+# a mapping, which ruamel reads as a tuple and as a mapping
+_TAGGED_URL_RESOURCE_NAME = b"resources:\n  !custom 's3://u:SEC RET@b/x': 1\n"
+_LIST_URL_RESOURCE_NAME = b"resources:\n  ? ['a', 's3://u:SEC RET@b/x']\n  : 1\n"
+_MAPPING_URL_RESOURCE_NAME = b"resources:\n  ? {'s3://u:SEC RET@b/x': 1}\n  : 1\n"
+_NOT_A_RESOURCE = b"core:\n  max_workers: 2\n"
+_NAME_RULE = "expected Input should be a valid string"
+
+
+@pytest.mark.parametrize("args", _MERGED_READERS)
+@pytest.mark.parametrize(
+    ("project_config", "global_config", "clause"),
+    [
+        pytest.param(
+            _TAGGED_URL_RESOURCE_NAME,
+            None,
+            f"Invalid config resources in {{project_file}}: 's3://***'; {_NAME_RULE}",
+            id="tagged-name",
+        ),
+        pytest.param(
+            _NOT_A_RESOURCE,
+            _TAGGED_URL_RESOURCE_NAME,
+            f"Invalid config resources in {{global_file}}: 's3://***'; {_NAME_RULE}",
+            id="tagged-name-in-the-global-file",
+        ),
+        pytest.param(
+            _LIST_URL_RESOURCE_NAME,
+            None,
+            f"Invalid config resources in {{project_file}}: ('a', 's3://***; {_NAME_RULE}",
+            id="list-name",
+        ),
+        pytest.param(
+            _NOT_A_RESOURCE,
+            _LIST_URL_RESOURCE_NAME,
+            f"Invalid config resources in {{global_file}}: ('a', 's3://***; {_NAME_RULE}",
+            id="list-name-in-the-global-file",
+        ),
+        pytest.param(
+            _MAPPING_URL_RESOURCE_NAME,
+            None,
+            "Invalid config resources in {project_file}: "
+            + f"ordereddict({{{{'s3://***; {_NAME_RULE}",
+            id="mapping-name",
+        ),
+    ],
+)
+def test_a_refused_resource_name_that_is_not_text_shows_by_the_key_rule(
+    tmp_path: pathlib.Path,
+    args: tuple[str, ...],
+    project_config: bytes,
+    global_config: bytes | None,
+    clause: str,
+) -> None:
+    """The model refuses a resource name that is not text as a key, and each command that reads
+    the merged configuration shows that key as the value refused by the config key rule, a
+    tagged name as its text first: no part of a URL after its first `://` shows, whichever file
+    holds it."""
+    root, home = _helper_project(tmp_path, project_config, global_config)
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_fails_with(
+        proc,
+        "Error: "
+        + clause.format(
+            project_file=_helper_project_file(root), global_file=_helper_global_file(home)
+        ),
+    )
+    output = proc.stdout + proc.stderr
+    assert [part for part in _URL_KEY_PARTS if part in output] == [], output
+
+
+@pytest.mark.parametrize("args", _MERGED_READERS)
+def test_a_refused_pairs_value_shows_each_pair_s_key_by_the_key_rule(
+    tmp_path: pathlib.Path, args: tuple[str, ...]
+) -> None:
+    """A refused YAML `!!pairs`, which ruamel reads as a list of (key, value) pairs, shows each
+    pair as `(<key>, <value>)`, its key by the config key rule, in each command that reads the
+    merged configuration."""
+    root, home = _helper_project(tmp_path, b"resources: !!pairs [{'s3://u:SEC RET@b/x': 1}]\n")
+
+    proc = helpers.run_pivot(root, home, *args)
+
+    _helper_fails_with(
+        proc,
+        f"Error: Invalid config resources in {_helper_project_file(root)}: "
+        + "[('s3://***', 1)]; expected Input should be a valid dictionary",
+    )
+    output = proc.stdout + proc.stderr
+    assert [part for part in _URL_KEY_PARTS if part in output] == [], output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("get", _URL_KEY), id="get"),
+        pytest.param(("set", _URL_KEY, "v"), id="set"),
+        pytest.param(("unset", _URL_KEY), id="unset"),
+    ],
+)
+def test_an_unknown_key_that_holds_a_url_is_named_up_to_its_first_scheme_separator(
+    tmp_path: pathlib.Path, args: tuple[str, ...]
+) -> None:
+    """`config get`, `config set` and `config unset` refuse a key they do not know, naming it by
+    its text up to the first `://`, then `***`, and change neither file."""
+    project_config = b"core:\n  max_workers: 2\n"
+    global_config = b"core:\n  max_workers: 3\n"
+    root, home = _helper_project(tmp_path, project_config, global_config)
+
+    proc = helpers.run_pivot(root, home, "config", *args)
+
+    _helper_fails_with(proc, "Error: Unknown config key: 'foo.s3://***'")
+    output = proc.stdout + proc.stderr
+    assert [part for part in _URL_KEY_PARTS if part in output] == [], output
+    assert _helper_project_file(root).read_bytes() == project_config, "Refusal wrote config"
+    assert _helper_global_file(home).read_bytes() == global_config, "Refusal wrote config"
 
 
 def test_a_value_the_model_takes_leaves_each_command_as_it_was(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,7 @@ import conftest
 from pivot import import_artifact
 from pivot.remote import github
 from tests import helpers
+from tests.cli import config_file_cases
 
 if TYPE_CHECKING:
     import pathlib
@@ -268,3 +270,64 @@ def test_import_refuses_a_source_config_with_a_duplicate_key(
     assert not (consumer / "got.txt.pvt").exists()
     assert "Traceback" not in output, output
     assert result.stderr.count(_WARNING) == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("text", "stderr"),
+    [
+        pytest.param(
+            "foo: *s3://u:wJalr/K7MDENG@bucket/x\n",
+            re.escape(
+                "Error: Invalid YAML in remote config: found undefined alias 's3://***'\n"
+                + '  in "<file>", line 1, column 6\n'
+            ),
+            id="undefined-alias-named-by-the-key-rule",
+        ),
+        pytest.param(
+            "a: &s3://u:wJalr/K7MDENG@bucket/x 1\nb: &s3://u:wJalr/K7MDENG@bucket/x 2\n",
+            # Python starts a warning with the file and line of ruamel's code that composes the
+            # node, and ends it with that line of code
+            r"\S+: ReusedAnchorWarning: \n"
+            + re.escape(
+                "found duplicate anchor 's3://***'\n"
+                + 'first occurrence   in "<file>", line 1, column 4\n'
+                + 'second occurrence   in "<file>", line 2, column 4\n'
+            )
+            + r"  \S.*\n"
+            + re.escape("Error: Remote config has no remotes\n"),
+            id="anchor-given-twice-named-by-the-key-rule",
+        ),
+        pytest.param(
+            "foo: [1, 2\n",
+            re.escape(
+                "Error: Invalid YAML in remote config: while parsing a flow sequence\n"
+                + '  in "<file>", line 1, column 6\n'
+                + "expected ',' or ']', but got '<stream end>'\n"
+                + '  in "<file>", line 2, column 1\n'
+            ),
+            id="parser-error",
+        ),
+        pytest.param(
+            config_file_cases.LIST_KEY_OF_A_LONG_TEXT_TWICE.decode(),
+            re.escape(
+                "Error: Invalid YAML in remote config: duplicate key (a list) at lines 3 and 5\n"
+            ),
+            id="list-key-twice-named-by-its-kind",
+        ),
+    ],
+)
+def test_import_marks_a_source_config_error_by_line_and_column_alone(
+    tmp_path: pathlib.Path, text: str, stderr: str
+) -> None:
+    """`pivot import` reads the source config as a config file is read: an undefined alias, an
+    anchor given twice and a parser error name each line and column they mark and show no line
+    of the config, so an alias's or anchor's name shows by the config key rule alone, and a key
+    that is a list, held twice, shows by its kind and its lines alone. The import fails, exit 1,
+    with nothing on stdout, and reads no lock."""
+    result, consumer = _helper_import(tmp_path, text)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout == "", result.stdout
+    assert re.fullmatch(stderr, result.stderr), result.stderr
+    assert "wJalr" not in result.stdout + result.stderr, result.stdout + result.stderr
+    assert not (consumer / "got.txt.pvt").exists()
