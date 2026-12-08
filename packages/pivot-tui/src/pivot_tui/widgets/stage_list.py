@@ -10,8 +10,8 @@ import textual.css.query
 import textual.message
 import textual.widgets
 
-from pivot import display
 from pivot.types import StageStatus
+from pivot_tui import markup
 from pivot_tui.widgets import status
 
 if TYPE_CHECKING:
@@ -137,10 +137,8 @@ class StageGroupHeader(textual.widgets.Static):
         display_name = self._base_name
         if len(display_name) > name_width:
             display_name = display_name[: name_width - 1] + "…"
-        name_escaped = display.escape_markup(display_name)
 
-        text = f"{prefix}[bold]{name_escaped}[/]{suffix}"
-        self.update(text)
+        self.update(markup.content(f"{prefix}[bold]$name[/]{suffix}", name=display_name))
 
     def toggle_collapse(self) -> bool:  # pragma: no cover
         """Toggle collapsed state and return new state."""
@@ -200,7 +198,6 @@ class StageRow(textual.widgets.Static):
             display_name = f"@{self._info.variant}"
         else:
             display_name = self._info.name
-        name_escaped = display.escape_markup(display_name)
 
         # Format elapsed time (only for running/completed/failed); a template reads its expansion
         elapsed_str = ""
@@ -233,14 +230,13 @@ class StageRow(textual.widgets.Static):
 
         # Truncate name with ellipsis if too long
         if len(display_name) > name_width:
-            truncated_name = display_name[: name_width - 1] + "…"
-            name_escaped = display.escape_markup(truncated_name)
+            display_name = display_name[: name_width - 1] + "…"
 
         # Format: →  3  name                          1:23 ▶
-        text = f"{prefix}{name_escaped:<{name_width}} {elapsed_str}[{style}]{symbol}[/]"
+        template = f"{prefix}$name {elapsed_str}[{style}]{symbol}[/]"
         if self._is_selected:
-            text = f"[bold]{text}[/]"
-        self.update(text)
+            template = f"[bold]{template}[/]"
+        self.update(markup.content(template, name=display_name.ljust(name_width)))
 
     def on_mount(self) -> None:  # pragma: no cover
         self.update_display()
@@ -588,11 +584,14 @@ class StageListPanel(textual.containers.VerticalScroll):
                 ]
             )
             summary = _build_status_summary(counts)
-            text = f"[bold]Stages ({visible}/{total})[/]{summary} [dim]/{display.escape_markup(self._filter_text)}[/]"
+            header.update(
+                markup.content(
+                    f"[bold]Stages ({visible}/{total})[/]{summary} [dim]/$filter[/]",
+                    filter=self._filter_text,
+                )
+            )
         else:
-            text = self._format_header()
-
-        header.update(text)
+            header.update(self._format_header())
 
     def get_visible_stage_names(self) -> list[str]:
         """Return stage names that are currently visible (not filtered out or collapsed)."""

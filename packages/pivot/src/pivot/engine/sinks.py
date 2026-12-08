@@ -96,7 +96,7 @@ def _format_skip_group_line(
     return f"[dim]  [{range_text}] ○ {count} {category.value}[/dim]"
 
 
-def _format_error_detail(reason: str, *, total: int) -> list[str]:
+def _format_error_detail(reason: str, *, total: int) -> list[rich.text.Text]:
     total_digits = len(str(total))
     counter_sample = f"[{1:>{total_digits}}/{total}]"
     indent = " " * (2 + len(counter_sample) + 3)
@@ -104,7 +104,8 @@ def _format_error_detail(reason: str, *, total: int) -> list[str]:
     # escaped line by line and any URL credential in it is hidden.
     safe = display.redact_url_credentials(reason)
     return [
-        f"{indent}[dim red]{display.escape_markup(line)}[/dim red]" for line in safe.split("\n")
+        rich.text.Text.assemble(indent, display.rich_text(line, "dim red"))
+        for line in safe.split("\n")
     ]
 
 
@@ -113,18 +114,18 @@ def _format_expansion_line(event: StagesExpanded) -> str:
     removed because its key left the plan; its instances print as any stage does."""
     count = len(event["stages"])
     noun = "stage" if count == 1 else "stages"
-    line = f"{display.escape_markup(event['template'])}: expanded into {count} {noun}"
+    line = f"{display.escape_control(event['template'])}: expanded into {count} {noun}"
     if "removed" not in event:
         return line
     removed = event["removed"]
     whose = "whose key left" if len(removed) == 1 else "whose keys left"
-    return f"{line}; removed {display.escape_markup(', '.join(removed))}, {whose} the plan"
+    return f"{line}; removed {display.escape_control(', '.join(removed))}, {whose} the plan"
 
 
 def _format_removal_line(event: InstancesRemoved) -> str:
     """The one line that names the instances a run removed of a stage that is no longer mapped."""
-    removed = display.escape_markup(", ".join(event["removed"]))
-    return f"{display.escape_markup(event['stage'])}: no longer mapped; removed {removed}"
+    removed = display.escape_control(", ".join(event["removed"]))
+    return f"{display.escape_control(event['stage'])}: no longer mapped; removed {removed}"
 
 
 def _categorize(event: StageCompleted) -> DisplayCategory:
@@ -161,26 +162,27 @@ def _report_order(events: list[StageCompleted]) -> list[StageCompleted]:
 # A stage's or a user's text prints with ``highlight=False``: Rich's default highlighter takes time
 # in the square of a run of word characters, so one long word in a reason or an output line would
 # take minutes to print. Pivot's own lines keep the highlighter, and every line keeps the colours
-# its markup sets.
+# Pivot sets.
 
 
 def _print_log_line(console: rich.console.Console, event: LogLine) -> None:
     """Stream a stage's output line (``--show-output``), its stderr in red."""
     stage = event["stage"]
-    line = display.escape_markup(event["line"])
-    if event["is_stderr"]:
-        console.print(f"[dim red]\\[{stage}] {line}[/dim red]", highlight=False)
-    else:
-        console.print(f"[dim]\\[{stage}] {line}[/dim]", highlight=False)
+    style = "dim red" if event["is_stderr"] else "dim"
+    line = rich.text.Text.assemble(f"[{stage}] ", display.rich_text(event["line"]), style=style)
+    console.print(line, highlight=False)
 
 
 def _print_diagnostic(console: rich.console.Console, event: EngineDiagnostic) -> None:
     """Print an engine diagnostic, its message and its detail with any URL credential hidden."""
-    msg = display.escape_markup(display.redact_url_credentials(event["message"]))
-    console.print(f"[yellow bold]⚠ Engine diagnostic:[/yellow bold] {msg}", highlight=False)
+    msg = display.rich_text(display.redact_url_credentials(event["message"]))
+    console.print(
+        rich.text.Text.assemble(("⚠ Engine diagnostic:", "yellow bold"), " ", msg),
+        highlight=False,
+    )
     if raw_detail := event["detail"]:
-        detail = display.escape_markup(display.redact_url_credentials(raw_detail))
-        console.print(f"  [dim]{detail}[/dim]", highlight=False)
+        detail = display.rich_text(display.redact_url_credentials(raw_detail), "dim")
+        console.print(rich.text.Text.assemble("  ", detail), highlight=False)
 
 
 def _print_completions(
@@ -254,8 +256,10 @@ def _print_completions(
                 stage_log = logs.get(event["stage"], [])
                 if stage_log:
                     for log_line in stage_log:
-                        escaped = display.escape_markup(log_line)
-                        console.print(f"          [dim]{escaped}[/dim]", highlight=False)
+                        line = rich.text.Text.assemble(
+                            "          ", display.rich_text(log_line, "dim")
+                        )
+                        console.print(line, highlight=False)
                 if detail := _console_reason(event):
                     for line in _format_error_detail(detail, total=total):
                         console.print(line, soft_wrap=True, highlight=False)
@@ -266,8 +270,10 @@ def _print_completions(
                     for line, count in buffered.stage.items()
                 ]
                 for warning_line in [*buffered.lossy_outputs, *stage_lines]:
-                    escaped = display.escape_markup(warning_line)
-                    console.print(f"          [yellow]{escaped}[/yellow]", highlight=False)
+                    line = rich.text.Text.assemble(
+                        "          ", display.rich_text(warning_line, "yellow")
+                    )
+                    console.print(line, highlight=False)
                 if buffered.dropped:
                     console.print(
                         f"          [yellow]… {buffered.dropped} more warnings "
@@ -344,9 +350,9 @@ class StaticConsoleSink:
             case "engine_diagnostic":
                 _print_diagnostic(self._console, event)
             case "stages_expanded":
-                self._console.print(_format_expansion_line(event))
+                self._console.print(_format_expansion_line(event), markup=False, emoji=False)
             case "instances_removed":
-                self._console.print(_format_removal_line(event))
+                self._console.print(_format_removal_line(event), markup=False, emoji=False)
             case "engine_state_changed":
                 # ACTIVE starts a run and IDLE ends one; each run gets its own report.
                 self._finish_run()
@@ -524,9 +530,9 @@ class LiveConsoleSink:
             case "engine_diagnostic":
                 _print_diagnostic(self._console, event)
             case "stages_expanded":
-                self._console.print(_format_expansion_line(event))
+                self._console.print(_format_expansion_line(event), markup=False, emoji=False)
             case "instances_removed":
-                self._console.print(_format_removal_line(event))
+                self._console.print(_format_removal_line(event), markup=False, emoji=False)
             case "engine_state_changed":
                 # ACTIVE starts a run and IDLE ends one; each run gets its own display.
                 self._finish_run()
