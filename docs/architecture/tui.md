@@ -193,7 +193,7 @@ Stage names, log lines, paths, parameter values, hashes, history reasons, filter
 - **Notifications:** dynamic messages pass `markup=False`. Server errors use `pivot.display.escape_control` with line breaks kept.
 - **The pipeline-error line:** watch mode shows why a reload failed in a `Static` with markup turned off. The error uses `pivot.display.safe_message`, which keeps its line breaks and hides a URL's user-info, as the console's log line of the same error does.
 
-These helpers show control characters as visible `\xNN` text.
+These helpers show control characters as visible `\xNN` or `\uNNNN` text.
 
 ## Keyboard Shortcuts
 

@@ -6,7 +6,6 @@ import dataclasses
 import json
 import math
 import pathlib
-import re
 import subprocess
 import sys
 import time
@@ -188,10 +187,82 @@ def test_escape_control_keep_newlines_keeps_only_newlines() -> None:
     assert display.escape_control("a\nb\tc\x1bd", keep_newlines=True) == "a\nb\\x09c\\x1bd"
 
 
+# The code points Pivot treats as control characters: Unicode category Cc (the C0 controls, DEL
+# and the C1 controls), and the 11 that reorder or break a line (`helpers.LAYOUT_CONTROLS`)
+_CONTROL_CODE_POINTS = frozenset(
+    {
+        *range(0x20),
+        *range(0x7F, 0xA0),
+        *range(0x202A, 0x202F),
+        *range(0x2066, 0x206A),
+        0x2028,
+        0x2029,
+    }
+)
+
+
 def test_escape_control_output_holds_no_control_character() -> None:
-    every_control = "".join(chr(code) for code in [*range(0x20), 0x7F, *range(0x80, 0xA0)])
+    every_control = "".join(chr(code) for code in sorted(_CONTROL_CODE_POINTS))
     escaped = display.escape_control(every_control)
-    assert re.search(r"[\x00-\x1f\x7f-\x9f]", escaped) is None, escaped
+    assert [char for char in escaped if ord(char) in _CONTROL_CODE_POINTS] == [], escaped
+
+
+def test_the_control_set_is_c0_del_c1_and_the_eleven_layout_characters() -> None:
+    """Over every code point, the set the control pattern takes is exactly the 65 of category Cc
+    and the 11 that reorder or break a line: no mark, joiner or soft hyphen."""
+    taken = {
+        code
+        for code in range(sys.maxunicode + 1)
+        if display.CONTROL_CHARACTER.fullmatch(chr(code)) is not None
+    }
+    assert len(_CONTROL_CODE_POINTS) == 76
+    assert taken == _CONTROL_CODE_POINTS, [
+        f"U+{code:04X}" for code in sorted(taken ^ _CONTROL_CODE_POINTS)
+    ]
+
+
+@pytest.mark.parametrize("keep_newlines", [False, True], ids=["one-line", "keep-newlines"])
+@pytest.mark.parametrize("character", helpers.LAYOUT_CONTROLS)
+def test_escape_control_writes_each_layout_control_as_a_unicode_escape(
+    character: str, keep_newlines: bool
+) -> None:
+    r"""A character that reorders or breaks a line is written as a backslash, `u` and four
+    lower-case hex digits (`\u202e`), also where newlines are kept."""
+    escaped = display.escape_control(f"a{character}b", keep_newlines=keep_newlines)
+    assert escaped == f"a\\u{ord(character):04x}b", escaped
+
+
+@pytest.mark.parametrize("character", helpers.LAYOUT_CONTROLS)
+def test_each_reader_of_the_control_set_treats_a_layout_control_as_a_control(
+    character: str,
+) -> None:
+    """A log line, a renderable and a remote name never carry a character that reorders or breaks
+    a line: the first two escape it, and a name holding it shows as ***."""
+    text = f"a{character}b"
+    assert character not in display.safe_message(text), display.safe_message(text)
+    assert character not in display.escape_markup(text), display.escape_markup(text)
+    assert display.redact_remote_name(text) == "***"
+
+
+@pytest.mark.parametrize("keep_newlines", [False, True], ids=["one-line", "keep-newlines"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("a\u200eb", id="left-to-right-mark"),
+        pytest.param("a\u200fb", id="right-to-left-mark"),
+        pytest.param("a\u061cb", id="arabic-letter-mark"),
+        pytest.param("a\u200db", id="zero-width-joiner"),
+        pytest.param("a\u00adb", id="soft-hyphen"),
+        pytest.param("שלום", id="hebrew-text"),
+    ],
+)
+def test_escape_control_keeps_marks_joiners_soft_hyphens_and_rtl_text(
+    text: str, keep_newlines: bool
+) -> None:
+    """The format characters ordinary text holds, and right-to-left text, stay as written, and a
+    remote name holding them shows as written."""
+    assert display.escape_control(text, keep_newlines=keep_newlines) == text
+    assert display.redact_remote_name(text) == text
 
 
 def test_safe_message_escapes_then_redacts() -> None:

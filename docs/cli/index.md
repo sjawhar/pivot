@@ -58,13 +58,21 @@ All commands support:
   shows only `<scheme>://***`, or `***` when it has no `://` or the text before it is not a
   scheme, with no bucket or prefix, whatever the reason Pivot refuses it. These remote masks
   also apply to raw config inspection. Refused remote values that are neither text nor bytes
-  show only their kind in validation errors (see `config list`).
-  An scp-like `git@host:path` is not a URL and prints as typed.
+  show only their kind in validation errors (see `config list`). An scp-like `git@host:path` is
+  not a URL: the URL rule leaves it as typed, but as a remote URL or a remote name it shows as
+  `***` (`***:<n>` for the name of a `remotes` entry in a raw listing). A remote name that no
+  remote has, given to `--remote` or read from `default_remote` (in this project, or in the
+  source repository of `pivot import`), shows as `***` in the error when it holds `@`, `:`, `/`
+  or a control character, and as written otherwise:
+  `pivot push --remote 's3://u:pw@bucket/x'` prints `Error: Remote '***' not found`.
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
   character as visible text (`\x1b`), tab and newline included, so one value stays on one line
-  and a crafted repository cannot drive the terminal. `--json` output is unchanged: JSON escapes
-  these characters itself.
+  and a crafted repository cannot drive the terminal. Control characters here are C0 (U+0000
+  to U+001F), DEL (U+007F), C1 (U+0080 to U+009F), and the 11 Unicode layout characters U+202A
+  to U+202E, U+2066 to U+2069, U+2028 and U+2029. A code point below 0x100 prints as `\xNN`;
+  the others print as `\uNNNN` with lower-case hexadecimal digits (`\u202e` for U+202E).
+  `--json` output is unchanged: JSON escapes these characters itself.
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
   [CI Integration](../guides/ci-integration.md#pivot-status-json).
@@ -998,6 +1006,14 @@ pivot fetch [TARGETS...] [OPTIONS]
 
 Import a stage output from another Pivot repository.
 
+Import reads only the source config's default remote and `core.state_dir`, refuses a default
+remote URL that is not text by its kind, and ignores a non-null `core.state_dir` that is not
+text with a warning that names its kind.
+
+Import accepts text URLs written with YAML anchors, aliases, or block scalars that strip their
+final newline (`|-`, `>-`). It records them as plain text in the `.pvt` sidecar without changing
+their URL content.
+
 ```bash
 pivot import REPO_URL ARTIFACT --out PATH [OPTIONS]
 ```
@@ -1117,12 +1133,14 @@ value, shows only its kind, never its contents: `null`, `a boolean`, `an integer
 `a list`, `a mapping`, `a set`, `a tagged value` (a YAML scalar under a tag YAML does not define), or
 `a value of type <type>`. Only an `s3://` bucket part in S3's access point ARN form allows `:`
 (see [Remote Storage](../guides/remote-storage.md#configure-a-remote)).
+Pivot checks each remote name against its whole text, so a name with a final newline is refused.
+A remote URL holding any control character is refused as a URL Pivot cannot parse.
 A refused remote name shows as written only when it holds no `@`, `:`, `/` or control character
-(C0, DEL or C1). Any other refused name shows as `***`: in the dotted key (`remotes.***`) and the
-rule of a merged-config refusal, and as `'***'` in a `config set remotes.<name>` refusal. The
-`Unknown config key` errors from `config get` and `config unset` use the same plain `remotes.***`
-mask and still exit 1. Harmless invalid names such as `my.remote!`, `bad name` and `[key]` remain
-visible.
+(as defined under [Global Options](#global-options)). Any other refused name shows as `***`: in
+the dotted key (`remotes.***`) and the rule of a merged-config refusal, and as `'***'` in a
+`config set remotes.<name>` refusal. The `Unknown config key` errors from `config get` and
+`config unset` use the same plain `remotes.***` mask and still exit 1. Harmless invalid names
+such as `my.remote!`, `bad name` and `[key]` remain visible.
 A `cache.dir` that holds a NUL byte is a value the model refuses, since no command
 can use it. Pivot reads and writes each config file as UTF-8, whatever the
 codec of the locale. A config file that holds a byte that is not UTF-8 fails each command that
@@ -1155,8 +1173,14 @@ including a whole `remotes` list or set; its contents are not parsed. A set show
 Bytes and YAML-tagged scalars are checked through their URL text: valid URLs stay whole, and
 unsafe ones are masked. Bytes keep the `b'...'` text form, such as `b's3://good/x'` or
 `b's3://***'`. JSON writes bytes and tagged scalars as the same text that ordinary output
-shows. These conversions do not add general JSON support for every other YAML kind. Other
-stored values keep the free-text URL redaction described under [Global Options](#global-options).
+shows. These conversions do not add general JSON support for every other YAML kind. The
+`default_remote` value follows the remote name rule in `config set`, `config get` and
+`config list`, text and JSON, merged or raw: text that holds `@`, `:`, `/` or a control
+character shows as `***`, other text as written, and a value that is not text, such as a list or
+a mapping, only its kind, as one value, also in a merged-config refusal; the merged
+configuration reads bytes as text. The file keeps the value as written. Other stored values
+keep the free-text URL redaction described under
+[Global Options](#global-options).
 
 ---
 
@@ -1188,7 +1212,8 @@ under valid keys; invalid keys remain errors with exit 1. An unsafe remote name 
 `Unknown config key` error shows as `remotes.***`, without an ordinal.
 A missing value stays `(not set)` in text and `null` in JSON. For bytes and YAML-tagged scalars,
 `--json` writes the exact text value that ordinary output shows, including the `b'...'`
-wrapper for bytes.
+wrapper for bytes. A `default_remote` value that is not text, bytes and tagged scalars
+included, shows only its kind in text and JSON (see [`pivot config list`](#pivot-config-list)).
 
 ---
 

@@ -360,7 +360,8 @@ def test_import_rejects_source_without_usable_remote(
 def test_import_warns_on_non_string_default_remote(
     runner: click.testing.CliRunner, source: _Source, bucket: _Bucket, consumer: pathlib.Path
 ) -> None:
-    """``default_remote: 7`` is a config mistake: warn (key, value, repo), then use the sole remote."""
+    """``default_remote: 7`` is a config mistake: warn (key, value's kind, repo), then use the sole
+    remote."""
     source.write(
         ".pivot/config.yaml",
         yaml.safe_dump({"remotes": {"origin": bucket.url}, "default_remote": 7}),
@@ -375,12 +376,85 @@ def test_import_warns_on_non_string_default_remote(
     assert result.exit_code == 0, result.output
     warning = next((line for line in result.output.splitlines() if "default_remote" in line), None)
     assert warning is not None, f"the warning must name the bad config key:\n{result.output}"
-    assert "got 7" in warning, "the warning must name the bad value"
+    assert "got an integer" in warning, "the warning must name the bad value's kind"
     assert str(source.root) in warning, "the warning must name the source repo"
     assert (consumer / "total.txt").read_bytes() == b"only remote", "falls back to the sole remote"
     pvt_data = track.read_pvt_file(consumer / "total.txt.pvt")
     assert pvt_data is not None and "source" in pvt_data
     assert pvt_data["source"]["remote"] == bucket.url
+
+
+# A source default remote that YAML reads as text, written in a form whose round-trip value is a
+# subclass of str (an anchor, an alias of one, a block scalar that strips its final newline). The
+# source project's own reads take each one (`pivot remote list` lists it).
+_SOURCE_REMOTE_AS_YAML_TEXT = pytest.mark.parametrize(
+    "config_text",
+    [
+        pytest.param("remotes:\n  origin: &url {url}\n", id="anchored"),
+        pytest.param("url: &url {url}\nremotes:\n  origin: *url\n", id="alias"),
+        pytest.param("remotes:\n  origin: |-\n    {url}\n", id="literal-block"),
+        pytest.param("remotes:\n  origin: >-\n    {url}\n", id="folded-block"),
+    ],
+)
+
+
+@_SOURCE_REMOTE_AS_YAML_TEXT
+def test_import_reads_a_source_default_remote_written_in_any_yaml_text_form(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    bucket: _Bucket,
+    consumer: pathlib.Path,
+    config_text: str,
+) -> None:
+    """The import downloads from such a remote and records it in the .pvt as its text."""
+    source.write(".pivot/config.yaml", config_text.format(url=bucket.url))
+    source.write_lock("smoke/total", {None: types.FileHash(hash=bucket.put(b"text remote"))})
+    head = source.commit("default remote as YAML text")
+
+    data_path = _helper_import(runner, source, "smoke/total", "total.txt")
+
+    assert data_path.read_bytes() == b"text remote"
+    pvt_data = track.read_pvt_file(track.get_pvt_path(data_path))
+    assert pvt_data is not None and "source" in pvt_data
+    assert pvt_data["source"]["remote"] == bucket.url
+    assert pvt_data["source"]["rev_lock"] == head
+
+
+@pytest.mark.parametrize(
+    ("default_remote", "kind"),
+    [
+        pytest.param('["s3://u:SEC RET@bucket/x"]', "a list", id="list"),
+        pytest.param("7", "an integer", id="integer"),
+    ],
+)
+def test_import_names_a_default_remote_that_is_not_text_by_its_kind(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    consumer: pathlib.Path,
+    default_remote: str,
+    kind: str,
+) -> None:
+    """A source `default_remote` that is not text is ignored with a warning that names its kind,
+    not its items, and with two remotes there is then no default to import from."""
+    source.write(
+        ".pivot/config.yaml",
+        "remotes:\n  origin: s3://b/p\n  backup: s3://c/p\n"
+        + f"default_remote: {default_remote}\n",
+    )
+    source.commit("default_remote that is not a name")
+
+    result = runner.invoke(cli.cli, ["import", str(source.root), "x", "--rev", "HEAD"])
+
+    warning = (
+        f"Remote config default_remote in {source.root} must be a remote name, "
+        + f"got {kind}; ignoring it"
+    )
+    lines = result.output.splitlines()
+    assert result.exit_code == 1, result.output
+    assert "Error: Remote config has multiple remotes but no default_remote" in lines, result.output
+    assert warning in lines, result.output
+    assert [part for part in ("SEC", "RET") if part in result.output] == [], result.output
+    assert not (consumer / "x").exists(), "a failed import writes nothing"
 
 
 @pytest.mark.parametrize(
@@ -699,6 +773,33 @@ def test_update_records_new_revision_without_download_when_content_is_unchanged(
     assert f"Metadata updated: {data_path} ({old_head[:8]} → {new_head[:8]})" in result.output
     assert data_path.read_bytes() == b"v1"
     assert _helper_rev_lock(data_path) == new_head
+
+
+@_SOURCE_REMOTE_AS_YAML_TEXT
+def test_update_reads_a_source_default_remote_written_in_any_yaml_text_form(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    bucket: _Bucket,
+    consumer: pathlib.Path,
+    config_text: str,
+) -> None:
+    """An update of an import whose source now writes its default remote in such a form
+    downloads the new content and records the remote as its text."""
+    _helper_publish(source, bucket, "smoke/total", b"v1", "v1")
+    data_path = _helper_import(runner, source, "smoke/total", "total.txt")
+    source.write(".pivot/config.yaml", config_text.format(url=bucket.url))
+    source.write_lock("smoke/total", {None: types.FileHash(hash=bucket.put(b"version two"))})
+    new_head = source.commit("v2, default remote as YAML text")
+
+    result = runner.invoke(cli.cli, ["update", "total.txt"])
+
+    assert result.exit_code == 0, result.output
+    assert f"Updated: {data_path}" in result.output
+    assert data_path.read_bytes() == b"version two"
+    pvt_data = track.read_pvt_file(track.get_pvt_path(data_path))
+    assert pvt_data is not None and "source" in pvt_data
+    assert pvt_data["source"]["remote"] == bucket.url
+    assert pvt_data["source"]["rev_lock"] == new_head
 
 
 def test_update_downloads_changed_content_and_restores_a_deleted_file(

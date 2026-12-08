@@ -1,5 +1,6 @@
 """Helpers for literal terminal text, URL redaction, and strict JSON.
 
+A control character is one matched by ``CONTROL_CHARACTER``.
 Pass URLs printed in text output through ``redact_url_credentials``, and refused remote URLs
 through ``redact_remote_url``. For values read from files (``.pvt``, lock, config or remote
 listings), use ``escape_control`` for plain text, ``rich_text`` for styled Rich text, or
@@ -38,9 +39,14 @@ if TYPE_CHECKING:
 # "+", "." and "-", which cannot start a scheme.
 _URL_USER_INFO = re.compile(r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-9+.\-]*://)[^/ ]*@")
 
-# Unicode category Cc is exactly these code points: C0 controls, DEL and C1 controls.
-CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-_CONTROL_CHARACTER_BUT_NEWLINE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+# The control characters: the C0 controls, DEL and the C1 controls (Unicode category Cc), which
+# move the cursor or restyle a terminal, and the 11 characters that reorder or break a line of
+# text: the bidirectional embedding, override and isolate controls (U+202A to U+202E, U+2066 to
+# U+2069), which reverse or reorder what follows them on the line, and the line and paragraph
+# separators (U+2028, U+2029), which some terminals and editors show as a line break. The marks
+# U+200E, U+200F and U+061C, the joiner U+200D and the soft hyphen U+00AD are left as written:
+# ordinary text uses them (Hebrew and Arabic text, emoji), and an escape would change it.
+CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
 
@@ -106,15 +112,28 @@ def remote_value_kind(value: object) -> str:
 
 
 def escape_control(text: str, *, keep_newlines: bool = False) -> str:
-    r"""Write each control character in ``text`` as visible ``\xNN`` text.
+    r"""Write each control character in ``text`` as visible text.
 
-    Covers every C0 control (tab and newline included, so one value stays on one line), DEL and
-    every C1 control, so a value read from a file cannot move the cursor or restyle the terminal.
+    A code point below 0x100 is written ``\xNN`` and any other ``\uNNNN`` (``\u202e``). Covers
+    every C0 control (tab and newline included, so one value stays on one line), DEL, every C1
+    control and the 11 characters that reorder or break a line (``CONTROL_CHARACTER``), so a
+    value read from a file cannot move the cursor, restyle the terminal or rearrange its line.
     ``keep_newlines`` keeps each newline, for a whole message whose own line breaks are its
-    layout; every other control is still escaped.
+    layout; every other control character, the line and paragraph separators included, is still
+    escaped.
     """
-    pattern = _CONTROL_CHARACTER_BUT_NEWLINE if keep_newlines else CONTROL_CHARACTER
-    return pattern.sub(lambda match: f"\\x{ord(match.group()):02x}", text)
+    if keep_newlines:
+        return CONTROL_CHARACTER.sub(_escape_but_newline, text)
+    return CONTROL_CHARACTER.sub(_escape, text)
+
+
+def _escape(match: re.Match[str]) -> str:
+    code = ord(match.group())
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+def _escape_but_newline(match: re.Match[str]) -> str:
+    return "\n" if match.group() == "\n" else _escape(match)
 
 
 def safe_message(text: str) -> str:
@@ -133,7 +152,7 @@ def escape_markup(text: str) -> str:
     This escape keeps its output for older pivot-tui releases that still call it.
 
     Importing ``rich_patterns`` installs its linear patterns in Rich. It stays lazy because
-    ``path_policy`` and every worker import this module without needing Rich.
+    every worker imports this module without needing Rich.
     """
     from pivot import rich_patterns
 
@@ -143,7 +162,7 @@ def escape_markup(text: str) -> str:
 def rich_text(text: str, style: str = "") -> rich.text.Text:
     """Escape controls and build styled Rich text without parsing markup or emoji codes.
 
-    Rich strips only five C0 codes (BEL, BS, VT, FF, CR) from text, not ESC, DEL or C1
+    Rich strips only five C0 codes (BEL, BS, VT, FF, CR) from text, not ESC, DEL, C1 or line-layout
     controls. Escape controls before building the text so those codes cannot reach the terminal.
     """
     from pivot import rich_patterns

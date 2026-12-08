@@ -25,7 +25,7 @@ class RemoteScheme(enum.StrEnum):
 REMOTE_URL_FORMATS = "s3://bucket/prefix or gs://bucket/prefix"
 
 _REMOTE_URL_PATTERN = re.compile(
-    rf"^({'|'.join(re.escape(scheme) for scheme in RemoteScheme)})://([^/]+)(/.*)?$"
+    rf"({'|'.join(re.escape(scheme) for scheme in RemoteScheme)})://([^/]+)(/.*)?"
 )
 
 # Cloud Storage's bucket naming rules, checked for gs:// only: gcloud-aio-storage puts the bucket
@@ -46,21 +46,29 @@ _S3_ACCESS_POINT_ARN = re.compile(
 )
 
 
+def _unparsable_remote_url(shown: str) -> exceptions.InvalidRemoteURLError:
+    """The refusal of a remote URL Pivot cannot parse, the URL shown as ``shown``."""
+    return exceptions.InvalidRemoteURLError(
+        f"Invalid remote URL: {shown}. Expected format: {REMOTE_URL_FORMATS}"
+    )
+
+
 def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
     """Validate and parse an s3:// or gs:// remote URL. Returns (scheme, bucket, prefix).
 
-    Refuse a raw bucket part holding ``@``, or ``:`` unless it is an S3 access point ARN for
-    ``s3://``. A gs:// bucket must also follow Cloud Storage's naming rules. An s3:// URL is
-    otherwise accepted on the grammar alone, leaving the bucket to botocore. Every refusal shows
-    the URL as ``display.redact_remote_url`` gives it, with no text past its scheme, including
-    for library callers.
+    Refuse first a URL holding a character of ``display.CONTROL_CHARACTER`` anywhere, then a URL
+    the grammar does not match whole, each as a URL Pivot cannot parse. Then refuse a raw bucket
+    part holding ``@``, or ``:`` unless it is an S3 access point ARN for ``s3://``. A gs://
+    bucket must also follow Cloud Storage's naming rules. An s3:// URL is otherwise accepted on
+    the grammar alone, leaving the bucket to botocore. Every refusal shows the URL as
+    ``display.redact_remote_url`` gives it, with no text past its scheme, including for library
+    callers.
     """
-    match = _REMOTE_URL_PATTERN.match(url)
+    if display.CONTROL_CHARACTER.search(url):
+        raise _unparsable_remote_url(display.redact_remote_url(url))
+    match = _REMOTE_URL_PATTERN.fullmatch(url)
     if not match:
-        raise exceptions.InvalidRemoteURLError(
-            f"Invalid remote URL: {display.redact_remote_url(url)}. "
-            + f"Expected format: {REMOTE_URL_FORMATS}"
-        )
+        raise _unparsable_remote_url(display.redact_remote_url(url))
     scheme = RemoteScheme(match.group(1))
     bucket = match.group(2)
     is_s3_access_point = (
@@ -79,6 +87,13 @@ def validate_remote_url(url: str) -> tuple[RemoteScheme, str, str]:
         )
     prefix = (match.group(3) or "").lstrip("/")
     return scheme, bucket, prefix
+
+
+def validate_remote_value(value: object) -> tuple[RemoteScheme, str, str]:
+    """Validate and parse a remote value, refusing non-text values by their kind."""
+    if not isinstance(value, str):
+        raise _unparsable_remote_url(display.remote_value_kind(value))
+    return validate_remote_url(value)
 
 
 def _load_remotes() -> tuple[Mapping[str, str], str | None]:
@@ -101,30 +116,33 @@ def add_remote(name: str, url: str) -> None:
     validate_remote_url(url)
     key = f"remotes.{name}"
     config_io.set_config_value(key, config_models.validate_config_value(key, url))
-    logger.info(f"Added remote '{name}': {url}")
+    logger.info(f"Added remote '{display.redact_remote_name(name)}': {url}")
 
 
 def remove_remote(name: str) -> None:
     """Remove a remote from the project config, and the project's default remote when it
     names that remote, in one locked edit of the project file. A name the project file does
     not hold is refused, and the file is left as it is; when the global file holds it, the error
-    names that file and the command that removes the remote there."""
+    names that file and the command that removes the remote there. Each message shows the name
+    as ``display.redact_remote_name`` gives it."""
+    shown = display.redact_remote_name(name)
     with config_io.edit_config() as data:
         if not config_io.unset_nested(data, ["remotes", name]):
             global_path = config_files.get_global_config_path()
             if config_files.read_config_file_value(global_path, f"remotes.{name}")[0]:
                 raise exceptions.RemoteNotFoundError(
-                    f"Remote '{name}' is set in the global config {global_path}, not in the "
-                    + f"project config; remove it with 'pivot config unset --global remotes.{name}'"
+                    f"Remote '{shown}' is set in the global config {global_path}, not in the "
+                    + "project config; remove it with 'pivot config unset --global "
+                    + f"remotes.{shown}'"
                 )
-            raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
+            raise exceptions.RemoteNotFoundError(f"Remote '{shown}' not found")
         cleared = data.get("default_remote") == name
         if cleared:
             del data["default_remote"]
 
     if cleared:
-        logger.info(f"Cleared default remote (was '{name}')")
-    logger.info(f"Removed remote '{name}'")
+        logger.info(f"Cleared default remote (was '{shown}')")
+    logger.info(f"Removed remote '{shown}'")
 
 
 def list_remotes() -> dict[str, str]:
@@ -133,7 +151,8 @@ def list_remotes() -> dict[str, str]:
 
 
 def get_remote_url(name: str | None = None) -> str:
-    """Get URL for named remote or default remote."""
+    """Get URL for named remote or default remote; a name no remote has is refused, shown as
+    ``display.redact_remote_name`` gives it."""
     remotes, default = _load_remotes()
 
     if not remotes:
@@ -154,19 +173,23 @@ def get_remote_url(name: str | None = None) -> str:
                 )
 
     if name not in remotes:
-        raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
+        raise exceptions.RemoteNotFoundError(
+            f"Remote '{display.redact_remote_name(name)}' not found"
+        )
 
     return remotes[name]
 
 
 def set_default_remote(name: str) -> None:
     """Set the default remote in the project config; a name no remote has is refused before
-    anything is written."""
+    anything is written. Each message shows the name as ``display.redact_remote_name`` gives
+    it, and the file holds it as written."""
+    shown = display.redact_remote_name(name)
     if name not in list_remotes():
-        raise exceptions.RemoteNotFoundError(f"Remote '{name}' not found")
+        raise exceptions.RemoteNotFoundError(f"Remote '{shown}' not found")
 
     config_io.set_config_value("default_remote", name)
-    logger.info(f"Set default remote to '{name}'")
+    logger.info(f"Set default remote to '{shown}'")
 
 
 def get_default_remote() -> str | None:

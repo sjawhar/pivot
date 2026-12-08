@@ -65,6 +65,17 @@ def _redact_remote_value(value: Any) -> Any:
     return value
 
 
+def _redact_default_remote(value: object) -> str | None:
+    """Show a `default_remote` value as one value: text as `display.redact_remote_name` gives
+    it, any other value by its kind alone (`display.remote_value_kind`), and None (absent) as
+    None."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return display.redact_remote_name(value)
+    return display.remote_value_kind(value)
+
+
 def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
     """Prepare remote JSON, numbering unsafe names only when listing a raw file.
 
@@ -142,6 +153,11 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         # As `config get cache.dir` shows it: an unset value is this invocation's
         # `<state dir>/cache`, which the process-wide merged config does not hold.
         data["cache"]["dir"], _ = config.get_config_value("cache.dir")
+
+    # Masked as one value before the listing flattens it, so no key of a `default_remote` mapping
+    # becomes part of a shown key.
+    if "default_remote" in data:
+        data["default_remote"] = _redact_default_remote(data["default_remote"])
 
     if output_json:
         shown = {
@@ -261,6 +277,8 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
 
     if key.startswith("remotes."):
         value = _redact_remote_value(value)
+    elif key == "default_remote":
+        value = _redact_default_remote(value)
 
     if output_json:
         click.echo(display.to_json({"key": key, "value": _redact(value), "source": str(source)}))
@@ -288,7 +306,8 @@ def config_set(key: str, value: str, use_global: bool) -> None:
         raise click.ClickException(str(e)) from e
     for notice in notices:
         click.echo(notice)
-    click.echo(f"Set {key} = {_format_value(validated)} in {scope} config")
+    shown = _redact_default_remote(validated) if key == "default_remote" else validated
+    click.echo(f"Set {key} = {_format_value(shown)} in {scope} config")
 
 
 @config_cmd.command("unset")
