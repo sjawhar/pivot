@@ -921,3 +921,28 @@ def test_completion_without_a_shell_keeps_clicks_choice_list(
     assert result.stderr.endswith(
         b"Error: Missing argument '{bash|zsh|fish}'. Choose from:\n\tbash,\n\tzsh,\n\tfish\n"
     ), result
+
+
+@pytest.mark.parametrize("terminal", (False, True), ids=("pipe", "pty"))
+@pytest.mark.parametrize(
+    ("arguments", "status"),
+    ((("--bad",), 2), (("--help",), 0)),
+    ids=("usage-error", "help"),
+)
+def test_executable_name_controls_cannot_split_click_usage(
+    terminal_probe_driver: terminal_probe.Probe,
+    terminal: bool,
+    arguments: tuple[str, ...],
+    status: int,
+) -> None:
+    probe = terminal_probe_driver
+    executable = probe.work / "pivot\nforged\x1b[31m\u202e"
+    executable.symlink_to(probe.pivot)
+
+    result = probe.run(probe.work, *arguments, executable=str(executable), terminal=terminal)
+
+    assert result.status == status, result
+    output = result.stdout + result.stderr
+    assert b"\x1b" not in output and "\u202e".encode() not in output, result
+    assert b"\nforged" not in output, result
+    assert b"Usage: pivot\\x0aforged\\x1b[31m\\u202e [OPTIONS]" in output, result
