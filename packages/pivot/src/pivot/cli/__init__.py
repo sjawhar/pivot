@@ -12,7 +12,7 @@ import os
 import sys
 import traceback
 import warnings
-from typing import IO, TYPE_CHECKING, Any, TextIO, TypedDict, cast, override
+from typing import IO, TYPE_CHECKING, Any, Self, TextIO, TypedDict, cast, override
 
 import click
 
@@ -105,10 +105,19 @@ _LAZY_COMMANDS: dict[str, tuple[str, str, str]] = {
 
 
 _standalone_invocation = contextvars.ContextVar("standalone_invocation", default=False)
+# Set by the console entry point for its own ``PivotGroup.main`` call, which takes it: a call
+# nested inside that one finds it unset and restores what it found, as an embedder's call does.
+_console_call = contextvars.ContextVar("console_call", default=False)
+# Only the default error reporter uses this pair. Custom handlers still receive the emitted
+# copy, and no provenance is attached to either the record or a transport's wire payload.
+_terminal_emission: contextvars.ContextVar[tuple[logging.LogRecord, logging.LogRecord] | None] = (
+    contextvars.ContextVar("terminal_emission", default=None)
+)
 
 
 def is_standalone_invocation() -> bool:
-    """Return whether the console-script entry point invoked the current command."""
+    """Return whether the current command runs under the console-script entry point, which owns
+    the process."""
     return _standalone_invocation.get()
 
 
@@ -237,10 +246,16 @@ def _loggers() -> list[logging.Logger]:
 def _handle_terminal_record(
     self: logging.Handler, record: logging.LogRecord
 ) -> bool | logging.LogRecord:
-    """Apply handler filters to the original, then emit a prepared copy only to a terminal."""
+    """Apply handler filters to the original, then emit a prepared copy only to a terminal.
+
+    A copy that cannot be prepared (arguments the message cannot take, a ``__str__`` that
+    raises) goes through the handler's ``handleError``, as a failure inside its own ``emit``
+    does. RecursionError propagates in both cases.
+    """
     accepted = self.filter(record)
     if isinstance(accepted, logging.LogRecord):
         record = accepted
+    original = record
     if accepted:
         self.acquire()
         try:
@@ -252,11 +267,114 @@ def _handle_terminal_record(
                     or stream is sys.__stderr__
                     or stream is sys.__stdout__
                 ):
-                    record = _terminal_record(record)
-            self.emit(record)
+                    try:
+                        record = _terminal_record(record)
+                    except RecursionError:
+                        raise
+                    except Exception:  # what StreamHandler.emit reports
+                        self.handleError(record)
+                        return accepted
+            if record is original:
+                self.emit(record)
+            else:
+                token = _terminal_emission.set((record, original))
+                try:
+                    self.emit(record)
+                finally:
+                    _terminal_emission.reset(token)
         finally:
             self.release()
     return accepted
+
+
+def _handle_logging_error(self: logging.Handler, record: logging.LogRecord) -> None:
+    """Python's default error path, with safe stderr diagnostics and the record left unchanged."""
+    _ = self  # Preserve handleError(self=..., record=...) keyword calls.
+    active = _terminal_emission.get()
+    if active is not None and record is active[0]:
+        record = active[1]
+    # Like Python's handleError, this is called while handling the emit/preparation failure.
+    _report_logging_error(record, cast("BaseException", sys.exception()))
+
+
+def _report_logging_error(record: logging.LogRecord, error: BaseException) -> None:
+    """Write Python's default logging error report, escaping its outside text before layout.
+
+    The report always goes to ``sys.stderr``, including a nonterminal handler's report. The
+    error uses ``_shown_traceback``, the call stack uses ``_shown_frame``, and the message and
+    arguments are escaped without modifying the record. Respect ``logging.raiseExceptions``,
+    RecursionError from the message's repr, and OSError from stderr as Python does.
+    """
+    stderr = sys.stderr
+    if not (logging.raiseExceptions and stderr):
+        return
+    trace = error.__traceback__
+    # Skip the record-dispatch adapter as well as logging's frames to find the caller for
+    # preparation failures and failures caught inside StreamHandler.emit.
+    frame = None if trace is None else trace.tb_frame
+    package = os.path.dirname(logging.__file__)
+    while frame is not None and (
+        os.path.dirname(frame.f_code.co_filename) == package
+        or frame.f_code is _handle_terminal_record.__code__
+    ):
+        frame = frame.f_back
+    if frame is None:
+        origin = display.compose(
+            "Logged from file {filename}, line {lineno}\n",
+            filename=record.filename,
+            lineno=record.lineno,
+        )
+    else:
+        stack = traceback.StackSummary.from_list(
+            [_shown_frame(item) for item in traceback.extract_stack(frame)]
+        )
+        # Outside fields were escaped before Python supplied these layout separators.
+        origin = display.join("\n", "".join(stack.format()).split("\n"))
+    try:
+        report = display.compose(
+            "--- Logging error ---\n{trace}\nCall stack:\n{origin}",
+            trace=_shown_traceback(error, trace),
+            origin=origin,
+        )
+        stderr.write(display.terminal_message(report))
+        try:
+            details = display.compose(
+                "Message: {message}\nArguments: {arguments}\n",
+                message=repr(record.msg),
+                arguments=str(record.args),
+            )
+            stderr.write(display.terminal_message(details))
+        except RecursionError:  # Python's report lets it propagate
+            raise
+        except Exception:  # Python's own words for a message or arguments it cannot show
+            details = display.compose(
+                "Unable to print the message and arguments - possible formatting error.\n"
+                + "Use the traceback above to help find the error.\n"
+            )
+            stderr.write(display.terminal_message(details))
+    except OSError:  # Python's report gives up on a stream it cannot write
+        pass
+
+
+class _NativeStack(str):
+    """The ``stack_info`` text ``_find_caller`` captures: the string is Python's own text, which
+    every raw reader sees, and ``composed`` holds its terminal view for ``_terminal_record``.
+    A pickle (``SocketHandler``'s wire record) holds a plain ``str``, so a receiver reads it
+    without Pivot; a deep copy of a record keeps the view."""
+
+    composed: str
+
+    def __new__(cls, composed: str) -> Self:
+        stack = super().__new__(cls, composed)
+        stack.composed = composed
+        return stack
+
+    @override
+    def __reduce__(self) -> tuple[type[str], tuple[str]]:
+        return (str, (str(self),))
+
+    def __deepcopy__(self, _memo: dict[int, object]) -> Self:
+        return self
 
 
 def _find_caller(
@@ -290,8 +408,8 @@ def _find_caller(
             if lines is not None:
                 outside.extend(lines.split("\n"))
         fields = tuple(outside)
-        stack_text = display.rewrite_messages(
-            functools.partial(_format_stack, stack, fields), *fields
+        stack_text = _NativeStack(
+            display.rewrite_messages(functools.partial(_format_stack, stack, fields), *fields)
         )
     return code.co_filename, frame.f_lineno, code.co_name, stack_text
 
@@ -307,6 +425,18 @@ def _format_stack(stack: traceback.StackSummary, outside: tuple[str, ...], *fiel
     return ("Stack (most recent call last):\n" + "".join(stack.format())).removesuffix("\n")
 
 
+def _install_log_hooks() -> None:
+    """Always replace Handler.handle; preserve custom caller finders and error hooks."""
+    # Typeshed says bool; Python 3.13 also returns the filter's LogRecord.
+    logging.Handler.handle = _handle_terminal_record  # pyright: ignore[reportAttributeAccessIssue]
+    # A custom finder owns caller selection and supplies opaque stack text.
+    if getattr(logging.Logger.findCaller, "__globals__", None) is vars(logging):
+        logging.Logger.findCaller = _find_caller
+    # Subclass overrides remain in control, including any delegation to the base method.
+    if getattr(logging.Handler.handleError, "__globals__", None) is vars(logging):
+        logging.Handler.handleError = _handle_logging_error
+
+
 @contextlib.contextmanager
 def _plain_logs() -> Generator[None]:
     """Protect terminal handlers in every thread and restore an embedder's logging state.
@@ -314,8 +444,9 @@ def _plain_logs() -> Generator[None]:
     Handler dispatch prepares a copy after filters accept the original, before the handler's
     own formatter runs. This includes subclasses, lastResort and handlers added during the
     invocation. Native findCaller captures stack provenance before flattening. Other transports
-    keep the original. Only newly attached handlers are closed. A nested invocation restores
-    the outer one's hooks, handler lists and levels.
+    keep the original. Python's default error reports escape outside text on stderr; explicit
+    custom error handlers keep their behavior. Only newly attached handlers are closed. A nested
+    invocation restores the outer one's hooks, handler lists and levels.
     """
     loggers = _loggers()
     previous_handlers = {logger: (logger.handlers, logger.handlers.copy()) for logger in loggers}
@@ -332,11 +463,8 @@ def _plain_logs() -> Generator[None]:
     }
     previous_handle = logging.Handler.handle
     previous_caller = logging.Logger.findCaller
-    # Typeshed says bool; Python 3.13 also returns the filter's LogRecord.
-    logging.Handler.handle = _handle_terminal_record  # pyright: ignore[reportAttributeAccessIssue]
-    # A custom finder owns caller selection and supplies opaque stack text.
-    if getattr(previous_caller, "__globals__", None) is vars(logging):
-        logging.Logger.findCaller = _find_caller
+    previous_error = logging.Handler.handleError
+    _install_log_hooks()
     try:
         yield
     finally:
@@ -344,6 +472,8 @@ def _plain_logs() -> Generator[None]:
             logging.Handler.handle = previous_handle
         if logging.Logger.findCaller is _find_caller:
             logging.Logger.findCaller = previous_caller
+        if logging.Handler.handleError is _handle_logging_error:
+            logging.Handler.handleError = previous_error
         added = dict[int, logging.Handler]()
         for logger in _loggers():
             added.update(
@@ -388,9 +518,15 @@ class PivotGroup(click.Group):
 
     @override
     def main(self, *args: Any, **kwargs: Any) -> Any:
-        """Protect one embedded invocation and keep Click's non-standalone exception semantics."""
+        """Protect one embedded invocation and keep Click's non-standalone exception semantics.
+
+        The console entry point's own call leaves the process's protection installed. Every
+        other call restores what it found, one nested inside the console's command included.
+        """
         with contextlib.ExitStack() as stack:
-            if not is_standalone_invocation():
+            if _console_call.get():
+                _console_call.set(False)
+            else:
                 stack.enter_context(_plain_warnings())
                 stack.enter_context(_plain_logs())
             try:
@@ -560,8 +696,11 @@ def _terminal_record(record: logging.LogRecord) -> logging.LogRecord:
         )
     elif record.exc_text:
         shown.exc_text = display.terminal_message(record.exc_text)
-    if record.stack_info:
-        shown.stack_info = display.terminal_message(record.stack_info)
+    stack = record.stack_info
+    if stack:
+        shown.stack_info = display.terminal_message(
+            stack.composed if isinstance(stack, _NativeStack) else stack
+        )
     return shown
 
 
@@ -771,14 +910,13 @@ def main() -> None:
 def _console_main() -> None:
     """Own the console process's diagnostics and serve-mode signals through process shutdown."""
     token = _standalone_invocation.set(True)
+    console = _console_call.set(True)
     warnings.formatwarning = _format_warning
-    # Typeshed says bool; Python 3.13 also returns the filter's LogRecord.
-    logging.Handler.handle = _handle_terminal_record  # pyright: ignore[reportAttributeAccessIssue]
-    if getattr(logging.Logger.findCaller, "__globals__", None) is vars(logging):
-        logging.Logger.findCaller = _find_caller
+    _install_log_hooks()
     try:
         cli()
     finally:
+        _console_call.reset(console)
         _standalone_invocation.reset(token)
 
 

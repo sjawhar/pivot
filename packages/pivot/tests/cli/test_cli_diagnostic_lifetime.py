@@ -6,24 +6,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from tests.cli import probe_helpers, terminal_probe
 from tests.cli import terminal_cases as cases
-from tests.cli import terminal_probe
 
 if TYPE_CHECKING:
     import pathlib
-
-_PIPELINE = (
-    "\nimport pivot\n"
-    "@pivot.stage\ndef produce() -> str:\n    return 'value'\n"
-    "with pivot.Pipeline('p') as pipeline:\n    produce()\n"
-)
-_FIELDS = f"RAW = {cases.FRAGMENT!r}\nVISIBLE = {cases.VISIBLE_FRAGMENT!r}\n"
-
-
-def _helper_pipeline(probe: terminal_probe.Probe, name: str, source: str) -> pathlib.Path:
-    root = probe.project(name)
-    (root / "pipeline.py").write_text(_FIELDS + textwrap.dedent(source) + _PIPELINE)
-    return root
 
 
 def _helper_invoke(
@@ -42,7 +29,7 @@ def test_ordinary_root_composed_log_keeps_layout_once(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
     probe = terminal_probe_driver
-    root = _helper_pipeline(
+    root = probe_helpers.pipeline_project(
         probe,
         "composed-root",
         r"""
@@ -65,7 +52,7 @@ def test_ordinary_terminal_handler_preserves_its_logger_layout(
     terminal_probe_driver: terminal_probe.Probe, propagate: bool
 ) -> None:
     probe = terminal_probe_driver
-    root = _helper_pipeline(
+    root = probe_helpers.pipeline_project(
         probe,
         "external-layout",
         "import logging, sys\n"
@@ -92,7 +79,7 @@ def test_file_handler_redirected_to_stderr_uses_terminal_stream_identity(
 ) -> None:
     probe = terminal_probe_driver
     _version, path = completion_click_path
-    root = _helper_pipeline(
+    root = probe_helpers.pipeline_project(
         probe,
         "redirected-file-handler",
         r"""
@@ -131,7 +118,7 @@ def test_ordinary_nonpropagating_handlerless_logger_uses_safe_last_resort(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
     probe = terminal_probe_driver
-    root = _helper_pipeline(
+    root = probe_helpers.pipeline_project(
         probe,
         "ordinary-last-resort",
         """
@@ -154,7 +141,7 @@ def test_terminal_handler_and_formatter_subclasses_receive_copies_after_filters(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
     probe = terminal_probe_driver
-    root = _helper_pipeline(
+    root = probe_helpers.pipeline_project(
         probe,
         "custom-formatters",
         r"""
@@ -237,7 +224,7 @@ def test_terminal_traceback_copies_leave_file_queue_socket_and_memory_raw(
 ) -> None:
     probe = terminal_probe_driver
     _version, path = completion_click_path
-    root = _helper_pipeline(
+    root = probe_helpers.pipeline_project(
         probe,
         "traceback-transports",
         r"""
@@ -342,10 +329,11 @@ def test_native_stack_info_keeps_layout_caller_and_raw_transports(
     mode: str,
     after_main: bool,
 ) -> None:
-    """Run only in CI or a builds-bet Job because the late case outlives the main thread."""
+    """In the after-main case a non-daemon thread logs after main-thread shutdown; the child
+    process stays alive until that thread finishes."""
     probe = terminal_probe_driver
     _version, path = completion_click_path
-    root = _helper_pipeline(
+    root = probe_helpers.pipeline_project(
         probe,
         "native-stack-transports",
         f"AFTER_MAIN = {after_main!r}\n"
@@ -493,7 +481,7 @@ def test_native_stack_info_preserves_stacklevel_across_two_wrappers(
     terminal_probe_driver: terminal_probe.Probe, stacklevel: int
 ) -> None:
     probe = terminal_probe_driver
-    root = _helper_pipeline(
+    root = probe_helpers.pipeline_project(
         probe,
         "native-stacklevel",
         f"STACKLEVEL = {stacklevel}\n"
@@ -561,7 +549,7 @@ def test_custom_logger_opaque_stack_and_cached_exception_text_stay_outside_text(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
     probe = terminal_probe_driver
-    root = _helper_pipeline(
+    root = probe_helpers.pipeline_project(
         probe,
         "opaque-stack",
         r"""
@@ -623,7 +611,7 @@ def test_custom_base_caller_keeps_its_behavior_and_embedded_lifetime(
     script = root / "custom-caller.py"
     script.write_text(
         "import functools, io, logging, sys, warnings\nimport click, click.testing\n"
-        + _FIELDS
+        + probe_helpers.FIELD_SOURCE
         + f"BEFORE_IMPORT = {before_import!r}\n"
         + textwrap.dedent(
             r"""
@@ -724,10 +712,11 @@ def test_console_diagnostics_remain_protected_after_main_thread_exits(
     mode: str,
     root_prefix: str,
 ) -> None:
-    """Run only in CI or a builds-bet Job because this exercises process shutdown with a thread."""
+    """A non-daemon thread logs and warns after main-thread shutdown; the child process stays
+    alive until that thread finishes."""
     probe = terminal_probe_driver
     _version, path = completion_click_path
-    root = _helper_pipeline(
+    root = probe_helpers.pipeline_project(
         probe,
         "late-diagnostics",
         r"""
@@ -742,8 +731,8 @@ def test_console_diagnostics_remain_protected_after_main_thread_exits(
         assert not fallback.handlers
 
         def _helper_after_main():
-            # Confirmed in builds-bet on Python 3.13.18: main_thread().join() returns
-            # after the CLI main thread exits, before the process exits.
+            # join() returns once the main thread has shut down; this non-daemon thread keeps
+            # the child process alive until it finishes.
             threading.main_thread().join()
             assert not threading.main_thread().is_alive()
             logging.warning('root=%s', RAW)
@@ -774,13 +763,13 @@ def test_embedded_ordinary_commands_restore_diagnostic_hooks_and_handler_state(
 ) -> None:
     probe = terminal_probe_driver
     _version, path = completion_click_path
-    root = _helper_pipeline(probe, "embedded-state", "")
+    root = probe_helpers.pipeline_project(probe, "embedded-state", "")
     script = root / "embedded-state.py"
     script.write_text(
         "import functools, logging, os, pathlib, sys, warnings\n"
         + "import unittest.mock\nimport click, click.testing\nfrom pivot import cli\n"
         + terminal_probe.PROBE_GROUP
-        + _FIELDS
+        + probe_helpers.FIELD_SOURCE
         + textwrap.dedent(
             r"""
             root = logging.getLogger()
@@ -838,7 +827,6 @@ def test_embedded_ordinary_commands_restore_diagnostic_hooks_and_handler_state(
                 )
 
             def _helper_command(outcome):
-                assert logging.Logger.findCaller is cli._find_caller
                 library.debug('hidden-debug')
                 library.warning('handler-filtered')
                 library.warning('accepted=%s', RAW, stack_info=True)
