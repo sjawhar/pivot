@@ -5,12 +5,12 @@ import math
 import re
 from typing import TYPE_CHECKING
 
-import pytest
-
 import compare_test_helpers as helpers
 
 if TYPE_CHECKING:
     import pathlib
+
+    import pytest
 
 
 def test_finite_interval_endpoint_remains_finite_in_the_report(
