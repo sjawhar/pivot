@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import collections.abc
 import contextlib
 import contextvars
@@ -234,7 +235,9 @@ def _loggers() -> list[logging.Logger]:
     """The root logger and every logger created so far."""
     root = logging.getLogger()
     return [root] + [
-        item for item in list(root.manager.loggerDict.values()) if isinstance(item, logging.Logger)
+        item
+        for item in builtins.list(root.manager.loggerDict.values())
+        if isinstance(item, logging.Logger)
     ]
 
 
@@ -262,7 +265,7 @@ def _format_stream_record(self: logging.Handler, record: logging.LogRecord) -> s
 @contextlib.contextmanager
 def _plain_logs() -> Generator[None]:
     """Format a completion request's terminal log records safely, then put back each logger's
-    handlers and level, on every exit.
+    handler-list identity, contents and level, on every exit.
 
     A stream handler writing to the terminal's standard streams formats the request's records
     with ``_SafeFormatter`` (``_format_stream_record``): an existing one, ``logging.lastResort``
@@ -273,7 +276,7 @@ def _plain_logs() -> Generator[None]:
     leaves the hook to the outer one.
     """
     loggers = _loggers()
-    previous_handlers = {logger: logger.handlers.copy() for logger in loggers}
+    previous_handlers = {logger: (logger.handlers, logger.handlers.copy()) for logger in loggers}
     previous_levels = {logger: logger.level for logger in loggers}
     # Python 3.13 registers unattached handlers here too; the runtime probe confirms that shape.
     references = cast(
@@ -300,7 +303,12 @@ def _plain_logs() -> Generator[None]:
             added.update(
                 (id(handler), handler) for handler in logger.handlers if id(handler) not in held
             )
-            logger.handlers[:] = previous_handlers.get(logger, [])
+            if logger in previous_handlers:
+                original, contents = previous_handlers[logger]
+                original[:] = contents
+                logger.handlers = original
+            else:
+                logger.handlers.clear()
             level = previous_levels.get(logger, logging.NOTSET)
             if logger.level != level:
                 logger.setLevel(level)
@@ -586,7 +594,7 @@ def _shown_notes(notes: object) -> object:
     if notes is None:
         return None
     if isinstance(notes, collections.abc.Sequence) and not isinstance(notes, (str, bytes)):
-        items = list[object](notes)
+        items = builtins.list[object](notes)
     else:
         items = [_repr_or_self(notes)]
     return [_shown_note(note) for note in items]

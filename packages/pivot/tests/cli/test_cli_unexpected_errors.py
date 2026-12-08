@@ -182,14 +182,15 @@ def test_a_dead_worker_is_one_error_line_and_only_verbose_shows_its_traceback(
     verbose = _pivot(root, "--verbose", "repro")
     as_json = _pivot(root, "repro", "--json")
 
-    error_line = f"Stage p/die failed: Unexpected TerminatedWorkerError: {_WORKER_DIED}"
     for proc in (default, verbose):
         out = proc.stdout + proc.stderr
         assert proc.returncode == 1, out
-        # Without whitespace, so a line wrapped by the console still matches
-        assert "".join(error_line.split()) in "".join(out.split()), out
+        stage_errors = [line for line in out.splitlines() if line.startswith("Stage p/die failed:")]
+        assert len(stage_errors) == 1, out
+        assert "\\x0a" in stage_errors[0], stage_errors
     assert _TRACEBACK not in default.stdout + default.stderr
     assert _TRACEBACK in verbose.stdout + verbose.stderr
+    assert as_json.returncode == 1, as_json.stdout + as_json.stderr
     events = [json.loads(line) for line in as_json.stdout.splitlines() if line.startswith("{")]
     assert [
         (event["stage"], event["status"], event["reason"])

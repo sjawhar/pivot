@@ -465,7 +465,7 @@ def not_expanded_status(
         PipelineStatusInfo(
             name=name,
             status=PipelineStatus.NOT_EXPANDED,
-            reason=f"{NOT_EXPANDED_REASON_PREFIX}: {why}",
+            reason=display.compose("{prefix}: {why}", prefix=NOT_EXPANDED_REASON_PREFIX, why=why),
             upstream_stale=[],
         )
         for name, why in result["not_expanded"].items()

@@ -18,13 +18,31 @@ import click.testing
 import pytest
 import rich.console
 
-from pivot import cli, compose, discovery, display, exceptions, fingerprint, run_history
+from pivot import (
+    cli,
+    compose,
+    discovery,
+    display,
+    exceptions,
+    expansion,
+    fingerprint,
+    run_history,
+    status,
+)
 from pivot.cli import _run_common, console
+from pivot.cli import status as status_cli
 from pivot.engine import agent_rpc, engine, sinks
 from pivot.engine import types as engine_types
 from pivot.executor import worker
 from pivot.storage import ownership, restore, state
-from pivot.types import StageExplanation, StageResult, StageStatus, TransferResult, TransferSummary
+from pivot.types import (
+    ArtifactIdentity,
+    StageExplanation,
+    StageResult,
+    StageStatus,
+    TransferResult,
+    TransferSummary,
+)
 from tests import helpers
 from tests.cli import terminal_cases as cases
 from tests.cli import terminal_probe
@@ -184,6 +202,56 @@ def test_terminal_log_keeps_layout_of_a_composed_exception_argument(
     assert record.__dict__ == before
     raw = logging.Formatter("%(message)s").format(record)
     assert raw == f"Keeping {cases.FRAGMENT}: {raised}"
+
+
+@pytest.mark.parametrize(
+    ("error_type", "template"),
+    [
+        (
+            exceptions.PivotError,
+            "cannot expand over the files of '{source}': {message}",
+        ),
+        (
+            exceptions.ListingMissingError,
+            "the listing of '{source}' is missing ({message}): `pivot pull` fetches it from a "
+            + "remote that holds it, and `pivot repro --force demo/plan` writes it again",
+        ),
+    ],
+    ids=("refused-instance", "missing-listing"),
+)
+def test_nested_mapping_refusal_keeps_layout_and_raw_reason(
+    error_type: type[exceptions.PivotError], template: str
+) -> None:
+    fixture = _helper_fixture()
+    original = exceptions.TrackedFileMissingError([fixture["outside"]])
+    error = error_type(display.text_of(original))
+    source = ArtifactIdentity("demo/plan", cases.FRAGMENT)
+    reason = expansion.refusal_reason(source, error)
+    raw = template.format(source="demo/plan:" + cases.FRAGMENT, message=fixture["raw"])
+    shown = template.format(
+        source="demo/plan:" + cases.VISIBLE_FRAGMENT, message=fixture["terminal"]
+    )
+
+    assert reason == raw
+    assert display.terminal_message(reason) == shown
+    assert str(error) == str(original) == fixture["raw"]
+    assert json.loads(display.to_json({"reason": reason})) == {"reason": raw}
+    restored = pickle.loads(pickle.dumps(reason))
+    assert restored == raw
+    assert display.terminal_message(restored) == shown
+
+    result = expansion.empty_expansion()
+    result["not_expanded"]["demo/cut"] = reason
+    row = status.not_expanded_status(result)[0]
+    assert row["reason"] == "Not yet expanded: " + raw
+    assert display.terminal_message(row["reason"]) == "Not yet expanded: " + shown
+    output = io.StringIO()
+    console.Console(stream=output, color=False).explain_row(
+        console.ExplainRow(status_cli.NOT_EXPANDED_ROW, "demo/cut", row["reason"])
+    )
+    assert output.getvalue() == (
+        "\nStage: demo/cut\n  Status: NOT YET EXPANDED\n  Reason: Not yet expanded: " + shown + "\n"
+    )
 
 
 def _helper_exception() -> Exception:
@@ -981,6 +1049,64 @@ _COMPLETION_REQUEST_SOURCE = textwrap.dedent(
 )
 
 
+def test_loaded_list_command_keeps_traceback_and_completion_diagnostics(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """Lazy command imports cannot replace the builtins used by later diagnostics."""
+    probe = terminal_probe_driver
+    script = probe.work / "list-then-diagnostics.py"
+    script.write_text(
+        "import logging, os, sys\nimport unittest.mock\nimport click.testing\n"
+        + "from click import shell_completion\nfrom pivot import cli\n"
+        + _COMPLETION_REQUEST_SOURCE
+        + f"RAW = {cases.FRAGMENT!r}\nVISIBLE = {cases.VISIBLE_FRAGMENT!r}\n"
+        + textwrap.dedent(
+            r"""
+            loaded = click.testing.CliRunner().invoke(cli.cli, ["list", "--help"])
+            assert loaded.exit_code == 0, loaded.output
+            error = RuntimeError(RAW)
+            error.__cause__ = ValueError(RAW)
+            error.add_note(RAW)
+            group = ExceptionGroup(RAW, [error])
+            record = logging.LogRecord(
+                "after.list", logging.WARNING, "plain.py", 1, "failed=%s", (RAW,),
+                (type(group), group, group.__traceback__),
+            )
+            before = record.__dict__.copy()
+            formatter = cli._SafeFormatter("%(message)s")
+            shown = formatter.format(record)
+            assert formatter.format(record) == shown
+            assert "ExceptionGroup: " + VISIBLE in shown, repr(shown)
+            assert "RuntimeError: " + VISIBLE in shown, repr(shown)
+            assert "ValueError: " + VISIBLE in shown, repr(shown)
+            assert "\nforged" not in shown and "\x1b" not in shown, repr(shown)
+
+            class AfterListCompletion(shell_completion.BashComplete):
+                name = "afterlist"
+
+                def get_completions(self, args, incomplete):
+                    logging.getLogger("after.list").handle(record)
+                    return []
+
+            shell_completion.add_completion_class(AfterListCompletion)
+            with click.testing.CliRunner().isolation() as (stdout, stderr, _combined):
+                _helper_exit("afterlist_complete", 0)
+                sys.stdout.flush()
+                sys.stderr.flush()
+                assert stdout.getvalue() == b"\n", stdout.getvalue()
+                assert stderr.getvalue() == (shown + "\n").encode(), stderr.getvalue()
+            assert record.__dict__ == before, record.__dict__
+            assert error.args == (RAW,) and error.__notes__ == [RAW]
+            assert error.__cause__.args == (RAW,)
+            assert group.args == (RAW, [error]), group.args
+            print("list diagnostics preserved")
+            """
+        )
+    )
+    result = probe.run(probe.work, str(script), executable=probe.python)
+    assert result == terminal_probe.Capture(0, b"list diagnostics preserved\n", b""), result
+
+
 def test_completion_restores_diagnostic_state(
     terminal_probe_driver: terminal_probe.Probe, completion_click_path: tuple[str, str]
 ) -> None:
@@ -1355,17 +1481,28 @@ def test_completion_restores_handlers_configured_during_request(
 
             def _helper_state():
                 fallback = logging.lastResort
-                return (
-                    logging.Handler.format, vars(logging.StreamHandler).get("format"),
-                    warnings.formatwarning, warnings.showwarning, tuple(warnings.filters),
-                    logging.root.manager.disable,
-                    fallback, fallback.level, fallback.formatter, tuple(fallback.filters),
-                    tuple(
-                        (logger.level, logger.disabled, logger.propagate, tuple(logger.filters),
-                         id(logger.handlers), tuple(logger.handlers))
-                        for logger in (root, library)
-                    ),
-                )
+                state = {
+                    "Handler.format": logging.Handler.format,
+                    "StreamHandler.format": vars(logging.StreamHandler).get("format"),
+                    "warnings.formatwarning": warnings.formatwarning,
+                    "warnings.showwarning": warnings.showwarning,
+                    "warnings.filters": tuple(warnings.filters),
+                    "logging.disable": logging.root.manager.disable,
+                    "lastResort": fallback,
+                    "lastResort.level": fallback.level,
+                    "lastResort.formatter": fallback.formatter,
+                    "lastResort.filters": tuple(fallback.filters),
+                }
+                for name, logger in (("root", root), ("library", library)):
+                    state.update({
+                        name + ".level": logger.level,
+                        name + ".disabled": logger.disabled,
+                        name + ".propagate": logger.propagate,
+                        name + ".filters": tuple(logger.filters),
+                        name + ".handlers identity": id(logger.handlers),
+                        name + ".handlers": tuple(logger.handlers),
+                    })
+                return state
 
             class ConfiguringCompletion(shell_completion.BashComplete):
                 name = "configuring"
@@ -1378,7 +1515,8 @@ def test_completion_restores_handlers_configured_during_request(
                     # Configuring again with a level, as a pipeline's own setup may, replaces
                     # that handler and sets the root's level.
                     logging.basicConfig(level=logging.INFO, force=True)
-                    library.addHandler(logging.StreamHandler(added_output))
+                    # Replacing a handler list must restore its identity too, on every Python.
+                    library.handlers = [logging.StreamHandler(added_output)]
                     library.addHandler(unattached)
                     written = logging.FileHandler(LOG, mode="w", encoding="utf-8")
                     created.append(written)
@@ -1413,7 +1551,14 @@ def test_completion_restores_handlers_configured_during_request(
                 added_output.truncate()
                 with click.testing.CliRunner().isolation() as (stdout, stderr, _combined):
                     invoke()
-                    assert _helper_state() == before, (label, "logging state leaked")
+                    after = _helper_state()
+                    assert after == before, (
+                        label, "logging state leaked",
+                        {
+                            field: (value, after[field])
+                            for field, value in before.items() if value != after[field]
+                        },
+                    )
                     assert os.environ == environment, (label, "environment leaked")
                     assert not root.handlers and not library.handlers, label
                     assert unattached.stream is not None and not unattached.stream.closed, label

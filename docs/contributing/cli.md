@@ -256,6 +256,18 @@ for stage in stages:
     click.echo(stage.name)
 ```
 
+### Diagnostic Messages
+
+Build messages with Pivot-authored line breaks using `display.compose` and `display.join`.
+Use `display.text_of(error)` when nesting an exception's message, so its authored layout survives
+inside the outer message. An f-string or `str()` drops that layout information.
+
+At the plain CLI boundary, show the result with `display.terminal_message`. This keeps Pivot's
+line breaks but escapes every control character in outside fields, including a filename's
+newline. Use `display.safe_line` only for a value that must fit on one line, not a composed
+diagnostic reason. Keep the original reason for JSON, JSONL, RPC, history and worker results;
+terminal formatting must not replace the stored text.
+
 ### JSON Output
 
 JSON output must include all requested keys (empty arrays, not omitted):
