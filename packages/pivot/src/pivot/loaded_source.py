@@ -1153,10 +1153,9 @@ class MainReplay:
             return None
         if name == main_top:
             spec = path_finder.find_spec(name, main_path)
-            if spec is None:
-                # The manager finds no main of that name on its path either, and stops.
-                raise ModuleNotFoundError(f"No module named {name!r}", name=name)
-            selected.append(spec)
+            # A later meta-path finder may supply main from an editable install.
+            if spec is not None:
+                selected.append(spec)
             return spec
         clean = path_finder.find_spec(name, path)
         if clean is None or clean.loader is not None:
@@ -1237,7 +1236,11 @@ def same_code(alias, library, name):
 
 def gives_library_code(name, folder):
     # The module, and for a package each module under its name that this child holds.
-    held_names = [name, *sorted(other for other in sys.modules if other.startswith(name + "."))]
+    held_names = [name]
+    # A module can change its loaded spec without becoming a filesystem package.
+    library = path_finder.find_spec(name, path)
+    if library is not None and library.submodule_search_locations is not None:
+        held_names.extend(sorted(other for other in sys.modules if other.startswith(name + ".")))
     for held_name in held_names:
         library = getattr(sys.modules[held_name], "__spec__", None)
         if not same_code(alias_spec(held_name, folder), library, held_name):

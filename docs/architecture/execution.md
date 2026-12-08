@@ -316,6 +316,9 @@ which the output-queue manager runs again, and the loader modules a worker impor
 measurement is kept for a later check. A project file or folder that is a link to the very
 module a child imports from a library is not refused when Python's own loaders give each child
 that imports it the same code through the link as through the library.
+A failed path-finder lookup of the manager's main module does not stop later meta-path finders,
+such as a setuptools editable mapping. A single-file alias compares only its own module's code;
+a package alias also compares the submodules the child holds.
 
 ## Stage resources
 
