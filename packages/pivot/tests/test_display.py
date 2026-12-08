@@ -353,6 +353,21 @@ def test_composed_message_pickle_json_and_identity_keep_raw_values(serializer: o
     assert "a\nb" != r"a\x0ab"
 
 
+class _CustomStr(str):
+    @override
+    def __str__(self) -> str:
+        return "overridden\nvalue"
+
+
+def test_text_of_runs_str_override_on_non_message_str_subclass() -> None:
+    custom = _CustomStr("stored")
+    assert display.text_of(custom) == "overridden\nvalue"
+    assert display.text_of(RuntimeError(custom)) == "overridden\nvalue"
+    composed = display.compose("Head:\n{x}", x="a\nb")
+    assert display.safe_message(display.text_of(composed)) == "Head:\na\\x0ab"
+    assert display.safe_message(display.text_of(RuntimeError(composed))) == "Head:\na\\x0ab"
+
+
 def test_escape_markup_escapes_controls_and_markup() -> None:
     assert display.escape_markup("a\x1b[1m[bold]") == "a\\x1b[1m\\[bold]"
 

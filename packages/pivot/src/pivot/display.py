@@ -218,15 +218,16 @@ def rewrite_messages(rewrite: collections.abc.Callable[..., str], *messages: str
 
 
 def text_of(value: object) -> str:
-    """``str(value)``, keeping a composed message: a string is itself, and an exception whose
-    text is its one string argument (no ``__str__`` of its own) is that argument."""
-    if isinstance(value, str):
+    """``str(value)``, keeping a composed message: a plain ``str`` or ``_Message`` is itself,
+    and an exception whose text is its one such argument (no ``__str__`` of its own) is that
+    argument; any other ``str`` subclass runs its own ``__str__``."""
+    if type(value) is str or isinstance(value, _Message):
         return value
     if (
         isinstance(value, BaseException)
         and type(value).__str__ is BaseException.__str__
         and len(value.args) == 1
-        and isinstance(value.args[0], str)
+        and (type(value.args[0]) is str or isinstance(value.args[0], _Message))
     ):
         return value.args[0]
     return str(value)
