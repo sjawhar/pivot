@@ -53,9 +53,10 @@ construction in section 4, equation (3). The sign-score inversion and finite-sam
 hull are adaptations, not a finite-sample theorem from that paper. The critical value 3.50
 is development-calibrated, not a Student-t quantile.
 
-The locked validation in benchmarks/interval_validation.py tests log-ratio sequences. Claimed
-Gaussian AR(1) processes use AR coefficients -0.45, 0, 0.3 and 0.7, and each starts in its stationary
-distribution. An AR(1) process with AR coefficient 0.5 is driven by Student-t innovations with
+The locked validation in benchmarks/interval_validation.py tests log-ratio sequences.
+For its coverage claim, the Gaussian AR(1) cells use coefficients -0.45, 0, 0.3 and 0.7.
+Each starts in its stationary distribution.
+An AR(1) process with AR coefficient 0.5 is driven by Student-t innovations with
 3 degrees of freedom. A Gaussian ARMA(1,1) process has AR coefficient 0.7 and MA coefficient
 0.3. These two start at 0 and discard 200 steps before the kept reps. The validation also tests
 a noisy two-state Markov regime, an alternating order effect of 0.01 and a three-state Markov
