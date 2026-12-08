@@ -30,6 +30,19 @@ _MAPPING_KEY_RESOURCES = b"resources: {? {k: &a true} : 1, ? {&b false: 0} : 2}\
 # Keys written as mappings whose own key is written as a sequence, or as a mapping
 _NESTED_SEQUENCE_KEY_CONFIG = b"foo: {? {? [&a true] : 1} : 2}\n"
 _NESTED_MAPPING_KEY_CONFIG = b"foo: {? {? {k: &a true} : 1} : 2}\n"
+# Remote names written as sequences: an anchored boolean member, and a False one beside integers;
+# the same names unanchored; one whose shown text a text name holds; and one whose shown text
+# the remote name rule hides
+_SEQUENCE_KEY_REMOTES = (
+    b"remotes: {? [&a true, x] : s3://good/y, ? [&b false, 0, 1] : s3://good/z}\n"
+)
+_UNANCHORED_SEQUENCE_KEY_REMOTES = (
+    b"remotes: {? [true, x] : s3://good/y, ? [false, 0, 1] : s3://good/z}\n"
+)
+_SEQUENCE_KEY_REMOTE_BESIDE_ITS_TEXT = (
+    b"remotes: {? [&a true, x] : s3://good/y, \"(True, 'x')\": s3://good/z}\n"
+)
+_SEQUENCE_KEY_REMOTE_HIDDEN = b"remotes: {? [&a true, 'u:pw@h'] : s3://good/y}\n"
 _SCOPES = ["local", "global"]
 _READS = [
     pytest.param("local", ("--local",), id="project-scoped"),
@@ -90,6 +103,29 @@ def _helper_project(
             _NESTED_MAPPING_KEY_CONFIG,
             "foo.ordereddict({{ordereddict({{'k': True}}): 1}}) = 2 ({scope})\n",
             id="mapping-key-in-a-mapping-key",
+        ),
+        pytest.param(
+            _SEQUENCE_KEY_REMOTES,
+            "remotes.(True, 'x') = s3://good/y ({scope})\n"
+            + "remotes.(False, 0, 1) = s3://good/z ({scope})\n",
+            id="sequence-key-remote-names",
+        ),
+        pytest.param(
+            _UNANCHORED_SEQUENCE_KEY_REMOTES,
+            "remotes.(True, 'x') = s3://good/y ({scope})\n"
+            + "remotes.(False, 0, 1) = s3://good/z ({scope})\n",
+            id="unanchored-sequence-key-remote-names-unchanged",
+        ),
+        pytest.param(
+            _SEQUENCE_KEY_REMOTE_BESIDE_ITS_TEXT,
+            "remotes.(True, 'x') = s3://good/y ({scope})\n"
+            + "remotes.(True, 'x') = s3://good/z ({scope})\n",
+            id="sequence-key-remote-name-beside-its-text",
+        ),
+        pytest.param(
+            _SEQUENCE_KEY_REMOTE_HIDDEN,
+            "remotes.***:1 = s3://good/y ({scope})\n",
+            id="sequence-key-remote-name-hidden",
         ),
     ],
 )
@@ -160,6 +196,26 @@ def test_config_list_displays_anchored_booleans_as_plain_booleans(
             _NESTED_MAPPING_KEY_CONFIG,
             '{"foo":{"ordereddict({ordereddict({\'k\': True}): 1})":2}}',
             id="mapping-key-in-a-mapping-key",
+        ),
+        pytest.param(
+            _SEQUENCE_KEY_REMOTES,
+            '{"remotes":{"(True, \'x\')":"s3://good/y","(False, 0, 1)":"s3://good/z"}}',
+            id="sequence-key-remote-names",
+        ),
+        pytest.param(
+            _UNANCHORED_SEQUENCE_KEY_REMOTES,
+            '{"remotes":{"(True, \'x\')":"s3://good/y","(False, 0, 1)":"s3://good/z"}}',
+            id="unanchored-sequence-key-remote-names-unchanged",
+        ),
+        pytest.param(
+            _SEQUENCE_KEY_REMOTE_BESIDE_ITS_TEXT,
+            '{"remotes":{"(True, \'x\')":"s3://good/y","***:2":"s3://good/z"}}',
+            id="sequence-key-remote-name-beside-its-text",
+        ),
+        pytest.param(
+            _SEQUENCE_KEY_REMOTE_HIDDEN,
+            '{"remotes":{"***:1":"s3://good/y"}}',
+            id="sequence-key-remote-name-hidden",
         ),
     ],
 )

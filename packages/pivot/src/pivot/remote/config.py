@@ -121,14 +121,20 @@ def add_remote(name: str, url: str) -> None:
 
 def remove_remote(name: str) -> None:
     """Remove a remote from the project config, and the project's default remote when it
-    names that remote, in one locked edit of the project file. A name the project file does
-    not hold is refused, and the file is left as it is; when the global file holds it, the error
-    names that file and the command that removes the remote there. A global file a config read
-    refuses is refused with that read's ``ConfigError``, which names the file. Each message
-    shows the name as ``display.redact_remote_name`` gives it."""
+    names that remote, in one locked edit of the project file: one unset removes both, so
+    neither removal gives back the other's key, and an edit the file's merge keys would undo is
+    refused with the read-back check's ``ConfigError``, the file left as it is. A name the
+    project file does not hold is refused, and the file is left as it is; when the global file
+    holds it, the error names that file and the command that removes the remote there. A global
+    file a config read refuses is refused with that read's ``ConfigError``, which names the
+    file. Each message shows the name as ``display.redact_remote_name`` gives it."""
     shown = display.redact_remote_name(name)
     with config_io.edit_config() as data:
-        if not config_io.unset_nested(data, ["remotes", name]):
+        cleared = data.get("default_remote") == name
+        # Through the unset, as `config unset default_remote` removes it, so a default the file
+        # merges takes the removed override's place
+        default = [["default_remote"]] if cleared else []
+        if not config_io.unset_nested(data, ["remotes", name], *default):
             _, source = config_io.get_path_value(("remotes", name))
             if source is config_models.ConfigSource.GLOBAL:
                 global_path = config_files.get_global_config_path()
@@ -138,11 +144,6 @@ def remove_remote(name: str) -> None:
                     + f"remotes.{shown}'"
                 )
             raise exceptions.RemoteNotFoundError(f"Remote '{shown}' not found")
-        cleared = data.get("default_remote") == name
-        if cleared:
-            # Through the unset, as `config unset default_remote` removes it, so a default the
-            # file merges takes the removed override's place
-            config_io.unset_nested(data, ["default_remote"])
 
     if cleared:
         logger.info(f"Cleared default remote (was '{shown}')")

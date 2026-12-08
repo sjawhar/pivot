@@ -235,48 +235,72 @@ def set_nested(data: dict[str, Any], keys: list[str], value: Any) -> None:
     current[keys[-1]] = value
     for container in _children_first(data):
         if isinstance(container, ruamel.yaml.comments.CommentedMap):
-            _form_merge(container, config_files.NOT_FOUND)
+            _form_merge(container, ())
 
 
-def unset_nested(data: dict[str, Any], keys: list[str]) -> bool:
+def unset_nested(data: dict[str, Any], keys: list[str], *extra: list[str]) -> bool:
     """Remove a nested key and each parent it leaves empty, returning whether the key was
-    present. Then each mapping that merges others is formed again (``_form_merge``), its sources
-    before it, so a mapping that merges an edited mapping gets its edited entries.
+    present. When it was, each key path of ``extra`` that ``data`` holds is removed with it in
+    the same way, and an empty or absent one is skipped; a key that several paths reach is
+    removed once. Then each mapping that merges others is formed again (``_form_merge``) once,
+    its sources before it, so a mapping that merges an edited mapping gets its edited entries,
+    and no path's removal gives back another's.
 
     Removing an own key reveals any inherited value. A key the mapping only inherits stays
     removed, so the read-back check refuses text that would restore it, unless the mapping is
     left empty and removed itself. A parent left empty is removed only from a mapping that holds
     it as its own entry: a mapping that only inherits it keeps it, as its merge source gives it.
     """
-    if not keys:
+    first = _held_path(data, keys)
+    if first is None:
         return False
 
-    # The key of the path below each parent of the target mapping, by the parent's id
-    parent_keys = dict[int, str]()
-    current = data
-    for key in keys[:-1]:
-        if key not in current or not isinstance(current[key], dict):
-            return False
-        parent_keys[id(current)] = key
-        current = current[key]
-    if keys[-1] not in current:
-        return False
-    target = current
+    # The keys to remove from each mapping that holds a path's last key, and the keys of the
+    # paths below each parent on them, by the mapping's id
+    target_keys = dict[int, set[str]]()
+    parent_keys = dict[int, set[str]]()
+    for path in (first, *(_held_path(data, more) for more in extra)):
+        if path is None:
+            continue
+        *parents, (target, key) = path
+        target_keys.setdefault(id(target), set()).add(key)
+        for parent, below in parents:
+            parent_keys.setdefault(id(parent), set()).add(below)
 
     for container in _children_first(data):
         if not isinstance(container, dict):
             continue
         mapping = cast("dict[str, Any]", container)
-        excluded: object = config_files.NOT_FOUND
-        if mapping is target:
-            excluded = _remove_entry(mapping, keys[-1])
-        elif id(mapping) in parent_keys:
-            key = parent_keys[id(mapping)]
-            if not mapping[key] and not _inherited_only(mapping, key):
+        excluded = set[str]()
+        for key in target_keys.get(id(mapping), ()):
+            if _remove_entry(mapping, key):
+                excluded.add(key)
+        for key in parent_keys.get(id(mapping), ()):
+            # A key another path removed from this mapping is gone already
+            if key in mapping and not mapping[key] and not _inherited_only(mapping, key):
                 _remove_entry(mapping, key)
         if isinstance(mapping, ruamel.yaml.comments.CommentedMap):
             _form_merge(mapping, excluded)
     return True
+
+
+def _held_path(data: dict[str, Any], keys: list[str]) -> list[tuple[dict[str, Any], str]] | None:
+    """Each mapping of ``data`` the key path ``keys`` passes, from ``data`` on, with the key of
+    the path it holds, the last the mapping that holds the last key; None for an empty path or
+    one ``data`` does not hold."""
+    if not keys:
+        return None
+    path = list[tuple[dict[str, Any], str]]()
+    current = data
+    for key in keys[:-1]:
+        if key not in current or not isinstance(current[key], dict):
+            return None
+        path.append((current, key))
+        current = current[key]
+    if keys[-1] not in current:
+        return None
+    path.append((current, keys[-1]))
+    return path
 
 
 def _children_first(data: object) -> Generator[object]:
@@ -327,13 +351,12 @@ def _inherited_only(mapping: dict[str, Any], key: str) -> bool:
     )
 
 
-def _remove_entry(mapping: dict[str, Any], key: str) -> object:
-    """Delete ``key`` from ``mapping``. Return it when the mapping only inherited it
-    (``_inherited_only``), as a key the mapping's merge must not give back (``_form_merge``);
-    else ``config_files.NOT_FOUND``."""
+def _remove_entry(mapping: dict[str, Any], key: str) -> bool:
+    """Delete ``key`` from ``mapping``, returning whether the mapping only inherited it
+    (``_inherited_only``): a key the mapping's merge must not give back (``_form_merge``)."""
     if not isinstance(mapping, ruamel.yaml.comments.CommentedMap):
         del mapping[key]
-        return config_files.NOT_FOUND
+        return False
     inherited = _inherited_only(mapping, key)
     # ruamel 0.19.1 comments.py:937-938 calls update_key_value, which still expects tuple
     # sources (:1018); keep its delete bookkeeping, and leave the mappings that merge this one to
@@ -345,7 +368,7 @@ def _remove_entry(mapping: dict[str, Any], key: str) -> object:
         del mapping[key]
     finally:
         referents.extend(saved)
-    return key if inherited else config_files.NOT_FOUND
+    return inherited
 
 
 # The ordered dict ruamel's CommentedMap is built on: its methods change the entries alone,
@@ -353,12 +376,14 @@ def _remove_entry(mapping: dict[str, Any], key: str) -> object:
 _ORDERED_BASE = collections.OrderedDict[Any, Any]
 
 
-def _form_merge(mapping: ruamel.yaml.comments.CommentedMap, excluded: object) -> None:
+def _form_merge(
+    mapping: ruamel.yaml.comments.CommentedMap, excluded: collections.abc.Container[object]
+) -> None:
     """Form ``mapping``'s entries as the reader forms a mapping with a merge key (``<<``): its
     own entries first, in their order, then the entries of its merge sources, source by source
     in the merge key's order, each whose key the mapping does not hold yet, so the first source
-    that holds a key gives it. ``excluded`` (else ``config_files.NOT_FOUND``) is a key an unset
-    removed from ``mapping``, which only inherited it: no source gives it back.
+    that holds a key gives it. ``excluded`` holds the keys an unset removed from ``mapping``,
+    which only inherited them: no source gives them back.
 
     Each source must be formed before ``mapping``, so a source that merges others gives its own
     formed entries. A mapping without a merge key is left as it is.
@@ -375,7 +400,7 @@ def _form_merge(mapping: ruamel.yaml.comments.CommentedMap, excluded: object) ->
         _ORDERED_BASE.__setitem__(mapping, key, item)
     for source in sources:
         for key, item in source.items():
-            if key not in mapping and key != excluded:
+            if key not in mapping and key not in excluded:
                 _ORDERED_BASE.__setitem__(mapping, key, item)
 
 

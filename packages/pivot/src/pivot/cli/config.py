@@ -249,7 +249,10 @@ def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
     for position, (name, url) in enumerate(remotes.items(), start=1):
         key = _json_scalar_key(name)
         if key is None:
-            key = display.redact_remote_name(str(name), position=position if raw_listing else None)
+            key = display.redact_remote_name(
+                str(display.config_scalar_for_display(name)),
+                position=position if raw_listing else None,
+            )
         if key in shown:
             key = display.remote_name_placeholder(position)
         shown[key] = _json_value(_redact_remote_value(url))

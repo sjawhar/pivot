@@ -279,15 +279,16 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         A key written as a list or a mapping (a sequence or mapping node) shows by its kind
         alone, ``(a list)`` or ``(a mapping)``: ruamel builds such a key whole, each alias in it
         expanded, so its text can be many times the file's size. Any other key shows in double
-        quotes, as a row shows it."""
+        quotes, as a row shows it (``display.config_scalar_for_display``: an anchored boolean as
+        the unanchored one)."""
         if isinstance(duplicate, ruamel.yaml.nodes.SequenceNode):
             shown = "(a list)"
         elif isinstance(duplicate, ruamel.yaml.nodes.MappingNode):
             shown = "(a mapping)"
         elif node in self._remotes:
-            shown = f'"{display.redact_remote_name(str(key))}"'
+            shown = f'"{display.redact_remote_name(str(display.config_scalar_for_display(key)))}"'
         else:
-            shown = f'"{_shown_key(str(key))}"'
+            shown = f'"{_shown_key(str(display.config_scalar_for_display(key)))}"'
         line = duplicate.start_mark.line + 1
         first_line = first.start_mark.line + 1
         where = f"line {line}" if first_line == line else f"lines {first_line} and {line}"
