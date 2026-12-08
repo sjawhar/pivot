@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal, NoReturn, TypedDict, cast
 
 import anyio
 import anyio.abc
+import anyio.lowlevel
 from pydantic import BaseModel, ValidationError, field_validator
 
 from pivot import display, exceptions, project, types, unix_socket
@@ -307,10 +308,6 @@ def _validate_stages_param(raw: object) -> list[str] | None | str:
 # The socket path: a new server takes it only where no server answers
 # =============================================================================
 
-# How long a new server waits for its connect to the socket path, in seconds: a listener with
-# room in its backlog takes a connect at once
-_CLAIM_TIMEOUT = 1
-
 
 def _shown_path(path: pathlib.Path) -> str:
     """``path`` as a refusal names it: relative to the project root when inside it, else
@@ -334,22 +331,28 @@ def _listening_refusal(path: pathlib.Path) -> exceptions.PivotError:
     )
 
 
-async def claim_socket(path: pathlib.Path) -> None:
+def claim_socket(path: pathlib.Path) -> None:
     """Return when a new server may bind its socket at ``path``; raise a ``PivotError`` naming
     ``path`` to refuse.
 
-    It connects to ``path`` first, for at most ``_CLAIM_TIMEOUT`` seconds, then decides from the
-    outcome and ``lstat``, and never removes a path a server answers on. A connect that opens, or
-    that does not finish in time, is a server's: refused. With nothing at ``path``, the caller
-    may bind. A directory, a socket that refuses the connect for lack of access, a failed removal
-    and any other ``OSError`` are refused. A socket that refuses the connection (stale), a
-    regular file, a FIFO or a link is removed. Two servers that start in the same instant can
-    both find no server; the later bind takes the path.
+    It probes ``path`` with an owned nonblocking socket, then decides from the outcome and
+    ``lstat``, and never removes a path a server answers on. A connect that opens, or would
+    block because the listener's backlog is full, is a server's: refused immediately. With
+    nothing at ``path``, the caller may bind. A directory, a socket that refuses the connect for
+    lack of access, a failed removal and any other ``OSError`` are refused. A socket that refuses
+    the connection (stale), a regular file, a FIFO or a link is removed. Two servers that start
+    in the same instant can both find no server; the later bind takes the path.
     """
     try:
-        with anyio.fail_after(_CLAIM_TIMEOUT):
-            stream = await unix_socket.connect_unix(path)
-    except TimeoutError:
+        with (
+            unix_socket._address(path) as address,  # pyright: ignore[reportPrivateUsage] - reuse the listener's long-path address
+            socket.socket(socket.AF_UNIX) as probe,
+        ):
+            probe.setblocking(False)
+            probe.connect(address)
+    except BlockingIOError:
+        # test_full_backlog_stops_the_new_server_without_a_socket_wait checks that a real
+        # listen(0) with one queued client returns EAGAIN here, without a pending connect.
         raise _listening_refusal(path) from None
     except (FileNotFoundError, ConnectionRefusedError, PermissionError) as error:
         refused = error
@@ -357,7 +360,6 @@ async def claim_socket(path: pathlib.Path) -> None:
         shown = _shown_path(path)
         raise exceptions.PivotError(f"Cannot connect to {shown}: {_reason(error)}.") from error
     else:
-        await stream.aclose()
         raise _listening_refusal(path)
 
     try:
@@ -651,7 +653,9 @@ class AgentRpcSource:
         normally ends by readiness, not cancellation. Request handling remains cancellable;
         the ``commit``, ``diff_output`` and ``explain`` worker threads are still awaited.
         """
-        await claim_socket(self._socket_path)
+        claim_socket(self._socket_path)
+        # The probe cannot yield; honour a pending stop before entering the shielded bind.
+        await anyio.lowlevel.checkpoint()
 
         # A separate open file description reserves both a descriptor and a file-table entry
         # for serial backlog accepts, even if serving later exhausts either limit.

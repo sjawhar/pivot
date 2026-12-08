@@ -98,7 +98,7 @@ def _run_with_tui(
     state_dir = config.get_state_dir()
     socket_path = state_dir / "agent.sock"
     # Refuses, before any worker or the TUI starts, while a server answers on the socket
-    anyio.run(agent_rpc.claim_socket, socket_path)
+    agent_rpc.claim_socket(socket_path)
 
     app = tui_run.PivotApp(
         stage_names=stages_list,
