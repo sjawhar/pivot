@@ -424,9 +424,9 @@ def names():
 
 fields = iter(sys.stdin.buffer.read().decode(sys.getfilesystemencoding(), "surrogateescape").split("\\0"))
 sections = []
-for _ in range(9):
+for _ in range(10):
     sections.append([next(fields) for _ in range(int(next(fields)))])
-path, worker_path, argv, start_modules, other_modules, optional_modules, candidate_names, candidate_folders, candidate_kinds = sections
+path, worker_path, argv, start_modules, other_modules, optional_modules, loader_modules, candidate_names, candidate_folders, candidate_kinds = sections
 main = dict(zip(fields, fields))
 sys.path[:] = path
 external = sys.modules["_frozen_importlib_external"]
@@ -493,7 +493,7 @@ sys.path[:] = start_path
 for name in start_modules:
     __import__(name)
 after_start = names()
-if main or other_modules or optional_modules:
+if main or other_modules or optional_modules or loader_modules:
     sys.path[:] = worker_path
 if main:
     # As multiprocessing.spawn.prepare runs main in the manager, including its arguments and
@@ -512,9 +512,10 @@ for name in other_modules:
 for name in optional_modules:
     try:
         __import__(name)
-    except ModuleNotFoundError as error:
-        if error.name is None or not (name == error.name or name.startswith(error.name + ".")):
-            raise
+    except ImportError:
+        pass
+for name in loader_modules:
+    __import__(name)
 reported = {
     "start": {name: loaded[2] for name, loaded in after_start.items() if name not in held},
     "other": {},
@@ -581,7 +582,8 @@ def _probe_child(
         context.argv if child.runs_main else (),
         child.start,
         child.other,
-        (*child.optional, *(sorted(loader_modules) if child.loaders else ())),
+        child.optional,
+        sorted(loader_modules) if child.loaders else (),
         tuple(module for module, _, _ in context.candidates),
         tuple(folder for _, folder, _ in context.candidates),
         tuple(kind.value for _, _, kind in context.candidates),
