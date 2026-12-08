@@ -34,7 +34,7 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   `TransferResult(success=False)` in `batch.py`. A check on one object belongs in the backend's
   per-object coroutine.
 - Never write a run-cache row unconditionally
-  ([When a row restores nothing](https://github.com/sjawhar/pivot/blob/13e1e28545cd8c8704accefea6eacb55081aa5bf/docs/guides/remote-storage.md#when-a-row-restores-nothing)).
+  ([How a push writes a row](../../../../../docs/guides/remote-storage.md#how-a-push-writes-a-row)).
 - No GCS error or log line carries an HTTP client exception's str or repr, or chains one as its
   cause: aiohttp's repr holds the request headers, and so the bearer token. Report the status and
   Google's message and raise `from None` (`gcs._describe`, `gcs._remote_error`).
