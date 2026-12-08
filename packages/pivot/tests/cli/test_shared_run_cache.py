@@ -3589,6 +3589,49 @@ def _repair_member(made: _Clones, bucket: _Bucket) -> _Existing:
     return _Existing(made.b, "p/tree", row, (), tuple(lost))
 
 
+def _shared_unstored_listing(made: _Clones, bucket: _Bucket) -> _Existing:
+    """Clone A pushes p/tree with its committed listing absent from both object stores. The
+    remote row names the same output as its local row but has another writer's run id, so the
+    push checks that row, repairs the listing and keeps the row's bytes."""
+    _run_and_push(made, bucket.remote)
+    local_row = _local_row(made.a, "p/tree")
+    entry = json.loads(local_row)
+    body = json.dumps({**entry, "run_id": "__other_writer__"}).encode()
+    assert body != local_row, "the existing row must not take the same-bytes fast path"
+    bucket.client.put_object(Bucket=bucket.name, Key=_row_on_remote(made, "p/tree"), Body=body)
+
+    ((identity, record),) = _lock_data(made.a, "p/tree")["output_hashes"].items()
+    assert types.is_dir_hash(record), record
+    listed = record["hash"]
+    files_dir = made.a / ".pivot" / "cache" / "files"
+    cached = cache.get_cache_path(files_dir, listed)
+    cached.unlink()
+    _lose(bucket, (listed,))
+    committed = listing.output_listing_path(lock.get_stages_dir(made.a / ".pivot"), identity)
+    assert listing.read(committed, record, files_dir)["files"], (
+        "the committed listing stays readable"
+    )
+    assert not cached.exists(), "the listing is absent from the local cache before either push"
+    assert keys.hash_to_key(_PREFIX, listed) not in _bucket_keys(bucket, f"{_PREFIX}files/"), (
+        "the listing is absent from the remote before either push"
+    )
+    return _Existing(made.a, "p/tree", body, (), (listed,))
+
+
+def _shared_unstored_bad_metadata(made: _Clones, bucket: _Bucket) -> _Existing:
+    """As ``_shared_unstored_listing``, but the existing row records one extra directory member.
+    Both pushes fail on that mismatch and keep the existing row."""
+    existing = _shared_unstored_listing(made, bucket)
+    entry = json.loads(existing.row)
+    (output,) = entry["output_hashes"]
+    body = json.dumps(
+        {**entry, "output_hashes": [{**output, "nfiles": output["nfiles"] + 1}]}
+    ).encode()
+    bucket.client.put_object(Bucket=bucket.name, Key=_row_on_remote(made, "p/tree"), Body=body)
+    (listed,) = existing.restored
+    return existing._replace(row=body, named=(listed, "but its lock or .pvt records"), restored=())
+
+
 def _replace_object(made: _Clones, bucket: _Bucket) -> _Existing:
     """``_other_writer``; the remote then lost clone A's p/first object, which clone B's cache
     lacks too. Clone B's push of p/first replaces clone A's row with its own."""
@@ -3710,6 +3753,32 @@ def _corrupt_listing(made: _Clones, bucket: _Bucket) -> _Existing:
             (),
             _Expected(_plan("p/tree"), [rows_line("origin", repaired=1)], 0, 0),
             id="repair-member",
+        ),
+        pytest.param(
+            _shared_unstored_listing,
+            _ROWS_ON,
+            (),
+            _Expected(
+                _plan("p/tree"),
+                [rows_line("origin", repaired=1)],
+                0,
+                0,
+                _PREVIEW_READS - {"listing"},
+            ),
+            id="shared-unstored-listing",
+        ),
+        pytest.param(
+            _shared_unstored_bad_metadata,
+            _ROWS_ON,
+            (),
+            _Expected(
+                _NO_ROW_PLAN,
+                [rows_line("origin", failed=1)],
+                1,
+                1,
+                _PREVIEW_READS - {"listing"},
+            ),
+            id="shared-unstored-bad-metadata",
         ),
         pytest.param(
             _replace_object,
