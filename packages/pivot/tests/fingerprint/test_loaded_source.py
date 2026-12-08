@@ -2376,6 +2376,155 @@ def test_a_link_to_the_library_module_a_child_imports_is_allowed(
     assert spy.call_count == 1, "the link is a suspect, so the check probes"
 
 
+_FILE_CONTEXT_ALIAS = """\
+import pathlib
+
+if pathlib.Path(__file__).with_suffix(".flag").exists():
+    import html
+
+    html.escape("<alias>")
+"""
+
+
+_CACHED_FILE_ALIAS = """\
+import pathlib
+
+if pathlib.Path(__cached__).exists():
+    import html
+
+    html.escape("<cached>")
+"""
+
+
+def _helper_file_context_alias_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> pathlib.Path:
+    """Link a library helper into a project whose html.py must stay unused unless imported."""
+    library = tmp_path / "site"
+    library.mkdir()
+    source = library / "probe_dep.py"
+    source.write_text(_FILE_CONTEXT_ALIAS)
+    root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
+    _helper_link(root, "probe_dep.py", source)
+    monkeypatch.syspath_prepend(library)
+    monkeypatch.syspath_prepend(root)
+    main = tmp_path / "driver.py"
+    main.write_text("import probe_dep\n")
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    return root
+
+
+def test_an_alias_import_uses_the_alias_file_context(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Equal code can import another dependency only when run through its project alias."""
+    item = f"html.py would replace module 'html' ({_hidden_description('html')})"
+    root = _helper_file_context_alias_project(tmp_path, monkeypatch)
+    (root / "probe_dep.flag").touch()
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    _assert_hidden(root, (), [item])
+
+    assert spy.call_count == 1, "the refusal comes from one set of child probes"
+    assert _probe_reason(spy) is None, "the dependency is measured, not a failed-probe fallback"
+
+
+def test_an_alias_without_the_context_that_imports_a_dependency_is_allowed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """The same alias is harmless when neither location has the flag that imports html."""
+    root = _helper_file_context_alias_project(tmp_path, monkeypatch)
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+
+    assert spy.call_count == 1, "the alias is checked rather than ignored"
+    assert _probe_reason(spy) is None, "no probe may fail"
+
+
+def test_an_alias_cache_file_created_by_import_selects_a_measured_dependency(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Normal imports create bytecode before module code checks whether its cache file exists."""
+    item = f"html.py would replace module 'html' ({_hidden_description('html')})"
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    library = tmp_path / "site"
+    library.mkdir()
+    source = library / "probe_dep.py"
+    source.write_text(_CACHED_FILE_ALIAS)
+    imported = _import_before_recorder(source, monkeypatch)
+    assert pathlib.Path(imported.__cached__).is_file(), "the coordinator imports the library first"
+    monkeypatch.syspath_prepend(library)
+    root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
+    link = _helper_link(root, "probe_dep.py", source)
+    assert not _helper_cache_path(link, monkeypatch).exists(), "the alias has not been imported"
+    # The worker launcher passes no interpreter flags, so even a pytest started with -B gives
+    # this child normal bytecode writes once PYTHONDONTWRITEBYTECODE is removed.
+    children = {"worker": executor_core.CHILD_MODULES["worker"]}
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        loaded_source.refuse_hidden_dependencies(root, ("probe_dep",), children)
+
+    _assert_hidden_details(str(caught.value), [item])
+    assert spy.call_count == 1, "the dependency is measured in the worker's import phase"
+    assert _probe_reason(spy) is None, "the refusal must not come from an import failure"
+
+
+def test_a_root_alias_is_not_used_by_a_start_only_child_running_from_a_subfolder(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A startup import uses the library when the root alias is only on the later worker path."""
+    library = tmp_path / "site"
+    library.mkdir()
+    source = library / "probe_dep.py"
+    source.write_text(_FILE_CONTEXT_ALIAS)
+    monkeypatch.syspath_prepend(library)
+    root = _hidden_project(
+        tmp_path, monkeypatch, {"probe_dep.flag": "", "sub/html.py": ""}, cwd="sub"
+    )
+    _helper_link(root, "probe_dep.py", source)
+    monkeypatch.setenv("PYTHONPATH", str(library))
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    child = loaded_source.ChildModules(
+        start=("probe_dep",),
+        other=(),
+        environment=loaded_source.ChildEnvironment.NATIVE,
+        launcher_flags=True,
+    )
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    assert loaded_source.refuse_hidden_dependencies(root, (), {"trackers": child}) is None
+
+    assert spy.call_count == 1, "the startup import is measured rather than skipped"
+    assert _probe_reason(spy) is None, "no probe may fail"
+
+
+def test_a_plain_module_alias_with_a_synthetic_dotted_module_is_allowed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """six.moves comes from six's importer, not a package directory beside its module alias."""
+    linked = pathlib.Path(_hidden_description("six"))
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    _helper_link(root, "six.py", linked)
+    main = tmp_path / "driver.py"
+    main.write_text("import six.moves\n")
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+
+    assert spy.call_count == 1, "the alias is checked rather than ignored"
+    assert _probe_reason(spy) is None, "no probe may fail"
+
+
 def _helper_link_pyyaml_init_as_a_module(root: pathlib.Path) -> None:
     _helper_link(root, "yaml.py", _helper_pyyaml_package() / "__init__.py")
 
@@ -2437,6 +2586,46 @@ def test_a_link_beside_accepted_bytecode_of_other_code_is_refused(
     link = _helper_link(root, "copy.py", linked)
     _helper_compile_other_code(link, _helper_cache_path(link, monkeypatch), tmp_path / "scratch")
     _assert_hidden(root, (), [item])
+
+
+def test_an_alias_with_api_compatible_but_different_bytecode_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A working copy/deepcopy API does not make different accepted alias bytecode equivalent."""
+    original = _helper_stdlib_copy().read_text()
+    marker = "ALIAS_BYTECODE_MARKER = True\n"
+    library = tmp_path / "site"
+    library.mkdir()
+    source = library / "copy.py"
+    source.write_text(original + "\n#" + marker[1:])
+    monkeypatch.syspath_prepend(library)
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    link = _helper_link(root, "copy.py", source)
+    other = tmp_path / "other.py"
+    other.write_text(original + "\n" + marker)
+    status = source.stat()
+    assert other.stat().st_size == status.st_size
+    os.utime(other, ns=(status.st_atime_ns, status.st_mtime_ns))
+    py_compile.compile(
+        str(other),
+        cfile=str(_helper_cache_path(link, monkeypatch)),
+        invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        doraise=True,
+    )
+    alias = _import_before_recorder(link, monkeypatch)
+    assert alias.ALIAS_BYTECODE_MARKER is True, "Python must accept the alias's different bytecode"
+    value = [[1]]
+    assert alias.copy(value)[0] is value[0]
+    copied = alias.deepcopy(value)
+    assert copied == value
+    assert copied[0] is not value[0]
+    item = f"copy.py would replace module 'copy' ({source.resolve()})"
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    _assert_hidden(root, (), [item])
+
+    assert spy.call_count == 1, "the alias code is checked"
+    assert _probe_reason(spy) is None, "the refusal must not come from an import failure"
 
 
 def test_a_link_beside_the_bytecode_its_child_wrote_is_allowed_at_the_next_check(

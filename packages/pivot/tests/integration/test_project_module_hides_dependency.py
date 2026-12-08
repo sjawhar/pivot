@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from tests import helpers
+from tests import helpers, installed_dists
 from tests.integration import test_state_dir_exit_flush as watch_helpers
 
 if TYPE_CHECKING:
@@ -928,3 +928,145 @@ def test_a_wrapper_mains_c_environment_reaches_the_managers_probe(
             root, home, sys.executable, driver, *args, extra_env={"PYTHONSAFEPATH": None}
         )
         _assert_process_refused(root, proc, items)
+
+
+_FILE_CONTEXT_ALIAS = """\
+import pathlib
+
+if pathlib.Path(__file__).with_suffix(".flag").exists():
+    import html
+
+    html.escape("<alias>")
+"""
+_BYTECODE_FLAG_ALIAS = """\
+import sys
+
+if sys.dont_write_bytecode:
+    import html
+
+    html.escape("<alias>")
+"""
+
+
+def _helper_alias_wrapper_project(
+    tmp_path: pathlib.Path, source: str
+) -> tuple[pathlib.Path, pathlib.Path, str, dict[str, str | None]]:
+    """Make an outside driver import a library helper that the project also holds as a link."""
+    root, home = _project(tmp_path, {"html.py": ""})
+    library = tmp_path / "site"
+    library.mkdir()
+    module = library / "probe_dep.py"
+    module.write_text(source)
+    (root / "probe_dep.py").symlink_to(module)
+    driver = tmp_path / "driver" / "driver.py"
+    driver.parent.mkdir()
+    driver.write_text("import probe_dep\n" + _GUARDED_MAIN)
+    env = {
+        "PYTHONPATH": str(library),
+        "PYTHONSAFEPATH": None,
+        "PYTHONDONTWRITEBYTECODE": None,
+        "PYTHONPYCACHEPREFIX": None,
+    }
+    return root, home, str(driver), env
+
+
+def test_an_alias_file_context_refuses_the_dependency_before_children_start(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A manager's alias reads its project flag and imports html, unlike the library copy."""
+    root, home, driver, env = _helper_alias_wrapper_project(tmp_path, _FILE_CONTEXT_ALIAS)
+    (root / "probe_dep.flag").touch()
+    items = _items([("html.py", "html")])
+
+    for args in (("repro",), ("run", _STAGE, "--force")):
+        proc = helpers.run_cli(root, home, sys.executable, driver, *args, extra_env=env)
+        _assert_process_refused(root, proc, items)
+
+
+def test_an_alias_without_the_file_context_that_imports_a_dependency_runs(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Without a flag at either location, the alias leaves html.py unused in both commands."""
+    root, home, driver, env = _helper_alias_wrapper_project(tmp_path, _FILE_CONTEXT_ALIAS)
+
+    assert _run_both(root, home, prefix=(sys.executable, driver), env=env) == ["ran", "ran"]
+
+
+def test_an_alias_observes_the_real_childs_bytecode_write_flag(tmp_path: pathlib.Path) -> None:
+    """Readonly checks must not make a working alias observe sys.dont_write_bytecode as True."""
+    root, home, driver, env = _helper_alias_wrapper_project(tmp_path, _BYTECODE_FLAG_ALIAS)
+
+    assert _run_both(root, home, prefix=(sys.executable, driver), env=env) == ["ran", "ran"]
+
+
+_EDITABLE_MAIN_LAYOUT_CHECK = """\
+import importlib.machinery
+import importlib.util
+import pathlib
+import sys
+
+source = pathlib.Path(sys.argv[1]).resolve()
+assert source not in {pathlib.Path(entry).resolve() for entry in sys.path}
+assert importlib.machinery.PathFinder.find_spec("driver_pkg") is None
+spec = importlib.util.find_spec("driver_pkg")
+assert spec is not None and spec.origin == str(source / "driver_pkg" / "__init__.py")
+finders = [
+    finder for finder in sys.meta_path
+    if getattr(finder, "__module__", "").startswith("__editable___")
+]
+assert len(finders) == 1, sys.meta_path
+assert sys.meta_path.index(finders[0]) > sys.meta_path.index(importlib.machinery.PathFinder)
+runner = importlib.util.find_spec("driver_pkg.runner")
+assert runner is not None and runner.origin == str(source / "driver_pkg" / "runner.py")
+"""
+
+
+def test_a_guarded_main_from_a_setuptools_editable_mapping_runs(tmp_path: pathlib.Path) -> None:
+    """A mapped main outside sys.path remains importable through its installed meta-path finder."""
+    venv = installed_dists.make_venv(tmp_path / "venv")
+    source = installed_dists.write_setuptools_project(
+        tmp_path / "editable",
+        "mapped_driver",
+        "0.1",
+        packages=["driver_pkg"],
+        files={"driver_pkg/__init__.py": "", "driver_pkg/runner.py": _GUARDED_MAIN},
+    )
+    installed_dists.install_directory(venv, source, editable=True)
+    installed = sorted(venv.site_packages.glob("__editable__*"))
+    assert sorted(path.suffix for path in installed) == [".pth", ".py"], (
+        f"setuptools must install a finder and its .pth file: {installed}"
+    )
+    root, home = _project(tmp_path, {"calendar.py": ""})
+    env = {"PYTHONPATH": None, "PYTHONSAFEPATH": None}
+    checked = helpers.run_cli(
+        root,
+        home,
+        str(venv.python),
+        "-c",
+        _EDITABLE_MAIN_LAYOUT_CHECK,
+        str(source),
+        extra_env=env,
+    )
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+    assert _run_both(root, home, prefix=(str(venv.python), "-m", "driver_pkg.runner"), env=env) == [
+        "ran",
+        "ran",
+    ]
+
+
+def test_a_plain_module_alias_with_six_moves_runs_both_commands(tmp_path: pathlib.Path) -> None:
+    """A six.py alias may supply six.moves through six's own importer without a package path."""
+    linked = _description("six")
+    root, home = _project(tmp_path, {})
+    (root / "six.py").symlink_to(linked)
+    driver = tmp_path / "driver" / "driver.py"
+    driver.parent.mkdir()
+    driver.write_text("import six.moves\n" + _GUARDED_MAIN)
+
+    assert _run_both(
+        root,
+        home,
+        prefix=(sys.executable, str(driver)),
+        env={"PYTHONPATH": None, "PYTHONSAFEPATH": None},
+    ) == ["ran", "ran"]
