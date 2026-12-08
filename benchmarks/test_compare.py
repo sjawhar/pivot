@@ -91,7 +91,10 @@ def test_head_within_its_limit_passes(
 
     assert helpers.run_compare(tmp_path, base, head) == 0
     out, err = capsys.readouterr()
-    assert [line.split()[0] for line in out.splitlines()] == ["ok", "ok"], out
+    normalized = " ".join(out.split())
+    assert f"ok {helpers.SCENARIO} wall_s:" in normalized, out
+    assert f"ok {helpers.SCENARIO} cpu_s:" in normalized, out
+    assert len(out.splitlines()) == 2, out
     assert err == "", err
 
 

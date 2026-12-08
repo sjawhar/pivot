@@ -40,7 +40,7 @@ _ATTEMPT_2_JOB = 121873437875
 # multi/pipeline/cold cpu_s is nearest to 1 (+0.075%, sample 3), so a scaled head moves that ratio
 # by about the scale. The tests read it by its job id, whatever calibration.json holds.
 _SCALED_JOB = 118715583214
-# Pull request #617, job bench (multi) of run 47956556950 attempt 1: base 84372e2 against GitHub's
+# job bench (multi) of run 47956556950 attempt 1: base 84372e2 against GitHub's
 # merge fea87598. The gate of 84372e2 reported multi/task/touch wall_s and cpu_s as REGRESSION.
 _RECORDED_JOB = 147107889680
 # Sample 10, the multi A/A job of run 47530592404 attempt 1, which the localized rows edit.
@@ -112,14 +112,6 @@ class _RuleOfE1d6d49(TypedDict):
 
     kind: Literal["rule of e1d6d49"]
     limit_pct: float
-
-
-class _HistoricalVerdicts(TypedDict):
-    """The original 84372e2 rule's verdicts on the recorded pair."""
-
-    kind: Literal["historical verdicts"]
-    exit_code: int
-    regressed: tuple[str, ...]
 
 
 _CALIBRATION_PATH = _BENCHMARKS / "calibration.json"
@@ -298,16 +290,6 @@ _COLD_CPU_REGRESSED = _Verdicts(
         pytest.param(
             _RECORDED_JOB,
             _helper_keep,
-            _HistoricalVerdicts(
-                kind="historical verdicts",
-                exit_code=1,
-                regressed=("multi/task/touch wall_s", "multi/task/touch cpu_s"),
-            ),
-            id="historical-recorded-multi",
-        ),
-        pytest.param(
-            _RECORDED_JOB,
-            _helper_keep,
             _Verdicts(
                 kind="verdicts",
                 exit_code=0,
@@ -462,7 +444,7 @@ def test_verdict_table(
     capsys: pytest.CaptureFixture[str],
     job: int,
     edit: Callable[[_Inputs], None],
-    expected: _Verdicts | _Refusal | _RuleOfE1d6d49 | _HistoricalVerdicts,
+    expected: _Verdicts | _Refusal | _RuleOfE1d6d49,
 ) -> None:
     inputs = _helper_unpack(tmp_path, job)
     edit(inputs)
@@ -476,25 +458,6 @@ def test_verdict_table(
         assert historical_interval.ratio_interval(base, head)[0] > 1, (
             "the historical paired interval must lie above 1"
         )
-        return
-
-    if expected["kind"] == "historical verdicts":
-        base, head = _helper_read(inputs["base"]), _helper_read(inputs["head"])
-        limits = json.loads(inputs["threshold"].read_text())
-        verdicts = dict[str, str]()
-        for scenario in sorted(base):
-            for metric, key in _METRICS:
-                base_values, head_values = base[scenario][metric], head[scenario][metric]
-                low, _ = historical_interval.ratio_interval(base_values, head_values)
-                regressed = (
-                    compare.median_ratio(base_values, head_values) > 1 + limits[scenario][key] / 100
-                    and low > 1
-                )
-                verdicts[f"{scenario} {metric}"] = "REGRESSION" if regressed else "ok"
-        assert verdicts == dict.fromkeys(verdicts, "ok") | dict.fromkeys(
-            expected["regressed"], "REGRESSION"
-        ), verdicts
-        assert int("REGRESSION" in verdicts.values()) == expected["exit_code"], verdicts
         return
 
     exit_code = compare.main(
@@ -526,6 +489,25 @@ def test_verdict_table(
     ), out
     for name, text in expected["shows"].items():
         assert text in by_name[name], by_name[name]
+
+
+def test_recorded_pair_reconstructs_historical_verdicts(tmp_path: pathlib.Path) -> None:
+    inputs = _helper_unpack(tmp_path, _RECORDED_JOB)
+    base, head = _helper_read(inputs["base"]), _helper_read(inputs["head"])
+    limits = json.loads(inputs["threshold"].read_text())
+    verdicts = dict[str, str]()
+    for scenario in sorted(base):
+        for metric, key in _METRICS:
+            base_values, head_values = base[scenario][metric], head[scenario][metric]
+            low, _ = historical_interval.ratio_interval(base_values, head_values)
+            regressed = (
+                compare.median_ratio(base_values, head_values) > 1 + limits[scenario][key] / 100
+                and low > 1
+            )
+            verdicts[f"{scenario} {metric}"] = "REGRESSION" if regressed else "ok"
+    assert verdicts == dict.fromkeys(verdicts, "ok") | dict.fromkeys(
+        ("multi/task/touch wall_s", "multi/task/touch cpu_s"), "REGRESSION"
+    ), verdicts
 
 
 def _helper_recorded(

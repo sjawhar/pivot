@@ -49,7 +49,10 @@ def test_median_over_limit_inside_the_noise_is_not_a_regression(
 
     assert helpers.run_compare(tmp_path, base, head) == 0, "noise alone must not fail the job"
     out = capsys.readouterr().out
-    assert [line.split()[0] for line in out.splitlines()] == ["UNRESOLVED", "ok"], out
+    normalized = " ".join(out.split())
+    assert f"UNRESOLVED {helpers.SCENARIO} wall_s:" in normalized, out
+    assert f"ok {helpers.SCENARIO} cpu_s:" in normalized, out
+    assert len(out.splitlines()) == 2, out
 
 
 @pytest.mark.parametrize(
@@ -80,9 +83,11 @@ def test_interval_with_lower_bound_at_one_is_not_a_regression(
 
     out, err = capsys.readouterr()
     assert exit_code == 0, f"an interval that reaches 1 is not entirely above 1:\n{out}"
-    verdicts = {line.split()[2].removesuffix(":"): line.split()[0] for line in out.splitlines()}
-    assert verdicts == {"wall_s": "ok", "cpu_s": "ok"} | {metric: "UNRESOLVED"}, out
-    assert len(out.splitlines()) == len(verdicts), out
+    expected_verdicts = {"wall_s": "ok", "cpu_s": "ok"} | {metric: "UNRESOLVED"}
+    normalized = " ".join(out.split())
+    for name, verdict in expected_verdicts.items():
+        assert f"{verdict} {helpers.SCENARIO} {name}:" in normalized, out
+    assert len(out.splitlines()) == 2, out
     assert err == "", err
 
 
@@ -128,9 +133,9 @@ def test_minimum_effect_is_the_median_per_rep_ratio(
 
 @pytest.mark.parametrize(
     "n",
-    [pytest.param(n, id=str(n)) for n in (1, 2, 6, 47, 48, 49, 96)],
+    [pytest.param(n, id=str(n)) for n in (1, 2, 6, 47)],
 )
-def test_short_sequence_outcome(
+def test_short_sequences_refuse_interval_estimation(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str], n: int
 ) -> None:
     base = helpers.rows([1.0] * n, [2.0] * n)
@@ -139,16 +144,32 @@ def test_short_sequence_outcome(
     exit_code = helpers.run_compare(tmp_path, base, head)
 
     out, err = capsys.readouterr()
-    if n < 48:
-        reason = f"{n} paired reps, fewer than the 48 the interval needs"
-        assert exit_code == 2, (exit_code, out, err)
-        assert out == "", out
-        assert err == f"cannot compare: {helpers.SCENARIO} wall_s: {reason}\n", err
-        with pytest.raises(compare.IntervalNotEstimatedError, match=reason):
-            compare.ratio_interval([1.0] * n, helpers.vary(1.0, n))
-        return
+    reason = f"{n} paired reps, fewer than the 48 the interval needs"
+    assert exit_code == 2, (exit_code, out, err)
+    assert out == "", out
+    assert err == f"cannot compare: {helpers.SCENARIO} wall_s: {reason}\n", err
+    with pytest.raises(compare.IntervalNotEstimatedError, match=reason):
+        compare.ratio_interval([1.0] * n, helpers.vary(1.0, n))
+
+
+@pytest.mark.parametrize(
+    "n",
+    [pytest.param(n, id=str(n)) for n in (48, 49, 96)],
+)
+def test_supported_sequences_estimate_an_interval(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str], n: int
+) -> None:
+    base = helpers.rows([1.0] * n, [2.0] * n)
+    head = helpers.rows(helpers.vary(1.0, n), helpers.vary(2.0, n))
+
+    exit_code = helpers.run_compare(tmp_path, base, head)
+
+    out, err = capsys.readouterr()
     assert exit_code == 0, (exit_code, out, err)
-    assert [line.split()[0] for line in out.splitlines()] == ["ok", "ok"], out
+    normalized = " ".join(out.split())
+    assert f"ok {helpers.SCENARIO} wall_s:" in normalized, out
+    assert f"ok {helpers.SCENARIO} cpu_s:" in normalized, out
+    assert len(out.splitlines()) == 2, out
     assert err == "", err
     low, high = compare.ratio_interval([1.0] * n, helpers.vary(1.0, n))
     assert low < 1 < high, (low, high)
@@ -404,8 +425,11 @@ def test_trend_entirely_above_one_is_a_regression(
 
     assert helpers.run_compare(tmp_path, base, head, limits=limits) == 1
     out, err = capsys.readouterr()
-    verdicts = {line.split()[2].removesuffix(":"): line.split()[0] for line in out.splitlines()}
-    assert verdicts == {"wall_s": "ok", "cpu_s": "ok"} | {metric: "REGRESSION"}, out
+    expected_verdicts = {"wall_s": "ok", "cpu_s": "ok"} | {metric: "REGRESSION"}
+    normalized = " ".join(out.split())
+    for name, verdict in expected_verdicts.items():
+        assert f"{verdict} {helpers.SCENARIO} {name}:" in normalized, out
+    assert len(out.splitlines()) == 2, out
     assert err == "", err
 
 
@@ -438,8 +462,11 @@ def test_limit_boundaries_for_each_metric(
 
     assert helpers.run_compare(tmp_path, base, head, limits=limits) == exit_code
     out, err = capsys.readouterr()
-    verdicts = {line.split()[2].removesuffix(":"): line.split()[0] for line in out.splitlines()}
-    assert verdicts == {"wall_s": "ok", "cpu_s": "ok"} | {metric: expected}, out
+    expected_verdicts = {"wall_s": "ok", "cpu_s": "ok"} | {metric: expected}
+    normalized = " ".join(out.split())
+    for name, verdict in expected_verdicts.items():
+        assert f"{verdict} {helpers.SCENARIO} {name}:" in normalized, out
+    assert len(out.splitlines()) == 2, out
     assert err == "", err
 
 
@@ -526,8 +553,11 @@ def test_dependence_controls(
 
     assert helpers.run_compare(tmp_path, base, head, limits=limits) == exit_code
     out, err = capsys.readouterr()
-    verdicts = {line.split()[2].removesuffix(":"): line.split()[0] for line in out.splitlines()}
-    assert verdicts == {"wall_s": "ok", "cpu_s": "ok"} | {metric: expected}, out
+    expected_verdicts = {"wall_s": "ok", "cpu_s": "ok"} | {metric: expected}
+    normalized = " ".join(out.split())
+    for name, verdict in expected_verdicts.items():
+        assert f"{verdict} {helpers.SCENARIO} {name}:" in normalized, out
+    assert len(out.splitlines()) == 2, out
     assert err == "", err
 
 
@@ -546,12 +576,12 @@ def test_regression_beside_an_unresolved_line_exits_1(
 
     assert helpers.run_compare(tmp_path, base, head, limits=limits) == 1
     out, err = capsys.readouterr()
-    assert [line.split()[0] for line in out.splitlines()] == [
-        "REGRESSION",
-        "ok",
-        "UNRESOLVED",
-        "ok",
-    ], out
+    normalized = " ".join(out.split())
+    assert f"REGRESSION {helpers.SCENARIO} wall_s:" in normalized, out
+    assert f"ok {helpers.SCENARIO} cpu_s:" in normalized, out
+    assert f"UNRESOLVED {helpers.WARM} wall_s:" in normalized, out
+    assert f"ok {helpers.WARM} cpu_s:" in normalized, out
+    assert len(out.splitlines()) == 4, out
     assert err == "", err
 
 
