@@ -158,6 +158,7 @@ separate batches.
 Separate batches can cause separate reloads and runs, and one of them can read the empty file.
 A test with a real watcher (a running `FilesystemSource` with the real `watchfiles.awatch`, or
 `pivot repro --watch`) writes each watched file with `helpers.publish_file` once the watcher runs.
+Keep direct writes when those writes are the behavior under test, such as a sink's appends.
 The helper writes the complete file to a staging directory outside every watched root, on the same
 file system, then publishes it with `os.replace`.
 Stage in `tmp_path` when the project is a directory under it.
