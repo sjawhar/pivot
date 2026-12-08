@@ -151,6 +151,21 @@ def my_stage():
         f.write("ran\n")
 ```
 
+## Watch-Mode Tests
+
+A real file watcher can report a watched file's creation or truncation and its later write in
+separate batches.
+Separate batches can cause separate reloads and runs, and one of them can read the empty file.
+A test with a real watcher (a running `FilesystemSource` with the real `watchfiles.awatch`, or
+`pivot repro --watch`) writes each watched file with `helpers.publish_file` once the watcher runs.
+Keep direct writes when those writes are the behavior under test, such as a sink's appends.
+The helper writes the complete file to a staging directory outside every watched root, on the same
+file system, then publishes it with `os.replace`.
+Stage in `tmp_path` when the project is a directory under it.
+When `tmp_path` is the watched root, stage in a directory from `tmp_path_factory.mktemp`.
+See `test_watch_reload_checks_dependencies_once` in
+`packages/pivot/tests/integration/test_warm_workers.py`.
+
 ## TypedDict Test Patterns
 
 When tests construct TypedDict instances (like `PipelineReloaded`, `StageCompleted`), they must include all required fields:
