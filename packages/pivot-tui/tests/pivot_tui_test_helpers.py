@@ -1,4 +1,4 @@
-"""Shared socket, log, title, notification and data-table drivers for TUI tests."""
+"""Shared log, title, notification and data-table drivers for TUI tests."""
 
 # pyright: reportMissingImports=false
 
@@ -7,7 +7,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import gc
-import stat
 import time
 from typing import TYPE_CHECKING, override
 
@@ -20,18 +19,22 @@ import textual.content
 import textual.widgets
 
 import markup_rows
+import pivot_tui_rpc_test_helpers
 from pivot.types import (
     ChangeType,
     DataDiffResult,
     RowChange,
     SchemaChange,
+    StageStatus,
     TuiMessageType,
+    TuiStatusMessage,
     TuiWatchMessage,
     WatchStatus,
 )
 from pivot_tui import diff as data_tui
 from pivot_tui import run as run_tui
 from pivot_tui import testing
+from pivot_tui.screens import confirm_dialog
 from pivot_tui.widgets import logs
 
 if TYPE_CHECKING:
@@ -51,30 +54,33 @@ LOG_STAMP = time.strftime("[%H:%M:%S]", time.localtime(LOG_TIMESTAMP))
 _SERVER_ERROR = -32000
 
 
-async def wait_for_socket(socket_path: pathlib.Path, timeout: float = 5.0) -> None:
-    """Wait for Unix socket to be created and connectable.
+def status_update(
+    stage: str, status: StageStatus, *, index: int = 1, total: int = 1
+) -> run_tui.TuiUpdate:
+    """Build the status message shared by the app's real-RPC and action tests."""
+    return run_tui.TuiUpdate(
+        TuiStatusMessage(
+            type=TuiMessageType.STATUS,
+            stage=stage,
+            index=index,
+            total=total,
+            status=status,
+            reason="",
+            elapsed=None,
+            run_id="run-1",
+        )
+    )
 
-    Args:
-        socket_path: Path to the Unix socket file.
-        timeout: Maximum time to wait in seconds.
 
-    Raises:
-        TimeoutError: If socket is not created within timeout.
-    """
-    deadline = anyio.current_time() + timeout
-    while anyio.current_time() < deadline:
-        if socket_path.exists():
-            try:
-                mode = socket_path.stat().st_mode
-                if stat.S_ISSOCK(mode):
-                    connection = await anyio.connect_unix(str(socket_path))
-                    await connection.aclose()
-                    return
-            except (OSError, anyio.BrokenResourceError, anyio.ClosedResourceError):
-                pass
-        await anyio.sleep(0.05)
-    msg = f"Socket {socket_path} not created and connectable within {timeout}s"
-    raise TimeoutError(msg)
+def prompting(app: run_tui.PivotApp) -> bool:
+    return isinstance(app.screen, confirm_dialog.ConfirmKillWorkersScreen)
+
+
+async def wait_until(pilot: Pilot[None], done: Callable[[], bool], what: str) -> None:
+    deadline = time.monotonic() + 10
+    while not done():
+        assert time.monotonic() < deadline, f"Timed out after 10 s waiting for {what}"
+        await pilot.pause(0.05)
 
 
 class LogApp(textual.app.App[None]):
@@ -185,7 +191,7 @@ async def error_notification(
     server.inject_error(refusal.method, _SERVER_ERROR, text)
     await server.start(socket_path)
     try:
-        await wait_for_socket(socket_path)
+        await pivot_tui_rpc_test_helpers.wait_for_socket(socket_path)
         app = run_tui.PivotApp(stage_names=APP_STAGES, watch_mode=True, socket_path=socket_path)
         async with app.run_test(size=(120, 40), notifications=True) as pilot:
             await settle(app, pilot)
