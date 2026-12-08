@@ -8,7 +8,7 @@ is handled by callers after this function when changed=True.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pivot.types import (
     ArtifactIdentity,
@@ -24,19 +24,32 @@ from pivot.types import (
     identity_key,
 )
 
-# A lock's code manifest carries one of these prefixes, followed by module names, when its run
-# executed user code its fingerprint does not describe: modules it imported that the fingerprint
-# does not cover, modules it used that changed after the pivot process that fingerprinted the
-# stage loaded them, or modules whose source pivot cannot read. No fingerprint has such a key, so
-# the lock never matches and the stage reruns.
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+
+# A code manifest carries one of these prefixes, followed by module names, when it does not
+# describe the user code its stage runs: modules a run imported that the fingerprint does not
+# cover, modules that changed after the pivot process that fingerprinted the stage loaded them,
+# or modules whose source pivot cannot read. A run writes them into its lock, and a current
+# fingerprint carries the last two when the check already knows them. Either one vetoes reuse
+# through the generation, the lock and the run cache, even when the two manifests are equal.
 UNCOVERED_IMPORT_KEY_PREFIX = "uncovered-import:"
 EDITED_SOURCE_KEY_PREFIX = "edited-source:"
 UNREADABLE_SOURCE_KEY_PREFIX = "unreadable-source:"
 
 _RERUN_MARK_REASONS = {
-    UNCOVERED_IMPORT_KEY_PREFIX: "Previous run imported modules its fingerprint does not cover",
-    EDITED_SOURCE_KEY_PREFIX: "Previous run imported modules edited after pivot loaded them",
-    UNREADABLE_SOURCE_KEY_PREFIX: "Previous run used modules whose source pivot cannot read",
+    UNCOVERED_IMPORT_KEY_PREFIX: (
+        "Previous run imported modules its fingerprint does not cover",
+        "Current fingerprint does not cover imported modules",
+    ),
+    EDITED_SOURCE_KEY_PREFIX: (
+        "Previous run imported modules edited after pivot loaded them",
+        "Current fingerprint uses modules edited after pivot loaded them",
+    ),
+    UNREADABLE_SOURCE_KEY_PREFIX: (
+        "Previous run used modules whose source pivot cannot read",
+        "Current fingerprint uses modules whose source pivot cannot read",
+    ),
 }
 
 
@@ -44,10 +57,49 @@ def _is_rerun_mark(key: str) -> bool:
     return key.startswith(tuple(_RERUN_MARK_REASONS))
 
 
-def rerun_mark_reason(manifest: dict[str, str]) -> str | None:
-    """The rerun reason for a lock written by a run that executed code its fingerprint does not
-    describe (a rerun mark), or None."""
-    return _mark_reason(manifest, tuple(_RERUN_MARK_REASONS))
+def unreadable_source_modules(manifest: Mapping[str, str]) -> set[str]:
+    """Read every module in the native unreadable-source marks."""
+    return _marked_modules(manifest, UNREADABLE_SOURCE_KEY_PREFIX)
+
+
+def edited_source_modules(manifest: Mapping[str, str]) -> set[str]:
+    """Read every module in the edited-source marks."""
+    return _marked_modules(manifest, EDITED_SOURCE_KEY_PREFIX)
+
+
+def _marked_modules(manifest: Mapping[str, str], prefix: str) -> set[str]:
+    return {
+        name.strip()
+        for key in manifest
+        if key.startswith(prefix)
+        for name in key.removeprefix(prefix).split(",")
+        if name.strip()
+    }
+
+
+def mark_unreadable_source(manifest: dict[str, str], modules: Iterable[str]) -> None:
+    """Merge native unreadability into one canonical module list."""
+    _mark_source(manifest, UNREADABLE_SOURCE_KEY_PREFIX, modules)
+
+
+def mark_edited_source(manifest: dict[str, str], modules: Iterable[str]) -> None:
+    """Merge edited source into one canonical module list."""
+    _mark_source(manifest, EDITED_SOURCE_KEY_PREFIX, modules)
+
+
+def _mark_source(manifest: dict[str, str], prefix: str, modules: Iterable[str]) -> None:
+    names = set(modules) | _marked_modules(manifest, prefix)
+    for key in tuple(manifest):
+        if key.startswith(prefix):
+            del manifest[key]
+    if names:
+        manifest[f"{prefix}{', '.join(sorted(names))}"] = ""
+
+
+def rerun_mark_reason(manifest: dict[str, str], *, current: bool = False) -> str | None:
+    """The first trust-veto reason in `manifest`, worded for the current fingerprint when
+    `current` is True and for a previous run's lock otherwise, or None."""
+    return _mark_reason(manifest, tuple(_RERUN_MARK_REASONS), current=current)
 
 
 def unseen_code_mark_reason(manifest: dict[str, str]) -> str | None:
@@ -58,11 +110,13 @@ def unseen_code_mark_reason(manifest: dict[str, str]) -> str | None:
     return _mark_reason(manifest, (UNCOVERED_IMPORT_KEY_PREFIX, UNREADABLE_SOURCE_KEY_PREFIX))
 
 
-def _mark_reason(manifest: dict[str, str], prefixes: tuple[str, ...]) -> str | None:
+def _mark_reason(
+    manifest: dict[str, str], prefixes: tuple[str, ...], *, current: bool = False
+) -> str | None:
     for key in manifest:
         for prefix in prefixes:
             if key.startswith(prefix):
-                return f"{_RERUN_MARK_REASONS[prefix]}: {key.removeprefix(prefix)}"
+                return f"{_RERUN_MARK_REASONS[prefix][int(current)]}: {key.removeprefix(prefix)}"
     return None
 
 
@@ -105,7 +159,8 @@ def check_stage(
 
     A lock with a rerun mark (its run executed code its fingerprint does not describe) is never
     satisfied from the run cache: an entry at the stage's input hash was filed by a run the check
-    did not see, so the stage must run.
+    did not see, so the stage must run. A current fingerprint with such a mark (its source cannot
+    be trusted now) is changed even when the lock records the same manifest, with no run cache.
 
     ``unavailable_reads`` says why objects the lock records its run read by hash are in neither
     the cache nor the remote (``reads.unavailable``), or is None. Such a stage cannot be run again
@@ -117,20 +172,25 @@ def check_stage(
     - Tier 3 (run cache) after this returns changed=True, when run_cache_allowed
     - ``unavailable_reads`` for the lock they pass
     """
+    current_mark = rerun_mark_reason(fingerprint, current=True)
     marked_reason = rerun_mark_reason(lock_data["code_manifest"]) if lock_data is not None else None
-    if marked_reason is not None:
+    if current_mark is not None or marked_reason is not None:
         run_cache_allowed = False
 
-    if force and not explain:
+    if force and not explain and current_mark is None:
         return ChangeDecision(changed=True, reason="forced", run_cache_allowed=run_cache_allowed)
 
     if lock_data is None:
         return ChangeDecision(
-            changed=True, reason="No previous run", run_cache_allowed=run_cache_allowed
+            changed=True,
+            reason=current_mark or "No previous run",
+            run_cache_allowed=run_cache_allowed,
         )
 
     # Fast path: cheap dict equality, no detailed diffs or path conversion.
     if not explain:
+        if current_mark is not None:
+            return ChangeDecision(changed=True, reason=current_mark, run_cache_allowed=False)
         if lock_data["code_manifest"] != fingerprint:
             reason = marked_reason or "Code changed"
             return ChangeDecision(changed=True, reason=reason, run_cache_allowed=run_cache_allowed)
@@ -173,6 +233,12 @@ def check_stage(
             or _first_reason(code_changes, param_changes, dep_changes, out_changed, force),
             run_cache_allowed=run_cache_allowed,
         )
+    if current_mark is not None:
+        decision["changed"] = True
+        decision["reason"] = current_mark
+        # `recovery` promises that a pull alone brings the stage up to date; untrusted current
+        # source still needs a run, so the diffs stay and the promise goes.
+        decision.pop("recovery", None)
     decision["code_changes"] = code_changes
     decision["param_changes"] = param_changes
     decision["dep_changes"] = dep_changes

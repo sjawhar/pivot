@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import inspect
 import json
 import logging
+import os
 import pathlib
 import posixpath
 from typing import (
@@ -14,6 +16,7 @@ from typing import (
     NotRequired,
     Protocol,
     TypedDict,
+    override,
     runtime_checkable,
 )
 
@@ -22,7 +25,7 @@ import pygtrie
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
-from pivot import exceptions, fingerprint, loaded_source, project, stage_def, types
+from pivot import exceptions, fingerprint, loaded_source, project, skip, stage_def, types
 from pivot.storage import cache, lock
 from pivot.storage import store as store_mod
 
@@ -87,6 +90,7 @@ class RegistryStageInfo(TypedDict):
     input_paths: dict[str, str]
     unsafe_fingerprint: bool
     read_submodules: NotRequired[tuple[str, ...]]
+    source_evidence: NotRequired[fingerprint.SourceEvidence]
     instance_of: NotRequired[str]
 
 
@@ -110,6 +114,23 @@ class MapTemplate(TypedDict):
     mapped_deps: dict[str, str | None]
 
 
+def pickle_stage_info(info: RegistryStageInfo) -> RegistryStageInfo:
+    """Copy a stage definition without process-local fingerprint validation or its cache."""
+    result = info.copy()
+    result.pop("source_evidence", None)
+    result.pop("read_submodules", None)
+    result["fingerprint"] = None
+    result["unsafe_fingerprint"] = False
+    return result
+
+
+def pickle_template(template: MapTemplate) -> MapTemplate:
+    """Keep a template's wiring and definition, omitting its runtime fingerprint cache."""
+    result = template.copy()
+    result["info"] = pickle_stage_info(template["info"])
+    return result
+
+
 class StageRegistry:
     """Registry for pipeline stages and DAG construction."""
 
@@ -125,6 +146,22 @@ class StageRegistry:
         self._instances = dict[str, list[str]]()
         self._output_paths = pygtrie.Trie()
         self._cached_dag: DiGraph[str] | None = None
+
+    @override
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(vars(self))
+        state["_stages"] = {name: pickle_stage_info(info) for name, info in self._stages.items()}
+        state["_templates"] = {
+            name: pickle_template(template) for name, template in self._templates.items()
+        }
+        state["_cached_dag"] = None
+        return state
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> StageRegistry:
+        copied = type(self).__new__(type(self))
+        memo[id(self)] = copied
+        vars(copied).update(copy.deepcopy(vars(self), memo))
+        return copied
 
     def add_existing(self, stage_info: RegistryStageInfo) -> None:
         """Add a pre-validated stage info (for pipeline composition).
@@ -298,11 +335,16 @@ class StageRegistry:
     def ensure_fingerprint(self, stage_name: str) -> dict[str, str]:
         """Ensure a stage fingerprint is computed and cached."""
         info = self._stages[stage_name]
-        if info["fingerprint"] is None:
-            computed = _compute_fingerprint(stage_name, info)
+        if info["fingerprint"] is None or (
+            "source_evidence" in info and not info["source_evidence"].current()
+        ):
+            computed, evidence = fingerprint.until_current(
+                functools.partial(_compute_fingerprint, stage_name, info)
+            )
             info["fingerprint"] = computed.manifest
             info["unsafe_fingerprint"] = computed.unsafe
             info["read_submodules"] = computed.read_submodules
+            info["source_evidence"] = evidence
         return info["fingerprint"]
 
     def build_dag(self) -> DiGraph[str]:
@@ -603,10 +645,13 @@ def _compute_fingerprint(
                 # how it is written, and a type alias can change it without touching the source.
                 result[f"out:{out_key}:tag"] = out.tag.value
                 fingerprint.merge_loader_fingerprint(result, f"out:{out_key}:", out.format)
+            evidence = scope["source_evidence"]
+            fingerprint.render_code_owners(result, evidence.contributions, outputs)
             loaded_source.check_worker_imports(result, outputs)
             # After every loader's `byname:` entries joined the stage's, on a manifest-cache hit or
             # miss alike: a reinstall to the same path changes no file a hit re-checks.
             fingerprint.add_distribution_keys(result)
+            fingerprint.mark_source_trust(result, evidence.records)
         return ComputedFingerprint(
             manifest=fingerprint.as_locked(result),
             unsafe=scope["unsafe"],
@@ -771,13 +816,41 @@ def _compute_file_fingerprint(
     under first: a link on the way may lead elsewhere by now, and its real path with it.
     """
     result = dict[str, str]()
-    for code_file in code_files(func, code_deps, project.get_project_root(), stage_name):
+    files = code_files(func, code_deps, project.get_project_root(), stage_name)
+    paths = {
+        path
+        for code_file in files
+        for path in (str(code_file.spelled.resolve()), os.path.abspath(code_file.spelled))
+    }
+    selection = fingerprint.runtime_source_records(func, paths)
+    for code_file in files:
         resolved = code_file.spelled.resolve()
-        digest = loaded_source.digest(str(code_file.spelled)) or loaded_source.digest(str(resolved))
-        if digest is None:
-            if not resolved.exists():
-                raise FileNotFoundError(f"code file not found: {code_file.declared}")
-            digest = cache.hash_file(resolved)[0]
+        selected = [
+            witness
+            for witness in selection.values()
+            if witness.loaded.path == str(resolved)
+            or os.path.abspath(witness.loaded.filename) == os.path.abspath(code_file.spelled)
+        ]
+        if selected:
+            digests = {witness.loaded.digest for witness in selected}
+            digest = next(iter(digests)) if len(digests) == 1 else None
+            if digest is None:
+                skip.mark_unreadable_source(result, (witness.loaded.module for witness in selected))
+                digest = ""
+        else:
+            recorded = fingerprint.source_file_record(str(code_file.spelled))
+            if recorded is None:
+                recorded = fingerprint.source_file_record(str(resolved))
+            if recorded is not None:
+                digest = recorded
+                if not digest:
+                    skip.mark_unreadable_source(
+                        result, loaded_source.modules_from_files({str(resolved)})
+                    )
+            else:
+                if not resolved.exists():
+                    raise FileNotFoundError(f"code file not found: {code_file.declared}")
+                digest = cache.hash_file(resolved)[0]
         result[f"file:{code_file.key}"] = digest
     return result
 

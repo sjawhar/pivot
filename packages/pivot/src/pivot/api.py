@@ -29,6 +29,7 @@ What it gives:
 
 from __future__ import annotations
 
+import functools
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -125,9 +126,15 @@ def stage_fingerprint(
     included; ``use_manifest_cache=False`` walks the stage's code even where that cache holds it.
     Raises ``pivot.exceptions.PivotError`` naming the stage when Pivot refuses to fingerprint it.
     """
-    return registry._compute_fingerprint(  # pyright: ignore[reportPrivateUsage] - the API is the registry's public entry
-        stage_name, info, use_manifest_cache=use_manifest_cache
+    computed, _evidence = fingerprint.until_current(
+        functools.partial(
+            registry._compute_fingerprint,  # pyright: ignore[reportPrivateUsage] - the API is the registry's public entry
+            stage_name,
+            info,
+            use_manifest_cache=use_manifest_cache,
+        )
     )
+    return computed
 
 
 def manifest_value(key: str, obj: Any) -> str | None:
@@ -159,7 +166,7 @@ def manifest_value(key: str, obj: Any) -> str | None:
     (the code hash covers it); the walk records no ``default:`` key for any of them. Raises
     ``LookupError`` for a ``default:`` key whose function has no default of that name or whose
     dataclass has no field of that name, and ``ValueError`` for a key this function does not
-    compute: ``self:``, ``wire:``, ``dist:``, ``module:``, ``byname:``, ``partial:``,
+    compute: ``self:``, ``wire:``, ``dist:``, ``module:``, ``byname:``, ``partial:``, ``owner:``,
     ``file:``, a loader's keys other than its methods' (its ``config`` among them), an output's
     ``tag``, and the ``default:`` keys of an lru_cache's ``cache_parameters``, a wrapper's
     ``__wrapped__`` and a pydantic model's ``model_config``.

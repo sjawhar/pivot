@@ -1829,6 +1829,10 @@ def prepare_worker_info(
 
     # The fingerprint is computed first: it sets `unsafe_fingerprint` and `read_submodules`.
     stage_fingerprint = pipeline.ensure_fingerprint(stage_info["name"])
+    sources_token, sources = loaded_source.stage_records(
+        stage_fingerprint,
+        stage_info["source_evidence"].records if "source_evidence" in stage_info else None,
+    )
     info = worker.WorkerStageInfo(
         func=stage_info["func"],
         fingerprint=stage_fingerprint,
@@ -1850,11 +1854,11 @@ def prepare_worker_info(
         collection_params=stage_info["collection_params"],
         unsafe_fingerprint=stage_info["unsafe_fingerprint"],
         no_fingerprint=stage_info["no_fingerprint"],
-        loaded_sources_token=loaded_source.token(),
+        loaded_sources_token=sources_token,
     )
     # The workers started with other digests: the coordinator loaded user code since then.
-    if (digests := loaded_source.digests_for_stage()) is not None:
-        info["loaded_sources"] = digests
+    if sources is not None:
+        info["loaded_sources"] = sources
     if "instance_of" in stage_info:
         info["instance_of"] = stage_info["instance_of"]
     # The submodules the stage reads through their packages (`read_submodules`), sent with the

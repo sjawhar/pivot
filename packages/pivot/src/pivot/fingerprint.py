@@ -1,11 +1,13 @@
 import ast
 import atexit
+import builtins
 import collections
 import contextlib
 import contextvars
 import dataclasses
 import datetime
 import decimal
+import dis
 import enum
 import fractions
 import functools
@@ -39,7 +41,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypedDict, cast
 
 import xxhash
 
@@ -51,6 +53,7 @@ from pivot import (
     loaded_source,
     loaders,
     metrics,
+    skip,
 )
 
 if TYPE_CHECKING:
@@ -127,7 +130,8 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # which version 43 recorded by the package's name alone, records each submodule read so
 # (`submodule:<name>` entries, which a lock leaves out), and records which submodules each such
 # package holds (`us`), which a hit re-reads.
-_CACHE_SCHEMA_VERSION = 45
+# Version 46 validates actual code provenance and records stage source projections (`p`).
+_CACHE_SCHEMA_VERSION = 46
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
 
@@ -199,15 +203,11 @@ _PIVOT_PACKAGE_DIRS = (pathlib.Path(__file__).resolve().parent, *_pivot_tui_dirs
 # loop and for a `commit` request in a worker thread, waiting only for the startup snapshot and a
 # reload (`Engine.wait_for_fingerprints`), so either can run while a run's skip check, or the
 # other request, fingerprints on another thread, and both use these caches at once.
-_hash_function_ast_cache: weakref.WeakKeyDictionary[Callable[..., Any], str] = (
-    weakref.WeakKeyDictionary()
-)
+_hash_function_ast_cache: "weakref.WeakKeyDictionary[Callable[..., Any], loaded_source.CacheEntry[str]]" = weakref.WeakKeyDictionary()
 
 # Cache for getclosurevars results. This is expensive (~0.5ms per call) and the same
 # function may be visited multiple times during recursive fingerprinting.
-_getclosurevars_cache: weakref.WeakKeyDictionary[Callable[..., Any], inspect.ClosureVars] = (
-    weakref.WeakKeyDictionary()
-)
+_getclosurevars_cache: "weakref.WeakKeyDictionary[Callable[..., Any], loaded_source.CacheEntry[inspect.ClosureVars]]" = weakref.WeakKeyDictionary()
 
 # Cache for is_user_code results. Called 10K+ times for 125 stages, mostly for the same
 # objects. Path resolution is expensive (~0.05ms per call).
@@ -247,6 +247,209 @@ _pending_manifest_writes = dict[pathlib.Path, list[tuple[bytes, bytes]]]()
 _active_source_map: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "_active_source_map", default=None
 )
+
+_source_selection: "contextvars.ContextVar[dict[str, loaded_source.SourceWitness] | None]" = (
+    contextvars.ContextVar("fingerprint_source_selection", default=None)
+)
+
+_source_checks: "contextvars.ContextVar[dict[int, loaded_source.SourceCheck] | None]" = (
+    contextvars.ContextVar("fingerprint_source_checks", default=None)
+)
+type CodeContributions = dict[str, dict[str | None, set[str]]]
+_code_contributions: contextvars.ContextVar[CodeContributions | None] = contextvars.ContextVar(
+    "fingerprint_code_contributions", default=None
+)
+
+
+def _merge_contributions(
+    target: CodeContributions, source: CodeContributions, prefix: str = ""
+) -> None:
+    for key, owners in source.items():
+        destination = target.setdefault(f"{prefix}{key}", {})
+        for owner, hashes in owners.items():
+            destination.setdefault(owner, set[str]()).update(hashes)
+
+
+def _serialized_contributions(contributions: CodeContributions) -> list[list[Any]]:
+    return [
+        [key, owner, sorted(hashes)]
+        for key, owners in sorted(contributions.items())
+        for owner, hashes in sorted(owners.items(), key=lambda pair: json.dumps(pair[0]))
+    ]
+
+
+def _decoded_contributions(raw: object) -> CodeContributions | None:
+    if not isinstance(raw, list):
+        return None
+    result = dict[str, dict[str | None, set[str]]]()
+    for item in cast("list[object]", raw):
+        if not isinstance(item, list):
+            return None
+        fields = cast("list[object]", item)
+        if len(fields) != 3:
+            return None
+        key, owner, listed = fields
+        if type(key) is not str or (owner is not None and type(owner) is not str):
+            return None
+        if not isinstance(listed, list):
+            return None
+        hashes = cast("list[object]", listed)
+        if not hashes or any(type(value) is not str or not value for value in hashes):
+            return None
+        result.setdefault(key, {}).setdefault(owner, set[str]()).update(cast("list[str]", hashes))
+    return result
+
+
+def render_code_owners(
+    manifest: dict[str, str], contributions: CodeContributions, outputs: Collection[str] = ()
+) -> None:
+    """Render flattened code contributions once, after all stage/loader composition."""
+    for key, owners in contributions.items():
+        distinct = set[str]().union(*owners.values())
+        ordinary = _loader_entry(key, outputs) or key
+        label = ordinary.partition(":")[2].partition(":")[0]
+        for owner, hashes in owners.items():
+            if len(distinct) == 1 and (owner is None or label.startswith(f"{owner}.")):
+                continue
+            owner_key = "owner:" + json.dumps([owner, key], separators=(",", ":"))
+            manifest[owner_key] = (
+                next(iter(hashes))
+                if len(hashes) == 1
+                else xxhash.xxh64(
+                    json.dumps(sorted(hashes), separators=(",", ":")).encode()
+                ).hexdigest()
+            )
+
+
+class SourceEvidence(NamedTuple):
+    revision: "loaded_source.Identity"
+    records: "dict[str, loaded_source.SourceWitness]"
+    checks: "dict[int, loaded_source.SourceCheck]"
+    contributions: CodeContributions
+    files: dict[str, str | None]
+    sources: dict[str, str]
+
+    def current(self) -> bool:
+        # Old subjects can stay alive after their module bindings change on reexecution.
+        return (
+            loaded_source.source_revision() is self.revision
+            and loaded_source.checks_current(self.checks)
+            and all(
+                loaded_source.file_record(path) == digest for path, digest in self.files.items()
+            )
+            and loaded_source.source_revision() is self.revision
+        )
+
+
+_source_files: contextvars.ContextVar[dict[str, str | None] | None] = contextvars.ContextVar(
+    "fingerprint_source_files", default=None
+)
+_retrying: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fingerprint_retrying", default=False
+)
+
+
+@contextlib.contextmanager
+def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceEvidence]:
+    evidence = SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {})
+    selection_token = _source_selection.set(evidence.records)
+    checks_token = _source_checks.set(evidence.checks)
+    contributions_token = _code_contributions.set(evidence.contributions)
+    files_token = _source_files.set(evidence.files)
+    sources_token = _active_source_map.set(
+        None if _active_source_map.get() is None else evidence.sources
+    )
+    try:
+        yield evidence
+    finally:
+        _source_selection.reset(selection_token)
+        _source_checks.reset(checks_token)
+        _code_contributions.reset(contributions_token)
+        _source_files.reset(files_token)
+        _active_source_map.reset(sources_token)
+    if not merge:
+        return
+    if loaded_source.source_revision() is evidence.revision and evidence.current():
+        _merge_evidence(evidence, prefix=prefix)
+        return
+    # A stale nested attempt still invalidates the enclosing retry owner's attempt.
+    _merge_checks(evidence.checks)
+    if (outer_files := _source_files.get()) is not None:
+        outer_files.update(evidence.files)
+
+
+def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
+    _merge_selection(evidence.records)
+    _merge_checks(evidence.checks)
+    if (outer := _code_contributions.get()) is not None:
+        _merge_contributions(outer, evidence.contributions, prefix)
+    if (outer_files := _source_files.get()) is not None:
+        outer_files.update(evidence.files)
+    if (sources := _active_source_map.get()) is not None:
+        for path, digest in evidence.sources.items():
+            _merge_source(sources, path, digest)
+
+
+def until_current[T](compute: Callable[[], T], *, prefix: str = "") -> tuple[T, SourceEvidence]:
+    # One retry owner prevents registry -> cached manifest -> walk from restarting each other.
+    if _retrying.get():
+        with source_evidence(prefix=prefix) as evidence:
+            return compute(), evidence
+    token = _retrying.set(True)
+    try:
+        while True:
+            with source_evidence(merge=False) as evidence:
+                result = compute()
+            if loaded_source.source_revision() is evidence.revision and evidence.current():
+                _merge_evidence(evidence, prefix=prefix)
+                return result, evidence
+    finally:
+        _retrying.reset(token)
+
+
+def source_file_record(path: str) -> str | None:
+    """Read and retain the bulk file evidence used by a file-hash stage."""
+    digest = loaded_source.file_record(path)
+    if (files := _source_files.get()) is not None:
+        files[path] = digest
+    return digest
+
+
+def _merge_checks(checks: "Mapping[int, loaded_source.SourceCheck]") -> None:
+    if (current := _source_checks.get()) is not None:
+        for identity, check in checks.items():
+            current.setdefault(identity, check)
+
+
+def _merge_source(sources: dict[str, str], path: str, digest: str) -> None:
+    previous = sources.get(path)
+    sources[path] = digest if previous is None or previous == digest else ""
+
+
+def _note_source(obj: object) -> "loaded_source.SourceObservation":
+    observation = loaded_source.observe_source(obj)
+    if (checks := _source_checks.get()) is not None and observation.check is not None:
+        checks.setdefault(id(observation.check.subject()), observation.check)
+    if observation.witness is not None:
+        selection = _source_selection.get()
+        if selection is not None:
+            loaded_source.merge_witness(selection, observation.witness)
+    return observation
+
+
+def _merge_selection(selection: "Mapping[str, loaded_source.SourceWitness]") -> None:
+    current = _source_selection.get()
+    if current is not None:
+        for witness in selection.values():
+            loaded_source.merge_witness(current, witness)
+
+
+def mark_source_trust(
+    manifest: dict[str, str], selection: "Mapping[str, loaded_source.SourceWitness]"
+) -> None:
+    """Merge the current projected unreadability into a stage's native manifest."""
+    skip.mark_unreadable_source(manifest, loaded_source.unreadable_modules(selection))
+
 
 # Stage name used for error reporting during fingerprinting.
 _current_stage_name: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -317,6 +520,7 @@ class _Node:
     )
     refusals: list[_Refusal] = dataclasses.field(default_factory=list[_Refusal])
     sources: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    contributions: CodeContributions = dataclasses.field(default_factory=dict)
 
 
 @typing.final
@@ -334,11 +538,12 @@ class _Walk:
     walk keeps one.
     """
 
-    __slots__ = ("nodes", "pending")
+    __slots__ = ("nodes", "pending", "revision")
 
     def __init__(self) -> None:
         self.nodes = dict[tuple[int, _NodeKind], _Node]()
         self.pending = collections.deque[_Node]()
+        self.revision = loaded_source.source_revision()
 
     def node(self, obj: Any, kind: _NodeKind, key: str) -> _Node:
         """The node of `obj` as `kind`, made with `key` and put on the worklist when it is new."""
@@ -414,9 +619,11 @@ def _memoized[T](kind: str, obj: object, compute: Callable[[], T]) -> T:
     if memo is None:
         return compute()
     key = (kind, id(obj))
-    if key not in memo:
-        memo[key] = (obj, compute())
-    return cast("T", memo[key][1])
+    cached = memo.get(key)
+    if cached is None or not loaded_source.entry_current(cached[1], obj):
+        revision = loaded_source.source_revision()
+        memo[key] = (obj, loaded_source.cache_entry(obj, compute(), revision=revision))
+    return cast("T", memo[key][1].value)
 
 
 class FunctionIdentity(TypedDict):
@@ -610,34 +817,44 @@ def _source_digest(file: str) -> str:
     if (loaded := loaded_source.digest(file)) is not None:
         return loaded
     memo = _pass_memo.get()
-    key = ("source", file)
+    revision = loaded_source.source_revision()
+    key = (f"source:{id(revision)}", file)
     if memo is not None and key in memo:
-        return cast("str", memo[key])
+        return cast("str", memo[key][1])
     with open(file, "rb") as source:
         digest = xxhash.xxh64(source.read()).hexdigest()
     linecache.cache.pop(file, None)
     if memo is not None:
-        memo[key] = digest
+        memo[key] = (revision, digest)
     return digest
 
 
-def _get_func_source_info(func: Callable[..., Any]) -> tuple[str, str] | None:
+def _get_func_source_info(
+    func: Callable[..., Any], *, observation: "loaded_source.SourceObservation | None" = None
+) -> tuple[str, str] | None:
     """Get (rel_path, content digest) for function source file.
 
     Returns None if source info unavailable (builtins, exec'd code, outside project).
     """
     try:
-        file = inspect.getsourcefile(func)
-        if file is None:
-            return None
-        path = pathlib.Path(file).resolve()
-        if not path.is_file():
-            return None  # exec'd code ("<string>") or a deleted file
+        witness = (_note_source(func) if observation is None else observation).witness
+        if witness is not None:
+            if witness.loaded.digest is None:
+                return None
+            file, digest = witness.loaded.path, witness.loaded.digest
+        else:
+            if _function_code(func) is not None:
+                return None
+            if _has_no_source(func):
+                return None
+            file = inspect.getsourcefile(func)
+            if file is None:
+                return None
+            digest = _source_digest(file)
         from pivot import project
 
-        project_root = project.get_project_root()
-        rel_path = str(path.relative_to(project_root))
-        return (rel_path, _source_digest(file))
+        rel_path = str(pathlib.Path(file).resolve().relative_to(project.get_project_root()))
+        return rel_path, digest
     except (TypeError, OSError, ValueError):
         # TypeError: builtins, exec'd
         # OSError: file unreadable
@@ -714,15 +931,29 @@ def _record_project_modules(source_map: dict[str, str]) -> None:
     from pivot import project
 
     for rel_path, path in _project_module_files(project.get_project_root()):
-        if rel_path in source_map:
-            continue
+        # Import-time dependencies also validate the latest namespace-producing bytes. A
+        # retained A witness and current B in one file must remain a conflict in the cache.
         try:
-            source_map[rel_path] = _source_digest(str(path))
+            _merge_source(source_map, rel_path, _source_digest(str(path)))
         except OSError:
             continue
 
 
 def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[str, str] | None:
+    """Validate replay locally; a failed candidate cannot affect the uncached walk."""
+    with source_evidence(merge=False) as evidence:
+        result = _read_manifest_cache(stage_name, func)
+    if (
+        result is None
+        or loaded_source.source_revision() is not evidence.revision
+        or not evidence.current()
+    ):
+        return None
+    _merge_evidence(evidence)
+    return result
+
+
+def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str, str] | None:
     """Try to load a cached manifest; returns None on miss.
 
     A hit needs every recorded source file unchanged, every live value the walk read to
@@ -733,6 +964,7 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
     without changing any file the walk read.
     """
     db = _get_state_db()
+    _note_source(func)
     if db is None:
         return None
 
@@ -757,11 +989,15 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
     sources_raw: object = typed_data.get("s")
     reads_raw: object = typed_data.get("r")
     origins_raw: object = typed_data.get("o")
+    projection_raw: object = typed_data.get("p")
+    contributions = _decoded_contributions(typed_data.get("w"))
     if (
         not isinstance(manifest_raw, dict)
         or not isinstance(sources_raw, dict)
         or not isinstance(reads_raw, list)
         or not isinstance(origins_raw, dict)
+        or not isinstance(projection_raw, dict)
+        or contributions is None
     ):
         return None
 
@@ -780,7 +1016,7 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
 
     project_root = project.get_project_root()
     for rel_path, cached_digest in sources.items():
-        if not isinstance(cached_digest, str):
+        if not isinstance(cached_digest, str) or not cached_digest:
             return None  # Corrupted cache entry
         # Guard against path traversal from corrupted/malicious cache entries
         if rel_path.startswith("/") or ".." in pathlib.Path(rel_path).parts:
@@ -796,6 +1032,14 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
         return None
     if _by_name_origins(manifest) != origins_raw:
         return None
+    selected = _source_selection.get()
+    if selected is None or loaded_source.source_descriptions(selected) != projection_raw:
+        return None
+    if any(witness.loaded.digest is None for witness in selected.values()):
+        return None
+    if (outer := _code_contributions.get()) is not None:
+        assert contributions is not None
+        _merge_contributions(outer, contributions)
     return manifest
 
 
@@ -981,7 +1225,7 @@ def _read_step(owner: Any, step: str) -> Any:
     try:
         match kind:
             case "g":
-                return owner.__globals__[arg]
+                return _dict_get(owner.__globals__, arg, _UNREAD)
             case "c":
                 return owner.__closure__[owner.__code__.co_freevars.index(arg)].cell_contents
             case "d":
@@ -1132,6 +1376,8 @@ def _read_token(owner: Any, step: str) -> str:
     the value itself. A value the walk records by its form is named by that form, which holds
     the key of each class in it, so a cache hit forms it again and walks no code in it.
     """
+    if step == "source":
+        return _note_source(owner).token
     if step == "hints":
         parts = _hint_parts(owner)
         library = (f"byname:{name}" for name in parts.modules)
@@ -1403,19 +1649,30 @@ def _stage_manifest(
     that projection takes."""
     # Public callers need the same identity sharing as an engine's surrounding pass. Otherwise
     # each ancestor's class key restarts its complete base walk, multiplying deep-MRO work.
+    # Only the outermost retry owner marks: inside the registry, it marks the complete stage once.
+    owner = not _retrying.get()
     with fingerprint_pass():
-        walk = _Walk()
-        root = walk.node(func, _NodeKind.FUNCTION, _definition_ref(func))
-        walk.run()
-        manifest = {f"self:{getattr(func, '__name__', '<lambda>')}": hash_function_ast(func)}
-        reads = _project(root, manifest, recording=recording)
-        # Decided by its module, not `is_user_code(func)`: a user function the walk records by
-        # name for a mark (`_recorded_by_name`) is not library code.
-        module = _get_module(func)
-        if module is not None and not is_user_code(module):
-            # Its body is hashed (`self:`), the rest of its module is not: a worker imports it.
-            _mark_by_name(_reached_library_module(func), manifest)
-        return manifest, reads
+        (manifest, reads), evidence = until_current(
+            functools.partial(_walk_stage_manifest, func, recording=recording)
+        )
+    if owner:
+        mark_source_trust(manifest, evidence.records)
+    return manifest, reads
+
+
+def _walk_stage_manifest(
+    func: Callable[..., Any], *, recording: bool
+) -> tuple[dict[str, str], list[tuple[tuple[str, ...], str]]]:
+    walk = _Walk()
+    root = walk.node(func, _NodeKind.FUNCTION, _definition_ref(func))
+    walk.run()
+    manifest = {f"self:{getattr(func, '__name__', '<lambda>')}": hash_function_ast(func)}
+    reads = _project(root, manifest, recording=recording)
+    # A mark changes object policy, not the classification of the module that defines it.
+    module = _get_module(func)
+    if module is not None and not is_user_code(module):
+        _mark_by_name(_reached_library_module(func), manifest)
+    return manifest, reads
 
 
 def _expand(node: _Node, walk: _Walk) -> None:
@@ -1429,6 +1686,10 @@ def _expand(node: _Node, walk: _Walk) -> None:
     expanding_token = _expanding.set((node, walk))
     path_token = _walk_path.set(())
     try:
+        if node.kind is _NodeKind.FUNCTION or (
+            node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
+        ):
+            _note_source(node.obj)
         match node.kind:
             case _NodeKind.FUNCTION:
                 _expand_function(node.obj)
@@ -1457,12 +1718,21 @@ def _project(
     seen = {id(root)}
     while queue:
         node, path = queue.popleft()
+        has_witness = node.kind is _NodeKind.FUNCTION or (
+            node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
+        )
+        if has_witness:
+            _note_source(node.obj)
         for key, value in node.entries.items():
             manifest.setdefault(key, value)
+        if (contributions := _code_contributions.get()) is not None:
+            _merge_contributions(contributions, node.contributions)
         if (active_sources := _active_source_map.get()) is not None:
             for rel_path, digest in node.sources.items():
-                active_sources.setdefault(rel_path, digest)
+                _merge_source(active_sources, rel_path, digest)
         if recording:
+            if has_witness:
+                reads.append(((*path, "source"), _read_token(node.obj, "source")))
             reads.extend(
                 ((*path, *steps), _read_token(owner, step)) for steps, owner, step in node.reads
             )
@@ -1641,6 +1911,7 @@ class StageFingerprintScope(TypedDict):
     """What `stage_fingerprint_scope` learned about one stage's fingerprint."""
 
     unsafe: bool  # a refusal in it was downgraded to a warning by unsafe fingerprinting
+    source_evidence: SourceEvidence
 
 
 @contextlib.contextmanager
@@ -1652,12 +1923,16 @@ def stage_fingerprint_scope(stage_name: str) -> Iterator[StageFingerprintScope]:
     in loader config is reported with the stage's own refusals. The loaders are walked in one
     node table (`_Walk`, `_loaders_walk`), so code two of them reach is walked once.
     """
-    scope = StageFingerprintScope(unsafe=False)
+    scope = StageFingerprintScope(
+        unsafe=False,
+        source_evidence=SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {}),
+    )
     token = _current_stage_name.set(stage_name)
     scope_token = _stage_scope.set(scope)
     walk_token = _loaders_walk.set(_Walk())
     try:
-        with _collected_capture_errors():
+        with source_evidence() as evidence, _collected_capture_errors():
+            scope["source_evidence"] = evidence
             yield scope
     finally:
         _loaders_walk.reset(walk_token)
@@ -1666,6 +1941,15 @@ def stage_fingerprint_scope(stage_name: str) -> Iterator[StageFingerprintScope]:
 
 
 def get_stage_fingerprint_cached(stage_name: str, func: Callable[..., Any]) -> dict[str, str]:
+    """Compute a manifest and its source projection in one validated attempt."""
+    owner = not _retrying.get()
+    manifest, evidence = until_current(functools.partial(_cached_stage_manifest, stage_name, func))
+    if owner:
+        mark_source_trust(manifest, evidence.records)
+    return manifest
+
+
+def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[str, str]:
     """Like get_stage_fingerprint, but with manifest-level caching.
 
     A hit skips the walk; `_try_manifest_cache_hit` says what it checks. On a miss the walk
@@ -1676,6 +1960,7 @@ def get_stage_fingerprint_cached(stage_name: str, func: Callable[..., Any]) -> d
     from pivot import state_dir as state_dir_mod
 
     _t = metrics.start()
+    revision = loaded_source.source_revision()
     with state_dir_mod.entry_invocation():
         # Try cache hit
         cached = _try_manifest_cache_hit(stage_name, func)
@@ -1706,12 +1991,15 @@ def get_stage_fingerprint_cached(stage_name: str, func: Callable[..., Any]) -> d
                         "s": source_map,
                         "r": [[list(path), read_token] for path, read_token in reads],
                         "o": _by_name_origins(manifest),
+                        "p": loaded_source.source_descriptions(_source_selection.get() or {}),
+                        "w": _serialized_contributions(_code_contributions.get() or {}),
                     },
                     separators=(",", ":"),
                 ).encode()
-                _pending_manifest_writes.setdefault(state_dir, list[tuple[bytes, bytes]]()).append(
-                    (key, value)
-                )
+                if loaded_source.source_revision() is revision:
+                    _pending_manifest_writes.setdefault(
+                        state_dir, list[tuple[bytes, bytes]]()
+                    ).append((key, value))
 
             return manifest
         finally:
@@ -1747,7 +2035,7 @@ def _collect_nested_code_globals(code: types.CodeType) -> set[str]:
 
 
 def _nested_globals(
-    code: types.CodeType, namespace: Mapping[str, Any], read: Collection[str]
+    code: types.CodeType, namespace: dict[str, Any], read: Collection[str]
 ) -> dict[str, Any]:
     """The globals the code nested in `code` names (`_collect_nested_code_globals`), but the names
     `read`, which the caller took from `code`'s own: each in sorted order, with the value the
@@ -1755,9 +2043,19 @@ def _nested_globals(
     (`_expand_function`) and the scan of a `@no_fingerprint` stage (`submodule_entries`) read
     beyond `code`'s own names."""
     return {
-        name: namespace[name] if name in namespace else _UNREAD
+        name: _dict_get(namespace, name, _UNREAD)
         for name in sorted(_collect_nested_code_globals(code).difference(read))
     }
+
+
+def _memoized_source[T](kind: str, func: Any, compute: Callable[[], T]) -> T:
+    target = loaded_source.source_target(func, follow_wrapped=False)
+    admission = _note_source(target).token
+    if type(target) is not types.FunctionType:
+        return _memoized(f"{kind}:object:{admission}", target, compute)
+    # Retain the function as well as its code: namespace ids cannot be reused during this pass.
+    kind = f"{kind}:function:{id(target.__globals__)}:{admission}"
+    return _memoized(kind, target.__code__, lambda: (target, compute()))[1]
 
 
 def _source_tree(func: Callable[..., Any]) -> ast.Module | None:
@@ -1775,11 +2073,10 @@ def _source_tree(func: Callable[..., Any]) -> ast.Module | None:
         code = getattr(func, "__code__", None)
         if not isinstance(code, types.CodeType):
             return None
-        return _memoized("source_tree:wrapper", code, lambda: _parse_source(code))
-    function_code = _function_code(func)
-    if function_code is None:
-        return _memoized("source_tree:object", func, lambda: _parse_source(func))
-    return _memoized("source_tree:function", function_code, lambda: _parse_source(func))
+        return _memoized_source(
+            "source_tree:wrapper", func, lambda: _parse_source(func, follow_wrapped=False)
+        )
+    return _memoized_source("source_tree", func, lambda: _parse_source(func))
 
 
 def _function_code(obj: object) -> types.CodeType | None:
@@ -1791,10 +2088,14 @@ def _function_code(obj: object) -> types.CodeType | None:
     return obj.__code__ if type(obj) is types.FunctionType else None
 
 
-def _parse_source(target: Callable[..., Any] | types.CodeType) -> ast.Module | None:
+def _parse_source(
+    target: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool = True
+) -> ast.Module | None:
     """The parse of `target`'s source; None when it has none or it does not parse."""
     try:
-        return ast.parse(textwrap.dedent(loaded_source.getsource(target)))
+        return ast.parse(
+            textwrap.dedent(loaded_source.getsource(target, follow_wrapped=follow_wrapped))
+        )
     except (OSError, TypeError, SyntaxError):
         return None
 
@@ -1806,7 +2107,7 @@ def _wrapped_source_tree(func: Callable[..., Any]) -> ast.Module | None:
     target = _source_object(func)
     if target is None:
         return None
-    return _parse_source(target)
+    return _parse_source(target, follow_wrapped=False)
 
 
 def _check_dynamic_name_access(
@@ -1892,7 +2193,16 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
     if isinstance(module_name, str):
         _mark_module_covered(module_name, entries)
     child = _add_child(value, kind, key)
-    entries[f"{prefix}:{child.key}"] = hash_function_ast(value)
+    entry = f"{prefix}:{child.key}"
+    digest = hash_function_ast(value)
+    entries[entry] = digest
+    _record_code_contribution(entry, value, digest)
+
+
+def _record_code_contribution(key: str, obj: Any, digest: str) -> None:
+    witness = _note_source(obj).witness
+    owner = None if witness is None or witness.loaded.digest is None else witness.loaded.module
+    _current_node().contributions.setdefault(key, {}).setdefault(owner, set[str]()).add(digest)
 
 
 def _add_loader_class(loader_type: type, key: str) -> None:
@@ -1908,6 +2218,41 @@ def _check_dynamic_access(obj: Any, tree: ast.Module) -> None:
         _check_dynamic_name_access(obj, tree)
     except exceptions.StageDefinitionError as error:
         _record_refusal(str(error), downgradable=False)
+
+
+def _closure_vars(func: Callable[..., Any]) -> inspect.ClosureVars:
+    """Read a Python function's dependencies without dispatching to globals-dict overrides."""
+    if type(func) is types.MethodType:
+        func = cast("types.MethodType", func).__func__
+    if type(func) is not types.FunctionType:
+        raise TypeError("object is not a Python function")
+    code = func.__code__
+    nonlocals = {
+        name: cell.cell_contents
+        for name, cell in zip(code.co_freevars, func.__closure__ or (), strict=True)
+    }
+    namespace = func.__globals__
+    builtin_namespace = _dict_get(namespace, "__builtins__", vars(builtins))
+    if issubclass(type(builtin_namespace), types.ModuleType):
+        builtin_namespace = _module_namespace(cast("types.ModuleType", builtin_namespace))
+    globals_found = dict[str, Any]()
+    builtins_found = dict[str, Any]()
+    unbound = set[str]()
+    names = set[str]()
+    for instruction in dis.get_instructions(code):
+        if instruction.opname == "LOAD_ATTR":
+            unbound.add(instruction.argval)
+        elif instruction.opname == "LOAD_GLOBAL":
+            names.add(instruction.argval)
+    for name in names:
+        value = _dict_get(namespace, name, _UNREAD)
+        if value is not _UNREAD:
+            globals_found[name] = value
+        elif (value := _dict_get(builtin_namespace, name, _UNREAD)) is not _UNREAD:
+            builtins_found[name] = value
+        else:
+            unbound.add(name)
+    return inspect.ClosureVars(nonlocals, globals_found, builtins_found, unbound)
 
 
 def _expand_function(func: Callable[..., Any]) -> None:
@@ -1959,11 +2304,15 @@ def _expand_function(func: Callable[..., Any]) -> None:
             _check_dynamic_access(func, check_tree)
     _t_closure = metrics.start()
     try:
-        # Use cached result if available (getclosurevars is expensive at ~0.5ms)
-        closure_vars = _getclosurevars_cache.get(func)
-        if closure_vars is None:
-            closure_vars = inspect.getclosurevars(func)
-            _getclosurevars_cache[func] = closure_vars
+        cached_closure = _getclosurevars_cache.get(func)
+        if cached_closure is None or not loaded_source.entry_current(cached_closure, func):
+            revision = loaded_source.source_revision()
+            closure_vars = _closure_vars(func)
+            _getclosurevars_cache[func] = loaded_source.cache_entry(
+                func, closure_vars, revision=revision
+            )
+        else:
+            closure_vars = cached_closure.value
     except (TypeError, AttributeError):
         metrics.end("fingerprint.getclosurevars", _t_closure)
         if not user_code:
@@ -2195,9 +2544,44 @@ def _is_user_source_file(filename: str) -> bool:
     return path.is_file() and not is_library_file(filename)
 
 
+def _function_module_from_globals(function: types.FunctionType) -> types.ModuleType | None:
+    namespace = function.__globals__
+    raw_name = _dict_get(namespace, "__name__")
+    actual = sys.modules.get(raw_name) if type(raw_name) is str else None
+    if (
+        issubclass(type(actual), types.ModuleType)
+        and _module_namespace(cast("types.ModuleType", actual)) is namespace
+    ):
+        return cast("types.ModuleType", actual)
+    return next(
+        (
+            cast("types.ModuleType", candidate)
+            for candidate in cast("dict[str, object]", sys.modules.copy()).values()
+            if issubclass(type(candidate), types.ModuleType)
+            and _module_namespace(cast("types.ModuleType", candidate)) is namespace
+        ),
+        None,
+    )
+
+
 def _written_in_user_source(function: types.FunctionType) -> bool:
-    """Whether a function's own code object was compiled from a user source file."""
-    return _is_user_source_file(function.__code__.co_filename)
+    """Whether the function's own code should be treated as user source, not library or generated
+    code."""
+    filename = function.__code__.co_filename
+    if _is_user_source_file(filename):
+        return True
+    if is_library_file(filename):
+        # A borrowed library filename does not make user-module or detached globals library code.
+        module = _function_module_from_globals(function)
+        return module is None or is_user_code(module)
+    witness = loaded_source.source_witness(function)
+    # Recorded ZIP code has no filesystem file. Unknown code at a module origin must also be
+    # walked so source admission can refuse it; that origin alone grants no source bytes.
+    return witness is not None and (
+        witness.loaded.digest is not None
+        and not is_library_file(witness.loaded.filename)
+        or loaded_source.has_module_origin(filename)
+    )
 
 
 def _user_member_value(value: Any) -> Any:
@@ -2298,7 +2682,7 @@ class _BodyImport(typing.NamedTuple):
 def _body_imports(func: Callable[..., Any], tree: ast.Module) -> list[_BodyImport]:
     """Return imports in `func`'s own body, resolving relative names without executing them."""
     globals_dict = getattr(func, "__globals__", {})
-    package = globals_dict.get("__package__")
+    package = _dict_get(globals_dict, "__package__")
     found = list[_BodyImport]()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -2886,6 +3270,15 @@ def _method_function(method: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def get_loader_fingerprint(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> dict[str, str]:
+    """Fingerprint a loader with fresh source and contribution evidence on every attempt."""
+    owner = not _retrying.get()
+    manifest, evidence = until_current(functools.partial(_loader_manifest, loader))
+    if owner:
+        mark_source_trust(manifest, evidence.records)
+    return manifest
+
+
+def _loader_manifest(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> dict[str, str]:
     """Generate fingerprint manifest for a loader instance.
 
     Handles Reader, Writer, and Loader (which inherits from both) instances.
@@ -2909,7 +3302,11 @@ def get_loader_fingerprint(loader: loaders.Writer[Any] | loaders.Reader[Any]) ->
     reaches again (its config holds it) is a node that exists, and code two loaders of a stage
     reach is walked once.
     """
-    walk = _loaders_walk.get() or _Walk()
+    walk = _loaders_walk.get()
+    if walk is None or walk.revision is not loaded_source.source_revision():
+        walk = _Walk()
+        if _loaders_walk.get() is not None:
+            _loaders_walk.set(walk)
     root = walk.node(loader, _NodeKind.LOADER, _definition_ref(type(cast("object", loader))))
     walk.run()
     manifest = dict[str, str]()
@@ -2994,6 +3391,12 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
                         _method_function(methods.empty)
                     )
                     break
+    for method_name in _LOADER_METHODS:
+        entry = f"loader:{key}:{method_name}"
+        if entry in entries:
+            method = _method_function(getattr(methods, method_name))
+            if is_user_code(method):
+                _record_code_contribution(entry, method, entries[entry])
 
 
 def _loader_config_forms(loader: Any) -> list[tuple[str, "_Form"]]:
@@ -3009,7 +3412,11 @@ def merge_loader_fingerprint(
     """Add `loader`'s manifest (`get_loader_fingerprint`) to a stage's `manifest`: each entry
     under `prefix` (`dep:<parameter>:`, `out:<output>:`), but the `byname:` and `submodule:`
     entries as they are (`_merge_prefixed`)."""
-    _merge_prefixed(manifest, prefix, get_loader_fingerprint(loader))
+    owner = not _retrying.get()
+    entries, evidence = until_current(functools.partial(_loader_manifest, loader), prefix=prefix)
+    if owner:
+        mark_source_trust(entries, evidence.records)
+    _merge_prefixed(manifest, prefix, entries)
 
 
 def _merge_prefixed(manifest: dict[str, str], prefix: str, entries: Mapping[str, str]) -> None:
@@ -3019,7 +3426,7 @@ def _merge_prefixed(manifest: dict[str, str], prefix: str, entries: Mapping[str,
     a top-level key (`_left_out_of_lock`), which a lock leaves out, and a dependency or output
     named `byname` or `submodule` keeps every entry of its own."""
     for key, value in entries.items():
-        if _left_out_of_lock(key):
+        if _left_out_of_lock(key) or key.startswith(skip.UNREADABLE_SOURCE_KEY_PREFIX):
             manifest.setdefault(key, value)
         else:
             manifest[f"{prefix}{key}"] = value
@@ -3032,11 +3439,34 @@ def _is_pivot_loader_class(cls: type[Any]) -> bool:
 
 
 def _is_user_class(cls: type[Any]) -> bool:
-    """Whether `cls` is user code, decided from the module that defines it (its `__module__`, read
-    through `type`'s own descriptor), so no code of its metaclass runs (`is_user_code`)."""
+    """Whether the module label or actual source and methods establish user-class origin."""
     name = _class_module(cls)
     module = sys.modules.get(name) if type(name) is str and name != "builtins" else None
-    return module is not None and is_user_code(module)
+    if module is not None and is_user_code(module):
+        return True
+    witness = loaded_source.source_witness(cls)
+    if witness is not None and witness.loaded.digest is not None:
+        return not is_library_file(witness.loaded.filename)
+    # Assigning __module__ removes __firstlineno__ in CPython. Its real functions retain their
+    # own globals and provenance even after that assignment removes the class marker.
+    for klass in _class_mro(cls):
+        for label, raw in _class_namespace(klass).items():
+            for _, member in _class_member_parts(label, raw):
+                if type(member) not in (types.FunctionType, types.MethodType, _LRU_CACHE_TYPE) and (
+                    not issubclass(type(member), functools.partial)
+                ):
+                    continue
+                try:
+                    if any(
+                        type(function) is types.FunctionType and is_user_code(function)
+                        for function in wrapper_chain(
+                            member, stop=fingerprinted_by_name, follow_partials=True
+                        )
+                    ):
+                        return True
+                except _WrapperChainError:
+                    return True
+    return False
 
 
 def loader_config_text(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> str:
@@ -3584,6 +4014,7 @@ def _attribute_or_none(value: Any, name: str) -> Any:
 # ends at its real length.
 _class_mro = cast("Callable[[Any], tuple[type, ...]]", type.__dict__["__mro__"].__get__)
 _class_namespace = cast("Callable[[type], Mapping[str, Any]]", type.__dict__["__dict__"].__get__)
+class_namespace = _class_namespace
 # `type`'s own descriptors for a class's `__module__`, `__qualname__`, `__name__` and
 # `__bases__`, read so too.
 _class_module = cast("Callable[[type], object]", type.__dict__["__module__"].__get__)
@@ -3854,15 +4285,15 @@ def _attributes_read(func: Callable[..., Any], chain: str) -> list[str]:
     read uses each Python function's own code, not the metadata chain's terminal function.
     """
     target = (
-        func.__code__
+        func
         if type(func) is types.FunctionType and hasattr(func, "__wrapped__")
-        else _source_object(func)
+        else (_source_object(func))
     )
     if target is None:
         return []
     prefix = f"{chain}."
     found = dict[str, None]()
-    for owner, path in ast_utils.extract_module_attr_usage(target):
+    for owner, path in ast_utils.extract_module_attr_usage(target, follow_wrapped=False):
         expression = f"{owner}.{path}"
         if expression.startswith(prefix):
             found[expression.removeprefix(prefix).split(".", 1)[0]] = None
@@ -4127,10 +4558,11 @@ def _function_ast(func: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFuncti
     none. Within one `fingerprint_pass()` each is parsed once: a function's or method's by its code
     object (`_function_code`), so the closures one factory makes for each stage share it, and
     anything else as itself, in a kind of its own."""
-    function_code = _function_code(func)
-    if function_code is None:
-        return _memoized("function_ast:object", func, lambda: _parse_function(func))
-    return _memoized("function_ast:function", function_code, lambda: _parse_function(func))
+    try:
+        target = loaded_source.source_target(func) if _function_code(func) is not None else func
+    except ValueError:
+        return None
+    return _memoized_source("function_ast", target, lambda: _parse_function(func))
 
 
 def _parse_function(func: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
@@ -4193,8 +4625,8 @@ def _resolve_annotations_individually(func: Callable[..., Any]) -> dict[str, Any
                 result = eval(annotation, globalns)
             except Exception:
                 continue
-            if isinstance(result, str) and result in globalns:
-                result = globalns[result]
+            if isinstance(result, str):
+                result = _dict_get(globalns, result, result)
             resolved[name] = result
         else:
             resolved[name] = annotation
@@ -5806,6 +6238,14 @@ _PARTIAL_ARGS = cast("Callable[[Any], tuple[Any, ...]]", functools.partial.__dic
 _PARTIAL_KEYWORDS = cast(
     "Callable[[Any], dict[str, Any]]", functools.partial.__dict__["keywords"].__get__
 )
+
+
+class _RawDictGet(Protocol):
+    def __call__(self, mapping: dict[str, Any], key: str, default: object = None, /) -> Any: ...
+
+
+_dict_get = cast("_RawDictGet", dict.get)
+_dict_values = cast("Callable[[Any], Collection[object]]", dict.values)
 # The built-in types' own C methods `_SOLID_READERS` and `_mapping_items` read a value through,
 # typed for any receiver: an override in a subclass does not run.
 _tuple_iter = cast("Callable[[Any], Iterator[Any]]", tuple.__iter__)
@@ -6065,6 +6505,7 @@ _module_namespace = cast(
     "Callable[[types.ModuleType], dict[str, Any]]",
     _class_namespace(types.ModuleType)["__dict__"].__get__,
 )
+module_namespace = _module_namespace
 # Namespace entries every class has whose text says nothing of what defines it; `_abc_impl` is
 # the ABC machinery's cache of registered and checked subclasses.
 _CLASS_NAMESPACE_NOISE = frozenset(("__dict__", "__weakref__", "__doc__", "_abc_impl"))
@@ -6187,7 +6628,9 @@ def _computed_class_identity(cls: type[Any]) -> str:
         scope.free[id(cls)] = (cls, identity)
         if (memo := _pass_memo.get()) is not None:
             memo[("free-class-identity", id(cls))] = (cls, identity)
-            memo.setdefault(("class-identity", id(cls)), (cls, identity))
+            memo.setdefault(
+                ("class-identity", id(cls)), (cls, loaded_source.cache_entry(cls, identity))
+            )
     return identity
 
 
@@ -6403,7 +6846,11 @@ def submodule_entries(func: Callable[..., Any]) -> dict[str, str]:
     target = unwrap(func)
     code = target.__code__
     namespace = cast("dict[str, Any]", target.__globals__)
-    values = {name: namespace[name] for name in code.co_names if name in namespace}
+    values = {
+        name: value
+        for name in code.co_names
+        if (value := _dict_get(namespace, name, _UNREAD)) is not _UNREAD
+    }
     for name, value in _nested_globals(code, namespace, values).items():
         if value is not _UNREAD:
             values[name] = value
@@ -6417,6 +6864,243 @@ def submodule_entries(func: Callable[..., Any]) -> dict[str, str]:
         if issubclass(type(value), types.ModuleType) and not is_user_code(value):
             _scan_user_submodules(name, value, target, entries)
     return entries
+
+
+def _runtime_attribute(value: Any, name: str) -> Any:
+    """Read a runtime dependency through raw namespaces and C descriptors, never user getters."""
+    value_type = _type_of(value)
+    if issubclass(value_type, types.ModuleType):
+        return _dict_get(_module_namespace(value), name, _UNREAD)
+    on_class = issubclass(value_type, type)
+    owner = value if on_class else value_type
+    member = _class_attribute(owner, name)
+    if not on_class:
+        if type(member) is property:
+            getter = property.__dict__["fget"].__get__(member)
+            return types.MethodType(getter, value) if getter is not None else _UNREAD
+        if type(member) is _MEMBER_DESCRIPTOR or type(member) is _GETSET_DESCRIPTOR:
+            if not any(member.__objclass__ is klass for klass in _class_mro(value_type)):
+                return _UNREAD
+            try:
+                return member.__get__(value, value_type)
+            except AttributeError:
+                return _UNREAD
+        attributes = _instance_dict(value_type, value)
+        if attributes is not None:
+            for key, item in _mapping_items(attributes):
+                if type(key) is str and key == name:
+                    return item
+        if type(member) is types.FunctionType:
+            return types.MethodType(member, value)
+    if issubclass(_type_of(member), staticmethod):
+        return staticmethod.__dict__["__func__"].__get__(member)
+    if issubclass(_type_of(member), classmethod):
+        function = classmethod.__dict__["__func__"].__get__(member)
+        return types.MethodType(function, owner)
+    return member
+
+
+_FAST_PAIRS = {
+    "LOAD_FAST_LOAD_FAST": ("LOAD_FAST", "LOAD_FAST"),
+    "STORE_FAST_LOAD_FAST": ("STORE_FAST", "LOAD_FAST"),
+    "STORE_FAST_STORE_FAST": ("STORE_FAST", "STORE_FAST"),
+}
+
+
+# Bound identity expansion, not fixed-point iterations: native descriptors can manufacture
+# fresh objects along an alias cycle. Exhaustion refuses the fingerprint, never drops evidence.
+_RUNTIME_REFERENCE_LIMIT = 100_000
+
+
+def _runtime_references(func: types.FunctionType, receiver: Any = _UNREAD) -> Iterator[object]:
+    namespace = func.__globals__
+    cells = {
+        name: {(id(value), 0): value}
+        for name, cell in zip(func.__code__.co_freevars, func.__closure__ or (), strict=True)
+        if (value := _cell_value(cell)) is not _EMPTY_CELL
+    }
+    receiver_name = func.__code__.co_varnames[0] if func.__code__.co_argcount else None
+    if receiver is not _UNREAD and receiver_name is not None:
+        cells.setdefault(receiver_name, {(id(receiver), 0): receiver})
+    pending = [(func.__code__, cells)]
+    attributes = dict[tuple[int, int, str], tuple[Any, Any]]()
+    while pending:
+        code, local_values = pending.pop()
+        instructions = list[tuple[str, Any]]()
+        for instruction in dis.get_instructions(code):
+            pair = _FAST_PAIRS.get(instruction.opname)
+            if pair is None:
+                instructions.append((instruction.opname, instruction.argval))
+            else:
+                instructions.extend(zip(pair, instruction.argval, strict=True))
+        # Join aliases across branches and loop backedges. Only bytecode-read attributes are
+        # followed; an unrelated field holding old code must not taint a new-only stage.
+        changed = True
+        while changed:
+            changed = False
+            for index, (opname, argument) in enumerate(instructions):
+                if opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+                    values = (_dict_get(namespace, argument, _UNREAD),)
+                elif opname in (
+                    "LOAD_DEREF",
+                    "LOAD_CLASSDEREF",
+                    "LOAD_FAST",
+                    "LOAD_FAST_CHECK",
+                    "LOAD_FAST_AND_CLEAR",
+                ):
+                    values = tuple(local_values.get(argument, {}).values())
+                else:
+                    continue
+                for value in values:
+                    end = index + 1
+                    while end < len(instructions) and instructions[end][0] in (
+                        "LOAD_ATTR",
+                        "LOAD_METHOD",
+                    ):
+                        if value is _UNREAD:
+                            break
+                        if issubclass(_type_of(value), type):
+                            yield value
+                        elif not issubclass(_type_of(value), types.ModuleType) and is_user_code(
+                            _type_of(value)
+                        ):
+                            yield _type_of(value)
+                        identity = (
+                            (id(value.__func__), id(value.__self__))
+                            if type(value) is types.MethodType
+                            else (id(value), 0)
+                        )
+                        key = (identity[0], identity[1], instructions[end][1])
+                        cached = attributes.get(key)
+                        if cached is None:
+                            if len(attributes) >= _RUNTIME_REFERENCE_LIMIT:
+                                refuse(
+                                    "Runtime source references exceed Pivot's analysis limit; "
+                                    + "use a direct helper reference or shorten the attribute chain."
+                                )
+                                return
+                            # Keep inputs alive so ids cannot be reused. Native reads such as
+                            # complex.real run once per input, even across fixed-point sweeps.
+                            cached = value, _runtime_attribute(value, instructions[end][1])
+                            attributes[key] = cached
+                        value = cached[1]
+                        end += 1
+                    if value is _UNREAD:
+                        continue
+                    yield value
+                    if end < len(instructions) and instructions[end][0] in (
+                        "STORE_FAST",
+                        "STORE_DEREF",
+                    ):
+                        identity = (
+                            (id(value.__func__), id(value.__self__))
+                            if type(value) is types.MethodType
+                            else (id(value), 0)
+                        )
+                        aliases = local_values.setdefault(instructions[end][1], {})
+                        if identity not in aliases:
+                            aliases[identity] = value
+                            changed = True
+        # Nested code sees only its lexical free variables, including aliases established by
+        # the enclosing STORE_DEREF, never shadowed arguments or fast locals.
+        pending.extend(
+            (
+                nested,
+                {
+                    name: dict(local_values[name])
+                    for name in nested.co_freevars
+                    if name in local_values
+                },
+            )
+            for nested in code.co_consts
+            if type(nested) is types.CodeType
+        )
+    if func.__defaults__ is not None:
+        yield from _tuple_iter(func.__defaults__)
+    if func.__kwdefaults__ is not None:
+        yield from _dict_values(func.__kwdefaults__)
+
+
+def runtime_source_records(
+    func: Callable[..., Any], declared_paths: set[str]
+) -> "dict[str, loaded_source.SourceWitness]":
+    """Select relevant runtime witnesses only for the stage's declared code files."""
+    selection = dict[str, loaded_source.SourceWitness]()
+    pending: list[Any] = [func]
+    seen = dict[tuple[int, int], tuple[object, object]]()
+    while pending:
+        value = pending.pop()
+        receiver = _UNREAD
+        if type(value) is types.MethodType:
+            receiver = value.__self__
+            value = value.__func__
+        identity = id(value), id(receiver)
+        if identity in seen:
+            continue
+        if len(seen) >= _RUNTIME_REFERENCE_LIMIT:
+            refuse(
+                "Runtime source references exceed Pivot's analysis limit; "
+                + "use direct helper references instead of a large runtime object graph."
+            )
+            break
+        seen[identity] = value, receiver
+        witness = None
+        if type(value) is types.FunctionType:
+            witness = loaded_source.source_witness(value)
+            if is_user_code(value):
+                pending.extend(_runtime_references(value, receiver))
+        elif issubclass(_type_of(value), type):
+            value = cast("type", value)
+            if not _has_no_source(value):
+                witness = loaded_source.source_witness(value)
+            if is_user_code(value):
+                pending.extend(member for _, member in _user_methods(value))
+                pending.extend(base for base in _class_bases(value) if is_user_code(base))
+        elif issubclass(_type_of(value), types.ModuleType):
+            value = cast("types.ModuleType", value)
+            if is_user_code(value):
+                witness = loaded_source.unresolved_module_source(value)
+        elif issubclass(_type_of(value), functools.partial):
+            pending.append(_PARTIAL_FUNC(value))
+            pending.extend(_PARTIAL_ARGS(value))
+            pending.extend(_dict_values(_PARTIAL_KEYWORDS(value)))
+        elif issubclass(_type_of(value), functools.partialmethod):
+            pending.append(inspect.getattr_static(value, "func"))
+            args = inspect.getattr_static(value, "args")
+            keywords = inspect.getattr_static(value, "keywords")
+            if issubclass(_type_of(args), tuple):
+                pending.extend(_tuple_iter(args))
+            if issubclass(_type_of(keywords), dict):
+                pending.extend(_dict_values(keywords))
+        elif issubclass(_type_of(value), (classmethod, staticmethod)):
+            wrapper = classmethod if issubclass(_type_of(value), classmethod) else staticmethod
+            pending.append(wrapper.__dict__["__func__"].__get__(value))
+        elif issubclass(_type_of(value), property):
+            pending.extend(
+                property.__dict__[name].__get__(value) for name in ("fget", "fset", "fdel")
+            )
+        elif type(value) in (tuple, list, set, frozenset):
+            pending.extend(cast("Iterable[object]", value))
+        elif type(value) is dict:
+            for key, item in _mapping_items(value):
+                pending.extend((key, item))
+        elif type(value) is _LRU_CACHE_TYPE:
+            pending.append(_dict_get(vars(value), "__wrapped__"))
+        elif is_user_code(value_type := _type_of(value)):
+            pending.append(value_type)
+            call = _runtime_attribute(value, "__call__")
+            if call is not _UNREAD:
+                pending.append(call)
+        if witness is not None and (
+            witness.loaded.path in declared_paths
+            or os.path.abspath(witness.loaded.filename) in declared_paths
+        ):
+            loaded_source.merge_witness(selection, witness)
+            check = loaded_source.source_check(cast("object", value), witness)
+            if check is not None:
+                _merge_checks({id(check.subject()): check})
+    _merge_selection(selection)
+    return selection
 
 
 def _scan_user_submodules(
@@ -6475,7 +7159,7 @@ def _definition_ref(obj: Any) -> str:
 def _binding_ref(func: Callable[..., Any], name: str) -> str:
     """Return a module-qualified reference for a value reached through `func`."""
     globals_dict = getattr(func, "__globals__", {})
-    module = globals_dict.get("__name__") or getattr(func, "__module__", None) or "<unknown>"
+    module = _dict_get(globals_dict, "__name__") or getattr(func, "__module__", None) or "<unknown>"
     return f"{module}.{name}"
 
 
@@ -6538,11 +7222,13 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
     stages using lambdas. Mitigation: Use named functions instead of lambdas in
     pipeline stages for stable fingerprinting.
     """
+    observation: loaded_source.SourceObservation | None = None
     if (active_sources := _active_source_map.get()) is not None:
-        info = _get_func_source_info(func)
+        observation = _note_source(func)
+        info = _get_func_source_info(func, observation=observation)
         if info is not None:
             rel_path, digest = info
-            active_sources.setdefault(rel_path, digest)
+            _merge_source(active_sources, rel_path, digest)
     _t = metrics.start()
     try:
         # 0. The mark decision (`_mark_decision`): an object the walk records by name gets a
@@ -6557,6 +7243,11 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
             if decision is _MarkDecision.BY_NAME or decision is _MarkDecision.REFUSED:
                 return _by_name_hash(func)
 
+        revision = loaded_source.source_revision()
+        observation = _note_source(func) if observation is None else observation
+        admission = observation.token
+        check = observation.check
+
         # 1. Check in-memory WeakKeyDictionary cache first (fastest)
         # WeakKeyDictionary raises TypeError for non-weakly-referenceable functions (builtins).
         # A class whose metaclass defines `__hash__` or `__eq__` is not a key: the lookup would
@@ -6568,9 +7259,11 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         ):
             return _compute_function_hash(func)
         try:
-            if (cached := _hash_function_ast_cache.get(func)) is not None:
+            if (
+                cached := _hash_function_ast_cache.get(func)
+            ) is not None and loaded_source.entry_current(cached, func, admission):
                 metrics.count("fingerprint.hash_function_ast.memory_cache_hit")
-                return cached
+                return cached.value
         except TypeError:
             # Not weakly referenceable (builtins), compute directly
             return _compute_function_hash(func)
@@ -6580,7 +7273,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         qualname: str | None = None
 
         if not _should_skip_persistent_cache(func):
-            source_info = _get_func_source_info(func)
+            source_info = _get_func_source_info(func, observation=observation)
             if source_info is not None:
                 qualname = _get_qualname_for_cache(func)
                 db = _get_state_db()
@@ -6593,7 +7286,9 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
                         if persistent_cached is not None:
                             metrics.count("fingerprint.hash_function_ast.persistent_cache_hit")
                             # Store in memory cache too
-                            _hash_function_ast_cache[func] = persistent_cached
+                            _hash_function_ast_cache[func] = loaded_source.cache_entry(
+                                func, persistent_cached, admission, revision=revision
+                            )
                             return persistent_cached
                     except Exception:
                         # LMDB errors shouldn't break fingerprinting
@@ -6602,13 +7297,21 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         # 3. Compute hash. It never refuses: a class with no source that holds a value no form
         # reads is refused by its node's `ns:` edges (`_process_sourceless_namespace`).
         result = _compute_function_hash(func)
+        current = (
+            loaded_source.source_revision() is revision
+            and (check is None or loaded_source.checks_current({id(func): check}))
+            and loaded_source.source_revision() is revision
+        )
 
         # 4. Store in memory cache
-        _hash_function_ast_cache[func] = result
+        if current:
+            _hash_function_ast_cache[func] = loaded_source.cache_entry(
+                func, result, admission, revision=revision
+            )
 
         # 5. Queue persistent write under this run's state directory (if source info
         # available and not skipping)
-        if source_info is not None and qualname is not None:
+        if source_info is not None and qualname is not None and current:
             state_dir = _producing_state_dir()
             if state_dir is not None:
                 rel_path, digest = source_info
@@ -6633,7 +7336,9 @@ def _hash_code_object(code: types.CodeType) -> str:
 def _replace_code_filenames(code: types.CodeType) -> types.CodeType:
     """Replace the source filename in `code` and nested code constants."""
     constants = tuple(
-        _replace_code_filenames(value) if isinstance(value, types.CodeType) else value
+        _replace_code_filenames(value)
+        if isinstance(value, types.CodeType)
+        else loaded_source.original_constant(value)
         for value in code.co_consts
     )
     return code.replace(co_filename=_PORTABLE_CO_FILENAME, co_consts=constants)
@@ -6642,14 +7347,14 @@ def _replace_code_filenames(code: types.CodeType) -> types.CodeType:
 def _resolve_static_callee(expr: ast.expr, globals_dict: dict[str, Any]) -> object | None:
     """Resolve a name or dotted attribute without executing user code."""
     if isinstance(expr, ast.Name):
-        return globals_dict.get(expr.id)
+        return _dict_get(globals_dict, expr.id)
     if not isinstance(expr, ast.Attribute):
         return None
     owner = _resolve_static_callee(expr.value, globals_dict)
     if not isinstance(owner, types.ModuleType):
         return None
     namespace = object.__getattribute__(owner, "__dict__")
-    return namespace.get(expr.attr)
+    return _dict_get(namespace, expr.attr)
 
 
 def _strip_stage_decorator(tree: ast.Module, globals_dict: dict[str, Any]) -> None:
@@ -6701,7 +7406,7 @@ def _compute_function_hash(func: Callable[..., Any]) -> str:
             return _by_name_hash(func)
         _t_source = metrics.start()
         try:
-            source = loaded_source.getsource(target)
+            source = loaded_source.getsource(target, follow_wrapped=False)
         except (OSError, TypeError):
             metrics.end("fingerprint.inspect_getsource", _t_source)
             if isinstance(target, types.CodeType):
@@ -6950,11 +7655,11 @@ def _sourceless_form(value: Any, builder: _FormBuilder) -> Any:
 
 def _sourceless_function_form(function: types.FunctionType, builder: _FormBuilder) -> Any:
     """A function a class with no source holds: by its identity (code hash, cells and defaults)
-    when it was compiled from a user source file, by its name when from a library file, and
-    otherwise (code generated by `exec`, as `namedtuple` and `make_dataclass` make it) by its
-    code object and defaults."""
+    when its own code names user source, by its name when from a library file, and otherwise
+    (code generated by `exec`, as `namedtuple` and `make_dataclass` make it) by its code object
+    and defaults."""
     filename = function.__code__.co_filename
-    if _is_user_source_file(filename):
+    if _written_in_user_source(function):
         return ["function", builder.identity(function)]
     if os.path.isfile(filename):
         return ["external", f"{function.__module__}.{function.__qualname__}"]
@@ -7327,9 +8032,9 @@ def _source_object(func: Any) -> Any:
     mark on the chain this returns that end, so the read is the one main makes. With a mark,
     `_mark_decision` decides: an object recorded by name, or a chain with a user class instance
     above the mark (which the walk refuses), gives None. Otherwise the unwrap stops at
-    `_stop_at_mark`: for a user function decorator above the mark this returns the decorator's
-    code object, whose own lines `inspect.getsource` reads (a code object has no
-    `__wrapped__`); for the mark itself it returns None. No source read reaches a marked body.
+    `_stop_at_mark`: for a user function decorator above the mark this returns the decorator,
+    whose own lines are read with `follow_wrapped=False`; for the mark itself it returns None.
+    No source read reaches a marked body.
     Invalid chains have no source target; their function nodes own the named refusal.
     """
     decision = _mark_decision(func)
@@ -7341,8 +8046,6 @@ def _source_object(func: Any) -> Any:
         return None
     if fingerprinted_by_name(target):
         return None
-    if _stop_at_mark(target):
-        return target.__code__
     return target
 
 
@@ -7415,13 +8118,14 @@ def _is_user_code_impl(obj: Any) -> bool:
     # records it by name and never descends into its body.
     if _recorded_by_name(obj):
         return False
-    # wraps copies the target's module, not ownership of the wrapper's Python code.
-    if (
-        type(obj) is types.FunctionType
-        and "__wrapped__" in obj.__dict__
-        and _written_in_user_source(obj)
-    ):
-        return True
+    # A metadata label cannot hide a user source origin or the function's actual user globals.
+    # Globals classify generated code conservatively but do not give it source of its own.
+    if type(obj) is types.FunctionType:
+        if _written_in_user_source(obj):
+            return True
+        actual = _function_module_from_globals(obj)
+        if actual is not None and is_user_code(actual):
+            return True
 
     module = _get_module(obj)
     if module is None:

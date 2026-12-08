@@ -411,6 +411,99 @@ module the recorder loaded without recording it is recorded at the end of discov
 (`loaded_source.record_modules`, also run for the modules unpickling a stage imports) and when a
 stage returns.
 
+The source record belongs to the module object a recorder loaded, not just its name or current
+`__file__`. `loaded_source` publishes complete immutable payloads through a forward link
+(`dict.setdefault(None, candidate)`), taking no source lock. Readers snapshot one payload;
+writers prepare outside publication and rebase against any newer payload before publishing.
+A scanner cannot replace a record already claimed for that object, whether the record is
+readable, provisional or unreadable. A recorder always replaces the previous execution's
+record, including a readable-to-unreadable reload, and clears any unseen mark in the same
+published payload. A fallback record gains its unseen mark in the same payload, not afterward.
+Because publication holds no lock, displaced module finalizers, cyclic-GC callbacks, weakref
+callbacks and reentrant imports can read and record source without deadlocking against the
+import lock. `test_source_owner_finalizers_can_reenter_reads_and_recording`,
+`test_cyclic_gc_finalizers_can_reenter_source_recording` and
+`test_source_publication_callbacks.py` cover these boundaries.
+
+Both scanners leave an exact `discovery._ProjectSourceLoader` module unclaimed while its
+namespace has no `__builtins__` key and its recorder has not claimed it. `get_code` records the
+compiled bytes before returning code for `exec`, and `exec` installs that key before running
+the body. Snapshots omit that pending module instead of judging it unreadable. Subclasses,
+same-named foreign loaders and a present but empty `__builtins__` do not qualify.
+`_RecordingLoader` keeps its provisional rule; a fallback judgment does not count as an inner
+recorder's result for `recorded_since`.
+
+Code provenance follows each compiled run rather than a filename's latest record. Functions and
+methods select their recorded run by code-object identity and actual `__globals__` namespace.
+Classes carry an exact fresh integer marker in place of the compiler-generated `__firstlineno__`
+constant when that constant slot is not shared with user code, so classes keep the source of
+the run that built them while `C.VALUE is int("1")` remains intact on shared slots. A shared-slot
+class is readable only while its resident module object has completed exactly one execution; a
+class with no `__firstlineno__` keeps structural hashing; code with no source file of its own
+takes the code-object hash; unknown user code and overlapping executions of one module object
+take the native `unreadable-source:` path.
+
+Runs kept only for verified or shared-slot class lines require a live resident module owner.
+Dead code and classes release obsolete source bytes; retired origin names remain excluded from
+source-free admission. A user function's actual globals or recorded code also establish its
+classification when its source is a ZIP member rather than a filesystem file. This classification
+does not bypass its code-object source check.
+
+For a module imported before recording began, verified source captures functions through raw
+wrapper metadata, closure cells, containers and partials. Only functions whose globals are that
+module's namespace gain its source authority. The walk is bounded and does not call wrapper
+attribute hooks. Library classes, including frozen standard-library classes, need no user-source
+witness and add no unreadable-source mark.
+
+Registry reuse is invalidated by every source-authority revision, even if the old functions
+remain alive. A reload can rebind a helper that the stage reads through its module, or
+reexecute identical bytes and change a tracked global. Live checks of the old subjects alone
+do not prove those bindings stayed the same. Pin and transport bookkeeping do not advance
+this revision.
+
+Pickling a registry or pipeline omits live source checks and invalidates the corresponding
+fingerprint caches, including included stages and mapped templates. Definitions, parameters,
+handles and wiring remain. These serialization copies do not change the live objects;
+in-process deep copies retain their own evidence with the same copy-safe source identities.
+
+Source selection follows non-code wrapper metadata with a bounded identity walk, so metadata
+cycles cannot exhaust Python's recursion limit. The fingerprint walk retains its existing
+loop and by-name boundary decisions. Unreadable records retain the recorder's specific reason.
+A failed import removed from
+`sys.modules` supplies no resident module for a separate source-trust warning; escaped partial
+code still fails its own source-provenance check.
+Bound-method layers are normalized iteratively before wrapper metadata is read, retaining the
+terminal function's globals; the fingerprint walk still owns receiver and state semantics.
+
+For `@no_fingerprint`, the declared-file scope applies to the stage body. Its normal loader
+walks still contribute code and `owner:` entries, and their source trust is checked before
+generation, lock and run-cache reuse. An unreadable or edited loader source cannot bypass
+those checks just because the stage body uses file hashes. Undeclared helpers reached only
+by that body do not gain source-trust checks.
+
+The runtime source scan propagates local aliases into nested functions through their free
+variables, without copying bindings into shadowed arguments or locals. It caches each native
+attribute read within the scan, so a read that returns a fresh scalar cannot prevent convergence.
+The scan permits 100,000 distinct input/attribute reads per function and 100,000 runtime object
+identities overall. Exceeding either limit refuses the fingerprint rather than dropping evidence.
+
+Forged class identity is a documented limit of class-body attribution: copying a class body's
+namespace (marker included) onto another class, compiling a foreign class body with the module
+and admitted line of a verified initial-source class or a shared-slot class, or replacing a
+marker with another admitted class's line can cause Pivot to describe that class body with
+bytes that did not compile it. Functions and code objects inside that class keep their own
+independent code-object provenance checks.
+
+`test_loaded_source.py` covers ownership and deferral in
+`test_recorder_record_wins_over_an_admitted_unseen_scan`,
+`test_recorder_record_is_not_marked_unseen_after_a_scan`,
+`test_pending_pivot_source_is_not_judged_before_recording` and
+`test_only_an_unexecuted_exact_pivot_source_loader_is_deferred`.
+`test_reload_source.py` covers per-run function and class provenance, class markers, shared
+slots, source-free code, `owner:` contributions and native unreadability across reuse tiers.
+`test_covered_threads.py` exercises the discovery and post-stage scanner paths through the CLI;
+`test_startup_import_respects_recorder_order_in_the_initializer` covers worker startup.
+
 The recorder trusts a loader's source only where Pivot can show the code that ran is the code it
 read (`discovery._RecordingLoader.exec_module`), and records every other loader's module as
 unreadable. A list of loaders to distrust leaks: each loader shape it does not name (a proxy
@@ -444,19 +537,23 @@ a new loader shape is unreadable by default:
   asks Pivot's loader for the code (which records it) and then runs other code is not detected, a
   stated limit no known tool reaches.
 
-An unreadable module's record carries a reason that names its loader, and the first stage in each
-process that uses it logs that reason with the fix: import the module without that loader, or
-accept that the stage reruns on every run. Once a run Pivot records has used the module, the
-stage's lock carries the `unreadable-source:` mark, so every later run reruns it and none reports
-it as cached; a lock written before that (by an earlier Pivot, or before the loader was installed)
-can still be reported cached until a run uses the module. Unreadable does not make the output
-current: each rerun runs what that loader runs, which can still be the stale bytecode. A `pivot
-commit` of outputs no run recorded (the "trust me" commit) carries the mark the stage's previous
-lock or `--no-commit` record holds for the static code on disk now, and refuses the stage when
-neither is of that code and the inputs now, one holds the mark for other code, and the commit
-carries no such mark; with no mark
-it writes a lock without the mark, and the next run reports the stage as cached. A loader with
-only PEP 302's `load_module` and no
+Current unreadable-source evidence vetoes generation, lock and run-cache reuse, even when the
+stored lock has no `unreadable-source:` mark. An unreadable module's record carries its reason.
+The first stage in each process that uses it logs that reason and the fix: import without that
+loader, or accept that the stage reruns.
+
+A failure discovered only during execution cannot prevent that execution from being skipped
+until Pivot observes it. Once an observed run uses the unreadable module, its lock carries the
+mark and later runs rerun. Each rerun still runs what that loader runs, possibly stale bytecode.
+A `pivot commit` of outputs no run recorded (the "trust me" commit) preserves marks from a
+previous lock or `--no-commit` record for the current static code. It refuses the stage if
+neither record describes the current code and inputs, one holds a mark for other code, and the
+commit would carry no mark. If a failure is visible only during execution and neither record
+has its mark, that commit can write an unmarked lock. The next run can then report the stage
+as cached. This limitation does not override unreadability already observed by current
+fingerprinting.
+
+A loader with only PEP 302's `load_module` and no
 `exec_module`, which CPython 3.13 still imports with an `ImportWarning` (its import system calls
 `load_module` "slated for removal in Python 3.15"), is left unwrapped, so the import works as
 without Pivot; no recorder sees its module compile, and it is judged as below, where its loader
@@ -518,8 +615,15 @@ can make that edit look older than the start once it passes what the 2 s margin 
 file system's timestamp granularity (about 1 s where change times are whole seconds, 2 s where
 they are exact, none where they are in 2-second steps); so can a file system that stamps change
 times with another machine's clock (a network file system's server) that far behind this one.
-These records belong to the import session: `loaded_source.prune` drops them when it ends, so
-the next discovery judges the modules again.
+These fallback records belong to the import session: `loaded_source.prune` drops them when it
+ends, so the next discovery judges the modules again. Prune prepares a candidate payload from
+the current snapshot, resolves resident module ownership outside publication, and rebases on
+retry so a concurrent recorder publication keeps its record, aliases and pinned lines, as
+`test_prune_does_not_delete_a_record_published_after_its_old_decision` checks. A recorder's
+record stays while its owned module object stays resident, even if its `__file__` disappears or
+changes. A new object at the same path does not inherit ownership unless `record_modules`
+performs its supported same-file self-replacement transfer.
+`test_source_ownership_follows_the_loaded_module_object` covers the object lifetime and transfer.
 
 Discovery's path hook and the module recorder are installed only while a discovery imports;
 `discovery._remove_import_hooks` gives CPython's machinery back when it returns, fails or is
@@ -527,14 +631,15 @@ interrupted. The session itself (its modules, its `sys.path` entry and its recor
 the next discovery ends it. A worker installs its own loader and recorder for its life
 (`discovery.install_user_code_loader`).
 
-Fingerprinting reads the recorded bytes, not the file: `loaded_source.getsource` puts their lines
-into `linecache` as an entry without an mtime, which `linecache.checkcache` leaves alone, before
-it calls `inspect.getsource`; `fingerprint._source_digest`, which keys the `fp:` and `sm:` caches,
-returns their digest; and a `@no_fingerprint` stage's `file:` hash is their digest. A file no
-module was recorded from (a `code_deps` entry that is not a module) is read from disk, as before.
+Fingerprinting reads the recorded bytes selected by each code or class witness, not the file on
+disk: `loaded_source.getsource` decodes lines from the witness's captured bytes and extracts
+the block with `inspect.getblock`, updating `linecache` pins only as a derived cache reconciled
+after publication; `fingerprint._source_digest` returns the recorded digest; and a
+`@no_fingerprint` stage hashes the recorded bytes of each declared code file selected by its
+relevant runtime witnesses. A file no module was recorded from (a `code_deps` entry that is not
+a module) is read from disk, as before.
 The lines are split as `linecache` splits a file (`tokenize.open`, universal newlines, a final
 newline added), so an unedited project keeps its recorded fingerprints.
-
 A worker imports by name each module discovery did not register by value, with the `sys.path`
 loky gives it (the coordinator's, `""` replaced by the directory the coordinator started in; it
 starts in the coordinator's working directory, and its `PathFinder` skips an entry that is not a
@@ -621,16 +726,27 @@ each module such a module imports (the project's part of a library's package tha
 holds the file as the worker read it, which may be before or after an edit. Each worker gets the
 coordinator's
 records (`loaded_source.digests()`: each module's name, resolved path and digest) once, in its
-initializer arguments (`core._init_worker`), and each stage carries only their token
-(`WorkerStageInfo.loaded_sources_token`), plus the records themselves when the coordinator loaded
-user code after the workers started. Loky replaces a pool whose initializer arguments differ, and
-`WorkerPool.start` replaces workers that started with another token.
+initializer arguments (`core._init_worker`). `digests_for_workers` returns the records from one
+immutable snapshot and records their token as `sent_token`. After fingerprinting a stage,
+`core.prepare_worker_info` calls `loaded_source.stage_records` with the stage's manifest and
+selected source witnesses for its token (`WorkerStageInfo.loaded_sources_token`) and, when the
+projected records differ from `sent_token`, the records themselves. `check_stage` reads one
+immutable snapshot, then parses the manifest and warns outside publication. Forked children
+inherit complete immutable payloads with no lock, mark parent-thread executions abandoned and
+preserve `_forked` verification policy. The tests
+`test_source_publication_cannot_cache_an_obsolete_token`,
+`test_worker_snapshots_describe_one_publication`,
+`test_stage_snapshots_describe_one_publication` and
+`test_a_forked_child_reads_and_records_source` cover these boundaries.
+Loky replaces a pool whose initializer arguments differ, and `WorkerPool.start` replaces
+workers that started with another token.
 
 After the stage function returns, the worker judges the user modules no recorder saw compile
 (above), then checks the modules this stage used (`loaded_source.check_stage`): the modules whose
 code or values its manifest hashes (`func:`, `class:`, `const:`, `default:`, `schema:`,
-`partial:` and `loader:` entries, not an `ext:` by-name entry or a `module:` coverage entry; an
-entry's kind is its first segment once its loader prefixes are stripped, as above, so no
+`partial:`, `loader:` and `owner:` entries, not an `ext:` by-name entry or a `module:` coverage
+entry; an entry's kind is its first segment once its loader prefixes are stripped, as above, so
+no
 dependency, output, field or stage named like a kind is read as one), the module that defines
 the stage, and the modules it imported while it ran. For a `@no_fingerprint`
 stage, the modules recorded from its `file:` paths count instead of its imports. A module another
@@ -638,13 +754,13 @@ stage on the worker used is not this stage's concern. Records compare by module 
 digest, so a new package that shadows a module mid-run differs too. A stage sent with a token
 other than the one its worker started with, and without the records, cannot be compared, so
 every module it used that the worker loaded counts.
-A pipeline a program builds itself and passes to `executor.run(pipeline=...)` is never
-discovered, so the coordinator holds no record of its modules and sends none: the worker compares
-no module (`check_stage` skips a module the coordinator sent no record for), and the stage is
-fingerprinted from the files when it is ready to run, as before this check existed. An edit to
-its code during that run is not detected. This is by design for that programmatic path: the
-`pivot` command, the engine's watch and server modes, and `executor.run` without `pipeline`
-always discover the pipeline, so their modules are recorded.
+A pipeline a program builds and passes to `executor.run(pipeline=...)` skips discovery.
+Fingerprinting can still establish verified initial-source records or report native
+unreadability. It carries its source evidence through the same stage projection and worker
+transport. `check_stage` does not compare a module for which the coordinator supplied no record.
+That missing-record exception does not bypass the fingerprint's current source-trust checks.
+The `pivot` command, the engine's watch and server modes, and `executor.run` without `pipeline`
+discover the pipeline and record its imports.
 When an import session ends, the entries of the modules it removed are dropped, with the
 `linecache` lines pinned for them, and so are those `record_unseen_modules` made
 (`loaded_source.prune`).
@@ -1082,6 +1198,7 @@ The fingerprint manifest uses prefixed keys to distinguish different types of tr
 | `byname:` | A module a stage's worker imports by name to run code the walk does not hash: a library module read as a global or imported in a function body, the module that defines each `ext:` callable, and the module of the library code a stage reaches through a base class, a type hint or class-body annotation, a value, a pivot loader class, its own stage function, or a callable whose `__module__` is not a string (see [What Gets Tracked](#what-gets-tracked)). Compared with the module the worker would import (`loaded_source.check_worker_imports`), and re-resolved on a manifest cache hit. A loader's `byname:` entries join the stage's own without the `dep:`/`out:` prefix (`fingerprint.merge_loader_fingerprint`), so only a key that starts with `byname:` is one, and a dependency or output named `byname` keeps its entries. Its modules are the ones `dist:` keys come from. Recorded by the walk and the manifest cache only: a lock leaves it out (`fingerprint.as_locked`) | `byname:numpy` |
 | `dist:` | `dist:<name>`: the installed files of a distribution installed from git, a local path or a local archive, not editable, that owns the module of a `byname:` entry, or that such a distribution requires, directly or through others. `<name>` is the PEP 503 name (lower case, each run of `-`, `_` and `.` made one `-`) read from its `.dist-info` directory's name. The value is the xxh64 hex of the compact JSON array, sorted, of the content digest of each install of that name that gives the stage this key; a content digest is the xxh64 hex of the compact JSON array, in path order, of `[path, digest]` for each hashed file, `digest` being the xxh64 hex of the file's bytes read from disk, or `null` for a file that is missing or cannot be read, and the distribution's own `entry_points.txt` being named `.dist-info/entry_points.txt` (`installed_distributions.content_digest`, `key_value`). Added after the manifest cache and recorded in the lock: see [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path) | `dist:fix-lib` |
 | `loader:` | Loader class methods and config | `loader:pivot.loaders.CSV:load` |
+| `owner:` | `owner:[<module or null>,<ordinary key>]`: lossless code-hash coverage when a reached callable's source module differs from its ordinary key label or multiple distinct code hashes collide on one ordinary key. `null` records a source-free callable's code hash without claiming module ownership. `api.manifest_value` raises `ValueError` for `owner:` keys. | `owner:["helpers","dep:data:func:loaders.read.<wrapper>"]` |
 | `schema:` | Pydantic model JSON schema | `schema:myproject.params.TrainParams` |
 | `builtin:` | Built-in types (for deterministic hashing) | `builtin:list` |
 

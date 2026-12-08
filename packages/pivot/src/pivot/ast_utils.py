@@ -1,12 +1,16 @@
+from __future__ import annotations
+
 import ast
 import contextlib
 import textwrap
-import types
 import weakref
-from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pivot import loaded_source
+
+if TYPE_CHECKING:
+    import types
+    from collections.abc import Callable
 
 # Cache for extract_module_attr_usage results using weak references.
 # This avoids repeated AST parsing for the same function when processing module dependencies.
@@ -14,38 +18,55 @@ from pivot import loaded_source
 # (an engine that serves RPC; see the comment on `fingerprint._hash_function_ast_cache`).
 # Workers are separate processes and share none of it.
 _module_attr_cache: weakref.WeakKeyDictionary[
-    Callable[..., Any] | types.CodeType, list[tuple[str, str]]
+    Callable[..., Any] | types.CodeType,
+    dict[bool, loaded_source.CacheEntry[list[tuple[str, str]]]],
 ] = weakref.WeakKeyDictionary()
 
 
 def extract_module_attr_usage(
-    func: Callable[..., Any] | types.CodeType,
+    func: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool = True
 ) -> list[tuple[str, str]]:
     """Extract module.attr patterns (e.g., 'np.array') from function AST.
 
-    `func` is the object whose source is read: a function, whose `inspect.getsource` follows a
-    functools.wraps chain to its end, or a code object, whose own lines are read.
+    Default source reads follow a functools.wraps chain. An own-source read retains the actual
+    function and its globals with ``follow_wrapped=False``.
     """
-    # WeakKeyDictionary raises TypeError for non-weakly-referenceable functions (builtins)
+    target = loaded_source.source_target(func, follow_wrapped=follow_wrapped)
+    revision = loaded_source.source_revision()
+    observation = loaded_source.observe_source(target)
+    witness, check = observation.witness, observation.check
+    cacheable = witness is not None and witness.loaded.data is not None and check is not None
+    admission = observation.token if cacheable else None
     with contextlib.suppress(TypeError):
-        cached = _module_attr_cache.get(func)
-        if cached is not None:
-            return cached
-
-    result = _extract_module_attr_usage_impl(func)
-
-    with contextlib.suppress(TypeError):
-        _module_attr_cache[func] = result
-
+        cached = _module_attr_cache.get(func, {}).get(follow_wrapped)
+        if (
+            cacheable
+            and cached is not None
+            and loaded_source.entry_current(cached, target, admission)
+        ):
+            return cached.value
+    result = _extract_module_attr_usage_impl(func, follow_wrapped=follow_wrapped)
+    if cacheable and loaded_source.source_revision() is revision:
+        assert check is not None
+        if (
+            loaded_source.checks_current({id(target): check})
+            and loaded_source.source_revision() is revision
+        ):
+            with contextlib.suppress(TypeError):
+                modes = dict(_module_attr_cache.get(func, {}))
+                modes[follow_wrapped] = loaded_source.cache_entry(
+                    target, result, admission, revision=revision
+                )
+                _module_attr_cache[func] = modes
     return result
 
 
 def _extract_module_attr_usage_impl(
-    func: Callable[..., Any] | types.CodeType,
+    func: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool = True
 ) -> list[tuple[str, str]]:
     """Internal implementation of extract_module_attr_usage."""
     try:
-        source = loaded_source.getsource(func)
+        source = loaded_source.getsource(func, follow_wrapped=follow_wrapped)
     except (OSError, TypeError):
         return []
 
