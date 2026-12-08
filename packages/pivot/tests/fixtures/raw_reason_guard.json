@@ -1,0 +1,16 @@
+{
+  "outside": "a\nb\rc\td\u001b[31mRED\u202e",
+  "outside_terminal": "a\\x0ab\\x0dc\\x09d\\x1b[31mRED\\u202e",
+  "raw": "The following tracked files are missing:\n  - a\nb\rc\td\u001b[31mRED\u202e\n\nThese files are tracked by Pivot but don't exist on disk.",
+  "terminal": "The following tracked files are missing:\n  - a\\x0ab\\x0dc\\x09d\\x1b[31mRED\\u202e\n\nThese files are tracked by Pivot but don't exist on disk.",
+  "rich_detail": [
+    "          [dim red]The following tracked files are missing:[/dim red]",
+    "          [dim red]  - a[/dim red]",
+    "          [dim red]b\\x0dc\\x09d\\x1b\\[31mRED\\u202e[/dim red]",
+    "          [dim red][/dim red]",
+    "          [dim red]These files are tracked by Pivot but don't exist on disk.[/dim red]"
+  ],
+  "history_reason": "The following tracke",
+  "tui_logs": "The following tracked files are missing:\\x0a  - a\\x0ab\\x0dc\\x09d\\x1b[31mRED\\u202e\\x0a\\x0aThese files are tracked by Pivot but don't exist on disk.",
+  "json_raw": "\"The following tracked files are missing:\\n  - a\\nb\\rc\\td\\u001b[31mRED\\u202e\\n\\nThese files are tracked by Pivot but don't exist on disk.\""
+}

@@ -829,11 +829,6 @@ _ROWS = [
 ]
 
 
-def _multi_line(text: str) -> str:
-    """``text`` as a writer that escapes control characters but keeps line breaks prints it."""
-    return text.replace("\r", "\\x0d")
-
-
 def _one_line(text: str) -> str:
     """``text`` as a writer that escapes every control character, line breaks too, prints it."""
     return text.replace("\r", "\\x0d").replace("\n", "\\x0a")
@@ -1472,22 +1467,22 @@ def _drive_explained_text(
 
 
 def _want_status_text(shown: str, text: str) -> _Wanted:
-    line = f"  \u26a0 {'demo/leak':<20} {_multi_line(_explanation_error(shown))}\n"
+    line = f"  \u26a0 {'demo/leak':<20} {_one_line(_explanation_error(shown))}\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
 def _want_explain_text(shown: str, text: str) -> _Wanted:
-    line = f"  Reason: {_multi_line(_explanation_error(shown))}\n"
+    line = f"  Reason: {_one_line(_explanation_error(shown))}\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
 def _want_dry_run_text(shown: str, text: str) -> _Wanted:
-    line = f"  demo/leak: would run ({_multi_line(_explanation_error(shown))})\n"
+    line = f"  demo/leak: would run ({_one_line(_explanation_error(shown))})\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
 def _want_verify_text(shown: str, text: str) -> _Wanted:
-    line = f"      {_multi_line(_explanation_error(shown))}\n"
+    line = f"      {_one_line(_explanation_error(shown))}\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
@@ -1501,7 +1496,7 @@ def _drive_explain_row(text: str, _env: _Env) -> _Shown:
 
 
 def _want_explain_row(shown: str, text: str) -> _Wanted:
-    return _Wanted(printed=[], inputs=[], lines=[f"  Reason: {_multi_line(shown)}\n"])
+    return _Wanted(printed=[], inputs=[], lines=[f"  Reason: {_one_line(shown)}\n"])
 
 
 # --- A mapped stage not yet expanded ---------------------------------------------
@@ -1603,7 +1598,7 @@ def _drive_mapped_text(
 
 
 def _want_row_dry_run_text(shown: str, text: str) -> _Wanted:
-    line = f"  demo/cut: would expand ({_multi_line(_not_expanded_row(shown))})\n"
+    line = f"  demo/cut: would expand ({_one_line(_not_expanded_row(shown))})\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
