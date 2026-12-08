@@ -2701,6 +2701,119 @@ def test_a_tracker_startup_root_winner_is_refused_without_a_cwd_alias(
     assert _probe_reason(spy) is None, "the real winner is measured, not a failed-probe fallback"
 
 
+# A worker's loader module outside the project that loads `probe_shared` from one file by its
+# location, as a plugin loader does: no finder of `sys.meta_path` is asked for the name.
+_EXPLICIT_LOADER = """\
+import importlib.util
+import sys
+
+_spec = importlib.util.spec_from_file_location("probe_shared", {target!r})
+assert _spec is not None and _spec.loader is not None
+_module = importlib.util.module_from_spec(_spec)
+sys.modules["probe_shared"] = _module
+_spec.loader.exec_module(_module)
+"""
+# Imports the loader module with the worker path's order (the root, then the library) and shows
+# which file it loaded and that no finder was asked for `probe_shared`.
+_EXPLICIT_LOAD_CONTROL = """\
+import sys
+
+
+class Asked:
+    names = []
+
+    @classmethod
+    def find_spec(cls, name, path=None, target=None):
+        cls.names.append(name)
+        return None
+
+
+sys.path[:0] = sys.argv[1:3]
+sys.meta_path.insert(0, Asked)
+import probe_loader
+
+module = sys.modules["probe_shared"]
+assert "probe_shared" not in Asked.names, Asked.names
+assert module.__file__ == sys.argv[3], (sys.argv[3], module.__file__)
+assert module.__spec__.origin == sys.argv[3], module.__spec__
+assert module.VALUE == sys.argv[4], module.VALUE
+print("EXPLICIT_ORIGIN=" + module.__spec__.origin)
+"""
+
+
+def _helper_explicit_loader_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, selected_folder: str
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A root `probe_shared.py` and a library one, each holding its folder's name, and a library
+    loader module that loads the one in `selected_folder` directly; a plain interpreter shows
+    the loaded file before any check. Returns the root and the library folder."""
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "probe_shared.py").write_text("VALUE = 'library'\n")
+    monkeypatch.syspath_prepend(library)
+    root = _hidden_project(tmp_path, monkeypatch, {"probe_shared.py": "VALUE = 'project'\n"})
+    selected = tmp_path / selected_folder / "probe_shared.py"
+    (library / "probe_loader.py").write_text(_EXPLICIT_LOADER.format(target=str(selected)))
+    control = helpers.run_cli(
+        root,
+        tmp_path / "home",
+        sys.executable,
+        "-c",
+        _EXPLICIT_LOAD_CONTROL,
+        str(root),
+        str(library),
+        str(selected),
+        selected_folder,
+    )
+    assert control.returncode == 0, (
+        "fixture invalid: the loader module must load the selected file past every finder:\n"
+        + control.stdout
+        + control.stderr
+    )
+    assert f"EXPLICIT_ORIGIN={selected}\n" in control.stdout, control.stdout
+    return root, library
+
+
+def test_a_worker_loader_that_loads_the_root_module_by_its_file_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A worker's loader module loads the root's `probe_shared.py` by its file location, which
+    no finder sees. The module keeps the spec its loader used, so the root file is refused."""
+    root, library = _helper_explicit_loader_project(tmp_path, monkeypatch, "project")
+    shown = os.path.realpath(library / "probe_shared.py")
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        loaded_source.refuse_hidden_dependencies(
+            root, ("probe_loader",), {"worker": executor_core.CHILD_MODULES["worker"]}
+        )
+
+    _assert_hidden_details(
+        str(caught.value), [f"probe_shared.py would replace module 'probe_shared' ({shown})"]
+    )
+    assert spy.call_count == 1, "the worker is probed"
+    assert _probe_reason(spy) is None, "the loaded file is measured, not a failed-probe fallback"
+
+
+def test_a_worker_loader_that_loads_the_library_module_by_its_file_runs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """The same loader module loading the library's `probe_shared.py` leaves the root's file
+    unused: a module no finder saw is not refused for its name alone."""
+    root, _ = _helper_explicit_loader_project(tmp_path, monkeypatch, "library")
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    assert (
+        loaded_source.refuse_hidden_dependencies(
+            root, ("probe_loader",), {"worker": executor_core.CHILD_MODULES["worker"]}
+        )
+        is None
+    )
+
+    assert spy.call_count == 1, "the worker is probed"
+    assert _probe_reason(spy) is None, "no probe may fail"
+
+
 def test_a_plain_module_alias_with_a_synthetic_dotted_module_is_allowed(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
