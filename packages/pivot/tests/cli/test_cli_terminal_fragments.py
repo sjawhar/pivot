@@ -347,7 +347,7 @@ def test_completion_cache_preserves_carriage_return(
     (
         pytest.param(
             "import warnings\n"
-            "warnings.warn_explicit({field}, UserWarning, 'source\\nforged\\x1b.py', 7)\n",
+            + "warnings.warn_explicit({field}, UserWarning, 'source\\nforged\\x1b.py', 7)\n",
             id="warning",
         ),
         pytest.param(

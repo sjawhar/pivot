@@ -1511,9 +1511,11 @@ containing a tab (`\t`) or comma (`,`). Every other candidate — including carr
 ESC and Unicode layout controls — is returned verbatim.
 
 Generated completion scripts (`pivot completion <shell>` and the `*_source` instructions) are
-shell code, not display lines. Their source and command identities stay unchanged. Warnings
-and log messages on completion stderr still use plain-CLI escaping. Each completion request
-restores the previous diagnostic formatting and handler registrations, including on failure.
+shell code, not display lines. Their source and command identities stay unchanged. Warnings, and
+log messages written to standard error or standard output, still use plain-CLI escaping; a log
+handler that writes elsewhere (a file, a queue, a socket) keeps its own format and raw text. Each
+completion request restores the previous diagnostic formatting, handler registrations and logger
+levels, including on failure.
 
 ---
 

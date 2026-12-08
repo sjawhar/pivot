@@ -16,7 +16,7 @@ import typing
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
-import deepmerge
+import deepmerge.merger
 import pydantic
 import pydantic.fields
 import pydantic.json_schema
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Custom merger: replace lists instead of appending (deepmerge default appends)
-_params_merger = deepmerge.Merger(
+_params_merger = deepmerge.merger.Merger(
     type_strategies=[
         (list, ["override"]),  # Replace lists entirely
         (dict, ["merge"]),  # Merge dicts recursively

@@ -14,7 +14,7 @@ import struct
 import subprocess
 import sys
 import termios
-from typing import TYPE_CHECKING, Any, NamedTuple, final
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast, final
 
 # The standalone probe imports test data, never the checkout's src/pivot package.
 if __package__ in (None, ""):
@@ -340,6 +340,14 @@ def pipeline_code(name: str) -> str:
     )
 
 
+class _MotoS3Client(Protocol):
+    """The boto3 S3 client calls this probe makes; boto3 ships no stubs."""
+
+    def create_bucket(self, **kwargs: object) -> object: ...
+
+    def put_object(self, **kwargs: object) -> object: ...
+
+
 def import_case(
     probe: Probe,
     root: pathlib.Path,
@@ -377,12 +385,15 @@ def import_case(
     try:
         host, port = server.get_host_and_port()
         endpoint = f"http://{host}:{port}"
-        client = boto3.client(
-            "s3",
-            endpoint_url=endpoint,
-            aws_access_key_id="testing",
-            aws_secret_access_key="testing",
-            region_name="us-east-1",
+        client = cast(
+            "_MotoS3Client",
+            boto3.client(
+                "s3",
+                endpoint_url=endpoint,
+                aws_access_key_id="testing",
+                aws_secret_access_key="testing",
+                region_name="us-east-1",
+            ),
         )
         client.create_bucket(Bucket="terminal-probe")
         digest = xxhash.xxh64(cases.FILE_BYTES).hexdigest()

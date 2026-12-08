@@ -77,12 +77,7 @@ def test_program_name_usage_errors_escape_try_hint(
     )
 
     result = probe.run(
-        probe.work,
-        *commands,
-        "--bad",
-        executable=str(executable),
-        terminal=terminal,
-        extra_env={"PYTHONPATH": path} if path else None,
+        probe.work, *commands, "--bad", executable=str(executable), terminal=terminal, extra_env=env
     )
 
     command_path = " ".join((_VISIBLE_NAME, *commands))

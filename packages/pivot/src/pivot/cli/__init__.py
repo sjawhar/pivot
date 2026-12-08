@@ -223,37 +223,89 @@ def _plain_warnings() -> Generator[None]:
             warnings.formatwarning = previous
 
 
-@contextlib.contextmanager
-def _plain_logs() -> Generator[None]:
-    """Use safe log formatting during completion, restoring registrations on every exit.
+# The formatter of the completion request running in this context (``_plain_logs``); another
+# thread, or the code around the request, sees None.
+_completion_log_formatter = contextvars.ContextVar[logging.Formatter | None](
+    "completion_log_formatter", default=None
+)
 
-    The scoped ``Handler.format`` covers existing handlers and handlers configured during the
-    request, including ``logging.warning``'s implicit ``basicConfig``. It leaves thresholds,
-    filters and raw records unchanged. A handler class with its own ``format`` retains it.
-    """
+
+def _loggers() -> list[logging.Logger]:
+    """The root logger and every logger created so far."""
     root = logging.getLogger()
-    loggers = [root] + [
+    return [root] + [
         item for item in list(root.manager.loggerDict.values()) if isinstance(item, logging.Logger)
     ]
-    previous_handlers = {logger: logger.handlers.copy() for logger in loggers}
-    formatter = _SafeFormatter("%(message)s")
 
-    def format_record(self: logging.Handler, record: logging.LogRecord) -> str:  # pyright: ignore[reportUnusedParameter] - the signature of logging.Handler.format
+
+def _format_stream_record(self: logging.Handler, record: logging.LogRecord) -> str:
+    """``logging.StreamHandler.format`` while a completion request runs (``_plain_logs``), with
+    ``logging.Handler.format``'s signature.
+
+    In the request's own context, a handler writing to ``sys.stderr`` or ``sys.stdout``, or to
+    the original of either, formats the record with the request's ``_SafeFormatter``. Every
+    other record is formatted as it is without the request: by the next ``format`` in the
+    handler's class order, with the handler's own formatter.
+    """
+    handler = cast("logging.StreamHandler[Any]", self)
+    formatter = _completion_log_formatter.get()
+    if formatter is not None and handler.stream in (
+        sys.stderr,
+        sys.stdout,
+        sys.__stderr__,
+        sys.__stdout__,
+    ):
         return formatter.format(record)
+    return super(logging.StreamHandler, handler).format(record)
 
-    previous = logging.Handler.format
-    logging.Handler.format = format_record
+
+@contextlib.contextmanager
+def _plain_logs() -> Generator[None]:
+    """Format a completion request's terminal log records safely, then put back each logger's
+    handlers and level, on every exit.
+
+    A stream handler writing to the terminal's standard streams formats the request's records
+    with ``_SafeFormatter`` (``_format_stream_record``): an existing one, ``logging.lastResort``
+    and one the request configures, such as ``logging.warning``'s implicit ``basicConfig``.
+    Every other handler (a file, a queue, a socket), a handler class with its own ``format``,
+    and other threads keep their own formatting. Thresholds, filters and records are unchanged.
+    Only handlers created during the request are closed after detachment. A nested request
+    leaves the hook to the outer one.
+    """
+    loggers = _loggers()
+    previous_handlers = {logger: logger.handlers.copy() for logger in loggers}
+    previous_levels = {logger: logger.level for logger in loggers}
+    # Python 3.13 registers unattached handlers here too; the runtime probe confirms that shape.
+    references = cast(
+        "list[collections.abc.Callable[[], logging.Handler | None]]",
+        vars(logging)["_handlerList"],
+    )
+    held = {
+        id(handler): handler
+        for reference in references.copy()
+        if (handler := reference()) is not None
+    }
+    installs_hook = "format" not in vars(logging.StreamHandler)
+    if installs_hook:
+        logging.StreamHandler.format = _format_stream_record
+    token = _completion_log_formatter.set(_SafeFormatter("%(message)s"))
     try:
         yield
     finally:
-        if logging.Handler.format is format_record:
-            logging.Handler.format = previous
-        for logger in [root] + [
-            item
-            for item in list(root.manager.loggerDict.values())
-            if isinstance(item, logging.Logger)
-        ]:
+        _completion_log_formatter.reset(token)
+        if installs_hook and vars(logging.StreamHandler).get("format") is _format_stream_record:
+            del logging.StreamHandler.format
+        added = dict[int, logging.Handler]()
+        for logger in _loggers():
+            added.update(
+                (id(handler), handler) for handler in logger.handlers if id(handler) not in held
+            )
             logger.handlers[:] = previous_handlers.get(logger, [])
+            level = previous_levels.get(logger, logging.NOTSET)
+            if logger.level != level:
+                logger.setLevel(level)
+        for handler in added.values():
+            handler.close()
 
 
 class _DisplayContext(click.Context):
@@ -301,9 +353,10 @@ class PivotGroup(click.Group):
         script cannot read as one candidate is left out (``completion.allow_completion_value``),
         custom and built-in completions alike, and every other is written as its exact UTF-8
         bytes, since Click 8.3's text writer strips ANSI sequences from text sent to a pipe.
-        Warnings and logs use the plain CLI's formatters for the whole request, a log handler
-        the request configures included, then restore their prior formatting without enabling a
-        diagnostic its levels or filters suppress.
+        Warnings, and logs the terminal's standard streams show, use the plain CLI's formatters
+        for the whole request, a log handler the request configures included (``_plain_logs``);
+        every other log handler keeps its own formatting. Afterwards the prior formatting,
+        handlers and levels are back, and no diagnostic its levels or filters suppress was shown.
         """
         if complete_var is None:
             complete_name = prog_name.replace("-", "_").replace(".", "_")

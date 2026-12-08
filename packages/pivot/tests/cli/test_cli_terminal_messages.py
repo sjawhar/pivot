@@ -949,6 +949,38 @@ def test_executable_name_controls_cannot_split_click_usage(
     assert b"Usage: pivot\\x0aforged\\x1b[31m\\u202e [OPTIONS]" in output, result
 
 
+# The source of a completion script's request helpers. Each runs ``cli.cli`` once with a
+# completion request in the environment, which it puts back afterwards, and checks how the
+# request ended. The script imports ``os``, ``unittest.mock`` and ``cli``.
+_COMPLETION_REQUEST_SOURCE = textwrap.dedent(
+    """
+    def _helper_request(request):
+        return unittest.mock.patch.dict(
+            os.environ,
+            {"_PIVOT_COMPLETE": request, "COMP_WORDS": "pivot", "COMP_CWORD": "1"},
+        )
+
+    def _helper_exit(request, status):
+        with _helper_request(request):
+            try:
+                cli.cli.main(args=[], prog_name="pivot")
+            except SystemExit as error:
+                assert error.code == status, (request, error.code)
+            else:
+                raise AssertionError("completion did not exit")
+
+    def _helper_raises(request, message):
+        with _helper_request(request):
+            try:
+                cli.cli.main(args=[], prog_name="pivot")
+            except RuntimeError as error:
+                assert str(error) == message, (request, error)
+            else:
+                raise AssertionError("completion did not raise")
+    """
+)
+
+
 def test_completion_restores_diagnostic_state(
     terminal_probe_driver: terminal_probe.Probe, completion_click_path: tuple[str, str]
 ) -> None:
@@ -961,6 +993,7 @@ def test_completion_restores_diagnostic_state(
         + "import unittest.mock\n"
         + "import click, click.testing\nfrom click import shell_completion\nfrom pivot import cli\n"
         + terminal_probe.PROBE_GROUP
+        + _COMPLETION_REQUEST_SOURCE
         + f"RAW = {cases.FRAGMENT!r}\nVISIBLE = {cases.VISIBLE_FRAGMENT!r}\n"
         + textwrap.dedent(
             r"""
@@ -968,7 +1001,7 @@ def test_completion_restores_diagnostic_state(
             library = logging.getLogger("thirdparty.completion")
             watchfiles = logging.getLogger("watchfiles")
             local_output, root_output = io.StringIO(), io.StringIO()
-            records, events = [], []
+            records, events, closed = [], [], []
             warning = UserWarning(RAW)
 
             class Drop(logging.Filter):
@@ -983,17 +1016,24 @@ def test_completion_restores_diagnostic_state(
                 def emit(self, record):
                     assert record.msg == "accepted=%s", record.__dict__
                     assert record.args == (RAW,), record.__dict__
-                    assert "message" not in record.__dict__, record.__dict__
                     records.append((record, record.__dict__.copy()))
 
+                def close(self):
+                    closed.append(self)
+                    super().close()
+
             local = logging.StreamHandler(local_output)
-            terminal = logging.StreamHandler(root_output)
+            stored = logging.StreamHandler(root_output)
+            # Writes to whatever sys.stderr is, so CliRunner's isolation captures it.
+            terminal = cli._StderrHandler()
             raw = RawHandler()
-            for label, handler in (("local", local), ("root", terminal), ("raw", raw)):
+            for label, handler in (
+                ("local", local), ("root", stored), ("terminal", terminal), ("raw", raw)
+            ):
                 handler.setLevel(logging.WARNING)
                 handler.setFormatter(logging.Formatter(label + ":%(message)s"))
                 handler.addFilter(Drop("handler-filtered"))
-            root.handlers[:] = [terminal]
+            root.handlers[:] = [stored, terminal]
             root.setLevel(logging.WARNING)
             root.addFilter(logging.Filter())
             library.handlers[:] = [local, raw]
@@ -1008,7 +1048,7 @@ def test_completion_restores_diagnostic_state(
                 if logging.lastResort is not None:
                     handlers.append(logging.lastResort)
                 return (
-                    logging.Handler.format,
+                    logging.Handler.format, vars(logging.StreamHandler).get("format"),
                     warnings.formatwarning, warnings.showwarning, tuple(warnings.filters),
                     logging.root.manager.disable, logging.lastResort,
                     tuple(
@@ -1070,31 +1110,10 @@ def test_completion_restores_diagnostic_state(
 
             shell_completion.add_completion_class(DiagnosticCompletion)
 
-            def _helper_exit(request, status):
-                with unittest.mock.patch.dict(
-                    os.environ,
-                    {"_PIVOT_COMPLETE": request, "COMP_WORDS": "pivot", "COMP_CWORD": "1"},
-                ):
-                    try:
-                        cli.cli.main(args=[], prog_name="pivot")
-                    except SystemExit as error:
-                        assert error.code == status, (request, error.code)
-                    else:
-                        raise AssertionError("completion did not exit")
-
-            def _helper_exception(phase, request):
+            def _helper_fail(phase, request):
                 DiagnosticCompletion.fail_at = phase
                 try:
-                    with unittest.mock.patch.dict(
-                        os.environ,
-                        {"_PIVOT_COMPLETE": request, "COMP_WORDS": "pivot", "COMP_CWORD": "1"},
-                    ):
-                        try:
-                            cli.cli.main(args=[], prog_name="pivot")
-                        except RuntimeError as error:
-                            assert str(error) == "completion failed at " + phase
-                        else:
-                            raise AssertionError("completion did not raise")
+                    _helper_raises(request, "completion failed at " + phase)
                 finally:
                     DiagnosticCompletion.fail_at = None
 
@@ -1116,17 +1135,17 @@ def test_completion_restores_diagnostic_state(
                 ("unknown-shell", functools.partial(_helper_exit, "missing_complete", 1),
                  (), b""),
                 ("construct-error", functools.partial(
-                    _helper_exception, "construct", "diagnostic_complete"),
+                    _helper_fail, "construct", "diagnostic_complete"),
                  ("construct",), b""),
-                ("args-error", functools.partial(_helper_exception, "args", "diagnostic_complete"),
+                ("args-error", functools.partial(_helper_fail, "args", "diagnostic_complete"),
                  ("construct", "args"), b""),
                 ("discover-error", functools.partial(
-                    _helper_exception, "discover", "diagnostic_complete"),
+                    _helper_fail, "discover", "diagnostic_complete"),
                  ("construct", "args", "discover"), b""),
                 ("format-error", functools.partial(
-                    _helper_exception, "format", "diagnostic_complete"),
+                    _helper_fail, "format", "diagnostic_complete"),
                  ("construct", "args", "discover", "format"), b""),
-                ("source-error", functools.partial(_helper_exception, "source", "diagnostic_source"),
+                ("source-error", functools.partial(_helper_fail, "source", "diagnostic_source"),
                  ("construct", "source"), b""),
                 ("nested", _helper_nested,
                  ("construct", "args", "discover", "construct", "after-nested", "format"),
@@ -1156,26 +1175,30 @@ def test_completion_restores_diagnostic_state(
                             sys.stdout.flush()
                             sys.stderr.flush()
                             assert stdout.getvalue() == expected_stdout, (label, stdout.getvalue())
-                            expected_warning = (
-                                "source\\x0aforged\\x1b.py:7: UserWarning: " + VISIBLE + "\n"
+                            # Each phase's accepted record, shown safely by the terminal
+                            # handler, then its warning.
+                            expected_stderr = (
+                                "accepted=" + VISIBLE + "\n"
+                                + "source\\x0aforged\\x1b.py:7: UserWarning: " + VISIBLE + "\n"
                             ).encode()
-                            assert stderr.getvalue() == expected_warning * len(phases), (
+                            assert stderr.getvalue() == expected_stderr * len(phases), (
                                 label, stderr.getvalue()
                             )
                         assert tuple(events) == phases, (label, events)
                         assert _helper_state() == before, (label, "diagnostic state leaked")
                         assert os.environ == environment, (label, "environment leaked")
-                        expected_log = ("accepted=" + VISIBLE + "\n") * len(phases)
-                        assert local_output.getvalue() == expected_log, (
-                            label, local_output.getvalue()
-                        )
-                        assert root_output.getvalue() == expected_log, (
-                            label, root_output.getvalue()
-                        )
+                        # The handlers writing elsewhere keep their own formatters and raw text.
+                        assert local_output.getvalue() == (
+                            "local:accepted=" + RAW + "\n"
+                        ) * len(phases), (label, local_output.getvalue())
+                        assert root_output.getvalue() == (
+                            "root:accepted=" + RAW + "\n"
+                        ) * len(phases), (label, root_output.getvalue())
                         assert len(records) == len(phases), (label, records)
                         for record, snapshot in records:
                             assert record.__dict__ == snapshot, (label, record.__dict__)
                         assert warning.args == (RAW,), warning.args
+                        assert closed == [], (label, "a handler held before was closed")
 
                 for stream in (local_output, root_output):
                     stream.seek(0)
@@ -1190,7 +1213,12 @@ def test_completion_restores_diagnostic_state(
                     "diagnostic",
                     callback=functools.partial(ordinary.warning, "accepted=%s", RAW),
                 ))
-                group.main(args=["diagnostic"], prog_name="ordinary", standalone_mode=False)
+                with click.testing.CliRunner().isolation() as (_stdout, stderr, _combined):
+                    group.main(args=["diagnostic"], prog_name="ordinary", standalone_mode=False)
+                    sys.stderr.flush()
+                    assert stderr.getvalue() == ("terminal:accepted=" + RAW + "\n").encode(), (
+                        stderr.getvalue()
+                    )
                 assert local_output.getvalue() == "local:accepted=" + RAW + "\n", (
                     local_output.getvalue()
                 )
@@ -1224,6 +1252,7 @@ def test_completion_preserves_fallback_logging_semantics(
     script.write_text(
         "import logging, os, warnings\nimport unittest.mock\nimport click.testing\n"
         + "from click import shell_completion\nfrom pivot import cli\n"
+        + _COMPLETION_REQUEST_SOURCE
         + f"RAW = {cases.FRAGMENT!r}\nVISIBLE = {cases.VISIBLE_FRAGMENT!r}\n"
         + textwrap.dedent(
             r"""
@@ -1235,6 +1264,7 @@ def test_completion_preserves_fallback_logging_semantics(
             assert fallback is not None and fallback.level == logging.WARNING
             logging.raiseExceptions = False
             handler_format = logging.Handler.format
+            stream_format = vars(logging.StreamHandler).get("format")
 
             class FallbackCompletion(shell_completion.BashComplete):
                 name = "fallback"
@@ -1271,17 +1301,7 @@ def test_completion_preserves_fallback_logging_semantics(
                 previous_warning_formatter = warnings.formatwarning
                 previous_filters = tuple(fallback.filters)
                 with click.testing.CliRunner().isolation() as (stdout, stderr, _combined):
-                    with unittest.mock.patch.dict(
-                        os.environ,
-                        {"_PIVOT_COMPLETE": "fallback_complete",
-                         "COMP_WORDS": "pivot", "COMP_CWORD": "1"},
-                    ):
-                        try:
-                            cli.cli.main(args=[], prog_name="pivot")
-                        except SystemExit as error:
-                            assert error.code == 0, (label, error.code)
-                        else:
-                            raise AssertionError("completion did not exit")
+                    _helper_exit("fallback_complete", 0)
                     assert stdout.getvalue() == b"\n", label
                     assert stderr.getvalue() == expected, (label, stderr.getvalue())
                 assert root.handlers == root_handlers, label
@@ -1294,6 +1314,7 @@ def test_completion_preserves_fallback_logging_semantics(
                 assert tuple(fallback.filters) == previous_filters, label
                 assert warnings.formatwarning is previous_warning_formatter, label
                 assert logging.Handler.format is handler_format, label
+                assert vars(logging.StreamHandler).get("format") is stream_format, label
                 assert os.environ == environment, (label, "environment leaked")
             print("completion fallback semantics preserved")
             """
@@ -1312,25 +1333,30 @@ def test_completion_preserves_fallback_logging_semantics(
 def test_completion_restores_handlers_configured_during_request(
     terminal_probe_driver: terminal_probe.Probe, completion_click_path: tuple[str, str]
 ) -> None:
-    """Handlers configured by completion do not remain registered after any completion exit."""
+    """Handlers and levels configured by completion do not outlast any completion exit; a
+    handler it added is closed."""
     probe = terminal_probe_driver
     _version, path = completion_click_path
     script = probe.work / "completion-configured-logging.py"
+    log = probe.work / "completion-configured.log"
     script.write_text(
-        "import functools, io, logging, os, sys, warnings\nimport unittest.mock\n"
+        "import functools, io, logging, os, pathlib, sys, warnings\nimport unittest.mock\n"
         + "import click.testing\nfrom click import shell_completion\nfrom pivot import cli\n"
-        + f"RAW = {cases.FRAGMENT!r}\nVISIBLE = {cases.VISIBLE_FRAGMENT!r}\n"
+        + _COMPLETION_REQUEST_SOURCE
+        + f"RAW = {cases.FRAGMENT!r}\nVISIBLE = {cases.VISIBLE_FRAGMENT!r}\nLOG = {str(log)!r}\n"
         + textwrap.dedent(
             r"""
             root = logging.getLogger()
             library = logging.getLogger("thirdparty.configured")
             added_output = io.StringIO()
+            unattached = logging.FileHandler(LOG + ".preexisting", mode="w", encoding="utf-8")
+            created = []
             assert not root.handlers and not library.handlers, (root.handlers, library.handlers)
 
             def _helper_state():
                 fallback = logging.lastResort
                 return (
-                    logging.Handler.format,
+                    logging.Handler.format, vars(logging.StreamHandler).get("format"),
                     warnings.formatwarning, warnings.showwarning, tuple(warnings.filters),
                     logging.root.manager.disable,
                     fallback, fallback.level, fallback.formatter, tuple(fallback.filters),
@@ -1349,7 +1375,14 @@ def test_completion_restores_handlers_configured_during_request(
                     # The root logger has no handler, so logging.warning adds one through
                     # logging.basicConfig, writing to the sys.stderr of the moment.
                     logging.warning("accepted=%s", RAW)
+                    # Configuring again with a level, as a pipeline's own setup may, replaces
+                    # that handler and sets the root's level.
+                    logging.basicConfig(level=logging.INFO, force=True)
                     library.addHandler(logging.StreamHandler(added_output))
+                    library.addHandler(unattached)
+                    written = logging.FileHandler(LOG, mode="w", encoding="utf-8")
+                    created.append(written)
+                    library.addHandler(written)
                     library.warning("accepted=%s", RAW)
                     super().__init__(*args, **kwargs)
 
@@ -1360,38 +1393,17 @@ def test_completion_restores_handlers_configured_during_request(
 
             shell_completion.add_completion_class(ConfiguringCompletion)
 
-            def _helper_request(request):
-                return unittest.mock.patch.dict(
-                    os.environ,
-                    {"_PIVOT_COMPLETE": request, "COMP_WORDS": "pivot", "COMP_CWORD": "1"},
-                )
-
-            def _helper_exit(request, status):
-                with _helper_request(request):
-                    try:
-                        cli.cli.main(args=[], prog_name="pivot")
-                    except SystemExit as error:
-                        assert error.code == status, (request, error.code)
-                    else:
-                        raise AssertionError("completion did not exit")
-
-            def _helper_exception():
+            def _helper_fail():
                 ConfiguringCompletion.fail = True
                 try:
-                    with _helper_request("configuring_complete"):
-                        try:
-                            cli.cli.main(args=[], prog_name="pivot")
-                        except RuntimeError as error:
-                            assert str(error) == "completion failed", error
-                        else:
-                            raise AssertionError("completion did not raise")
+                    _helper_raises("configuring_complete", "completion failed")
                 finally:
                     ConfiguringCompletion.fail = False
 
             rows = (
                 ("success", functools.partial(_helper_exit, "configuring_complete", 0), b"\n"),
                 ("nonzero", functools.partial(_helper_exit, "configuring_bad", 1), b""),
-                ("exception", _helper_exception, b""),
+                ("exception", _helper_fail, b""),
             )
             during = "accepted=" + VISIBLE + "\n"
             environment = os.environ.copy()
@@ -1404,6 +1416,7 @@ def test_completion_restores_handlers_configured_during_request(
                     assert _helper_state() == before, (label, "logging state leaked")
                     assert os.environ == environment, (label, "environment leaked")
                     assert not root.handlers and not library.handlers, label
+                    assert unattached.stream is not None and not unattached.stream.closed, label
                     library.warning("after=%s", RAW)
                     sys.stdout.flush()
                     sys.stderr.flush()
@@ -1411,7 +1424,13 @@ def test_completion_restores_handlers_configured_during_request(
                     assert stderr.getvalue() == (
                         during * 2 + "after=" + RAW + "\n"
                     ).encode(), (label, stderr.getvalue())
-                assert added_output.getvalue() == during, (label, added_output.getvalue())
+                # The handlers writing elsewhere keep their raw text; the request's file closes.
+                raw = "accepted=" + RAW + "\n"
+                assert added_output.getvalue() == raw, (label, added_output.getvalue())
+                assert pathlib.Path(LOG).read_bytes() == raw.encode(), label
+                assert [handler.stream for handler in created] == [None], (label, created)
+                created.clear()
+            unattached.close()
             print("completion configured logging restored")
             """
         )
@@ -1423,6 +1442,114 @@ def test_completion_restores_handlers_configured_during_request(
         extra_env={"PYTHONPATH": path} if path else None,
     )
     expected = terminal_probe.Capture(0, b"completion configured logging restored\n", b"")
+    assert result == expected, result
+
+
+def test_completion_keeps_log_transports_raw(
+    terminal_probe_driver: terminal_probe.Probe, completion_click_path: tuple[str, str]
+) -> None:
+    """During completion, a queue, a socket and a stream other than the terminal get each
+    handler's own formatting of the raw record, traceback included, and another thread's record
+    on the terminal is not the request's."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    script = probe.work / "completion-log-transports.py"
+    script.write_text(
+        "import io, logging, logging.handlers, os, pickle, queue, sys, threading\n"
+        + "import unittest.mock\nimport click.testing\n"
+        + "from click import shell_completion\nfrom pivot import cli\n"
+        + _COMPLETION_REQUEST_SOURCE
+        + f"RAW = {cases.FRAGMENT!r}\nVISIBLE = {cases.VISIBLE_FRAGMENT!r}\n"
+        + textwrap.dedent(
+            r"""
+            transport = logging.getLogger("thirdparty.transport")
+            shown = logging.getLogger("thirdparty.shown")
+            queued, sent, records = queue.Queue(), [], []
+            stored = io.StringIO()
+
+            class Unsent(logging.handlers.SocketHandler):
+                # What makePickle returns is what a receiver reads; nothing connects.
+                def send(self, s):
+                    sent.append(s)
+
+            class Recorded(logging.Handler):
+                def emit(self, record):
+                    records.append(record)
+
+            queue_handler = logging.handlers.QueueHandler(queued)
+            queue_handler.setFormatter(logging.Formatter("queue:%(message)s"))
+            stored_handler = logging.StreamHandler(stored)
+            stored_handler.setFormatter(logging.Formatter("stored:%(message)s"))
+            # Writes to whatever sys.stderr is, so CliRunner's isolation captures it.
+            terminal = cli._StderrHandler()
+            terminal.setFormatter(logging.Formatter("terminal:%(message)s"))
+            transport.handlers[:] = [
+                Unsent("127.0.0.1", 9), queue_handler, stored_handler, Recorded()
+            ]
+            shown.handlers[:] = [terminal]
+            transport.propagate = shown.propagate = False
+
+            def _helper_failure():
+                try:
+                    raise ValueError(RAW)
+                except ValueError:
+                    transport.exception("failed=%s", RAW)
+
+            class TransportCompletion(shell_completion.BashComplete):
+                name = "transport"
+
+                def get_completions(self, args, incomplete):
+                    _helper_failure()
+                    shown.warning("accepted=%s", RAW)
+                    thread = threading.Thread(target=shown.warning, args=("thread=%s", RAW))
+                    thread.start()
+                    thread.join()
+                    return []
+
+            shell_completion.add_completion_class(TransportCompletion)
+            with click.testing.CliRunner().isolation() as (stdout, stderr, _combined):
+                _helper_exit("transport_complete", 0)
+                sys.stdout.flush()
+                sys.stderr.flush()
+                assert stdout.getvalue() == b"\n", stdout.getvalue()
+                assert stderr.getvalue() == (
+                    "accepted=" + VISIBLE + "\nterminal:thread=" + RAW + "\n"
+                ).encode(), stderr.getvalue()
+            assert "format" not in vars(logging.StreamHandler), vars(logging.StreamHandler)
+
+            (record,) = records
+            assert (record.msg, record.args) == ("failed=%s", (RAW,)), record.__dict__
+            trace = record.exc_text
+            assert trace.startswith("Traceback (most recent call last):\n"), trace
+            assert trace.endswith("\nValueError: " + RAW), trace
+
+            (pickled,) = sent
+            received = logging.makeLogRecord(pickle.loads(pickled[4:]))
+            assert received.getMessage() == "failed=" + RAW, received.__dict__
+            assert (received.exc_info, received.exc_text) == (None, trace), received.__dict__
+            assert logging.Formatter("socket:%(message)s").format(received) == (
+                "socket:failed=" + RAW + "\n" + trace
+            ), received.__dict__
+
+            item = queued.get_nowait()
+            assert queued.empty()
+            assert item.msg == item.message == "queue:failed=" + RAW + "\n" + trace, item.__dict__
+            assert (item.args, item.exc_info, item.exc_text) == (None, None, None), item.__dict__
+
+            assert stored.getvalue() == "stored:failed=" + RAW + "\n" + trace + "\n", (
+                stored.getvalue()
+            )
+            print("completion log transports kept raw")
+            """
+        )
+    )
+    result = probe.run(
+        probe.work,
+        str(script),
+        executable=probe.python,
+        extra_env={"PYTHONPATH": path} if path else None,
+    )
+    expected = terminal_probe.Capture(0, b"completion log transports kept raw\n", b"")
     assert result == expected, result
 
 
