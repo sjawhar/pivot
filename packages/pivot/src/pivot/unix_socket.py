@@ -74,6 +74,8 @@ async def connect_unix(path: pathlib.Path) -> anyio.abc.SocketStream:
 
 def end_waits(stream: anyio.abc.SocketStream) -> None:
     """End this loop's stream waits by readiness: queued data then EOF, or a broken pipe."""
+    # test_unix_socket.py::test_end_waits_ends_a_waiting_receive_and_send exercises the
+    # queued-bytes-before-EOF and blocked-send/EPIPE assumptions on real UNIX sockets.
     raw = stream.extra(anyio.abc.SocketAttribute.raw_socket)
     if raw.fileno() == -1:
         return
@@ -99,6 +101,8 @@ async def wait_for_connection(listener: anyio.abc.SocketListener, wake: anyio.Ev
     loop = asyncio.get_running_loop()
     ready = anyio.Event()
     # Event.set tolerates both duplicate callbacks and a cancelled event waiter.
+    # test_unix_socket.py::test_wait_for_connection_ends_on_a_connection_or_on_its_wake
+    # exercises these connection/wake races and reader removal on real UNIX sockets.
     loop.add_reader(raw, ready.set)
     try:
         async with anyio.create_task_group() as group:

@@ -14,11 +14,15 @@ When running in watch mode with the TUI, Pivot starts an Agent Server that expos
 
 **Security:** Socket permissions `0o600` (owner-only read/write)
 
-**Connections:** A client can keep a connection open for as long as it needs it. The server never closes a connection because its client is silent. It closes a connection only in these three cases:
+**Connections:** A client can keep a connection open for as long as it needs it. There is no normal receive idle timeout: the server never closes a connection because its client is silent. It closes a connection only in these three cases:
 
 1. The client closes its end. A client process that dies closes its end too, because the kernel closes its socket.
 2. A message breaks the framing: 1 MiB (1,048,576 bytes) arrives with no newline. The server sends error `-32600` "Request too large" with `"id": null`, then closes the connection.
-3. The server stops.
+3. The server stops. The client reads an end of stream, possibly after bytes already sent. A request the server has not answered gets no reply. A new connection queued at the stop also ends by an end of stream, not a reset.
+
+At a stop, the server ends socket waits by readiness, not cancellation: an explicit wake ends the listener's readiness wait, and shutting down each connection's socket ends a waiting receive by an end of stream and a waiting send by a broken pipe. Each socket wait is shielded from the stop's cancellation. Request handling that waits on no socket remains cancellable.
+
+The server ends within 2 s of the stop. A `commit`, `diff_output` or `explain` already running in a worker thread is the exception: the server waits for that thread, then ends within 2 s of the thread's end, without sending a reply. A 2 s backstop starts only at the stop and cancels a socket wait only if a defect left it pending. It is not an idle timeout during normal serving.
 
 A request that the server cannot answer because of an error inside the server gets error `-32603` "Internal error" with its `id`, and the server logs the error. A line that the server cannot read as JSON gets error `-32700` "Parse error". In both cases the connection stays open (see [Error Codes](#error-codes)).
 
