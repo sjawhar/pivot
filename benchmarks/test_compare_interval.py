@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import decimal
 import json
 import math
 import statistics
@@ -372,6 +373,21 @@ def test_interval_is_reproducible() -> None:
     assert compare.ratio_interval(helpers.TWO_CLUSTER_BASE, head) == compare.ratio_interval(
         helpers.TWO_CLUSTER_BASE, head
     ), "identical ordered input must give identical intervals"
+
+
+def test_endpoint_text_stays_finite_where_the_float_percent_overflows() -> None:
+    boundary = 1.7976931348623156e306
+    above = math.nextafter(boundary, math.inf)
+    assert math.isfinite((boundary - 1) * 100), "the boundary's float percent is finite"
+    assert math.isinf((above - 1) * 100), "the next float's float percent overflows"
+
+    endpoint_text = compare._endpoint_text  # pyright: ignore[reportPrivateUsage] - unit under test
+
+    assert endpoint_text(boundary) == f"{(boundary - 1) * 100:+.1f}"
+    value = decimal.Decimal(endpoint_text(above))
+    assert value.is_finite(), value
+    # float(value) itself would overflow, so compare the ratio minus 1 instead of the percent.
+    assert math.isclose(float(value / 100), above - 1, rel_tol=1e-12), value
 
 
 @pytest.mark.parametrize(

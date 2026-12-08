@@ -106,6 +106,7 @@ result files came from; only `changes` is read.
 from __future__ import annotations
 
 import argparse
+import decimal
 import enum
 import functools
 import json
@@ -515,6 +516,19 @@ def _calibration_samples(parser: argparse.ArgumentParser, specs: list[list[str]]
     return samples
 
 
+def _endpoint_text(ratio: float) -> str:
+    """The percent change of an interval endpoint ratio from 1, as `main` prints it.
+
+    The float percent of a finite ratio above about 1.8e306 overflows to infinity, so that
+    percent is computed exactly in decimal instead.
+    """
+    change = (ratio - 1) * 100
+    if math.isfinite(change):
+        return f"{change:+.1f}"
+    with decimal.localcontext(prec=decimal.MAX_PREC):
+        return f"{(decimal.Decimal(ratio) - 1) * 100:+.1f}"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -601,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{outcome:10} {scenario} {metric}: base {base:.3f} head {head:.3f} "
                 + f"(median per-rep ratio {change:+.1f}%, limit +{limit}%; "
                 + "model-dependent nominal 95% CI "
-                + f"{(verdict['low'] - 1) * 100:+.1f}% to {(verdict['high'] - 1) * 100:+.1f}%; "
+                + f"{_endpoint_text(verdict['low'])}% to {_endpoint_text(verdict['high'])}%; "
                 + "model assumptions are not verified)"
             )
     return 1 if regressed else 0
