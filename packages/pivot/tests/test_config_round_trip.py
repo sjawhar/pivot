@@ -42,6 +42,12 @@ def _helper_load(text: str) -> object:
         pytest.param("a: !!omap [{b: 1}, {c: 2}]\n", "a: !!omap\n- b: 1\n- c: 2\n", id="omap"),
         pytest.param("a: !!set {b, c}\n", "a: !!set\n  ? b\n  ? c\n", id="set"),
         pytest.param("a: !!pairs [{b: 1}, {b: 2}]\n", "a: !!pairs\n- b: 1\n- b: 2\n", id="pairs"),
+        pytest.param("a: !!pairs []\n", "a: !!pairs [ ]\n", id="empty-pairs"),
+        pytest.param(
+            "a: &p !!pairs []\nb: *p\n",
+            "a: !!pairs []\nb: !!pairs []\n",
+            id="empty-pairs-and-their-alias",
+        ),
         pytest.param("a: !!binary aGVsbG8=\n", "a: !!binary |\n  aGVsbG8=\n", id="binary"),
         pytest.param("? [a, b]\n: 1\n", "[a, b]: 1\n", id="key-written-as-a-list"),
         pytest.param("? {a: 1}\n: 1\n", "{a: 1}: 1\n", id="key-written-as-a-mapping"),
@@ -66,6 +72,7 @@ def test_same_meaning_ignores_how_the_text_writes_a_document(intended: str, writ
         pytest.param("a: .nan\n", "a: .inf\n", id="nan-is-not-infinity"),
         pytest.param("1: a\n", "true: a\n", id="integer-key-is-not-a-boolean-key"),
         pytest.param("a: !!pairs [{b: 1}]\n", "a: [[b, 1]]\n", id="pair-is-not-a-list"),
+        pytest.param("a: !!pairs []\n", "a: []\n", id="empty-pairs-are-not-an-empty-list"),
         pytest.param("a: !!set {b: null}\n", "a: {b: null}\n", id="set-is-not-a-mapping"),
         pytest.param("a: !!omap [{b: 1}]\n", "a: {b: 1}\n", id="omap-is-not-a-mapping"),
         pytest.param("a: {b: 1, c: 2}\n", "a: {c: 2, b: 1}\n", id="key-order"),
@@ -91,9 +98,9 @@ def test_same_meaning_tells_apart_documents_that_hold_other_data(
     intended: str, written: str
 ) -> None:
     """Each kind YAML reads, each tag, each key's place and each value counts: a boolean is not
-    a number, a pair is not a list, an ordered map or a set is not a mapping, a value tagged
-    `!!str` is not plain text, a timestamp keeps its offset, and credentials that a redacted
-    display would show alike differ."""
+    a number, pairs are not a list, with no pair as with many, an ordered map or a set is not a
+    mapping, a value tagged `!!str` is not plain text, a timestamp keeps its offset, and
+    credentials that a redacted display would show alike differ."""
     assert not round_trip.same_meaning(_helper_load(intended), _helper_load(written))
 
 

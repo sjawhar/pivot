@@ -608,6 +608,22 @@ def test_config_edit_refuses_text_that_reads_back_as_another_file(
             id="set-a-list",
         ),
         pytest.param(
+            b"foo: []\n",
+            ("set", "cache.dir", "y"),
+            "Set cache.dir = y in {scope} config\n",
+            b"foo: []\ncache:\n  dir: y\n",
+            "cache.dir = y ({scope})\nfoo =  ({scope})\n",
+            id="set-beside-an-empty-list",
+        ),
+        pytest.param(
+            b"foo: []\ncache: {dir: x}\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"foo: []\n",
+            "foo =  ({scope})\n",
+            id="unset-beside-an-empty-list",
+        ),
+        pytest.param(
             b"defaults: &d {foo: 1}\n<<: *d\n",
             ("set", "cache.dir", "y"),
             "Set cache.dir = y in {scope} config\n",
@@ -636,9 +652,9 @@ def test_config_edit_writes_text_that_reads_back_as_the_edited_file(
     listed: str,
 ) -> None:
     """Rows 54b, 54c, 54e and 54f: an edit whose text reads back as the edited file writes it,
-    keeping its comments, tags, anchors and aliases, a list it sets and the keys a merge key
-    gives a mapping beside a key the edit adds after them; an unset that removes nothing writes
-    nothing, though the file could not be written back as it means."""
+    keeping its comments, tags, anchors and aliases, a list it sets, an empty list beside it, and
+    the keys a merge key gives a mapping beside a key the edit adds after them; an unset that
+    removes nothing writes nothing, though the file could not be written back as it means."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: before})
     path = paths[scope]
 

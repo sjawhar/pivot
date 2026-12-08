@@ -8,6 +8,8 @@ import ruamel.yaml.comments
 import ruamel.yaml.scalarbool
 import ruamel.yaml.tag
 
+from pivot import config_files
+
 
 class _Kind(enum.Enum):
     """What YAML reads a value as, whichever Python class ruamel builds for it."""
@@ -24,13 +26,14 @@ class _Kind(enum.Enum):
     MAPPING = enum.auto()
     ORDERED_MAPPING = enum.auto()
     SEQUENCE = enum.auto()
+    PAIRS = enum.auto()
     PAIR = enum.auto()
     SET = enum.auto()
     UNKNOWN = enum.auto()
 
 
 _COLLECTIONS = frozenset(
-    {_Kind.MAPPING, _Kind.ORDERED_MAPPING, _Kind.SEQUENCE, _Kind.PAIR, _Kind.SET}
+    {_Kind.MAPPING, _Kind.ORDERED_MAPPING, _Kind.SEQUENCE, _Kind.PAIRS, _Kind.PAIR, _Kind.SET}
 )
 
 
@@ -40,12 +43,13 @@ def same_meaning(intended: object, written: object) -> bool:
 
     Two values mean the same when YAML reads them as one kind (``_kind``), not one Python class: a
     ``list`` and a ``CommentedSeq`` are both a list, a ``str`` and a ruamel string both text, while
-    a boolean is not a number, a list is not a pair (``!!pairs``) and a mapping is not an ordered
-    map (``!!omap``). A list, pair, set or mapping means the same as another of its kind under the
-    same tag (``_tag``) with as many members, each meaning the same as the other's in its place:
-    a mapping's keys and values in the order a reader gets them (``_entries``), a pair's key then
-    its value, a set's members in their order. A value tagged ``!!str`` stays a tagged value. A
-    scalar means the same as another of its kind with the same value (``_same_scalar``).
+    a boolean is not a number, pairs (``!!pairs``) are not a list, with no pair as with many, and
+    a mapping is not an ordered map (``!!omap``). A list, pairs, a pair, a set or a mapping means
+    the same as another of its kind under the same tag (``_tag``) with as many members, each
+    meaning the same as the other's in its place: a mapping's keys and values in the order a
+    reader gets them (``_entries``), each pair of pairs, a pair's key then its value, a set's
+    members in their order. A value tagged ``!!str`` stays a tagged value. A scalar means the same
+    as another of its kind with the same value (``_same_scalar``).
     Comments, spacing, quoting, flow or block style, the way an integer is written, and whether
     a value is written as an anchor and its aliases are not meaning: ``intended`` and
     ``written`` are compared object by object, never by ``==``, which takes ``True`` for ``1``
@@ -81,7 +85,7 @@ def same_meaning(intended: object, written: object) -> bool:
 def _kind(value: object) -> _Kind:
     """The kind YAML reads ``value`` as. A ruamel boolean, an integer subclass, is a boolean; a
     timestamp, a date subclass, is a timestamp; an ordered map, a mapping subclass, is an
-    ordered map."""
+    ordered map; pairs (``config_files.Pairs``), a list subclass, are pairs."""
     match value:
         case None:
             return _Kind.NULL
@@ -105,6 +109,8 @@ def _kind(value: object) -> _Kind:
             return _Kind.ORDERED_MAPPING
         case collections.abc.Mapping():
             return _Kind.MAPPING
+        case config_files.Pairs():
+            return _Kind.PAIRS
         case list():
             return _Kind.SEQUENCE
         case tuple():
@@ -177,9 +183,10 @@ def _tag(value: object) -> str | None:
 
 
 def _members(kind: _Kind, value: object) -> list[object]:
-    """The members of the list, pair, set or mapping ``value`` of ``kind``, in order: a mapping's
-    key then value of each entry (``_entries``), every item of a tuple (a pair, or a key written
-    as a list, which can have any length), a set's members, a list's items."""
+    """The members of the list, pairs, pair, set or mapping ``value`` of ``kind``, in order: a
+    mapping's key then value of each entry (``_entries``), each pair of pairs, every item of a
+    tuple (a pair, or a key written as a list, which can have any length), a set's members, a
+    list's items."""
     match kind:
         case _Kind.MAPPING | _Kind.ORDERED_MAPPING:
             mapping = cast("collections.abc.Mapping[object, object]", value)

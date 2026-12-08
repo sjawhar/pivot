@@ -34,6 +34,12 @@ _OMAP_TAG = "tag:yaml.org,2002:omap"
 _PAIRS_TAG = "tag:yaml.org,2002:pairs"
 
 
+class Pairs(list[tuple[Any, Any]]):
+    """A YAML pairs value (``!!pairs``): its pairs in order, each a (key, value) tuple. ruamel
+    builds pairs as a plain ``list``, which an empty one shares with an empty list; built as this
+    class, pairs keep the kind YAML reads, with no pair or with many (``round_trip``)."""
+
+
 class _DuplicateKeyError(ruamel.yaml.YAMLError):
     """A key a mapping or set of a config file holds twice, in the words ``parse_yaml`` shows:
     ``duplicate key "<key>" at lines <a> and <b>``, or ``duplicate key (a list) …`` and
@@ -204,7 +210,15 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
     def construct_yaml_pairs(self, node: ruamel.yaml.nodes.Node) -> Iterator[Any]:
         if isinstance(node, ruamel.yaml.nodes.SequenceNode):
             _untag_entry_keys(node)
-        return super().construct_yaml_pairs(node)
+        # ruamel's builder yields its list, then fills it; `Pairs` stands in its place, so each
+        # alias of the node gets it, and takes its pairs once the builder has filled it
+        builder = super().construct_yaml_pairs(node)
+        built = next(builder)
+        pairs = Pairs()
+        yield pairs
+        for _ in builder:
+            pass
+        pairs.extend(built)
 
     @override
     def flatten_mapping(self, node: ruamel.yaml.nodes.MappingNode) -> Any:

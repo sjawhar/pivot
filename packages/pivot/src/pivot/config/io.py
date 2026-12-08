@@ -99,9 +99,10 @@ def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
     means (``round_trip.same_meaning``). Text that the read refuses, or reads as other data, is
     refused with ``Cannot write <path> without changing what it means; the file is unchanged``:
     ruamel writes an alias used as a key of a flow mapping as an alias of another name
-    (``{*k: 2}``, the alias ``k:``), and pairs (``!!pairs``) as lists of lists, and ``data`` can
-    hold a value it cannot write. The read back warns of nothing: the read of the file gave each
-    warning for an anchor given twice, which the text gives again."""
+    (``{*k: 2}``, the alias ``k:``), and ``data`` can hold a value it cannot write, such as pairs
+    (``!!pairs``, ``config_files.Pairs``), with no pair or with many. The read back warns of
+    nothing: the read of the file gave each warning for an anchor given twice, which the text
+    gives again."""
     yaml = ruamel.yaml.YAML(typ="rt")
     yaml.default_flow_style = False
     stream = io.StringIO()
