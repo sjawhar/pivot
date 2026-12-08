@@ -224,8 +224,8 @@ def test_a_process_killed_inside_a_long_path_call_leaves_nothing_in_tmpdir(
 
 
 def test_pivot_tui_carries_the_same_socket_module() -> None:
-    """pivot-tui carries its own copy, so that a pivot-tui release runs beside a pivot release
-    without this module; the two copies stay byte for byte the same."""
+    """pivot and pivot-tui each keep their own local copy of the socket module, and the two copies
+    stay byte for byte the same."""
     copies = {
         module.__name__: pathlib.Path(module.__file__ or "").read_bytes()
         for module in (unix_socket, pivot_tui.unix_socket)
