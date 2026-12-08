@@ -705,7 +705,7 @@ async def test_an_exception_beside_the_server_ends_it_without_a_cancelled_wait(
             server.started = time.monotonic()
             server.failure_source.trigger.set()
             with pytest.raises(ExceptionGroup, match="unhandled errors") as raised:
-                await server.task
+                await server.joined()
             assert "failure beside the RPC source" in str(raised.value.exceptions), raised.value
             assert server.source.ended - server.started < 2, "the exception left the server alive"
             assert await _helper_eof(client) == b"", "the silent connection got a reply"
