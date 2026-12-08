@@ -574,8 +574,24 @@ class RemoteConnectionError(RemoteError):
 class RemoteUnreachableError(RemoteConnectionError):
     """Raised when a connection to the remote cannot be made after the retries: a DNS failure, a
     refused connection, a connect timeout, a TLS failure or a proxy that cannot be connected to.
-    Every object of the remote fails the same way, unlike a failure of one object on a remote
-    that answered."""
+    A run-cache row read also raises it when a read times out or an OS error such as a reset
+    breaks the connection before the answer begins. The backend decides which reads it retries.
+    A connection the remote closed with no answer, and an answer that broke off, are that read's
+    own ``RemoteConnectionError``. Every object of the remote fails the same way,
+    unlike a failure of one object on a remote that answered."""
+
+
+class RemoteAccessDeniedError(RemoteConnectionError):
+    """Raised when the remote answered and refused the request (HTTP 403): the credentials
+    work and lack the permission the message names. A caller that catches
+    ``RemoteConnectionError`` catches it too."""
+
+
+class RemoteRowTooLargeError(RemoteError):
+    """Raised when a run-cache row exceeds ``remote.keys.MAX_ROW_BYTES``: the backend refuses
+    it without reading the body if the reported length exceeds the cap. Otherwise,
+    ``remote.keys.read_row_body`` refuses it as soon as it reads one byte past the cap.
+    Callers treat the row as unreadable."""
 
 
 class InvalidRemoteURLError(RemoteError):

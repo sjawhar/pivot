@@ -864,6 +864,8 @@ async def test_engine_cancel_during_active_execution() -> None:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            remote_run_cache=None,
+            push=None,
             run_id=None,
             reply=None,
         )
@@ -1133,6 +1135,8 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            remote_run_cache=None,
+            push=None,
             run_id=None,
             reply=None,
         )
@@ -1150,6 +1154,8 @@ async def test_engine_concurrent_run_requests_coalesced() -> None:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            remote_run_cache=None,
+            push=None,
             run_id=None,
             reply=None,
         )
@@ -1197,6 +1203,8 @@ def _helper_run_request(
         cache_dir=None,
         allow_uncached_incremental=False,
         checkout_missing=False,
+        remote_run_cache=None,
+        push=None,
         run_id=None,
         reply=None,
     )

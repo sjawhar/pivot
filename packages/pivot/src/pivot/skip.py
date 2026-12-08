@@ -95,7 +95,6 @@ def check_stage(
     *,
     explain: bool = False,
     force: bool = False,
-    run_cache_allowed: bool = True,
     unavailable_reads: UnavailableReads | None = None,
 ) -> ChangeDecision:
     """Single source of truth for Tier 2 skip detection.
@@ -103,9 +102,9 @@ def check_stage(
     When explain=False (engine/repro), short-circuits at first detected change.
     When explain=True (status/explain), evaluates all comparisons exhaustively.
 
-    A lock with a rerun mark (its run executed code its fingerprint does not describe) is never
-    satisfied from the run cache: an entry at the stage's input hash was filed by a run the check
-    did not see, so the stage must run.
+    A lock with a rerun mark (its run executed code its fingerprint does not describe) never
+    matches, and names why (``rerun_mark_reason``); the run-cache tier never restores such a
+    stage either (``worker.take_run_cache_row``).
 
     ``unavailable_reads`` says why objects the lock records its run read by hash are in neither
     the cache nor the remote (``reads.unavailable``), or is None. Such a stage cannot be run again
@@ -114,45 +113,30 @@ def check_stage(
 
     Callers are responsible for:
     - Tier 1 (generation check via can_skip_via_generation) before calling this
-    - Tier 3 (run cache) after this returns changed=True, when run_cache_allowed
+    - Tier 3 (run cache, ``worker.take_run_cache_row``) after this returns changed=True
     - ``unavailable_reads`` for the lock they pass
     """
     marked_reason = rerun_mark_reason(lock_data["code_manifest"]) if lock_data is not None else None
-    if marked_reason is not None:
-        run_cache_allowed = False
 
     if force and not explain:
-        return ChangeDecision(changed=True, reason="forced", run_cache_allowed=run_cache_allowed)
+        return ChangeDecision(changed=True, reason="forced")
 
     if lock_data is None:
-        return ChangeDecision(
-            changed=True, reason="No previous run", run_cache_allowed=run_cache_allowed
-        )
+        return ChangeDecision(changed=True, reason="No previous run")
 
     # Fast path: cheap dict equality, no detailed diffs or path conversion.
     if not explain:
         if lock_data["code_manifest"] != fingerprint:
-            reason = marked_reason or "Code changed"
-            return ChangeDecision(changed=True, reason=reason, run_cache_allowed=run_cache_allowed)
+            return ChangeDecision(changed=True, reason=marked_reason or "Code changed")
         if not params_equal(lock_data["params"], params):
-            return ChangeDecision(
-                changed=True, reason="Params changed", run_cache_allowed=run_cache_allowed
-            )
+            return ChangeDecision(changed=True, reason="Params changed")
         if not _dep_hashes_match(lock_data["dep_hashes"], dep_hashes):
-            return ChangeDecision(
-                changed=True,
-                reason="Input dependencies changed",
-                run_cache_allowed=run_cache_allowed,
-            )
+            return ChangeDecision(changed=True, reason="Input dependencies changed")
         if sorted(lock_data["output_hashes"].keys()) != sorted(out_paths):
-            return ChangeDecision(
-                changed=True,
-                reason="Output paths changed",
-                run_cache_allowed=run_cache_allowed,
-            )
+            return ChangeDecision(changed=True, reason="Output paths changed")
         if unavailable_reads is not None:
-            return _unavailable_reads_decision(unavailable_reads, run_cache_allowed)
-        return ChangeDecision(changed=False, reason="", run_cache_allowed=run_cache_allowed)
+            return _unavailable_reads_decision(unavailable_reads)
+        return ChangeDecision(changed=False, reason="")
 
     # Explain path: full diffs for all categories.
     code_changes = diff_code_manifests(lock_data["code_manifest"], fingerprint)
@@ -165,13 +149,12 @@ def check_stage(
     if not (code_changes or param_changes or dep_changes or out_changed) and (
         unavailable_reads is not None
     ):
-        decision = _unavailable_reads_decision(unavailable_reads, run_cache_allowed)
+        decision = _unavailable_reads_decision(unavailable_reads)
     else:
         decision = ChangeDecision(
             changed=force or bool(code_changes or param_changes or dep_changes or out_changed),
             reason=marked_reason
             or _first_reason(code_changes, param_changes, dep_changes, out_changed, force),
-            run_cache_allowed=run_cache_allowed,
         )
     decision["code_changes"] = code_changes
     decision["param_changes"] = param_changes
@@ -179,13 +162,9 @@ def check_stage(
     return decision
 
 
-def _unavailable_reads_decision(
-    unavailable_reads: UnavailableReads, run_cache_allowed: bool
-) -> ChangeDecision:
+def _unavailable_reads_decision(unavailable_reads: UnavailableReads) -> ChangeDecision:
     """The decision for a lock nothing changed but whose read objects are unavailable."""
-    decision = ChangeDecision(
-        changed=True, reason=unavailable_reads["reason"], run_cache_allowed=run_cache_allowed
-    )
+    decision = ChangeDecision(changed=True, reason=unavailable_reads["reason"])
     if unavailable_reads["pullable"]:
         decision["recovery"] = Recovery.PULL_READS
     return decision

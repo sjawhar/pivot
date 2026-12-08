@@ -358,6 +358,8 @@ async def test_agent_rpc_run_takes_the_session_run_options(
         cache_dir=None,
         allow_uncached_incremental=False,
         checkout_missing=False,
+        remote_run_cache=None,
+        push=None,
         run_id=None,
         reply=None,
     )

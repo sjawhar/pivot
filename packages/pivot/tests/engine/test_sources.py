@@ -87,6 +87,8 @@ async def test_one_shot_source_request_carries_no_id_and_no_reply() -> None:
         cache_dir=None,
         allow_uncached_incremental=False,
         checkout_missing=False,
+        remote_run_cache=None,
+        push=None,
         run_id=None,
         reply=None,
     )
