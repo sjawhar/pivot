@@ -1070,3 +1070,92 @@ def test_a_plain_module_alias_with_six_moves_runs_both_commands(tmp_path: pathli
         prefix=(sys.executable, str(driver)),
         env={"PYTHONPATH": None, "PYTHONSAFEPATH": None},
     ) == ["ran", "ran"]
+
+
+# Set while discovery runs `pipeline.py`, after the coordinator's own imports, so only the
+# children it starts read this path.
+_LATE_PYTHONPATH_PIPELINE = """\
+import os
+from pivot import Pipeline, stage
+
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    [{library!r}, os.path.dirname(os.path.abspath(__file__))]
+)
+
+
+@stage
+def use() -> str:
+    return "ran"
+
+
+with Pipeline("test") as pipeline:
+    use()
+"""
+# Reports, without importing them, the files an ordinary interpreter selects for each name.
+_START_PATH_WINNERS = """\
+import importlib.util
+import sys
+
+assert not sys.flags.safe_path
+assert not sys.flags.ignore_environment
+for name, expected in zip(sys.argv[1::2], sys.argv[2::2]):
+    spec = importlib.util.find_spec(name)
+    assert spec is not None and spec.origin == expected, (name, expected, spec)
+print("START_PATH_WINNERS_PASSED")
+"""
+
+
+def test_an_earlier_library_on_the_start_path_imports_a_hidden_root_module(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A library argparse.py ahead of the root on PYTHONPATH wins a worker's startup import and
+    runs unchanged. Its import of calendar reaches the root's calendar.py, which alone is
+    refused before any child starts."""
+    library = tmp_path / "library"
+    library.mkdir()
+    library_argparse = library / "argparse.py"
+    library_argparse.write_text(
+        pathlib.Path(_description("argparse")).read_text()
+        + "\nimport calendar\n\ncalendar.day_abbr\n"
+    )
+    root, home = _project(
+        tmp_path,
+        {"argparse.py": "VALUE = 1\n", "calendar.py": "VALUE = 1\n"},
+        _LATE_PYTHONPATH_PIPELINE.format(library=str(library)),
+    )
+    sub = root / "sub"
+    sub.mkdir()
+    env = {"PYTHONPATH": None, "PYTHONSAFEPATH": None}
+    control = helpers.run_cli(
+        sub,
+        home,
+        sys.executable,
+        "-c",
+        _START_PATH_WINNERS,
+        "argparse",
+        str(library_argparse),
+        "calendar",
+        str(root / "calendar.py"),
+        extra_env={**env, "PYTHONPATH": os.pathsep.join((str(library), str(root)))},
+    )
+    assert control.returncode == 0, (
+        "fixture invalid: an ordinary interpreter must select the library argparse.py and the "
+        + "root's calendar.py:\n"
+        + control.stdout
+        + control.stderr
+    )
+    assert "START_PATH_WINNERS_PASSED" in control.stdout, control.stdout
+    items = _items([("calendar.py", "calendar")])
+
+    for args in (("repro",), ("run", _STAGE)):
+        proc = helpers.run_pivot(sub, home, *args, extra_env=env)
+        assert " would replace module " in proc.stderr, (
+            "expected the pre-start check's refusal; any other failure means the fixture failed "
+            + "before admission:\n"
+            + proc.stdout
+            + proc.stderr
+        )
+        assert "argparse.py would replace module" not in proc.stderr, (
+            "the earlier library argparse.py is the first argparse on the worker's startup path"
+        )
+        _assert_process_refused(root, proc, items)
