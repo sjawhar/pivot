@@ -332,6 +332,28 @@ def _helper_refill_accept(
     return accepted
 
 
+# Work-limit cases inject a small drain limit; the listener keeps its real backlog.
+_INJECTED_DRAIN_LIMIT = 8
+# A refill fixture stops on its own after this many connections, so an unbounded drain cannot
+# hang the test. At 0.03 s each, 70 refills outlast the 2 s end bound.
+_REFILLS = 70
+_REFILL_DELAY = 0.03
+# Above the former 64-accept limit, and far below the kernel's queue limit.
+_LARGE_BACKLOG = 100
+
+
+def _helper_second_path(path: pathlib.Path, alias: str) -> pathlib.Path:
+    """Give the bound socket a second path; return the path that still reaches the listener."""
+    if alias == "hardlink":
+        linked = path.with_name("linked.sock")
+        os.link(path, linked)
+        return linked
+    moved = path.with_name("moved.sock")
+    path.rename(moved)
+    path.symlink_to(moved)
+    return path
+
+
 @pytest.mark.anyio
 async def test_stop_withdraws_the_path_before_clients_can_replenish_the_backlog(
     set_project_root: pathlib.Path, mocker: pytest_mock.MockerFixture
@@ -1067,19 +1089,21 @@ async def test_cleanup_errors_keep_the_original_end_and_warn_once(
 @pytest.mark.parametrize(
     ("count", "delay"),
     [
-        pytest.param(63, 0, id="limit-minus-1"),
-        pytest.param(64, 0, id="limit"),
-        pytest.param(65, 0, id="limit-plus-1"),
+        pytest.param(_INJECTED_DRAIN_LIMIT - 1, 0, id="limit-minus-1"),
+        pytest.param(_INJECTED_DRAIN_LIMIT, 0, id="limit"),
+        pytest.param(_INJECTED_DRAIN_LIMIT + 1, 0, id="limit-plus-1"),
         pytest.param(4, 0.3, id="time-limit"),
     ],
 )
 async def test_failed_withdrawal_bounds_a_finitely_replenished_backlog(
     set_project_root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
     mocker: pytest_mock.MockerFixture,
     caplog: pytest.LogCaptureFixture,
     count: int,
     delay: float,
 ) -> None:
+    monkeypatch.setattr(unix_socket, "_DRAIN_LIMIT", _INJECTED_DRAIN_LIMIT)
     with socket_waits.record_socket_waits() as waits:
         async with _helper_server(set_project_root) as server:
             await anyio.wait_all_tasks_blocked()
@@ -1119,9 +1143,9 @@ async def test_failed_withdrawal_bounds_a_finitely_replenished_backlog(
             await server.end()
             await server.joined()
             assert await _helper_raw_eof(first) == b""
-            drained = 1 if delay else min(count, 64)
+            drained = 1 if delay else min(count, _INJECTED_DRAIN_LIMIT)
             assert attempts == [0] * min(count - 1, drained), "replenishment did not connect"
-            assert accepts.call_count == (1 if delay else min(count + 1, 64)), (
+            assert accepts.call_count == (1 if delay else min(count + 1, _INJECTED_DRAIN_LIMIT)), (
                 "drain exceeded its work or time limit"
             )
             for client in candidates[: drained - 1]:
@@ -1130,4 +1154,101 @@ async def test_failed_withdrawal_bounds_a_finitely_replenished_backlog(
                 await _helper_raw_closed(client)
             assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
             assert path.exists(), "the withdrawal failure did not leave its pathname"
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "alias",
+    [
+        pytest.param("hardlink", id="hard-link"),
+        pytest.param("symlink", id="renamed-behind-symlink"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("limit", "delay"),
+    [
+        pytest.param(_INJECTED_DRAIN_LIMIT, 0, id="work-limit"),
+        pytest.param(None, _REFILL_DELAY, id="time-limit"),
+    ],
+)
+async def test_stop_bounds_a_drain_that_another_path_refills(
+    set_project_root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    alias: str,
+    limit: int | None,
+    delay: float,
+) -> None:
+    if limit is not None:
+        monkeypatch.setattr(unix_socket, "_DRAIN_LIMIT", limit)
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root) as server:
+            await anyio.wait_all_tasks_blocked()
+            path = server.source._socket_path
+            first = _helper_raw_connect(server, request=True)
+            reach = _helper_second_path(path, alias)
+            identity = path.lstat()
+            candidates = [socket.socket(socket.AF_UNIX) for _ in range(_REFILLS)]
+            server.raw_clients.extend(candidates)
+            for candidate in candidates:
+                candidate.setblocking(False)
+            listener = server.source.listener
+            assert listener is not None, "the ready server has no listener"
+            raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+            attempts = list[int]()
+            accepts = mocker.patch.object(
+                socket.socket,
+                "accept",
+                autospec=True,
+                side_effect=functools.partial(
+                    _helper_refill_accept,
+                    socket.socket.accept,
+                    raw.fileno(),
+                    reach,
+                    candidates,
+                    attempts,
+                    delay=delay,
+                ),
+            )
+            await server.end()
+            await server.joined()
+            drained = accepts.call_count
+            assert len(attempts) < len(candidates), "the drain ran until the test stopped refilling"
+            assert attempts == [0] * drained, "an accept did not refill through the second path"
+            if limit is not None:
+                assert drained == limit, "the work limit did not end the drain"
+            assert await _helper_raw_eof(first) == b"", "an accepted client was reset"
+            for client in candidates[: drained - 1]:
+                assert await _helper_raw_eof(client) == b"", "an accepted client was reset"
+            await _helper_raw_closed(candidates[drained - 1])
+            warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+            assert len(warnings) == 1, f"a limited drain must warn once: {warnings!r}"
+            if alias == "hardlink":
+                assert not path.exists(), "stop left its own pathname published"
+            else:
+                current = path.lstat()
+                assert (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino), (
+                    "stop removed the symlink that replaced its pathname"
+                )
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_stop_ends_each_client_of_a_large_finite_backlog_by_eof(
+    set_project_root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root) as server:
+            await anyio.wait_all_tasks_blocked()
+            path = server.source._socket_path
+            queued = [_helper_raw_connect(server, request=True) for _ in range(_LARGE_BACKLOG)]
+            await server.end()
+            await server.joined()
+            for client in queued:
+                assert await _helper_raw_eof(client) == b"", "a queued client was reset"
+            warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+            assert warnings == [], f"a finite backlog drained with a warning: {warnings!r}"
+            assert not path.exists(), "stop left its pathname published"
     waits.assert_clean()

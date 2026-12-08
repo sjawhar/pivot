@@ -18,21 +18,21 @@ When running in watch mode with the TUI, Pivot starts an Agent Server that expos
 
 1. The client closes its end. A client process that dies closes its end too, because the kernel closes its socket.
 2. A message breaks the framing: 1 MiB (1,048,576 bytes) arrives with no newline. The server sends error `-32600` "Request too large" with `"id": null`, then closes the connection.
-3. The server stops. The client reads an end of stream, possibly after bytes already sent. A request the server has not answered gets no reply. With successful cleanup, a new connection queued at the stop also reads an end of stream, not a reset. Cleanup failures can leave some queued connections unaccepted, as described below.
+3. The server stops. The client reads an end of stream, possibly after bytes already sent. A request the server has not answered gets no reply. With successful cleanup, a new connection queued at the stop also reads an end of stream, not a reset. Cleanup failures and the drain's limits can leave some queued connections unaccepted, as described below.
 
 At a stop, the server ends socket waits by readiness, not cancellation. An explicit wake ends the listener's readiness wait. Shutting down each connection's socket ends a waiting receive by an end of stream. It ends a waiting send by a broken pipe. Each socket wait is shielded from the stop's cancellation. Request handling that waits on no socket remains cancellable.
 
-Before draining queued connections, the server removes its socket pathname while the listener remains open. It checks the bound socket's device and inode with `lstat`. A replacement socket or symbolic link remains untouched. Successful removal prevents new clients from replenishing this listener's backlog.
+Before draining queued connections, the server removes its socket pathname while the listener remains open. It checks the bound socket's device and inode with `lstat`. A replacement socket or symbolic link remains untouched. Successful removal stops new clients that connect by that pathname. A hard link to the socket, or a symbolic link to the socket after a rename, still reaches the listener.
 
 While serving, the server keeps one separately opened `/dev/null` descriptor in reserve. It closes that reserve before accepting queued connections serially. For each accepted connection, it shuts down the socket, reads the queued bytes, then closes it. Queued clients read EOF after any bytes already sent. Startup failures and other exits also close the reserve.
 
 Closing the reserve releases one descriptor slot and one file-table entry. Another allocation can take that capacity before an accept. If reserve allocation fails at startup, the server preserves that error and publishes no readiness.
 
-Cleanup never raises an `OSError`. If path lookup or removal fails, cleanup logs one warning and still attempts the drain. That drain accepts at most 64 connections. It checks a 0.25 s deadline between nonblocking accepts. Both limits prevent clients from extending shutdown by replenishing a path that remains published.
+Cleanup never raises an `OSError`. If path lookup or removal fails, cleanup logs one warning and still attempts the drain. Every drain has two limits, also after a successful removal. It accepts at most the listener's backlog plus one connection (65,537), which is the most that a queue holds when no client refills it. It checks a 0.25 s deadline between nonblocking accepts. These limits keep clients that refill the backlog through another path to the socket from extending shutdown. The deadline can also end the drain of a backlog too large to drain in 0.25 s. When a limit ends the drain while connections remain queued, cleanup logs one warning.
 
 A pathname that cleanup cannot remove can remain after the listener closes.
 
-If an accept still fails with `EMFILE`, `ENFILE` or another `OSError`, the drain stops without retrying. Cleanup logs at most one warning, even when more than one cleanup operation fails. A normal stop remains successful. An exception or cancellation already in progress remains unchanged. Only clients left unaccepted by failed cleanup may receive a reset.
+If an accept still fails with `EMFILE`, `ENFILE` or another `OSError`, the drain stops without retrying. Cleanup logs at most one warning, even when more than one cleanup operation fails or a limit also ends the drain. A normal stop remains successful. An exception or cancellation already in progress remains unchanged. Only clients left unaccepted by a cleanup failure or a drain limit may receive a reset.
 
 The server ends within 2 s of the stop. A `commit`, `diff_output` or `explain` already running in a worker thread is the exception. The server waits for that thread, then ends within 2 s of the thread's end, without sending a reply. A 2 s backstop starts only at the stop. It cancels a socket wait only if a defect left it pending. It is not an idle timeout during normal serving.
 

@@ -25,6 +25,7 @@ import errno
 import logging
 import os
 import pathlib
+import select
 import socket
 import sys
 import tempfile
@@ -41,10 +42,14 @@ if TYPE_CHECKING:
 
 _LINUX = sys.platform.startswith("linux")
 _SUN_PATH_MAX = 108 if _LINUX else 104
-# Only a failed withdrawal permits replenishment. Bound that residual drain, not a
-# successfully detached listener's finite backlog.
-_FAILED_DRAIN_LIMIT = 64
-_FAILED_DRAIN_S = 0.25
+# anyio's default listen backlog. The drain's work limit derives from it.
+_BACKLOG = 65536
+# A listener queues at most its backlog plus one connection, so the work limit alone never cuts
+# off a queue that nothing refills. A hard link, or a symlink to the renamed socket, still reaches
+# the listener after its path is withdrawn and can refill the queue after each accept. The
+# deadline ends that drain and keeps the synchronous drain inside the end's 2 s bound.
+_DRAIN_LIMIT = _BACKLOG + 1
+_DRAIN_S = 0.25
 _logger = logging.getLogger(__name__)
 
 
@@ -71,7 +76,7 @@ def _address(path: pathlib.Path) -> Iterator[str]:
 async def create_unix_listener(path: pathlib.Path) -> anyio.abc.SocketListener:
     """Listen on a Unix socket created at ``path``."""
     with _address(path) as address:
-        return await anyio.create_unix_listener(address)
+        return await anyio.create_unix_listener(address, backlog=_BACKLOG)
 
 
 async def connect_unix(path: pathlib.Path) -> anyio.abc.SocketStream:
@@ -130,7 +135,6 @@ def cleanup_listener(
 ) -> None:
     """Withdraw the owned path and drain queued clients without replacing the exit outcome."""
     failure: OSError | None = None
-    published = False
     try:
         # The still-open listener keeps its inode alive; lstat preserves a replacement link.
         current = path.lstat()
@@ -140,7 +144,6 @@ def cleanup_listener(
         pass
     except OSError as error:
         failure = error
-        published = True
     try:
         # A separate file frees both a descriptor and a file-table entry, but another
         # allocation can take them. Accept errors therefore still need a terminal outcome.
@@ -148,10 +151,12 @@ def cleanup_listener(
     except OSError as error:
         failure = failure or error
     raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
-    deadline = time.monotonic() + _FAILED_DRAIN_S
+    # Both limits apply after a withdrawal too: another path can still reach the listener.
+    deadline = time.monotonic() + _DRAIN_S
     accepted = 0
+    unaccepted = False
     try:
-        while not published or (accepted < _FAILED_DRAIN_LIMIT and time.monotonic() < deadline):
+        while accepted < _DRAIN_LIMIT and time.monotonic() < deadline:
             try:
                 queued, _ = raw.accept()
             except BlockingIOError:
@@ -164,6 +169,11 @@ def cleanup_listener(
                 # so only the bytes already queued remain, followed by EOF.
                 while queued.recv(65536):
                     pass
+        else:
+            # A limit ended the drain. Closing the listener resets each client still queued.
+            poller = select.poll()
+            poller.register(raw, select.POLLIN)
+            unaccepted = bool(poller.poll(0))
     except OSError as error:
         failure = failure or error
     if failure is not None:
@@ -171,4 +181,9 @@ def cleanup_listener(
             "Unix socket cleanup failed for %s: %s. Unaccepted clients may receive a reset.",
             path,
             failure,
+        )
+    elif unaccepted:
+        _logger.warning(
+            "Unix socket drain limit reached for %s. Unaccepted clients may receive a reset.",
+            path,
         )

@@ -556,6 +556,28 @@ def _helper_refill_accept(
     return accepted
 
 
+# Work-limit cases inject a small drain limit; the listener keeps its real backlog.
+_INJECTED_DRAIN_LIMIT = 8
+# A refill fixture stops on its own after this many connections, so an unbounded drain cannot
+# hang the test. At 0.03 s each, 70 refills outlast the 2 s end bound.
+_REFILLS = 70
+_REFILL_DELAY = 0.03
+# Above the former 64-accept limit, and far below the kernel's queue limit.
+_LARGE_BACKLOG = 100
+
+
+def _helper_second_path(path: Path, alias: str) -> Path:
+    """Give the bound socket a second path; return the path that still reaches the listener."""
+    if alias == "hardlink":
+        linked = path.with_name("linked.sock")
+        os.link(path, linked)
+        return linked
+    moved = path.with_name("moved.sock")
+    path.rename(moved)
+    path.symlink_to(moved)
+    return path
+
+
 @pytest.mark.anyio
 async def test_stop_withdraws_the_path_before_clients_can_replenish_the_backlog(
     tmp_path: Path, mocker: pytest_mock.MockerFixture
@@ -936,19 +958,21 @@ async def test_cleanup_errors_keep_the_original_end_and_warn_once(
 @pytest.mark.parametrize(
     ("count", "delay"),
     [
-        pytest.param(63, 0, id="limit-minus-1"),
-        pytest.param(64, 0, id="limit"),
-        pytest.param(65, 0, id="limit-plus-1"),
+        pytest.param(_INJECTED_DRAIN_LIMIT - 1, 0, id="limit-minus-1"),
+        pytest.param(_INJECTED_DRAIN_LIMIT, 0, id="limit"),
+        pytest.param(_INJECTED_DRAIN_LIMIT + 1, 0, id="limit-plus-1"),
         pytest.param(4, 0.3, id="time-limit"),
     ],
 )
 async def test_failed_withdrawal_bounds_a_finitely_replenished_backlog(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     mocker: pytest_mock.MockerFixture,
     caplog: pytest.LogCaptureFixture,
     count: int,
     delay: float,
 ) -> None:
+    monkeypatch.setattr(unix_socket, "_DRAIN_LIMIT", _INJECTED_DRAIN_LIMIT)
     clients = list[socket.socket]()
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         async with FakeRpcServer() as server:
@@ -993,19 +1017,137 @@ async def test_failed_withdrawal_bounds_a_finitely_replenished_backlog(
                     await server.stop()
                     assert time.monotonic() - started < 2, "finite replenishment delayed stop"
                     assert await _helper_raw_eof(clients[0]) == b""
-                    drained = 1 if delay else min(count, 64)
+                    drained = 1 if delay else min(count, _INJECTED_DRAIN_LIMIT)
                     assert attempts == [0] * min(count - 1, drained), (
                         "replenishment did not connect"
                     )
-                    assert accepts.call_count == (1 if delay else min(count + 1, 64)), (
-                        "drain exceeded its work or time limit"
-                    )
+                    expected = 1 if delay else min(count + 1, _INJECTED_DRAIN_LIMIT)
+                    assert accepts.call_count == expected, "drain exceeded its work or time limit"
                     for client in candidates[: drained - 1]:
                         assert await _helper_raw_eof(client) == b"", "an accepted client was reset"
                     for client in candidates[drained - 1 : len(attempts)]:
                         await _helper_raw_closed(client)
                     assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
                     assert path.exists(), "the withdrawal failure did not leave its pathname"
+                finally:
+                    for client in clients:
+                        client.close()
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "alias",
+    [
+        pytest.param("hardlink", id="hard-link"),
+        pytest.param("symlink", id="renamed-behind-symlink"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("limit", "delay"),
+    [
+        pytest.param(_INJECTED_DRAIN_LIMIT, 0, id="work-limit"),
+        pytest.param(None, _REFILL_DELAY, id="time-limit"),
+    ],
+)
+async def test_stop_bounds_a_drain_that_another_path_refills(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    alias: str,
+    limit: int | None,
+    delay: float,
+) -> None:
+    if limit is not None:
+        monkeypatch.setattr(unix_socket, "_DRAIN_LIMIT", limit)
+    clients = list[socket.socket]()
+    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
+        async with FakeRpcServer() as server:
+            with _helper_watchdog(server):
+                path = tmp_path / "aliased.sock"
+                await server.start(path)
+                await anyio.wait_all_tasks_blocked()
+                try:
+                    _helper_queued_client(path, clients, True)
+                    reach = _helper_second_path(path, alias)
+                    identity = path.lstat()
+                    candidates = [socket.socket(socket.AF_UNIX) for _ in range(_REFILLS)]
+                    clients.extend(candidates)
+                    for candidate in candidates:
+                        candidate.setblocking(False)
+                    listener = server._listener
+                    assert listener is not None, "the ready server has no listener"
+                    raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+                    attempts = list[int]()
+                    accepts = mocker.patch.object(
+                        socket.socket,
+                        "accept",
+                        autospec=True,
+                        side_effect=functools.partial(
+                            _helper_refill_accept,
+                            socket.socket.accept,
+                            raw.fileno(),
+                            reach,
+                            candidates,
+                            attempts,
+                            delay=delay,
+                        ),
+                    )
+                    started = time.monotonic()
+                    await server.stop()
+                    assert time.monotonic() - started < 2, "a refilled drain delayed stop"
+                    drained = accepts.call_count
+                    assert len(attempts) < len(candidates), (
+                        "the drain ran until the test stopped refilling"
+                    )
+                    assert attempts == [0] * drained, (
+                        "an accept did not refill through the second path"
+                    )
+                    if limit is not None:
+                        assert drained == limit, "the work limit did not end the drain"
+                    assert await _helper_raw_eof(clients[0]) == b"", "an accepted client was reset"
+                    for client in candidates[: drained - 1]:
+                        assert await _helper_raw_eof(client) == b"", "an accepted client was reset"
+                    await _helper_raw_closed(candidates[drained - 1])
+                    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+                    assert len(warnings) == 1, f"a limited drain must warn once: {warnings!r}"
+                    if alias == "hardlink":
+                        assert not path.exists(), "stop left its own pathname published"
+                    else:
+                        current = path.lstat()
+                        assert (current.st_dev, current.st_ino) == (
+                            identity.st_dev,
+                            identity.st_ino,
+                        ), "stop removed the symlink that replaced its pathname"
+                finally:
+                    for client in clients:
+                        client.close()
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_stop_ends_each_client_of_a_large_finite_backlog_by_eof(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    clients = list[socket.socket]()
+    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
+        async with FakeRpcServer() as server:
+            with _helper_watchdog(server):
+                path = tmp_path / "large.sock"
+                await server.start(path)
+                await anyio.wait_all_tasks_blocked()
+                try:
+                    for _ in range(_LARGE_BACKLOG):
+                        _helper_queued_client(path, clients, True)
+                    started = time.monotonic()
+                    await server.stop()
+                    assert time.monotonic() - started < 2, "a finite backlog delayed stop"
+                    for client in clients:
+                        assert await _helper_raw_eof(client) == b"", "a queued client was reset"
+                    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+                    assert warnings == [], f"a finite backlog drained with a warning: {warnings!r}"
+                    assert not path.exists(), "stop left its pathname published"
                 finally:
                     for client in clients:
                         client.close()
