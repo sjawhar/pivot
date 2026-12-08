@@ -7,20 +7,28 @@ from __future__ import annotations
 # pyright: reportUnknownParameterType=false
 # pyright: reportAny=false
 # pyright: reportUnusedCallResult=false
+import asyncio
 import contextlib
 import json
+import math
+import socket
+import time
 from pathlib import Path  # noqa: TC003 - used at runtime
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 import anyio  # type: ignore[reportMissingImports] - runtime dependency
+import anyio.abc
 
 from pivot_tui import unix_socket
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from anyio.abc import SocketListener, SocketStream, TaskGroup
 
 _MAX_MESSAGE_SIZE = 1024 * 1024
 _MAX_VERSION = 2**63 - 1
+_STOP_BACKSTOP_S = 2.0
 
 type JsonRpcId = str | int | None
 
@@ -55,11 +63,14 @@ class VersionedEvent(TypedDict):
     event: dict[str, object]
 
 
-class FakeRpcServer:
-    """Fake JSON-RPC server for TUI testing.
+class _HeldReply(TypedDict):
+    connection: SocketStream
+    payload: bytes
+    released: anyio.Event
 
-    Configurable test double that mimics the engine's RPC interface.
-    """
+
+class FakeRpcServer:
+    """Configurable JSON-RPC replies, arrival tracking, and readiness-driven socket teardown."""
 
     _socket_path: Path | None
     _listener: SocketListener | None
@@ -81,6 +92,17 @@ class FakeRpcServer:
     _run_requests: list[dict[str, object]]
     _diff_results: dict[str, dict[str, object]]
 
+    _task: asyncio.Task[None] | None
+    _connections: set[SocketStream]
+    _socket_scopes: set[anyio.CancelScope]
+    _wake: anyio.Event | None
+    _arrived: anyio.Event | None
+    _stopping: bool
+    _deadline: float
+    _held_methods: set[str]
+    _held: list[_HeldReply]
+    _request_times: dict[str, list[float]]
+
     def __init__(self) -> None:
         self._stages = list[str]()
         self._templates = dict[str, list[str]]()
@@ -101,6 +123,16 @@ class FakeRpcServer:
         self._socket_path = None
         self._listener = None
         self._task_group = None
+        self._task = None
+        self._connections = set[anyio.abc.SocketStream]()
+        self._socket_scopes = set[anyio.CancelScope]()
+        self._wake = None
+        self._arrived = None
+        self._stopping = False
+        self._deadline = math.inf
+        self._held_methods = set[str]()
+        self._held = list[_HeldReply]()
+        self._request_times = dict[str, list[float]]()
 
     def set_stages(self, stages: list[str]) -> None:
         self._stages = list(stages)
@@ -150,35 +182,83 @@ class FakeRpcServer:
         """Hold every reply to ``method`` for ``seconds``, like an engine still starting."""
         self._delay_for_method[method] = seconds
 
+    def hold_reply(self, method: str) -> None:
+        """Hold replies to this method until release_held writes them in its caller's turn."""
+        self._held_methods.add(method)
+
+    def release_held(self) -> int:
+        """Write all held replies now; require each nonblocking socket to fit its reply."""
+        count = 0
+        for held in self._held.copy():
+            raw = held["connection"].extra(anyio.abc.SocketAttribute.raw_socket)
+            payload = held["payload"]
+            written = raw.send(payload)
+            if written != len(payload):
+                raise RuntimeError(
+                    f"Held reply did not fit: wrote {written} of {len(payload)} bytes"
+                )
+            count += 1
+            self._held.remove(held)
+            held["released"].set()
+        return count
+
+    async def wait_for_request(self, method: str, count: int = 1) -> None:
+        """Return once count requests of this method have arrived, not when their replies go out."""
+        while len(self._request_times.get(method, ())) < count:
+            arrived = self._arrived
+            if arrived is None:
+                raise RuntimeError("Server not started")
+            await arrived.wait()
+
+    def request_times(self, method: str) -> list[float]:
+        """Return monotonic arrival times for this method, in arrival order."""
+        return list(self._request_times.get(method, ()))
+
+    def close_connections(self) -> None:
+        """End each connected client's reads by an end of stream, without closing under a wait."""
+        for conn in self._connections:
+            unix_socket.end_waits(conn)
+
     async def start(self, socket_path: Path) -> None:
-        if self._task_group is not None:
+        if self._task is not None:
             raise RuntimeError("Server already started")
         self._socket_path = socket_path
         with contextlib.suppress(OSError):
             if socket_path.exists():
                 socket_path.unlink()
-        self._listener = await unix_socket.create_unix_listener(socket_path)
-        self._task_group = anyio.create_task_group()
-        task_group = self._task_group
-        assert task_group is not None
-        await task_group.__aenter__()
-        listener = self._listener
-        assert listener is not None
-        task_group.start_soon(self._serve, listener)
+        listener = self._listener = await unix_socket.create_unix_listener(socket_path)
+        self._stopping = False
+        self._deadline = math.inf
+        self._wake = anyio.Event()
+        self._arrived = anyio.Event()
+        # Keep the server's cancel scope out of the caller's task and client task groups.
+        self._task = asyncio.create_task(self._serve(listener, self._wake))
 
     async def stop(self) -> None:
-        if self._task_group is None:
+        task = self._task
+        if task is None:
             return
-        task_group = self._task_group
-        task_group.cancel_scope.cancel()
-        await task_group.__aexit__(None, None, None)
-        self._task_group = None
-        self._listener = None
-        if self._socket_path is not None:
-            with contextlib.suppress(OSError):
-                if self._socket_path.exists():
+        self._stopping = True
+        self._deadline = anyio.current_time() + _STOP_BACKSTOP_S
+        for scope in self._socket_scopes:
+            scope.deadline = self._deadline
+        self.close_connections()
+        if self._wake is not None:
+            self._wake.set()
+        if self._task_group is not None:
+            self._task_group.cancel_scope.cancel()
+        try:
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait({task})
+                task.result()
+        finally:
+            self._task = None
+            self._task_group = None
+            self._listener = None
+            if self._socket_path is not None:
+                with contextlib.suppress(OSError):
                     self._socket_path.unlink()
-        self._socket_path = None
+            self._socket_path = None
 
     async def __aenter__(self) -> FakeRpcServer:
         return self
@@ -186,18 +266,80 @@ class FakeRpcServer:
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
         await self.stop()
 
-    async def _serve(self, listener: SocketListener) -> None:
-        async with listener, anyio.create_task_group() as tg:
-            while True:
-                conn = await listener.accept()
-                tg.start_soon(self._handle_connection, conn)
+    @contextlib.contextmanager
+    def _socket_scope(self) -> Iterator[anyio.CancelScope]:
+        with anyio.CancelScope(shield=True, deadline=self._deadline) as scope:
+            self._socket_scopes.add(scope)
+            try:
+                yield scope
+            finally:
+                self._socket_scopes.remove(scope)
+
+    async def _serve(self, listener: SocketListener, wake: anyio.Event) -> None:
+        async with listener:
+            try:
+                async with anyio.create_task_group() as tg:
+                    self._task_group = tg
+                    while not self._stopping:
+                        conn: SocketStream | None = None
+                        with self._socket_scope():
+                            if await unix_socket.wait_for_connection(listener, wake):
+                                conn = await listener.accept()
+                        if conn is None:
+                            return
+                        self._connections.add(conn)
+                        if self._stopping:
+                            unix_socket.end_waits(conn)
+                        tg.start_soon(self._handle_connection, conn)
+            finally:
+                # A connection can be queued in the same turn that stop wakes the accept.
+                raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+                while True:
+                    try:
+                        queued, _ = raw.accept()
+                    except BlockingIOError:
+                        break
+                    with queued:
+                        queued.shutdown(socket.SHUT_RDWR)
+                        with contextlib.suppress(OSError):
+                            while queued.recv(65536):
+                                pass
 
     async def _handle_connection(self, conn: SocketStream) -> None:
-        async with conn:
-            try:
-                await self._process_requests(conn)
-            except Exception:
-                return
+        try:
+            await self._process_requests(conn)
+        except Exception:
+            return
+        finally:
+            unix_socket.end_waits(conn)
+            raw = conn.extra(anyio.abc.SocketAttribute.raw_socket)
+            # A close with unread requests would turn the client's EOF into a reset.
+            with contextlib.suppress(OSError):
+                while raw.recv(65536):
+                    pass
+            await conn.aclose()
+            self._connections.discard(conn)
+
+    async def _receive(self, conn: SocketStream, max_bytes: int) -> bytes:
+        if self._stopping:
+            return b""
+        chunk = b""
+        with self._socket_scope():
+            chunk = await conn.receive(max_bytes)
+        return chunk
+
+    async def _send(self, conn: SocketStream, payload: bytes) -> None:
+        if not self._stopping:
+            with self._socket_scope():
+                await conn.send(payload)
+
+    async def _hold(self, conn: SocketStream, payload: bytes) -> None:
+        held = _HeldReply(connection=conn, payload=payload, released=anyio.Event())
+        self._held.append(held)
+        try:
+            await held["released"].wait()
+        finally:
+            self._held = [item for item in self._held if item is not held]
 
     async def _process_requests(self, conn: SocketStream) -> None:
         buffer: bytes = b""
@@ -208,11 +350,11 @@ class FakeRpcServer:
                     "error": {"code": -32600, "message": "Request too large"},
                     "id": None,
                 }
-                await conn.send(json.dumps(error_response).encode() + b"\n")
+                await self._send(conn, json.dumps(error_response).encode() + b"\n")
                 return
 
             max_to_receive = _MAX_MESSAGE_SIZE - len(buffer)
-            chunk = await conn.receive(max_to_receive)
+            chunk = await self._receive(conn, max_to_receive)
             if not chunk:
                 break
             buffer += chunk
@@ -229,23 +371,36 @@ class FakeRpcServer:
                         "error": {"code": -32700, "message": "Parse error"},
                         "id": None,
                     }
-                    await conn.send(json.dumps(error_response).encode() + b"\n")
+                    await self._send(conn, json.dumps(error_response).encode() + b"\n")
                     continue
 
-                response = await self._handle_request(request)
+                method, response = await self._handle_request(request)
                 if response is not None:
-                    await conn.send(json.dumps(response).encode() + b"\n")
+                    payload = json.dumps(response).encode() + b"\n"
+                    if method in self._held_methods:
+                        await self._hold(conn, payload)
+                    else:
+                        await self._send(conn, payload)
 
-    async def _handle_request(self, request: object) -> JsonRpcResponse | None:
+    async def _handle_request(self, request: object) -> tuple[str, JsonRpcResponse | None]:
         validated = self._validate_request(request)
         if validated is None:
-            return self._json_rpc_error(-32600, "Invalid Request", None, force=True)
+            return "", self._json_rpc_error(-32600, "Invalid Request", None, force=True)
 
         method, params, request_id = validated
+        self._request_times.setdefault(method, []).append(time.monotonic())
+        arrived = self._arrived
+        self._arrived = anyio.Event()
+        if arrived is not None:
+            arrived.set()
 
         if method in self._delay_for_method:
             await anyio.sleep(self._delay_for_method[method])
+        return method, self._answer(method, params, request_id)
 
+    def _answer(
+        self, method: str, params: dict[str, object], request_id: JsonRpcId
+    ) -> JsonRpcResponse | None:
         injected = self._error_for_method.get(method)
         if injected is not None:
             code, message = injected

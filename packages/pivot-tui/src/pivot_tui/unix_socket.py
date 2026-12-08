@@ -9,25 +9,32 @@ closes with the process, so nothing is written outside the socket's directory. E
 a symlink in a private temporary directory, removed when the call returns; a process killed
 during the call leaves that directory behind. The non-Linux branch has not been run on macOS.
 
+``end_waits`` ends a stream's waits by shutting down its socket, not by cancelling or closing
+under them. ``wait_for_connection`` waits for listener readiness or an explicit wake on asyncio,
+without cancelling any socket wait.
+
 pivot and pivot-tui each carry this module, byte for byte, so that a pivot-tui release runs
 beside a pivot release that has none. ``test_unix_socket.py`` checks that the copies match.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import errno
 import os
 import pathlib
+import socket
 import sys
 import tempfile
 from typing import TYPE_CHECKING
 
 import anyio
+import anyio.abc
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from anyio.abc import SocketListener, SocketStream
 
 _LINUX = sys.platform.startswith("linux")
 _SUN_PATH_MAX = 108 if _LINUX else 104
@@ -53,13 +60,51 @@ def _address(path: pathlib.Path) -> Iterator[str]:
         yield str(alias / path.name)
 
 
-async def create_unix_listener(path: pathlib.Path) -> SocketListener:
+async def create_unix_listener(path: pathlib.Path) -> anyio.abc.SocketListener:
     """Listen on a Unix socket created at ``path``."""
     with _address(path) as address:
         return await anyio.create_unix_listener(address)
 
 
-async def connect_unix(path: pathlib.Path) -> SocketStream:
+async def connect_unix(path: pathlib.Path) -> anyio.abc.SocketStream:
     """Connect to the Unix socket at ``path``."""
     with _address(path) as address:
         return await anyio.connect_unix(address)
+
+
+def end_waits(stream: anyio.abc.SocketStream) -> None:
+    """End this loop's stream waits by readiness: queued data then EOF, or a broken pipe."""
+    raw = stream.extra(anyio.abc.SocketAttribute.raw_socket)
+    if raw.fileno() == -1:
+        return
+    try:
+        raw.shutdown(socket.SHUT_RDWR)
+    except OSError as error:
+        if error.errno != errno.ENOTCONN:
+            raise
+
+
+async def _wake_listener(wake: anyio.Event, ready: anyio.Event) -> None:
+    await wake.wait()
+    ready.set()
+
+
+async def wait_for_connection(listener: anyio.abc.SocketListener, wake: anyio.Event) -> bool:
+    """Wait for a queued connection, or return False on wake; leave no reader registered."""
+    raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+    if raw.fileno() == -1:
+        raise anyio.ClosedResourceError
+    if wake.is_set():
+        return False
+    loop = asyncio.get_running_loop()
+    ready = anyio.Event()
+    # Event.set tolerates both duplicate callbacks and a cancelled event waiter.
+    loop.add_reader(raw, ready.set)
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(_wake_listener, wake, ready)
+            await ready.wait()
+            group.cancel_scope.cancel()
+    finally:
+        loop.remove_reader(raw)
+    return not wake.is_set()
