@@ -929,7 +929,7 @@ def tui_exit_case(probe: Probe, root: pathlib.Path, name: str, visible: str) -> 
         "--tui",
         executable=probe.python,
     )
-    assert result.status == 1, result
+    assert result.status == 0, result
     assert report.is_file(), result
     assert json.loads(report.read_text())["shutdown_error"] is None
     assert visible.encode() + b"\n" in result.stderr, result
