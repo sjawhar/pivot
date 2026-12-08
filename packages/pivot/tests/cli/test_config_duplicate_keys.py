@@ -766,7 +766,7 @@ def test_every_config_reader_refuses_a_duplicate_key_or_a_value_that_cannot_be_b
     refusal = f"Error: Invalid YAML in {path}: {words}\n"
 
     procs = {
-        reader: helpers.run_pivot(root, home, *command, timeout=None)
+        reader: helpers.run_pivot(root, home, *command)
         for reader, command in config_file_cases.config_readers(scope).items()
     }
 

@@ -36,23 +36,24 @@ class CheckoutMode(enum.StrEnum):
     COPY = "copy"
 
 
+# The modes as pydantic's own enum error lists them, so a refused shared container reads as any
+# other refused mode: 'hardlink', 'symlink' or 'copy'
+_CHECKOUT_MODE_CHOICES = (
+    ", ".join(repr(mode.value) for mode in list(CheckoutMode)[:-1])
+    + f" or {list(CheckoutMode)[-1].value!r}"
+)
+
+
 def _checkout_mode_item(
     value: object, handler: pydantic.ValidatorFunctionWrapHandler
 ) -> CheckoutMode:
     """Preserve enum errors without rendering shared or excessively nested invalid input."""
-    # A tracemalloc probe of CacheConfig.model_validate at 20 alias levels showed Enum's
-    # diagnostic rendering the expanded list. Shared containers cannot be valid modes.
+    # Shared containers cannot be valid modes.
     if isinstance(value, (dict, list, tuple)) and display.holds_a_container_twice(
         cast("object", value)
     ):
-        choices = [repr(mode.value) for mode in CheckoutMode]
-        expected = (
-            " or ".join(choices)
-            if len(choices) < 3
-            else ", ".join(choices[:-1]) + " or " + choices[-1]
-        )
         raise pydantic_core.PydanticCustomError(
-            "enum", "Input should be {expected}", {"expected": expected}
+            "enum", "Input should be {expected}", {"expected": _CHECKOUT_MODE_CHOICES}
         )
     try:
         return cast("CheckoutMode", handler(value))

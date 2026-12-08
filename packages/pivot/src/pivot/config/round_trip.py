@@ -204,6 +204,5 @@ def _entries(mapping: collections.abc.Mapping[object, object]) -> list[tuple[obj
         return list(mapping.items())
     merging = cast("ruamel.yaml.comments.CommentedMap", mapping)
     own = list(merging.non_merged_items())
-    # The mapping's own keys, matched as the mapping matches its keys
     own_keys = {key for key, _ in own}
     return own + [(key, item) for key, item in merging.items() if key not in own_keys]

@@ -543,10 +543,10 @@ def test_config_edit_refuses_text_that_reads_back_as_another_file(
     edit: tuple[str, ...],
     listed: str,
 ) -> None:
-    """Rows 54, 54a and 54d: `config set` and `config unset` that would write text that the
-    config reader refuses (an undefined alias) or reads as other data (pairs as lists) exit 1
-    with one error naming the file, and leave it byte for byte as it was, so its scoped listing
-    reads it as before; for the project file and the global file alike."""
+    """`config set` and `config unset` that would write text that the config reader refuses (an
+    undefined alias) or reads as other data (pairs as lists) exit 1 with one error naming the
+    file, and leave it byte for byte as it was, so its scoped listing reads it as before; for the
+    project file and the global file alike."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: before})
     path = paths[scope]
 
@@ -651,10 +651,10 @@ def test_config_edit_writes_text_that_reads_back_as_the_edited_file(
     after: bytes,
     listed: str,
 ) -> None:
-    """Rows 54b, 54c, 54e and 54f: an edit whose text reads back as the edited file writes it,
-    keeping its comments, tags, anchors and aliases, a list it sets, an empty list beside it, and
-    the keys a merge key gives a mapping beside a key the edit adds after them; an unset that
-    removes nothing writes nothing, though the file could not be written back as it means."""
+    """An edit whose text reads back as the edited file writes it, keeping its comments, tags,
+    anchors and aliases, a list it sets, an empty list beside it, and the keys a merge key gives a
+    mapping beside a key the edit adds after them; an unset that removes nothing writes nothing,
+    though the file could not be written back as it means."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: before})
     path = paths[scope]
 

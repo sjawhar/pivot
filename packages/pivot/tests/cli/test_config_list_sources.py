@@ -375,7 +375,7 @@ def test_merged_config_list_labels_many_resources_within_30_seconds(
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
     start = time.monotonic()
-    text = helpers.run_pivot(root, home, "config", "list", timeout=None)
+    text = helpers.run_pivot(root, home, "config", "list")
     took = time.monotonic() - start
 
     assert (text.returncode, text.stderr) == (0, ""), (text.returncode, text.stderr[-300:])

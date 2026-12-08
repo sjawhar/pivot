@@ -14,14 +14,14 @@ from tests import helpers
 if TYPE_CHECKING:
     import pathlib
 
-# The merged readers of rows 53h to 53j
+# The merged readers each test runs
 _STATUS_AND_MERGED_LIST = [
     pytest.param(("status",), id="status"),
     pytest.param(("config", "list"), id="merged-config-list"),
 ]
 
-# Parts of the tagged values of rows 53h and 53i that no output may show: a password holding a
-# space, a tag that is a URL holding a password, and a password under an explicit `!!str`
+# Parts of the tagged values that no output may show: a password holding a space, a tag that is a
+# URL holding a password, and a password under an explicit `!!str`
 _TAGGED_VALUE_PARTS = ("SEC RET", "wJalr", "K7MDENG", "t/ok")
 _TEXT_RULE = "expected Input should be a valid string"
 
@@ -62,10 +62,10 @@ _TEXT_RULE = "expected Input should be a valid string"
 def test_a_refused_tagged_value_shows_by_its_kind(
     tmp_path: pathlib.Path, args: tuple[str, ...], scope: str, raw_config: bytes, clause: str
 ) -> None:
-    """Rows 53h and 53i: a refused value that is a tagged scalar, one under an explicit `!!str`
-    or under a tag that is itself a URL included, shows as `a tagged value`, and a refused list
-    or mapping that holds one shows as `a list` or `a mapping`: no text and no tag of it shows,
-    in `status` and the merged `config list`, for the project file and the global file alike."""
+    """A refused value that is a tagged scalar, one under an explicit `!!str` or under a tag that
+    is itself a URL included, shows as `a tagged value`, and a refused list or mapping that holds
+    one shows as `a list` or `a mapping`: no text and no tag of it shows, in `status` and the
+    merged `config list`, for the project file and the global file alike."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     path = paths[scope]
 
@@ -78,7 +78,7 @@ def test_a_refused_tagged_value_shows_by_its_kind(
     assert path.read_bytes() == raw_config, "The read rewrote config"
 
 
-# Row 53j: a refused list of a 1,000-character text and 99 aliases of it, a 1,416-byte file
+# A refused list of a 1,000-character text and 99 aliases of it, a 1,416-byte file
 _LONG_TEXT = "x" * 1000
 _LIST_REPEATING_ONE_TEXT = ("cache: {dir: [&x " + _LONG_TEXT + ", *x" * 99 + "]}\n").encode()
 
@@ -88,8 +88,8 @@ _LIST_REPEATING_ONE_TEXT = ("cache: {dir: [&x " + _LONG_TEXT + ", *x" * 99 + "]}
 def test_a_refused_list_that_repeats_only_a_scalar_shows_the_scalar_at_each_alias(
     tmp_path: pathlib.Path, args: tuple[str, ...], scope: str
 ) -> None:
-    """Row 53j: a refused list that repeats only a scalar, through aliases, keeps the form it
-    has with no tag: the scalar in full at each alias, 100 times, not the list's kind."""
+    """A refused list that repeats only a scalar, through aliases, keeps the form it has with no
+    tag: the scalar in full at each alias, 100 times, not the list's kind."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _LIST_REPEATING_ONE_TEXT})
     path = paths[scope]
 

@@ -557,7 +557,7 @@ def test_scoped_listing_shows_lists_aliases_chain_600_levels_deep(
     the row of `foo` shows the 599 lists inside its own around the `1`."""
     root, home, path = _helper_chain_project(tmp_path, scope)
 
-    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}", timeout=None)
+    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}")
 
     output = listing.stdout + listing.stderr
     assert listing.returncode == 0, output[-2000:]
@@ -574,7 +574,7 @@ def test_scoped_json_listing_writes_lists_aliases_chain_600_levels_deep(
     levels deep, exit 0: `x` first, from `a0`, then `foo`, each list at its full size."""
     root, home, path = _helper_chain_project(tmp_path, scope)
 
-    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}", "--json", timeout=None)
+    listing = helpers.run_pivot(root, home, "config", "list", f"--{scope}", "--json")
 
     shown = listing.stdout[:2000] + listing.stderr[-2000:]
     assert listing.returncode == 0, shown
@@ -618,10 +618,10 @@ def test_merged_reads_answer_for_lists_aliases_chain_600_levels_deep_at_keys_the
     in the same project, with either config scope: exit 0 except push without remotes, exit 1."""
     root, home, path = _helper_chain_project(tmp_path, scope, b"x: 1\nfoo: 1\n")
     command = _helper_merged_readers()[reader]
-    baseline = helpers.run_pivot(root, home, *command, timeout=None)
+    baseline = helpers.run_pivot(root, home, *command)
     path.write_bytes(_LISTS_CHAINED_600_LEVELS_DEEP)
 
-    proc = helpers.run_pivot(root, home, *command, timeout=None)
+    proc = helpers.run_pivot(root, home, *command)
 
     got = (proc.returncode, proc.stdout, proc.stderr)
     assert proc.returncode == returncode, got
@@ -656,7 +656,7 @@ def test_merged_reads_refuse_a_remote_url_of_lists_aliases_chain_600_levels_deep
         + "expected Input should be a valid string\n"
     )
 
-    proc = helpers.run_pivot(root, home, *_helper_merged_readers()[reader], timeout=None)
+    proc = helpers.run_pivot(root, home, *_helper_merged_readers()[reader])
 
     expected = stderr.format(pipeline=root / "pipeline.py", refusal=refusal)
     assert (proc.returncode, proc.stdout, proc.stderr) == (1, "", expected), proc.stderr[-2000:]
@@ -718,7 +718,7 @@ def test_commands_that_need_no_merged_configuration_read_lists_aliases_chain_600
     `config get` of `foo`, with or without a scope, refuses a key it does not know."""
     root, home, path = _helper_chain_project(tmp_path, scope)
 
-    proc = helpers.run_pivot(root, home, *_helper_chain_readers(scope)[reader], timeout=None)
+    proc = helpers.run_pivot(root, home, *_helper_chain_readers(scope)[reader])
 
     got = (proc.returncode, proc.stdout, proc.stderr)
     assert got == (returncode, stdout, stderr.format(pipeline=root / "pipeline.py")), got

@@ -666,27 +666,14 @@ def project_bound(root: pathlib.Path) -> Generator[None]:
             _merged_config_cache = previous
 
 
-def _resource_value(resources: dict[object, object], name: str) -> object:
-    """The value of the text key of ``resources`` that names the resource ``name`` under the
-    model's resource-name rule, or ``config_files.NOT_FOUND``."""
-    wanted = models.normalize_resource_name(name)
-    for key, value in resources.items():
-        if isinstance(key, str) and models.normalize_resource_name(key) == wanted:
-            return value
-    return config_files.NOT_FOUND
-
-
 def _file_value(data: dict[str, Any], path: tuple[str, ...]) -> object:
     """The value at ``path`` in one config file's ``data``, or ``config_files.NOT_FOUND``."""
     current: object = data
-    for index, part in enumerate(path):
+    for part in path:
         if not isinstance(current, dict):
             return config_files.NOT_FOUND
         mapping = cast("dict[object, object]", current)
-        if index == 1 and path[0] == "resources":
-            current = _resource_value(mapping, part)
-        else:
-            current = mapping.get(part, config_files.NOT_FOUND)
+        current = mapping.get(part, config_files.NOT_FOUND)
     return current
 
 
@@ -696,8 +683,7 @@ def get_path_value(
     """The value at the key path ``path`` and its source: the project file's, else the global
     file's (the merge takes the project file's value over the global file's), else the default.
 
-    Each key is looked up whole, never split at a period, except a resource name (the key under
-    ``resources``): it matches a text key the model's resource-name rule gives the same name.
+    Each key is looked up whole, never split at a period.
     Without ``files`` each file is read when the lookup reaches it, so a value the project file
     holds reads no global file. ``files`` are the files a merged listing read once for its model
     and its rows (``read_config_files``), and the lookup of a value they hold reads no file. The

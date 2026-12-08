@@ -91,7 +91,7 @@ def test_every_config_reader_refuses_lists_aliases_chain_1000_levels_deep_at_a_v
     }
 
     procs = {
-        reader: helpers.run_pivot(root, home, *command, timeout=None)
+        reader: helpers.run_pivot(root, home, *command)
         for reader, command in config_file_cases.config_readers(scope, "resources").items()
     }
 
@@ -140,13 +140,11 @@ def test_config_readers_answer_for_lists_aliases_chain_800_levels_deep(
     }
     readers = config_file_cases.config_readers(scope, "resources")
 
-    procs = {
-        reader: helpers.run_pivot(root, home, *readers[reader], timeout=None) for reader in answers
-    }
+    procs = {reader: helpers.run_pivot(root, home, *readers[reader]) for reader in answers}
 
     got = {reader: (proc.returncode, proc.stdout, proc.stderr) for reader, proc in procs.items()}
     assert got == answers, {reader: proc.stderr[-300:] for reader, proc in procs.items()}
-    as_json = helpers.run_pivot(root, home, *readers["scoped-config-list-json"], timeout=None)
+    as_json = helpers.run_pivot(root, home, *readers["scoped-config-list-json"])
     assert as_json.returncode == 0, as_json.stderr
     assert as_json.stderr == "", as_json.stderr
     listed = cast("dict[str, dict[str, object]]", json.loads(as_json.stdout))
@@ -250,7 +248,7 @@ def test_status_merges_mappings_whose_aliases_double_in_both_files_within_30_sec
     root, home, paths = helpers.git_project_with_config(tmp_path, files)
 
     start = time.monotonic()
-    proc = helpers.run_pivot(root, home, "status", timeout=None)
+    proc = helpers.run_pivot(root, home, "status")
     took = time.monotonic() - start
 
     assert (proc.returncode, proc.stderr) == (0, ""), (proc.returncode, proc.stderr[-300:])
@@ -275,7 +273,7 @@ def test_status_refuses_a_mapping_whose_aliases_double_in_both_files_by_its_kind
     root, home, paths = helpers.git_project_with_config(tmp_path, files)
 
     start = time.monotonic()
-    proc = helpers.run_pivot(root, home, "status", timeout=None)
+    proc = helpers.run_pivot(root, home, "status")
     took = time.monotonic() - start
 
     got = (proc.returncode, proc.stdout, proc.stderr)
@@ -347,7 +345,7 @@ def test_merged_reads_refuse_a_value_whose_aliases_double_by_its_kind_within_30_
     path = paths[scope]
 
     start = time.monotonic()
-    proc = helpers.run_pivot(root, home, *command, timeout=None)
+    proc = helpers.run_pivot(root, home, *command)
     took = time.monotonic() - start
 
     got = (proc.returncode, proc.stdout, proc.stderr)
@@ -380,7 +378,7 @@ def _helper_assert_merged_reads_refuse_at_line(
     refusal = f"Error: Invalid YAML in {paths[scope]}: cannot build the value at line {line}\n"
 
     procs = {
-        reader: helpers.run_pivot(root, home, *command, timeout=None)
+        reader: helpers.run_pivot(root, home, *command)
         for reader, (command, _) in _MERGED_READERS.items()
     }
 
