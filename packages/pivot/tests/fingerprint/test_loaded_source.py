@@ -2338,12 +2338,15 @@ def _helper_compile_other_code(
     )
 
 
-def _helper_compile_alias_import(
-    source: pathlib.Path, cfile: pathlib.Path, scratch: pathlib.Path
+_CACHED_HTML_IMPORT = 'import html\nhtml.escape("<cached>")\n'
+
+
+def _helper_compile_alias_code(
+    source: pathlib.Path, cfile: pathlib.Path, scratch: pathlib.Path, appended_code: str
 ) -> None:
-    """Give a test-owned alias accepted cached code that adds an html import to its source."""
+    """Give a test-owned alias timestamp-valid cached code with an explicit appended payload."""
     original = source.read_text()
-    extra = '\nimport html\nhtml.escape("<cached>")\n'
+    extra = "\n" + appended_code
     source.write_text(original + "\n#" + " " * (len(extra) - 3) + "\n")
     scratch.mkdir(exist_ok=True)
     other = scratch / source.name
@@ -2564,6 +2567,65 @@ def test_a_workers_later_import_uses_a_root_alias_absent_from_its_startup_path(
     assert _probe_reason(spy) is None, "the alias's import is measured, not a failed probe"
 
 
+_TRACKER_START_IMPORT_CONTROL = """\
+import sys
+
+assert not sys.flags.safe_path
+assert not sys.flags.ignore_environment
+for name in sys.argv[2:]:
+    __import__(name)
+import random
+
+assert random.__file__ == sys.argv[1], (sys.argv[1], random.__file__)
+assert random.__spec__ is not None
+assert random.__spec__.origin == sys.argv[1], random.__spec__
+assert isinstance(random.Random(0), random.Random)
+print("RANDOM_ORIGIN=" + random.__file__)
+print("TRACKER_IMPORTS_PASSED")
+"""
+
+
+def test_a_tracker_startup_alias_precedes_a_conflicting_root_on_pythonpath(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A cwd alias selected before PYTHONPATH's root module leaves the tracker's imports working."""
+    linked = pathlib.Path(_hidden_description("random"))
+    root = _hidden_project(tmp_path, monkeypatch, {"random.py": ""}, cwd="sub")
+    alias = _helper_link(root / "sub", "random.py", linked)
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    child = executor_core.TRACKER_CHILDREN["trackers"]
+    control = helpers.run_cli(
+        root / "sub",
+        tmp_path / "home",
+        sys.executable,
+        "-c",
+        _TRACKER_START_IMPORT_CONTROL,
+        str(alias),
+        *child.start,
+    )
+    assert control.returncode == 0, (
+        "fixture invalid: ordinary tracker-module imports must work through the cwd alias:\n"
+        + control.stdout
+        + control.stderr
+    )
+    assert f"RANDOM_ORIGIN={alias}\n" in control.stdout, control.stdout
+    assert "TRACKER_IMPORTS_PASSED" in control.stdout, control.stdout
+    assert alias.resolve() == linked.resolve()
+    assert not (sys.flags.safe_path or sys.flags.ignore_environment), (
+        "fixture invalid: the tracker launcher must inherit ordinary coordinator path flags"
+    )
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.TRACKER_CHILDREN) is None
+    )
+
+    assert spy.call_count == 1, "the actual tracker child is probed"
+    assert set(spy.call_args.args[0]) == set(executor_core.TRACKER_CHILDREN)
+    assert _probe_reason(spy) is None, "the tracker probe imports successfully"
+
+
 def test_a_plain_module_alias_with_a_synthetic_dotted_module_is_allowed(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
@@ -2641,7 +2703,12 @@ def test_a_link_runs_selected_bytecode_that_imports_a_hidden_dependency(
     linked = _helper_copy_module(tmp_path, monkeypatch)
     root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
     link = _helper_link(root, "copy.py", linked)
-    _helper_compile_alias_import(link, _helper_cache_path(link, monkeypatch), tmp_path / "scratch")
+    _helper_compile_alias_code(
+        link,
+        _helper_cache_path(link, monkeypatch),
+        tmp_path / "scratch",
+        _CACHED_HTML_IMPORT,
+    )
     spy = mocker.spy(loaded_source, "_probe_children")
 
     _assert_hidden(root, (), [item])
@@ -2655,21 +2722,11 @@ def test_an_alias_with_api_compatible_but_different_bytecode_is_allowed(
 ) -> None:
     """Different accepted alias bytecode is allowed when its imports hide no dependency."""
     source = _helper_copy_module(tmp_path, monkeypatch)
-    original = source.read_text()
     marker = "ALIAS_BYTECODE_MARKER = True\n"
-    source.write_text(original + "\n#" + marker[1:])
     root = _hidden_project(tmp_path, monkeypatch, {})
     link = _helper_link(root, "copy.py", source)
-    other = tmp_path / "other.py"
-    other.write_text(original + "\n" + marker)
-    status = source.stat()
-    assert other.stat().st_size == status.st_size
-    os.utime(other, ns=(status.st_atime_ns, status.st_mtime_ns))
-    py_compile.compile(
-        str(other),
-        cfile=str(_helper_cache_path(link, monkeypatch)),
-        invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
-        doraise=True,
+    _helper_compile_alias_code(
+        link, _helper_cache_path(link, monkeypatch), tmp_path / "scratch", marker
     )
     alias = _import_before_recorder(link, monkeypatch)
     assert alias.ALIAS_BYTECODE_MARKER is True, "Python must accept the alias's different bytecode"
@@ -2713,8 +2770,11 @@ def test_selected_alias_bytecode_under_a_prefix_imports_a_hidden_dependency(
     linked = _helper_pyyaml_copy(tmp_path, monkeypatch)
     root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
     init = _helper_link(root, "yaml", linked) / "__init__.py"
-    _helper_compile_alias_import(
-        init, _helper_cache_path(init, monkeypatch, prefix), tmp_path / "scratch"
+    _helper_compile_alias_code(
+        init,
+        _helper_cache_path(init, monkeypatch, prefix),
+        tmp_path / "scratch",
+        _CACHED_HTML_IMPORT,
     )
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
     spy = mocker.spy(loaded_source, "_probe_children")
@@ -2734,8 +2794,11 @@ def test_selected_alias_submodule_bytecode_under_a_prefix_imports_a_hidden_depen
     linked = _helper_pyyaml_copy(tmp_path, monkeypatch)
     root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
     submodule = _helper_link(root, "yaml", linked) / "loader.py"
-    _helper_compile_alias_import(
-        submodule, _helper_cache_path(submodule, monkeypatch, prefix), tmp_path / "scratch"
+    _helper_compile_alias_code(
+        submodule,
+        _helper_cache_path(submodule, monkeypatch, prefix),
+        tmp_path / "scratch",
+        _CACHED_HTML_IMPORT,
     )
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
     spy = mocker.spy(loaded_source, "_probe_children")
@@ -2892,7 +2955,12 @@ def test_alias_bytecode_added_after_a_check_imports_a_hidden_dependency_at_the_n
     link = _helper_link(root, "copy.py", linked)
     spy = mocker.spy(loaded_source, "_probe_children")
     assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
-    _helper_compile_alias_import(link, _helper_cache_path(link, monkeypatch), tmp_path / "scratch")
+    _helper_compile_alias_code(
+        link,
+        _helper_cache_path(link, monkeypatch),
+        tmp_path / "scratch",
+        _CACHED_HTML_IMPORT,
+    )
     _assert_hidden(root, (), [item])
     assert [set(call.args[0]) for call in spy.call_args_list] == [
         set(executor_core.POOL_CHILDREN),
