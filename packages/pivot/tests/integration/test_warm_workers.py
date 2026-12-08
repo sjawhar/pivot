@@ -1202,6 +1202,27 @@ def test_capacity_probe_keeps_the_exit_status_of_a_failed_command(tmp_path: path
     assert result["command_returncode"] == 1, result
 
 
+def test_capacity_probe_does_not_invent_an_exit_status_before_command_start(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A probe that cannot start its command records no observed exit status."""
+    out = tmp_path / "probe"
+    case = worker_capacity_probe.CAPACITY_CASES[0]
+    with pytest.raises(worker_capacity_probe.CommandError):
+        worker_capacity_probe.run_case(
+            tmp_path / "missing-pivot",
+            out,
+            worker_capacity_probe.RESOURCE_PIPELINE,
+            case["config"],
+            case["outputs"],
+            case["expected_workers"],
+        )
+
+    result = json.loads((out / "result.json").read_text())
+    assert result["kind"] == "error", result
+    assert result["command_returncode"] is None, result
+
+
 # `prep` feeds `middle`, which feeds two tasks: the run is two stages wide only once `middle`
 # finishes.
 _LATE_FAN_PIPELINE = """\

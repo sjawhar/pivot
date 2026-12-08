@@ -737,7 +737,7 @@ def run_case(
     except CommandError as error:
         result["command_returncode"] = error.returncode
         raise
-    except (AssertionError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+    except (AssertionError, OSError, ValueError) as error:
         (out / "assertion.txt").write_text(f"{type(error).__name__}: {error}\n")
         raise
     finally:
@@ -770,14 +770,7 @@ def main() -> int:
                         case["outputs"],
                         case["expected_workers"],
                     )
-                except (
-                    CommandError,
-                    AssertionError,
-                    OSError,
-                    ValueError,
-                    KeyError,
-                    subprocess.SubprocessError,
-                ) as error:
+                except (CommandError, AssertionError, OSError, ValueError) as error:
                     failures.append(f"{target}: {error}")
     else:
         baseline = next(case for case in CAPACITY_CASES if case["id"] == "two-slots")
@@ -802,14 +795,7 @@ def main() -> int:
                     3,
                     mode="growth",
                 )
-        except (
-            CommandError,
-            AssertionError,
-            OSError,
-            ValueError,
-            KeyError,
-            subprocess.SubprocessError,
-        ) as error:
+        except (CommandError, AssertionError, OSError, ValueError) as error:
             failures.append(f"{out}: {error}")
     for failure in failures:
         print(failure, file=sys.stderr)
