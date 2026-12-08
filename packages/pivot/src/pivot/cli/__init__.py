@@ -223,6 +223,18 @@ def _plain_warnings() -> Generator[None]:
             warnings.formatwarning = previous
 
 
+class _DisplayContext(click.Context):
+    """Keep invocation identity raw; escape the root name in Click's display-only command path."""
+
+    @property
+    @override
+    def command_path(self) -> str:
+        if self.parent is not None:
+            return super().command_path
+        # Escape before Click's lstrip so a leading control character remains visible.
+        return display.escape_control(self.info_name or "").lstrip()
+
+
 class PivotGroup(click.Group):
     """Custom Group with lazy command loading and categorized help.
 
@@ -232,6 +244,8 @@ class PivotGroup(click.Group):
     answered with each candidate's exact bytes, leaving out a candidate the shell's script cannot
     read as one (``_main_shell_completion``).
     """
+
+    context_class: type[click.Context] = _DisplayContext
 
     @override
     def main(self, *args: Any, **kwargs: Any) -> Any:

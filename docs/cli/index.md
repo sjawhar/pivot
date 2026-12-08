@@ -79,6 +79,8 @@ All commands support:
   files), `--json` / `--jsonl` output, agent RPC payloads, and TUI / Rich console output keep the
   original raw value (JSON escapes control characters itself, and Rich / TUI output escapes
   controls and markup through its own renderer).
+  The invoked executable's name is escaped in usage, help and `Try '... --help'` hints too.
+  Its actual name, command-line arguments and generated shell completion source stay unchanged.
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
   [CI Integration](../guides/ci-integration.md#pivot-status-json).
