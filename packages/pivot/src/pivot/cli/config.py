@@ -336,7 +336,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         for written, key, value in _json_entries(cast("dict[object, Any]", data)):
             with _refusing_too_deep(file, lines.get(id(value), 1)):
                 converted = (
-                    _redact_remotes(value, raw_listing=use_global or use_local)
+                    _redact_remotes(value, raw_listing=files is None)
                     if config_files.key_text(key) == "remotes"
                     else _json_value(value)
                 )

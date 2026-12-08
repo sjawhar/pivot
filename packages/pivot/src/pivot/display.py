@@ -138,9 +138,34 @@ def holds_a_container_twice(value: object) -> bool:
     aliases of a config file share one: through every list, tuple (a ``!!pairs`` pair), set,
     and mapping's keys and values. Repeating a tuple, set or scalar alone does not count.
 
-    One walk with a stack of its own reads each list, mapping and set once, stopping at the
-    first repeated list or mapping. A value whose text would write one list 2^40 times answers
-    at once, and a value nested deeper than Python's stack cannot overflow the walk.
+    The walk (``_held_items``) stops at the first repeated list or mapping, so a value whose text
+    would write one list 2^40 times answers at once, and a value nested deeper than Python's
+    stack cannot overflow it.
+    """
+    return any(repeated for _, repeated in _held_items(value))
+
+
+def holds_a_tagged_value(value: object) -> bool:
+    """Whether ``value`` is a tagged scalar (a ``TaggedScalar``, one under an explicit ``!!str``
+    included) or holds one at any depth: through every list, tuple (a ``!!pairs`` pair), set,
+    and mapping's keys and values.
+
+    The walk (``_held_items``) reads each list, mapping and set once, however many aliases share
+    it, so a value whose text would write one list 2^40 times answers in time that grows with the
+    file, and a value nested deeper than Python's stack cannot overflow it.
+    """
+    return any(
+        isinstance(item, ruamel.yaml.comments.TaggedScalar) for item, _ in _held_items(value)
+    )
+
+
+def _held_items(value: object) -> collections.abc.Generator[tuple[object, bool]]:
+    """``value`` and each item it holds, through every list, tuple (a ``!!pairs`` pair), set, and
+    mapping's keys and values, each with whether it is a list or mapping met before.
+
+    One walk with a stack of its own reads the members of each list, mapping and set once, the
+    first time it meets it, and a tuple's each time, so a caller that stops at an item reads no
+    further, and a value nested deeper than Python's stack cannot overflow the walk.
     """
     seen = set[int]()
     pending: list[object] = [value]
@@ -149,47 +174,16 @@ def holds_a_container_twice(value: object) -> bool:
         if isinstance(item, (collections.abc.Mapping, list, collections.abc.Set)):
             identity = id(cast("object", item))
             if identity in seen:
-                if isinstance(item, (collections.abc.Mapping, list)):
-                    return True
+                yield item, isinstance(item, (collections.abc.Mapping, list))
                 continue
             seen.add(identity)
+        yield item, False
         if isinstance(item, collections.abc.Mapping):
             mapping = cast("collections.abc.Mapping[object, object]", item)
             pending += mapping.keys()
             pending += mapping.values()
         elif isinstance(item, (list, tuple, collections.abc.Set)):
             pending += cast("collections.abc.Iterable[object]", item)
-    return False
-
-
-def holds_a_tagged_value(value: object) -> bool:
-    """Whether ``value`` is a tagged scalar (a ``TaggedScalar``, one under an explicit ``!!str``
-    included) or holds one at any depth: through every list, tuple (a ``!!pairs`` pair), set,
-    and mapping's keys and values.
-
-    One walk with a stack of its own reads each list, tuple, mapping and set once, however many
-    aliases share it, so a value whose text would write one list 2^40 times answers in time that
-    grows with the file, and a value nested deeper than Python's stack cannot overflow the walk.
-    """
-    seen = set[int]()
-    pending: list[object] = [value]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, ruamel.yaml.comments.TaggedScalar):
-            return True
-        if not isinstance(item, (collections.abc.Mapping, list, tuple, collections.abc.Set)):
-            continue
-        identity = id(cast("object", item))
-        if identity in seen:
-            continue
-        seen.add(identity)
-        if isinstance(item, collections.abc.Mapping):
-            mapping = cast("collections.abc.Mapping[object, object]", item)
-            pending += mapping.keys()
-            pending += mapping.values()
-        else:
-            pending += cast("collections.abc.Iterable[object]", item)
-    return False
 
 
 def remote_name_placeholder(position: int | None) -> str:

@@ -106,17 +106,17 @@ def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
     yaml.default_flow_style = False
     stream = io.StringIO()
     stream.write(header)
-    # The read of the text; it stays NOT_FOUND when ruamel cannot write `data` or the read
-    # refuses the text
-    written: object = config_files.NOT_FOUND
-    with contextlib.suppress(ruamel.yaml.YAMLError, exceptions.ConfigError):
+    try:
         yaml.dump(data, stream)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ruamel.yaml.error.ReusedAnchorWarning)
             written = config_files.parse_yaml(stream.getvalue(), path, as_dict=False)
-    # Raised after the `with` statement, so neither ruamel's error nor the read's, whose text can
+        reads_back = round_trip.same_meaning(data, written)
+    except (ruamel.yaml.YAMLError, exceptions.ConfigError):
+        reads_back = False
+    # Raised after the `try` statement, so neither ruamel's error nor the read's, whose text can
     # hold a value of the file, is the refusal's cause or context
-    if written is config_files.NOT_FOUND or not round_trip.same_meaning(data, written):
+    if not reads_back:
         raise exceptions.ConfigError(
             f"Cannot write {path} without changing what it means; the file is unchanged"
         )
@@ -174,7 +174,10 @@ def edit_config(
         # File is automatically saved on context exit, then the merged-config cache is cleared
 
     A block that raises saves nothing and clears nothing. A file that holds only comments keeps
-    them, above the YAML the edit writes.
+    them, above the YAML the edit writes. When the text the save would write does not read back
+    as the edited document (``_written_text``), the save raises ``ConfigError`` (``Cannot write
+    <file> without changing what it means; the file is unchanged``) and leaves the file as it
+    was.
     """
     path = get_config_path(scope)
     lock_path = _config_lock_path(path)
@@ -693,8 +696,7 @@ def get_path_value(
     ``remotes``) gives the value and the file of the entry the model keeps under the name the
     model gives it (``models.entry_name``, which reads a ``!!binary`` key as its text), whichever
     file holds another key of that name; a name the model keeps no entry under is unknown. A
-    global ``core.state_dir`` is reported with source ``global, ignored``, and the ignored-value
-    warning is issued.
+    global ``core.state_dir`` is reported with source ``global, ignored``.
     """
     if path == ("core", "state_dir"):
         state_dir_mod.report_ignored_global_state_dir()

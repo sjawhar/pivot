@@ -6,13 +6,10 @@ from __future__ import annotations
 import time
 
 import pytest
-import ruamel.yaml.comments
 
 from pivot import config_files
 from pivot.config import round_trip
 from tests.cli import config_file_cases
-
-_STR_TAG = "tag:yaml.org,2002:str"
 
 
 def _helper_load(text: str) -> object:
@@ -110,14 +107,12 @@ def test_same_meaning_reads_python_values_by_their_yaml_kind() -> None:
     assert not round_trip.same_meaning({"a": ["copy"], "b": 1, "c": "x"}, written)
 
 
-def test_same_meaning_reads_a_str_tagged_key_as_text_and_a_str_tagged_value_as_tagged() -> None:
-    """A key or set member tagged `!!str` is its text (R4); a value tagged `!!str` stays a tagged
-    value, whatever its text."""
-    tagged = ruamel.yaml.comments.TaggedScalar("a", tag=_STR_TAG)
+def test_same_meaning_reads_a_str_tagged_value_as_tagged() -> None:
+    """A value tagged `!!str` stays a tagged value, whatever its text."""
+    tagged = _helper_load("k: !!str a\n")
 
-    assert round_trip.same_meaning({tagged: 1}, _helper_load("a: 1\n"))
-    assert not round_trip.same_meaning({"k": tagged}, _helper_load("k: a\n"))
-    assert round_trip.same_meaning({"k": tagged}, _helper_load("k: !!str a\n"))
+    assert not round_trip.same_meaning(tagged, _helper_load("k: a\n"))
+    assert round_trip.same_meaning(tagged, _helper_load("k: !!str a\n"))
 
 
 def test_same_meaning_orders_a_merging_mapping_own_keys_first() -> None:

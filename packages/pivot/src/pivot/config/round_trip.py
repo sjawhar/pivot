@@ -8,9 +8,6 @@ import ruamel.yaml.comments
 import ruamel.yaml.scalarbool
 import ruamel.yaml.tag
 
-# YAML's tag for text, which a key tagged `!!str` is read as (R4)
-_STR_TAG = "tag:yaml.org,2002:str"
-
 
 class _Kind(enum.Enum):
     """What YAML reads a value as, whichever Python class ruamel builds for it."""
@@ -47,12 +44,12 @@ def same_meaning(intended: object, written: object) -> bool:
     map (``!!omap``). A list, pair, set or mapping means the same as another of its kind under the
     same tag (``_tag``) with as many members, each meaning the same as the other's in its place:
     a mapping's keys and values in the order a reader gets them (``_entries``), a pair's key then
-    its value, a set's members in their order. A key or a set member tagged ``!!str`` is text
-    (R4); a value tagged ``!!str`` stays a tagged value. A scalar means the same as another of its
-    kind with the same value (``_same_scalar``). Comments, spacing, quoting, flow or block style,
-    the way an integer is written, and whether a value is written as an anchor and its aliases
-    are not meaning: ``intended`` and ``written`` are compared object by object, never by
-    ``==``, which takes ``True`` for ``1`` and two equal tagged values for different ones.
+    its value, a set's members in their order. A value tagged ``!!str`` stays a tagged value. A
+    scalar means the same as another of its kind with the same value (``_same_scalar``).
+    Comments, spacing, quoting, flow or block style, the way an integer is written, and whether
+    a value is written as an anchor and its aliases are not meaning: ``intended`` and
+    ``written`` are compared object by object, never by ``==``, which takes ``True`` for ``1``
+    and two equal tagged values for different ones.
 
     One walk with a stack of its own compares each pair of a list, pair, set or mapping of
     ``intended`` and one of ``written`` once, however many aliases share either, so documents
@@ -60,11 +57,11 @@ def same_meaning(intended: object, written: object) -> bool:
     document nested deeper than Python's stack cannot overflow the walk.
     """
     compared = set[tuple[int, int]]()
-    pending: list[tuple[object, object, bool]] = [(intended, written, False)]
+    pending: list[tuple[object, object]] = [(intended, written)]
     while pending:
-        left, right, is_key = pending.pop()
-        kind = _kind(left, is_key=is_key)
-        if kind is not _kind(right, is_key=is_key):
+        left, right = pending.pop()
+        kind = _kind(left)
+        if kind is not _kind(right):
             return False
         if kind not in _COLLECTIONS:
             if not _same_scalar(kind, left, right):
@@ -77,20 +74,14 @@ def same_meaning(intended: object, written: object) -> bool:
         left_members, right_members = _members(kind, left), _members(kind, right)
         if _tag(left) != _tag(right) or len(left_members) != len(right_members):
             return False
-        pending += [
-            (left_member, right_member, member_is_key)
-            for (left_member, member_is_key), (right_member, _) in zip(
-                left_members, right_members, strict=True
-            )
-        ]
+        pending += zip(left_members, right_members, strict=True)
     return True
 
 
-def _kind(value: object, *, is_key: bool) -> _Kind:
-    """The kind YAML reads ``value`` as, which stands as a mapping key or a set member when
-    ``is_key``: there a tuple is a list (a key written as a list), and a value tagged ``!!str``
-    is text. A ruamel boolean, an integer subclass, is a boolean; a timestamp, a date subclass, is
-    a timestamp; an ordered map, a mapping subclass, is an ordered map."""
+def _kind(value: object) -> _Kind:
+    """The kind YAML reads ``value`` as. A ruamel boolean, an integer subclass, is a boolean; a
+    timestamp, a date subclass, is a timestamp; an ordered map, a mapping subclass, is an
+    ordered map."""
     match value:
         case None:
             return _Kind.NULL
@@ -109,7 +100,7 @@ def _kind(value: object, *, is_key: bool) -> _Kind:
         case datetime.date():
             return _Kind.DATE
         case ruamel.yaml.comments.TaggedScalar():
-            return _Kind.TEXT if is_key and _tag(value) == _STR_TAG else _Kind.TAGGED
+            return _Kind.TAGGED
         case ruamel.yaml.comments.CommentedOrderedMap():
             return _Kind.ORDERED_MAPPING
         case collections.abc.Mapping():
@@ -117,7 +108,7 @@ def _kind(value: object, *, is_key: bool) -> _Kind:
         case list():
             return _Kind.SEQUENCE
         case tuple():
-            return _Kind.SEQUENCE if is_key else _Kind.PAIR
+            return _Kind.PAIR
         case collections.abc.Set():
             return _Kind.SET
         case _:
@@ -185,23 +176,16 @@ def _tag(value: object) -> str | None:
     return None if tag is None else cast("ruamel.yaml.tag.Tag", tag).trval
 
 
-def _members(kind: _Kind, value: object) -> list[tuple[object, bool]]:
-    """The members of the list, pair, set or mapping ``value`` of ``kind``, in order, each with
-    whether it stands as a key: a mapping's key and value of each entry (``_entries``), a pair's
-    key then its value, a set's members as keys, a list's items as values."""
+def _members(kind: _Kind, value: object) -> list[object]:
+    """The members of the list, pair, set or mapping ``value`` of ``kind``, in order: a mapping's
+    key then value of each entry (``_entries``), every item of a tuple (a pair, or a key written
+    as a list, which can have any length), a set's members, a list's items."""
     match kind:
         case _Kind.MAPPING | _Kind.ORDERED_MAPPING:
             mapping = cast("collections.abc.Mapping[object, object]", value)
-            return [
-                member for key, item in _entries(mapping) for member in ((key, True), (item, False))
-            ]
-        case _Kind.PAIR:
-            pair = cast("tuple[object, ...]", value)
-            return [(member, index == 0) for index, member in enumerate(pair)]
-        case _Kind.SET:
-            return [(member, True) for member in cast("collections.abc.Set[object]", value)]
+            return [member for entry in _entries(mapping) for member in entry]
         case _:
-            return [(item, False) for item in cast("collections.abc.Iterable[object]", value)]
+            return list(cast("collections.abc.Iterable[object]", value))
 
 
 def _entries(mapping: collections.abc.Mapping[object, object]) -> list[tuple[object, object]]:

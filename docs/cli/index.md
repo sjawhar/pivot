@@ -1168,9 +1168,10 @@ makes each command that reads the merged configuration exit 1, in one line with 
 refused value, including each refused remote: the clause names the dotted key, the file that sets
 it (the project file when it holds the key, else the global file), the value, and the rule. A
 refused value that is a YAML-tagged scalar, one tagged `!!str` included, shows by its kind alone,
-`a tagged value`, and a refused list or mapping that holds one at any depth (as a key, a value,
-a list item, a set member or in a `!!pairs` pair) as `a list` or `a mapping`: neither its text,
-which can hold a password with a space or a `/`, nor its tag, which can be a URL, shows. A
+`a tagged value`, and a refused list, mapping or set that holds one at any depth (as a key, a
+value, a list item, a set member or in a `!!pairs` pair) as `a list`, `a mapping` or `a set`:
+neither its text, which can hold a password with a space or a `/`, nor its tag, which can be a
+URL, shows. A
 refused value that holds one list or mapping more than once through aliases shows by its kind
 alone, `a list` or `a mapping`, since its text can be many times the file's size; one that
 repeats only a scalar shows that scalar in full at each alias. A value that
@@ -1345,9 +1346,11 @@ whatever the umask, since a remote URL can hold credentials. A config file that 
 link stays one: the file it names is the one rewritten. Before either writes anything, it reads
 the text it would write back as Pivot reads a config file and compares it with the edited file
 by meaning: the same keys in the same order (a mapping that holds a merge key `<<` its own keys
-first, then those it inherits), the same kind of value at each, compared as YAML reads it (a
-list, a `!!pairs` pair, a set, text, a boolean, a number, a date, a tagged value with its tag
-and text), never by its comments, spacing, quoting, flow or block style, or anchors and aliases.
+first, then those it inherits), the same kind of value at each, compared as YAML reads it
+(null, a boolean, an integer, a float, text, `!!binary` bytes, a timestamp, a date, a mapping,
+an `!!omap` ordered map, a list, a `!!pairs` pair, a set, or a tagged value with its tag and
+text, so `1` and `1.0` differ, and so do a timestamp and a date), never by its comments,
+spacing, quoting, flow or block style, or anchors and aliases.
 When the text reads back with another meaning, or not at all, such as an alias used as a key
 of a flow mapping (`bar: {*k : 2}`, which the writer writes as an undefined alias `k:`) or a
 `!!pairs` value (which it writes as lists), the command exits 1 with
