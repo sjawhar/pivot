@@ -960,8 +960,10 @@ async def test_queued_request_whose_stages_a_reload_removes_is_dropped(
             await _helper_call(client, "run", {"stages": ["demo/slow"]})
             started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
             await _helper_call(client, "run", {"stages": ["demo/other"]})
-            (project.get_project_root() / "pipeline.py").write_text(
-                _helper_held_source(hold, other_call="")
+            helpers.publish_file(
+                project.get_project_root() / "pipeline.py",
+                _helper_held_source(hold, other_call=""),
+                staging=tmp_path,
             )
             await _helper_wait_deferred(caplog)
         reload = await events.wait_for(_helper_is("pipeline_reloaded", error=None), start=started)
@@ -1003,8 +1005,10 @@ async def test_reload_that_empties_a_queued_request_ends_its_id(
                 client, "run", {"stages": ["demo/other"], "return_run_id": True}
             )
             queued_id = serve_test_support.named_run(reply)
-            (project.get_project_root() / "pipeline.py").write_text(
-                _helper_held_source(hold, other_call="")
+            helpers.publish_file(
+                project.get_project_root() / "pipeline.py",
+                _helper_held_source(hold, other_call=""),
+                staging=tmp_path,
             )
             await _helper_wait_deferred(caplog)
         await events.wait_for(
@@ -1053,8 +1057,10 @@ async def test_reload_that_empties_the_restart_replays_the_cancelled_run_under_i
                 client, "run", {"stages": ["demo/other"], "return_run_id": True}
             )
             restart_id = serve_test_support.named_run(reply)
-            (project.get_project_root() / "pipeline.py").write_text(
-                _helper_held_source(hold, other_call="")
+            helpers.publish_file(
+                project.get_project_root() / "pipeline.py",
+                _helper_held_source(hold, other_call=""),
+                staging=tmp_path,
             )
             await _helper_wait_deferred(caplog)
             # A run id made from here on carries a later time than N
@@ -1154,7 +1160,7 @@ async def test_failed_reload_event_ends_the_wait(
         events = _Events(poller)
         await events.poll()
         edited = len(events.events)
-        pipeline_py.write_text(_SYNTAX_ERROR_SOURCE)
+        helpers.publish_file(pipeline_py, _SYNTAX_ERROR_SOURCE, staging=tmp_path)
         failed = await events.wait_for(_helper_is("pipeline_reloaded"), start=edited)
         await anyio.wait_all_tasks_blocked()
         await events.poll()
@@ -1192,7 +1198,7 @@ async def test_failed_reload_after_a_run_ends_the_wait(
         with _helper_holding(hold):
             await _helper_call(client, "run", {"stages": ["demo/slow"]})
             started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
-            pipeline_py.write_text(_SYNTAX_ERROR_SOURCE)
+            helpers.publish_file(pipeline_py, _SYNTAX_ERROR_SOURCE, staging=tmp_path)
             await _helper_wait_deferred(caplog)
         failed = await events.wait_for(_helper_is("pipeline_reloaded"), start=started)
         await events.wait_for(_helper_is("engine_state_changed"), start=failed)
@@ -1238,11 +1244,11 @@ async def test_fix_after_a_failed_reload_runs_under_the_queued_id(
             queued_id = serve_test_support.named_run(
                 await _helper_call(client, "run", {"stages": ["demo/after"], "return_run_id": True})
             )
-            pipeline_py.write_text(_SYNTAX_ERROR_SOURCE)
+            helpers.publish_file(pipeline_py, _SYNTAX_ERROR_SOURCE, staging=tmp_path)
             await _helper_wait_deferred(caplog)
         failed = await events.wait_for(_helper_is("pipeline_reloaded"), start=started)
         await events.wait_for(_helper_is("engine_state_changed", state="idle"), start=failed)
-        pipeline_py.write_text(_helper_held_source(hold))
+        helpers.publish_file(pipeline_py, _helper_held_source(hold), staging=tmp_path)
         fixed = await events.wait_for(_helper_is("pipeline_reloaded", error=None), start=failed + 1)
         fixed_start, fixed_end = await events.wait_for_run(start=fixed)
 
@@ -1282,11 +1288,11 @@ async def test_request_queued_before_a_failed_reload_replays_after_the_fix(
             await _helper_call(client, "run", {"stages": ["demo/slow"]})
             started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
             await _helper_call(client, "run", {"stages": ["demo/after"], "force": True})
-            pipeline_py.write_text(_SYNTAX_ERROR_SOURCE)
+            helpers.publish_file(pipeline_py, _SYNTAX_ERROR_SOURCE, staging=tmp_path)
             await _helper_wait_deferred(caplog)
         failed = await events.wait_for(_helper_is("pipeline_reloaded"), start=started)
         await events.wait_for(_helper_is("engine_state_changed", state="idle"), start=failed)
-        pipeline_py.write_text(_helper_held_source(hold))
+        helpers.publish_file(pipeline_py, _helper_held_source(hold), staging=tmp_path)
         fixed = await events.wait_for(_helper_is("pipeline_reloaded", error=None), start=failed + 1)
         fixed_start, fixed_end = await events.wait_for_run(start=fixed)
 
@@ -1396,7 +1402,7 @@ async def test_set_on_error_reaches_the_next_watch_rerun(
         await events.poll()
         edited = len(events.events)
         with _helper_holding(tmp_path / "hold"):
-            (root / "data" / "raw" / "data.txt").write_text("2")
+            helpers.publish_file(root / "data" / "raw" / "data.txt", "2", staging=tmp_path)
             await events.wait_for(_helper_is("stage_completed", stage="demo/failing"), start=edited)
         rerun_start, rerun_end = await events.wait_for_run(start=edited)
 
@@ -1510,7 +1516,7 @@ async def test_set_on_error_leaves_the_running_run_alone(
         first_start, first_end = await events.wait_for_run()
         # demo/slow waits until demo/failing has failed, as in the first run
         with _helper_holding(tmp_path / "hold"):
-            (root / "data" / "raw" / "data.txt").write_text("2")
+            helpers.publish_file(root / "data" / "raw" / "data.txt", "2", staging=tmp_path)
             await events.wait_for(
                 _helper_is("stage_completed", stage="demo/failing"), start=first_end + 1
             )
@@ -1558,7 +1564,7 @@ async def test_set_on_error_during_a_run_reaches_the_request_a_missing_input_hol
             accepted = await _helper_call(client, "set_on_error", {"mode": "keep_going"})
         stopped_start, stopped_end = await events.wait_for_run()
         with _helper_holding(tmp_path / "hold"):
-            (root / "data" / "raw" / "missing.txt").write_text("m")
+            helpers.publish_file(root / "data" / "raw" / "missing.txt", "m", staging=tmp_path)
             recovered = await events.wait_for(
                 _helper_is("engine_state_changed", state="active"), start=stopped_end + 1
             )
@@ -1629,7 +1635,9 @@ async def test_set_on_error_changes_the_reload_skip_of_missing_dependencies(
         accepted = await _helper_call(client, "set_on_error", {"mode": "keep_going"})
         await events.poll()
         edited = len(events.events)
-        (root / "pipeline.py").write_text(_SKIP_SOURCE.format(version="v2"))
+        helpers.publish_file(
+            root / "pipeline.py", _SKIP_SOURCE.format(version="v2"), staging=tmp_path
+        )
         reload = await events.wait_for(_helper_is("pipeline_reloaded", error=None), start=edited)
         outcome = await events.wait_for(_helper_ends_the_skip, start=reload + 1)
         await events.wait_for(_helper_is("engine_state_changed", state="idle"), start=outcome)
@@ -1777,8 +1785,12 @@ async def test_reload_event_of_an_edit_while_idle_has_an_empty_run_id(
         events = _Events(poller)
         await events.poll()
         edited = len(events.events)
-        pipeline_py.write_text(
-            _helper_keep_going_source(tmp_path, needs_call=_NEEDS_CALL, downstream_suffix="-edited")
+        helpers.publish_file(
+            pipeline_py,
+            _helper_keep_going_source(
+                tmp_path, needs_call=_NEEDS_CALL, downstream_suffix="-edited"
+            ),
+            staging=tmp_path,
         )
         reload = await events.wait_for(_helper_is("pipeline_reloaded"), start=edited)
         rerun_start, rerun_end = await events.wait_for_run(start=reload)
@@ -1825,10 +1837,12 @@ async def test_reload_event_of_an_edit_during_a_run_has_an_empty_run_id_after_th
         async with served.eng.reading_registry():
             await _helper_call(client, "run", {"stages": None})
             run_start = await events.wait_for(_helper_is("engine_state_changed", state="active"))
-            pipeline_py.write_text(
+            helpers.publish_file(
+                pipeline_py,
                 _helper_keep_going_source(
                     tmp_path, needs_call=_NEEDS_CALL, downstream_suffix="-edited"
-                )
+                ),
+                staging=tmp_path,
             )
             await _helper_wait_deferred(caplog)
         reload = await events.wait_for(_helper_is("pipeline_reloaded", run_id=""), start=run_start)
@@ -1881,7 +1895,9 @@ async def test_reload_event_carries_the_id_of_a_run_that_starts_during_its_impor
         with _helper_holding(hold):
             await _helper_call(client, "run", {"stages": ["demo/slow"]})
             started = await events.wait_for(_helper_is("stage_started", stage="demo/slow"))
-            pipeline_py.write_text(_helper_held_source(hold, other_call=""))
+            helpers.publish_file(
+                pipeline_py, _helper_held_source(hold, other_call=""), staging=tmp_path
+            )
             await _helper_wait_deferred(caplog)
         with anyio.fail_after(_RUN_TIMEOUT):
             await import_reached.wait()
@@ -1935,12 +1951,14 @@ async def test_first_reload_event_after_an_edit_during_a_reload_can_be_the_earli
         await serve_test_support.Connection.open(served.socket_path) as poller,
     ):
         events = _Events(poller)
-        pipeline_py.write_text(_helper_held_source(hold, other_call=""))
+        helpers.publish_file(
+            pipeline_py, _helper_held_source(hold, other_call=""), staging=tmp_path
+        )
         with anyio.fail_after(_RUN_TIMEOUT):
             await import_reached.wait()
         await events.poll()
         second_edit = len(events.events)
-        pipeline_py.write_text(_helper_held_source(hold))
+        helpers.publish_file(pipeline_py, _helper_held_source(hold), staging=tmp_path)
         import_release.set()
         first = await events.wait_for(_helper_is("pipeline_reloaded"), start=second_edit)
         await events.wait_for_run(start=first)
@@ -2019,7 +2037,11 @@ async def test_edit_during_the_startup_snapshot_gets_no_reload_and_the_snapshots
         await anyio.sleep(_NO_RELOAD_S)
         await events.poll()
         quiet = len(events.events)
-        pipeline_py.write_text(_helper_keep_going_source(tmp_path, downstream_suffix="-again"))
+        helpers.publish_file(
+            pipeline_py,
+            _helper_keep_going_source(tmp_path, downstream_suffix="-again"),
+            staging=tmp_path,
+        )
         later = await events.wait_for(_helper_is("pipeline_reloaded"), start=quiet)
 
     assert refused == _STARTING_REPLY, f"a run sent during the startup snapshot got {refused}"
@@ -2082,7 +2104,9 @@ async def test_edit_after_a_reload_event_and_before_the_watcher_restarts_gets_no
         restart_reached, restart_release = _helper_hold_the_watcher_restart(monkeypatch)
         await events.poll()
         first_edit = len(events.events)
-        pipeline_py.write_text(_helper_held_source(hold, other_call=""))
+        helpers.publish_file(
+            pipeline_py, _helper_held_source(hold, other_call=""), staging=tmp_path
+        )
         reload = await events.wait_for(_helper_is("pipeline_reloaded", run_id=""), start=first_edit)
         await events.wait_for_run(start=reload)
         with anyio.fail_after(_RUN_TIMEOUT):
@@ -2094,7 +2118,7 @@ async def test_edit_after_a_reload_event_and_before_the_watcher_restarts_gets_no
         await anyio.sleep(_NO_RELOAD_S)
         await events.poll()
         quiet = len(events.events)
-        pipeline_py.write_text(_helper_held_source(hold))
+        helpers.publish_file(pipeline_py, _helper_held_source(hold), staging=tmp_path)
         again = await events.wait_for(_helper_is("pipeline_reloaded", run_id=""), start=quiet)
         await events.wait_for_run(start=again)
 
