@@ -3369,13 +3369,11 @@ _DENIAL = "Access denied (403): s3:GetObject"
 # The backend's reads of a row: with its version, as a push reads it, and its bytes alone, as a
 # read that writes nothing back reads it
 _ROW_READS = ("get_run_cache_entry", "get_run_cache_body")
-# The option that pushes rows
 _ROWS_ON = ("--remote-run-cache",)
 # The requests a push's dry run may send, by ``_request_kind``: whether objects exist, a row, and
 # a directory's listing; without the option, whether objects exist alone
 _PREVIEW_READS = frozenset({"exists", "row", "listing"})
 _OBJECT_READS = frozenset({"exists"})
-# The line of a push's dry run that would push no row
 _NO_ROW_PLAN = ["Would push no run-cache rows to 'origin'"]
 
 
@@ -3938,7 +3936,6 @@ _TWO_DIRECTORIES_FILES = {
     "data/raw/in.txt": "hello\n",
     "data/raw/files.json": json.dumps({"seed.txt": "seed"}),
 }
-# The targets of an explicit push of both stages, p/first first
 _BOTH_TARGETS = ("p/first", "p/tree")
 # The line of a push's dry run that would push the rows of both stages, in the order it names
 # them: its targets' order, or, with none, the order the pipeline registers them in

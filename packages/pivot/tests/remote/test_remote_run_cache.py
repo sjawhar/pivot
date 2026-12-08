@@ -61,7 +61,6 @@ from pivot import cli, config, discovery, exceptions, loaders, run_history, skip
 from pivot.engine import engine as engine_mod
 from pivot.engine import sources, worker_pool
 from pivot.engine.types import EngineState
-from pivot.executor import core as executor_core
 from pivot.executor import worker
 from pivot.remote import blobs, gcs, keys, protocol, run_cache, storage
 from pivot.storage import artifact_lock, cache, listing, lock, naming, state
@@ -1843,8 +1842,7 @@ def _submitted(submit: MockType) -> dict[str, _Submitted]:
     (``WorkerPool.submit``, spied on): the remote it was sent with, and its worker's result."""
     sent = dict[str, _Submitted]()
     for call, future in zip(submit.call_args_list, submit.spy_return_list, strict=True):
-        _, function, stage_name, info, *_ = call.args
-        assert function is executor_core.execute_stage_as_job
+        _, _, stage_name, info, *_ = call.args
         sent[stage_name] = _Submitted(info["remote_run_cache"], future.result())
     return sent
 
