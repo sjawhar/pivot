@@ -19,7 +19,17 @@ from typing import TYPE_CHECKING, Final, NamedTuple, cast, override
 
 import cloudpickle
 
-from pivot import config, exceptions, fingerprint, hooks, loaded_source, metrics, project, types
+from pivot import (
+    config,
+    display,
+    exceptions,
+    fingerprint,
+    hooks,
+    loaded_source,
+    metrics,
+    project,
+    types,
+)
 from pivot import state_dir as state_dir_mod
 from pivot.registry import PipelineLike, RegistryStageInfo
 from pivot.storage import ownership
@@ -717,7 +727,7 @@ def refuse_cache_overlaps(pipeline: PipelineLike, project_root: pathlib.Path) ->
             itertools.chain(outputs, inputs), project_root, instances=instances
         )
     except exceptions.ConfigError as exc:
-        raise exceptions.PipelineConfigError(str(exc)) from exc
+        raise exceptions.PipelineConfigError(display.text_of(exc)) from exc
 
 
 def require_project_roots(pipeline: PipelineLike, project_root: pathlib.Path) -> None:
@@ -888,7 +898,11 @@ def _discover_pipeline(
         except DiscoveryError:
             raise
         except Exception as e:
-            raise DiscoveryError(f"Failed to load {config_path}: {e}") from e
+            raise DiscoveryError(
+                display.compose(
+                    "Failed to load {path}: {error}", path=config_path, error=display.text_of(e)
+                )
+            ) from e
         finally:
             metrics.end("discovery.load_module", _t_module)
             fingerprint.flush_ast_hash_cache()
@@ -1026,8 +1040,20 @@ def _discover_all_pipelines(
             continue
         except Exception as e:
             if strict:
-                raise DiscoveryError(f"Failed to load pipeline from {path}: {e}") from e
-            logger.warning(f"--all: failed to load pipeline from {path}, skipping ({e})")
+                raise DiscoveryError(
+                    display.compose(
+                        "Failed to load pipeline from {path}: {error}",
+                        path=path,
+                        error=display.text_of(e),
+                    )
+                ) from e
+            logger.warning(
+                display.compose(
+                    "--all: failed to load pipeline from {path}, skipping ({error})",
+                    path=path,
+                    error=display.text_of(e),
+                )
+            )
             if on_load_failure is not None:
                 on_load_failure()
             continue
@@ -1181,7 +1207,7 @@ def declared_outputs(project_root: pathlib.Path) -> DeclaredOutputs:
     try:
         pipeline = discover_pipeline(project_root=project_root, all_pipelines=True, strict_all=True)
     except DiscoveryError as exc:
-        raise exceptions.ValidationError(str(exc)) from exc
+        raise exceptions.ValidationError(display.text_of(exc)) from exc
     if pipeline is None:
         return DeclaredOutputs({}, {})
 
@@ -1262,7 +1288,13 @@ def load_pipeline_from_path(
         except DiscoveryError as e:
             if strict:
                 raise
-            logger.warning(f"Pipeline discovery issue in {path}: {e}")
+            logger.warning(
+                display.compose(
+                    "Pipeline discovery issue in {path}: {error}",
+                    path=path,
+                    error=display.text_of(e),
+                )
+            )
             pipeline = None
         except SystemExit as e:
             if strict:
@@ -1270,8 +1302,18 @@ def load_pipeline_from_path(
             raise
         except Exception as e:
             if strict:
-                raise DiscoveryError(f"Failed to load {path}: {e}") from e
-            logger.debug(f"Failed to load pipeline from {path}: {e}")
+                raise DiscoveryError(
+                    display.compose(
+                        "Failed to load {path}: {error}", path=path, error=display.text_of(e)
+                    )
+                ) from e
+            logger.debug(
+                display.compose(
+                    "Failed to load pipeline from {path}: {error}",
+                    path=path,
+                    error=display.text_of(e),
+                )
+            )
             pipeline = None
         if pipeline is not None:
             try:

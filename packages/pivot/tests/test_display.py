@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import math
 import pathlib
+import pickle
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
+import cloudpickle
 import pytest
 
 from pivot import display
@@ -260,9 +262,95 @@ def test_escape_control_keeps_marks_joiners_soft_hyphens_and_rtl_text(
 
 
 def test_safe_message_escapes_then_redacts() -> None:
-    """A log line keeps its layout, loses its control characters and hides its credentials."""
+    """Opaque LF is outside text; only a composed template supplies authored layout."""
     message = "Failed:\n  https://user:token@host/x\ttail\x1b[31m"
-    assert display.safe_message(message) == "Failed:\n  https://***@host/x\\x09tail\\x1b[31m"
+    assert display.safe_message(message) == "Failed:\\x0a  https://***@host/x\\x09tail\\x1b[31m"
+    composed = display.compose("Failed:\n  {url}", url="https://user:token@host/x\ttail\x1b[31m")
+    assert composed == message
+    assert display.safe_message(composed) == "Failed:\n  https://***@host/x\\x09tail\\x1b[31m"
+
+
+def test_composed_message_nested_join_keeps_only_authored_layout() -> None:
+    child = display.compose("Child:\n  {path}", path="a\nb\rc\td\x1b\u202e")
+    message = display.compose(
+        "Errors:\n{children}\nEnd", children=display.join("\n", ["", child, "other\nfield", ""])
+    )
+    assert str(message) == "Errors:\n\nChild:\n  a\nb\rc\td\x1b\u202e\nother\nfield\n\nEnd"
+    assert display.safe_message(message) == (
+        "Errors:\n\nChild:\n  a\\x0ab\\x0dc\\x09d\\x1b\\u202e\nother\\x0afield\n\nEnd"
+    )
+    assert display.join("\n", []) == ""
+    assert display.safe_message(display.join("\n", [])) == ""
+
+
+class _Converted:
+    @override
+    def __str__(self) -> str:
+        return "a\nb"
+
+    @override
+    def __repr__(self) -> str:
+        return "<a\nb>"
+
+
+class _FailedConversion:
+    @override
+    def __str__(self) -> str:
+        raise ValueError("conversion failed")
+
+
+def test_composed_message_converts_before_escaping_and_preserves_raw_format() -> None:
+    message = display.compose(
+        "{value!s}|{value!r}|{path!r}|{path!a}|{path:>5.2}|{number:08.2f}|\\x0a|{{literal}}",
+        value=_Converted(),
+        path="a\nbé",
+        number=2.5,
+    )
+    assert str(message) == "a\nb|<a\nb>|'a\\nbé'|'a\\nb\\xe9'|   a\n|00002.50|\\x0a|{literal}"
+    assert display.safe_message(message) == (
+        "a\\x0ab|<a\\x0ab>|'a\\nbé'|'a\\nb\\xe9'|   a\\x0a|00002.50|\\x0a|{literal}"
+    )
+
+
+def test_composed_message_nested_string_and_repr_conversions() -> None:
+    child = display.compose("Child:\n{x}", x="a\nb")
+    message = display.compose("{child}|{child!s}|{child!r}", child=child)
+    assert str(message) == "Child:\na\nb|Child:\na\nb|'Child:\\na\\nb'"
+    assert display.safe_message(message) == ("Child:\na\\x0ab|Child:\na\\x0ab|'Child:\\na\\nb'")
+
+
+def test_composed_message_none_missing_and_failed_conversion() -> None:
+    assert display.compose("{value}", value=None) == "None"
+    assert display.safe_message(display.compose("{value:04d}", value=7)) == "0007"
+    with pytest.raises(KeyError, match="missing"):
+        display.compose("{missing}")
+    with pytest.raises(ValueError, match="^conversion failed$"):
+        display.compose("{value!s}", value=_FailedConversion())
+    with pytest.raises(ValueError, match="Unknown format code"):
+        display.compose("{value:d}", value="not a number")
+
+
+@pytest.mark.parametrize("serializer", [pickle, cloudpickle], ids=["pickle", "cloudpickle"])
+def test_composed_message_pickle_json_and_identity_keep_raw_values(serializer: object) -> None:
+    child = display.compose("Child:\n{x}", x="a\nb")
+    message = display.compose("Message:\n{child}", child=child)
+    raw = "Message:\nChild:\na\nb"
+    terminal = "Message:\nChild:\na\\x0ab"
+    restored = (
+        pickle.loads(pickle.dumps(message))
+        if serializer is pickle
+        else pickle.loads(cloudpickle.dumps(message))
+    )
+    assert restored == raw
+    assert str(restored) == raw
+    assert hash(restored) == hash(raw)
+    assert display.safe_message(restored) == terminal
+    assert display.safe_message(message) == terminal
+    assert display.safe_message(display.safe_message(message)) == terminal
+    data = {message: [message, child, "a\nb", r"a\x0ab"]}
+    assert display.to_json(data) == json.dumps(data)
+    assert json.loads(display.to_json(data)) == {raw: [raw, "Child:\na\nb", "a\nb", r"a\x0ab"]}
+    assert "a\nb" != r"a\x0ab"
 
 
 def test_escape_markup_escapes_controls_and_markup() -> None:

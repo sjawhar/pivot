@@ -33,11 +33,11 @@ class NoPipelineError(exceptions.PivotError):
 
     @override
     def format_user_message(self) -> str:
-        return (
+        return display.compose(
             "No pipeline definition found.\n"
-            "\n"
-            "This command requires a pipeline to be defined in one of:\n"
-            "  - pipeline.py"
+            + "\n"
+            + "This command requires a pipeline to be defined in one of:\n"
+            + "  - pipeline.py"
         )
 
 
@@ -232,13 +232,20 @@ def refuse_template_output_targets(targets: list[str]) -> None:
             continue
         name = declared[path].producer
         instance = registry.instantiate(pipeline.get_template(name), "<key>", "<key>")
-        written = ", ".join(str(store_mod.relative_output_path(out)) for out in instance["outs"])
+        written = display.join(
+            ", ", [str(store_mod.relative_output_path(out)) for out in instance["outs"]]
+        )
         refusals.append(
-            f"'{target}' is the output path of mapped stage '{name}', which no stage writes: "
-            + f"each instance writes its own ({written})"
+            display.compose(
+                "'{target}' is the output path of mapped stage '{name}', which no stage writes: "
+                + "each instance writes its own ({written})",
+                target=target,
+                name=name,
+                written=written,
+            )
         )
     if refusals:
-        raise click.ClickException("\n".join(refusals))
+        raise click.ClickException(display.join("\n", refusals))
 
 
 def mapped_target_names(targets: list[str], result: Expansion) -> list[str]:

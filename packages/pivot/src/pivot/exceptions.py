@@ -4,6 +4,8 @@ from collections.abc import Collection
 from difflib import get_close_matches
 from typing import ClassVar, override
 
+from pivot import display
+
 # Fuzzy matching constants
 _FUZZY_CUTOFF = 0.6
 _FUZZY_MIN_LENGTH = 3
@@ -21,8 +23,9 @@ class PivotError(Exception):
     """Base exception for Pivot errors."""
 
     def format_user_message(self) -> str:
-        """Format a user-friendly error message."""
-        return str(self)
+        """Format a user-friendly error message: its text, a composed message kept as such
+        (``display.text_of``)."""
+        return display.text_of(self)
 
     def get_suggestion(self) -> str | None:
         """Return actionable suggestion for resolving the error."""
@@ -110,22 +113,29 @@ class DependencyNotFoundError(DAGError):
         self._directory = directory
         self._directory_display = directory_display
         if input_path is None:
-            message = (
-                f"Stage '{stage}' depends on '{dep}' which is not produced by any stage "
-                + "and does not exist on disk"
+            message = display.compose(
+                "Stage '{stage}' depends on '{dep}' which is not produced by any stage "
+                + "and does not exist on disk",
+                stage=stage,
+                dep=dep,
             )
         else:
             display_path = input_path_display or str(input_path)
             if directory is None:
-                message = (
-                    f"Stage '{stage}' depends on input '{dep}' (path {display_path}), "
-                    + "which does not exist"
+                message = display.compose(
+                    "Stage '{stage}' depends on input '{dep}' (path {path}), which does not exist",
+                    stage=stage,
+                    dep=dep,
+                    path=display_path,
                 )
             else:
-                message = (
-                    f"Stage '{stage}' depends on directory '{dep}' "
-                    + f"(path {directory_display or directory}), which holds tracked file "
-                    + f"'{display_path}' that does not exist"
+                message = display.compose(
+                    "Stage '{stage}' depends on directory '{dep}' (path {directory}), which "
+                    + "holds tracked file '{path}' that does not exist",
+                    stage=stage,
+                    dep=dep,
+                    directory=directory_display or directory,
+                    path=display_path,
                 )
         super().__init__(message)
 
@@ -147,9 +157,9 @@ class DependencyNotFoundError(DAGError):
 
     @override
     def format_user_message(self) -> str:
-        msg = str(self)
+        msg = display.text_of(self)
         if match := _fuzzy_suggest(self._dep, self._available):
-            msg += f"\n  Did you mean: '{match}'?"
+            msg = display.compose("{msg}\n  Did you mean: '{match}'?", msg=msg, match=match)
         return msg
 
     @override
@@ -200,10 +210,12 @@ class MultipleDependencyError(DAGError):
 
     @override
     def format_user_message(self) -> str:
-        lines = [f"{len(self._errors)} missing dependency error(s):"]
-        for err in self._errors:
-            lines.append(f"  - {err.format_user_message()}")
-        return "\n".join(lines)
+        header = display.compose("{count} missing dependency error(s):", count=len(self._errors))
+        lines = [
+            display.compose("  - {message}", message=err.format_user_message())
+            for err in self._errors
+        ]
+        return display.join("\n", [header, *lines])
 
     @override
     def get_suggestion(self) -> str:
@@ -227,22 +239,32 @@ class StageNotFoundError(DAGError):
     ) -> None:
         self._unknown = unknown_stages
         self._available = available_stages or []
-        super().__init__(f"Unknown stage(s): {', '.join(unknown_stages)}")
+        super().__init__(
+            display.compose("Unknown stage(s): {names}", names=display.join(", ", unknown_stages))
+        )
 
     @override
     def format_user_message(self) -> str:
-        msg = str(self)
+        msg = display.text_of(self)
         if self._available:
             # Limit to 3 suggestions to avoid overwhelming output
             suggestions = [
-                f"'{u}' -> '{m}'"
+                display.compose("'{unknown}' -> '{match}'", unknown=u, match=m)
                 for u in self._unknown[:3]
                 if (m := _fuzzy_suggest(u, self._available))
             ]
             if suggestions:
-                msg += f"\n  Did you mean: {', '.join(suggestions)}?"
+                msg = display.compose(
+                    "{msg}\n  Did you mean: {suggestions}?",
+                    msg=msg,
+                    suggestions=display.join(", ", suggestions),
+                )
                 if len(self._unknown) > 3:
-                    msg += f"\n  (showing first 3 of {len(self._unknown)} unknown stages)"
+                    msg = display.compose(
+                        "{msg}\n  (showing first 3 of {count} unknown stages)",
+                        msg=msg,
+                        count=len(self._unknown),
+                    )
         return msg
 
     @override
@@ -265,9 +287,16 @@ class TargetsLeftOutError(DAGError):
     def __init__(self, causes: dict[str, DependencyNotFoundError]) -> None:
         self._causes = causes
         noun = "target" if len(causes) == 1 else "targets"
-        lines = [f"The run left out {len(causes)} {noun} for a missing input:"]
-        lines.extend(f"  - {target}: {cause}" for target, cause in causes.items())
-        super().__init__("\n".join(lines))
+        lines = [
+            display.compose(
+                "The run left out {count} {noun} for a missing input:", count=len(causes), noun=noun
+            )
+        ]
+        lines.extend(
+            display.compose("  - {target}: {cause}", target=target, cause=display.text_of(cause))
+            for target, cause in causes.items()
+        )
+        super().__init__(display.join("\n", lines))
 
     @override
     def get_suggestion(self) -> str:
@@ -492,7 +521,14 @@ class TrackedFileMissingError(CacheError):
             notes = [self._overlaps[path]] if path in self._overlaps else []
             if path in failed:
                 notes.append("its restore failed")
-            lines.append(f"  - {path}: {'; '.join(notes)}" if notes else f"  - {path}")
+            if notes:
+                lines.append(
+                    display.compose(
+                        "  - {path}: {notes}", path=path, notes=display.join("; ", notes)
+                    )
+                )
+            else:
+                lines.append(display.compose("  - {path}", path=path))
         if not self._checkout_attempted:
             reason = "These files are tracked by Pivot but don't exist on disk."
         elif not failed:
@@ -504,12 +540,16 @@ class TrackedFileMissingError(CacheError):
                 "A 'Cannot restore' warning above names the cause of each restore that failed. "
                 + "The other files are not in local cache."
             )
-        missing_list = "\n".join(lines)
-        message = f"The following tracked files are missing:\n{missing_list}\n\n{reason}"
+        message = display.compose(
+            "The following tracked files are missing:\n{missing}\n\n{reason}",
+            missing=display.join("\n", lines),
+            reason=reason,
+        )
         if self._overlaps:
-            message += (
-                "\nPivot does not run a stage whose output overlaps a file above. "
-                + "That stage replaces its output when it runs."
+            message = display.compose(
+                "{message}\nPivot does not run a stage whose output overlaps a file above. "
+                + "That stage replaces its output when it runs.",
+                message=message,
             )
         return message
 
@@ -520,7 +560,11 @@ class TrackedFileMissingError(CacheError):
                 return "Fix what each 'Cannot restore' warning above names, then run again"
             return "Run 'pivot pull' to fetch from remote storage"
         if len(self._missing) == 1:
-            return f"Run 'pivot checkout {self._missing[0]}' to restore, or 'pivot checkout --only-missing' to restore all missing files"
+            return display.compose(
+                "Run 'pivot checkout {path}' to restore, or 'pivot checkout --only-missing' to "
+                + "restore all missing files",
+                path=self._missing[0],
+            )
         return "Run 'pivot checkout --only-missing' to restore missing files, or 'pivot run --checkout-missing' to restore and run"
 
     @override
@@ -652,7 +696,7 @@ class StateDirTargetError(ConfigError):
 
     @override
     def __reduce__(self) -> tuple[type, tuple[str, pathlib.Path, bool]]:
-        return (self.__class__, (str(self), self.path, self.fallback))
+        return (self.__class__, (display.text_of(self), self.path, self.fallback))
 
 
 class ConfigValidationError(ConfigError):
@@ -702,13 +746,14 @@ class PipelineNotFoundError(PivotError):
 def describe_error(error: BaseException) -> str:
     """The text a user reads for ``error``, never a Python repr.
 
-    A PivotError keeps its own message. An OSError is the operating system's message and the
-    path or paths it names, with no exception class: ``<strerror>: <path>``,
-    ``<strerror>: <path> -> <path2>``, or ``<strerror>`` when it names no path; one raised with
-    its own message and no error number keeps that message. Any other exception is one pivot did
-    not expect, named by its type: ``Unexpected <type>: <message>``.
+    A PivotError keeps its own message, a composed one kept as such (``display.text_of``). An
+    OSError is the operating system's message and the path or paths it names, with no exception
+    class: ``<strerror>: <path>``, ``<strerror>: <path> -> <path2>``, or ``<strerror>`` when it
+    names no path; one raised with its own message and no error number keeps that message. Any
+    other exception is one pivot did not expect, named by its type: ``Unexpected <type>:
+    <message>``.
     """
-    message = str(error)
+    message = display.text_of(error)
     if isinstance(error, PivotError):
         return message or type(error).__name__
     if isinstance(error, OSError):
@@ -719,7 +764,9 @@ def describe_error(error: BaseException) -> str:
         if message:
             return message
     kind = type(error).__name__
-    return f"Unexpected {kind}: {message}" if message else f"Unexpected {kind}"
+    if not message:
+        return f"Unexpected {kind}"
+    return display.compose("Unexpected {kind}: {message}", kind=kind, message=message)
 
 
 def _path_text(name: object) -> str:

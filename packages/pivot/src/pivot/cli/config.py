@@ -297,13 +297,13 @@ def config_set(key: str, value: str, use_global: bool) -> None:
     try:
         validated = config.validate_config_value(key, value)
     except exceptions.ConfigValidationError as e:
-        raise click.ClickException(str(e)) from e
+        raise click.ClickException(display.text_of(e)) from e
 
     scope = config.ConfigScope.GLOBAL if use_global else config.ConfigScope.LOCAL
     try:
         notices = config.set_config_value(key, validated, scope)
     except exceptions.ConfigValidationError as e:
-        raise click.ClickException(str(e)) from e
+        raise click.ClickException(display.text_of(e)) from e
     for notice in notices:
         click.echo(notice)
     shown = _redact_default_remote(validated) if key == "default_remote" else validated

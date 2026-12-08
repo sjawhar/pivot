@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 import xxhash
 import yaml
 
-from pivot import config, exceptions, git, project, types, yaml_config
+from pivot import config, display, exceptions, git, project, types, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, naming, ownership, state, track
 from pivot.types import HashInfo, is_dir_hash
@@ -337,8 +337,8 @@ def _replace_checked[T](
 def _reason(error: exceptions.PivotError | OSError) -> str:
     """``error``'s message, followed on the next line by the tip a pivot error carries."""
     if isinstance(error, exceptions.PivotError) and (tip := error.get_suggestion()):
-        return f"{error}\n  Tip: {tip}"
-    return str(error)
+        return display.compose("{message}\n  Tip: {tip}", message=display.text_of(error), tip=tip)
+    return display.text_of(error)
 
 
 def _download_error(failed: list[TransferResult]) -> exceptions.RemoteError:

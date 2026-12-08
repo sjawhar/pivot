@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import click
 
-from pivot import exceptions
+from pivot import display, exceptions
 
 
 def format_pivot_error(e: exceptions.PivotError) -> str:
-    """Format one PivotError and its actionable suggestion."""
+    """Format one PivotError and its actionable suggestion, each kept composed."""
     message = e.format_user_message()
     if suggestion := e.get_suggestion():
-        message = f"{message}\n\nTip: {suggestion}"
+        message = display.compose(
+            "{message}\n\nTip: {suggestion}", message=message, suggestion=suggestion
+        )
     return message
 
 
@@ -27,7 +29,7 @@ def format_unhandled_error(error: BaseException) -> str:
     type. Never a Python repr.
     """
     if isinstance(error, BaseExceptionGroup):
-        return "\n".join(format_unhandled_error(inner) for inner in error.exceptions)
+        return display.join("\n", [format_unhandled_error(inner) for inner in error.exceptions])
     if isinstance(error, exceptions.PivotError):
         return format_pivot_error(error)
     if isinstance(error, click.ClickException):

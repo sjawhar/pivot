@@ -302,7 +302,7 @@ def ensure_stages_registered(*, all_pipelines: bool = False) -> None:
             cli_decorators.store_pipeline_in_context(pipeline)
             logger.info(f"Loaded pipeline: {pipeline.name}")
     except discovery.DiscoveryError as e:
-        raise click.ClickException(str(e)) from e
+        raise click.ClickException(display.text_of(e)) from e
 
 
 def validate_tui_log(

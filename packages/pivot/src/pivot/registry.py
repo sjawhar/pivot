@@ -22,7 +22,7 @@ import pygtrie
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
-from pivot import exceptions, fingerprint, loaded_source, project, stage_def, types
+from pivot import display, exceptions, fingerprint, loaded_source, project, stage_def, types
 from pivot.storage import cache, lock
 from pivot.storage import store as store_mod
 
@@ -613,9 +613,13 @@ def _compute_fingerprint(
             read_submodules=fingerprint.read_submodules(result),
         )
     except Exception as exc:
-        message = fingerprint.without_stage_prefix(str(exc), stage_name)
+        message = fingerprint.without_stage_prefix(display.text_of(exc), stage_name)
         raise exceptions.PivotError(
-            f"Stage '{stage_name}': fingerprinting failed: {message}"
+            display.compose(
+                "Stage '{stage}': fingerprinting failed: {message}",
+                stage=stage_name,
+                message=message,
+            )
         ) from exc
 
 
@@ -693,7 +697,7 @@ def code_files(
     """
     files, errors = _placed_code_files(func, code_deps, root, stage_name)
     if errors:
-        raise exceptions.StageDefinitionError("\n".join(errors))
+        raise exceptions.StageDefinitionError(display.join("\n", errors))
     return files
 
 

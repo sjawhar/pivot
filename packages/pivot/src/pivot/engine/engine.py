@@ -24,6 +24,7 @@ import anyio.to_thread
 
 from pivot import (
     config,
+    display,
     exceptions,
     expansion,
     fingerprint,
@@ -87,7 +88,7 @@ from pivot.types import (
 
 if TYPE_CHECKING:
     import multiprocessing as mp
-    from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Collection, Iterator, Mapping
 
     import networkx as nx
     from anyio.abc import ObjectSendStream, TaskGroup
@@ -1062,7 +1063,7 @@ class Engine:
         return dict(self._left_out_targets)
 
     @contextlib.asynccontextmanager
-    async def reading_registry(self) -> AsyncIterator[None]:
+    async def reading_registry(self) -> AsyncGenerator[None]:
         """Hold off every change to the registry while the caller reads it in a worker thread:
         a run start removing the instances (``reset_expansions``) and an expansion adding them
         wait until the block ends."""
@@ -2079,7 +2080,7 @@ class Engine:
                     self._require_pipeline(), project.get_project_root()
                 )
             except pivot_exceptions.PipelineConfigError as exc:
-                await self._invalidate_pipeline([str(exc)])
+                await self._invalidate_pipeline([display.text_of(exc)])
                 return {}
         else:
             discovery.require_current_state_dirs(self._require_pipeline())
@@ -2308,7 +2309,7 @@ class Engine:
         except exceptions.ValidationError as exc:
             if not self._watches_filesystem():
                 raise
-            await self._invalidate_pipeline([str(exc)])
+            await self._invalidate_pipeline([display.text_of(exc)])
             return {}
         # A template holds no resource: it runs nothing, its instances do
         stage_resources.update({name: {} for name in run_templates})
@@ -2320,7 +2321,7 @@ class Engine:
         except (pivot_exceptions.ParamsError, pivot_exceptions.PipelineConfigError) as exc:
             if not self._watches_filesystem():
                 raise
-            await self._invalidate_pipeline([str(exc)])
+            await self._invalidate_pipeline([display.text_of(exc)])
             return {}
         checkout_modes = config.get_checkout_mode_order()
         self._current_overrides = overrides
@@ -3938,20 +3939,22 @@ class Engine:
                 try:
                     _ = await anyio.to_thread.run_sync(pipeline.ensure_fingerprint, stage_name)
                 except exceptions.PivotError as exc:
-                    errors.append(str(exc))
+                    errors.append(display.text_of(exc))
         try:
             _ = parameters.load_params_yaml(pipeline)
         except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
-            errors.append(str(exc))
+            errors.append(display.text_of(exc))
         if errors:
             await self._invalidate_pipeline(errors)
 
     async def _invalidate_pipeline(self, errors: list[str]) -> None:
         """Mark the loaded pipeline invalid: log and report ``errors``; nothing runs until a fix."""
-        self._pipeline_error = "\n".join(errors)
+        self._pipeline_error = display.join("\n", errors)
         condition = {"pivot_condition": (PIPELINE_ERROR_CONDITION, self._pipeline_error)}
         for error in errors:
-            _logger.warning(f"Pipeline invalid: {error}", extra=condition)
+            _logger.warning(
+                display.compose("Pipeline invalid: {error}", error=error), extra=condition
+            )
         _logger.error("Pipeline invalid - waiting for fix", extra=condition)
         await self._emit_pipeline_error(self._pipeline_error)
 
@@ -4224,7 +4227,7 @@ class Engine:
                     reasons.append(f"{name}: {reason}")
                 _logger.info(
                     "No target of this watch session is left after the reload (%s)",
-                    "; ".join(reasons),
+                    display.join("; ", reasons),
                 )
 
         if stages:
@@ -4413,7 +4416,7 @@ class Engine:
                 lambda: self._load_pipeline(root)
             )
         except Exception as e:
-            return self._reject_reload(old_pipeline, [str(e)])
+            return self._reject_reload(old_pipeline, [display.text_of(e)])
         if new_pipeline is None:
             return self._reject_reload(old_pipeline, ["No pipeline found during reload"])
         if errors:
@@ -4448,7 +4451,9 @@ class Engine:
             try:
                 named = discovery.load_pipeline_from_path(path, beside_discovered=True, strict=True)
             except (discovery.DiscoveryError, exceptions.PivotError) as exc:
-                errors.append(f"{path}: {exc}")
+                errors.append(
+                    display.compose("{path}: {error}", path=path, error=display.text_of(exc))
+                )
                 continue
             if named is None:
                 continue
@@ -4458,26 +4463,30 @@ class Engine:
                 try:
                     new_pipeline.include(named)
                 except exceptions.PivotError as exc:
-                    errors.append(f"{path}: {exc}")
+                    errors.append(
+                        display.compose("{path}: {error}", path=path, error=display.text_of(exc))
+                    )
         with fingerprint.fingerprint_pass():
             for stage_name in new_pipeline.list_stages():
                 try:
                     _ = new_pipeline.ensure_fingerprint(stage_name)
                 except exceptions.PivotError as exc:
-                    errors.append(str(exc))
+                    errors.append(display.text_of(exc))
         try:
             _ = parameters.load_params_yaml(new_pipeline)
         except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
-            errors.append(str(exc))
+            errors.append(display.text_of(exc))
         return new_pipeline, errors, file_stages
 
     def _reject_reload(self, old_pipeline: registry.PipelineLike | None, errors: list[str]) -> str:
         """Keep the last loaded pipeline but mark it invalid; return the error message."""
         self._pipeline = old_pipeline
-        self._pipeline_error = "\n".join(errors)
+        self._pipeline_error = display.join("\n", errors)
         condition = {"pivot_condition": (PIPELINE_ERROR_CONDITION, self._pipeline_error)}
         for error in errors:
-            _logger.warning(f"Pipeline invalid: {error}", extra=condition)
+            _logger.warning(
+                display.compose("Pipeline invalid: {error}", error=error), extra=condition
+            )
         return self._pipeline_error
 
     async def _emit_reload_event(self, old_stages: dict[str, RegistryStageInfo]) -> None:

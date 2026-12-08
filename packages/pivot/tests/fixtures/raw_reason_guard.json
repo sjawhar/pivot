@@ -6,7 +6,7 @@
   "rich_detail": [
     "          [dim red]The following tracked files are missing:[/dim red]",
     "          [dim red]  - a[/dim red]",
-    "          [dim red]b\\x0dc\\x09d\\x1b\\[31mRED\\u202e[/dim red]",
+    "          [dim red]b\\x0dc\\x09d\\x1b[31mRED\\u202e[/dim red]",
     "          [dim red][/dim red]",
     "          [dim red]These files are tracked by Pivot but don't exist on disk.[/dim red]"
   ],

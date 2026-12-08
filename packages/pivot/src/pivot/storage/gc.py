@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict, cast
 import lmdb
 import yaml
 
-from pivot import exceptions, project, run_history, yaml_config
+from pivot import display, exceptions, project, run_history, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, member_skip, naming, state, track
 from pivot.storage import mounts as mounts_mod
@@ -165,8 +165,9 @@ class GcResult(TypedDict):
 
 
 # What the user can do about each kind of refusal over a project gc cannot read. Each refusal
-# names its own remedy: deleting a register entry is right only for a project that is gone.
-REMEDY_REGISTER = (
+# names its own remedy: deleting a register entry is right only for a project that is gone. Each
+# is composed (``display.compose``), so its own line breaks stay where a refusal shows it.
+REMEDY_REGISTER = display.compose(
     "That project may hold outputs this run would remove. Restore access to it, or, for a "
     + "project that is gone\nfor good, delete the register entry named above."
 )
@@ -175,12 +176,12 @@ REMEDY_ACCESS = (
     + "again."
 )
 REMEDY_CONFIG = "Fix that project's configuration, then collect again."
-REMEDY_RECORD = (
+REMEDY_RECORD = display.compose(
     "A record pivot cannot fully read may name any object in this cache. Fix or resolve that "
     + "record\n(finish the merge that left it, or restore it from git), then collect again; or "
     + "collect with the\npivot that wrote it."
 )
-REMEDY_LISTING = (
+REMEDY_LISTING = display.compose(
     "That directory's files are unknown until its listing is back. Restore the listing from "
     + "git, or\ncheck the directory out or track it again, then collect again."
 )
@@ -608,14 +609,16 @@ def read_register(
 
 def refusal_external(cache_dir: pathlib.Path, project_root: pathlib.Path) -> str:
     """What a collection says when an external cache records no project that uses it."""
-    return (
-        f"Refusing to collect {cache_dir}: it is outside this project\n"
-        f"({project_root}), so other projects can hold outputs\n"
-        "in it, and the cache records no project that uses it. Name every project that shares "
-        "this cache; pivot\nrecords them under <cache>/projects/ and later runs need no flag:\n"
-        "  pivot gc --projects /path/to/other-project --projects /path/to/another\n"
-        "If this project is the only user, run: pivot gc --projects .\n"
-        "Nothing was removed."
+    return display.compose(
+        "Refusing to collect {cache_dir}: it is outside this project\n"
+        + "({project_root}), so other projects can hold outputs\n"
+        + "in it, and the cache records no project that uses it. Name every project that shares "
+        + "this cache; pivot\nrecords them under <cache>/projects/ and later runs need no flag:\n"
+        + "  pivot gc --projects /path/to/other-project --projects /path/to/another\n"
+        + "If this project is the only user, run: pivot gc --projects .\n"
+        + "Nothing was removed.",
+        cache_dir=cache_dir,
+        project_root=project_root,
     )
 
 
@@ -623,21 +626,24 @@ def refusal_unshared_store(cache_dir: pathlib.Path, layout: naming.StoreLayout) 
     """What a collection says when the cache's object store is the root of a mount of its own,
     so that the register cannot follow it (``naming.StoreLayout.unshared``): ``files/`` is
     itself a mount point, or a link to one. Writers refuse it with the same text."""
-    return (
-        f"Refusing to collect {cache_dir}: "
-        + naming.unshared_store_problem(cache_dir, layout)
-        + "\nNothing was removed."
+    return display.compose(
+        "Refusing to collect {cache_dir}: {problem}\nNothing was removed.",
+        cache_dir=cache_dir,
+        problem=naming.unshared_store_problem(cache_dir, layout),
     )
 
 
 def refusal_store_moved(snapshot: StoreSnapshot, reason: str) -> str:
     """What a collection says when the cache no longer resolves to the store it resolved at its
     start (``StoreSnapshot.check``)."""
-    return (
-        f"Refusing to go on collecting {snapshot.cache_dir}: {reason}. This collection read the "
-        f"register,\nthe records and the plan for the store {snapshot.object_root}, and removes "
-        "nothing once the\ncache's layout has changed under it: a files/ link re-pointed or a "
-        "store directory replaced\nwhile it ran. Run pivot gc again. Nothing further was removed."
+    return display.compose(
+        "Refusing to go on collecting {cache_dir}: {reason}. This collection read the "
+        + "register,\nthe records and the plan for the store {object_root}, and removes "
+        + "nothing once the\ncache's layout has changed under it: a files/ link re-pointed or a "
+        + "store directory replaced\nwhile it ran. Run pivot gc again. Nothing further was removed.",
+        cache_dir=snapshot.cache_dir,
+        reason=reason,
+        object_root=snapshot.object_root,
     )
 
 
@@ -648,11 +654,13 @@ def scope_label(scope: ProjectScope) -> str:
 
 def refusal_not_a_project(cache_dir: pathlib.Path, path: pathlib.Path) -> str:
     """What a collection says when a ``--projects`` path is not a pivot project it can read."""
-    return (
-        f"Refusing to collect {cache_dir}: --projects {path} is not a pivot project; it has "
-        "no readable .pivot\nstate directory, so it names no records and cannot protect "
-        "anything in this cache. Name every\nproject that shares this cache by its root (the "
-        "directory that holds .pivot). Nothing was removed."
+    return display.compose(
+        "Refusing to collect {cache_dir}: --projects {path} is not a pivot project; it has "
+        + "no readable .pivot\nstate directory, so it names no records and cannot protect "
+        + "anything in this cache. Name every\nproject that shares this cache by its root (the "
+        + "directory that holds .pivot). Nothing was removed.",
+        cache_dir=cache_dir,
+        path=path,
     )
 
 
@@ -662,12 +670,20 @@ def refusal_unreadable(
     """What a collection says when a project the cache records cannot be read, ending with
     ``remedy`` (one of the ``REMEDY_*`` texts, for the kind of refusal)."""
     lines = [
-        f"Refusing to collect {cache_dir}: it records {recorded} projects and "
-        + f"{len(unreadable)} cannot be read:"
+        display.compose(
+            "Refusing to collect {cache_dir}: it records {recorded} projects and "
+            + "{count} cannot be read:",
+            cache_dir=cache_dir,
+            recorded=recorded,
+            count=len(unreadable),
+        )
     ]
-    lines.extend(f"  {label}: {reason}" for label, reason in unreadable)
-    lines.append(f"{remedy} Nothing was removed.")
-    return "\n".join(lines)
+    lines.extend(
+        display.compose("  {label}: {reason}", label=label, reason=reason)
+        for label, reason in unreadable
+    )
+    lines.append(display.compose("{remedy} Nothing was removed.", remedy=remedy))
+    return display.join("\n", lines)
 
 
 def resolve_scopes(

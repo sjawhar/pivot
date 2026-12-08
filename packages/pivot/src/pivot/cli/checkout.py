@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 import click
 import lmdb
 
-from pivot import config, exceptions, project, registry, types
+from pivot import config, display, exceptions, project, registry, types
 from pivot.cli import completion
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
@@ -21,7 +21,7 @@ from pivot.storage import cache, listing, lock, ownership, state, track
 from pivot.types import HashInfo, is_dir_hash
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Generator, Iterable, Mapping
 
 
 RestoreResult = Literal["restored", "skipped", "missing"]
@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 @contextlib.contextmanager
 def _open_hash_cache_for_checkout(
     state_dir: pathlib.Path | None,
-) -> Iterator[state.StateDB | None]:
+) -> Generator[state.StateDB | None]:
     """Yield the optional checkout hash cache without preventing a restore.
 
     Checkout worked before file-hash caching, so a damaged or otherwise inaccessible database
@@ -248,7 +248,7 @@ def _restore_targets(
         project.get_project_root(), (target["replacement"] for target in targets.values())
     )
     if refusal is not None:
-        raise click.ClickException(str(refusal))
+        raise click.ClickException(display.text_of(refusal))
     return targets
 
 
@@ -256,7 +256,7 @@ def _refuse(targets: Iterable[ownership.ForcedRestore]) -> None:
     """Fail, naming every refused target, if restoring these would remove a user's file."""
     refusal = ownership.forced_restore_refusal(project.get_project_root(), targets)
     if refusal is not None:
-        raise click.ClickException(str(refusal))
+        raise click.ClickException(display.text_of(refusal))
 
 
 def _refuse_swap(target: ownership.ForcedRestore, entry: pathlib.Path) -> None:
@@ -488,7 +488,7 @@ async def _checkout_files_async(
             immediate_errors.append(e)
         except exceptions.OutputOwnershipError as e:
             # A swap's refusal (_refuse_swap), reported with the other immediate failures
-            immediate_errors.append(click.ClickException(str(e)))
+            immediate_errors.append(click.ClickException(display.text_of(e)))
 
     # Anything else a restore raises leaves as an exception group, which the command's error
     # handler words (cli/decorators.py).
@@ -498,8 +498,8 @@ async def _checkout_files_async(
 
     # Re-raise immediate failures (all of them, aggregated)
     if immediate_errors:
-        msgs = [str(e.message) for e in immediate_errors]
-        raise click.ClickException("\n".join(msgs))
+        msgs = [e.message for e in immediate_errors]
+        raise click.ClickException(display.join("\n", msgs))
 
     return outcomes
 

@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict
 
 import lmdb
 
-from pivot import config, exceptions, project, types
+from pivot import config, display, exceptions, project, types
 from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
 from pivot.storage import cache, listing, lock, naming, path_forms, state, track
@@ -679,7 +679,13 @@ def ownership_error(
     project_root: pathlib.Path, overlaps: Sequence[OutputOverlap]
 ) -> exceptions.OutputOwnershipError:
     """The refusal naming each overlap; its first and last lines fit the kinds of path replaced."""
-    details = "\n".join(f"  - {_describe(overlap, project_root)}" for overlap in overlaps)
+    details = display.join(
+        "\n",
+        [
+            display.compose("  - {item}", item=_describe(overlap, project_root))
+            for overlap in overlaps
+        ],
+    )
     kinds = {overlap["replacement"]["kind"] for overlap in overlaps}
     if kinds == {ReplacementKind.DESTINATION}:
         header = "Refusing to replace a path that holds user-owned files:"
@@ -699,7 +705,11 @@ def ownership_error(
             "Move each tracked path and its sidecar outside every stage output and every "
             + "restored path (for example under data/raw/), then rerun."
         )
-    return exceptions.OutputOwnershipError(f"{header}\n{details}\n{remedy}")
+    return exceptions.OutputOwnershipError(
+        display.compose(
+            "{header}\n{details}\n{remedy}", header=header, details=details, remedy=remedy
+        )
+    )
 
 
 def _restored_listing(target: ForcedRestore) -> listing.DirListing | None:
@@ -872,14 +882,21 @@ def control_path_refusal(
                 )
         if control is not None:
             refused.append(
-                f"  - '{display_path(path, root)}' overlaps control path '{display_path(control, root)}'"
+                display.compose(
+                    "  - '{path}' overlaps control path '{control}'",
+                    path=display_path(path, root),
+                    control=display_path(control, root),
+                )
             )
     if not refused:
         return None
     return exceptions.OutputOwnershipError(
-        "Refusing to restore Git or Pivot control paths, even with --force:\n"
-        + "\n".join(refused)
-        + "\nChoose a data path outside metadata; correct its .pvt sidecar or stage output declaration."
+        display.compose(
+            "Refusing to restore Git or Pivot control paths, even with --force:\n{refused}\n"
+            + "Choose a data path outside metadata; correct its .pvt sidecar or stage output "
+            + "declaration.",
+            refused=display.join("\n", refused),
+        )
     )
 
 

@@ -1,14 +1,24 @@
 from __future__ import annotations
 
+import collections.abc
+import contextlib
 import contextvars
+import copy
 import importlib
+import linecache
 import logging
 import sys
-from typing import TextIO, TypedDict, override
+import traceback
+import warnings
+from typing import IO, TYPE_CHECKING, Any, TextIO, TypedDict, cast, override
 
 import click
 
 from pivot import display
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from types import TracebackType
 
 # Command categories for organized help output
 COMMAND_CATEGORIES = {
@@ -105,33 +115,146 @@ class CliContext(TypedDict):
     quiet: bool
 
 
+class _ShownError(click.ClickException):
+    """A Click error as the plain CLI shows it: its message, with Click's late fields filled in,
+    passed through ``display.safe_message``. ``error`` is the error raised; it is not changed."""
+
+    error: click.ClickException
+
+    def __init__(self, error: click.ClickException) -> None:
+        super().__init__(error.message)
+        self.error = error
+
+    @override
+    def format_message(self) -> str:
+        return display.safe_message(self.error.format_message())
+
+
+class _ShownUsageError(click.UsageError):
+    """A usage error as the plain CLI shows it: Click's usage and help hint, then its message,
+    late fields filled in, passed through ``display.safe_message``. ``error`` is the error
+    raised; it is not changed."""
+
+    error: click.UsageError
+
+    def __init__(self, error: click.UsageError) -> None:
+        super().__init__(error.message, error.ctx)
+        self.error = error
+
+    @override
+    def format_message(self) -> str:
+        return display.safe_message(self.error.format_message())
+
+    @override
+    def show(self, file: IO[Any] | None = None) -> None:
+        # An error that prints in its own way (Click's NoArgsIsHelpError prints the help) does so
+        if type(self.error).show is not click.UsageError.show:
+            self.error.show(file)
+            return
+        super().show(file)
+
+
+def _shown(error: click.ClickException) -> click.ClickException:
+    """``error`` as the plain CLI shows it, with its exit code; an error already shown that way,
+    or one with an exit code of its own, as it is."""
+    if isinstance(error, (_ShownError, _ShownUsageError)):
+        return error
+    shown = _ShownUsageError(error) if isinstance(error, click.UsageError) else _ShownError(error)
+    return shown if shown.exit_code == error.exit_code else error
+
+
+def _format_warning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    line: str | None = None,
+) -> str:
+    """``warnings.formatwarning`` for the plain CLI: Python's layout (``<file>:<line>:
+    <category>: <message>``, then the source line indented), with the file name, the category's
+    name, the message and the source line each escaped as outside text. The source line is read
+    by the raw file name, as Python reads it."""
+    if line is None:
+        line = linecache.getline(filename, lineno)
+    shown_message = display.safe_message(display.text_of(message))
+    shown = (
+        f"{display.escape_control(filename)}:{lineno}: "
+        + f"{display.escape_control(category.__name__)}: {shown_message}\n"
+    )
+    if line:
+        shown += f"  {display.escape_control(line.strip())}\n"
+    return shown
+
+
+@contextlib.contextmanager
+def _plain_warnings() -> Generator[None]:
+    """Show Python warnings with ``_format_warning`` for one invocation, then put back the
+    formatter it found, unless something else replaced it meanwhile. A nested invocation finds
+    ``_format_warning`` and puts it back, so the outer one keeps it."""
+    previous = warnings.formatwarning
+    warnings.formatwarning = _format_warning
+    try:
+        yield
+    finally:
+        if warnings.formatwarning is _format_warning:
+            warnings.formatwarning = previous
+
+
 class PivotGroup(click.Group):
-    """Custom Group with lazy command loading and categorized help."""
+    """Custom Group with lazy command loading and categorized help.
+
+    It is the plain CLI's terminal boundary: a Click error raised while parsing the command line
+    or running a command is shown through ``display.safe_message`` (``_ShownError``), and a
+    Python warning a command emits through ``_format_warning``.
+    """
+
+    @override
+    def main(self, *args: Any, **kwargs: Any) -> Any:
+        """Keep Click's non-standalone exception semantics for embedders."""
+        try:
+            return super().main(*args, **kwargs)
+        except (_ShownError, _ShownUsageError) as shown:
+            raise shown.error from None
 
     @override
     def list_commands(self, ctx: click.Context) -> list[str]:
         """Return all available command names."""
-        return sorted(_LAZY_COMMANDS.keys())
+        return sorted(_LAZY_COMMANDS.keys() | self.commands.keys())
 
     @override
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
-        """Lazily load and return a command by name."""
+        """Lazily load and return a command by name; a command added with ``add_command`` is
+        found as Click finds it."""
         if cmd_name not in _LAZY_COMMANDS:
-            return None
+            return super().get_command(ctx, cmd_name)
 
         module_path, attr_name, _help = _LAZY_COMMANDS[cmd_name]
         module = importlib.import_module(module_path)
         return getattr(module, attr_name)
 
     @override
+    def make_context(
+        self,
+        info_name: str | None,
+        args: list[str],
+        parent: click.Context | None = None,
+        **extra: Any,
+    ) -> click.Context:
+        """Parse the command line; an error in it is shown with its outside text escaped."""
+        try:
+            return super().make_context(info_name, args, parent, **extra)
+        except click.ClickException as error:
+            raise _shown(error) from error
+
+    @override
     def invoke(self, ctx: click.Context) -> object:
         """Run the command; an error it raises is printed with control characters escaped and
-        URL credentials hidden, wherever its message came from."""
-        try:
-            return super().invoke(ctx)
-        except click.ClickException as e:
-            e.message = display.safe_message(e.message)
-            raise
+        URL credentials hidden, wherever its message came from, and so is a Python warning."""
+        with _plain_warnings():
+            try:
+                return super().invoke(ctx)
+            except click.ClickException as error:
+                raise _shown(error) from error
 
     @override
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
@@ -186,11 +309,146 @@ class _StderrHandler(logging.StreamHandler[TextIO]):
 
 class _SafeFormatter(logging.Formatter):
     """Formats a record as its message (and traceback), safe to print: control characters
-    escaped except line breaks, URL credentials hidden."""
+    escaped, URL credentials hidden.
+
+    The message is ``display.percent_message`` of the record's ``msg`` and ``args``: a composed
+    message keeps its own line breaks, and every other text, a library's whole message included,
+    is escaped. A traceback is formatted from the exception (``_shown_traceback``), never from a
+    cached ``exc_text``; an ``exc_text`` or ``stack_info`` with no exception is escaped whole.
+    The record is shared with every other handler, so the formatter changes none of it: it
+    formats a copy.
+    """
 
     @override
     def format(self, record: logging.LogRecord) -> str:
-        return display.safe_message(super().format(record))
+        shown = copy.copy(record)
+        message = display.text_of(record.msg)
+        if record.args:
+            message = display.percent_message(message, record.args)
+        shown.msg = display.safe_message(message)
+        shown.args = ()
+        shown.exc_info = None
+        if record.exc_info:
+            shown.exc_text = _shown_traceback(record.exc_info[1], record.exc_info[2])
+        elif record.exc_text:
+            shown.exc_text = display.escape_control(record.exc_text)
+        if record.stack_info:
+            shown.stack_info = display.escape_control(record.stack_info)
+        return display.redact_url_credentials(super().format(shown))
+
+
+def _shown_traceback(error: BaseException | None, trace: TracebackType | None) -> str:
+    """The traceback ``logging.Formatter.formatException`` prints for ``error``, with each outside
+    text escaped before Python lays it out: each exception's message and notes, its type's name,
+    each frame's file name, function name and source lines, and a SyntaxError's file, text and
+    message, through the causes, contexts and groups. A composed message keeps its own line
+    breaks. Text with no control character prints as Python prints it.
+
+    It escapes a snapshot (``traceback.TracebackException``), never the exception. The fields it
+    replaces are Python 3.13's: ``_str`` holds the message ``format`` prints, and a frame's
+    source lines are read (``_original_lines``) by the raw file name before the frame is rebuilt
+    with the escaped name and the escaped lines.
+    """
+    if error is None:
+        return "NoneType: None"
+    snapshot = traceback.TracebackException(type(error), error, trace, compact=True)
+    pending: list[tuple[traceback.TracebackException, BaseException | None]] = [(snapshot, error)]
+    while pending:
+        node, exc = pending.pop()
+        _escape_snapshot(node, exc)
+        if node.__cause__ is not None and exc is not None:
+            pending.append((node.__cause__, exc.__cause__))
+        if node.__context__ is not None and exc is not None:
+            pending.append((node.__context__, exc.__context__))
+        if node.exceptions and isinstance(exc, BaseExceptionGroup):
+            pending.extend(zip(node.exceptions, exc.exceptions, strict=False))
+    text = "".join(snapshot.format())
+    return text.removesuffix("\n")
+
+
+def _escape_snapshot(node: traceback.TracebackException, error: BaseException | None) -> None:
+    """Escape the outside text of one exception's snapshot in place (``_shown_traceback``)."""
+    fields = vars(node)
+    printed = str(node)
+    message = _composed_text(error)
+    if message is not None and printed.startswith(message):
+        # The message, and any suggestion Python added after it ("Did you mean ...")
+        printed = display.safe_message(message) + display.escape_control(printed[len(message) :])
+    else:
+        printed = display.escape_control(printed)
+    fields["_str"] = printed
+    fields["__notes__"] = _shown_notes(fields["__notes__"])
+    for name in ("exc_type_qualname", "exc_type_module"):
+        value: object = fields[name]
+        if isinstance(value, str):
+            fields[name] = display.escape_control(value)
+    if isinstance(error, SyntaxError):
+        for name in ("filename", "msg"):
+            value = fields[name]
+            if isinstance(value, str):
+                fields[name] = display.escape_control(value)
+        source_text: object = fields["text"]
+        if isinstance(source_text, str):
+            source = source_text.rstrip("\n")
+            fields["text"] = display.escape_control(source) + source_text[len(source) :]
+    node.stack = traceback.StackSummary.from_list([_shown_frame(frame) for frame in node.stack])
+
+
+def _composed_text(error: BaseException | None) -> str | None:
+    """``display.text_of(error)``; None for no exception, or one whose ``str()`` fails (Python
+    prints its own placeholder for it)."""
+    if error is None:
+        return None
+    try:
+        return display.text_of(error)
+    except Exception:  # an exception's own __str__ may raise anything
+        return None
+
+
+def _shown_notes(notes: object) -> object:
+    """An exception's ``__notes__``, each note escaped as outside text (a composed note keeps its
+    line breaks). Python prints a ``__notes__`` that is not a sequence by its repr, as one note."""
+    if notes is None:
+        return None
+    if isinstance(notes, collections.abc.Sequence) and not isinstance(notes, (str, bytes)):
+        items = list[object](notes)
+    else:
+        items = [_repr_or_self(notes)]
+    return [_shown_note(note) for note in items]
+
+
+def _repr_or_self(value: object) -> object:
+    try:
+        return repr(value)
+    except Exception:  # Python prints its own placeholder for a repr that raises
+        return value
+
+
+def _shown_note(note: object) -> object:
+    if isinstance(note, str):
+        return display.safe_message(note)
+    try:
+        return display.escape_control(str(note))
+    except Exception:  # Python prints its own placeholder for a note whose str() raises
+        return note
+
+
+def _shown_frame(frame: traceback.FrameSummary) -> traceback.FrameSummary:
+    """``frame`` with its file name, function name and each source line escaped."""
+    lines = cast("str | None", getattr(frame, "_original_lines"))  # noqa: B009 - Python 3.13's property is absent from typeshed
+    shown_lines = (
+        None if lines is None else "\n".join(map(display.escape_control, lines.split("\n")))
+    )
+    return traceback.FrameSummary(
+        display.escape_control(frame.filename),
+        frame.lineno,
+        display.escape_control(frame.name),
+        lookup_line=False,
+        line=shown_lines,
+        end_lineno=frame.end_lineno,
+        colno=frame.colno,
+        end_colno=frame.end_colno,
+    )
 
 
 def _setup_logging(verbose: bool, quiet: bool) -> None:

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 import click
 
-from pivot import config, discovery, git, project
+from pivot import config, discovery, display, git, project
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.storage import cache, listing, member_skip, naming, ownership, state
@@ -165,8 +165,11 @@ def _track_single_path(
                 + "really is, inside the project."
             )
         warnings.append(
-            f"Warning: '{path_str}' is inside a symlinked directory. "
-            + "Tracked path may not be portable across environments."
+            display.compose(
+                "Warning: '{path}' is inside a symlinked directory. "
+                + "Tracked path may not be portable across environments.",
+                path=path_str,
+            )
         )
 
     # Check for duplicate tracking.
@@ -187,16 +190,20 @@ def _track_single_path(
             )
         # A file tracked there before this check existed: update it, and warn, as status does.
         warnings.append(
-            f"Warning: '{path_str}' is tracked inside a stage output: {overlap}. Move it and "
-            + "its .pvt sidecar outside every stage output (for example under data/raw/); until "
-            + "then Pivot refuses to replace that output."
+            display.compose(
+                "Warning: '{path}' is tracked inside a stage output: {overlap}. Move it and "
+                + "its .pvt sidecar outside every stage output (for example under data/raw/); until "
+                + "then Pivot refuses to replace that output.",
+                path=path_str,
+                overlap=overlap,
+            )
         )
     # A sidecar a stage that no longer exists recorded at this path: every command reads it as
     # that stage's own file, by its lock, so a sidecar written there could be one none reads
     orphan = orphaned_member(path)
     if orphan is not None:
         raise click.ClickException(_orphan_refusal(path_str, orphan))
-    warning = "\n".join(warnings) if warnings else None
+    warning = display.join("\n", warnings) if warnings else None
 
     # Hash and publish before the naming unit, so reading and copying a large file or directory
     # holds no lock that a waiting collection would turn into a stall for every other commit on
@@ -260,12 +267,20 @@ def _track_single_path(
 
     ignored = git.ignored_paths(project_root, written)
     if ignored:
-        names = ", ".join(str(ignored_path.relative_to(project_root)) for ignored_path in ignored)
-        ignored_warning = (
-            f"Warning: git ignores {names}; commit {'it' if len(ignored) == 1 else 'them'} "
-            + "with the data path's other tracking files (un-ignore them, or `git add -f`)"
+        names = display.join(
+            ", ", [str(ignored_path.relative_to(project_root)) for ignored_path in ignored]
         )
-        warning = ignored_warning if warning is None else f"{warning}\n{ignored_warning}"
+        ignored_warning = display.compose(
+            "Warning: git ignores {names}; commit {pronoun} "
+            + "with the data path's other tracking files (un-ignore them, or `git add -f`)",
+            names=names,
+            pronoun="it" if len(ignored) == 1 else "them",
+        )
+        warning = (
+            ignored_warning
+            if warning is None
+            else display.compose("{warning}\n{ignored}", warning=warning, ignored=ignored_warning)
+        )
 
     # Update existing_tracked for subsequent paths
     existing_tracked[abs_path_str] = pvt_data
@@ -320,7 +335,7 @@ def track(ctx: click.Context, paths: tuple[str, ...], force: bool) -> None:
         )
         if not quiet:
             if result["warning"]:
-                click.echo(result["warning"], err=True)
+                click.echo(display.safe_message(result["warning"]), err=True)
             click.echo(f"Tracked: {result['tracked_path']}")
     # The hashes read to track, so the next status reads none of these files. Saved where #503's
     # resolver writes state, which the save creates only when it has a hash to save.

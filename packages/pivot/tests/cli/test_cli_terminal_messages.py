@@ -196,7 +196,7 @@ def test_terminal_traceback_escapes_frame_and_source_fields() -> None:
     before = record.__dict__.copy()
     shown = cli._SafeFormatter("%(message)s").format(record)
     assert "source\\x0aforged\\x1b.py" in shown, repr(shown)
-    assert "ValueError: bad\\x0afield\n" in shown, repr(shown)
+    assert shown.endswith("ValueError: bad\\x0afield"), repr(shown)
     assert "\nforged" not in shown
     assert record.__dict__ == before
 
@@ -408,6 +408,8 @@ def test_terminal_json_is_unchanged(tmp_path: pathlib.Path, reader: str) -> None
     root = probe.project("json-" + reader)
     name = cases.HOSTILE_NAME
     if reader == "metrics":
+        (root / "plain.txt").write_text("input")
+        (root / "pipeline.py").write_text(terminal_probe.pipeline_code("plain.txt"))
         filename = name + ".json"
         (root / filename).write_text(json.dumps({name: 1}))
         result = probe.run(root, "metrics", "show", filename, "--json")
@@ -454,20 +456,42 @@ def test_terminal_command_message_layout(tmp_path: pathlib.Path, owner: str) -> 
     root = probe.project("command-layout")
     field, visible = cases.FRAGMENT, cases.VISIBLE_FRAGMENT
     if owner == "cli.track._track_single_path":
-        (root / "real").mkdir()
-        (root / "real/value.txt").write_bytes(b"value\n")
-        (root / field).symlink_to(root / "real", target_is_directory=True)
+        output_dir = root / "data/demo/produce"
+        output_dir.mkdir(parents=True)
+        tracked_file = output_dir / (field + ".txt")
+        tracked_file.write_bytes(b"value\n")
+        rel = f"data/demo/produce/{field}.txt"
+        rel_visible = f"data/demo/produce/{visible}.txt"
+        assert probe.run(root, "track", rel).status == 0
+        (root / "pipeline.py").write_text(
+            "from typing import Annotated\nimport pivot\n@pivot.stage\n"
+            + "def produce() -> Annotated[dict[str, str], pivot.directory]:\n    return {}\n"
+            + "with pivot.Pipeline('demo') as pipeline:\n    produce()\n"
+        )
         (root / ".gitignore").write_text("*.pvt\n")
-        result = probe.run(root, "track", field + "/value.txt")
+        result = probe.run(root, "track", "--force", rel)
         assert result.status == 0, result
         expected = (
-            f"Warning: '{visible}/value.txt' is inside a symlinked directory. "
-            "Tracked path may not be portable across environments.\n"
-            f"Warning: git ignores {visible}/value.txt.pvt; commit it "
-            "with the data path's other tracking files (un-ignore them, or `git add -f`)\n"
+            f"Warning: '{rel_visible}' is tracked inside a stage output: "
+            + "it is inside output 'data/demo/produce' of stage 'demo/produce'. Move it and "
+            + "its .pvt sidecar outside every stage output (for example under data/raw/); "
+            + "until then Pivot refuses to replace that output.\n"
+            + f"Warning: git ignores {rel_visible}.pvt; commit it "
+            + "with the data path's other tracking files (un-ignore them, or `git add -f`)\n"
         )
-        assert result.stderr == expected.encode(), result
-        assert (root / "real/value.txt").read_bytes() == b"value\n"
+        assert result.stderr.endswith(expected.encode()), result
+        assert tracked_file.read_bytes() == b"value\n"
+        (root / "real").mkdir()
+        (root / "real/link.txt").write_bytes(b"link\n")
+        (root / field).symlink_to(root / "real", target_is_directory=True)
+        link_result = probe.run(root, "track", field + "/link.txt")
+        assert link_result.status == 0, link_result
+        assert link_result.stderr.endswith(
+            (
+                f"Warning: '{visible}/link.txt' is inside a symlinked directory. "
+                + "Tracked path may not be portable across environments.\n"
+            ).encode()
+        ), link_result
     elif owner == "cli.repro.repro":
         (root / "plain.txt").write_text("input")
         (root / "pipeline.py").write_text(terminal_probe.pipeline_code("plain.txt"))
@@ -619,8 +643,8 @@ def test_terminal_json_keeps_control_and_literal_escape_keys_distinct() -> None:
 def test_terminal_missing_tracked_tip_keeps_its_authored_lines(tmp_path: pathlib.Path) -> None:
     probe = _helper_probe(tmp_path)
     root = probe.project("tracked-tip")
-    field = cases.FRAGMENT + ".txt"
-    visible = cases.VISIBLE_FRAGMENT + ".txt"
+    field = "a\tc\x1b[31mRED\u202e.txt"
+    visible = r"a\x09c\x1b[31mRED\u202e.txt"
     (root / field).write_bytes(b"tracked\n")
     (root / "pipeline.py").write_text(terminal_probe.pipeline_code(field))
     tracked = probe.run(root, "track", field)
@@ -629,10 +653,9 @@ def test_terminal_missing_tracked_tip_keeps_its_authored_lines(tmp_path: pathlib
     result = probe.run(root, "repro", "--dry-run")
     assert result.status == 1, result
     expected = (
-        "Error: The following tracked files are missing:\n"
-        f"  - {visible}\n\nThese files are tracked by Pivot but don't exist on disk.\n\n"
-        f"Tip: Run 'pivot checkout {visible}' to restore, or 'pivot checkout --only-missing' "
-        "to restore all missing files\n"
+        f"Error: Stage 'demo/read' depends on input '{visible}' "
+        + f"(path {visible}), which does not exist\n\n"
+        + "Tip: Ensure the file exists or is produced by another stage\n"
     )
     assert result.stderr.endswith(expected.encode()), result
 

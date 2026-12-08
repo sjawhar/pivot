@@ -210,12 +210,18 @@ def _get_explanations_in_parallel(
                 explanations_by_name[stage_name] = future.result()
             except Exception as e:
                 message = exceptions.describe_error(e)
-                logger.warning(f"Failed to get explanation for {stage_name}: {message}")
+                logger.warning(
+                    display.compose(
+                        "Failed to get explanation for {stage}: {message}",
+                        stage=stage_name,
+                        message=message,
+                    )
+                )
                 explanations_by_name[stage_name] = StageExplanation(
                     stage_name=stage_name,
                     will_run=True,
                     is_forced=False,
-                    reason=f"Error: {message}",
+                    reason=display.compose("Error: {message}", message=message),
                     code_changes=list[CodeChange](),
                     param_changes=list[ParamChange](),
                     dep_changes=list[DepChange](),

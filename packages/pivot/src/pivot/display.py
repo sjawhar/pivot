@@ -6,6 +6,12 @@ read from a file (``.pvt``, lock, config, remote listing) that text output print
 ``escape_control``, or ``escape_markup`` where Rich or Textual renders it; every log line and
 error message the CLI prints goes through ``safe_message``; every ``--json`` document, JSONL
 line and agent RPC message is encoded by ``to_json``.
+
+A message Pivot lays out itself (a list of paths, one per line; a ``Tip:`` line) is built with
+``compose`` or ``join``. Its text is the message as before, for every reader: exceptions,
+records, JSON, pickles. Beside it, it keeps the text a terminal shows, in which each outside
+value has its control characters escaped and Pivot's own line breaks stay; ``safe_message``
+shows that view. Any other message is outside text as a whole: its line breaks are escaped too.
 """
 
 from __future__ import annotations
@@ -14,7 +20,8 @@ import collections.abc
 import json
 import math
 import re
-from typing import cast
+import string
+from typing import LiteralString, Self, cast, override
 
 import ruamel.yaml.comments
 
@@ -132,12 +139,162 @@ def _escape_but_newline(match: re.Match[str]) -> str:
     return "\n" if match.group() == "\n" else _escape(match)
 
 
+class _Message(str):
+    """A message Pivot laid out: the string is its text, and ``terminal`` is that text as a
+    terminal shows it, each outside value escaped and Pivot's own layout kept.
+
+    Everything but ``safe_message`` reads the string itself: equality, hashing, ``str()``, JSON,
+    records and exception arguments, so a reader sees the text it saw before. ``str()``, a
+    slice, ``+``, ``%`` and an f-string give a plain ``str`` of that text, without the view. A
+    pickle (a worker's result) carries both.
+    """
+
+    terminal: str
+
+    def __new__(cls, text: str, terminal: str) -> Self:
+        message = super().__new__(cls, text)
+        message.terminal = terminal
+        return message
+
+    @override
+    def __reduce__(self) -> tuple[type[_Message], tuple[str, str]]:
+        return (_Message, (str(self), self.terminal))
+
+
+def _terminal(text: str) -> str:
+    """``text`` as a terminal shows it: a composed message's view, other text escaped whole."""
+    return text.terminal if isinstance(text, _Message) else escape_control(text)
+
+
+_FIELDS = string.Formatter()
+
+
+def compose(template: LiteralString, /, **fields: object) -> str:
+    """``template.format(**fields)``, keeping the text a terminal shows beside it.
+
+    ``template`` is Pivot's own text, so its line breaks, indents and list markers are the
+    message's layout and stay as written in both. In the terminal view each field is converted
+    and formatted as ``str.format`` does (``!r``, ``!s``, a width, a precision, a number's
+    format), then has its control characters escaped; a field that is itself a composed message,
+    with no conversion but ``!s`` and no format, shows its own terminal view. A field is named
+    (``{path}``); a template with ``{}`` or ``{0}`` raises as ``str.format`` does with no
+    positional argument.
+    """
+    text = list[str]()
+    shown = list[str]()
+    for literal, name, spec, conversion in _FIELDS.parse(template):
+        text.append(literal)
+        shown.append(literal)
+        if name is None:
+            continue
+        assert spec is not None
+        value = _FIELDS.get_field(name, (), fields)[0]
+        if isinstance(value, _Message) and conversion in (None, "s") and not spec:
+            text.append(str(value))
+            shown.append(value.terminal)
+            continue
+        formatted = _FIELDS.format_field(_FIELDS.convert_field(value, conversion), spec)
+        text.append(formatted)
+        shown.append(escape_control(formatted))
+    return _Message("".join(text), "".join(shown))
+
+
+def join(separator: LiteralString, parts: collections.abc.Iterable[str]) -> str:
+    """``separator.join(parts)``, keeping the text a terminal shows beside it: ``separator`` is
+    Pivot's own text, a composed part shows its terminal view and any other part is escaped."""
+    items = list(parts)
+    return _Message(separator.join(items), separator.join(_terminal(item) for item in items))
+
+
+def rewrite_messages(rewrite: collections.abc.Callable[..., str], *messages: str) -> str:
+    """Apply the same layout operation independently to raw and terminal message views."""
+    return _Message(rewrite(*messages), rewrite(*(_terminal(item) for item in messages)))
+
+
+def text_of(value: object) -> str:
+    """``str(value)``, keeping a composed message: a string is itself, and an exception whose
+    text is its one string argument (no ``__str__`` of its own) is that argument."""
+    if isinstance(value, str):
+        return value
+    if (
+        isinstance(value, BaseException)
+        and type(value).__str__ is BaseException.__str__
+        and len(value.args) == 1
+        and isinstance(value.args[0], str)
+    ):
+        return value.args[0]
+    return str(value)
+
+
+# A printf conversion of ``str % args``: an optional mapping key, the flags, width, precision and
+# length modifier, and the conversion type
+_PERCENT = re.compile(
+    r"%(?:\((?P<key>[^)]*)\))?"
+    + r"(?P<spec>[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?(?P<kind>[diouxXeEfFgGcrsa%]))"
+)
+
+
+def percent_message(template: str, args: object) -> str:
+    """``template % args``, as a log record formats its message, keeping the text a terminal
+    shows beside it.
+
+    Each value is converted as ``%`` converts it, so ``%r`` keeps its quoting, ``%.3s`` cuts the
+    raw text and a number keeps its format, and then has its control characters escaped; a
+    composed value under a bare ``%s`` shows its own terminal view. The template's own text is
+    Pivot's layout when it is a composed message, and outside text, escaped, otherwise. An
+    argument the template does not fit raises as ``%`` raises.
+    """
+    text = template % args
+    positional = cast("tuple[object, ...]", args) if isinstance(args, tuple) else (args,)
+    values_to_check = (
+        cast("collections.abc.Mapping[object, object]", args).values()
+        if isinstance(args, collections.abc.Mapping)
+        else positional
+    )
+    if not isinstance(template, _Message) and not any(
+        isinstance(value, _Message) for value in values_to_check
+    ):
+        return _Message(text, escape_control(text))
+    composed = isinstance(template, _Message)
+    source = template.terminal if isinstance(template, _Message) else template
+    index = 0
+    shown = list[str]()
+    position = 0
+    for match in _PERCENT.finditer(source):
+        literal = source[position : match.start()]
+        shown.append(literal if composed else escape_control(literal))
+        position = match.end()
+        spec = "%" + match["spec"]
+        if match["kind"] == "%":
+            shown.append("%")
+            continue
+        if match["key"] is not None:
+            values: tuple[object, ...] = (
+                cast("collections.abc.Mapping[str, object]", args)[match["key"]],
+            )
+        else:
+            count = 1 + match["spec"].count("*")
+            values = cast("tuple[object, ...]", positional)[index : index + count]
+            index += count
+        if spec == "%s" and isinstance(values[0], _Message):
+            shown.append(values[0].terminal)
+        else:
+            shown.append(escape_control(spec % values))
+    tail = source[position:]
+    shown.append(tail if composed else escape_control(tail))
+    return _Message(text, "".join(shown))
+
+
 def safe_message(text: str) -> str:
     """``text``, a whole log line or error message, made safe to print to a terminal.
 
-    Escapes every control character except the message's newlines, then hides URL credentials.
+    A composed message (``compose``, ``join``) shows its terminal view, with Pivot's own line
+    breaks. Any other text is outside text as a whole: every control character in it is
+    escaped, its line breaks included. Then URL credentials are hidden. The result is composed
+    itself, as the text it shows, so passing it through again changes nothing.
     """
-    return redact_url_credentials(escape_control(text, keep_newlines=True))
+    shown = redact_url_credentials(_terminal(text))
+    return _Message(shown, shown)
 
 
 def escape_markup(text: str) -> str:

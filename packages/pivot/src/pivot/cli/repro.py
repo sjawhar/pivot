@@ -1210,10 +1210,13 @@ def repro(
             from difflib import get_close_matches
 
             registered = sorted(cli_helpers.list_stages())
-            unresolved_str = ", ".join(f"'{t}'" for t in unresolved)
-            msg = (
-                f"Unknown target(s): {unresolved_str}\n"
-                f"  Targets can be stage names or output file paths.\n"
+            unresolved_str = display.join(
+                ", ", [display.compose("'{target}'", target=target) for target in unresolved]
+            )
+            msg = display.compose(
+                "Unknown target(s): {targets}\n"
+                + "  Targets can be stage names or output file paths.\n",
+                targets=unresolved_str,
             )
             # Add fuzzy suggestions for unresolved targets that are reasonably long
             suggestions: list[str] = []
@@ -1221,19 +1224,33 @@ def repro(
                 if len(target) >= 3:
                     matches = get_close_matches(target, registered, n=1, cutoff=0.6)
                     if matches:
-                        suggestions.append(f"'{target}' -> '{matches[0]}'")
+                        suggestions.append(
+                            display.compose(
+                                "'{target}' -> '{match}'", target=target, match=matches[0]
+                            )
+                        )
             if suggestions:
-                msg += f"  Did you mean: {', '.join(suggestions)}?\n"
-            available = ", ".join(registered[:5])
-            msg += f"  Available stages: {available}"
-            if len(registered) > 5:
-                msg += f" (and {len(registered) - 5} more)"
-            if not_expanded:
-                msg += (
-                    f"\n  Mapped stages not yet expanded: {', '.join(not_expanded)} (an instance's"
-                    + " output path names it once its producer is current)"
+                msg = display.compose(
+                    "{msg}  Did you mean: {suggestions}?\n",
+                    msg=msg,
+                    suggestions=display.join(", ", suggestions),
                 )
-            msg += "\n  Run 'pivot list' to see all stages."
+            available = display.join(", ", registered[:5])
+            msg = display.compose(
+                "{msg}  Available stages: {available}", msg=msg, available=available
+            )
+            if len(registered) > 5:
+                msg = display.compose(
+                    "{msg} (and {count} more)", msg=msg, count=len(registered) - 5
+                )
+            if not_expanded:
+                msg = display.compose(
+                    "{msg}\n  Mapped stages not yet expanded: {names} (an instance's"
+                    + " output path names it once its producer is current)",
+                    msg=msg,
+                    names=display.join(", ", not_expanded),
+                )
+            msg = display.compose("{msg}\n  Run 'pivot list' to see all stages.", msg=msg)
             raise click.ClickException(msg)
         stages_list = sorted(resolved)
 
