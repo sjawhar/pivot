@@ -223,13 +223,6 @@ def _plain_warnings() -> Generator[None]:
             warnings.formatwarning = previous
 
 
-# The formatter of the completion request running in this context (``_plain_logs``); another
-# thread, or the code around the request, sees None.
-_completion_log_formatter = contextvars.ContextVar[logging.Formatter | None](
-    "completion_log_formatter", default=None
-)
-
-
 def _loggers() -> list[logging.Logger]:
     """The root logger and every logger created so far."""
     root = logging.getLogger()
@@ -242,20 +235,19 @@ def _format_stream_record(self: logging.Handler, record: logging.LogRecord) -> s
     """``logging.StreamHandler.format`` while a completion request runs (``_plain_logs``), with
     ``logging.Handler.format``'s signature.
 
-    In the request's own context, a handler writing to ``sys.stderr`` or ``sys.stdout``, or to
-    the original of either, formats the record with the request's ``_SafeFormatter``. Every
-    other record is formatted as it is without the request: by the next ``format`` in the
-    handler's class order, with the handler's own formatter.
+    A handler writing to ``sys.stderr`` or ``sys.stdout``, or to the original of either, formats
+    the record with ``_SafeFormatter``, whichever thread logged it. Every other record is
+    formatted as it is without the request: by the next ``format`` in the handler's class order,
+    with the handler's own formatter.
     """
     handler = cast("logging.StreamHandler[Any]", self)
-    formatter = _completion_log_formatter.get()
-    if formatter is not None and handler.stream in (
+    if handler.stream in (
         sys.stderr,
         sys.stdout,
         sys.__stderr__,
         sys.__stdout__,
     ):
-        return formatter.format(record)
+        return _SafeFormatter("%(message)s").format(record)
     return super(logging.StreamHandler, handler).format(record)
 
 
@@ -264,13 +256,13 @@ def _plain_logs() -> Generator[None]:
     """Format a completion request's terminal log records safely, then put back each logger's
     handler-list identity, contents and level, on every exit.
 
-    A stream handler writing to the terminal's standard streams formats the request's records
-    with ``_SafeFormatter`` (``_format_stream_record``): an existing one, ``logging.lastResort``
-    and one the request configures, such as ``logging.warning``'s implicit ``basicConfig``.
-    Every other handler (a file, a queue, a socket), a handler class with its own ``format``,
-    and other threads keep their own formatting. Thresholds, filters and records are unchanged.
-    Only handlers created during the request are closed after detachment. A nested request
-    leaves the hook to the outer one.
+    While the request runs, a stream handler writing to the terminal's standard streams formats
+    every thread's records with ``_SafeFormatter`` (``_format_stream_record``): an existing one,
+    ``logging.lastResort`` and one the request configures, such as ``logging.warning``'s
+    implicit ``basicConfig``. Every other handler (a file, a queue, a socket) and a handler class
+    with its own ``format`` keep their own formatting. Thresholds, filters and records are
+    unchanged. Only handlers created during the request are closed after detachment. A nested
+    request leaves the hook to the outer one.
     """
     loggers = _loggers()
     previous_handlers = {logger: (logger.handlers, logger.handlers.copy()) for logger in loggers}
@@ -288,11 +280,9 @@ def _plain_logs() -> Generator[None]:
     installs_hook = "format" not in vars(logging.StreamHandler)
     if installs_hook:
         logging.StreamHandler.format = _format_stream_record
-    token = _completion_log_formatter.set(_SafeFormatter("%(message)s"))
     try:
         yield
     finally:
-        _completion_log_formatter.reset(token)
         if installs_hook and vars(logging.StreamHandler).get("format") is _format_stream_record:
             del logging.StreamHandler.format
         added = dict[int, logging.Handler]()
@@ -359,9 +349,10 @@ class PivotGroup(click.Group):
         custom and built-in completions alike, and every other is written as its exact UTF-8
         bytes, since Click 8.3's text writer strips ANSI sequences from text sent to a pipe.
         Warnings, and logs the terminal's standard streams show, use the plain CLI's formatters
-        for the whole request, a log handler the request configures included (``_plain_logs``);
-        every other log handler keeps its own formatting. Afterwards the prior formatting,
-        handlers and levels are back, and no diagnostic its levels or filters suppress was shown.
+        for the whole request, in every thread, a log handler the request configures included
+        (``_plain_logs``); every other log handler keeps its own formatting. Afterwards the prior
+        formatting, handlers and levels are back, and no diagnostic its levels or filters
+        suppress was shown.
         """
         if complete_var is None:
             complete_name = prog_name.replace("-", "_").replace(".", "_")

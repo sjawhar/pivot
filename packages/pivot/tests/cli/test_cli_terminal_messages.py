@@ -1595,7 +1595,7 @@ def test_completion_keeps_log_transports_raw(
 ) -> None:
     """During completion, a queue, a socket and a stream other than the terminal get each
     handler's own formatting of the raw record, traceback included, and another thread's record
-    on the terminal is not the request's."""
+    on the terminal is shown safely, as the request's own is."""
     probe = terminal_probe_driver
     _version, path = completion_click_path
     script = probe.work / "completion-log-transports.py"
@@ -1658,7 +1658,7 @@ def test_completion_keeps_log_transports_raw(
                 sys.stderr.flush()
                 assert stdout.getvalue() == b"\n", stdout.getvalue()
                 assert stderr.getvalue() == (
-                    "accepted=" + VISIBLE + "\nterminal:thread=" + RAW + "\n"
+                    "accepted=" + VISIBLE + "\nthread=" + VISIBLE + "\n"
                 ).encode(), stderr.getvalue()
             assert "format" not in vars(logging.StreamHandler), vars(logging.StreamHandler)
 
