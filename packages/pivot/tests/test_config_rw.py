@@ -468,7 +468,8 @@ def test_config_edit_refuses_pairs_with_doubling_aliases_in_bounded_memory(
     edit: collections.abc.Callable[..., object],
     arguments: tuple[str, ...],
 ) -> None:
-    """Twenty shared levels stay small; repr would expand them into millions of characters."""
+    """`config set` and `config unset` refuse a 20-level doubling graph in pairs, peaking below
+    4 MiB, and leave the file unchanged."""
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
     monkeypatch.setattr(config_files, "get_global_config_path", lambda: tmp_path / "global.yaml")
     (tmp_path / ".pivot").mkdir()

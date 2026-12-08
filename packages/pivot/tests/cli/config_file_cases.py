@@ -141,7 +141,8 @@ def _doubling_chain(levels: int) -> str:
 
 
 # The chain of 40 lists, about 750 bytes, under a key the model ignores, under a remote, at
-# `cache.dir`, at a resource and as a checkout mode; and the chain of 20 lists at `cache.dir`
+# `cache.dir`, at a resource and as a checkout mode; the chain of 20 lists at `cache.dir`; and
+# the chain of 20 lists in a pair of pairs under `foo`
 _DOUBLING_CHAIN = _doubling_chain(40)
 DOUBLING_CHAIN_UNDER_FOO = f"cache: {{dir: /tmp/c}}\nfoo: {_DOUBLING_CHAIN}\n".encode()
 DOUBLING_CHAIN_UNDER_REMOTES = (
