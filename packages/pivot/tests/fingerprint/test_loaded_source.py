@@ -2536,6 +2536,34 @@ def test_a_root_alias_is_not_used_by_a_start_only_child_running_from_a_subfolder
     assert _probe_reason(spy) is None, "no probe may fail"
 
 
+def test_a_workers_later_import_uses_a_root_alias_absent_from_its_startup_path(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Only the worker's later path reaches the alias whose local flag selects an html import."""
+    item = f"html.py would replace module 'html' ({_hidden_description('html')})"
+    library = tmp_path / "site"
+    library.mkdir()
+    source = library / "probe_dep.py"
+    source.write_text(_FILE_CONTEXT_ALIAS)
+    monkeypatch.syspath_prepend(library)
+    root = _hidden_project(tmp_path, monkeypatch, {"probe_dep.flag": "", "html.py": ""}, cwd="sub")
+    _helper_link(root, "probe_dep.py", source)
+    monkeypatch.setenv("PYTHONPATH", str(library))
+    child = loaded_source.ChildModules(
+        start=("argparse",),
+        other=("probe_dep",),
+        environment=loaded_source.ChildEnvironment.PYTHON,
+    )
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        loaded_source.refuse_hidden_dependencies(root, (), {"worker": child})
+
+    _assert_hidden_details(str(caught.value), [item])
+    assert spy.call_count == 1, "only the worker's imports are measured"
+    assert _probe_reason(spy) is None, "the alias's import is measured, not a failed probe"
+
+
 def test_a_plain_module_alias_with_a_synthetic_dotted_module_is_allowed(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:

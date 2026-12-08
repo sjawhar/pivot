@@ -360,7 +360,7 @@ path = json.loads(sys.argv[2])
 path = [entry for entry in path if os.path.realpath(entry) != os.path.realpath(root)]
 context = loaded_source._ProbeContext(
     main={},
-    main_path=loaded_source.worker_path(),
+    worker_path=loaded_source.worker_path(),
     argv=tuple(sys.argv),
     flags=tuple(loaded_source._launcher_flags()),
     aliases=(),

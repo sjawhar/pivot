@@ -313,12 +313,19 @@ folder or working directory comes first on their path. When a top-level name of 
 is also a library module's, Pivot measures each kind of child's imports in a new interpreter,
 at each check: those imports depend on code that can read any file, the program's main module,
 which the output-queue manager runs again, and the loader modules a worker imports, so no
-measurement is kept for a later check. A project file or folder that is a link to the very
-module a child imports from a library is not refused when Python's own loaders give each child
-that imports it the same code through the link as through the library.
+measurement is kept for a later check.
+
+A project link is an alias only when it has the library module's loader kind and resolved file,
+with the same package status and resolved package search locations. The probe imports an alias
+normally, through its project path, only when the child would select it on that phase's path.
+Other conflicting names still resolve to their library modules. Alias code can read files beside
+`__file__`, inspect `__cached__` and import its own dependencies. Pivot measures those imports.
+Ordinary imports may create bytecode before the module body runs. Pivot neither suppresses those
+writes nor changes the child's bytecode settings, and it does not compare code objects.
+
 A failed path-finder lookup of the manager's main module does not stop later meta-path finders,
-such as a setuptools editable mapping. A single-file alias compares only its own module's code;
-a package alias also compares the submodules the child holds.
+such as a setuptools editable mapping. Normal alias imports also preserve loader-created dotted
+modules such as `six.moves`.
 
 ## Stage resources
 
