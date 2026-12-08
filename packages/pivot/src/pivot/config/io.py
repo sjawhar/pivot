@@ -249,9 +249,8 @@ def unset_nested(data: dict[str, Any], keys: list[str], *extra: list[str]) -> bo
     Removing an own key reveals any inherited value. A key the mapping only inherits stays
     removed, so the read-back check refuses text that would restore it, unless the mapping is
     left empty: then its merge key goes too, so the mapping, and every alias of it, holds no
-    entry, and its parent removes it where it holds it as its own entry. A parent left empty is
-    removed only from a mapping that holds it as its own entry: a mapping that only inherits it
-    keeps it, as its merge source gives it.
+    entry. A parent left empty is removed only from a mapping that holds it as its own entry: a
+    mapping that only inherits it keeps it, as its merge source gives it.
     """
     first = _held_path(data, keys)
     if first is None:
@@ -339,6 +338,11 @@ def _children_first(data: object) -> Generator[object]:
             )
 
 
+# The ruamel.yaml 0.19 internals this module's config edits read: the merge key's attribute
+# (``merge_attrib``, a list of mappings, which the representer reads with a default, so deleting
+# it drops the merge key), each mapping's private ``_ref`` (``_remove_entry``) and the
+# ``OrderedDict`` base (``_ORDERED_BASE``). ``packages/pivot/pyproject.toml`` caps ruamel.yaml
+# below 0.20 for them.
 def _merge_sources(
     mapping: ruamel.yaml.comments.CommentedMap,
 ) -> collections.abc.Sequence[ruamel.yaml.comments.CommentedMap]:
@@ -365,9 +369,8 @@ def _remove_entry(mapping: dict[str, Any], key: str) -> bool:
     # ruamel's `CommentedMap.__delitem__` calls `update_key_value` on each mapping that merges
     # this one, which it lists in its private `_ref`, and `update_key_value` still indexes each
     # merge source as a tuple. Keep the delete's own bookkeeping, clear `_ref` around it, and leave
-    # those mappings to `_form_merge`. The stub leaves `_ref` out, as pyright reads a protected
-    # member a stub declares as public; `pyproject.toml` caps ruamel.yaml for it.
-    referents = cast("list[ruamel.yaml.comments.CommentedMap]", mapping._ref)  # pyright: ignore[reportAttributeAccessIssue]
+    # those mappings to `_form_merge`.
+    referents = cast("list[ruamel.yaml.comments.CommentedMap]", mapping._ref)  # pyright: ignore[reportAttributeAccessIssue] - the stub leaves ruamel's private _ref out, as pyright reads a protected member a stub declares as public
     saved = referents[:]
     referents.clear()
     try:

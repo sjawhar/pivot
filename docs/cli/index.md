@@ -1384,9 +1384,10 @@ Removing a mapping's own override reveals the inherited value. Changing a merge 
 the mappings that merge it, including when adding or removing an entry. Removing an inherited-only
 key still refuses while its mapping holds any other entry, its own or inherited: the unchanged
 merge would bring that key back when the file is read again. When the removal leaves the mapping
-empty, `config unset` removes the whole mapping and its merge key instead. A mapping that a
-removal leaves empty is removed from the mapping that holds it as its own entry, but stays, empty,
-where only a merge key gives it, as its merge source still holds it. The library function
+empty, `config unset` removes its merge key too, so the mapping holds nothing: every other alias of
+it, as an entry or a list item, keeps it, empty. A mapping that a removal leaves empty is removed
+from the mapping that holds it as its own entry, but stays, empty, where only a merge key gives it,
+as its merge source still holds it. The library function
 `pivot.remote.config.remove_remote` refuses instead when removing its own remote, or its own
 `default_remote` that names it, reveals the same remote again or a default that names it: it
 raises
