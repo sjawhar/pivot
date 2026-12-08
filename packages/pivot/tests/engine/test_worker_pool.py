@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import errno
 import logging
+import multiprocessing.managers
 import os
 import pathlib
 import signal
@@ -26,6 +27,8 @@ from pivot.executor import worker
 
 if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
+
+    from pytest_mock import MockerFixture
 
 
 def _helper_identity(value: int) -> int:
@@ -657,6 +660,25 @@ def test_file_stamp_propagates_descriptor_exhaustion(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(os, "stat", _no_descriptors)
     with pytest.raises(OSError, match="Too many open files"):
         worker_pool._file_stamp(__file__)
+
+
+def test_remote_cache_run_fails_when_its_cutoff_flag_cannot_be_created(
+    mocker: MockerFixture,
+) -> None:
+    """An external manager's failed Event creation fails startup, not just outage tracking."""
+    mocker.patch.object(
+        multiprocessing.managers.SyncManager,
+        "Event",
+        autospec=True,
+        side_effect=OSError(errno.ENOSPC, "no room for the remote cutoff flag"),
+    )
+    pool = WorkerPool()
+    try:
+        with pytest.raises(OSError, match="no room for the remote cutoff flag"):
+            pool.start(max_workers=1, track_remote_unreachable=True)
+        assert not pool.in_run
+    finally:
+        pool.shutdown()
 
 
 def test_failed_manager_replacement_does_not_poison_later_runs(

@@ -38,6 +38,7 @@ from pivot.executor import core as executor_core
 from pivot.types import (
     InstancesRemovedEvent,
     OnError,
+    RunCacheSource,
     RunEventType,
     StageCompleteEvent,
     StagesExpandedEvent,
@@ -448,10 +449,12 @@ def refused_results(refused: Mapping[str, str]) -> dict[str, ExecutionSummary]:
 
 
 class DryRunJsonStageOutput(TypedDict):
-    """JSON output for a single stage in dry-run mode."""
+    """JSON output for a single stage in dry-run mode. ``source`` (under ``--remote-run-cache``
+    alone) says where a stage that would skip is resolved from (``StageExplanation.source``)."""
 
     would_run: bool
     reason: str
+    source: NotRequired[RunCacheSource]
 
 
 class DryRunJsonOutput(TypedDict):

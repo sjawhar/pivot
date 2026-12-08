@@ -5,15 +5,16 @@ import logging
 import os
 import pathlib
 import tempfile
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict
 
 from pivot import config, exceptions, expansion, metrics, names, project, registry, types
 from pivot import state_dir as state_dir_mod
+from pivot.remote import blobs, protocol
 from pivot.remote import config as remote_config
-from pivot.remote import protocol
+from pivot.remote import run_cache as run_cache_mod
 from pivot.storage import cache, listing, lock, member_skip, track
 from pivot.storage import store as store_mod
-from pivot.types import HashInfo, LockData, RemoteStatus, TransferSummary, is_dir_hash
+from pivot.types import RemoteStatus, TransferSummary
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -53,101 +54,6 @@ def get_local_cache_hashes(cache_dir: pathlib.Path) -> set[str]:
     return hashes
 
 
-def _blob_hashes(
-    hash_info: HashInfo,
-    read_members: Callable[[types.DirHash], listing.DirListing],
-    files_dir: pathlib.Path,
-    *,
-    require_members: bool = False,
-    unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
-) -> set[str]:
-    """The cache objects that store an output: a file's object, or a directory's listing object
-    and its files' objects.
-
-    ``read_members`` reads a directory's listing (its committed listing file, else the cache's
-    object). A listing neither the configured cache nor the legacy one holds is stored from the
-    committed file, so push sends it; with ``unstored`` (a dry run) its hash is added there
-    instead and nothing is written, for the caller to count it as the cache's. A directory whose
-    listing neither holds, or whose committed listing cannot be used and the cache lacks, gives
-    its listing object alone, and is added to ``unlisted`` by its hash: a pull fetches the
-    listing first, then names the files.
-
-    With ``require_members`` the caller (push) needs the member objects it would transfer, so a
-    directory whose listing can be read from neither the committed file nor the cache raises
-    (``CorruptListingError``/``ListingMissingError``, naming the file) rather than naming a
-    listing object that is not there — there is nothing to send for it, and reporting it
-    skipped would read as success.
-    """
-    if not is_dir_hash(hash_info):
-        return {hash_info["hash"]}
-    try:
-        members = read_members(hash_info)
-    except exceptions.ListingMissingError:
-        if require_members:
-            raise
-        if unlisted is not None:
-            unlisted[hash_info["hash"]] = hash_info
-        return {hash_info["hash"]}
-    except exceptions.CorruptListingError as e:
-        if require_members:
-            raise
-        logger.warning("%s; only the cache's copy of that listing is transferred", e)
-        if unlisted is not None:
-            unlisted[hash_info["hash"]] = hash_info
-        return {hash_info["hash"]}
-    if cache.resolve_cache_object_path(files_dir, hash_info["hash"]) is None:
-        if unstored is None:
-            listing.store_object(files_dir, hash_info["hash"], listing.encode(members))
-        else:
-            unstored.add(hash_info["hash"])
-    return {hash_info["hash"], *(entry["hash"] for entry in members["files"])}
-
-
-def _output_blobs(
-    hash_info: HashInfo,
-    stage_lock: lock.StageLock,
-    identity: types.ArtifactIdentity,
-    files_dir: pathlib.Path,
-    lock_data: LockData | None,
-    *,
-    require_members: bool = False,
-    unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
-) -> set[str]:
-    """The cache objects of a stage output, a directory's listing read beside the lock
-    ``stage_lock`` read. When that listing is missing, the other stages directory's file is
-    used only if its bytes hash to the record; otherwise the cache's copy is read, silently.
-    A file output needs no listing."""
-
-    def read_members(record: types.DirHash) -> listing.DirListing:
-        committed = stage_lock.output_listing_path(identity)
-        if lock_data is not None:
-            committed = lock.committed_listing(lock_data, committed)
-        if committed is not None and not committed.is_file():
-            other_stages_dir = (
-                stage_lock.stages_dir
-                if stage_lock.read_elsewhere
-                else state_dir_mod.other_stages_dir_for(stage_lock.stages_dir)
-            )
-            if other_stages_dir is not None:
-                other = listing.output_listing_path(other_stages_dir, identity)
-                data = listing.read_bytes_if_matching(other, record, files_dir)
-                if data is not None:
-                    state_dir_mod.report_legacy_state_dir(stage_lock.stages_dir.parent)
-                    return listing.parse(data, record, other)
-        return listing.read(committed, record, files_dir)
-
-    return _blob_hashes(
-        hash_info,
-        read_members,
-        files_dir,
-        require_members=require_members,
-        unlisted=unlisted,
-        unstored=unstored,
-    )
-
-
 def _tracked_blobs(
     data_path: pathlib.Path,
     pvt_data: track.PvtData,
@@ -155,10 +61,10 @@ def _tracked_blobs(
     *,
     require_members: bool = False,
     unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
+    unstored: blobs.Unstored | None = None,
 ) -> set[str]:
     """The cache objects of a tracked file or directory."""
-    return _blob_hashes(
+    return blobs.blob_hashes(
         track.pvt_to_hash_info(pvt_data),
         lambda _record: track.tracked_members(data_path, pvt_data, files_dir),
         files_dir,
@@ -176,7 +82,7 @@ def _get_file_hash_from_stages(
     *,
     require_members: bool = False,
     unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
+    unstored: blobs.Unstored | None = None,
 ) -> set[str] | None:
     """The cache objects of a stage output named by its identity key, from the lock files."""
     if all_stages is not None:
@@ -195,7 +101,7 @@ def _get_file_hash_from_stages(
             for out_path, out_hash in lock_data["output_hashes"].items():
                 identity_key = types.identity_key(out_path)
                 if identity_key == target_identity_key and identity_key not in non_cached_paths:
-                    return _output_blobs(
+                    return blobs.output_blobs(
                         out_hash,
                         stage_lock,
                         out_path,
@@ -232,7 +138,7 @@ def _get_file_hash_from_stages(
         for out_path, out_hash in lock_data["output_hashes"].items():
             identity_key = types.identity_key(out_path)
             if identity_key == target_identity_key and identity_key not in non_cached_paths:
-                return _output_blobs(
+                return blobs.output_blobs(
                     out_hash,
                     stage_lock,
                     out_path,
@@ -254,7 +160,7 @@ def _get_file_hash_from_pvt(
     skip: track.PvtSkip | None,
     require_members: bool = False,
     unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
+    unstored: blobs.Unstored | None = None,
 ) -> set[str] | None:
     """The cache objects of a path tracked by a .pvt file; None when ``skip`` leaves that .pvt
     out (a stage's own member of its output, which tracks nothing)."""
@@ -286,7 +192,7 @@ def _mapped_source_listing(
     files_dir: pathlib.Path,
     *,
     require_members: bool,
-    unstored: set[str] | None,
+    unstored: blobs.Unstored | None,
     source_listings: dict[str, set[str]],
 ) -> set[str]:
     """The listing object of the directory output that ``stage_name``, an instance of a mapped
@@ -294,8 +200,8 @@ def _mapped_source_listing(
 
     A clone without the producer's committed listing fetches this object to expand the mapped
     stage before it can pull or check out the instance, so the instance's set holds it. It is
-    stored from the committed listing when the cache lacks it, so push can send it, or added to
-    ``unstored`` (a dry run). ``source_listings`` holds the answer for each mapped stage already
+    stored from the committed listing when the cache lacks it, so push can send it, or recorded
+    in ``unstored`` (a dry run). ``source_listings`` holds the answer for each mapped stage already
     asked about, by its name: every instance of one mapped stage has the same answer, so the
     producer's lock and listing are read once, not once per instance.
     """
@@ -316,7 +222,7 @@ def _mapped_source_listing(
     record = expansion.recorded_directory(source, lock_data)
     if record is None:
         return source_listings[template]
-    _output_blobs(
+    blobs.output_blobs(
         record,
         stage_lock,
         source,
@@ -329,6 +235,25 @@ def _mapped_source_listing(
     return source_listings[template]
 
 
+def _relative_target(target: str, proj_root: pathlib.Path) -> tuple[str, str]:
+    """``target`` without a ``.pvt`` suffix, and its path relative to ``proj_root``."""
+    target_path = pathlib.Path(target)
+    if target_path.suffix == ".pvt":
+        target = str(track.get_data_path(target_path))
+    return target, project.to_relative_path(str(project.normalize_path(target)), proj_root)
+
+
+def _output_identities(
+    proj_root: pathlib.Path, all_stages: dict[str, RegistryStageInfo]
+) -> dict[str, types.ArtifactIdentity]:
+    """Each declared output of ``all_stages``, by its workspace path."""
+    # Display paths depend only on qualified stage names, not the pipeline name.
+    workspace = store_mod.WorkspaceStore(proj_root, "", {})
+    return workspace.output_identities_by_path(
+        out for stage_info in all_stages.values() for out in stage_info["outs"]
+    )
+
+
 def get_target_hashes(
     targets: list[str],
     state_dir: pathlib.Path,
@@ -338,7 +263,7 @@ def get_target_hashes(
     require_members: bool = False,
     templates: Mapping[str, MapTemplate] | None = None,
     unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
+    unstored: blobs.Unstored | None = None,
 ) -> set[str]:
     """The cache objects of ``targets`` (stage names or file paths): the objects that
     ``pivot pull`` of them and then ``pivot checkout`` of them use in a fresh clone, and the
@@ -359,12 +284,12 @@ def get_target_hashes(
     ``cache_dir`` is the cache root (``config.locate_cache_dir()`` when None). With
     ``require_members`` (push), a directory whose committed listing cannot be read and whose
     listing object the cache lacks raises rather than naming an object that is not there
-    (``_blob_hashes``); without it, such a directory names its listing object alone and is added
-    to ``unlisted``. A directory listing the cache lacks is stored in it from the committed
-    listing; with ``unstored`` (a dry run) its hash is added there instead, and the committed
-    listing is not written to the cache. Reading a lock an older pivot wrote stores the
-    listings it holds inline in the cache in a dry run too (``lock.StageLock.read``). A
-    ``*.pvt`` file a stage wrote as its own member resolves nothing
+    (``blobs.blob_hashes``); without it, such a directory names its listing object alone and is
+    added to ``unlisted``. A directory listing the cache lacks is stored in it from the committed
+    listing; with ``unstored`` (a dry run) it is recorded there instead (``blobs.blob_hashes``),
+    and the committed listing is not written to the cache. Reading a lock an older pivot wrote
+    stores the listings it holds inline in the cache in a dry run too (``lock.StageLock.read``).
+    A ``*.pvt`` file a stage wrote as its own member resolves nothing
     (``member_skip.own_member_skip``: the stages of ``all_stages`` by the registry, any other by
     its lock or its ``--no-commit`` record in ``state_dir``).
 
@@ -405,29 +330,20 @@ def get_target_hashes(
                 )
             if target_identity.key is None:
                 target_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
-                non_cached_paths = {
-                    types.identity_key(out.identity)
-                    for out in stage_info["outs"]
-                    if out.tag is types.ArtifactTag.METRIC
-                }
                 stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(target_state_dir))
                 lock_data = stage_lock.read(cache_dir=files_dir)
                 if lock_data is not None:
-                    for out_path, out_hash in lock_data["output_hashes"].items():
-                        if types.identity_key(out_path) not in non_cached_paths:
-                            hashes |= _output_blobs(
-                                out_hash,
-                                stage_lock,
-                                out_path,
-                                files_dir,
-                                lock_data,
-                                require_members=require_members,
-                                unlisted=unlisted,
-                                unstored=unstored,
-                            )
-                    # The objects the stage read by hash are always cache objects.
-                    if "reads" in lock_data:
-                        hashes.update(lock_data["reads"])
+                    hashes.update(
+                        blobs.stage_objects(
+                            lock_data,
+                            stage_info["outs"],
+                            stage_lock,
+                            files_dir,
+                            require_members=require_members,
+                            unlisted=unlisted,
+                            unstored=unstored,
+                        )
+                    )
                 continue
             resolved_identity = types.ArtifactIdentity(stage_name, target_identity.key)
             out_blobs = _get_file_hash_from_stages(
@@ -446,22 +362,13 @@ def get_target_hashes(
             continue
 
         # Strip .pvt suffix if present (CLI normalizes these, but be defensive)
-        target_p = pathlib.Path(target)
-        if target_p.suffix == ".pvt":
-            target = str(track.get_data_path(target_p))
-            target_identity = types.identity_from_key(target)
-
-        abs_path = str(project.normalize_path(target))
-        rel_path = project.to_relative_path(abs_path, proj_root)
+        target, rel_path = _relative_target(target, proj_root)
+        target_identity = types.identity_from_key(target)
 
         # A workspace path of a stage output stands for that output's identity.
         if all_stages is not None:
             if output_identities is None:
-                # Display paths depend only on qualified stage names, not the pipeline name.
-                workspace = store_mod.WorkspaceStore(proj_root, "", {})
-                output_identities = workspace.output_identities_by_path(
-                    out for stage_info in all_stages.values() for out in stage_info["outs"]
-                )
+                output_identities = _output_identities(proj_root, all_stages)
             target_identity = output_identities.get(rel_path, target_identity)
 
         out_blobs = _get_file_hash_from_stages(
@@ -579,10 +486,10 @@ def _push_hashes(
     targets: list[str] | None,
     all_stages: dict[str, RegistryStageInfo] | None,
     templates: Mapping[str, MapTemplate] | None,
-    unstored: set[str] | None = None,
+    unstored: blobs.Unstored | None = None,
 ) -> set[str]:
     """The objects a push of ``targets`` sends when the remote lacks them: their objects
-    (``get_target_hashes``, which adds to ``unstored`` a listing it would store), or every
+    (``get_target_hashes``, which records in ``unstored`` a listing it would store), or every
     cached object when there are no targets.
 
     Raises:
@@ -645,23 +552,175 @@ def _unavailable_errors(remote_name: str, unavailable: list[str]) -> list[str]:
     ]
 
 
-async def _push_async(
+class PushSummary(TransferSummary):
+    """What ``push`` did: its object transfer, and, with ``run_cache``, each stage's row push
+    (``run_cache.push_stage``), by stage, in target order."""
+
+    rows: NotRequired[dict[str, run_cache_mod.RowPush]]
+
+
+class RowsToPush(NamedTuple):
+    """What a push's row step would do (``push_dry_run``), each in target order: the stages whose
+    rows it would push (it would create, keep, repair or replace each one's row on the remote),
+    and the push of each stage it would name on stderr, as ``run_cache.preview_stage`` decides it
+    by the push's own rules: ``failed`` (its records cannot be read, one of its objects is in
+    neither the local cache nor the remote, or the row at its key cannot be read or its objects
+    checked) or ``unreadable`` (the row at its key is one no restore reads, which the push
+    leaves). ``push`` returns each of these too, naming what and why in the same words."""
+
+    stages: list[str]
+    errors: dict[str, run_cache_mod.RowPush]
+
+
+class PushDryRunSummary(TransferSummary):
+    """What ``push`` would do: its object transfer, and, with ``run_cache``, its row step
+    (``RowsToPush``)."""
+
+    rows: NotRequired[RowsToPush]
+
+
+def row_stages(targets: list[str] | None, all_stages: dict[str, RegistryStageInfo]) -> list[str]:
+    """The stages whose rows a push of ``targets`` sends, or a pull fetches, each once, in
+    target order: every stage when there are none, else each target's (``target_row_stages``)."""
+    if not targets:
+        return list(all_stages)
+    return list(
+        dict.fromkeys(
+            stage for stage in target_row_stages(targets, all_stages) if stage is not None
+        )
+    )
+
+
+def target_row_stages(
+    targets: list[str], all_stages: dict[str, RegistryStageInfo]
+) -> list[str | None]:
+    """The stage whose row a push of each of ``targets`` sends, or a pull fetches, in target
+    order: for a stage, or an output of one named by its identity or by its workspace path, that
+    stage, resolved as ``get_target_hashes`` resolves the target; for a tracked path, None, as it
+    has no row. The map of the outputs' paths is built once, for the first target that is a
+    path."""
+    proj_root = project.get_project_root()
+    output_identities: dict[str, types.ArtifactIdentity] | None = None
+    stages = list[str | None]()
+    for target in targets:
+        stage_name = names.resolve_stage_name(types.identity_from_key(target).producer, all_stages)
+        if stage_name not in all_stages:
+            if output_identities is None:
+                output_identities = _output_identities(proj_root, all_stages)
+            _, rel_path = _relative_target(target, proj_root)
+            identity = output_identities.get(rel_path)
+            if identity is not None:
+                stage_name = names.resolve_stage_name(identity.producer, all_stages)
+        stages.append(stage_name if stage_name in all_stages else None)
+    return stages
+
+
+def _stage_row(
+    stage_name: str,
+    all_stages: dict[str, RegistryStageInfo],
+    state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+    *,
+    unstored: blobs.Unstored | None = None,
+) -> run_cache_mod.StageRow | run_cache_mod.RowPush | None:
+    """What a push of ``stage_name`` sends (``run_cache.stage_row``), read in its own state
+    directory (``state_dir`` unless the stage keeps its records elsewhere) and the cache at
+    ``cache_dir`` (its root)."""
+    stage_info = all_stages[stage_name]
+    return run_cache_mod.stage_row(
+        stage_name,
+        stage_info["deps"].values(),
+        stage_info["outs"],
+        registry.get_stage_state_dir(stage_info, state_dir),
+        cache_dir / "files",
+        unstored=unstored,
+    )
+
+
+def _read_stage_rows(
+    stages: list[str],
+    all_stages: dict[str, RegistryStageInfo],
+    state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+    *,
+    unstored: blobs.Unstored | None = None,
+    errors: dict[str, Exception] | None = None,
+) -> dict[str, run_cache_mod.StageRow | run_cache_mod.RowPush]:
+    """Read every selected stage before row decisions, making its listings available to all.
+
+    A preview raises immediately; a push collects discovery errors in ``errors`` to raise after
+    the unaffected stages finish pushing.
+    """
+    read = dict[str, run_cache_mod.StageRow | run_cache_mod.RowPush]()
+    for stage_name in stages:
+        try:
+            row = _stage_row(stage_name, all_stages, state_dir, cache_dir, unstored=unstored)
+        except Exception as e:  # noqa: BLE001 - the push reraises after unaffected stages finish
+            if errors is None:
+                raise
+            errors[stage_name] = e
+            continue
+        if row is not None:
+            read[stage_name] = row
+    return read
+
+
+async def _push_rows(
+    cache_dir: pathlib.Path,
+    state_dir: pathlib.Path,
+    remote: protocol.RemoteStorage,
+    targets: list[str] | None,
+    all_stages: dict[str, RegistryStageInfo],
+    jobs: int,
+) -> dict[str, run_cache_mod.RowPush]:
+    """Discover all selected stages (``_read_stage_rows``), then push each one's row and objects
+    through ``run_cache.push_stage``, the stages at once as ``run_cache.push_slots`` shares
+    ``jobs`` between them; a stage whose records cannot be read fails alone. The pushes are
+    returned in ``row_stages`` order, and a discovery or push error is raised once every push
+    has ended, the first stage's in that order."""
+    stages = row_stages(targets, all_stages)
+    discovery_errors = dict[str, Exception]()
+    read = await asyncio.to_thread(
+        _read_stage_rows, stages, all_stages, state_dir, cache_dir, errors=discovery_errors
+    )
+    slots = run_cache_mod.push_slots(jobs)
+    limiter = asyncio.Semaphore(slots.stages)
+
+    async def push_one(stage_name: str) -> run_cache_mod.RowPush | None:
+        async with limiter:
+            row = read.get(stage_name)
+            if row is None:
+                return None
+            return await run_cache_mod.push_stage(
+                remote, cache_dir / "files", stage_name, row, jobs=slots.jobs
+            )
+
+    results = await asyncio.gather(*(push_one(name) for name in stages), return_exceptions=True)
+    pushed = dict[str, run_cache_mod.RowPush]()
+    for stage_name, result in zip(stages, results, strict=True):
+        if stage_name in discovery_errors:
+            raise discovery_errors[stage_name]
+        if isinstance(result, BaseException):
+            raise result
+        if result is not None:
+            pushed[stage_name] = result
+    return pushed
+
+
+async def _push_objects(
     cache_dir: pathlib.Path,
     state_dir: pathlib.Path,
     remote: protocol.RemoteStorage,
     state_db: state_mod.StateDB,
     remote_name: str,
-    targets: list[str] | None = None,
-    jobs: int | None = None,
-    callback: Callable[[int, int, str], None] | None = None,
-    all_stages: dict[str, RegistryStageInfo] | None = None,
-    *,
-    templates: Mapping[str, MapTemplate] | None = None,
+    targets: list[str] | None,
+    jobs: int,
+    callback: Callable[[int, int, str], None] | None,
+    all_stages: dict[str, RegistryStageInfo] | None,
+    templates: Mapping[str, MapTemplate] | None,
 ) -> TransferSummary:
     """Push cache files to remote (async implementation)."""
     _t = metrics.start()
-    jobs = jobs if jobs is not None else config.get_remote_jobs()
-
     hashes = _push_hashes(cache_dir, state_dir, targets, all_stages, templates)
     if not hashes:
         metrics.end("sync.push_async", _t)
@@ -694,6 +753,49 @@ async def _push_async(
     )
 
 
+async def _push_async(
+    cache_dir: pathlib.Path,
+    state_dir: pathlib.Path,
+    remote: protocol.RemoteStorage,
+    state_db: state_mod.StateDB,
+    remote_name: str,
+    targets: list[str] | None = None,
+    jobs: int | None = None,
+    callback: Callable[[int, int, str], None] | None = None,
+    all_stages: dict[str, RegistryStageInfo] | None = None,
+    *,
+    templates: Mapping[str, MapTemplate] | None = None,
+    run_cache: bool = False,
+) -> PushSummary:
+    """The objects (``_push_objects``), then, with ``run_cache``, the rows (``_push_rows``)."""
+    jobs = jobs if jobs is not None else config.get_remote_jobs()
+    objects = await _push_objects(
+        cache_dir,
+        state_dir,
+        remote,
+        state_db,
+        remote_name,
+        targets,
+        jobs,
+        callback,
+        all_stages,
+        templates,
+    )
+    summary = PushSummary(
+        transferred=objects["transferred"],
+        skipped=objects["skipped"],
+        failed=objects["failed"],
+        errors=objects["errors"],
+    )
+    if run_cache:
+        summary["rows"] = (
+            {}
+            if all_stages is None
+            else await _push_rows(cache_dir, state_dir, remote, targets, all_stages, jobs)
+        )
+    return summary
+
+
 def push(
     cache_dir: pathlib.Path,
     state_dir: pathlib.Path,
@@ -706,10 +808,16 @@ def push(
     all_stages: dict[str, RegistryStageInfo] | None = None,
     *,
     templates: Mapping[str, MapTemplate] | None = None,
-) -> TransferSummary:
+    run_cache: bool = False,
+) -> PushSummary:
     """Push the objects of ``targets``, or every cached object, that the remote lacks. An
     object the remote lacks and the cache does not hold fails, naming it. ``templates`` are
-    the pipeline's mapped stages (``get_target_hashes``)."""
+    the pipeline's mapped stages (``get_target_hashes``).
+
+    With ``run_cache`` (`pivot push --remote-run-cache`), then push the row of each stage of
+    ``targets`` (every stage of ``all_stages`` with none) that has a lock: its objects, which
+    the remote itself confirms (this transfer reads the ``remote:`` index), then its row
+    (``run_cache.push_stage``); ``rows`` holds each stage's outcome."""
     return asyncio.run(
         _push_async(
             cache_dir,
@@ -722,6 +830,7 @@ def push(
             callback,
             all_stages,
             templates=templates,
+            run_cache=run_cache,
         )
     )
 
@@ -737,41 +846,122 @@ def push_dry_run(
     all_stages: dict[str, RegistryStageInfo] | None = None,
     *,
     templates: Mapping[str, MapTemplate] | None = None,
-) -> TransferSummary:
+    run_cache: bool = False,
+) -> PushDryRunSummary:
     """What ``push`` would do, uploading nothing and leaving the remote index as it is:
     ``transferred`` counts the objects it would upload, ``failed`` and ``errors`` the objects
-    it could not send.
+    it could not send, and, with ``run_cache``, ``rows`` the stages whose rows it would push and
+    each whose row push would fail or leave the remote's row unreadable (``_rows_to_push``).
 
     ``state_db`` is read only, None when the project has none. Its index answers for the
-    remote as it does for ``push``: unless it records another URL for this remote, which
-    ``push`` would clear first. A directory listing ``push`` would store in the cache from its
-    committed file before sending it is not stored, and counts as the cache's. Reading a lock
+    remote as it does for ``push``'s object transfer: unless it records another URL for this
+    remote, which ``push`` would clear first. The row step asks the remote itself, as ``push``'s
+    does, and reads the row already at each stage's key. A directory listing ``push`` would store
+    in the cache from its committed file before sending it is not stored, and counts as the
+    cache's; the row step keeps its bytes in memory to check a row that names it. Reading a lock
     an older pivot wrote stores the listings it holds inline in the cache, creating the cache
     directory when there is none, as every command that reads such a lock does.
     """
-    unstored = set[str]()
+    # Only the row step reads the listings the dry run leaves out of the cache, so only it keeps
+    # their bytes; without it, their hashes alone
+    listings = dict[str, bytes]() if run_cache and all_stages is not None else None
+    unstored: blobs.Unstored = set[str]() if listings is None else listings
     hashes = _push_hashes(cache_dir, state_dir, targets, all_stages, templates, unstored)
-    if not hashes:
-        return TransferSummary(transferred=0, skipped=0, failed=0, errors=[])
-    indexed = set[str]()
-    if state_db is not None and state_db.remote_get_url(remote_name) in (None, remote.url):
-        indexed = state_db.remote_hashes_intersection(remote_name, hashes)
-    plan = asyncio.run(
-        _plan_push(
-            cache_dir,
-            hashes,
-            remote,
-            indexed,
-            jobs if jobs is not None else config.get_remote_jobs(),
+    summary = PushDryRunSummary(transferred=0, skipped=0, failed=0, errors=[])
+    if hashes:
+        indexed = set[str]()
+        if state_db is not None and state_db.remote_get_url(remote_name) in (None, remote.url):
+            indexed = state_db.remote_hashes_intersection(remote_name, hashes)
+        plan = asyncio.run(
+            _plan_push(
+                cache_dir,
+                hashes,
+                remote,
+                indexed,
+                jobs if jobs is not None else config.get_remote_jobs(),
+            )
+        )
+        unavailable = [hash_ for hash_ in plan["unavailable"] if hash_ not in unstored]
+        summary = PushDryRunSummary(
+            transferred=len(plan["upload"]) + len(plan["unavailable"]) - len(unavailable),
+            skipped=len(plan["on_remote"]),
+            failed=len(unavailable),
+            errors=_unavailable_errors(remote_name, unavailable),
+        )
+    if run_cache:
+        summary["rows"] = (
+            RowsToPush([], {})
+            if all_stages is None or listings is None
+            else asyncio.run(
+                _rows_to_push(
+                    targets,
+                    all_stages,
+                    state_dir,
+                    cache_dir,
+                    remote,
+                    jobs if jobs is not None else config.get_remote_jobs(),
+                    listings,
+                )
+            )
+        )
+    return summary
+
+
+async def _rows_to_push(
+    targets: list[str] | None,
+    all_stages: dict[str, RegistryStageInfo],
+    state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+    remote: protocol.RemoteStorage,
+    jobs: int,
+    unstored: dict[str, bytes],
+) -> RowsToPush:
+    """What a push of the rows of ``targets`` (``row_stages``) would do, writing nothing. Each
+    stage is read as ``push`` reads it (``_read_stage_rows``; ``unstored`` takes the bytes of each
+    listing the push would store in the cache), every stage before any is previewed, so a
+    listing that any target or stage of the push would store counts for every stage. Then each
+    stage with a lock, with or without a row to push, is previewed as ``push`` would push it
+    (``run_cache.preview_stage``: its objects asked of the remote and the cache, then the row at
+    its key read and checked by the push's rules), the stages at once as
+    ``run_cache.push_slots`` shares ``jobs`` between them. It would push the row of a stage with
+    a lock and a local row at its lock's key that the preview names nothing of."""
+    read = _read_stage_rows(
+        row_stages(targets, all_stages), all_stages, state_dir, cache_dir, unstored=unstored
+    )
+    slots = run_cache_mod.push_slots(jobs)
+    limiter = asyncio.Semaphore(slots.stages)
+    files_dir = cache_dir / "files"
+    previews = await asyncio.gather(
+        *(
+            _preview_stage(limiter, remote, files_dir, stage_name, row, slots.jobs, unstored)
+            for stage_name, row in read.items()
         )
     )
-    unavailable = [hash_ for hash_ in plan["unavailable"] if hash_ not in unstored]
-    return TransferSummary(
-        transferred=len(plan["upload"]) + len(plan["unavailable"]) - len(unavailable),
-        skipped=len(plan["on_remote"]),
-        failed=len(unavailable),
-        errors=_unavailable_errors(remote_name, unavailable),
-    )
+    stages = list[str]()
+    errors = dict[str, run_cache_mod.RowPush]()
+    for (stage_name, row), named in zip(read.items(), previews, strict=True):
+        if named is not None:
+            errors[stage_name] = named
+        elif isinstance(row, run_cache_mod.StageRow) and row.entry is not None:
+            stages.append(stage_name)
+    return RowsToPush(stages, errors)
+
+
+async def _preview_stage(  # noqa: PLR0913 - the stage, the stores, and its share of the requests
+    limiter: asyncio.Semaphore,
+    remote: protocol.RemoteStorage,
+    files_dir: pathlib.Path,
+    stage_name: str,
+    row: run_cache_mod.StageRow | run_cache_mod.RowPush,
+    jobs: int,
+    unstored: Mapping[str, bytes],
+) -> run_cache_mod.RowPush | None:
+    """What a push of ``stage_name``'s ``row`` would name (``run_cache.preview_stage``, ``jobs``
+    requests at once, from the cache at ``files_dir``), once ``limiter`` lets the stage go."""
+    async with limiter:
+        return await run_cache_mod.preview_stage(
+            remote, files_dir, stage_name, row, jobs=jobs, unstored=unstored
+        )
 
 
 def _locked_stage_names(stages_dir: pathlib.Path) -> set[str]:
@@ -843,7 +1033,7 @@ def _pull_hashes(
             continue
         locked.append(stage_name)
         for identity, out_hash in lock_data["output_hashes"].items():
-            hashes |= _output_blobs(
+            hashes |= blobs.output_blobs(
                 out_hash,
                 stage_lock,
                 identity,
@@ -890,14 +1080,14 @@ def _head_output_blobs(
     except exceptions.ConfigError as e:
         logger.warning("Not fetching what git HEAD's locks record: %s", e)
         return set()
-    blobs = set[str]()
+    hashes = set[str]()
     for at_head in committed_locks.values():
         if at_head is None:
             continue
         committed = at_head.committed
         for entry in committed.data["outs"]:
             inline = committed.listings.get(entry["key"])
-            blobs |= _blob_hashes(
+            hashes |= blobs.blob_hashes(
                 lock.entry_hash_info(entry),
                 lambda record, inline=inline: (
                     inline if inline is not None else listing.read(None, record, files_dir)
@@ -906,7 +1096,7 @@ def _head_output_blobs(
                 unlisted=unlisted,
                 unstored=unstored,
             )
-    return blobs
+    return hashes
 
 
 def _listed_files(unlisted: Mapping[str, types.DirHash], files_dir: pathlib.Path) -> set[str]:

@@ -524,6 +524,13 @@ _STORAGE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         + "To proceed anyway, use --allow-uncached-incremental or back up these files first.",
     ),
 )
+_PULL_ROW_SETUP = (
+    "from pivot import types\nfrom pivot.cli import remote\n"
+    + "explanation = types.StageExplanation(stage_name=field, will_run=True, is_forced=False, "
+    + "reason=field, code_changes=[], param_changes=[], dep_changes=[], upstream_stale=[])\n"
+)
+
+
 _EXTRA_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     _layout(
         "explain.get_stage_explanation",
@@ -569,6 +576,26 @@ _EXTRA_LAYOUT_CASES: tuple[LayoutCase, ...] = (
         + "  Stage 'p/local': the code_deps entry '../{field}'"
         + _CODE_REMEDY
         + "\n",
+    ),
+    _layout(
+        "cli.remote._not_fetched.outside",
+        _PULL_ROW_SETUP,
+        "remote._not_fetched(field, explanation)",
+        "  {field}: {field}",
+    ),
+    _layout(
+        "cli.remote._not_fetched.nested",
+        _PULL_ROW_SETUP
+        + "explanation['reason'] = exceptions.TrackedFileMissingError([field]).args[0]\n",
+        "remote._not_fetched(field, explanation)",
+        "  {field}: The following tracked files are missing:\n"
+        + "  - {field}\n\nThese files are tracked by Pivot but don't exist on disk.",
+    ),
+    _layout(
+        "cli.remote._not_fetched.upstream",
+        _PULL_ROW_SETUP + "explanation['upstream_stale'] = [field, 'other']\n",
+        "remote._not_fetched(field, explanation)",
+        "  {field}: Upstream stale ({field}, other)",
     ),
 )
 

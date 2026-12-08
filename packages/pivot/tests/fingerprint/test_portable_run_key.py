@@ -1,5 +1,6 @@
 """A stage's run-cache key holds no absolute path, so a copy of the project at another path
-hits its run cache, and a code file outside the project root is refused when it is declared."""
+hits its run cache, the remote's too, and a code file outside the project root is refused when
+it is declared."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import pytest
 import xxhash
 import yaml
 from tests import helpers
+from tests.cli import test_shared_run_cache as shared
 
 from pivot import discovery
 
@@ -203,6 +205,59 @@ def test_the_project_at_two_paths_keeps_one_code_manifest(tmp_path: pathlib.Path
     absolute = _absolute_entries(manifests, tmp_path)
     assert manifests == _manifests(second), "the key must not change with the project's path"
     assert not absolute, f"a run-cache key holds an absolute path: {absolute}"
+
+
+_REMOTE_PIPELINE = '''\
+import pathlib
+
+from pivot import Pipeline, no_fingerprint, stage
+
+ROOT = pathlib.Path(__file__).parent
+LOG = {log!r}
+
+
+@no_fingerprint(code_deps=[str(ROOT / "inside.py")])
+@stage
+def portable(text: str) -> str:
+    """Reads an input bound by an absolute path and declares a code file by one, both inside the
+    project. Each run adds the stage's name to LOG, a file outside every copy."""
+    with open(LOG, "a") as log:
+        log.write("q/portable\\n")
+    return text.upper()
+
+
+with Pipeline("q") as pipeline:
+    portable(pipeline.input("abs.txt", path=str(ROOT / "data/raw/abs.txt")))
+'''
+
+
+def test_a_row_pushed_from_one_path_restores_the_stage_at_another(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """Copy 1 of a project runs q/portable, whose input is bound by an absolute path and whose
+    ``code_deps`` entry is one, both inside the project, and pushes its row (`pivot repro
+    --push`). Copy 2, at another absolute path and depth, with no lock, cache or state, restores
+    the stage from that row (`pivot repro --remote-run-cache`) with no run, and holds copy 1's
+    output. Were either path, or the project root, in the run key, copy 2 would look the row up
+    at another key and run the stage."""
+    bucket = shared._s3_bucket(moto_services["s3"])
+    made = shared._clones(
+        tmp_path,
+        bucket.remote,
+        _REMOTE_PIPELINE.format(log=str(tmp_path / "stage-runs.log")),
+        {"inside.py": "# inside helper\n", "data/raw/abs.txt": "alpha\n"},
+    )
+    shared._pushed(made, bucket)
+    assert shared._ran(made.log) == ["q/portable"], "copy 1 ran the stage"
+    (row,) = shared._bucket_keys(bucket, f"{shared._PREFIX}ac/")
+    assert row.startswith(f"{shared._PREFIX}ac/q/portable/"), "copy 1 pushed the stage's row"
+
+    restored = shared._repro(made.b, made, bucket.remote, "--remote-run-cache")
+
+    assert shared._outcomes(restored.stdout) == {"q/portable": shared._REMOTE_HIT}, restored.stderr
+    assert shared._ran(made.log) == ["q/portable"], "copy 2 ran no stage"
+    output = pathlib.Path("data", "q", "portable.txt")
+    assert (made.b / output).read_bytes() == (made.a / output).read_bytes()
 
 
 def test_a_code_deps_entry_outside_the_project_root_is_refused(

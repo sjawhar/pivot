@@ -6,13 +6,29 @@ import datetime
 import functools
 import json
 import re
-from typing import TYPE_CHECKING, NotRequired, get_origin, get_type_hints
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, get_origin, get_type_hints
 
+import hypothesis
 import pytest
+from hypothesis import strategies as st
 
-from pivot import run_history
-from pivot.storage import state
-from pivot.types import DeferredWrites, DepEntry, DirHash, FileHash, StageStatus
+from pivot import loaders, run_history
+from pivot.cli import gc as cli_gc
+from pivot.engine import engine as engine_mod
+from pivot.executor import worker
+from pivot.storage import cache, gc, listing, lock, naming, state
+from pivot.types import (
+    ArtifactIdentity,
+    ArtifactRef,
+    ArtifactTag,
+    DeferredWrites,
+    DepEntry,
+    DirHash,
+    FileHash,
+    StageStatus,
+    is_dir_hash,
+)
+from tests import test_core_properties as core_properties
 
 if TYPE_CHECKING:
     import contextlib
@@ -89,37 +105,37 @@ def test_generate_run_id_carries_the_time_a_prune_reads() -> None:
     assert before <= time <= after, run_id
 
 
-def test_compute_input_hash_deterministic() -> None:
-    """Input hash should be deterministic for same inputs."""
+def test_compute_run_key_deterministic() -> None:
+    """Run key should be deterministic for same inputs."""
     code_manifest = {"self:func": "abc123"}
     params: dict[str, object] = {"lr": 0.01}
     deps = [DepEntry(producer="data.csv", key=None, hash="def456")]
     out_specs = [("train:model", True)]
 
-    hash1 = run_history.compute_input_hash(code_manifest, params, deps, out_specs)
-    hash2 = run_history.compute_input_hash(code_manifest, params, deps, out_specs)
+    hash1 = run_history.compute_run_key(code_manifest, params, deps, out_specs)
+    hash2 = run_history.compute_run_key(code_manifest, params, deps, out_specs)
     assert hash1 == hash2
 
 
-def test_compute_input_hash_different_for_different_inputs() -> None:
-    """Input hash should differ when inputs change."""
+def test_compute_run_key_different_for_different_inputs() -> None:
+    """Run key should differ when inputs change."""
     code_manifest = {"self:func": "abc123"}
     params: dict[str, object] = {"lr": 0.01}
     deps = [DepEntry(producer="data.csv", key=None, hash="def456")]
     out_specs = [("train:model", True)]
 
-    hash1 = run_history.compute_input_hash(code_manifest, params, deps, out_specs)
+    hash1 = run_history.compute_run_key(code_manifest, params, deps, out_specs)
 
     # Change code manifest
-    hash2 = run_history.compute_input_hash({"self:func": "changed"}, params, deps, out_specs)
+    hash2 = run_history.compute_run_key({"self:func": "changed"}, params, deps, out_specs)
     assert hash1 != hash2
 
     # Change params
-    hash3 = run_history.compute_input_hash(code_manifest, {"lr": 0.02}, deps, out_specs)
+    hash3 = run_history.compute_run_key(code_manifest, {"lr": 0.02}, deps, out_specs)
     assert hash1 != hash3
 
     # Change deps
-    hash4 = run_history.compute_input_hash(
+    hash4 = run_history.compute_run_key(
         code_manifest,
         params,
         [DepEntry(producer="data.csv", key=None, hash="changed")],
@@ -128,12 +144,12 @@ def test_compute_input_hash_different_for_different_inputs() -> None:
     assert hash1 != hash4
 
     # Change output cache flag (Out -> Metric conversion)
-    hash5 = run_history.compute_input_hash(code_manifest, params, deps, [("train:model", False)])
+    hash5 = run_history.compute_run_key(code_manifest, params, deps, [("train:model", False)])
     assert hash1 != hash5, "Cache flag change should produce different hash"
 
 
-def test_compute_input_hash_order_independent_for_deps() -> None:
-    """Input hash should be order-independent for deps and output specs."""
+def test_compute_run_key_order_independent_for_deps() -> None:
+    """Run key should be order-independent for deps and output specs."""
     deps_a = [
         DepEntry(producer="a.csv", key=None, hash="aaa"),
         DepEntry(producer="b.csv", key=None, hash="bbb"),
@@ -143,16 +159,137 @@ def test_compute_input_hash_order_independent_for_deps() -> None:
         DepEntry(producer="a.csv", key=None, hash="aaa"),
     ]
 
-    hash_a = run_history.compute_input_hash({}, {}, deps_a, [])
-    hash_b = run_history.compute_input_hash({}, {}, deps_b, [])
+    hash_a = run_history.compute_run_key({}, {}, deps_a, [])
+    hash_b = run_history.compute_run_key({}, {}, deps_b, [])
     assert hash_a == hash_b
 
     # Output specs order should also be independent
     out_specs_a = [("a.txt", True), ("b.txt", False)]
     out_specs_b = [("b.txt", False), ("a.txt", True)]
-    hash_c = run_history.compute_input_hash({}, {}, [], out_specs_a)
-    hash_d = run_history.compute_input_hash({}, {}, [], out_specs_b)
+    hash_c = run_history.compute_run_key({}, {}, [], out_specs_a)
+    hash_d = run_history.compute_run_key({}, {}, [], out_specs_b)
     assert hash_c == hash_d
+
+
+# The inputs of the local run-key pin
+_PINNED_MANIFEST = {"self:s": "0123456789abcdef"}
+_PINNED_PARAMS: dict[str, object] = {"n": 1}
+_PINNED_DEPS = [DepEntry(producer="p", key="p/out", hash="fedcba9876543210")]
+_PINNED_OUT_SPECS = [("s/out", True)]
+
+
+def test_the_local_run_key_keeps_its_value() -> None:
+    """The local run-cache key of fixed inputs keeps the value v0.11.3 gave it, so each row a
+    project's StateDB holds is still found after the upgrade (R4). The literal was printed at
+    fdafb05c (v0.11.3), whose local key is the first 16 hex characters of the SHA-256 of this
+    text, with::
+
+        uv run python -c "import hashlib, json; from pivot import run_history as r; d = {'code_manifest': {'self:s': '0123456789abcdef'}, 'params': {'n': 1}, 'deps': sorted([('p', 'p/out', 'fedcba9876543210')]), 'out_specs': sorted([('s/out', True)]), 'directories': r._DIRECTORY_RECORD}; print(hashlib.sha256(json.dumps(d, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16])"
+    """
+    key = run_history.local_run_cache_key(
+        run_history.compute_run_key(
+            _PINNED_MANIFEST, _PINNED_PARAMS, _PINNED_DEPS, _PINNED_OUT_SPECS
+        )
+    )
+
+    assert key == "c06378d9f9b985fb"
+
+
+def test_the_run_key_is_the_whole_sha256_the_local_key_starts() -> None:
+    """The remote names a row by the whole 64-hex SHA-256 of the text whose first 16 hex
+    characters are the local key. The literal is that SHA-256 for the pinned inputs, printed at
+    fdafb05c from the text that pivot hashes for its local key (its first 16 characters are the
+    pinned local key)::
+
+        uv run python -c "import hashlib, json; from pivot import run_history as r; d = {'code_manifest': {'self:s': '0123456789abcdef'}, 'params': {'n': 1}, 'deps': sorted([('p', 'p/out', 'fedcba9876543210')]), 'out_specs': sorted([('s/out', True)]), 'directories': r._DIRECTORY_RECORD}; print(hashlib.sha256(json.dumps(d, sort_keys=True, separators=(',', ':')).encode()).hexdigest())"
+    """
+    run_key = run_history.compute_run_key(
+        _PINNED_MANIFEST, _PINNED_PARAMS, _PINNED_DEPS, _PINNED_OUT_SPECS
+    )
+
+    assert run_key == "c06378d9f9b985fbd3a2dcde9e5489b5e5cc8ff6366c677d0311d26291bbac79"
+
+
+_RUN_KEY = re.compile(r"[0-9a-f]{64}")
+_out_specs = st.lists(st.tuples(st.text(min_size=1), st.booleans()), max_size=3)
+
+
+@core_properties._SETTINGS
+@hypothesis.given(
+    st.dictionaries(st.text(min_size=1), core_properties._hashes, max_size=4),
+    st.dictionaries(st.text(min_size=1), core_properties._param_values, max_size=4),
+    core_properties._dep_entries,
+    _out_specs,
+    st.booleans(),
+)
+def test_the_run_key_is_64_lower_case_hex_characters(
+    manifest: dict[str, str],
+    params: dict[str, object],
+    deps: list[DepEntry],
+    out_specs: list[tuple[str, bool]],
+    marked: bool,
+) -> None:
+    """``compute_run_key`` is 64 lower-case hex characters, marked or not: the remote names a
+    row by the whole key, which ``keys.run_cache_key`` accepts."""
+    run_key = run_history.compute_run_key(manifest, params, deps, out_specs, marked=marked)
+
+    assert _RUN_KEY.fullmatch(run_key), run_key
+
+
+@st.composite
+def _stage_artifacts(
+    draw: st.DrawFn,
+) -> tuple[list[ArtifactRef], dict[ArtifactIdentity, HashInfo], list[ArtifactRef]]:
+    """A stage's dependencies, their hashes and its outputs, as the registry builds them. One
+    dependency per producer, as ``core_properties._dep_entries`` draws them."""
+    dep_identities = draw(
+        st.lists(core_properties._identities, max_size=4, unique_by=lambda i: i.producer)
+    )
+    dep_hashes: dict[ArtifactIdentity, HashInfo] = {
+        identity: FileHash(hash=draw(core_properties._hashes)) for identity in dep_identities
+    }
+    deps = [
+        ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=ArtifactTag.DATA)
+        for identity in dep_identities
+    ]
+    outs = [
+        ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=tag)
+        for identity, tag in draw(
+            st.lists(
+                st.tuples(core_properties._identities, st.sampled_from(ArtifactTag)),
+                max_size=3,
+                unique_by=lambda pair: pair[0],
+            )
+        )
+    ]
+    return deps, dep_hashes, outs
+
+
+@core_properties._SETTINGS
+@hypothesis.given(
+    st.dictionaries(st.text(min_size=1), core_properties._hashes, max_size=4),
+    st.dictionaries(st.text(min_size=1), core_properties._param_values, max_size=4),
+    _stage_artifacts(),
+    st.booleans(),
+)
+def test_the_stage_input_hash_is_the_first_16_characters_of_the_stage_run_key(
+    manifest: dict[str, str],
+    params: dict[str, object],
+    artifacts: tuple[list[ArtifactRef], dict[ArtifactIdentity, HashInfo], list[ArtifactRef]],
+    marked: bool,
+) -> None:
+    """``stage_run_key`` is to ``stage_input_hash`` what ``compute_run_key`` is to its
+    ``local_run_cache_key``: 64 lower-case hex characters whose first 16 are the stage's local
+    run-cache key."""
+    deps, dep_hashes, outs = artifacts
+
+    run_key = run_history.stage_run_key(manifest, params, deps, dep_hashes, outs, marked=marked)
+
+    assert _RUN_KEY.fullmatch(run_key), run_key
+    assert (
+        run_history.stage_input_hash(manifest, params, deps, dep_hashes, outs, marked=marked)
+        == run_key[:16]
+    )
 
 
 def test_serialize_deserialize_run_manifest() -> None:
@@ -601,6 +738,253 @@ def test_state_db_prune_runs_also_prunes_cache(tmp_path: pathlib.Path) -> None:
         assert db.lookup_run_cache("stage2", "hash2") is not None  # kept
         assert db.lookup_run_cache("stage0", "hash0") is None  # pruned
         assert db.lookup_run_cache("stage1", "hash1") is None  # pruned
+
+
+# =============================================================================
+# Every reader of the run cache takes a row restored from the remote (Table G)
+# =============================================================================
+
+_REMOTE_STAGE = "p/train"
+_REMOTE_KEY = "0123456789abcdef"  # the local 16-hex key the remote row is filed at
+# The run that restored the stage from the remote: the newest run of the history
+_RESTORING_RUN = "20260101_000000_restored"
+# Three earlier runs with a row each, which a prune to one run drops
+_OLDER_RUNS = tuple(f"2025011{index}_143000_abc12345" for index in range(3))
+
+
+class _RemoteRowProject(NamedTuple):
+    """A project whose cache holds the objects a remote row names, and whose StateDB holds
+    three earlier runs with a row each, then the run that restored the stage."""
+
+    root: pathlib.Path
+    state_dir: pathlib.Path
+    cache_dir: pathlib.Path
+    outputs: list[run_history.OutputHashEntry]  # the row's: a file and a directory
+    reads: list[str]  # the row's: one object its run read by hash
+    objects: set[str]  # every object the row names: each output, the directory's members, reads
+
+
+def _publish(object_root: pathlib.Path, source: pathlib.Path, content: str) -> str:
+    """Publish ``content`` as one cache object, as a stage's commit does; return its key."""
+    source.write_text(content)
+    key, _ = cache.hash_file(source)
+    cache.copy_to_cache(source, cache.get_cache_path(object_root, key))
+    source.unlink()
+    return key
+
+
+@pytest.fixture
+def remote_row_project(set_project_root: pathlib.Path) -> _RemoteRowProject:
+    root = set_project_root
+    state_dir = root / ".pivot"
+    cache_dir = state_dir / "cache"
+    object_root = cache_dir / naming.OBJECTS_DIR
+    object_root.mkdir(parents=True)
+    (state_dir / "stages").mkdir(exist_ok=True)
+    scratch = root / "scratch"
+    scratch.mkdir()
+    model = _publish(object_root, scratch / "model", "model bytes")
+    snapshot = _publish(object_root, scratch / "snapshot", "snapshot read by hash")
+    tree = scratch / "tree"
+    tree.mkdir()
+    (tree / "a.txt").write_text("a")
+    (tree / "b.txt").write_text("b")
+    hashed = dict[str, listing.HashedDirectory]()
+    tree_hash = cache.save_to_cache(
+        tree, object_root, checkout_mode=cache.CheckoutMode.SYMLINK, hashed_dirs=hashed
+    )
+    cache.remove_output(tree)
+    scratch.rmdir()
+    assert is_dir_hash(tree_hash), "a directory hashes to its listing"
+    members = {entry["hash"] for entry in hashed[tree_hash["hash"]]["listing"]["files"]}
+    with state.StateDB(state_dir) as db:
+        for run_id in _OLDER_RUNS:
+            db.write_run(
+                run_history.RunManifest(
+                    run_id=run_id,
+                    started_at="",
+                    ended_at="",
+                    targeted_stages=[],
+                    execution_order=[],
+                    stages={},
+                )
+            )
+            _seed_run_cache(
+                db,
+                f"older/{run_id}",
+                _REMOTE_KEY,
+                run_history.RunCacheEntry(run_id=run_id, output_hashes=[]),
+            )
+        db.write_run(
+            run_history.RunManifest(
+                run_id=_RESTORING_RUN,
+                started_at="",
+                ended_at="",
+                targeted_stages=[_REMOTE_STAGE],
+                execution_order=[_REMOTE_STAGE],
+                stages={
+                    _REMOTE_STAGE: run_history.StageRunRecord(
+                        input_hash=_REMOTE_KEY,
+                        status=StageStatus.CACHED,
+                        reason="unchanged (remote run cache)",
+                        duration_ms=0,
+                    )
+                },
+            )
+        )
+    return _RemoteRowProject(
+        root=root,
+        state_dir=state_dir,
+        cache_dir=cache_dir,
+        outputs=[
+            run_history.output_hash_to_entry(f"{_REMOTE_STAGE}:model", FileHash(hash=model)),
+            run_history.output_hash_to_entry(f"{_REMOTE_STAGE}:tree", tree_hash),
+        ],
+        reads=[snapshot],
+        objects={model, tree_hash["hash"], *members, snapshot},
+    )
+
+
+def _stored_rows(project: _RemoteRowProject) -> dict[str, run_history.RunCacheEntry]:
+    """Every run-cache row the project's StateDB holds, by its key (``<stage>:<16-hex key>``)."""
+    with state.StateDB(project.state_dir, readonly=True) as db:
+        stored = db.list_run_cache_rows()
+    return {name: run_history.deserialize_run_cache_entry(body) for name, body in stored}
+
+
+def _only_the_remote_row(entry: run_history.RunCacheEntry) -> dict[str, run_history.RunCacheEntry]:
+    return {f"{_REMOTE_STAGE}:{_REMOTE_KEY}": entry}
+
+
+def _worker_lookup(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """`worker._run_cache_row`, the read of the run-cache tier, finds the row."""
+    with state.StateDB(project.state_dir, readonly=True) as db:
+        found = worker._run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY, None)
+    assert found == entry
+
+
+def _prune_run_cache(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """`StateDB.prune_run_cache` with no run kept drops every other row and keeps this one."""
+    with state.StateDB(project.state_dir) as db:
+        assert db.prune_run_cache(frozenset()) == len(_OLDER_RUNS)
+    assert _stored_rows(project) == _only_the_remote_row(entry)
+
+
+def _prune_runs(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """`StateDB.prune_runs` to one run drops the older runs' rows and keeps this one."""
+    with state.StateDB(project.state_dir) as db:
+        assert db.prune_runs(1) == len(_OLDER_RUNS)
+    assert _stored_rows(project) == _only_the_remote_row(entry)
+
+
+def _engine_run_history(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """A finished run writes its history and prunes it to the retention
+    (`Engine._write_run_history`), keeping this row; at a retention of 1 the restoring run is
+    dropped too."""
+    engine_mod.Engine()._write_run_history(
+        run_id=run_history.generate_run_id(),
+        results={},
+        stage_durations={},
+        targeted_stages=[],
+        execution_order=[],
+        started_at="",
+        ended_at="",
+        retention=1,
+        state_dir=project.state_dir,
+    )
+    with state.StateDB(project.state_dir, readonly=True) as db:
+        assert len(db.list_runs()) == 1
+    assert _stored_rows(project) == _only_the_remote_row(entry)
+
+
+def _gc_apply_prune(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """The prune of a confirmed `pivot gc` (`cli.gc._apply_prune`) keeps this row."""
+    assert cli_gc._apply_prune(project.state_dir, 1) == len(_OLDER_RUNS)
+    assert _stored_rows(project) == _only_the_remote_row(entry)
+
+
+def _gc_plan(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """The plan of `pivot gc` (`cli/gc._plan_prune`, then `gc.collect_roots`, whose
+    `gc._run_cache_keys` keeps only the rows the prune keeps) keeps every object this row names,
+    though its run id is that of no run the prune keeps."""
+    plan = cli_gc._plan_prune(project.state_dir, 1)
+    assert plan is not None
+    assert (len(plan.to_delete), plan.to_keep) == (len(_OLDER_RUNS), {_RESTORING_RUN})
+    with gc.store_snapshot(project.cache_dir) as snapshot:
+        scopes = gc.resolve_scopes(snapshot, project.root, project.state_dir, (), dry_run=True)
+        roots = gc.collect_roots(
+            scopes, snapshot, prune_state_dir=project.state_dir, valid_run_ids=plan.to_keep
+        )
+    assert (roots["run_cache"], roots["counts"]["rows"]) == (project.objects, 1)
+
+
+def _gc_reread(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """`gc.reread_run_cache`, after the confirmed prune, keeps every object this row names."""
+    with gc.store_snapshot(project.cache_dir) as snapshot:
+        scopes = gc.resolve_scopes(snapshot, project.root, project.state_dir, ())
+        roots = gc.collect_roots(scopes, snapshot)
+        assert cli_gc._apply_prune(project.state_dir, 1) == len(_OLDER_RUNS)
+        gc.reread_run_cache(roots, scopes, snapshot)
+    assert (roots["run_cache"], roots["counts"]["rows"]) == (project.objects, 1)
+
+
+def _lock_ordering_outputs(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """Lock ordering reads the outputs of a stage's run from its row (`lock._run_cache_outputs`)."""
+    with state.StateDB(project.state_dir, readonly=True) as db:
+        found = lock._run_cache_outputs(_REMOTE_STAGE, _REMOTE_KEY, [(project.state_dir, db)])
+    assert found == sorted(output["hash"] for output in entry["output_hashes"])
+
+
+def _lock_ordering_prefetch(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
+    """Lock ordering prefetches the row of each stage's newest run (`lock._list_runs`, through
+    `StateDB.lookup_run_cache_many`)."""
+    with state.StateDB(project.state_dir, readonly=True) as db:
+        view = lock._list_runs(
+            [(project.state_dir, db)],
+            (str(project.state_dir),),
+            (db.newest_run_id(),),
+            (db.last_change(),),
+            prefetch=True,
+        )
+    assert view["first_outputs"] == {
+        _REMOTE_STAGE: sorted(output["hash"] for output in entry["output_hashes"])
+    }
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        pytest.param(_worker_lookup, id="worker._run_cache_row"),
+        pytest.param(_prune_run_cache, id="StateDB.prune_run_cache"),
+        pytest.param(_prune_runs, id="StateDB.prune_runs"),
+        pytest.param(_engine_run_history, id="Engine._write_run_history"),
+        pytest.param(_gc_apply_prune, id="cli.gc._apply_prune"),
+        pytest.param(_gc_plan, id="cli.gc._plan_prune-gc._run_cache_keys"),
+        pytest.param(_gc_reread, id="gc.reread_run_cache"),
+        pytest.param(_lock_ordering_outputs, id="lock._run_cache_outputs"),
+        pytest.param(_lock_ordering_prefetch, id="lock._list_runs-lookup_run_cache_many"),
+    ],
+)
+def test_every_run_cache_reader_takes_a_remote_row(
+    remote_row_project: _RemoteRowProject,
+    reader: Callable[[_RemoteRowProject, run_history.RunCacheEntry], None],
+) -> None:
+    """A row restored from the remote is filed, as the coordinator files a worker's deferred
+    writes, with the run id ``run_history.REMOTE_RUN_ID``, which no run has. Each reader of
+    `runcache:` rows (``git grep -n -E "lookup_run_cache|lookup_run_cache_many|
+    list_run_cache_rows|prune_run_cache|prune_runs|run_cache_entry|run_cache_input_hash" --
+    packages/pivot/src``) reads it as any row, and no prune of run history drops it (design item
+    6, R2)."""
+    assert run_history.REMOTE_RUN_ID == "__remote__"
+    entry = run_history.RunCacheEntry(
+        run_id=run_history.REMOTE_RUN_ID,
+        output_hashes=remote_row_project.outputs,
+        reads=remote_row_project.reads,
+    )
+    with state.StateDB(remote_row_project.state_dir) as db:
+        _seed_run_cache(db, _REMOTE_STAGE, _REMOTE_KEY, entry)
+
+    reader(remote_row_project, entry)
 
 
 # Three runs two seconds apart, as `generate_run_id` names them; a prune to 2 drops the first

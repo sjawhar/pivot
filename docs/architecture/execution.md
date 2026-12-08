@@ -453,6 +453,34 @@ If the current inputs differ from the lock file but match a previous execution:
 
 This enables skipping even when switching between branches or reverting changes.
 
+With a remote to read rows from (`pivot repro --remote-run-cache`, or `remote.run_cache: true`),
+the worker's tier 3 then reads the remote: when no lock matches and the local run cache has no
+row (a local row is never passed over for the remote's), it reads the stage's row on the remote
+at the full 64-hex run key and brings into the cache each object the row names, checked against
+its hash (`remote.run_cache.fetch_row`). A hit restores the outputs as a local row does and
+files the row in the local run cache with the run id `__remote__`. A miss other than no row is
+named on stderr by the coordinator (`StageResult.remote_miss`) and the stage runs.
+
+A row read finds the remote unreachable (`exceptions.RemoteUnreachableError`) if no connection
+could be made, an OS error such as a reset broke the connection before the answer began, or a
+read timed out after 60 seconds without progress. The
+[retry rules depend on the backend](../guides/remote-storage.md#when-a-row-restores-nothing).
+The worker sets a shared flag before it puts the finding on the output queue
+(`types.RemoteUnreachable`). A worker that checks the flag after it is set sends no row request,
+even if its stage was already dispatched. A read that already passed the check may still send
+its first request and wait for its retries. If the worker cannot read the flag, it tries the
+remote anyway. The coordinator logs the first report once (`Engine._name_unreachable_remote`),
+whether it comes from the queue or the fallback in `StageResult.remote_unreachable`.
+
+`--force`, a metric or incremental output, and unsafe fingerprinting take no row, local or
+remote. One function makes this decision, `executor.worker.take_run_cache_row`: which row a
+stage takes, whether it may take one, and what it restores. `pivot status`, `--explain` and
+`--dry-run` under `--remote-run-cache` call it too (`status.walk_run_cache`), so they report
+what the run does; they restore nothing and put nothing from the remote into the cache
+(`remote.run_cache.lookup_row` reads each directory listing the cache lacks from the remote
+into a temporary directory). `--watch`, `--serve` and `--tui` take neither `--remote-run-cache`
+nor `--push`, with `--dry-run` or `--explain` too.
+
 ## StateDB Architecture
 
 StateDB is an LMDB-backed key-value store for all pipeline state. Its key prefixes and the `.pvt` discovery memo are described in [Storage](storage.md).
@@ -632,7 +660,7 @@ pivot commit
 
 ### How It Works
 
-1. `--no-commit`: stages execute and outputs are written to disk. No lock files, cache copies, generations or run-cache entries are written. StateDB keeps one record per stage (`nocommit:<stage>`): the code manifest the run's lock would have held, rerun marks included, the inputs it read (each dependency's hash and the effective params) and the hashes of the outputs it wrote; and the `*.pvt` files Pivot wrote in its directory outputs since its lock was last written, with their content hashes. A stage the run cache serves gets the same record, of the outputs restored and the inputs that chose them. Each `*.pvt` is added before the file is written, as every path that writes a stage's `*.pvt` member without writing its lock does (a run-cache restore, `pivot get` of the stage), so a crash leaves at worst a record without a file. Until a lock is written, each such file that still holds the recorded content is the stage's own: a later run or restore replaces it, and `status` does not warn about it. The stat-validated file hashes of dependencies and outputs the run read are also saved best-effort, so a later status need not read them again.
+1. `--no-commit`: stages execute and outputs are written to disk. No lock files, cache copies, generations or run-cache entries are written, with one exception: a stage restored from the remote's run-cache row (`--remote-run-cache`) keeps that row in the local run cache, with the run id `__remote__`, as `pivot pull --remote-run-cache` files it. The row is a record the remote holds, not a result of this run, as the remote index entries for the objects the run's reads fetched are (`engine._deferred_writes_to_apply`); the restore still writes no lock and no generation, and the cache gains only the objects it fetched from the remote. StateDB keeps one record per stage (`nocommit:<stage>`): the code manifest the run's lock would have held, rerun marks included, the inputs it read (each dependency's hash and the effective params) and the hashes of the outputs it wrote; and the `*.pvt` files Pivot wrote in its directory outputs since its lock was last written, with their content hashes. A stage the run cache serves gets the same record, of the outputs restored and the inputs that chose them. Each `*.pvt` is added before the file is written, as every path that writes a stage's `*.pvt` member without writing its lock does (a run-cache restore, `pivot get` of the stage), so a crash leaves at worst a record without a file. Until a lock is written, each such file that still holds the recorded content is the stage's own: a later run or restore replaces it, and `status` does not warn about it. The stat-validated file hashes of dependencies and outputs the run read are also saved best-effort, so a later status need not read them again.
 2. `pivot commit [stage_names...]`: computes current workspace state (hashes deps and outputs), writes production lock files, saves outputs to cache, and updates StateDB. Without arguments, commits all stale stages. With stage names, unconditionally commits those stages. It takes as the stage's own only the `*.pvt` files its lock lists, or that its `nocommit:` record lists and that are unchanged since; it refuses, naming it, any other `.pvt` in an output, which may be a user's sidecar. A refusal fails that stage alone; the other stages are still committed, and the CLI and the RPC `commit` both report the full result. A written lock removes the record. The code manifest it writes depends on the outputs:
    - The outputs on disk are the ones a `--no-commit` run wrote (its record): those outputs came from the inputs that run read, so when a dependency or a param differs from its record now, `pivot commit` refuses the stage, naming each one that changed (`params.<name>` for a param), and writes no lock and no run-cache entry; run the stage again. The one exception is a stale record, one whose inputs or code are not the ones on disk now: a run that skips a stage from its lock writes no record and removes none, so when the lock already records these same outputs with the inputs of now (a param that changes no output, set and reverted), the stage commits with the lock's code manifest and `reads`, where those outputs came from, which retires the record; when the lock's static code is the record's, the record's rerun marks are kept too, since a mark only adds reruns. With the same inputs it writes the manifest that run recorded, also over a lock of other code (a refactor that kept the output). The run's code is the code the stage ran, which can differ from the code on disk now (a helper edited while the run continued), and a rerun mark the run set stays. An unmarked record files a run-cache entry under that manifest. A marked record stays non-reusable: it files no entry and deletes one at its static input hash.
    - A record that holds the run's code manifest and output hashes but not the inputs it read (an older Pivot wrote it), while the outputs on disk are still those: `pivot commit` refuses the stage, since those outputs cannot be checked against the inputs of now; run the stage again. The stale-record exception above applies to it too.

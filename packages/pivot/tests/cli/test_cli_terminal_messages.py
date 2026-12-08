@@ -812,6 +812,89 @@ def test_terminal_transfer_errors_keep_list_layout_and_raw_input(
     ), result
 
 
+def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fixture = _helper_fixture()
+    error = exceptions.TrackedFileMissingError([cases.FRAGMENT])
+    with caplog.at_level(logging.WARNING, logger="pivot.status"):
+        explanation = status._failed_explanation(cases.FRAGMENT, error)
+    record = caplog.records[-1]
+    assert logging.Formatter("%(message)s").format(record) == (
+        "Failed to get explanation for " + cases.FRAGMENT + ": " + fixture["raw"]
+    )
+    before = record.__dict__.copy()
+    assert cli._SafeFormatter("%(message)s").format(record) == (
+        "Failed to get explanation for " + cases.VISIBLE_FRAGMENT + ": " + fixture["terminal"]
+    )
+    assert record.__dict__ == before
+    assert explanation == StageExplanation(
+        stage_name=cases.FRAGMENT,
+        will_run=True,
+        is_forced=False,
+        reason="Error: " + fixture["raw"],
+        code_changes=[],
+        param_changes=[],
+        dep_changes=[],
+        upstream_stale=[],
+    )
+    restored = pickle.loads(pickle.dumps(explanation))
+    assert json.loads(display.to_json(restored)) == explanation
+    output = io.StringIO()
+    console.Console(stream=output, color=False).explain_stage(restored)
+    assert output.getvalue() == (
+        "\nStage: "
+        + cases.VISIBLE_FRAGMENT
+        + "\n  Status: WILL RUN\n  Reason: Error: "
+        + fixture["terminal"]
+        + "\n"
+    )
+    assert str(error) == fixture["raw"]
+
+
+@pytest.mark.parametrize("options", ((), ("--dry-run",)), ids=("pull", "dry-run"))
+def test_terminal_pull_failed_explanation_keeps_nested_layout(
+    terminal_probe_driver: terminal_probe.Probe, options: tuple[str, ...]
+) -> None:
+    probe = terminal_probe_driver
+    root = probe.project("pull-layout")
+    (root / "input.txt").write_text("input")
+    (root / "pipeline.py").write_text(terminal_probe.pipeline_code("input.txt"))
+    (root / ".pivot/config.yaml").write_text("remotes:\n  origin: s3://bucket/cache\n")
+    script = root / "pull-layout.py"
+    script.write_text(
+        "import os, pathlib, unittest.mock\nfrom pivot import cli, exceptions\n"
+        + f"field = {cases.FRAGMENT!r}\n"
+        + "opened = os.open\n"
+        + "def open_file(path, flags, mode=0o777, *, dir_fd=None):\n"
+        + "    if isinstance(path, (str, bytes, os.PathLike)) and pathlib.Path(os.fsdecode(path)).name == 'input.txt':\n"
+        + "        raise ValueError(exceptions.TrackedFileMissingError([field]).args[0])\n"
+        + "    return opened(path, flags, mode, dir_fd=dir_fd)\n"
+        + "with unittest.mock.patch.object(os, 'open', autospec=True, side_effect=open_file):\n"
+        + "    cli.cli()\n"
+    )
+    result = probe.run(
+        root,
+        str(script),
+        "pull",
+        "--remote-run-cache",
+        *options,
+        "demo/read",
+        executable=probe.python,
+    )
+    fixture = _helper_fixture()
+    assert result.status == 0, result
+    assert result.stdout.endswith(
+        ("  demo/read: Error: Unexpected ValueError: " + fixture["terminal"] + "\n").encode()
+    ), result
+    assert (
+        "Failed to get explanation for demo/read: Unexpected ValueError: " + fixture["terminal"]
+    ).encode() in result.stderr, result
+    assert cases.FRAGMENT.encode() not in result.stdout + result.stderr, result
+    assert not (root / "data/demo/read.txt").exists()
+    assert not (root / ".pivot/stages/demo/read.lock").exists()
+
+
 def test_warning_formatter_scope_and_independent_processes(
     tmp_path: pathlib.Path, make_terminal_probe: Callable[[pathlib.Path], terminal_probe.Probe]
 ) -> None:

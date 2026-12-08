@@ -875,11 +875,6 @@ def _uninterpretable_record(kind: str, path: pathlib.Path | str, reason: str) ->
     return f"cannot fully read the {kind} {path}: {reason}"
 
 
-def _yaml_problem(error: yaml.YAMLError | UnicodeDecodeError) -> str:
-    """A parse error's first line, for a refusal: git conflict markers read as a scanner error."""
-    return str(error).strip().splitlines()[0] if str(error).strip() else type(error).__name__
-
-
 def _lock_keys(path: pathlib.Path, listings: _Listings) -> set[str]:
     """Every key a stage lock names: each ``outs`` and ``deps`` hash, each object its run read
     by hash (``reads``), and every file of each directory it records, read from that
@@ -897,7 +892,7 @@ def _lock_keys(path: pathlib.Path, listings: _Listings) -> set[str]:
     except (yaml.YAMLError, UnicodeDecodeError) as e:
         raise _UninterpretableRecordError(
             _uninterpretable_record(
-                "stage lock", path, f"it does not parse as YAML ({_yaml_problem(e)})"
+                "stage lock", path, f"it does not parse as YAML ({yaml_config.parse_problem(e)})"
             )
         ) from e
     recorded = lock.recorded_hashes(data)
@@ -940,7 +935,9 @@ def _pvt_keys(
             return set()
         raise _UninterpretableRecordError(
             _uninterpretable_record(
-                "tracked-file record", path, f"it does not parse as YAML ({_yaml_problem(e)})"
+                "tracked-file record",
+                path,
+                f"it does not parse as YAML ({yaml_config.parse_problem(e)})",
             )
         ) from e
     parsed = track.parse_pvt(document)

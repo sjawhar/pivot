@@ -30,6 +30,10 @@ def test_both_backends_satisfy_protocol() -> None:
                 "download_file",
                 "upload_batch",
                 "download_batch",
+                "put_run_cache_entry",
+                "get_run_cache_entry",
+                "get_run_cache_body",
+                "replace_run_cache_entry",
             )
             if not hasattr(cls, m)
         ]
