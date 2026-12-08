@@ -2214,7 +2214,7 @@ def _finish_stage_pools(
     return _executor_fingerprint() != before_executors or waited
 
 
-def _snapshot(view: Callable[[], Iterable[Any]]) -> tuple[Any, ...]:
+def _snapshot[T](view: Callable[[], Iterable[T]]) -> tuple[T, ...]:
     """Copy a dictionary view, retrying if another thread changes its size during iteration."""
     while True:
         try:

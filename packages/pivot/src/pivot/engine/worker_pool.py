@@ -27,17 +27,6 @@ _KILLED_WORKER_JOIN_S = 5.0
 _FileStamp = tuple[int, int, int, int, int]
 
 
-# A ping round normally clears as soon as each idle worker has taken one ping; the timeout only
-# bounds a round whose estimate of idle workers was off by a worker that exited meanwhile.
-_KEEPALIVE_PING_TIMEOUT_S = 0.25
-
-
-def _keepalive_ping(barrier: threading.Barrier) -> None:
-    """Restart one idle worker's idle clock; the barrier spreads a round over distinct workers."""
-    with contextlib.suppress(threading.BrokenBarrierError):
-        _ = barrier.wait(_KEEPALIVE_PING_TIMEOUT_S)
-
-
 def _file_stamp(path: str) -> _FileStamp | None:
     """Return the stat signature and content digest of a user-code file, or None if unreadable.
 
@@ -242,14 +231,12 @@ class WorkerPool:
             raise RuntimeError("WorkerPool is not accepting new submissions")
         if self._executor is None:
             raise RuntimeError("WorkerPool not started")
-        self._prune_pings()
         return executor_core.submit(
             self._executor,
             self._max_workers,
             fn,
             *args,
             prestart_target=prestart_target,
-            keepalive_pings=self._active_ping_count(),
             **kwargs,
         )
 
@@ -279,7 +266,9 @@ class WorkerPool:
             if pings > 0:
                 barrier = self._manager.Barrier(pings)
                 self._pings.setdefault(parent, []).extend(
-                    executor_core.submit_to_live_workers(self._executor, _keepalive_ping, barrier)
+                    executor_core.submit_to_live_workers(
+                        self._executor, executor_core.keepalive_ping, barrier
+                    )
                     for _ in range(pings)
                 )
             self._keepalives[parent] = (now + self._idle_timeout_s / 2, worker_count)
@@ -298,9 +287,6 @@ class WorkerPool:
                 self._pings[parent] = active
             else:
                 del self._pings[parent]
-
-    def _active_ping_count(self) -> int:
-        return sum(len(pings) for pings in self._pings.values())
 
     def _stop_keepalives(self) -> None:
         self._keepalives.clear()

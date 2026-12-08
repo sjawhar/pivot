@@ -288,6 +288,14 @@ idle workers pre-started for that wave. The ping restarts the worker’s idle cl
 blocking it on the parent. When the parent resolves, pings stop and those workers become
 ordinary idle workers. A run whose stages all skip in the coordinator starts no workers.
 
+A submission sizes the pool from the stage work loky still holds: every record of its
+`_pending_work_items` except those of keep-alive pings, which `core.submit` tells apart by their
+callable (`_WorkItem.fn is core.keepalive_ping`), never by its name or by a count the pool keeps.
+A ping's record counts zero for as long as loky holds it, also once the pool has dropped the
+ping's future: at a consumer release, when the pool stops every ping at a run's end, and in the
+next run. A cancelled stage record still counts until loky removes it. A loky upgrade must
+recheck that `_WorkItem.fn` holds the submitted callable itself.
+
 For a one-shot Engine, an idle worker exits after the 10-second idle timeout, or occasionally
 after a second one, when loky's worker loses its process-lock race. The timeout is 116 times the
 largest coordinator handoff gap of five 100-stage pandas/NumPy chains, 70.959 to 86.164 ms,
