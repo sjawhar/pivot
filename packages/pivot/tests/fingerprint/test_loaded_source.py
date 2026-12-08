@@ -2738,20 +2738,32 @@ assert module.__file__ == sys.argv[3], (sys.argv[3], module.__file__)
 assert module.__spec__.origin == sys.argv[3], module.__spec__
 assert module.VALUE == sys.argv[4], module.VALUE
 print("EXPLICIT_ORIGIN=" + module.__spec__.origin)
+print("SEARCH_LOCATIONS=" + repr(module.__spec__.submodule_search_locations))
 """
+# As six does for its own importer, a plain module file marks its loaded spec as a package's
+# while it runs. Its file is still the module's own file.
+_SIX_STYLE_SEARCH_LOCATIONS = "__spec__.submodule_search_locations = []\n"
 
 
 def _helper_explicit_loader_project(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, selected_folder: str
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selected_folder: str,
+    project_tail: str = "",
+    search_locations: str = "None",
 ) -> tuple[pathlib.Path, pathlib.Path]:
     """A root `probe_shared.py` and a library one, each holding its folder's name, and a library
-    loader module that loads the one in `selected_folder` directly; a plain interpreter shows
-    the loaded file before any check. Returns the root and the library folder."""
+    loader module that loads the one in `selected_folder` directly; the root module then runs
+    `project_tail`. A plain interpreter shows the loaded file and its spec's search locations
+    (`search_locations`, as `repr` gives them) before any check. Returns the root and the
+    library folder."""
     library = tmp_path / "library"
     library.mkdir()
     (library / "probe_shared.py").write_text("VALUE = 'library'\n")
     monkeypatch.syspath_prepend(library)
-    root = _hidden_project(tmp_path, monkeypatch, {"probe_shared.py": "VALUE = 'project'\n"})
+    root = _hidden_project(
+        tmp_path, monkeypatch, {"probe_shared.py": "VALUE = 'project'\n" + project_tail}
+    )
     selected = tmp_path / selected_folder / "probe_shared.py"
     (library / "probe_loader.py").write_text(_EXPLICIT_LOADER.format(target=str(selected)))
     control = helpers.run_cli(
@@ -2771,15 +2783,31 @@ def _helper_explicit_loader_project(
         + control.stderr
     )
     assert f"EXPLICIT_ORIGIN={selected}\n" in control.stdout, control.stdout
+    assert f"SEARCH_LOCATIONS={search_locations}\n" in control.stdout, control.stdout
     return root, library
 
 
+@pytest.mark.parametrize(
+    ("project_tail", "search_locations"),
+    [
+        pytest.param("", "None", id="plain-module"),
+        pytest.param(_SIX_STYLE_SEARCH_LOCATIONS, "[]", id="marks-spec-as-package"),
+    ],
+)
 def test_a_worker_loader_that_loads_the_root_module_by_its_file_is_refused(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    project_tail: str,
+    search_locations: str,
 ) -> None:
     """A worker's loader module loads the root's `probe_shared.py` by its file location, which
-    no finder sees. The module keeps the spec its loader used, so the root file is refused."""
-    root, library = _helper_explicit_loader_project(tmp_path, monkeypatch, "project")
+    no finder sees. The module keeps the spec its loader used, so the root file is refused, also
+    when the module marks its spec as a package's (search locations `[]`, as six does): its file
+    is still the root's module file."""
+    root, library = _helper_explicit_loader_project(
+        tmp_path, monkeypatch, "project", project_tail, search_locations
+    )
     shown = os.path.realpath(library / "probe_shared.py")
     spy = mocker.spy(loaded_source, "_probe_children")
 

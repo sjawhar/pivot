@@ -311,11 +311,18 @@ together, so that run starts its stages at once.
 Pivot refuses a top-level project or working-directory module only when a child would select
 it instead of a library module. When those folders and a library share a top-level name,
 Pivot measures each kind of child's imports in a new interpreter before starting the real
-children. Each probe records the selected spec's origin and whether it is a project candidate,
-a canonical alias or a library module, before substituting any module. It measures startup
-imports on the child's start path and later imports on the coordinator's worker path. A module
-held from the earlier phase keeps that phase's winner. An earlier alias or library module
-prevents refusal of a later project candidate of the same name.
+children. For each module actually loaded, a probe reports the selected spec's origin and
+whether it is a project candidate, a canonical alias or a library module, before any clean
+substitution. A spec-only query, such as `importlib.util.find_spec`, records no loaded winner.
+Selection metadata is associated with the spec object: it counts only when a loaded module
+holds that spec. A loader that bypasses the probe's finder is classified from the loaded
+module's own located origin, not from its name alone. Its physical filename distinguishes a
+regular module from a package initializer. Mutable runtime package flags do not.
+
+The probe measures startup imports on the child's start path and later imports on the
+coordinator's worker path. A module held from the earlier phase keeps that phase's winner.
+A later load with a different winner is measured in the later phase. An earlier alias or
+library module prevents refusal of a later project candidate of the same name.
 
 Pivot repeats the measurement at each check: those imports depend on code that can read any
 file, the program's main module, which the output-queue manager runs again, and the loader

@@ -141,7 +141,7 @@ class ChildImport(NamedTuple):
 
 
 class ChildImports(NamedTuple):
-    """The lookup winners for new top-level names in one kind of child's two import phases."""
+    """The loaded top-level modules' winners in one kind of child's two import phases."""
 
     start: dict[str, ChildImport]
     other: dict[str, ChildImport]
@@ -1093,9 +1093,38 @@ import sys
 report_fd = int(sys.argv[1])
 start_path = list(sys.path)
 held = {name.split(".", 1)[0] for name in sys.modules}
-# The spec of each module selected as main's own top-level name.
-selected = []
-winners = {}
+# Selection metadata belongs to the returned spec, not its name: a lookup alone loads nothing.
+# Retain the spec object so a discarded query's identity cannot be reused for a later load.
+selections = {}
+
+def loaded_winner(name, module):
+    spec = getattr(module, "__spec__", None)
+    selection = selections.get(id(spec))
+    if selection is not None and selection[0] is spec:
+        return selection[1]
+    # Direct loaders and later meta-path finders may never call ProbeImports. Classify the
+    # loaded module's own located file instead of assuming that an unobserved name is a library.
+    # The file's shape decides, never the spec's search locations, which the module's own code
+    # can change (six sets them): a candidate is `name` plus an import suffix, or a folder `name`
+    # holding `__init__` plus one, in a candidate folder.
+    origin = getattr(spec, "origin", None)
+    if name in candidates and getattr(spec, "has_location", False) and isinstance(origin, str):
+        folder, tail = path_split(origin)
+        physical = any(tail == name + suffix for suffix in suffixes)
+        if not physical and tail in init_files:
+            folder, tail = path_split(folder)
+            physical = tail == name
+        if physical:
+            try:
+                status = path_os.stat(folder or ("/" if origin.startswith("/") else "."))
+            except OSError:
+                pass
+            else:
+                candidate = candidates[name].get((status.st_dev, status.st_ino))
+                if candidate is not None:
+                    folder, kind = candidate
+                    return (origin, kind, folder)
+    return (origin, "library", None)
 
 def names():
     result = {}
@@ -1106,16 +1135,13 @@ def names():
         if getattr(spec, "origin", None) in ("built-in", "frozen"):
             continue
         top = name.split(".", 1)[0]
-        # Main's own top-level module, found where the manager finds it, and the modules of that
-        # package are main's code, which no other folder's module of that name replaces.
-        if any(getattr(sys.modules.get(top), "__spec__", None) is chosen for chosen in selected):
+        if top in result:
             continue
         if isinstance(getattr(module, "__file__", None), str) or getattr(module, "__path__", None):
-            if top in winners:
-                result[top] = winners[top]
-            else:
-                top_spec = getattr(sys.modules.get(top), "__spec__", None)
-                result[top] = (getattr(top_spec, "origin", None), "library", None)
+            top_module = sys.modules.get(top)
+            result[top] = (
+                top_module, getattr(top_module, "__spec__", None), loaded_winner(top, top_module)
+            )
     return result
 
 fields = iter(sys.stdin.buffer.read().decode(sys.getfilesystemencoding(), "surrogateescape").split("\\0"))
@@ -1125,9 +1151,14 @@ for _ in range(9):
 path, worker_path, argv, start_modules, other_modules, optional_modules, candidate_names, candidate_folders, candidate_kinds = sections
 main = dict(zip(fields, fields))
 sys.path[:] = path
-path_finder = sys.modules["_frozen_importlib_external"].PathFinder
+external = sys.modules["_frozen_importlib_external"]
+path_finder = external.PathFinder
 # PathFinder's built-in filesystem module needs no helper imports that would affect measurement.
-path_os = sys.modules["_frozen_importlib_external"]._os
+path_os = external._os
+path_split = external._path_split
+# The suffixes of the files Python's path finder imports, as `importlib.machinery.all_suffixes()`.
+suffixes = external.SOURCE_SUFFIXES + external.BYTECODE_SUFFIXES + external.EXTENSION_SUFFIXES
+init_files = {"__init__" + suffix for suffix in suffixes}
 candidates = {}
 for name, folder, kind in zip(candidate_names, candidate_folders, candidate_kinds):
     status = path_os.stat(folder)
@@ -1144,7 +1175,7 @@ class ProbeImports:
             spec = path_finder.find_spec(name)
             # A later meta-path finder may supply main from an editable install.
             if spec is not None:
-                selected.append(spec)
+                selections[id(spec)] = (spec, (spec.origin, "library", None))
             return spec
         found = None
         folder = None
@@ -1172,11 +1203,11 @@ class ProbeImports:
         if found is None:
             # Keep later meta-path finders, including editable and synthetic-module importers.
             return None
-        # Retain the pre-clean winner, even when the loaded module comes from the clean path.
-        # A module held across the path change keeps its original winner.
-        winners.setdefault(name, (found.origin, kind, folder))
+        winner = (found.origin, kind, folder)
         if kind == "candidate":
-            return path_finder.find_spec(name, path)
+            found = path_finder.find_spec(name, path)
+        if found is not None:
+            selections[id(found)] = (found, winner)
         return found
 
 sys.meta_path.insert(sys.meta_path.index(path_finder), ProbeImports)
@@ -1207,12 +1238,17 @@ for name in optional_modules:
         if error.name is None or not (name == error.name or name.startswith(error.name + ".")):
             raise
 reported = {
-    "start": {name: winner for name, winner in after_start.items() if name not in held},
-    "other": {
-        name: winner for name, winner in names().items()
-        if name not in after_start and name not in held
-    },
+    "start": {name: loaded[2] for name, loaded in after_start.items() if name not in held},
+    "other": {},
 }
+for name, (module, spec, winner) in names().items():
+    previous = after_start.get(name)
+    if name in held or (
+        previous is not None and previous[0] is module and previous[1] is spec
+    ):
+        continue
+    if previous is None or previous[2] != winner:
+        reported["other"][name] = winner
 with open(report_fd, "w", encoding="utf-8") as report:
     report.write(repr(reported))
 """
@@ -1343,8 +1379,8 @@ def _probe_child(
                 return None, "unreadable report: expected a known candidate winner"
             phase[name] = ChildImport(origin=origin, kind=winner_kind, folder=folder)
         phases.append(phase)
-    if phases[0].keys() & phases[1].keys():
-        return None, "unreadable report: a held import cannot have another phase's winner"
+    if any(phases[0][name] == phases[1][name] for name in phases[0].keys() & phases[1].keys()):
+        return None, "unreadable report: an unchanged held import has only its earlier winner"
     return ChildImports(start=phases[0], other=phases[1]), None
 
 
