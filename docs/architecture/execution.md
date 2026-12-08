@@ -308,18 +308,26 @@ available. Before a later run reuses workers, Pivot replaces them if a user-code
 imported changed. A watch-mode code reload starts the reloaded run's width of fresh workers
 together, so that run starts its stages at once.
 
-Pivot refuses top-level project modules that hide its child processes' imports when the project
-folder or working directory comes first on their path. When a top-level name of those folders
-is also a library module's, Pivot measures each kind of child's imports in a new interpreter,
-at each check: those imports depend on code that can read any file, the program's main module,
-which the output-queue manager runs again, and the loader modules a worker imports, so no
-measurement is kept for a later check.
+Pivot refuses a top-level project or working-directory module only when a child would select
+it instead of a library module. When those folders and a library share a top-level name,
+Pivot measures each kind of child's imports in a new interpreter before starting the real
+children. Each probe records the selected spec's origin and whether it is a project candidate,
+a canonical alias or a library module, before substituting any module. It measures startup
+imports on the child's start path and later imports on the coordinator's worker path. A module
+held from the earlier phase keeps that phase's winner. An earlier alias or library module
+prevents refusal of a later project candidate of the same name.
+
+Pivot repeats the measurement at each check: those imports depend on code that can read any
+file, the program's main module, which the output-queue manager runs again, and the loader
+modules a worker imports, so no measurement is kept for a later check.
 
 A project link is an alias only when it has the library module's loader kind and resolved file,
 with the same package status and resolved package search locations. The probe imports an alias
 normally, through its project path, only when the child would select it on that phase's path.
-Other conflicting names still resolve to their library modules. Alias code can read files beside
-`__file__`, inspect `__cached__` and import its own dependencies. Pivot measures those imports.
+Only a winning project candidate that is not an alias is replaced by its clean library spec in
+the probe. An earlier library winner runs unchanged, and Pivot measures the dependencies it
+imports. Alias code can read files beside `__file__`, inspect `__cached__` and import its own
+dependencies. Pivot measures those imports too.
 Ordinary imports may create bytecode before the module body runs. Pivot neither suppresses those
 writes nor changes the child's bytecode settings, and it does not compare code objects.
 

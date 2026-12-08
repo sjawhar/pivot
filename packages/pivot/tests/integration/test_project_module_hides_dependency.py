@@ -363,7 +363,7 @@ context = loaded_source._ProbeContext(
     worker_path=loaded_source.worker_path(),
     argv=tuple(sys.argv),
     flags=tuple(loaded_source._launcher_flags()),
-    aliases=(),
+    candidates=(),
 )
 children, reason = loaded_source._probe_children(
     {"worker": core.CHILD_MODULES["worker"]},
@@ -374,7 +374,7 @@ children, reason = loaded_source._probe_children(
 )
 assert reason is None, reason
 names = children["worker"]
-print(json.dumps(sorted(names.start | names.other)))
+print(json.dumps(sorted(names.start.keys() | names.other.keys())))
 """
 
 

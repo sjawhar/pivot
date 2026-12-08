@@ -76,7 +76,7 @@ class _HeldProbe:
         loader_modules: Collection[str],
         environments: Mapping[str, Mapping[str, str]],
         context: loaded_source._ProbeContext,
-    ) -> tuple[dict[str, loaded_source.ChildNames], str | None]:
+    ) -> tuple[dict[str, loaded_source.ChildImports], str | None]:
         self.entered.set()
         self.released_in_time = self.release.wait(_HOLD_S)
         try:

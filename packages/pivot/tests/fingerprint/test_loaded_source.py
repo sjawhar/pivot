@@ -2650,6 +2650,57 @@ def test_a_tracker_startup_library_precedes_a_conflicting_root_on_pythonpath(
     _helper_assert_tracker_startup_winner(root, tmp_path / "home", linked, linked, mocker)
 
 
+_ROOT_RANDOM_IMPORT_CONTROL = """\
+import sys
+assert not sys.flags.safe_path
+assert not sys.flags.ignore_environment
+import random
+assert random.__file__ == sys.argv[1], (sys.argv[1], random.__file__)
+assert random.__spec__ is not None
+assert random.__spec__.origin == sys.argv[1], random.__spec__
+print('RANDOM_ORIGIN=' + random.__file__)
+"""
+
+
+def test_a_tracker_startup_root_winner_is_refused_without_a_cwd_alias(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Without an earlier cwd alias, PYTHONPATH's root random module really wins and is refused."""
+    library = _hidden_description("random")
+    root = _hidden_project(tmp_path, monkeypatch, {"random.py": ""}, cwd="sub")
+    candidate = root / "random.py"
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    control = helpers.run_cli(
+        root / "sub",
+        tmp_path / "home",
+        sys.executable,
+        "-c",
+        _ROOT_RANDOM_IMPORT_CONTROL,
+        str(candidate),
+    )
+    assert control.returncode == 0, (
+        "fixture invalid: an ordinary interpreter must select the root random module:\n"
+        + control.stdout
+        + control.stderr
+    )
+    assert f"RANDOM_ORIGIN={candidate}\n" in control.stdout, control.stdout
+    assert not (sys.flags.safe_path or sys.flags.ignore_environment), (
+        "fixture invalid: the tracker launcher must inherit ordinary coordinator path flags"
+    )
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.TRACKER_CHILDREN)
+
+    _assert_hidden_details(
+        str(caught.value), [f"random.py would replace module 'random' ({library})"]
+    )
+    assert spy.call_count == 1, "the actual tracker child is probed"
+    assert set(spy.call_args.args[0]) == set(executor_core.TRACKER_CHILDREN)
+    assert _probe_reason(spy) is None, "the real winner is measured, not a failed-probe fallback"
+
+
 def test_a_plain_module_alias_with_a_synthetic_dotted_module_is_allowed(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:

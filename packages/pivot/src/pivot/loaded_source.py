@@ -124,11 +124,27 @@ class ChildModules(NamedTuple):
     launcher_flags: bool = False
 
 
-class ChildNames(NamedTuple):
-    """The new top-level module names measured in one kind of child's two import phases."""
+class ChildImportKind(enum.Enum):
+    """What won a child's lookup before the probe substituted any clean module."""
 
-    start: frozenset[str]
-    other: frozenset[str]
+    CANDIDATE = "candidate"
+    ALIAS = "alias"
+    LIBRARY = "library"
+
+
+class ChildImport(NamedTuple):
+    """A selected spec's lexical origin, classification and candidate folder, if any."""
+
+    origin: str | None
+    kind: ChildImportKind
+    folder: str | None
+
+
+class ChildImports(NamedTuple):
+    """The lookup winners for new top-level names in one kind of child's two import phases."""
+
+    start: dict[str, ChildImport]
+    other: dict[str, ChildImport]
 
 
 class _ChildCandidate(NamedTuple):
@@ -139,14 +155,13 @@ class _ChildCandidate(NamedTuple):
 
 
 class _ProbeContext(NamedTuple):
-    """The main module, post-startup path, arguments and launcher flags shared by child probes.
-    Structurally identical aliases retain their names and project folders for ordinary imports."""
+    """The replay inputs and candidate classifications shared by child probes."""
 
     main: Mapping[str, str]
     worker_path: list[str]
     argv: tuple[str, ...]
     flags: tuple[str, ...]
-    aliases: tuple[tuple[str, str], ...]
+    candidates: tuple[tuple[str, str, ChildImportKind], ...]
 
 
 # Every recorded module with source, by the name its code carries and by its resolved path.
@@ -824,13 +839,12 @@ def refuse_hidden_dependencies(
     folders = dict.fromkeys([cwd] if root is None else [root, cwd])
     candidates = [candidate for folder in folders for candidate in _child_candidates(folder)]
     worker = worker_path()
-    worker_folders = {pathlib.Path(entry).resolve() for entry in worker}
     # Remove these entries, not descendants: an installed .venv under the root stays.
     path = [entry for entry in worker if pathlib.Path(entry).resolve() not in folders]
     suspects = list[tuple[_ChildCandidate, import_origin.Origin]]()
     # Structurally identical aliases stay in probe scheduling: their normal imports can
     # introduce another dependency that a project module hides.
-    alias_targets = dict[tuple[str, str], None]()
+    candidate_kinds = dict[tuple[str, str], ChildImportKind]()
     for candidate in candidates:
         try:
             spec = import_origin.find_spec(candidate.module, path)
@@ -841,13 +855,16 @@ def refuse_hidden_dependencies(
             origin = import_origin.of_spec(spec)
             if origin[0] not in ("built-in", "frozen"):
                 suspects.append((candidate, origin))
-                if _same_import_target(candidate, spec):
-                    alias_targets[(candidate.module, str(candidate.folder))] = None
+                candidate_kinds[(candidate.module, str(candidate.folder))] = (
+                    ChildImportKind.ALIAS
+                    if _same_import_target(candidate, spec)
+                    else ChildImportKind.CANDIDATE
+                )
     if not suspects:
         return
 
     # Each kind of child's environment, as its launcher gives it, read once and kept in memory
-    # only: its probe starts in it and its start folders read it.
+    # only: its probe starts in that same snapshot.
     environments, read_failure = _child_environments(children)
     if read_failure is not None:
         raise _hidden_dependency_error(
@@ -862,7 +879,7 @@ def refuse_hidden_dependencies(
         worker_path=worker,
         argv=tuple(sys.argv),
         flags=tuple(_launcher_flags()),
-        aliases=tuple(alias_targets),
+        candidates=tuple((name, folder, kind) for (name, folder), kind in candidate_kinds.items()),
     )
     # Every child is probed at each check, and no child's names are kept for the next: they
     # depend on code that can read any file, the coordinator's main module that the manager runs
@@ -875,21 +892,26 @@ def refuse_hidden_dependencies(
     if reason is not None:
         refused = suspects
     else:
-        # Each child's start names count only in the folders its own start path holds.
-        start_folders = {
-            name: _start_folders(children[name], cwd, child_environments[name]) for name in known
-        }
         refused = list[tuple[_ChildCandidate, import_origin.Origin]]()
         for candidate, origin in suspects:
-            if (candidate.module, str(candidate.folder)) in alias_targets:
-                continue
-            for name, names in known.items():
-                imported = (
-                    candidate.module in names.start and candidate.folder in start_folders[name]
-                ) or (candidate.module in names.other and candidate.folder in worker_folders)
-                if imported:
-                    refused.append((candidate, origin))
-                    break
+            for imports in known.values():
+                for phase in imports:
+                    winner = phase.get(candidate.module)
+                    if (
+                        winner is not None
+                        and winner.kind is ChildImportKind.CANDIDATE
+                        and winner.folder == str(candidate.folder)
+                        and winner.origin is not None
+                        and (
+                            candidate.package
+                            or pathlib.Path(winner.origin).name == candidate.entry.name
+                        )
+                    ):
+                        refused.append((candidate, origin))
+                        break
+                else:
+                    continue
+                break
     if not refused:
         return
     failure = (
@@ -1033,27 +1055,6 @@ def _launcher_flags() -> list[str]:
     return flags()
 
 
-def _start_folders(
-    child: ChildModules, cwd: pathlib.Path, environment: Mapping[str, str]
-) -> set[pathlib.Path]:
-    """The folders ahead of the libraries on the path a child of this kind starts with: the
-    working directory, unless the child starts in safe-path mode, and `PYTHONPATH`'s entries,
-    unless it ignores the environment. A launcher that passes this interpreter's flags passes
-    those modes (`-P`, `-E`, `-I`); a child that does not ignore the environment also reads
-    `PYTHONSAFEPATH` and `PYTHONPATH` from `environment`, the one its launcher gives it."""
-    reads_environment = not (child.launcher_flags and sys.flags.ignore_environment)
-    safe_path = (child.launcher_flags and bool(sys.flags.safe_path)) or (
-        reads_environment and bool(environment.get("PYTHONSAFEPATH"))
-    )
-    folders = set[pathlib.Path]() if safe_path else {cwd}
-    pythonpath = environment.get("PYTHONPATH", "") if reads_environment else ""
-    if pythonpath:
-        # CPython reads an empty entry of a set PYTHONPATH as the working directory, even in
-        # safe-path mode; a wholly empty PYTHONPATH adds no folder.
-        folders.update((cwd / entry).resolve() for entry in pythonpath.split(os.pathsep))
-    return folders
-
-
 def _same_import_target(
     candidate: _ChildCandidate, library: importlib.machinery.ModuleSpec
 ) -> bool:
@@ -1094,9 +1095,10 @@ start_path = list(sys.path)
 held = {name.split(".", 1)[0] for name in sys.modules}
 # The spec of each module selected as main's own top-level name.
 selected = []
+winners = {}
 
 def names():
-    result = set()
+    result = {}
     for name, module in list(sys.modules.items()):
         if name in ("__main__", "__mp_main__"):
             continue
@@ -1109,23 +1111,27 @@ def names():
         if any(getattr(sys.modules.get(top), "__spec__", None) is chosen for chosen in selected):
             continue
         if isinstance(getattr(module, "__file__", None), str) or getattr(module, "__path__", None):
-            result.add(top)
+            if top in winners:
+                result[top] = winners[top]
+            else:
+                top_spec = getattr(sys.modules.get(top), "__spec__", None)
+                result[top] = (getattr(top_spec, "origin", None), "library", None)
     return result
 
 fields = iter(sys.stdin.buffer.read().decode(sys.getfilesystemencoding(), "surrogateescape").split("\\0"))
 sections = []
-for _ in range(8):
+for _ in range(9):
     sections.append([next(fields) for _ in range(int(next(fields)))])
-path, worker_path, argv, start_modules, other_modules, optional_modules, alias_names, alias_folders = sections
+path, worker_path, argv, start_modules, other_modules, optional_modules, candidate_names, candidate_folders, candidate_kinds = sections
 main = dict(zip(fields, fields))
 sys.path[:] = path
 path_finder = sys.modules["_frozen_importlib_external"].PathFinder
 # PathFinder's built-in filesystem module needs no helper imports that would affect measurement.
 path_os = sys.modules["_frozen_importlib_external"]._os
-aliases = {}
-for name, folder in zip(alias_names, alias_folders):
+candidates = {}
+for name, folder, kind in zip(candidate_names, candidate_folders, candidate_kinds):
     status = path_os.stat(folder)
-    aliases.setdefault(name, set()).add((status.st_dev, status.st_ino))
+    candidates.setdefault(name, {})[(status.st_dev, status.st_ino)] = (folder, kind)
 main_top = main.get("init_main_from_name", "").partition(".")[0]
 running_main = False
 
@@ -1140,7 +1146,10 @@ class ProbeImports:
             if spec is not None:
                 selected.append(spec)
             return spec
-        if name in aliases:
+        found = None
+        folder = None
+        kind = "library"
+        if name in candidates:
             # Search in the child's actual path order. Namespace portions do not hide a later
             # regular module. Directory identity also handles relative or symlinked path entries.
             for entry in sys.path:
@@ -1149,23 +1158,26 @@ class ProbeImports:
                 spec = path_finder.find_spec(name, [entry])
                 if spec is None or spec.loader is None:
                     continue
+                found = spec
                 try:
                     status = path_os.stat(entry or ".")
                 except OSError:
                     break
-                if (status.st_dev, status.st_ino) in aliases[name]:
-                    return spec
+                candidate = candidates[name].get((status.st_dev, status.st_ino))
+                if candidate is not None:
+                    folder, kind = candidate
                 break
-        clean = path_finder.find_spec(name, path)
-        if clean is None:
-            return None
-        if clean.loader is None:
-            # Keep a library namespace when a project regular package would replace it, but
-            # let namespace portions from the child's actual path join that namespace.
+        if found is None:
             found = path_finder.find_spec(name)
-            if found is None or found.loader is None:
-                return None
-        return clean
+        if found is None:
+            # Keep later meta-path finders, including editable and synthetic-module importers.
+            return None
+        # Retain the pre-clean winner, even when the loaded module comes from the clean path.
+        # A module held across the path change keeps its original winner.
+        winners.setdefault(name, (found.origin, kind, folder))
+        if kind == "candidate":
+            return path_finder.find_spec(name, path)
+        return found
 
 sys.meta_path.insert(sys.meta_path.index(path_finder), ProbeImports)
 sys.path[:] = start_path
@@ -1194,7 +1206,13 @@ for name in optional_modules:
     except ModuleNotFoundError as error:
         if error.name is None or not (name == error.name or name.startswith(error.name + ".")):
             raise
-reported = {"start": sorted(after_start - held), "other": sorted(names() - after_start - held)}
+reported = {
+    "start": {name: winner for name, winner in after_start.items() if name not in held},
+    "other": {
+        name: winner for name, winner in names().items()
+        if name not in after_start and name not in held
+    },
+}
 with open(report_fd, "w", encoding="utf-8") as report:
     report.write(repr(reported))
 """
@@ -1206,13 +1224,13 @@ def _probe_children(
     loader_modules: Collection[str],
     environments: Mapping[str, Mapping[str, str]],
     context: _ProbeContext,
-) -> tuple[dict[str, ChildNames], str | None]:
+) -> tuple[dict[str, ChildImports], str | None]:
     """Measure each child's imports concurrently, each probe started in that child's
     environment (`environments`, by child name); every subprocess is waited for, even on
     failure."""
     if not children:
         return {}, None
-    results = dict[str, ChildNames]()
+    results = dict[str, ChildImports]()
     # Each thread supplies stdin immediately; sequential communicate(input=...) would leave
     # the other interpreters idle. subprocess.run kills and waits for its process on timeout.
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(children)) as executor:
@@ -1242,7 +1260,7 @@ def _probe_child(
     loader_modules: Collection[str],
     context: _ProbeContext,
     environment: Mapping[str, str],
-) -> tuple[ChildNames | None, str | None]:
+) -> tuple[ChildImports | None, str | None]:
     sections = (
         path,
         context.worker_path,
@@ -1250,8 +1268,9 @@ def _probe_child(
         child.start,
         child.other,
         (*child.optional, *(sorted(loader_modules) if child.loaders else ())),
-        tuple(module for module, _ in context.aliases),
-        tuple(folder for _, folder in context.aliases),
+        tuple(module for module, _, _ in context.candidates),
+        tuple(folder for _, folder, _ in context.candidates),
+        tuple(kind.value for _, _, kind in context.candidates),
     )
     fields = list[str]()
     for section in sections:
@@ -1291,21 +1310,42 @@ def _probe_child(
     except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
         return None, f"unreadable report: {exc}"
     if not isinstance(reported, dict):
-        return None, "unreadable report: expected module names"
+        return None, "unreadable report: expected import winners"
     values = cast("dict[object, object]", reported)
     if values.keys() != {"start", "other"}:
-        return None, "unreadable report: expected module names"
+        return None, "unreadable report: expected both import phases"
+    kinds = {kind.value: kind for kind in ChildImportKind}
+    phases = list[dict[str, ChildImport]]()
     for key in ("start", "other"):
         value = values[key]
-        if not isinstance(value, list) or not all(
-            isinstance(name, str) and name and "." not in name
-            for name in cast("list[object]", value)
-        ):
-            return None, "unreadable report: expected lists of top-level module names"
-    return ChildNames(
-        frozenset(cast("list[str]", values["start"])),
-        frozenset(cast("list[str]", values["other"])),
-    ), None
+        if not isinstance(value, dict):
+            return None, "unreadable report: expected top-level names and import winners"
+        phase = dict[str, ChildImport]()
+        for name, raw in cast("dict[object, object]", value).items():
+            if not isinstance(name, str) or not name or "." in name:
+                return None, "unreadable report: expected top-level module names"
+            if not isinstance(raw, tuple) or len(cast("tuple[object, ...]", raw)) != 3:
+                return None, "unreadable report: expected an origin, kind and candidate folder"
+            origin, kind, folder = cast("tuple[object, object, object]", raw)
+            if origin is not None and (not isinstance(origin, str) or not origin):
+                return None, "unreadable report: expected a spec origin"
+            if not isinstance(kind, str) or kind not in kinds:
+                return None, "unreadable report: expected an import winner kind"
+            winner_kind = kinds[kind]
+            if winner_kind is ChildImportKind.LIBRARY:
+                if folder is not None:
+                    return None, "unreadable report: a library winner has no candidate folder"
+            elif (
+                not isinstance(origin, str)
+                or not isinstance(folder, str)
+                or (name, folder, winner_kind) not in context.candidates
+            ):
+                return None, "unreadable report: expected a known candidate winner"
+            phase[name] = ChildImport(origin=origin, kind=winner_kind, folder=folder)
+        phases.append(phase)
+    if phases[0].keys() & phases[1].keys():
+        return None, "unreadable report: a held import cannot have another phase's winner"
+    return ChildImports(start=phases[0], other=phases[1]), None
 
 
 def _warn_unreadable(name: str, reason: str | None) -> None:
