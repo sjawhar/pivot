@@ -734,12 +734,10 @@ def run_pivot(
 
 @contextlib.contextmanager
 def restored_cli_logging() -> Iterator[None]:
-    """Lend the root logger to the CLI's logging setup (``cli._setup_logging``) for the block,
-    then give back the root's handlers and level and the ``watchfiles`` logger's level.
+    """Temporarily detach root handlers for a block that configures logging.
 
-    The root's handlers (pytest's capture among them) leave it first, so the setup's
-    ``logging.basicConfig(force=True)`` does not close them; the handlers the block installed
-    leave it at the end.
+    The block may change the root's handlers and level and the ``watchfiles`` logger's level.
+    Restore those saved handlers and levels when the block ends.
     """
     root = logging.getLogger()
     watchfiles_logger = logging.getLogger("watchfiles")
