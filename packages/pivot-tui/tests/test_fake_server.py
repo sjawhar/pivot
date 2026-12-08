@@ -23,9 +23,9 @@ import anyio
 import anyio.abc
 import pytest
 
+import pivot_tui_rpc_test_helpers as rpc_helpers
 from pivot_tui import rpc_client_impl, unix_socket
 from pivot_tui.testing import FakeRpcServer, fake_server, socket_waits
-from pivot_tui_test_helpers import wait_for_socket as _wait_for_socket
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
@@ -47,7 +47,7 @@ async def test_fake_rpc_server_run_method(tmp_path: Path) -> None:
     server = FakeRpcServer()
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path, {"jsonrpc": "2.0", "method": "run", "id": 1}
         )
@@ -62,7 +62,7 @@ async def test_fake_rpc_server_cancel_method(tmp_path: Path) -> None:
     server = FakeRpcServer()
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path, {"jsonrpc": "2.0", "method": "cancel", "id": 2}
         )
@@ -78,7 +78,7 @@ async def test_fake_rpc_server_status_method(tmp_path: Path) -> None:
     server.set_status("active", running=["train"], pending=["eval"])
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path, {"jsonrpc": "2.0", "method": "status", "id": 3}
         )
@@ -99,7 +99,7 @@ async def test_fake_rpc_server_stages_method(tmp_path: Path) -> None:
     server.set_templates({"demo/cut": []})
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path, {"jsonrpc": "2.0", "method": "stages", "id": 4}
         )
@@ -122,7 +122,7 @@ async def test_fake_rpc_server_stage_info_known_stage(tmp_path: Path) -> None:
     )
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path,
             {"jsonrpc": "2.0", "method": "stage_info", "params": {"stage": "train"}, "id": 5},
@@ -142,7 +142,7 @@ async def test_fake_rpc_server_stage_info_unknown_stage(tmp_path: Path) -> None:
     server = FakeRpcServer()
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path,
             {
@@ -178,7 +178,7 @@ async def test_fake_rpc_server_explain_method(tmp_path: Path) -> None:
     )
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path,
             {"jsonrpc": "2.0", "method": "explain", "params": {"stage": "train"}, "id": 7},
@@ -198,7 +198,7 @@ async def test_fake_rpc_server_events_since_method(tmp_path: Path) -> None:
     server.inject_event({"type": "stage_completed", "stage": "train", "index": 0, "total": 1})
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path,
             {"jsonrpc": "2.0", "method": "events_since", "params": {"version": 0}, "id": 8},
@@ -220,7 +220,7 @@ async def test_fake_rpc_server_commit_method(tmp_path: Path) -> None:
     server.set_commit_result(["train"], failed=["eval"])
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path, {"jsonrpc": "2.0", "method": "commit", "id": 9}
         )
@@ -237,7 +237,7 @@ async def test_fake_rpc_server_set_on_error_method(tmp_path: Path) -> None:
     server = FakeRpcServer()
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path,
             {
@@ -258,7 +258,7 @@ async def test_fake_rpc_server_unknown_method(tmp_path: Path) -> None:
     server = FakeRpcServer()
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path, {"jsonrpc": "2.0", "method": "unknown", "id": 11}
         )
@@ -276,7 +276,7 @@ async def test_fake_rpc_server_injected_error(tmp_path: Path) -> None:
     server.inject_error("status", -32099, "boom")
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         response: dict[str, object] = await _send_request(
             socket_path, {"jsonrpc": "2.0", "method": "status", "id": 12}
         )
@@ -294,7 +294,7 @@ async def test_fake_rpc_server_parse_error(tmp_path: Path) -> None:
     server = FakeRpcServer()
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         async with await anyio.connect_unix(str(socket_path)) as conn:
             await conn.send(b"not valid json\n")
             response_line = await conn.receive(4096)

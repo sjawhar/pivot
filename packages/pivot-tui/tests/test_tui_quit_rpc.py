@@ -12,6 +12,7 @@ import anyio
 import anyio.to_thread
 import pytest
 
+import pivot_tui_rpc_test_helpers as rpc_helpers
 import pivot_tui_test_helpers as helpers
 from pivot.types import StageStatus
 from pivot_tui import event_poller, rpc_client_impl, unix_socket
@@ -71,7 +72,7 @@ async def _helper_app(
             else:
                 server.hold_reply(method)
         client = _Client(server, reply == "same-turn")
-        with helpers.socket_watchdog(server, [client]):
+        with rpc_helpers.socket_watchdog(server, [client]):
             await server.start(path)
             await client.connect(path)
             app = run_tui.PivotApp(stage_names=["s"], client=client, watch_mode=watch)
@@ -487,10 +488,10 @@ async def test_a_key_just_before_the_quit_starts_a_call_that_ends_without_a_canc
 @pytest.mark.asyncio
 async def test_a_worker_that_outlives_the_quit_budget_still_lets_the_app_exit_within_2_s() -> None:
     with anyio.fail_after(10):
-        client = helpers.RecordingClient()
+        client = rpc_helpers.RecordingClient()
         release = anyio.Event()
         client.script(
-            "commit", helpers.Hold(release, helpers.Reply({"committed": [], "failed": []}))
+            "commit", rpc_helpers.Hold(release, rpc_helpers.Reply({"committed": [], "failed": []}))
         )
         app = run_tui.PivotApp(stage_names=["s"], client=client, watch_mode=True)
         try:

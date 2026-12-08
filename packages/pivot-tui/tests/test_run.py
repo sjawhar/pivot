@@ -11,6 +11,7 @@ import textual.geometry
 import textual.widgets
 
 import pivot_tui.rpc_client_impl
+import pivot_tui_rpc_test_helpers as rpc_helpers
 from pivot.types import (
     ArtifactIdentity,
     StageStatus,
@@ -33,7 +34,6 @@ from pivot_tui.widgets import (
     TabbedDetailPanel,
 )
 from pivot_tui.widgets import status as tui_status
-from pivot_tui_test_helpers import wait_for_socket
 
 if TYPE_CHECKING:
     import pathlib
@@ -1308,7 +1308,7 @@ async def test_slow_rpc_reply_does_not_freeze_the_app(
     server = FakeRpcServer()
     server.delay_reply(method, reply_delay)
     await server.start(socket_path)
-    await wait_for_socket(socket_path)
+    await rpc_helpers.wait_for_socket(socket_path)
     try:
         app = run_tui.PivotApp(
             stage_names=["demo/a", "demo/b"], watch_mode=True, socket_path=socket_path
@@ -1389,7 +1389,7 @@ async def test_pivot_app_connects_with_socket_path(
     server = FakeRpcServer()
     server.set_commit_result(committed=["stage_a"])
     await server.start(socket_path)
-    await wait_for_socket(socket_path)
+    await rpc_helpers.wait_for_socket(socket_path)
     try:
         app = run_tui.PivotApp(
             stage_names=["stage_a"],
@@ -1650,7 +1650,7 @@ async def test_template_row_reads_not_yet_expanded_from_the_stages_answer(
     server.set_stages(["demo/plan"])
     server.set_templates({"demo/cut": []})
     await server.start(socket_path)
-    await wait_for_socket(socket_path)
+    await rpc_helpers.wait_for_socket(socket_path)
     try:
         app = run_tui.PivotApp(stage_names=["demo/plan", "demo/cut"], socket_path=socket_path)
         async with app.run_test() as pilot:

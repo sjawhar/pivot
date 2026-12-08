@@ -18,10 +18,9 @@ import anyio
 import anyio.abc
 import pytest
 
-import pivot_tui_test_helpers as helpers
+import pivot_tui_rpc_test_helpers as rpc_helpers
 from pivot_tui.rpc_client_impl import RpcError, RpcPivotClient, RpcProtocolError
 from pivot_tui.testing import FakeRpcServer, socket_waits
-from pivot_tui_test_helpers import wait_for_socket as _wait_for_socket
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
@@ -36,7 +35,7 @@ async def _connected(
 ) -> AsyncGenerator[tuple[FakeRpcServer, RpcPivotClient]]:
     server = FakeRpcServer()
     await server.start(socket_path)
-    await _wait_for_socket(socket_path)
+    await rpc_helpers.wait_for_socket(socket_path)
     client = RpcPivotClient()
     await client.connect(socket_path)
     try:
@@ -802,7 +801,7 @@ async def _helper_ending_client(
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         server = FakeRpcServer()
         client = RpcPivotClient()
-        with helpers.socket_watchdog(server, [client]):
+        with rpc_helpers.socket_watchdog(server, [client]):
             await server.start(path)
             await client.connect(path)
             try:

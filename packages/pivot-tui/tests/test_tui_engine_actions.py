@@ -9,6 +9,7 @@ import textual.style
 
 import markup_rows
 import pivot_tui.rpc_client_impl
+import pivot_tui_rpc_test_helpers as rpc_helpers
 import pivot_tui_test_helpers
 from pivot.types import (
     StageStatus,
@@ -34,11 +35,11 @@ _WATCHING = "[●] Watching for changes..."
 _KEEP_GOING_PREFIX = "[keep-going] "
 _PIPELINE_ERROR = "Stage 'demo/a': captures non-scalar variable 'FACTORS' (type: tuple)."
 
-_CANCEL = pivot_tui_test_helpers.Call("cancel", {})
-_END_CALLS = pivot_tui_test_helpers.Call("end_calls", {})
-_DISCONNECT = pivot_tui_test_helpers.Call("disconnect", {})
-_ASK_KEEP_GOING = pivot_tui_test_helpers.Call("set_on_error", {"mode": "keep_going"})
-_ASK_FAIL = pivot_tui_test_helpers.Call("set_on_error", {"mode": "fail"})
+_CANCEL = rpc_helpers.Call("cancel", {})
+_END_CALLS = rpc_helpers.Call("end_calls", {})
+_DISCONNECT = rpc_helpers.Call("disconnect", {})
+_ASK_KEEP_GOING = rpc_helpers.Call("set_on_error", {"mode": "keep_going"})
+_ASK_FAIL = rpc_helpers.Call("set_on_error", {"mode": "fail"})
 
 
 def _helper_status(stage: str, status: StageStatus) -> run_tui.TuiUpdate:
@@ -142,8 +143,8 @@ async def test_confirming_quit_during_a_run_sends_cancel(
 ) -> None:
     """q then y while stages run sends one cancel; the TUI exits with a message that says how
     many running stages the cancel stopped."""
-    client = pivot_tui_test_helpers.RecordingClient()
-    client.script("cancel", pivot_tui_test_helpers.Reply(True))
+    client = rpc_helpers.RecordingClient()
+    client.script("cancel", rpc_helpers.Reply(True))
     app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
@@ -161,7 +162,7 @@ async def test_confirming_quit_during_a_run_sends_cancel(
 @pytest.mark.asyncio
 async def test_declining_quit_sends_nothing() -> None:
     """q then n while a stage runs sends no request, and the TUI stays open."""
-    client = pivot_tui_test_helpers.RecordingClient()
+    client = rpc_helpers.RecordingClient()
     app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
@@ -178,7 +179,7 @@ async def test_declining_quit_sends_nothing() -> None:
 async def test_declined_quit_leaves_quit_requested_false() -> None:
     """After q then n the person has not quit, so the command must not cancel the run on a
     later end of the TUI."""
-    client = pivot_tui_test_helpers.RecordingClient()
+    client = rpc_helpers.RecordingClient()
     app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
@@ -191,7 +192,7 @@ async def test_declined_quit_leaves_quit_requested_false() -> None:
 @pytest.mark.asyncio
 async def test_quit_with_no_running_stage_sends_nothing() -> None:
     """q with no stage running exits at once: no prompt and no request."""
-    client = pivot_tui_test_helpers.RecordingClient()
+    client = rpc_helpers.RecordingClient()
     app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
@@ -220,7 +221,7 @@ async def test_quit_in_run_mode_sets_quit_requested(
 ) -> None:
     """A quit that exits the TUI in run mode (q with no stage running, or a confirmed prompt)
     sets quit_requested, which is false until then."""
-    client = pivot_tui_test_helpers.RecordingClient()
+    client = rpc_helpers.RecordingClient()
     app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
@@ -237,44 +238,42 @@ async def test_quit_in_run_mode_sets_quit_requested(
     ("outcome", "exit_message"),
     [
         pytest.param(
-            pivot_tui_test_helpers.Raise(
-                pivot_tui.rpc_client_impl.RpcError(-32601, "Method not found")
-            ),
+            rpc_helpers.Raise(pivot_tui.rpc_client_impl.RpcError(-32601, "Method not found")),
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: Method not found.",
             id="error-reply",
         ),
         pytest.param(
-            pivot_tui_test_helpers.Raise(TimeoutError()),
+            rpc_helpers.Raise(TimeoutError()),
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: no reply.",
             id="no-reply",
         ),
         pytest.param(
-            pivot_tui_test_helpers.Raise(anyio.EndOfStream()),
+            rpc_helpers.Raise(anyio.EndOfStream()),
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: connection lost.",
             id="end-of-stream",
         ),
         pytest.param(
-            pivot_tui_test_helpers.Raise(anyio.BrokenResourceError()),
+            rpc_helpers.Raise(anyio.BrokenResourceError()),
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: connection lost.",
             id="broken-resource",
         ),
         pytest.param(
-            pivot_tui_test_helpers.Raise(anyio.ClosedResourceError()),
+            rpc_helpers.Raise(anyio.ClosedResourceError()),
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: connection lost.",
             id="closed-resource",
         ),
         pytest.param(
-            pivot_tui_test_helpers.Reply(False),
+            rpc_helpers.Reply(False),
             "Run cancelled: 1 running stage(s) stopped. The cancel request failed: the engine did not accept it.",
             id="not-accepted",
         ),
     ],
 )
 async def test_failed_cancel_still_exits_and_names_the_failure(
-    outcome: pivot_tui_test_helpers.Outcome, exit_message: str
+    outcome: rpc_helpers.Outcome, exit_message: str
 ) -> None:
     """A confirmed quit whose cancel fails still exits, and the exit message names the failure."""
-    client = pivot_tui_test_helpers.RecordingClient()
+    client = rpc_helpers.RecordingClient()
     client.script("cancel", outcome)
     app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
@@ -316,8 +315,8 @@ async def test_failed_cancel_without_a_client_names_it() -> None:
 async def test_keep_going_toggle_sets_the_engine_mode() -> None:
     """The TUI starts in fail mode; the first g asks the engine for keep_going, and once the
     engine accepts it the title starts with the keep-going prefix."""
-    client = pivot_tui_test_helpers.RecordingClient()
-    client.script("set_on_error", pivot_tui_test_helpers.Reply(True))
+    client = rpc_helpers.RecordingClient()
+    client.script("set_on_error", rpc_helpers.Reply(True))
     app = run_tui.PivotApp(
         stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
     )
@@ -336,10 +335,8 @@ async def test_keep_going_toggle_sets_the_engine_mode() -> None:
 @pytest.mark.asyncio
 async def test_second_toggle_sends_fail_and_removes_the_prefix() -> None:
     """The second g asks for fail, and once the engine accepts it the prefix goes."""
-    client = pivot_tui_test_helpers.RecordingClient()
-    client.script(
-        "set_on_error", pivot_tui_test_helpers.Reply(True), pivot_tui_test_helpers.Reply(True)
-    )
+    client = rpc_helpers.RecordingClient()
+    client.script("set_on_error", rpc_helpers.Reply(True), rpc_helpers.Reply(True))
     app = run_tui.PivotApp(
         stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
     )
@@ -364,13 +361,10 @@ async def test_quick_toggles_send_alternate_modes_in_press_order() -> None:
     """Three presses while the replies wait ask for keep_going, fail, keep_going in press order,
     and each reply in turn sets the mode the title shows."""
     releases = [anyio.Event(), anyio.Event(), anyio.Event()]
-    client = pivot_tui_test_helpers.RecordingClient()
+    client = rpc_helpers.RecordingClient()
     client.script(
         "set_on_error",
-        *(
-            pivot_tui_test_helpers.Hold(release, pivot_tui_test_helpers.Reply(True))
-            for release in releases
-        ),
+        *(rpc_helpers.Hold(release, rpc_helpers.Reply(True)) for release in releases),
     )
     app = run_tui.PivotApp(
         stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
@@ -410,7 +404,7 @@ async def test_quick_toggles_send_alternate_modes_in_press_order() -> None:
     ("outcome", "shown"),
     [
         pytest.param(
-            pivot_tui_test_helpers.Raise(
+            rpc_helpers.Raise(
                 pivot_tui.rpc_client_impl.RpcError(
                     -32602, "Invalid params: mode must be one of: fail, keep_going"
                 )
@@ -418,31 +412,27 @@ async def test_quick_toggles_send_alternate_modes_in_press_order() -> None:
             "Invalid params: mode must be one of: fail, keep_going",
             id="error-reply",
         ),
-        pytest.param(pivot_tui_test_helpers.Raise(TimeoutError()), "no reply", id="no-reply"),
+        pytest.param(rpc_helpers.Raise(TimeoutError()), "no reply", id="no-reply"),
+        pytest.param(rpc_helpers.Raise(anyio.EndOfStream()), "connection lost", id="end-of-stream"),
         pytest.param(
-            pivot_tui_test_helpers.Raise(anyio.EndOfStream()), "connection lost", id="end-of-stream"
-        ),
-        pytest.param(
-            pivot_tui_test_helpers.Raise(anyio.BrokenResourceError()),
+            rpc_helpers.Raise(anyio.BrokenResourceError()),
             "connection lost",
             id="broken-resource",
         ),
         pytest.param(
-            pivot_tui_test_helpers.Raise(anyio.ClosedResourceError()),
+            rpc_helpers.Raise(anyio.ClosedResourceError()),
             "connection lost",
             id="closed-resource",
         ),
-        pytest.param(
-            pivot_tui_test_helpers.Reply(False), "the engine did not accept it", id="not-accepted"
-        ),
+        pytest.param(rpc_helpers.Reply(False), "the engine did not accept it", id="not-accepted"),
     ],
 )
 async def test_failed_toggle_keeps_the_mode_and_shows_the_error(
-    mocker: MockerFixture, outcome: pivot_tui_test_helpers.Outcome, shown: str
+    mocker: MockerFixture, outcome: rpc_helpers.Outcome, shown: str
 ) -> None:
     """A toggle the engine refuses, does not answer, or loses leaves the mode and the title as
     they were, and a notification shows the error."""
-    client = pivot_tui_test_helpers.RecordingClient()
+    client = rpc_helpers.RecordingClient()
     client.script("set_on_error", outcome)
     app = run_tui.PivotApp(
         stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
@@ -467,11 +457,11 @@ async def test_failed_toggle_keeps_the_mode_and_shows_the_error(
 async def test_toggle_after_a_failed_one_starts_from_the_accepted_mode() -> None:
     """After a failed request for keep_going, g asks for keep_going again: the other mode of the
     one the engine accepted, not of the one that failed."""
-    client = pivot_tui_test_helpers.RecordingClient()
+    client = rpc_helpers.RecordingClient()
     client.script(
         "set_on_error",
-        pivot_tui_test_helpers.Raise(TimeoutError()),
-        pivot_tui_test_helpers.Reply(True),
+        rpc_helpers.Raise(TimeoutError()),
+        rpc_helpers.Reply(True),
     )
     app = run_tui.PivotApp(
         stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
@@ -512,7 +502,7 @@ async def test_toggle_without_a_client_sends_nothing(mocker: MockerFixture) -> N
 @pytest.mark.asyncio
 async def test_toggle_in_run_mode_does_nothing(mocker: MockerFixture) -> None:
     """g in run mode sends no request, shows nothing and leaves the title alone."""
-    client = pivot_tui_test_helpers.RecordingClient()
+    client = rpc_helpers.RecordingClient()
     app = run_tui.PivotApp(stage_names=pivot_tui_test_helpers.APP_STAGES, client=client)
 
     async with app.run_test() as pilot:
@@ -579,8 +569,8 @@ async def test_keep_going_prefix_stays_on_every_watch_title(
 ) -> None:
     """While the accepted mode is keep_going, every watch title keeps the prefix: each kind of
     watch status, the invalid and the fixed pipeline, and the title on mount."""
-    client = pivot_tui_test_helpers.RecordingClient()
-    client.script("set_on_error", pivot_tui_test_helpers.Reply(True))
+    client = rpc_helpers.RecordingClient()
+    client.script("set_on_error", rpc_helpers.Reply(True))
     app = run_tui.PivotApp(
         stage_names=pivot_tui_test_helpers.APP_STAGES, watch_mode=True, client=client
     )

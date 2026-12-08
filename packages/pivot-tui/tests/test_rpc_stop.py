@@ -13,7 +13,7 @@ import anyio
 import anyio.to_thread
 import pytest
 
-import pivot_tui_test_helpers as helpers
+import pivot_tui_rpc_test_helpers as rpc_helpers
 from pivot_tui import event_poller, rpc_client_impl
 from pivot_tui.testing import fake_server, socket_waits
 
@@ -75,7 +75,7 @@ async def _helper_session(path: pathlib.Path, *, oneshot: bool = False) -> Async
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         server = fake_server.FakeRpcServer()
         client = rpc_client_impl.RpcPivotClient()
-        with helpers.socket_watchdog(server, [client]):
+        with rpc_helpers.socket_watchdog(server, [client]):
             await server.start(path)
             await client.connect(path)
             session = _Session(server, client, waits)
