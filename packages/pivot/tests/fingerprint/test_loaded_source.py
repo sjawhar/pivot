@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import inspect
 import io
+import json
 import linecache
 import logging
 import marshal
@@ -14,17 +15,19 @@ import pathlib
 import py_compile
 import subprocess
 import sys
+import threading
 import time
 import types
 import uuid
 import zipfile
 import zipimport
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from importlib import _bootstrap_external
 from typing import cast, final, override
 
 import pytest
 import xxhash
+from tests.fingerprint import source_races
 
 from pivot import discovery, loaded_source
 from pivot.executor import core as executor_core
@@ -277,18 +280,7 @@ def test_a_sourceless_module_is_recorded_as_unreadable(
 def test_an_unreadable_record_made_while_the_module_ran_does_not_stand(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A worker's import hook records the modules an import names (`record_modules`), so a
-    module whose body imports a submodule is recorded unreadable while its loader still runs it.
-    That record is no recorder's judgment of the loader: once the module ran, its record names
-    the loader Pivot does not trust."""
-    name = f"midexec_{uuid.uuid4().hex}"
-    path = tmp_path / f"{name}.py"
-    path.write_text("from pivot import loaded_source\n\nloaded_source.record_modules([__name__])\n")
-    proxy = _ProxyLoader(importlib.machinery.SourceFileLoader(name, str(path)))
-
-    _import_through_the_recorder(name, proxy, monkeypatch)
-
-    assert _reason(name).startswith(_untrusted(_ProxyLoader))
+    _paused_wrapper(tmp_path, monkeypatch, "proxy")
 
 
 def test_a_stage_uses_modules_its_manifest_hashes_or_it_imported(
@@ -1329,3 +1321,805 @@ def test_a_process_without_the_coordinators_records_judges_no_module_after_a_sta
 
     assert checked == ([], [])
     assert name not in loaded_source.digests()
+
+
+@pytest.mark.parametrize("publisher", ["record", "record_loaded_module", "unreadable"])
+def test_recorder_record_wins_over_an_admitted_unseen_scan(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, publisher: str
+) -> None:
+    _ownership_order(tmp_path, monkeypatch, "O1", publisher)
+
+
+@pytest.mark.parametrize("publisher", ["record", "record_loaded_module", "unreadable"])
+def test_recorder_record_is_not_marked_unseen_after_a_scan(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, publisher: str
+) -> None:
+    _ownership_order(tmp_path, monkeypatch, "O2", publisher)
+
+
+@pytest.mark.parametrize("publisher", ["record", "record_loaded_module", "unreadable"])
+def test_recorder_replaces_a_completed_unseen_record(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, publisher: str
+) -> None:
+    _ownership_order(tmp_path, monkeypatch, "O3", publisher)
+
+
+@pytest.mark.parametrize("publisher", ["record", "record_loaded_module", "unreadable"])
+def test_unseen_scan_preserves_an_existing_recorder_record(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, publisher: str
+) -> None:
+    _ownership_order(tmp_path, monkeypatch, "O4", publisher)
+
+
+def _ownership_order(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, order: str, publisher: str
+) -> None:
+    path = tmp_path / "admitted.py"
+    path.write_bytes(source_races.SOURCE)
+    name = f"admitted_{uuid.uuid4().hex}"
+    monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    module = _import_with(name, _TransformingLoader(name, str(path)), str(path))
+    # This is an executed, non-pending candidate even after the pending-loader fast path exists.
+    assert "__builtins__" in vars(module)
+    _started_now(monkeypatch)
+    reason = "the loader executed code for which it supplied no source"
+
+    def publish() -> None:
+        if order == "O3":
+            assert module.__name__ in loaded_source._unseen
+            assert loaded_source.digest(str(path)) is None
+        match publisher:
+            case "record":
+                loaded_source.record(str(path), module.__name__, source_races.SOURCE)
+            case "record_loaded_module":
+                loaded_source.record_loaded_module(module, source_races.SOURCE)
+            case "unreadable":
+                loaded_source.record_loaded_module(module, None, reason)
+            case _:
+                raise AssertionError(publisher)
+
+    source_races.ordered_scan(order, module.__name__, publish)
+    path.write_bytes(source_races.EDITED)
+    source_races.assert_owned(
+        module,
+        None if publisher == "unreadable" else source_races.SOURCE,
+        reason if publisher == "unreadable" else None,
+    )
+
+
+@pytest.mark.parametrize("consumer", ["coordinator-worker-snapshot", "worker-stage-check"])
+def test_pending_pivot_source_is_not_judged_before_recording(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, consumer: str
+) -> None:
+    name = f"pending_{uuid.uuid4().hex}"
+    path = tmp_path / f"{name}.py"
+    path.write_bytes(source_races.SOURCE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.delitem(sys.modules, name)
+    stage = _load(tmp_path / "stage.py", "def stage():\n    return 1\n", monkeypatch)
+    initial = loaded_source.digests_for_workers()
+    loaded_source.set_coordinator(initial)
+    gate = source_races.ImportGate(name, "O5")
+    discovery.install_user_code_loader(str(tmp_path))
+    with source_races.patched(loaded_source, "record", gate.record):
+        gate.launch()
+        try:
+            if consumer == "coordinator-worker-snapshot":
+                loaded_source.record_user_modules()
+                gate.original_scan()
+                snapshot = loaded_source.digests_for_workers()
+                assert name not in snapshot
+                assert source_races.stage_snapshot()[1] is None
+            else:
+                assert worker._untrusted_modules(
+                    _stage_info(stage.stage, initial),
+                    {},
+                    frozenset(),
+                    worker._StageImports(covered=frozenset(), added_in_window={name}),
+                    tmp_path,
+                ) == ([], [])
+            assert name not in loaded_source.digests()
+            assert name not in loaded_source._unseen
+            assert name not in loaded_source._recorded_objects
+        finally:
+            gate.release.set()
+            assert gate.importing is not None
+            module = gate.importing.join()
+    token, records = source_races.stage_snapshot()
+    assert records is not None
+    assert records[name] == _text(path, source_races.SOURCE)
+    assert token == loaded_source._token_of(records)
+    path.write_bytes(source_races.EDITED)
+    source_races.assert_owned(module, source_races.SOURCE)
+
+
+def _paused_wrapper(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+    provisional: bool = True,
+) -> None:
+    name = f"wrapped_pending_{uuid.uuid4().hex}"
+    path = tmp_path / f"{name}.py"
+    entered = threading.Event()
+    release = threading.Event()
+    bridge = types.ModuleType(f"bridge_{uuid.uuid4().hex}")
+
+    def pause() -> None:
+        if provisional:
+            loaded_source.record_modules([name])
+        entered.set()
+        source_races.wait(release)
+
+    bridge.pause = pause
+    monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
+    data = f"import {bridge.__name__}\n{bridge.__name__}.pause()\n\n".encode()
+    data += source_races.SOURCE
+    path.write_bytes(data)
+    location = None
+    match shape:
+        case "proxy":
+            loader = _proxy_around_cpythons_loader(name, str(path))
+        case "exact":
+            loader = importlib.machinery.SourceFileLoader(name, str(path))
+        case "zip":
+            archive = tmp_path / "lib.zip"
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.writestr(f"{name}.py", data)
+            loader = zipimport.zipimporter(str(archive))
+            location = f"{archive}{os.sep}{name}.py"
+        case _:
+            raise AssertionError(shape)
+    importing = source_races.Call(
+        lambda: _import_through_the_recorder(name, loader, monkeypatch, location)
+    ).start()
+    try:
+        source_races.wait(entered)
+        if shape == "exact":
+            assert loaded_source.digests()[name] == _text(path, data)
+        elif provisional:
+            assert _reason(name) == loaded_source._NO_SOURCE_RECORDED
+        else:
+            assert name not in loaded_source.digests()
+        before = loaded_source.digests().get(name)
+        loaded_source.record_unseen_modules()
+        if provisional or shape == "exact":
+            assert loaded_source.digests()[name] == before
+            assert name not in loaded_source._unseen
+        else:
+            assert name in loaded_source._unseen
+            assert loaded_source.digest(str(path)) is None
+            assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [name])
+    finally:
+        release.set()
+        module = importing.join()
+    if shape == "zip":
+        with zipfile.ZipFile(tmp_path / "lib.zip", "w") as zipped:
+            zipped.writestr(f"{name}.py", source_races.EDITED)
+    else:
+        path.write_bytes(source_races.EDITED)
+    if shape == "proxy":
+        reason = _reason(name)
+        assert reason.startswith(_untrusted(_ProxyLoader))
+        source_races.assert_owned(module, None, reason)
+    else:
+        source_races.assert_owned(module, data)
+
+
+def test_a_pending_zip_record_becomes_the_recorders_source(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _paused_wrapper(tmp_path, monkeypatch, "zip")
+
+
+def test_a_wrapped_loader_does_not_mistake_a_scanner_record_for_its_own(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _paused_wrapper(tmp_path, monkeypatch, "proxy", provisional=False)
+
+
+def test_an_exact_source_wrapper_keeps_its_early_record_while_its_body_runs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _paused_wrapper(tmp_path, monkeypatch, "exact")
+
+
+@pytest.mark.parametrize("order", source_races.ORDERS)
+def test_startup_import_respects_recorder_order_in_the_initializer(
+    tmp_path: pathlib.Path, order: str
+) -> None:
+    (tmp_path / "startup_plugin.py").write_bytes(source_races.SOURCE)
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    runtime = pathlib.Path(source_races.__file__)
+    (startup / "sitecustomize.py").write_text(
+        source_races.load_runtime(runtime)
+        + f"sys.path.insert(0, {str(tmp_path)!r})\n"
+        + f"_module.initializer({str(tmp_path)!r}, {order!r})\n"
+    )
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = os.pathsep.join([str(startup), *sys.path])
+    done = subprocess.run(
+        [sys.executable, "-c", "print('initializer-finished')"],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stderr == "", done.stderr
+    lines = done.stdout.splitlines()
+    assert lines[-1] == "initializer-finished", done.stdout
+    report = json.loads(lines[-2])
+    assert report["parent"] == os.getpid()
+    assert report["pid"] != os.getpid()
+    assert report["record"] == _text(tmp_path / "startup_plugin.py", source_races.SOURCE)
+    assert report["unseen"] is False
+    assert report["check"] == [[], []]
+
+
+def test_prune_does_not_delete_a_record_published_after_its_old_decision(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "pruning.py"
+    path.write_bytes(source_races.SOURCE)
+    module = _import_before_recorder(path, monkeypatch)
+    reached = threading.Event()
+    release = threading.Event()
+    attempted = threading.Event()
+    pruning_thread = list[int]()
+    real_module_file = loaded_source._module_file
+
+    # Base-only red-run observer: pause after the old decision, at the deletion line.
+    # Remove this line lookup, trace callback, and trace installation after saving that run.
+    delete_line: int | None = None
+    if not hasattr(loaded_source, "_claim"):
+        lines, first_line = inspect.getsourcelines(loaded_source.prune)
+        delete_line = first_line + next(
+            index for index, line in enumerate(lines) if line.strip() == "del _by_module[name]"
+        )
+
+    type Trace = Callable[[types.FrameType, str, object], Trace | None]
+
+    def before_base_delete(frame: types.FrameType, event: str, arg: object) -> Trace | None:
+        if frame.f_code is not loaded_source.prune.__code__:
+            return None
+        if (
+            event == "line"
+            and frame.f_lineno == delete_line
+            and frame.f_locals.get("name") == module.__name__
+        ):
+            reached.set()
+            source_races.wait(release)
+        return before_base_delete
+
+    def module_file(candidate: types.ModuleType) -> str | None:
+        result = real_module_file(candidate)
+        if candidate is module and threading.get_ident() in pruning_thread:
+            reached.set()
+            source_races.wait(release)
+        return result
+
+    monkeypatch.setattr(loaded_source, "_module_file", module_file)
+    _started_now(monkeypatch)
+    loaded_source.record_unseen_modules()
+    assert module.__name__ in loaded_source._unseen
+    assert loaded_source.getsource(module.value) == source_races.SOURCE.decode()
+
+    def prune() -> None:
+        pruning_thread.append(threading.get_ident())
+        previous = sys.gettrace()
+        if delete_line is not None:
+            sys.settrace(before_base_delete)
+        try:
+            loaded_source.prune()
+        finally:
+            sys.settrace(previous)
+
+    def publish() -> None:
+        attempted.set()
+        loaded_source.record(str(path), module.__name__, source_races.SOURCE)
+
+    writing = source_races.Call(publish)
+    pruning = source_races.Call(prune).start()
+    try:
+        source_races.wait(reached)
+        writing.start()
+        source_races.wait(attempted)
+        lock = source_races.source_lock()
+        if lock is None or not lock.locked():
+            writing.join()
+    finally:
+        release.set()
+    pruning.join()
+    writing.join()
+    assert loaded_source.digests().get(module.__name__) == _text(path, source_races.SOURCE), (
+        "prune deleted the recorder's replacement record"
+    )
+    path.write_bytes(source_races.EDITED)
+    source_races.assert_owned(module, source_races.SOURCE)
+
+
+@pytest.mark.parametrize(
+    "resident",
+    [
+        "absent",
+        "not-module",
+        "same-path",
+        "other-path",
+        "empty-source",
+        "self-replacement",
+        "file-removed",
+        "file-changed",
+        "no-source-file",
+    ],
+)
+def test_source_ownership_follows_the_loaded_module_object(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, resident: str
+) -> None:
+    path = tmp_path / "object.py"
+    module = _load(path, source_races.SOURCE.decode(), monkeypatch)
+    name = module.__name__
+    loaded_source.getsource(module.value)
+    old_snapshot = loaded_source.snapshot_files([name])
+    match resident:
+        case "file-removed":
+            monkeypatch.delattr(module, "__file__")
+            loaded_source.prune()
+            path.write_bytes(source_races.EDITED)
+            source_races.assert_owned(module, source_races.SOURCE)
+            return
+        case "file-changed":
+            monkeypatch.setattr(module, "__file__", str(tmp_path / "misleading.py"))
+            loaded_source.prune()
+            path.write_bytes(source_races.EDITED)
+            source_races.assert_owned(module, source_races.SOURCE)
+            return
+        case "self-replacement":
+            replacement = types.ModuleType(name)
+            vars(replacement).update(vars(module))
+            monkeypatch.setitem(sys.modules, name, replacement)
+            loaded_source.record_modules([name])
+            path.write_bytes(source_races.EDITED)
+            source_races.assert_owned(replacement, source_races.SOURCE)
+            return
+        case "empty-source":
+            loaded_source.record_loaded_module(module, b"")
+            loaded_source.prune()
+            assert loaded_source.digests()[name] == _text(path, b"")
+            assert loaded_source.digest(str(path)) == xxhash.xxh64(b"").hexdigest()
+            assert name not in loaded_source._unseen
+            assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [])
+            return
+        case "absent":
+            monkeypatch.delitem(sys.modules, name)
+        case "not-module":
+            monkeypatch.setitem(sys.modules, name, cast("types.ModuleType", object()))
+        case "no-source-file":
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        case "same-path" | "other-path":
+            replacement = types.ModuleType(name)
+            replacement.__file__ = str(path if resident == "same-path" else tmp_path / "other.py")
+            monkeypatch.setitem(sys.modules, name, replacement)
+    loaded_source.prune()
+    assert name not in loaded_source.digests()
+    assert loaded_source.digest(str(path)) is None
+    assert str(path) not in linecache.cache
+    assert name not in loaded_source._unseen
+    if resident == "no-source-file":
+        loaded_source.record_modules([name])
+        loaded_source.record_unseen_modules()
+        assert name not in loaded_source.digests()
+    path.write_bytes(source_races.EDITED)
+    assert loaded_source.changed_files(old_snapshot) == [str(path)]
+    assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [])
+    assert loaded_source.token() == loaded_source._token_of(loaded_source.digests())
+
+
+@pytest.mark.parametrize("replacement", ["absent", "not-module", "same-path", "other-path"])
+def test_an_admitted_scan_cannot_claim_a_replaced_module(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, replacement: str
+) -> None:
+    path = tmp_path / "stale_candidate.py"
+    path.write_bytes(source_races.SOURCE)
+    old = _import_before_recorder(path, monkeypatch)
+    _started_now(monkeypatch)
+    schedule = source_races.ScanOrder("O1", old.__name__)
+    scanning = source_races.Call(schedule.scan).start()
+    new = types.ModuleType(old.__name__)
+    new_path = path if replacement == "same-path" else tmp_path / "new.py"
+    new.__file__ = str(new_path)
+    exec(compile(source_races.SOURCE, str(new_path), "exec"), vars(new))
+    try:
+        source_races.wait(schedule.boundary)
+        match replacement:
+            case "absent":
+                monkeypatch.delitem(sys.modules, old.__name__)
+            case "not-module":
+                monkeypatch.setitem(sys.modules, old.__name__, cast("types.ModuleType", object()))
+            case _:
+                monkeypatch.setitem(sys.modules, old.__name__, new)
+                loaded_source.record_loaded_module(new, source_races.SOURCE)
+    finally:
+        schedule.resume.set()
+    scanning.join()
+    if replacement in ("absent", "not-module"):
+        assert old.__name__ not in loaded_source.digests()
+        assert loaded_source.digest(str(path)) is None
+        assert old.__name__ not in loaded_source._unseen
+        loaded_source.prune()
+        assert old.__name__ not in loaded_source.digests()
+        assert loaded_source.check_stage({}, (), {old.__name__}, "", None) == ([], [])
+        assert loaded_source.token() == loaded_source._token_of(loaded_source.digests())
+    else:
+        new_path.write_bytes(source_races.EDITED)
+        source_races.assert_owned(new, source_races.SOURCE)
+        if replacement == "other-path":
+            assert loaded_source.digest(str(path)) is None
+
+
+class _DerivedProjectSourceLoader(discovery._ProjectSourceLoader):
+    """An inherited implementation is not the exact loader class."""
+
+
+@pytest.mark.parametrize("scanner", ["record_modules", "record_unseen_modules"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "pending",
+        "recorded",
+        "builtins-empty",
+        "builtins-none",
+        "builtins-normal",
+        "subclass",
+        "foreign-same-name",
+        "discovery-missing",
+        "loader-missing",
+    ],
+)
+def test_only_an_unexecuted_exact_pivot_source_loader_is_deferred(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scanner: str,
+    state: str,
+    record_property: Callable[[str, object], None],
+) -> None:
+    record_property("python", sys.version)
+    name = f"boundary_{uuid.uuid4().hex}"
+    path = tmp_path / f"{name}.py"
+    path.write_bytes(source_races.SOURCE)
+    loader = discovery._ProjectSourceLoader(name, str(path))
+    spec = discovery._original_spec_from_file_location(name, path, loader=loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    assert "__builtins__" not in vars(module), sys.version
+    match state:
+        case "recorded":
+            code = loader.get_code(name)
+            assert code is not None
+            assert "__builtins__" not in vars(module), sys.version
+        case "builtins-empty":
+            vars(module)["__builtins__"] = {}
+        case "builtins-none":
+            vars(module)["__builtins__"] = None
+        case "builtins-normal":
+            vars(module)["__builtins__"] = {"len": len}
+        case "subclass":
+            spec.loader = _DerivedProjectSourceLoader(name, str(path))
+        case "foreign-same-name":
+            foreign = type("_ProjectSourceLoader", (object,), {"__module__": "pivot.discovery"})
+            spec.loader = cast("importlib.abc.Loader", foreign())
+        case "discovery-missing":
+            monkeypatch.delitem(sys.modules, "pivot.discovery")
+        case "loader-missing":
+            spec.loader = None
+            module.__loader__ = None
+    if scanner == "record_modules":
+        loaded_source.record_modules([name])
+    else:
+        loaded_source.record_unseen_modules()
+    if state == "pending":
+        assert name not in loaded_source.digests()
+        assert name not in loaded_source._recorded_objects
+        code = loader.get_code(name)
+        assert code is not None
+        assert "__builtins__" not in vars(module), sys.version
+        exec(code, vars(module))
+        assert "__builtins__" in vars(module), sys.version
+        path.write_bytes(source_races.EDITED)
+        source_races.assert_owned(module, source_races.SOURCE)
+    elif state == "recorded":
+        assert loaded_source.digests()[name] == _text(path, source_races.SOURCE)
+    elif scanner == "record_unseen_modules":
+        assert loaded_source.digest(str(path)) is None
+        assert loaded_source.digests()[name].split("\0")[1] == ""
+        assert name in loaded_source._unseen
+        assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [name])
+    else:
+        assert name not in loaded_source.digests()
+        assert name not in loaded_source._recorded_objects
+
+
+@pytest.mark.parametrize("failure", ["compile", "read"])
+def test_failed_pending_import_can_be_retried_without_source_state_leaks(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    name = f"retry_{uuid.uuid4().hex}"
+    path = tmp_path / f"{name}.py"
+    if failure == "compile":
+        path.write_text("def broken(:\n")
+    loader = discovery._ProjectSourceLoader(name, str(path))
+    original = discovery._ProjectSourceLoader.get_code
+
+    def scan_before_code(
+        self: discovery._ProjectSourceLoader, fullname: str
+    ) -> types.CodeType | None:
+        loaded_source.record_modules([fullname])
+        loaded_source.record_unseen_modules()
+        return original(self, fullname)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery._ProjectSourceLoader, "get_code", scan_before_code)
+        with pytest.raises(SyntaxError if failure == "compile" else FileNotFoundError):
+            _import_through_the_recorder(name, loader, monkeypatch)
+    assert name not in sys.modules
+    loaded_source.prune()
+    assert name not in loaded_source.digests()
+    assert name not in loaded_source._unseen
+    assert name not in loaded_source._recorded_objects
+    assert loaded_source.digest(str(path)) is None
+    assert str(path) not in linecache.cache
+    path.write_bytes(source_races.SOURCE)
+    module = _import_through_the_recorder(name, loader, monkeypatch)
+    path.write_bytes(source_races.EDITED)
+    source_races.assert_owned(module, source_races.SOURCE)
+
+
+def test_source_publication_cannot_cache_an_obsolete_token(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load(tmp_path / "token.py", source_races.SOURCE.decode(), monkeypatch)
+    replacement_path = tmp_path / "new_token.py"
+    loaded_source.digests_for_workers()
+    monkeypatch.setattr(loaded_source, "_token", None)
+    hashing = threading.Event()
+    release = threading.Event()
+    attempted = threading.Event()
+    original = loaded_source._token_of
+    reader_id = list[int]()
+
+    def paused_hash(records: Mapping[str, str]) -> str:
+        result = original(records)
+        if threading.get_ident() in reader_id:
+            hashing.set()
+            source_races.wait(release)
+        return result
+
+    def read() -> str:
+        reader_id.append(threading.get_ident())
+        return loaded_source.token()
+
+    def publish() -> None:
+        attempted.set()
+        module.__file__ = str(replacement_path)
+        exec(
+            compile(b"def value():\n    return 2\n", str(replacement_path), "exec"),
+            vars(module),
+        )
+        loaded_source.record_loaded_module(module, b"def value():\n    return 2\n")
+
+    monkeypatch.setattr(loaded_source, "_token_of", paused_hash)
+    reading = source_races.Call(read).start()
+    try:
+        source_races.wait(hashing)
+        writing = source_races.Call(publish).start()
+        source_races.wait(attempted)
+        lock = source_races.source_lock()
+        if lock is None or not lock.locked():
+            writing.join()
+    finally:
+        release.set()
+    reading.join()
+    writing.join()
+    records = loaded_source.digests()
+    assert records[module.__name__] == _text(replacement_path, b"def value():\n    return 2\n")
+    assert loaded_source.digest(str(tmp_path / "token.py")) is None
+    assert loaded_source.token() == original(records)
+    token, sent = source_races.stage_snapshot()
+    assert sent == records
+    assert token == original(records)
+    assert loaded_source.digests_for_workers() == records
+    assert source_races.stage_snapshot() == (original(records), None)
+    replacement_path.write_bytes(source_races.EDITED)
+    source_races.assert_owned(
+        module, b"def value():\n    return 2\n", source="def value():\n    return 2\n", value=2
+    )
+
+
+def _reentrant_source_recording(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    helper = tmp_path / f"reentrant_{uuid.uuid4().hex}.py"
+    helper.write_bytes(source_races.SOURCE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setitem(sys.modules, helper.stem, types.ModuleType(helper.stem))
+    monkeypatch.delitem(sys.modules, helper.stem)
+    discovery.install_user_code_loader(str(tmp_path))
+    original = os.path.realpath
+    importing = False
+
+    def import_while_resolving(path: str, *, strict: bool = False) -> str:
+        nonlocal importing
+        if not importing:
+            importing = True
+            try:
+                importlib.import_module(helper.stem)
+            finally:
+                importing = False
+        return original(path, strict=strict)
+
+    monkeypatch.setattr(os.path, "realpath", import_while_resolving)
+    module = (
+        source_races.Call(
+            lambda: _load(tmp_path / "outer.py", source_races.SOURCE.decode(), monkeypatch)
+        )
+        .start()
+        .join()
+    )
+    assert loaded_source.digests()[module.__name__] == _text(
+        tmp_path / "outer.py", source_races.SOURCE
+    )
+    assert loaded_source.digests()[helper.stem] == _text(helper, source_races.SOURCE)
+    (tmp_path / "outer.py").write_bytes(source_races.EDITED)
+    helper.write_bytes(source_races.EDITED)
+    source_races.assert_owned(module, source_races.SOURCE)
+    imported = sys.modules[helper.stem]
+    assert isinstance(imported, types.ModuleType)
+    source_races.assert_owned(imported, source_races.SOURCE)
+
+
+def test_source_recording_allows_reentrant_imports(tmp_path: pathlib.Path) -> None:
+    program = (
+        f"import sys\nsys.path[:] = {sys.path!r}\n"
+        "import pathlib, pytest\n"
+        "from tests.fingerprint import test_loaded_source\n"
+        "with pytest.MonkeyPatch.context() as patch:\n"
+        f"    test_loaded_source._reentrant_source_recording(pathlib.Path({str(tmp_path)!r}), patch)\n"
+        "print('reentrant-import-complete')\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, timeout=90, check=False
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.strip() == "reentrant-import-complete"
+
+
+def test_a_forked_child_does_not_inherit_a_held_source_record_lock(
+    tmp_path: pathlib.Path,
+) -> None:
+    program = (
+        source_races.load_runtime(pathlib.Path(source_races.__file__))
+        + f"""
+import contextlib, os, pathlib, signal, threading, types
+from pivot import loaded_source
+held = threading.Event()
+release = threading.Event()
+lock = _module.source_lock()
+def holder():
+    with lock if lock is not None else contextlib.nullcontext():
+        held.set()
+        _module.wait(release)
+thread = threading.Thread(target=holder)
+thread.start()
+_module.wait(held)
+pid = os.fork()
+if pid == 0:
+    signal.alarm(10)
+    loaded_source.digests()
+    loaded_source.token()
+    name = 'fork_child'
+    module = types.ModuleType(name)
+    module.__file__ = {str(tmp_path / "child.py")!r}
+    sys.modules[name] = module
+    loaded_source.record(module.__file__, name, _module.SOURCE)
+    exec(compile(_module.SOURCE, module.__file__, 'exec'), vars(module))
+    records = loaded_source.digests_for_workers()
+    assert records[name] == _module.text(pathlib.Path(module.__file__), _module.SOURCE)
+    assert _module.stage_snapshot()[1] is None
+    assert loaded_source._process_start_ns() is None
+    pathlib.Path(module.__file__).write_bytes(_module.EDITED)
+    _module.assert_owned(module, _module.SOURCE)
+    os._exit(0)
+try:
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0, status
+finally:
+    release.set()
+    thread.join(30)
+assert not thread.is_alive()
+print('fork-read-and-record-complete')
+"""
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.strip() == "fork-read-and-record-complete"
+
+
+def test_empty_source_is_a_readable_fallback_until_a_recorder_claims_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "empty.py"
+    path.write_bytes(b"")
+    module = _import_before_recorder(path, monkeypatch)
+    name = module.__name__
+    _started_now(monkeypatch)
+    loaded_source.record_unseen_modules()
+    assert loaded_source.digests()[name] == _text(path, b"")
+    assert loaded_source.digest(str(path)) == xxhash.xxh64(b"").hexdigest()
+    assert name in loaded_source._unseen
+    loaded_source.record_loaded_module(module, b"")
+    loaded_source.prune()
+    assert loaded_source.digests()[name] == _text(path, b"")
+    assert name not in loaded_source._unseen
+    assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [])
+
+
+@pytest.mark.parametrize("snapshot", ["workers", "stage"])
+def test_worker_and_stage_snapshots_describe_one_publication(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, snapshot: str
+) -> None:
+    path = tmp_path / "snapshot.py"
+    module = _load(path, source_races.SOURCE.decode(), monkeypatch)
+    replacement_path = tmp_path / "snapshot_new.py"
+    started_with = loaded_source.digests_for_workers()
+    boundary = threading.Event()
+    release = threading.Event()
+    paused = False
+
+    def observe(frame: types.FrameType, event: str, arg: object) -> None:
+        nonlocal paused
+        if not paused and event == "return" and frame.f_code is loaded_source.token.__code__:
+            paused = True
+            boundary.set()
+            source_races.wait(release)
+
+    def read() -> tuple[str, dict[str, str] | None] | dict[str, str]:
+        previous = sys.getprofile()
+        sys.setprofile(observe)
+        try:
+            if snapshot == "workers":
+                return loaded_source.digests_for_workers()
+            return source_races.stage_snapshot()
+        finally:
+            sys.setprofile(previous)
+            boundary.set()
+
+    reading = source_races.Call(read).start()
+    try:
+        source_races.wait(boundary)
+        module.__file__ = str(replacement_path)
+        exec(compile(b"def value():\n    return 2\n", str(replacement_path), "exec"), vars(module))
+        loaded_source.record_loaded_module(module, b"def value():\n    return 2\n")
+    finally:
+        release.set()
+    delivered = reading.join()
+    current = loaded_source.digests()
+    assert current[module.__name__] == _text(replacement_path, b"def value():\n    return 2\n")
+    assert loaded_source.digest(str(path)) is None
+    if isinstance(delivered, dict):
+        token, stage_records = source_races.stage_snapshot()
+        assert token == loaded_source._token_of(current)
+        assert stage_records == (None if delivered == current else current)
+    else:
+        token, stage_records = delivered
+        assert token == loaded_source._token_of(
+            started_with if stage_records is None else stage_records
+        )
+    replacement_path.write_bytes(source_races.EDITED)
+    source_races.assert_owned(
+        module, b"def value():\n    return 2\n", source="def value():\n    return 2\n", value=2
+    )
