@@ -48,7 +48,7 @@ def remote_list() -> None:
 
     for name, url in remotes.items():
         marker = " (default)" if name == default else ""
-        shown_url = display.redact_url_credentials(display.escape_control(url))
+        shown_url = display.safe_line(url)
         click.echo(f"  {display.escape_control(name)}: {shown_url}{marker}")
 
 

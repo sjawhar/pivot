@@ -87,13 +87,7 @@ def incremental_refusal(
     if not allow_uncached_incremental:
         uncached = check_uncached_incremental_outputs(stage_order, stages)
         if uncached:
-            files_list = display.join(
-                "\n",
-                [
-                    display.compose("  - {stage}: {path}", stage=stage, path=path)
-                    for stage, path in uncached
-                ],
-            )
+            files_list = display.join("\n", [f"  - {stage}: {path}" for stage, path in uncached])
             return exceptions.UncachedIncrementalOutputError(
                 display.compose(
                     "The following incremental output files exist but are not in cache:\n"
@@ -110,10 +104,7 @@ def incremental_refusal(
             return exceptions.RestartedIncrementalOutputError(
                 display.compose(
                     "Pivot will not run these stages:\n{reasons}",
-                    reasons=display.join(
-                        "\n",
-                        [display.compose("  - {reason}", reason=reason) for reason in restarted],
-                    ),
+                    reasons=display.join("\n", [f"  - {reason}" for reason in restarted]),
                 )
             )
     return None

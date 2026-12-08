@@ -1,31 +1,12 @@
 from __future__ import annotations
 
-import importlib.metadata
 import json
-import os
 import re
-import shutil
-import subprocess
-from typing import TYPE_CHECKING
 
 import pytest
 
-from tests import helpers
 from tests.cli import terminal_cases as cases
 from tests.cli import terminal_probe
-
-if TYPE_CHECKING:
-    import pathlib
-
-
-@pytest.fixture
-def terminal_probe_driver(tmp_path: pathlib.Path) -> terminal_probe.Probe:
-    return terminal_probe.Probe(
-        helpers.PIVOT,
-        tmp_path / "probe",
-        tmp_path / "evidence.json",
-        env=helpers.cli_env(tmp_path / "home"),
-    )
 
 
 @pytest.mark.parametrize("row", cases.OUTPUT_CASES, ids=lambda row: row.id)
@@ -225,39 +206,6 @@ def test_terminal_output_keeps_stored_paths(
     terminal_probe.restore_case(probe, root, cases.HOSTILE_NAME)
 
 
-@pytest.fixture(scope="module", params=cases.CLICK_VERSIONS, ids=("click831", "click851"))
-def completion_click_path(
-    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
-) -> tuple[str, str]:
-    version = str(request.param)
-    if importlib.metadata.version("click") == version:
-        return version, ""
-    uv = os.environ.get("PIVOT_TEST_UV") or shutil.which("uv")
-    if not uv:
-        if os.environ.get("CI"):
-            uv = helpers.uv_executable()
-        else:
-            pytest.skip(f"click=={version} requires uv on PATH or PIVOT_TEST_UV")
-    target = tmp_path_factory.mktemp("completion-click-" + version)
-    result = subprocess.run(
-        [
-            uv,
-            "pip",
-            "install",
-            "--target",
-            str(target),
-            "--no-deps",
-            "click==" + version,
-        ],
-        env=helpers.clean_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    return version, str(target)
-
-
 _COMPLETION_CASES = [("Q1-Q5-Q6-" + mode, mode, (), "") for mode in ("cold", "warm", "bare")] + [
     ("Q7-" + producer[0] + "-" + str(index), "path", producer, value)
     for producer in cases.PATH_PRODUCERS
@@ -300,7 +248,9 @@ def test_completion_custom_callback_preserves_item_metadata(
         + "    return [click.shell_completion.CompletionItem(v, type='file', help='literal help') for v in values]\n"
         + "@click.command()\n@click.argument('value', shell_complete=candidates)\n"
         + "def probe(value):\n    raise AssertionError('completion invoked command')\n"
-        + "cli.cli.add_command(probe)\ncli.cli.main(prog_name='pivot')\n"
+        + terminal_probe.PROBE_GROUP
+        + "group = ProbeGroup(name='pivot', callback=cli.cli.callback, params=cli.cli.params)\n"
+        + "group.add_command(probe)\ngroup.main(prog_name='pivot')\n"
     )
     env = {
         "_PIVOT_COMPLETE": shell + "_complete",

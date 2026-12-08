@@ -670,13 +670,8 @@ def refusal_unreadable(
     """What a collection says when a project the cache records cannot be read, ending with
     ``remedy`` (one of the ``REMEDY_*`` texts, for the kind of refusal)."""
     lines = [
-        display.compose(
-            "Refusing to collect {cache_dir}: it records {recorded} projects and "
-            + "{count} cannot be read:",
-            cache_dir=cache_dir,
-            recorded=recorded,
-            count=len(unreadable),
-        )
+        f"Refusing to collect {cache_dir}: it records {recorded} projects and "
+        + f"{len(unreadable)} cannot be read:"
     ]
     lines.extend(
         display.compose("  {label}: {reason}", label=label, reason=reason)

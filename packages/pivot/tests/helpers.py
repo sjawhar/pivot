@@ -5,8 +5,9 @@ the output of `pivot repro --jsonl` and its restore warnings, the dry run and th
 repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
 that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
 swapped once its lookup found it, a copy that must not go through userspace, values that fail the
-test when they are turned into text, a YAML alias chain that doubles at each level, the characters
-that reorder or break a line, and venvs that CI-only tests install with uv."""
+test when they are turned into text, values whose text holds a line feed or whose conversion
+raises, a YAML alias chain that doubles at each level, the characters that reorder or break a line,
+and venvs that CI-only tests install with uv."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -526,6 +527,27 @@ LAYOUT_CONTROLS = [
     pytest.param("\u2028", id="line-separator"),
     pytest.param("\u2029", id="paragraph-separator"),
 ]
+
+
+class MultilineText:
+    """A value whose ``str()`` and ``repr()`` each hold a line feed: outside text that a
+    conversion makes before its control characters are escaped."""
+
+    @override
+    def __str__(self) -> str:
+        return "a\nb"
+
+    @override
+    def __repr__(self) -> str:
+        return "<a\nb>"
+
+
+class FailedConversion:
+    """A value whose ``str()`` raises ``ValueError("conversion failed")``."""
+
+    @override
+    def __str__(self) -> str:
+        raise ValueError("conversion failed")
 
 
 def _converted(calls: list[str], conversion: str) -> NoReturn:

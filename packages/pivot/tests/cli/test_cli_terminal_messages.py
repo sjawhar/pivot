@@ -9,25 +9,29 @@ import pathlib
 import pickle
 import queue
 import sys
-from typing import TYPE_CHECKING, Any, cast, override
+from typing import TYPE_CHECKING, Any, cast, final, override
 
 import anyio
+import click
+import click.testing
 import pytest
 import rich.console
 
-from pivot import cli, display, exceptions, run_history
+from pivot import cli, compose, discovery, display, exceptions, fingerprint, run_history
 from pivot.cli import _run_common, console
 from pivot.engine import agent_rpc, engine, sinks
 from pivot.engine import types as engine_types
 from pivot.executor import worker
-from pivot.storage import restore, state
+from pivot.storage import ownership, restore, state
 from pivot.types import StageExplanation, StageResult, StageStatus, TransferResult, TransferSummary
 from tests import helpers
 from tests.cli import terminal_cases as cases
 from tests.cli import terminal_probe
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
+
+    from pytest_mock import MockerFixture
 
 
 def _helper_fixture() -> dict[str, Any]:
@@ -35,35 +39,28 @@ def _helper_fixture() -> dict[str, Any]:
     return json.loads(path.read_text())
 
 
-def _helper_probe(tmp_path: pathlib.Path) -> terminal_probe.Probe:
-    return terminal_probe.Probe(
-        helpers.PIVOT,
-        tmp_path / "probe",
-        tmp_path / "evidence.json",
-        env=helpers.cli_env(tmp_path / "home"),
-    )
-
-
 @pytest.mark.parametrize("row", cases.MESSAGE_CASES, ids=lambda row: row.id)
 def test_terminal_message_contract(row: cases.MessageCase) -> None:
     original = row.raw
-    assert display.safe_message(row.raw) == row.terminal
-    assert display.safe_message(row.raw) == row.terminal
+    assert display.terminal_message(row.raw) == row.terminal
+    assert display.terminal_message(row.raw) == row.terminal
     assert row.raw == original
     assert json.loads(display.to_json({"nested": [row.raw]})) == {"nested": [original]}
 
 
 @pytest.mark.parametrize("row", cases.LAYOUT_CASES, ids=lambda row: "M1-" + row.id)
-def test_terminal_message_layout(tmp_path: pathlib.Path, row: cases.LayoutCase) -> None:
-    terminal_probe.layout_case(_helper_probe(tmp_path), row)
+def test_terminal_message_layout(
+    terminal_probe_driver: terminal_probe.Probe, row: cases.LayoutCase
+) -> None:
+    terminal_probe.layout_case(terminal_probe_driver, row)
 
 
 @pytest.mark.parametrize("row", cases.DIAGNOSTIC_CASES, ids=lambda row: row[0])
 def test_terminal_error_fragments(
-    tmp_path: pathlib.Path,
+    terminal_probe_driver: terminal_probe.Probe,
     row: tuple[str, tuple[str, ...], tuple[bytes, ...]],
 ) -> None:
-    terminal_probe.diagnostic_case(_helper_probe(tmp_path), row)
+    terminal_probe.diagnostic_case(terminal_probe_driver, row)
 
 
 @pytest.mark.parametrize(
@@ -75,12 +72,12 @@ def test_terminal_error_fragments(
     ids=lambda value: value if isinstance(value, str) and value.startswith("E") else None,
 )
 def test_terminal_discovery_error_fragments(
-    tmp_path: pathlib.Path,
+    terminal_probe_driver: terminal_probe.Probe,
     label: str,
     raised: str,
     expected: str,
 ) -> None:
-    probe = _helper_probe(tmp_path)
+    probe = terminal_probe_driver
     root = probe.project(label)
     (root / "pipeline.py").write_text(
         "from pivot import exceptions\n" + f"field = {cases.FRAGMENT!r}\nraise {raised}\n"
@@ -140,6 +137,54 @@ def test_terminal_composed_log_keeps_layout_and_raw_record() -> None:
     assert logging.Formatter("%(message)s").format(record) == fixture["raw"]
 
 
+def _helper_ownership_error() -> exceptions.OutputOwnershipError:
+    root = pathlib.Path("/project")
+    replacement = ownership.stage_output(root / cases.FRAGMENT, "p/s")
+    overlap = ownership.SidecarOverlap(
+        tracked_path=root / cases.FRAGMENT / "tracked",
+        pvt_path=root / cases.FRAGMENT / "tracked.pvt",
+        replacement=replacement,
+    )
+    return ownership.ownership_error(root, [overlap])
+
+
+_OWNERSHIP_TERMINAL = (
+    "Refusing to replace a stage output that holds user-owned files:\n"
+    + f"  - tracked path '{cases.VISIBLE_FRAGMENT}/tracked' (sidecar "
+    + f"'{cases.VISIBLE_FRAGMENT}/tracked.pvt') is inside output '{cases.VISIBLE_FRAGMENT}' of "
+    + "stage 'p/s'\n"
+    + "Move each tracked path and its sidecar outside every stage output (for example under "
+    + "data/raw/), then rerun."
+)
+
+
+@pytest.mark.parametrize(
+    ("error", "terminal"),
+    [
+        pytest.param(
+            lambda: exceptions.TrackedFileMissingError([cases.FRAGMENT]),
+            _helper_fixture()["terminal"],
+            id="M1-tracked-missing",
+        ),
+        pytest.param(_helper_ownership_error, _OWNERSHIP_TERMINAL, id="M1-ownership"),
+    ],
+)
+def test_terminal_log_keeps_layout_of_a_composed_exception_argument(
+    error: Callable[[], Exception], terminal: str
+) -> None:
+    """An exception whose message is composed, passed to a logger as a bare ``%s`` argument (as
+    ``storage.cache`` and ``executor.commit`` log a refusal), keeps its own line breaks; each
+    outside value, in the template's other arguments and inside the message, is escaped."""
+    raised = error()
+    record = _helper_record("Keeping %s: %s", (cases.FRAGMENT, raised))
+    before = record.__dict__.copy()
+    shown = cli._SafeFormatter("%(message)s").format(record)
+    assert shown == "Keeping " + cases.VISIBLE_FRAGMENT + ": " + terminal, repr(shown)
+    assert record.__dict__ == before
+    raw = logging.Formatter("%(message)s").format(record)
+    assert raw == f"Keeping {cases.FRAGMENT}: {raised}"
+
+
 def _helper_exception() -> Exception:
     try:
         raise ValueError(cases.FRAGMENT)
@@ -176,11 +221,21 @@ def test_terminal_traceback_fragments(case: str) -> None:
     elif case == "L5-stack":
         assert shown == "failed\nstack\\x0araw\\x1b"
     else:
+        assert shown.startswith(_TRACEBACK_HEADS[case]), repr(shown)
+        assert "Traceback (most recent call last):\n" in shown, repr(shown)
         assert "RuntimeError: outer\\x0aforged" in shown, repr(shown)
         assert "note\\x0aforged\\x1b" in shown, repr(shown)
         assert "ValueError: " + cases.VISIBLE_FRAGMENT in shown, repr(shown)
         assert "\nforged" not in shown
         assert "cached" not in shown
+
+
+# How a formatted traceback begins after the record's message: Python's own line breaks, kept
+_TRACEBACK_HEADS = {
+    "L3-exc-info": "failed\nTraceback (most recent call last):\n",
+    "L3-group": "failed\n  | ExceptionGroup: group\\x0aforged (2 sub-exceptions)\n  +-+",
+    "L6-repeat": "failed\nTraceback (most recent call last):\n",
+}
 
 
 def test_terminal_traceback_escapes_frame_and_source_fields() -> None:
@@ -195,14 +250,15 @@ def test_terminal_traceback_escapes_frame_and_source_fields() -> None:
     record.exc_info = info
     before = record.__dict__.copy()
     shown = cli._SafeFormatter("%(message)s").format(record)
+    assert shown.startswith("failed\nTraceback (most recent call last):\n"), repr(shown)
     assert "source\\x0aforged\\x1b.py" in shown, repr(shown)
     assert shown.endswith("ValueError: bad\\x0afield"), repr(shown)
     assert "\nforged" not in shown
     assert record.__dict__ == before
 
 
-def test_terminal_warning_fragments(tmp_path: pathlib.Path) -> None:
-    terminal_probe.warning_case(_helper_probe(tmp_path))
+def test_terminal_warning_fragments(terminal_probe_driver: terminal_probe.Probe) -> None:
+    terminal_probe.warning_case(terminal_probe_driver)
 
 
 def _helper_event(reason: str) -> engine_types.StageCompleted:
@@ -234,21 +290,24 @@ def _helper_worker_project(probe: terminal_probe.Probe) -> pathlib.Path:
 @pytest.mark.parametrize(
     "case", ("S1-plain-cli", "S2-worker-and-record", "S3-json-jsonl-rpc", "S4-rich-baseline")
 )
-def test_shared_reason_preservation(tmp_path: pathlib.Path, case: str) -> None:
+def test_shared_reason_preservation(
+    tmp_path: pathlib.Path, terminal_probe_driver: terminal_probe.Probe, case: str
+) -> None:
     fixture = _helper_fixture()
     error = exceptions.TrackedFileMissingError([fixture["outside"]])
     raw = error.args[0]
     assert raw == fixture["raw"]
     if case == "S1-plain-cli":
-        assert display.safe_message(raw) == fixture["terminal"]
-        probe = _helper_probe(tmp_path)
+        assert display.terminal_message(raw) == fixture["terminal"]
+        probe = terminal_probe_driver
         root = probe.project("shared-plain")
         script = root / "reason.py"
         script.write_text(
             "import click\nfrom pivot import cli, exceptions\n"
             + f"reason = exceptions.TrackedFileMissingError([{fixture['outside']!r}]).args[0]\n"
             + "def fail():\n    raise click.ClickException(reason)\n"
-            + "group = cli.PivotGroup(name='pivot')\n"
+            + terminal_probe.PROBE_GROUP
+            + "group = ProbeGroup(name='pivot')\n"
             + "group.add_command(click.Command('fail', callback=fail))\n"
             + "group.main(args=['fail'], prog_name='pivot')\n"
         )
@@ -257,7 +316,7 @@ def test_shared_reason_preservation(tmp_path: pathlib.Path, case: str) -> None:
             1, b"", ("Error: " + fixture["terminal"] + "\n").encode()
         ), result
     elif case == "S2-worker-and-record":
-        probe = _helper_probe(tmp_path)
+        probe = terminal_probe_driver
         root = _helper_worker_project(probe)
         result = probe.run(root, "repro", "--jsonl")
         assert result.status == 1, result
@@ -331,7 +390,7 @@ def test_diagnostic_raw_readers(tmp_path: pathlib.Path, case: str) -> None:
     elif case == "R2-pickle":
         roundtrip = pickle.loads(pickle.dumps(error))
         assert str(roundtrip) == fixture["raw"]
-        assert display.safe_message(roundtrip.args[0]) == fixture["terminal"]
+        assert display.terminal_message(roundtrip.args[0]) == fixture["terminal"]
         assert roundtrip.__reduce__()[1] == error.__reduce__()[1]
     elif case == "R3-stage-result":
         result = StageResult(
@@ -344,7 +403,7 @@ def test_diagnostic_raw_readers(tmp_path: pathlib.Path, case: str) -> None:
         restored = pickle.loads(pickle.dumps(result))
         assert restored == result
         assert restored["reason"] == fixture["raw"]
-        assert display.safe_message(restored["reason"]) == fixture["terminal"]
+        assert display.terminal_message(restored["reason"]) == fixture["terminal"]
     elif case == "R4-events":
         event = _helper_event(reason)
         snapshot = copy.deepcopy(event)
@@ -409,8 +468,10 @@ def test_diagnostic_raw_readers(tmp_path: pathlib.Path, case: str) -> None:
 
 
 @pytest.mark.parametrize("reader", ("status", "list", "metrics", "params", "gc", "check-ignore"))
-def test_terminal_json_is_unchanged(tmp_path: pathlib.Path, reader: str) -> None:
-    probe = _helper_probe(tmp_path)
+def test_terminal_json_is_unchanged(
+    terminal_probe_driver: terminal_probe.Probe, reader: str
+) -> None:
+    probe = terminal_probe_driver
     root = probe.project("json-" + reader)
     name = cases.HOSTILE_NAME
     if reader == "metrics":
@@ -452,13 +513,17 @@ def test_terminal_json_is_unchanged(tmp_path: pathlib.Path, reader: str) -> None
 
 
 @pytest.mark.parametrize("row", cases.OUTPUT_CASES, ids=lambda row: row.id)
-def test_terminal_plain_text_is_unchanged(tmp_path: pathlib.Path, row: cases.OutputCase) -> None:
-    terminal_probe.output_case(_helper_probe(tmp_path), row, "plain.txt", "plain.txt")
+def test_terminal_plain_text_is_unchanged(
+    terminal_probe_driver: terminal_probe.Probe, row: cases.OutputCase
+) -> None:
+    terminal_probe.output_case(terminal_probe_driver, row, "plain.txt", "plain.txt")
 
 
 @pytest.mark.parametrize("owner", cases.COMMAND_LAYOUT_CASES, ids=lambda value: "M1-" + value)
-def test_terminal_command_message_layout(tmp_path: pathlib.Path, owner: str) -> None:
-    probe = _helper_probe(tmp_path)
+def test_terminal_command_message_layout(
+    terminal_probe_driver: terminal_probe.Probe, owner: str
+) -> None:
+    probe = terminal_probe_driver
     root = probe.project("command-layout")
     field, visible = cases.FRAGMENT, cases.VISIBLE_FRAGMENT
     if owner == "cli.track._track_single_path":
@@ -529,7 +594,8 @@ def test_terminal_command_message_layout(tmp_path: pathlib.Path, owner: str) -> 
             + "else:\n    raise AssertionError('checkout accepted different bytes')\n"
             + f"pathlib.Path({str(raw_file)!r}).write_text(json.dumps(message))\n"
             + "def diagnostic():\n    raise click.ClickException(message)\n"
-            + "group = cli.PivotGroup(name='pivot')\n"
+            + terminal_probe.PROBE_GROUP
+            + "group = ProbeGroup(name='pivot')\n"
             + "group.add_command(click.Command('diagnostic', callback=diagnostic))\n"
             + "group.main(args=['diagnostic'], prog_name='pivot')\n"
         )
@@ -571,27 +637,11 @@ async def _helper_rpc_reason(socket_path: pathlib.Path, reason: str) -> dict[str
     return reply
 
 
-class _ConvertedText:
-    @override
-    def __str__(self) -> str:
-        return "a\nb"
-
-    @override
-    def __repr__(self) -> str:
-        return "<a\nb>"
-
-
-class _FailedConversion:
-    @override
-    def __str__(self) -> str:
-        raise ValueError("conversion failed")
-
-
 @pytest.mark.parametrize(
     ("template", "value", "expected"),
     [
-        ("%s", _ConvertedText(), r"a\x0ab"),
-        ("%r", _ConvertedText(), r"<a\x0ab>"),
+        ("%s", helpers.MultilineText(), r"a\x0ab"),
+        ("%r", helpers.MultilineText(), r"<a\x0ab>"),
         ("%08d", 7, "00000007"),
         ("%s", None, "None"),
     ],
@@ -607,7 +657,7 @@ def test_terminal_message_existing_conversions(
 
 
 def test_terminal_message_failed_conversion_is_not_an_empty_success() -> None:
-    record = _helper_record("%s", (_FailedConversion(),))
+    record = _helper_record("%s", (helpers.FailedConversion(),))
     before = record.__dict__.copy()
     with pytest.raises(ValueError, match="^conversion failed$"):
         cli._SafeFormatter("%(message)s").format(record)
@@ -646,8 +696,10 @@ def test_terminal_json_keeps_control_and_literal_escape_keys_distinct() -> None:
     assert json.loads(encoded) == value
 
 
-def test_terminal_missing_tracked_tip_keeps_its_authored_lines(tmp_path: pathlib.Path) -> None:
-    probe = _helper_probe(tmp_path)
+def test_terminal_missing_tracked_tip_keeps_its_authored_lines(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    probe = terminal_probe_driver
     root = probe.project("tracked-tip")
     field = "a\tc\x1b[31mRED\u202e.txt"
     visible = r"a\x09c\x1b[31mRED\u202e.txt"
@@ -666,8 +718,10 @@ def test_terminal_missing_tracked_tip_keeps_its_authored_lines(tmp_path: pathlib
     assert result.stderr.endswith(expected.encode()), result
 
 
-def test_terminal_transfer_errors_keep_list_layout_and_raw_input(tmp_path: pathlib.Path) -> None:
-    probe = _helper_probe(tmp_path)
+def test_terminal_transfer_errors_keep_list_layout_and_raw_input(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    probe = terminal_probe_driver
     result = probe.python_code(
         probe.work,
         (
@@ -689,9 +743,11 @@ def test_terminal_transfer_errors_keep_list_layout_and_raw_input(tmp_path: pathl
     ), result
 
 
-def test_warning_formatter_scope_and_independent_processes(tmp_path: pathlib.Path) -> None:
-    first = _helper_probe(tmp_path / "first")
-    second = _helper_probe(tmp_path / "second")
+def test_warning_formatter_scope_and_independent_processes(
+    tmp_path: pathlib.Path, make_terminal_probe: Callable[[pathlib.Path], terminal_probe.Probe]
+) -> None:
+    first = make_terminal_probe(tmp_path / "first")
+    second = make_terminal_probe(tmp_path / "second")
     first_root = terminal_probe.warning_case(first)
     second_root = terminal_probe.warning_case(second)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -720,3 +776,148 @@ def test_warning_formatter_scope_and_independent_processes(tmp_path: pathlib.Pat
     )
     result = first.run(first_root, str(script), executable=first.python)
     assert result == terminal_probe.Capture(0, b"scope preserved\n", b""), result
+
+
+@compose.stage
+def _helper_first() -> str:
+    return "first"
+
+
+@compose.stage
+def _helper_second() -> str:
+    return "second"
+
+
+def test_declared_outputs_refusal_keeps_header_and_list_layout(
+    mock_discovery: compose.Pipeline, mocker: MockerFixture
+) -> None:
+    """The refusal for stage outputs that cannot be resolved keeps its header and one line per
+    output; the filesystem's error text in each is outside text, and the raw message is the
+    text it was before."""
+    with mock_discovery:
+        _helper_first()
+        _helper_second()
+    outputs = {
+        mock_discovery.root / "data/test" / f"{name}.txt"
+        for name in ("_helper_first", "_helper_second")
+    }
+    resolve = pathlib.Path.resolve
+
+    def refuse_outputs(path: pathlib.Path, strict: bool = False) -> pathlib.Path:
+        if path in outputs:
+            raise OSError(cases.FRAGMENT)
+        return resolve(path, strict)
+
+    mocker.patch.object(pathlib.Path, "resolve", autospec=True, side_effect=refuse_outputs)
+    with pytest.raises(exceptions.ValidationError) as raised:
+        discovery.declared_outputs(mock_discovery.root)
+    first, second = sorted(str(path) for path in outputs)
+    item = "  - {path}: Filesystem error for stage output '{path}': {error}"
+    assert raised.value.args[0] == (
+        "Cannot resolve stage outputs (fix these first):\n"
+        + item.format(path=first, error=cases.FRAGMENT)
+        + "\n"
+        + item.format(path=second, error=cases.FRAGMENT)
+    )
+    assert display.terminal_message(raised.value.args[0]) == (
+        "Cannot resolve stage outputs (fix these first):\n"
+        + item.format(path=first, error=cases.VISIBLE_FRAGMENT)
+        + "\n"
+        + item.format(path=second, error=cases.VISIBLE_FRAGMENT)
+    )
+
+
+def test_plain_refusal_line_breaks_are_outside_text() -> None:
+    """A refusal built as a plain string (``loaded_source``'s, naming a file and a failure) is
+    outside text: its line feeds are escaped, and only the reach lines added after it are laid
+    out."""
+    shown = fingerprint._with_reach("Stage 'p/s': " + cases.FRAGMENT, [("at:x",)])
+    assert display.terminal_message(shown) == (
+        "Stage 'p/s': " + cases.VISIBLE_FRAGMENT + "\nReached through: attribute 'x'."
+    )
+
+
+class _ProbeGroup(cli.PivotGroup):
+    """A test-local group that also finds the commands a test adds with ``add_command``."""
+
+    @override
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        return self.commands.get(cmd_name) or super().get_command(ctx, cmd_name)
+
+
+@final
+class _ExitSeven(click.ClickException):
+    exit_code = 7
+
+
+def _helper_exit_seven() -> None:
+    raise _ExitSeven(cases.FRAGMENT)
+
+
+def test_terminal_error_with_its_own_exit_code_is_escaped(
+    runner: click.testing.CliRunner,
+) -> None:
+    group = _ProbeGroup(name="pivot")
+    group.add_command(click.Command("refuse", callback=_helper_exit_seven))
+    result = runner.invoke(group, ["refuse"])
+    assert result.exit_code == 7, result.output
+    assert result.stderr == "Error: " + cases.VISIBLE_FRAGMENT + "\n", repr(result.stderr)
+
+
+@click.command("pick")
+@click.argument("shell", type=click.Choice(["bash", "a\x1b[31mb"]))
+def _helper_pick(shell: str) -> None:
+    raise AssertionError(f"a missing argument ran the command with {shell!r}")
+
+
+@click.command("hinted")
+@click.argument("shell", type=click.Choice(["bash", "zsh"]), required=False)
+@click.pass_context
+def _helper_hinted(ctx: click.Context, shell: str | None) -> None:
+    raise click.MissingParameter(
+        cases.FRAGMENT, ctx=ctx, param=ctx.command.params[0], param_hint=cases.FRAGMENT
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        pytest.param(
+            _helper_pick,
+            "Error: Missing argument '{bash|a\\x1b[31mb}'. Choose from:\n\tbash,\n\ta\\x1b[31mb\n",
+            id="M3-choice-values",
+        ),
+        pytest.param(
+            _helper_hinted,
+            f"Error: Missing argument {cases.VISIBLE_FRAGMENT}. {cases.VISIBLE_FRAGMENT}. "
+            + "Choose from:\n\tbash,\n\tzsh\n",
+            id="M3-message-and-hint",
+        ),
+    ],
+)
+def test_terminal_missing_parameter_keeps_clicks_choice_list(
+    runner: click.testing.CliRunner, command: click.Command, expected: str
+) -> None:
+    """Click's list of choices for a missing parameter keeps its own line breaks and tabs; each
+    choice, the parameter's hint and the error's own message are outside text."""
+    group = _ProbeGroup(name="pivot")
+    group.add_command(command)
+    result = runner.invoke(group, [command.name or ""])
+    assert result.exit_code == 2, result.output
+    assert result.stderr.endswith(expected), repr(result.stderr)
+
+
+def test_completion_without_a_shell_keeps_clicks_choice_list(
+    terminal_probe_driver: terminal_probe.Probe, completion_click_path: tuple[str, str]
+) -> None:
+    """``pivot completion`` with no shell prints Click's error and its list of shells, one per
+    line, under each supported Click release."""
+    _version, path = completion_click_path
+    probe = terminal_probe_driver
+    root = probe.project("completion-missing-shell")
+    result = probe.run(root, "completion", extra_env={"PYTHONPATH": path} if path else None)
+    assert result.status == 2, result
+    assert result.stdout == b"", result
+    assert result.stderr.endswith(
+        b"Error: Missing argument '{bash|zsh|fish}'. Choose from:\n\tbash,\n\tzsh,\n\tfish\n"
+    ), result

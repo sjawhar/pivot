@@ -118,33 +118,39 @@ class CliContext(TypedDict):
 
 class _ShownError(click.ClickException):
     """A Click error as the plain CLI shows it: its message, with Click's late fields filled in,
-    passed through ``display.safe_message``. ``error`` is the error raised; it is not changed."""
+    passed through ``display.terminal_message``, and its exit code. ``error`` is the error
+    raised; it is not changed."""
 
     error: click.ClickException
 
     def __init__(self, error: click.ClickException) -> None:
         super().__init__(error.message)
         self.error = error
+        # Click reads the exit code from the error it shows, and types it as a class variable
+        vars(self)["exit_code"] = error.exit_code
 
     @override
     def format_message(self) -> str:
-        return display.safe_message(self.error.format_message())
+        return display.terminal_message(self.error.format_message())
 
 
 class _ShownUsageError(click.UsageError):
     """A usage error as the plain CLI shows it: Click's usage and help hint, then its message,
-    late fields filled in, passed through ``display.safe_message``. ``error`` is the error
-    raised; it is not changed."""
+    late fields filled in, passed through ``display.terminal_message``, and its exit code.
+    ``error`` is the error raised; it is not changed."""
 
     error: click.UsageError
 
     def __init__(self, error: click.UsageError) -> None:
         super().__init__(error.message, error.ctx)
         self.error = error
+        vars(self)["exit_code"] = error.exit_code
 
     @override
     def format_message(self) -> str:
-        return display.safe_message(self.error.format_message())
+        if isinstance(self.error, click.MissingParameter):
+            return display.terminal_message(_missing_parameter_message(self.error))
+        return display.terminal_message(self.error.format_message())
 
     @override
     def show(self, file: IO[Any] | None = None) -> None:
@@ -155,13 +161,29 @@ class _ShownUsageError(click.UsageError):
         super().show(file)
 
 
+def _missing_parameter_message(error: click.MissingParameter) -> str:
+    """Click's message for a missing parameter, with the list its type adds at the end (a
+    ``Choice``'s ``Choose from:``, then each choice on a line of its own after a tab) laid out
+    as Click lays it out. The text between that list's line breaks and tabs, and the rest of
+    the message (the parameter's hint, the error's own message), are outside text."""
+    message = error.format_message()
+    param = error.param
+    listed = None if param is None else param.type.get_missing_message(param=param, ctx=error.ctx)
+    if not listed or not message.endswith(listed):
+        return message
+    return display.compose(
+        "{head}{listed}",
+        head=message.removesuffix(listed),
+        listed=display.join("\n\t", listed.split("\n\t")),
+    )
+
+
 def _shown(error: click.ClickException) -> click.ClickException:
-    """``error`` as the plain CLI shows it, with its exit code; an error already shown that way,
-    or one with an exit code of its own, as it is."""
+    """``error`` as the plain CLI shows it, with its exit code; an error already shown that way
+    as it is."""
     if isinstance(error, (_ShownError, _ShownUsageError)):
         return error
-    shown = _ShownUsageError(error) if isinstance(error, click.UsageError) else _ShownError(error)
-    return shown if shown.exit_code == error.exit_code else error
+    return _ShownUsageError(error) if isinstance(error, click.UsageError) else _ShownError(error)
 
 
 def _format_warning(
@@ -177,7 +199,7 @@ def _format_warning(
     by the raw file name, as Python reads it."""
     if line is None:
         line = linecache.getline(filename, lineno)
-    shown_message = display.safe_message(display.text_of(message))
+    shown_message = display.terminal_message(display.text_of(message))
     shown = (
         f"{display.escape_control(filename)}:{lineno}: "
         + f"{display.escape_control(category.__name__)}: {shown_message}\n"
@@ -205,7 +227,7 @@ class PivotGroup(click.Group):
     """Custom Group with lazy command loading and categorized help.
 
     It is the plain CLI's terminal boundary: a Click error raised while parsing the command line
-    or running a command is shown through ``display.safe_message`` (``_ShownError``), and a
+    or running a command is shown through ``display.terminal_message`` (``_ShownError``), and a
     Python warning a command emits through ``_format_warning``. A shell's completion request is
     answered with each candidate's exact bytes, leaving out a candidate the shell's script cannot
     read as one (``_main_shell_completion``).
@@ -267,14 +289,13 @@ class PivotGroup(click.Group):
     @override
     def list_commands(self, ctx: click.Context) -> list[str]:
         """Return all available command names."""
-        return sorted(_LAZY_COMMANDS.keys() | self.commands.keys())
+        return sorted(_LAZY_COMMANDS.keys())
 
     @override
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
-        """Lazily load and return a command by name; a command added with ``add_command`` is
-        found as Click finds it."""
+        """Lazily load and return a command by name."""
         if cmd_name not in _LAZY_COMMANDS:
-            return super().get_command(ctx, cmd_name)
+            return None
 
         module_path, attr_name, _help = _LAZY_COMMANDS[cmd_name]
         module = importlib.import_module(module_path)
@@ -373,7 +394,7 @@ class _SafeFormatter(logging.Formatter):
         message = display.text_of(record.msg)
         if record.args:
             message = display.percent_message(message, record.args)
-        shown.msg = display.safe_message(message)
+        shown.msg = display.terminal_message(message)
         shown.args = ()
         shown.exc_info = None
         if record.exc_info:
@@ -421,7 +442,9 @@ def _escape_snapshot(node: traceback.TracebackException, error: BaseException | 
     message = _composed_text(error)
     if message is not None and printed.startswith(message):
         # The message, and any suggestion Python added after it ("Did you mean ...")
-        printed = display.safe_message(message) + display.escape_control(printed[len(message) :])
+        printed = display.terminal_message(message) + display.escape_control(
+            printed[len(message) :]
+        )
     else:
         printed = display.escape_control(printed)
     fields["_str"] = printed
@@ -474,7 +497,7 @@ def _repr_or_self(value: object) -> object:
 
 def _shown_note(note: object) -> object:
     if isinstance(note, str):
-        return display.safe_message(note)
+        return display.terminal_message(note)
     try:
         return display.escape_control(str(note))
     except Exception:  # Python prints its own placeholder for a note whose str() raises

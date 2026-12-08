@@ -22,6 +22,8 @@ from pivot import display
 from tests import helpers, rich_text_rows
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pytest_mock import MockerFixture
 
 # =============================================================================
@@ -225,7 +227,7 @@ def test_escape_control_writes_each_layout_control_as_a_unicode_escape(character
     expected = f"a\\u{ord(character):04x}b"
     escaped = display.escape_control(f"a{character}b")
     assert escaped == expected, escaped
-    shown = display.safe_message(display.compose("{value}\n", value=f"a{character}b"))
+    shown = display.terminal_message(display.compose("{value}\n", value=f"a{character}b"))
     assert shown == expected + "\n", shown
 
 
@@ -233,9 +235,12 @@ def test_escape_control_writes_each_layout_control_as_a_unicode_escape(character
 def test_each_reader_of_the_control_set_treats_a_layout_control_as_a_control(
     character: str,
 ) -> None:
-    """A log line, a renderable and a remote name never carry a character that reorders or breaks
-    a line: the first two escape it, and a name holding it shows as ***."""
+    """A log line, a one-line value, a pivot-tui message, a renderable and a remote name never
+    carry a character that reorders or breaks a line: the first four escape it, and a name
+    holding it shows as ***."""
     text = f"a{character}b"
+    assert character not in display.terminal_message(text), display.terminal_message(text)
+    assert character not in display.safe_line(text), display.safe_line(text)
     assert character not in display.safe_message(text), display.safe_message(text)
     assert character not in display.escape_markup(text), display.escape_markup(text)
     assert display.redact_remote_name(text) == "***"
@@ -257,17 +262,39 @@ def test_escape_control_keeps_marks_joiners_soft_hyphens_and_rtl_text(text: str)
     in a composed message that keeps its own newlines, and a remote name holding them shows as
     written."""
     assert display.escape_control(text) == text
-    assert display.safe_message(display.compose("{value}\n", value=text)) == text + "\n"
+    assert display.terminal_message(display.compose("{value}\n", value=text)) == text + "\n"
     assert display.redact_remote_name(text) == text
 
 
-def test_safe_message_escapes_then_redacts() -> None:
+def test_terminal_message_escapes_then_redacts() -> None:
     """Opaque LF is outside text; only a composed template supplies authored layout."""
     message = "Failed:\n  https://user:token@host/x\ttail\x1b[31m"
-    assert display.safe_message(message) == "Failed:\\x0a  https://***@host/x\\x09tail\\x1b[31m"
+    assert display.terminal_message(message) == (
+        "Failed:\\x0a  https://***@host/x\\x09tail\\x1b[31m"
+    )
     composed = display.compose("Failed:\n  {url}", url="https://user:token@host/x\ttail\x1b[31m")
     assert composed == message
-    assert display.safe_message(composed) == "Failed:\n  https://***@host/x\\x09tail\\x1b[31m"
+    assert display.terminal_message(composed) == "Failed:\n  https://***@host/x\\x09tail\\x1b[31m"
+
+
+def test_safe_message_keeps_newlines_for_pivot_tui() -> None:
+    """pivot-tui (``run.py``'s invalid-pipeline banner) and its older releases show a plain
+    message through ``safe_message``: each newline stays a line break, every other control
+    character is escaped and URL credentials are hidden."""
+    text = "a\nb\x1b[31m\thttps://u:p@h/x"
+    assert display.safe_message(text) == "a\nb\\x1b[31m\\x09https://***@h/x"
+    assert display.safe_message(display.compose("{value}", value=text)) == display.safe_message(
+        text
+    )
+
+
+def test_safe_line_escapes_every_line_break_then_redacts() -> None:
+    """A value shown on one line of Pivot's own stays on it, a composed message's line breaks
+    included."""
+    url = "https://user:token@host/x\ttail\x1b[31m"
+    expected = "Failed:\\x0a  https://***@host/x\\x09tail\\x1b[31m"
+    assert display.safe_line("Failed:\n  " + url) == expected
+    assert display.safe_line(display.compose("Failed:\n  {url}", url=url)) == expected
 
 
 def test_composed_message_nested_join_keeps_only_authored_layout() -> None:
@@ -276,38 +303,22 @@ def test_composed_message_nested_join_keeps_only_authored_layout() -> None:
         "Errors:\n{children}\nEnd", children=display.join("\n", ["", child, "other\nfield", ""])
     )
     assert str(message) == "Errors:\n\nChild:\n  a\nb\rc\td\x1b\u202e\nother\nfield\n\nEnd"
-    assert display.safe_message(message) == (
+    assert display.terminal_message(message) == (
         "Errors:\n\nChild:\n  a\\x0ab\\x0dc\\x09d\\x1b\\u202e\nother\\x0afield\n\nEnd"
     )
     assert display.join("\n", []) == ""
-    assert display.safe_message(display.join("\n", [])) == ""
-
-
-class _Converted:
-    @override
-    def __str__(self) -> str:
-        return "a\nb"
-
-    @override
-    def __repr__(self) -> str:
-        return "<a\nb>"
-
-
-class _FailedConversion:
-    @override
-    def __str__(self) -> str:
-        raise ValueError("conversion failed")
+    assert display.terminal_message(display.join("\n", [])) == ""
 
 
 def test_composed_message_converts_before_escaping_and_preserves_raw_format() -> None:
     message = display.compose(
         "{value!s}|{value!r}|{path!r}|{path!a}|{path:>5.2}|{number:08.2f}|\\x0a|{{literal}}",
-        value=_Converted(),
+        value=helpers.MultilineText(),
         path="a\nbé",
         number=2.5,
     )
     assert str(message) == "a\nb|<a\nb>|'a\\nbé'|'a\\nb\\xe9'|   a\n|00002.50|\\x0a|{literal}"
-    assert display.safe_message(message) == (
+    assert display.terminal_message(message) == (
         "a\\x0ab|<a\\x0ab>|'a\\nbé'|'a\\nb\\xe9'|   a\\x0a|00002.50|\\x0a|{literal}"
     )
 
@@ -316,37 +327,35 @@ def test_composed_message_nested_string_and_repr_conversions() -> None:
     child = display.compose("Child:\n{x}", x="a\nb")
     message = display.compose("{child}|{child!s}|{child!r}", child=child)
     assert str(message) == "Child:\na\nb|Child:\na\nb|'Child:\\na\\nb'"
-    assert display.safe_message(message) == ("Child:\na\\x0ab|Child:\na\\x0ab|'Child:\\na\\nb'")
+    assert display.terminal_message(message) == ("Child:\na\\x0ab|Child:\na\\x0ab|'Child:\\na\\nb'")
 
 
 def test_composed_message_none_missing_and_failed_conversion() -> None:
     assert display.compose("{value}", value=None) == "None"
-    assert display.safe_message(display.compose("{value:04d}", value=7)) == "0007"
+    assert display.terminal_message(display.compose("{value:04d}", value=7)) == "0007"
     with pytest.raises(KeyError, match="missing"):
         display.compose("{missing}")
     with pytest.raises(ValueError, match="^conversion failed$"):
-        display.compose("{value!s}", value=_FailedConversion())
+        display.compose("{value!s}", value=helpers.FailedConversion())
     with pytest.raises(ValueError, match="Unknown format code"):
         display.compose("{value:d}", value="not a number")
 
 
-@pytest.mark.parametrize("serializer", [pickle, cloudpickle], ids=["pickle", "cloudpickle"])
-def test_composed_message_pickle_json_and_identity_keep_raw_values(serializer: object) -> None:
+@pytest.mark.parametrize("dumps", [pickle.dumps, cloudpickle.dumps], ids=["pickle", "cloudpickle"])
+def test_composed_message_pickle_json_and_identity_keep_raw_values(
+    dumps: Callable[[object], bytes],
+) -> None:
     child = display.compose("Child:\n{x}", x="a\nb")
     message = display.compose("Message:\n{child}", child=child)
     raw = "Message:\nChild:\na\nb"
     terminal = "Message:\nChild:\na\\x0ab"
-    restored = (
-        pickle.loads(pickle.dumps(message))
-        if serializer is pickle
-        else pickle.loads(cloudpickle.dumps(message))
-    )
+    restored = pickle.loads(dumps(message))
     assert restored == raw
     assert str(restored) == raw
     assert hash(restored) == hash(raw)
-    assert display.safe_message(restored) == terminal
-    assert display.safe_message(message) == terminal
-    assert display.safe_message(display.safe_message(message)) == terminal
+    assert display.terminal_message(restored) == terminal
+    assert display.terminal_message(message) == terminal
+    assert display.terminal_message(display.terminal_message(message)) == terminal
     data = {message: [message, child, "a\nb", r"a\x0ab"]}
     assert display.to_json(data) == json.dumps(data)
     assert json.loads(display.to_json(data)) == {raw: [raw, "Child:\na\nb", "a\nb", r"a\x0ab"]}
@@ -364,8 +373,27 @@ def test_text_of_runs_str_override_on_non_message_str_subclass() -> None:
     assert display.text_of(custom) == "overridden\nvalue"
     assert display.text_of(RuntimeError(custom)) == "overridden\nvalue"
     composed = display.compose("Head:\n{x}", x="a\nb")
-    assert display.safe_message(display.text_of(composed)) == "Head:\na\\x0ab"
-    assert display.safe_message(display.text_of(RuntimeError(composed))) == "Head:\na\\x0ab"
+    assert display.terminal_message(display.text_of(composed)) == "Head:\na\\x0ab"
+    assert display.terminal_message(display.text_of(RuntimeError(composed))) == "Head:\na\\x0ab"
+
+
+@pytest.mark.parametrize(
+    ("spec", "value", "expected"),
+    [
+        pytest.param("%.f", 2.4, "2", id="precision-without-digits"),
+        pytest.param("%.2f", 2.5, "2.50", id="precision"),
+        pytest.param("%5.f|", 2.4, "    2|", id="width-and-precision-without-digits"),
+    ],
+)
+def test_percent_message_reads_every_precision_of_a_composed_template(
+    spec: str, value: float, expected: str
+) -> None:
+    """A composed template's conversions are read as ``%`` reads them, a precision with no
+    digits (``%.f``) included, so its terminal view shows what its text shows."""
+    template = display.compose("a {name}\n{spec}", name="P\x1b", spec=spec)
+    message = display.percent_message(template, (value,))
+    assert str(message) == "a P\x1b\n" + expected
+    assert display.terminal_message(message) == "a P\\x1b\n" + expected
 
 
 def test_escape_markup_escapes_controls_and_markup() -> None:

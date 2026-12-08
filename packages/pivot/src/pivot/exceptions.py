@@ -113,29 +113,22 @@ class DependencyNotFoundError(DAGError):
         self._directory = directory
         self._directory_display = directory_display
         if input_path is None:
-            message = display.compose(
-                "Stage '{stage}' depends on '{dep}' which is not produced by any stage "
-                + "and does not exist on disk",
-                stage=stage,
-                dep=dep,
+            message = (
+                f"Stage '{stage}' depends on '{dep}' which is not produced by any stage "
+                + "and does not exist on disk"
             )
         else:
             display_path = input_path_display or str(input_path)
             if directory is None:
-                message = display.compose(
-                    "Stage '{stage}' depends on input '{dep}' (path {path}), which does not exist",
-                    stage=stage,
-                    dep=dep,
-                    path=display_path,
+                message = (
+                    f"Stage '{stage}' depends on input '{dep}' (path {display_path}), "
+                    + "which does not exist"
                 )
             else:
-                message = display.compose(
-                    "Stage '{stage}' depends on directory '{dep}' (path {directory}), which "
-                    + "holds tracked file '{path}' that does not exist",
-                    stage=stage,
-                    dep=dep,
-                    directory=directory_display or directory,
-                    path=display_path,
+                message = (
+                    f"Stage '{stage}' depends on directory '{dep}' "
+                    + f"(path {directory_display or directory}), which holds tracked file "
+                    + f"'{display_path}' that does not exist"
                 )
         super().__init__(message)
 
@@ -210,7 +203,7 @@ class MultipleDependencyError(DAGError):
 
     @override
     def format_user_message(self) -> str:
-        header = display.compose("{count} missing dependency error(s):", count=len(self._errors))
+        header = f"{len(self._errors)} missing dependency error(s):"
         lines = [
             display.compose("  - {message}", message=err.format_user_message())
             for err in self._errors
@@ -239,9 +232,7 @@ class StageNotFoundError(DAGError):
     ) -> None:
         self._unknown = unknown_stages
         self._available = available_stages or []
-        super().__init__(
-            display.compose("Unknown stage(s): {names}", names=display.join(", ", unknown_stages))
-        )
+        super().__init__(f"Unknown stage(s): {', '.join(unknown_stages)}")
 
     @override
     def format_user_message(self) -> str:
@@ -249,7 +240,7 @@ class StageNotFoundError(DAGError):
         if self._available:
             # Limit to 3 suggestions to avoid overwhelming output
             suggestions = [
-                display.compose("'{unknown}' -> '{match}'", unknown=u, match=m)
+                f"'{u}' -> '{m}'"
                 for u in self._unknown[:3]
                 if (m := _fuzzy_suggest(u, self._available))
             ]
@@ -257,7 +248,7 @@ class StageNotFoundError(DAGError):
                 msg = display.compose(
                     "{msg}\n  Did you mean: {suggestions}?",
                     msg=msg,
-                    suggestions=display.join(", ", suggestions),
+                    suggestions=", ".join(suggestions),
                 )
                 if len(self._unknown) > 3:
                     msg = display.compose(
@@ -287,15 +278,8 @@ class TargetsLeftOutError(DAGError):
     def __init__(self, causes: dict[str, DependencyNotFoundError]) -> None:
         self._causes = causes
         noun = "target" if len(causes) == 1 else "targets"
-        lines = [
-            display.compose(
-                "The run left out {count} {noun} for a missing input:", count=len(causes), noun=noun
-            )
-        ]
-        lines.extend(
-            display.compose("  - {target}: {cause}", target=target, cause=display.text_of(cause))
-            for target, cause in causes.items()
-        )
+        lines = [f"The run left out {len(causes)} {noun} for a missing input:"]
+        lines.extend(f"  - {target}: {cause}" for target, cause in causes.items())
         super().__init__(display.join("\n", lines))
 
     @override
@@ -521,14 +505,7 @@ class TrackedFileMissingError(CacheError):
             notes = [self._overlaps[path]] if path in self._overlaps else []
             if path in failed:
                 notes.append("its restore failed")
-            if notes:
-                lines.append(
-                    display.compose(
-                        "  - {path}: {notes}", path=path, notes=display.join("; ", notes)
-                    )
-                )
-            else:
-                lines.append(display.compose("  - {path}", path=path))
+            lines.append(f"  - {path}: {'; '.join(notes)}" if notes else f"  - {path}")
         if not self._checkout_attempted:
             reason = "These files are tracked by Pivot but don't exist on disk."
         elif not failed:
@@ -560,11 +537,7 @@ class TrackedFileMissingError(CacheError):
                 return "Fix what each 'Cannot restore' warning above names, then run again"
             return "Run 'pivot pull' to fetch from remote storage"
         if len(self._missing) == 1:
-            return display.compose(
-                "Run 'pivot checkout {path}' to restore, or 'pivot checkout --only-missing' to "
-                + "restore all missing files",
-                path=self._missing[0],
-            )
+            return f"Run 'pivot checkout {self._missing[0]}' to restore, or 'pivot checkout --only-missing' to restore all missing files"
         return "Run 'pivot checkout --only-missing' to restore missing files, or 'pivot run --checkout-missing' to restore and run"
 
     @override

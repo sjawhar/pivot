@@ -416,8 +416,7 @@ def planned_run(
                 f"The before_run hook refused {needed}, which a target it kept depends on"
             )
     for target, reason in refused.items():
-        shown = display.escape_control(f"{target}: refused: {reason}")
-        click.echo(display.redact_url_credentials(shown), err=True)
+        click.echo(display.safe_line(f"{target}: refused: {reason}"), err=True)
     return PlannedRun(targets, refused, hook_planned=True)
 
 
@@ -850,12 +849,12 @@ def run_tui_with_engine(
                     with contextlib.suppress(KeyboardInterrupt):
                         thread.join()
             if exit_message is not None:
-                click.echo(display.safe_message(exit_message), err=True)
+                click.echo(display.safe_line(exit_message), err=True)
             raise
         if app_error is not None:
             raise app_error
         if exit_message is not None:
-            click.echo(display.safe_message(exit_message), err=True)
+            click.echo(display.safe_line(exit_message), err=True)
         # A quit ends as Ctrl+C does, after a confirmed prompt whether or not the run ended first,
         # else when the quit's cancel stopped the run; the engine's error, raised below, wins
         stopped_by_quit = exit_message is not None or (quit_requested and not engine_record.results)

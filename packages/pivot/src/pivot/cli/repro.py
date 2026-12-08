@@ -327,17 +327,15 @@ def _dry_run(
         click.echo("Would run:")
         for exp in explained.explanations:
             status = "would run" if exp["will_run"] else "would skip"
-            reason = display.redact_url_credentials(
-                display.escape_control(exp["reason"] or "unchanged")
-            )
+            reason = display.safe_line(exp["reason"] or "unchanged")
             click.echo(f"  {exp['stage_name']}: {status} ({reason})")
         for row in explained.rows:
-            reason = display.redact_url_credentials(display.escape_control(row.reason))
+            reason = display.safe_line(row.reason)
             click.echo(f"  {row.name}: {status_cli.DRY_RUN_SHOWN[row.kind].words} ({reason})")
         if removals:
             click.echo("Would remove:")
             for name, reason in removals.items():
-                shown = display.redact_url_credentials(display.escape_control(reason))
+                shown = display.safe_line(reason)
                 click.echo(f"  {name}: {shown}")
     if explained.left_out_targets:
         raise exceptions.TargetsLeftOutError(explained.left_out_targets)
@@ -1213,9 +1211,7 @@ def repro(
             from difflib import get_close_matches
 
             registered = sorted(cli_helpers.list_stages())
-            unresolved_str = display.join(
-                ", ", [display.compose("'{target}'", target=target) for target in unresolved]
-            )
+            unresolved_str = ", ".join(f"'{t}'" for t in unresolved)
             msg = display.compose(
                 "Unknown target(s): {targets}\n"
                 + "  Targets can be stage names or output file paths.\n",
@@ -1227,18 +1223,14 @@ def repro(
                 if len(target) >= 3:
                     matches = get_close_matches(target, registered, n=1, cutoff=0.6)
                     if matches:
-                        suggestions.append(
-                            display.compose(
-                                "'{target}' -> '{match}'", target=target, match=matches[0]
-                            )
-                        )
+                        suggestions.append(f"'{target}' -> '{matches[0]}'")
             if suggestions:
                 msg = display.compose(
                     "{msg}  Did you mean: {suggestions}?\n",
                     msg=msg,
-                    suggestions=display.join(", ", suggestions),
+                    suggestions=", ".join(suggestions),
                 )
-            available = display.join(", ", registered[:5])
+            available = ", ".join(registered[:5])
             msg = display.compose(
                 "{msg}  Available stages: {available}", msg=msg, available=available
             )
@@ -1251,7 +1243,7 @@ def repro(
                     "{msg}\n  Mapped stages not yet expanded: {names} (an instance's"
                     + " output path names it once its producer is current)",
                     msg=msg,
-                    names=display.join(", ", not_expanded),
+                    names=", ".join(not_expanded),
                 )
             msg = display.compose("{msg}\n  Run 'pivot list' to see all stages.", msg=msg)
             raise click.ClickException(msg)

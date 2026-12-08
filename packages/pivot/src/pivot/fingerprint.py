@@ -39,7 +39,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict, cast
 
 import xxhash
 
@@ -1548,19 +1548,13 @@ def _with_reach(message: str, paths: list[tuple[str, ...]]) -> str:
         for step in path:
             kind, _, arg = step.partition(":")
             phrase = _STEP_WORDS.get(kind, step)
-            words.append(
-                display.join("", [phrase.split("{}")[0], arg, phrase.split("{}")[1]])
-                if "{}" in phrase
-                else phrase
-            )
-        line = display.compose("Reached through: {words}.", words=display.join(" -> ", words))
+            words.append(phrase.format(arg) if "{}" in phrase else phrase)
+        line = f"Reached through: {' -> '.join(words)}."
         if line not in lines:
             lines.append(line)
     shown = lines[:_REACHES_SHOWN]
     if len(lines) > _REACHES_SHOWN:
         shown.append(f"Reached through {len(lines) - _REACHES_SHOWN} more paths too.")
-    if type(message) is str:
-        message = display.join("\n", message.split("\n"))
     return display.rewrite_messages(_insert_reach, message, display.join("\n", shown))
 
 
@@ -1577,6 +1571,10 @@ def _merged_refusals(refusals: list[_Refusal]) -> list[str]:
         if refusal.path not in paths:
             paths.append(refusal.path)
     return [_with_reach(message, paths) for message, paths in reaches.items()]
+
+
+# What `_collected_capture_errors` joins a stage's refusals with, raised together: a blank line.
+_REFUSAL_SEPARATOR: Final = "\n\n"
 
 
 @contextlib.contextmanager
@@ -1597,11 +1595,9 @@ def _collected_capture_errors() -> Generator[None]:
     finally:
         _capture_errors.reset(token)
     if errors:
-        raise exceptions.StageDefinitionError(display.join("\n\n", _merged_refusals(errors)))
-
-
-# What `_collected_capture_errors` joins a stage's refusals with, raised together: a blank line.
-_REFUSAL_SEPARATOR = "\n\n"
+        raise exceptions.StageDefinitionError(
+            display.join(_REFUSAL_SEPARATOR, _merged_refusals(errors))
+        )
 
 
 def without_stage_prefix(message: str, stage_name: str) -> str:
@@ -2600,7 +2596,7 @@ def add_distribution_keys(manifest: dict[str, str]) -> None:
     found = installed_distributions.distribution_keys(modules, path, pivot_dirs)
     prefix = _stage_prefix()
     for message in found.refusals:
-        _report_refusal(display.join("", [prefix, message]), downgradable=True)
+        _report_refusal(prefix + message, downgradable=True)
     manifest.update(found.keys)
 
 
@@ -3493,13 +3489,9 @@ def _check_non_scalar_capture(
     """Refuse a value no fingerprint records reliably, with the stage's other refusals
     (`_record_refusal`); unsafe fingerprinting makes it a warning. The projection that reports it
     says how the stage reaches the value (`_with_reach`)."""
-    subject = display.compose("captures non-scalar variable '{name}'", name=var_name)
+    subject = f"captures non-scalar variable '{var_name}'"
     if parameter is not None:
-        subject = display.compose(
-            "{subject} as the default of parameter '{parameter}'",
-            subject=subject,
-            parameter=parameter,
-        )
+        subject += f" as the default of parameter '{parameter}'"
     message = display.compose(
         "{prefix}{subject} (type: {kind}).\n"
         + "Pivot tracks module-level bool, int, float, str, bytes, and None values, tuples and "
@@ -7165,7 +7157,7 @@ def wrapper_chain(
                     "__wrapped__ {problem} involving {names}.\n"
                     + "Fix: {remedy} or move this value into the stage's StageParams.",
                     problem=problem,
-                    names=display.join(", ", dict.fromkeys(names)),
+                    names=", ".join(dict.fromkeys(names)),
                     remedy=remedy,
                 )
             )

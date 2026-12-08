@@ -230,12 +230,10 @@ def unshared_store_problem(cache_root: pathlib.Path, layout: StoreLayout) -> str
     the root of a mount of its own (``StoreLayout.unshared``), and the supported layouts: what a
     writer's refusal (``naming_unit``) and a collection's (``gc.resolve_scopes``) both say."""
     if layout.linked_store is not None:
-        where = display.compose(
-            "its files/ links to {store}, which is a mount of its own", store=layout.linked_store
-        )
+        where = f"its files/ links to {layout.linked_store}, which is a mount of its own"
     else:
         store = os.path.realpath(cache_root / OBJECTS_DIR)
-        where = display.compose("its files/ ({store}) is a mount of its own", store=store)
+        where = f"its files/ ({store}) is a mount of its own"
     return display.compose(
         "{where}\n(a mount point or a bind mount). Pivot keeps a cache's register beside its "
         + "object store, in\nthe directory that holds it, so that every cache root using one store "

@@ -4227,7 +4227,7 @@ class Engine:
                     reasons.append(f"{name}: {reason}")
                 _logger.info(
                     "No target of this watch session is left after the reload (%s)",
-                    display.join("; ", reasons),
+                    "; ".join(reasons),
                 )
 
         if stages:

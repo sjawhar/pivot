@@ -138,4 +138,4 @@ def _report_error(pvt_path: pathlib.Path, exc: BaseException) -> None:
         # Unexpected: --verbose shows the traceback; the message is one line naming the problem.
         logger.debug("Unexpected error updating %s", shown, exc_info=exc)
     message = f"Error updating {shown}: {exceptions.describe_error(exc)}"
-    click.echo(display.redact_url_credentials(display.escape_control(message)), err=True)
+    click.echo(display.safe_line(message), err=True)

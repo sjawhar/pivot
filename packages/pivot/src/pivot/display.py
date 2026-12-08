@@ -5,13 +5,15 @@ Pass URLs printed in text output through ``redact_url_credentials``, and refused
 through ``redact_remote_url``. For values read from files (``.pvt``, lock, config or remote
 listings), use ``escape_control`` for plain text, ``rich_text`` for styled Rich text, or
 ``pivot_tui.markup.content`` for Textual templates. Pass whole CLI log lines and error messages
-through ``safe_message``. Encode CLI JSON documents, JSONL lines and RPC messages with ``to_json``.
-``escape_markup`` keeps its output for older pivot-tui releases.
+through ``terminal_message``, and a value shown on one line of Pivot's own (a reason, a URL)
+through ``safe_line``. Encode CLI JSON documents, JSONL lines and RPC messages with ``to_json``.
+``safe_message``, which keeps every newline, and ``escape_markup`` keep their output for
+``pivot-tui`` and its older releases.
 
 A message Pivot lays out itself (a list of paths, one per line; a ``Tip:`` line) is built with
 ``compose`` or ``join``. Its text is the message as before, for every reader: exceptions,
 records, JSON, pickles. Beside it, it keeps the text a terminal shows, in which each outside
-value has its control characters escaped and Pivot's own line breaks stay; ``safe_message``
+value has its control characters escaped and Pivot's own line breaks stay; ``terminal_message``
 shows that view. Any other message is outside text as a whole: its line breaks are escaped too.
 """
 
@@ -126,8 +128,8 @@ def escape_control(text: str, *, keep_newlines: bool = False) -> str:
     control and the 11 characters that reorder or break a line (``CONTROL_CHARACTER``), so a
     value read from a file cannot move the cursor, restyle the terminal or rearrange its line.
     With ``keep_newlines=True``, line feeds (``\n``) stay as line breaks (used by ``pivot-tui``
-    notifications); plain-CLI messages whose own line breaks are their layout use ``compose`` or
-    ``join`` with ``safe_message`` instead.
+    notifications and ``safe_message``); plain-CLI messages whose own line breaks are their
+    layout use ``compose`` or ``join`` with ``terminal_message`` instead.
     """
     return CONTROL_CHARACTER.sub(_escape_but_newline if keep_newlines else _escape, text)
 
@@ -138,21 +140,18 @@ def _escape(match: re.Match[str]) -> str:
 
 
 def _escape_but_newline(match: re.Match[str]) -> str:
-    character = match.group()
-    if character == "\n":
-        return character
-    code = ord(character)
-    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+    return "\n" if match.group() == "\n" else _escape(match)
 
 
 class _Message(str):
     """A message Pivot laid out: the string is its text, and ``terminal`` is that text as a
     terminal shows it, each outside value escaped and Pivot's own layout kept.
 
-    Everything but ``safe_message`` reads the string itself: equality, hashing, ``str()``, JSON,
-    records and exception arguments, so a reader sees the text it saw before. ``str()``, a
-    slice, ``+``, ``%`` and an f-string give a plain ``str`` of that text, without the view. A
-    pickle (a worker's result) carries both.
+    Everything but ``terminal_message`` (and ``compose``, ``join`` and ``percent_message``, which
+    carry the view along) reads the string itself: equality, hashing, ``str()``, JSON, records
+    and exception arguments, so a reader sees the text it saw before. ``str()``, a slice, ``+``,
+    ``%`` and an f-string give a plain ``str`` of that text, without the view. A pickle (a
+    worker's result) carries both.
     """
 
     terminal: str
@@ -221,23 +220,33 @@ def text_of(value: object) -> str:
     """``str(value)``, keeping a composed message: a plain ``str`` or ``_Message`` is itself,
     and an exception whose text is its one such argument (no ``__str__`` of its own) is that
     argument; any other ``str`` subclass runs its own ``__str__``."""
-    if type(value) is str or isinstance(value, _Message):
+    if type(value) is str:
+        return value
+    composed = _composed_text(value)
+    return str(value) if composed is None else composed
+
+
+def _composed_text(value: object) -> _Message | None:
+    """The composed message ``text_of(value)`` is, read without running any ``__str__``:
+    ``value`` itself, or the one argument of an exception with no ``__str__`` of its own; None
+    for any other value."""
+    if isinstance(value, _Message):
         return value
     if (
         isinstance(value, BaseException)
         and type(value).__str__ is BaseException.__str__
         and len(value.args) == 1
-        and (type(value.args[0]) is str or isinstance(value.args[0], _Message))
+        and isinstance(value.args[0], _Message)
     ):
         return value.args[0]
-    return str(value)
+    return None
 
 
 # A printf conversion of ``str % args``: an optional mapping key, the flags, width, precision and
 # length modifier, and the conversion type
 _PERCENT = re.compile(
     r"%(?:\((?P<key>[^)]*)\))?"
-    + r"(?P<spec>[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?(?P<kind>[diouxXeEfFgGcrsa%]))"
+    + r"(?P<spec>[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d*))?[hlL]?(?P<kind>[diouxXeEfFgGcrsa%]))"
 )
 
 
@@ -246,10 +255,11 @@ def percent_message(template: str, args: object) -> str:
     shows beside it.
 
     Each value is converted as ``%`` converts it, so ``%r`` keeps its quoting, ``%.3s`` cuts the
-    raw text and a number keeps its format, and then has its control characters escaped; a
-    composed value under a bare ``%s`` shows its own terminal view. The template's own text is
-    Pivot's layout when it is a composed message, and outside text, escaped, otherwise. An
-    argument the template does not fit raises as ``%`` raises.
+    raw text and a number keeps its format, and then has its control characters escaped; under
+    a bare ``%s``, a composed value, or an exception whose text is one (``text_of``), shows its
+    own terminal view. The template's own text is Pivot's layout when it is a composed message,
+    and outside text, escaped, otherwise. An argument the template does not fit raises as ``%``
+    raises.
     """
     text = template % args
     positional = cast("tuple[object, ...]", args) if isinstance(args, tuple) else (args,)
@@ -258,8 +268,8 @@ def percent_message(template: str, args: object) -> str:
         if isinstance(args, collections.abc.Mapping)
         else positional
     )
-    if not isinstance(template, _Message) and not any(
-        isinstance(value, _Message) for value in values_to_check
+    if not isinstance(template, _Message) and all(
+        _composed_text(value) is None for value in values_to_check
     ):
         return _Message(text, escape_control(text))
     composed = isinstance(template, _Message)
@@ -283,8 +293,9 @@ def percent_message(template: str, args: object) -> str:
             count = 1 + match["spec"].count("*")
             values = cast("tuple[object, ...]", positional)[index : index + count]
             index += count
-        if spec == "%s" and isinstance(values[0], _Message):
-            shown.append(values[0].terminal)
+        if spec == "%s":
+            value = text_of(values[0])
+            shown.append(value.terminal if isinstance(value, _Message) else escape_control(value))
         else:
             shown.append(escape_control(spec % values))
     tail = source[position:]
@@ -292,7 +303,7 @@ def percent_message(template: str, args: object) -> str:
     return _Message(text, "".join(shown))
 
 
-def safe_message(text: str) -> str:
+def terminal_message(text: str) -> str:
     """``text``, a whole log line or error message, made safe to print to a terminal.
 
     A composed message (``compose``, ``join``) shows its terminal view, with Pivot's own line
@@ -302,6 +313,20 @@ def safe_message(text: str) -> str:
     """
     shown = redact_url_credentials(_terminal(text))
     return _Message(shown, shown)
+
+
+def safe_line(text: str) -> str:
+    """``text``, a value shown on one line of Pivot's own (a reason, a URL, an error), made safe
+    to print to a terminal: every control character escaped, line breaks included, even in a
+    composed message, then URL credentials hidden."""
+    return redact_url_credentials(escape_control(text))
+
+
+def safe_message(text: str) -> str:
+    """``text`` with every control character but its newlines escaped, then URL credentials
+    hidden: the escape ``pivot-tui`` and its older releases show a whole message with. The plain
+    CLI uses ``terminal_message``, which keeps only a composed message's own line breaks."""
+    return redact_url_credentials(escape_control(text, keep_newlines=True))
 
 
 def escape_markup(text: str) -> str:

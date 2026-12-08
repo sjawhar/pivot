@@ -165,11 +165,8 @@ def _track_single_path(
                 + "really is, inside the project."
             )
         warnings.append(
-            display.compose(
-                "Warning: '{path}' is inside a symlinked directory. "
-                + "Tracked path may not be portable across environments.",
-                path=path_str,
-            )
+            f"Warning: '{path_str}' is inside a symlinked directory. "
+            + "Tracked path may not be portable across environments."
         )
 
     # Check for duplicate tracking.
@@ -190,13 +187,9 @@ def _track_single_path(
             )
         # A file tracked there before this check existed: update it, and warn, as status does.
         warnings.append(
-            display.compose(
-                "Warning: '{path}' is tracked inside a stage output: {overlap}. Move it and "
-                + "its .pvt sidecar outside every stage output (for example under data/raw/); until "
-                + "then Pivot refuses to replace that output.",
-                path=path_str,
-                overlap=overlap,
-            )
+            f"Warning: '{path_str}' is tracked inside a stage output: {overlap}. Move it and "
+            + "its .pvt sidecar outside every stage output (for example under data/raw/); until "
+            + "then Pivot refuses to replace that output."
         )
     # A sidecar a stage that no longer exists recorded at this path: every command reads it as
     # that stage's own file, by its lock, so a sidecar written there could be one none reads
@@ -267,14 +260,10 @@ def _track_single_path(
 
     ignored = git.ignored_paths(project_root, written)
     if ignored:
-        names = display.join(
-            ", ", [str(ignored_path.relative_to(project_root)) for ignored_path in ignored]
-        )
-        ignored_warning = display.compose(
-            "Warning: git ignores {names}; commit {pronoun} "
-            + "with the data path's other tracking files (un-ignore them, or `git add -f`)",
-            names=names,
-            pronoun="it" if len(ignored) == 1 else "them",
+        names = ", ".join(str(ignored_path.relative_to(project_root)) for ignored_path in ignored)
+        ignored_warning = (
+            f"Warning: git ignores {names}; commit {'it' if len(ignored) == 1 else 'them'} "
+            + "with the data path's other tracking files (un-ignore them, or `git add -f`)"
         )
         warning = (
             ignored_warning
@@ -335,7 +324,7 @@ def track(ctx: click.Context, paths: tuple[str, ...], force: bool) -> None:
         )
         if not quiet:
             if result["warning"]:
-                click.echo(display.safe_message(result["warning"]), err=True)
+                click.echo(display.terminal_message(result["warning"]), err=True)
             click.echo(f"Tracked: {display.escape_control(result['tracked_path'])}")
     # The hashes read to track, so the next status reads none of these files. Saved where #503's
     # resolver writes state, which the save creates only when it has a hash to save.

@@ -219,8 +219,8 @@ _BASE_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     ),
     LayoutCase(
         "fingerprint._with_reach",
-        "from pivot import fingerprint",
-        "fingerprint._with_reach('Refused.\\nFix: move it.', [('at:' + field,)])",
+        "from pivot import display, fingerprint",
+        "fingerprint._with_reach(display.compose('Refused.\\nFix: move it.'), [('at:' + field,)])",
         "Refused.\nReached through: attribute 'a\nb\rc\td\x1b[31mRED\u202e'.\nFix: move it.",
         "Refused.\nReached through: attribute 'a\\x0ab\\x0dc\\x09d\\x1b[31mRED\\u202e'.\nFix: move it.",
     ),
@@ -339,14 +339,14 @@ _FINGERPRINT_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     ),
     _layout(
         "fingerprint._merged_refusals",
-        "from pivot import fingerprint",
-        "fingerprint._merged_refusals([fingerprint._Refusal(('at:' + field,), 'Refused.\\nFix: move it.', True)])[0]",
+        "from pivot import display, fingerprint",
+        "fingerprint._merged_refusals([fingerprint._Refusal(('at:' + field,), display.compose('Refused.\\nFix: move it.'), True)])[0]",
         "Refused.\nReached through: attribute '{field}'.\nFix: move it.",
     ),
     _layout(
         "fingerprint.without_stage_prefix",
-        "from pivot import fingerprint",
-        "fingerprint.without_stage_prefix(fingerprint._with_reach('Stage \\'p/s\\': Refused.\\nFix: move it.', [('at:' + field,)]), 'p/s')",
+        "from pivot import display, fingerprint",
+        "fingerprint.without_stage_prefix(fingerprint._with_reach(display.compose('Stage \\'p/s\\': Refused.\\nFix: move it.'), [('at:' + field,)]), 'p/s')",
         "Refused.\nReached through: attribute '{field}'.\nFix: move it.",
     ),
     _layout(

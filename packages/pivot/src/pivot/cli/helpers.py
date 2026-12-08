@@ -232,17 +232,10 @@ def refuse_template_output_targets(targets: list[str]) -> None:
             continue
         name = declared[path].producer
         instance = registry.instantiate(pipeline.get_template(name), "<key>", "<key>")
-        written = display.join(
-            ", ", [str(store_mod.relative_output_path(out)) for out in instance["outs"]]
-        )
+        written = ", ".join(str(store_mod.relative_output_path(out)) for out in instance["outs"])
         refusals.append(
-            display.compose(
-                "'{target}' is the output path of mapped stage '{name}', which no stage writes: "
-                + "each instance writes its own ({written})",
-                target=target,
-                name=name,
-                written=written,
-            )
+            f"'{target}' is the output path of mapped stage '{name}', which no stage writes: "
+            + f"each instance writes its own ({written})"
         )
     if refusals:
         raise click.ClickException(display.join("\n", refusals))
@@ -295,7 +288,7 @@ def not_expanded_note(waiting: Mapping[str, str]) -> str:
     hidden."""
     lines = [f"Mapped stages, not yet expanded ({len(waiting)}):"]
     for name, why in waiting.items():
-        shown = display.redact_url_credentials(display.escape_control(why))
+        shown = display.safe_line(why)
         lines.extend((f"  {name}", f"    {shown}"))
     return "\n".join(lines)
 
@@ -620,7 +613,7 @@ def print_transfer_errors(errors: list[str], max_shown: int = 5) -> None:
     if not errors:
         return
     for err in errors[:max_shown]:
-        shown = display.redact_url_credentials(display.escape_control(err))
+        shown = display.safe_line(err)
         click.echo(f"  Error: {shown}", err=True)
     if len(errors) > max_shown:
         click.echo(f"  ... and {len(errors) - max_shown} more errors", err=True)

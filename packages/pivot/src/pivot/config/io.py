@@ -774,7 +774,7 @@ def refuse_workspace_paths_in_cache(
     if cache_dir is None or not _gets_ignore_file(root, state_dir, cache_dir):
         return
     refused = [
-        display.compose("  - {what} {path}", what=what, path=path)
+        f"  - {what} {path}"
         for what, path in paths
         if _workspace_location(root, path).is_relative_to(cache_dir)
     ]
@@ -789,13 +789,7 @@ def refuse_workspace_paths_in_cache(
             and cache_dir.relative_to(located).parts[0].startswith(name_prefix)
         ):
             refused.append(
-                display.compose(
-                    "  - {what} {directory}/{prefix}<key>{tail}",
-                    what=what,
-                    directory=directory.as_posix(),
-                    prefix=name_prefix,
-                    tail=placement["tail"],
-                )
+                f"  - {what} {directory.as_posix()}/{name_prefix}<key>{placement['tail']}"
             )
     if refused:
         raise exceptions.ConfigError(

@@ -191,7 +191,7 @@ Stage names, log lines, paths, parameter values, hashes, history reasons, filter
 - **Textual:** the stage list, detail header, Input and Output panels, history screen and data-diff summary use `textual.content.Content`. `pivot_tui.markup.content` parses a template that contains only Pivot's own markup. Outside values enter through `$name` variables after that parse, so their characters cannot become markup.
 - **The window title:** Textual displays titles without markup. Watch messages use `pivot.display.escape_control` alone.
 - **Notifications:** dynamic messages pass `markup=False`. Server errors use `pivot.display.escape_control` with line breaks kept.
-- **The pipeline-error line:** watch mode shows why a reload failed in a `Static` with markup turned off. The error uses `pivot.display.safe_message`, which keeps its line breaks and hides a URL's user-info, as the console's log line of the same error does.
+- **The pipeline-error line:** watch mode shows why a reload failed in a `Static` with markup turned off. The error uses `pivot.display.safe_message`, which keeps its line breaks, escapes every other control character and hides a URL's user-info. The plain console's log line of the same error uses `pivot.display.terminal_message` instead, which keeps only the line breaks Pivot laid out itself.
 
 These helpers show control characters as visible `\xNN` or `\uNNNN` text.
 

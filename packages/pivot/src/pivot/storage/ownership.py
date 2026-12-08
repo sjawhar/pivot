@@ -680,11 +680,7 @@ def ownership_error(
 ) -> exceptions.OutputOwnershipError:
     """The refusal naming each overlap; its first and last lines fit the kinds of path replaced."""
     details = display.join(
-        "\n",
-        [
-            display.compose("  - {item}", item=_describe(overlap, project_root))
-            for overlap in overlaps
-        ],
+        "\n", [f"  - {_describe(overlap, project_root)}" for overlap in overlaps]
     )
     kinds = {overlap["replacement"]["kind"] for overlap in overlaps}
     if kinds == {ReplacementKind.DESTINATION}:
@@ -882,11 +878,7 @@ def control_path_refusal(
                 )
         if control is not None:
             refused.append(
-                display.compose(
-                    "  - '{path}' overlaps control path '{control}'",
-                    path=display_path(path, root),
-                    control=display_path(control, root),
-                )
+                f"  - '{display_path(path, root)}' overlaps control path '{display_path(control, root)}'"
             )
     if not refused:
         return None

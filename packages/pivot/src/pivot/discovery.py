@@ -1230,10 +1230,13 @@ def declared_outputs(project_root: pathlib.Path) -> DeclaredOutputs:
                 stage=stage_by_path[path],
             )
         except (PermissionError, RuntimeError, OSError) as exc:
-            errors.append(f"  - {path}: {exc}")
+            errors.append(display.compose("  - {path}: {exc}", path=path, exc=display.text_of(exc)))
     if errors:
         raise exceptions.ValidationError(
-            "Cannot resolve stage outputs (fix these first):\n" + "\n".join(errors)
+            display.compose(
+                "Cannot resolve stage outputs (fix these first):\n{errors}",
+                errors=display.join("\n", errors),
+            )
         )
     stages = {stage_name: pipeline.get_stage(stage_name) for stage_name in pipeline.list_stages()}
     return DeclaredOutputs(resolved, stages)

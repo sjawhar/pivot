@@ -137,6 +137,15 @@ def capture(
     return Capture(child.wait(), bytes(chunks[out_master]), bytes(chunks[err_master]))
 
 
+# The source of a script-local group that finds a command the script adds with ``add_command``,
+# which ``PivotGroup``, loading only its own commands, does not. The script imports ``cli``.
+PROBE_GROUP = (
+    "class ProbeGroup(cli.PivotGroup):\n"
+    "    def get_command(self, ctx, cmd_name):\n"
+    "        return self.commands.get(cmd_name) or super().get_command(ctx, cmd_name)\n"
+)
+
+
 @final
 class Probe:
     def __init__(
@@ -563,6 +572,7 @@ def row11_lock(probe: Probe) -> None:
     assert check.status == 0, check
     member = root / "data/demo/produce" / cases.HOSTILE_NAME
     member.unlink()
+    member.parent.rmdir()
     restored = probe.run(root, "checkout")
     assert restored.status == 0, restored
     assert member.read_bytes() == b"member bytes"
@@ -990,7 +1000,8 @@ def layout_case(probe: Probe, row: cases.LayoutCase) -> None:
         + f"message = {row.expression}\n"
         + f"pathlib.Path({str(raw_file)!r}).write_text(json.dumps(message))\n"
         + "def diagnostic():\n    raise click.ClickException(message)\n"
-        + "group = cli.PivotGroup(name='pivot')\n"
+        + PROBE_GROUP
+        + "group = ProbeGroup(name='pivot')\n"
         + "group.add_command(click.Command('diagnostic', callback=diagnostic))\n"
         + "group.main(args=['diagnostic'], prog_name='pivot')\n"
     )
@@ -1033,8 +1044,10 @@ def log_case(probe: Probe) -> None:
         "import logging\nimport click\nfrom pivot import cli\n"
         + "def diagnostic():\n"
         + f"    logging.getLogger('library').warning('value=%s', {cases.FRAGMENT!r})\n"
-        + "cli.cli.add_command(click.Command('diagnostic', callback=diagnostic))\n"
-        + "cli.cli.main(args=['diagnostic'], prog_name='pivot')\n"
+        + PROBE_GROUP
+        + "group = ProbeGroup(name='pivot', callback=cli.cli.callback, params=cli.cli.params)\n"
+        + "group.add_command(click.Command('diagnostic', callback=diagnostic))\n"
+        + "group.main(args=['diagnostic'], prog_name='pivot')\n"
     )
     result = probe.run(root, str(script), executable=probe.python)
     assert result == Capture(0, b"", ("value=" + cases.VISIBLE_FRAGMENT + "\n").encode()), result
