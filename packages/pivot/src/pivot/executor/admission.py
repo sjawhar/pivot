@@ -63,7 +63,7 @@ class ChildImport(NamedTuple):
 
 
 class ChildImports(NamedTuple):
-    """The loaded top-level modules' winners in one kind of child's two import phases."""
+    """Top-level import winners, including failed clean loads, in each of a child's two phases."""
 
     start: dict[str, ChildImport]
     other: dict[str, ChildImport]
@@ -361,6 +361,7 @@ held = {name.split(".", 1)[0] for name in sys.modules}
 # Selection metadata belongs to the returned spec, not its name: a lookup alone loads nothing.
 # Retain the spec object so a discarded query's identity cannot be reused for a later load.
 selections = {}
+started_candidates = {}
 
 def loaded_winner(name, module):
     spec = getattr(module, "__spec__", None)
@@ -407,6 +408,11 @@ def names():
             result[top] = (
                 top_module, getattr(top_module, "__spec__", None), loaded_winner(top, top_module)
             )
+    # Failed clean loads leave no module in sys.modules, but their selected candidates count.
+    # Keep the load's spec as its identity when there is no held module to compare across phases.
+    for name, (spec, winner) in started_candidates.items():
+        module = sys.modules.get(name)
+        result[name] = (module, getattr(module, "__spec__", spec), winner)
     return result
 
 fields = iter(sys.stdin.buffer.read().decode(sys.getfilesystemencoding(), "surrogateescape").split("\\0"))
@@ -475,11 +481,24 @@ class ProbeImports:
             selections[id(found)] = (found, winner)
         return found
 
+# CPython calls _load_unlocked only after choosing a spec for an actual load, not a finder query.
+# Record before module creation or execution can fail, without replacing the ordinary loader.
+bootstrap = sys.modules["_frozen_importlib"]
+original_load_unlocked = bootstrap._load_unlocked
+
+def load_selected(spec):
+    selection = selections.get(id(spec))
+    if selection is not None and selection[0] is spec and selection[1][1] == "candidate":
+        started_candidates[spec.name] = (spec, selection[1])
+    return original_load_unlocked(spec)
+
+bootstrap._load_unlocked = load_selected
 sys.meta_path.insert(sys.meta_path.index(path_finder), ProbeImports)
 sys.path[:] = start_path
 for name in start_modules:
     __import__(name)
 after_start = names()
+started_candidates.clear()
 if main or other_modules or optional_modules or loader_modules:
     sys.path[:] = worker_path
 if main:

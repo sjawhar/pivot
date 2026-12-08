@@ -319,14 +319,18 @@ together, so that run starts its stages at once.
 The executor's `pivot.executor.admission` check refuses a top-level project or working-directory
 module only when a child would select it instead of a library module. When those folders and a
 library share a top-level name, Pivot measures each kind of child's imports in a new interpreter
-before starting the real children. For each module actually loaded, a probe reports the selected
-spec's origin and whether it is a project candidate, a canonical alias or a library module, before
-any clean substitution. A spec-only query, such as `importlib.util.find_spec`, records no loaded
-winner.
-Selection metadata is associated with the spec object: it counts only when a loaded module
-holds that spec. A loader that bypasses the probe's finder is classified from the loaded
-module's own located origin, not from its name alone. Its physical filename distinguishes a
-regular module from a package initializer. Mutable runtime package flags do not.
+before starting the real children. For each measured name, a probe reports the selected spec's
+origin and whether it is a project candidate, a canonical alias or a library module, before any
+clean substitution. A non-alias candidate counts once the probe starts loading its clean
+substitute. That winner stays even if the load fails and an optional-import handler, a startup
+library or a required loader catches the exception. A spec-only query, such as
+`importlib.util.find_spec`, starts no load and records no winner.
+
+Selection metadata is associated with the returned spec object. The probe records a candidate at
+CPython's `_load_unlocked` entry, before module creation or execution, without replacing the
+ordinary loader. A loader that bypasses the probe's finder is classified from the loaded module's
+own located origin, not from its name alone. Its physical filename distinguishes a regular module
+from a package initializer. Mutable runtime package flags do not.
 
 The probe measures startup imports on the child's start path and later imports on the
 coordinator's worker path. A module held from the earlier phase keeps that phase's winner.
@@ -335,10 +339,10 @@ library module prevents refusal of a later project candidate of the same name.
 
 The probe follows the worker's optional-import fallback for NumPy and joblib: it catches every
 `ImportError`, including `ModuleNotFoundError` for the optional module or one of its dependencies,
-and continues measuring modules left loaded by the attempt. It catches no other exception from
-an optional import. Loader modules are required, even when also listed as optional, and are
-imported outside that handler. Any required-loader import failure fails the probe, so the check
-refuses every suspect.
+and continues measuring modules left loaded by the attempt and retained candidate winners. It
+catches no other exception from an optional import. Loader modules are required, even when also
+listed as optional, and are imported outside that handler. Any required-loader import failure fails
+the probe, so the check refuses every suspect.
 
 Pivot repeats the measurement at each check: those imports depend on code that can read any
 file, the program's main module, which the output-queue manager runs again, and the loader
