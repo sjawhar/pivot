@@ -396,7 +396,15 @@ class PivotGroup(click.Group):
             try:
                 return super().main(*args, **kwargs)
             except (_ShownError, _ShownUsageError) as shown:
-                raise shown.error from None
+                error = shown.error
+                original_context = error.__context__
+            # Not inside the handler, where Python would make the wrapper the error's context,
+            # and with no ``from``, which would set its cause and suppress its context.
+            try:
+                raise error
+            finally:
+                # Re-raising under an embedder's active handler would replace this context.
+                error.__context__ = original_context
 
     @override
     def _main_shell_completion(
