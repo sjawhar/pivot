@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import enum
 import functools
 import json
 import math
@@ -170,11 +171,19 @@ with Pipeline("nested") as pipeline:
 """
 
 
+class CapacityMode(enum.Enum):
+    """The protocol of one probe run. ``PIVOT_TEST_CAPACITY_MODE`` sends its value to the hook."""
+
+    ORDINARY = "ordinary"
+    CAUSE = "cause"
+    GROWTH = "growth"
+
+
 class CapacityCase(TypedDict):
     id: str
     source: str
     pytest_source: str
-    pytest_mode: Literal["ordinary", "cause"]
+    pytest_mode: CapacityMode
     config: str
     expected_workers: int
     outputs: dict[str, str]
@@ -187,7 +196,7 @@ def _capacity_case(
     workers: int,
     *,
     pytest_source: str | None = None,
-    pytest_mode: Literal["ordinary", "cause"] = "ordinary",
+    pytest_mode: CapacityMode = CapacityMode.ORDINARY,
 ) -> CapacityCase:
     return CapacityCase(
         id=name,
@@ -210,7 +219,7 @@ CAPACITY_CASES = (
         "core:\n  max_workers: 8\nresources:\n  local_grade: 2\n",
         2,
         pytest_source=_HELD_RESOURCE_PIPELINE,
-        pytest_mode="cause",
+        pytest_mode=CapacityMode.CAUSE,
     ),
     _capacity_case(
         "one-slot",
@@ -310,12 +319,12 @@ if (
 ):
     from pivot.engine import engine as _engine, worker_pool as _worker_pool
 
-    _mode = os.environ.get("PIVOT_TEST_CAPACITY_MODE", "ordinary")
+    _mode = _capacity.CapacityMode(os.environ["PIVOT_TEST_CAPACITY_MODE"])
     _original_submit = _worker_pool.WorkerPool.submit
 
     def _observed_submit(self, fn, /, *args, **kwargs):
         stage = args[0] if args and isinstance(args[0], str) else None
-        if _mode == "cause" and stage == "resources/grade@1":
+        if _mode is _capacity.CapacityMode.CAUSE and stage == "resources/grade@1":
             _capacity.wait_path(_capacity.marker("consumer0.entered"))
         result = _original_submit(self, fn, *args, **kwargs)
         spawned = sorted(self._executor._processes)
@@ -323,7 +332,7 @@ if (
         _capacity.wait_for_worker_starts(
             _capacity.detail_path(), set(spawned), os.getpid()
         )
-        if _mode == "cause" and stage == "resources/grade@1":
+        if _mode is _capacity.CapacityMode.CAUSE and stage == "resources/grade@1":
             _capacity.marker("consumers.submitted").write_text("ready")
         return result
 
@@ -336,7 +345,7 @@ if (
         return result
 
     _engine.Engine._initialize_orchestration = _observed_initialize
-    if _mode == "cause":
+    if _mode is _capacity.CapacityMode.CAUSE:
         import multiprocessing.managers as _managers
 
         _original_barrier = _managers.SyncManager.Barrier
@@ -422,7 +431,7 @@ def logging_vars(tmp_path: pathlib.Path) -> tuple[dict[str, str], pathlib.Path]:
 
 
 def started_workers(worker_log: pathlib.Path) -> int:
-    """Read the unchanged two-field launch log; missing or malformed logs fail."""
+    """Read the two-field launch log; missing or malformed logs fail."""
     events = [line.split() for line in worker_log.read_text().splitlines()]
     assert events, f"empty worker log: {worker_log}"
     for event in events:
@@ -604,7 +613,7 @@ def run_command(
     source: str,
     config: str,
     *,
-    mode: str = "ordinary",
+    mode: CapacityMode = CapacityMode.ORDINARY,
     env: Mapping[str, str] | None = None,
 ) -> CommandObservation:
     """Run a fresh installed CLI and retain its inputs, logs and launch observations."""
@@ -615,7 +624,7 @@ def run_command(
         assert pivot.is_absolute() and pivot.is_file(), f"not an installed executable: {pivot}"
         root = prepare_project(out, source, config)
         extra, worker_log = logging_vars(out)
-        extra["PIVOT_TEST_CAPACITY_MODE"] = mode
+        extra["PIVOT_TEST_CAPACITY_MODE"] = mode.value
         home = out / "home"
         tmp = out / "tmp"
         home.mkdir()
@@ -657,10 +666,13 @@ def run_command(
         ):
             try:
                 (out / "coordinator.pid").write_text(str(proc.pid))
-                if mode == "cause":
-                    _control_cause(proc, out)
-                elif mode == "growth":
-                    _control_growth(proc, out)
+                match mode:
+                    case CapacityMode.CAUSE:
+                        _control_cause(proc, out)
+                    case CapacityMode.GROWTH:
+                        _control_growth(proc, out)
+                    case CapacityMode.ORDINARY:
+                        pass
             finally:
                 for name in ("source.release", "ping.release", "consumer.release", "release"):
                     (out / name).touch()
@@ -699,7 +711,7 @@ def run_case(
     outputs: Mapping[str, str],
     expected_workers: int,
     *,
-    mode: str = "ordinary",
+    mode: CapacityMode = CapacityMode.ORDINARY,
     env: Mapping[str, str] | None = None,
 ) -> ProbeResult:
     """Run one fresh installed CLI and retain evidence, including on a failed assertion."""
@@ -783,7 +795,7 @@ def main() -> int:
                     baseline["config"],
                     baseline["outputs"],
                     baseline["expected_workers"],
-                    mode="cause",
+                    mode=CapacityMode.CAUSE,
                 )
             else:
                 run_case(
@@ -793,7 +805,7 @@ def main() -> int:
                     "core:\n  max_workers: 3\n",
                     GROWTH_OUTPUTS,
                     3,
-                    mode="growth",
+                    mode=CapacityMode.GROWTH,
                 )
         except (CommandError, AssertionError, OSError, ValueError) as error:
             failures.append(f"{out}: {error}")

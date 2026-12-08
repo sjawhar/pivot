@@ -1483,8 +1483,7 @@ def submit[T](
     stage completes. Pending stage work is every record loky still holds whose callable is not
     ``keepalive_ping``, compared by identity. A ping's record counts zero while loky holds it,
     whether or not the pool still holds the ping's future: a consumer release or a bulk stop
-    drops that future, and loky can still hold the record in a later run. A ping loky has
-    removed subtracts nothing.
+    drops that future, and loky can still hold the record in a later run.
     """
     records = worker._snapshot(pool._pending_work_items.values)  # pyright: ignore[reportPrivateUsage] - worker owns the retrying dictionary snapshot
     pending = sum(1 for record in records if record.fn is not keepalive_ping)

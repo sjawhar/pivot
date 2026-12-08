@@ -231,7 +231,6 @@ class WorkerPool:
             raise RuntimeError("WorkerPool is not accepting new submissions")
         if self._executor is None:
             raise RuntimeError("WorkerPool not started")
-        self._prune_pings()
         return executor_core.submit(
             self._executor,
             self._max_workers,

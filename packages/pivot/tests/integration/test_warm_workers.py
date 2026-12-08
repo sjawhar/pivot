@@ -1102,7 +1102,7 @@ def test_repro_runs_a_chain_of_stages_on_one_worker(
                 pytest.mark.skipif(
                     not sys.platform.startswith("linux"), reason="reads the /proc process table"
                 )
-                if case["pytest_mode"] == "cause"
+                if case["pytest_mode"] is worker_capacity_probe.CapacityMode.CAUSE
                 else ()
             ),
         )
@@ -1133,7 +1133,7 @@ def test_admitted_work_grows_beyond_initial_resource_width(tmp_path: pathlib.Pat
         "core:\n  max_workers: 3\n",
         worker_capacity_probe.GROWTH_OUTPUTS,
         3,
-        mode="growth",
+        mode=worker_capacity_probe.CapacityMode.GROWTH,
         env=helpers.cli_env(tmp_path / "home"),
     )
 
