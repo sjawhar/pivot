@@ -19,7 +19,8 @@ both clones, so a test sees which stages ran. L10, U4, U5 and P21 drive the same
 a probe (``python -c``) that runs ``pivot``'s CLI: L10's logs each HTTP request its S3 client
 sends, U4's makes its S3 backend's row read fail, U5's does both, failing the backend methods it
 names, and P21's probes log each request and fail either the backend methods they name or the
-read of one stage's records for its row push (``run_cache.stage_row``).
+filesystem lookup of one stage's absent directory-listing cache object. The probes that log
+requests share one HTTP recorder.
 
 This module imports no module that v0.11.3 lacks (``pivot.remote.run_cache`` is new): there it
 collects, and each test fails on the option, the row layout or the restore it names. Keys are
@@ -2697,11 +2698,11 @@ with Pipeline("p") as pipeline:
 """
 _WIDE_STAGES = ("p/flat", "p/trees")
 
-# `python -c _REQUEST_LOG_PROBE <log> <pivot argument>...` runs `pivot` with each HTTP request its
-# S3 client sends (aiobotocore's ``AIOHTTPSession.send``, the network boundary) logged to <log> as
-# it starts and as it ends, one JSON line ``[number, started, method, url]`` each; the request
-# itself goes to the server unchanged
-_REQUEST_LOG_PROBE = r"""
+# The shared HTTP recorder: each request its S3 client sends (aiobotocore's
+# ``AIOHTTPSession.send``, the network boundary) is logged to <log> as it starts and as it ends,
+# one JSON line ``[number, started, method, url]`` each; the request goes to the server unchanged.
+# Each probe takes <log> as its first argument.
+_REQUEST_RECORDER = r"""
 import functools
 import itertools
 import json
@@ -2727,13 +2728,20 @@ async def logged(self, request):
         log.write(json.dumps([number, False, request.method, request.url]) + "\n")
 
 
+"""
+
+# `python -c _REQUEST_LOG_PROBE <log> <pivot argument>...` runs `pivot` with the shared recorder.
+_REQUEST_LOG_PROBE = (
+    _REQUEST_RECORDER
+    + r"""
 with unittest.mock.patch.object(httpsession.AIOHTTPSession, "send", logged):
     cli.cli()
 """
+)
 
 
 class _Sent(NamedTuple):
-    """One line ``_REQUEST_LOG_PROBE`` logged: a request, as it started or as it ended."""
+    """One line the shared HTTP recorder logged: a request, as it started or as it ended."""
 
     number: int  # the request's place among those the command sent
     started: bool  # logged as it started, else as it ended
@@ -2742,7 +2750,7 @@ class _Sent(NamedTuple):
 
 
 def _sent(log: pathlib.Path) -> list[_Sent]:
-    """Each line ``_REQUEST_LOG_PROBE`` logged to ``log``, in order."""
+    """Each line the shared HTTP recorder logged to ``log``, in order."""
     return [_Sent(*json.loads(line)) for line in log.read_text().splitlines()]
 
 
@@ -3067,37 +3075,19 @@ _HIDDEN = ("user:", _SECRET[:8], _SECRET[8:])
 # (none when empty), failing with ``<error>(<cause>)``, as ``_ROW_READ_FAILURE_PROBE`` fails a row
 # read. <error> names an exception class of ``pivot.exceptions``, else a built-in one; <cause> is
 # a JSON string, so it can hold a lone surrogate, which an argument cannot
-_FAILING_BACKEND_PROBE = r"""
+_FAILING_BACKEND_PROBE = (
+    _REQUEST_RECORDER
+    + r"""
 import builtins
 import contextlib
-import functools
-import itertools
-import json
-import sys
-import unittest.mock
 
-from aiobotocore import httpsession
-
-from pivot import cli, exceptions
+from pivot import exceptions
 from pivot.remote import storage
 
-log = open(sys.argv.pop(1), "a", buffering=1)
 methods = [name for name in sys.argv.pop(1).split(",") if name]
 kind = sys.argv.pop(1)
 error = getattr(exceptions, kind, None) or getattr(builtins, kind)
 cause = json.loads(sys.argv.pop(1))
-numbers = itertools.count()
-send = httpsession.AIOHTTPSession.send
-
-
-@functools.wraps(send)
-async def logged(self, request):
-    number = next(numbers)
-    log.write(json.dumps([number, True, request.method, request.url]) + "\n")
-    try:
-        return await send(self, request)
-    finally:
-        log.write(json.dumps([number, False, request.method, request.url]) + "\n")
 
 
 with contextlib.ExitStack() as patches:
@@ -3110,6 +3100,7 @@ with contextlib.ExitStack() as patches:
         )
     cli.cli()
 """
+)
 
 # The environment of a command whose output must be UTF-8 that a strict terminal takes
 _STRICT_UTF8 = {"PYTHONIOENCODING": "utf-8:strict"}
@@ -4173,66 +4164,48 @@ def test_row_preview_uses_another_targets_committed_listing(
     assert sent_listing in _bucket_keys(bucket, _PREFIX), "the push sends the listing"
 
 
-# `python -c _FAILING_STAGE_ROW_PROBE <log> <stage> <cause> <pivot argument>...` runs `pivot`
-# with each HTTP request its S3 client sends logged to <log>, as ``_REQUEST_LOG_PROBE`` logs it,
-# and each read of the records of <stage> for its row push (``run_cache.stage_row``) failing with
-# ``ValueError(<cause>)``, an error no row push handles, as a listing that read stores in the
-# cache fails when its bytes hash to another directory (``listing.store_object``). The records
-# of every other stage are read as they are.
-_FAILING_STAGE_ROW_PROBE = r"""
-import functools
-import itertools
-import json
-import sys
-import unittest.mock
+# `python -c _FAILING_LISTING_LOOKUP_PROBE <log> <path> <cause> <pivot argument>...` runs
+# `pivot` with the shared HTTP recorder and ``os.lstat`` of exactly <path>, an absent listing
+# cache object, raising ``PermissionError(EACCES, <cause>, <path>)``. All other lookups and the
+# full row discovery chain stay real. The cache resolver propagates this lookup error, unlike
+# an unreadable listing object, which ``listing._read_cached`` wraps as a handled row failure.
+_FAILING_LISTING_LOOKUP_PROBE = (
+    _REQUEST_RECORDER
+    + r"""
+import errno
+import os
 
-from aiobotocore import httpsession
-
-from pivot import cli
-from pivot.remote import run_cache
-
-log = open(sys.argv.pop(1), "a", buffering=1)
 failing = sys.argv.pop(1)
 cause = sys.argv.pop(1)
-numbers = itertools.count()
-send = httpsession.AIOHTTPSession.send
-stage_row = run_cache.stage_row
+lstat = os.lstat
 
 
-@functools.wraps(send)
-async def logged(self, request):
-    number = next(numbers)
-    log.write(json.dumps([number, True, request.method, request.url]) + "\n")
-    try:
-        return await send(self, request)
-    finally:
-        log.write(json.dumps([number, False, request.method, request.url]) + "\n")
-
-
-@functools.wraps(stage_row)
-def read(stage_name, *args, **kwargs):
-    if stage_name == failing:
-        raise ValueError(cause)
-    return stage_row(stage_name, *args, **kwargs)
+@functools.wraps(lstat)
+def looked_up(path, *args, **kwargs):
+    if isinstance(path, (str, bytes, os.PathLike)) and os.fsdecode(path) == failing:
+        raise PermissionError(errno.EACCES, cause, failing)
+    return lstat(path, *args, **kwargs)
 
 
 with (
     unittest.mock.patch.object(httpsession.AIOHTTPSession, "send", logged),
-    unittest.mock.patch.object(run_cache, "stage_row", read),
+    unittest.mock.patch.object(os, "lstat", autospec=True, side_effect=looked_up),
 ):
     cli.cli()
 """
-# The cause ``_FAILING_STAGE_ROW_PROBE`` fails p/first's read with
-_DISCOVERY_FAILURE = "the listing bytes hash to another directory"
+)
+# The cause ``_FAILING_LISTING_LOOKUP_PROBE`` fails p/first's cache-object lookup with
+_DISCOVERY_FAILURE = "cannot look up the directory-listing cache object"
 
 
 def test_row_push_discovery_error_does_not_prevent_another_stage_push(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
-    """P21, a stage whose records cannot be read: clone A ran the two-directory project, which
-    registers p/first first, and pushed nothing. The probe makes the read of p/first's records
-    for its row push fail with an error no row push handles. Clone A runs `pivot push
-    --remote-run-cache --jobs 1` with no targets, with ``--dry-run``, then without.
+    """P21, a stage whose listing-cache lookup fails: clone A ran the two-directory project,
+    which registers p/first first, and pushed nothing. Only p/first's directory-listing cache
+    object is removed; its committed listing remains. The probe raises ``PermissionError`` at
+    ``os.lstat`` of that absent cache object, leaving row discovery real. Clone A runs
+    `pivot push --remote-run-cache --jobs 1` with no targets, with ``--dry-run``, then without.
 
     The dry run raises the error at once: it names it, exits 1, reads no row, and writes nothing
     (the remote's objects, the clone's cache, local rows and remote index are as they were). The
@@ -4242,11 +4215,14 @@ def test_row_push_discovery_error_does_not_prevent_another_stage_push(
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote, _FIRST_REGISTERED_FIRST, _TWO_DIRECTORIES_FILES)
     helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
+    (listed,) = _output_hashes(made.a, "p/first")
+    missing_listing = cache.get_cache_path(made.a / ".pivot" / "cache" / "files", listed)
+    missing_listing.unlink()
     tree_row = _row_on_remote(made, "p/tree")
     remote_before = _remote_state(bucket)
     local_before = _local_state(made.a, remote_before)
-    probe = (sys.executable, "-c", _FAILING_STAGE_ROW_PROBE)
-    failure = ("p/first", _DISCOVERY_FAILURE)
+    probe = (sys.executable, "-c", _FAILING_LISTING_LOOKUP_PROBE)
+    failure = (str(missing_listing), _DISCOVERY_FAILURE)
     command = ("push", *_ROWS_ON, "--jobs", "1")
     log = tmp_path / "dry-run-requests.jsonl"
 
@@ -4276,6 +4252,7 @@ def test_row_push_discovery_error_does_not_prevent_another_stage_push(
     assert dry.returncode == 1, dry.stdout + dry.stderr
     (named,) = _lines_starting(dry.stderr, "Error: ")
     assert _DISCOVERY_FAILURE in named, dry.stderr
+    assert str(missing_listing) in named, dry.stderr
     assert remote_after_dry == remote_before, "the dry run writes nothing on the remote"
     assert local_after_dry == local_before, "the dry run writes no object, row or index entry"
     sent = _sent(log)
@@ -4285,6 +4262,7 @@ def test_row_push_discovery_error_does_not_prevent_another_stage_push(
     assert pushed.returncode == 1, pushed.stdout + pushed.stderr
     (raised,) = _lines_starting(pushed.stderr, "Error: ")
     assert _DISCOVERY_FAILURE in raised, pushed.stderr
+    assert str(missing_listing) in raised, pushed.stderr
     assert _bucket_keys(bucket, f"{_PREFIX}ac/") == [tree_row], "p/tree's row alone is pushed"
     created = _bucket_read(bucket, tree_row)
     assert created == _local_row(made.a, "p/tree"), "p/tree's row holds its local row"
