@@ -637,6 +637,34 @@ def _stage_row(
     )
 
 
+def _read_stage_rows(
+    stages: list[str],
+    all_stages: dict[str, RegistryStageInfo],
+    state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+    *,
+    unstored: blobs.Unstored | None = None,
+    errors: dict[str, Exception] | None = None,
+) -> dict[str, run_cache_mod.StageRow | run_cache_mod.RowPush]:
+    """Read every selected stage before row decisions, making its listings available to all.
+
+    A preview raises immediately; a push collects discovery errors in ``errors`` to raise after
+    the unaffected stages finish pushing.
+    """
+    read = dict[str, run_cache_mod.StageRow | run_cache_mod.RowPush]()
+    for stage_name in stages:
+        try:
+            row = _stage_row(stage_name, all_stages, state_dir, cache_dir, unstored=unstored)
+        except Exception as e:  # noqa: BLE001 - the push reraises after unaffected stages finish
+            if errors is None:
+                raise
+            errors[stage_name] = e
+            continue
+        if row is not None:
+            read[stage_name] = row
+    return read
+
+
 async def _push_rows(
     cache_dir: pathlib.Path,
     state_dir: pathlib.Path,
@@ -645,18 +673,22 @@ async def _push_rows(
     all_stages: dict[str, RegistryStageInfo],
     jobs: int,
 ) -> dict[str, run_cache_mod.RowPush]:
-    """Push the row of each stage of ``targets`` (``row_stages``) that has a lock, each through
-    ``run_cache.push_stage``, the stages at once as ``run_cache.push_slots`` shares ``jobs``
-    between them; a stage whose records cannot be read fails alone. The pushes are returned in
-    ``row_stages`` order, and an error a push raises is raised once every push has ended, the
-    first stage's in that order."""
+    """Discover all selected stages (``_read_stage_rows``), then push each one's row and objects
+    through ``run_cache.push_stage``, the stages at once as ``run_cache.push_slots`` shares
+    ``jobs`` between them; a stage whose records cannot be read fails alone. The pushes are
+    returned in ``row_stages`` order, and a discovery or push error is raised once every push
+    has ended, the first stage's in that order."""
     stages = row_stages(targets, all_stages)
+    discovery_errors = dict[str, Exception]()
+    read = await asyncio.to_thread(
+        _read_stage_rows, stages, all_stages, state_dir, cache_dir, errors=discovery_errors
+    )
     slots = run_cache_mod.push_slots(jobs)
     limiter = asyncio.Semaphore(slots.stages)
 
     async def push_one(stage_name: str) -> run_cache_mod.RowPush | None:
         async with limiter:
-            row = await asyncio.to_thread(_stage_row, stage_name, all_stages, state_dir, cache_dir)
+            row = read.get(stage_name)
             if row is None:
                 return None
             return await run_cache_mod.push_stage(
@@ -666,6 +698,8 @@ async def _push_rows(
     results = await asyncio.gather(*(push_one(name) for name in stages), return_exceptions=True)
     pushed = dict[str, run_cache_mod.RowPush]()
     for stage_name, result in zip(stages, results, strict=True):
+        if stage_name in discovery_errors:
+            raise discovery_errors[stage_name]
         if isinstance(result, BaseException):
             raise result
         if result is not None:
@@ -883,7 +917,7 @@ async def _rows_to_push(
     unstored: dict[str, bytes],
 ) -> RowsToPush:
     """What a push of the rows of ``targets`` (``row_stages``) would do, writing nothing. Each
-    stage is read as ``push`` reads it (``_stage_row``; ``unstored`` takes the bytes of each
+    stage is read as ``push`` reads it (``_read_stage_rows``; ``unstored`` takes the bytes of each
     listing the push would store in the cache), every stage before any is previewed, so a
     listing that any target or stage of the push would store counts for every stage. Then each
     stage with a lock, with or without a row to push, is previewed as ``push`` would push it
@@ -891,11 +925,9 @@ async def _rows_to_push(
     its key read and checked by the push's rules), the stages at once as
     ``run_cache.push_slots`` shares ``jobs`` between them. It would push the row of a stage with
     a lock and a local row at its lock's key that the preview names nothing of."""
-    read = dict[str, run_cache_mod.StageRow | run_cache_mod.RowPush]()
-    for stage_name in row_stages(targets, all_stages):
-        row = _stage_row(stage_name, all_stages, state_dir, cache_dir, unstored=unstored)
-        if row is not None:
-            read[stage_name] = row
+    read = _read_stage_rows(
+        row_stages(targets, all_stages), all_stages, state_dir, cache_dir, unstored=unstored
+    )
     slots = run_cache_mod.push_slots(jobs)
     limiter = asyncio.Semaphore(slots.stages)
     files_dir = cache_dir / "files"
