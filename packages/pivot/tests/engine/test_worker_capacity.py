@@ -103,6 +103,13 @@ def _helper_queue_ping(pool: worker_pool.WorkerPool) -> concurrent.futures.Futur
     return pings[0]
 
 
+def _helper_ping_outcome(ping: concurrent.futures.Future[None]) -> str:
+    if ping.cancelled():
+        return "cancelled"
+    assert ping.result(timeout=120) is None
+    return "finished"
+
+
 def _helper_prepare_no_maintenance(
     pool: worker_pool.WorkerPool, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> list[concurrent.futures.Future[None]]:
@@ -124,9 +131,9 @@ def _helper_prepare_released_running(
     return [ping]
 
 
-def _helper_prepare_released_cancelled(
+def _helper_prepare_queued_ping(
     pool: worker_pool.WorkerPool, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> list[concurrent.futures.Future[None]]:
+) -> concurrent.futures.Future[None]:
     source = _helper_start_held_source(pool, tmp_path, monkeypatch)
     # A real Future callback holds loky's manager before it can dispatch the ping.
     source.add_done_callback(
@@ -136,7 +143,13 @@ def _helper_prepare_released_cancelled(
     )
     _helper_release_source(source, tmp_path)
     worker_capacity_probe.wait_path(tmp_path / "callback.entered")
-    ping = _helper_queue_ping(pool)
+    return _helper_queue_ping(pool)
+
+
+def _helper_prepare_released_cancelled(
+    pool: worker_pool.WorkerPool, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> list[concurrent.futures.Future[None]]:
+    ping = _helper_prepare_queued_ping(pool, tmp_path, monkeypatch)
     pool.release_consumers("source")
     assert ping.cancelled(), "the held manager must leave the ping cancellable"
     return [ping]
@@ -171,6 +184,16 @@ def _helper_prepare_bulk_stop_running(
     return [ping]
 
 
+def _helper_prepare_bulk_stop_cancelled(
+    pool: worker_pool.WorkerPool, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> list[concurrent.futures.Future[None]]:
+    ping = _helper_prepare_queued_ping(pool, tmp_path, monkeypatch)
+    assert not ping.running() and not ping.done(), "the held manager must leave the ping queued"
+    pool._stop_keepalives()
+    assert ping.cancelled(), "bulk stop must cancel the queued ping"
+    return [ping]
+
+
 def _helper_prepare_next_run_running(
     pool: worker_pool.WorkerPool, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> list[concurrent.futures.Future[None]]:
@@ -200,6 +223,7 @@ def _helper_prepare_next_run_running(
         "simultaneous",
         "expected_workers",
         "pending_at_submission",
+        "expected_ping_outcomes",
     ),
     [
         pytest.param(
@@ -211,6 +235,7 @@ def _helper_prepare_next_run_running(
             3,
             3,
             False,
+            (),
             id="no-maintenance",
         ),
         pytest.param(
@@ -222,6 +247,7 @@ def _helper_prepare_next_run_running(
             1,
             2,
             True,
+            ("finished",),
             id="released-running",
         ),
         pytest.param(
@@ -233,6 +259,7 @@ def _helper_prepare_next_run_running(
             2,
             2,
             True,
+            ("cancelled",),
             id="released-cancelled",
         ),
         pytest.param(
@@ -244,6 +271,7 @@ def _helper_prepare_next_run_running(
             3,
             3,
             False,
+            ("finished",),
             id="released-removed",
         ),
         pytest.param(
@@ -255,7 +283,20 @@ def _helper_prepare_next_run_running(
             1,
             2,
             True,
+            ("finished",),
             id="bulk-stop-running",
+        ),
+        pytest.param(
+            "bulk-stop-cancelled",
+            _helper_prepare_bulk_stop_cancelled,
+            _helper_held_job,
+            2,
+            "callback.entered",
+            2,
+            2,
+            True,
+            ("cancelled",),
+            id="bulk-stop-cancelled",
         ),
         pytest.param(
             "next-run-running",
@@ -266,6 +307,7 @@ def _helper_prepare_next_run_running(
             1,
             2,
             True,
+            ("finished",),
             id="next-run-running",
         ),
         pytest.param(
@@ -277,6 +319,7 @@ def _helper_prepare_next_run_running(
             3,
             3,
             False,
+            (),
             id="ordinary-same-name",
         ),
     ],
@@ -295,6 +338,7 @@ def test_maintenance_records_do_not_grow_stage_workers(
     simultaneous: int,
     expected_workers: int,
     pending_at_submission: bool,
+    expected_ping_outcomes: tuple[str, ...],
 ) -> None:
     executor_core._cleanup_worker_pool()
     worker_log = _helper_observe_pool(tmp_path, monkeypatch)
@@ -360,9 +404,7 @@ def test_maintenance_records_do_not_grow_stage_workers(
         results = [future.result(timeout=120) for future in futures]
         assert [value for _pid, value in results] == list(range(demand))
         assert {pid for pid, _value in results} <= spawned
-        for ping in pings:
-            if not ping.cancelled():
-                assert ping.result(timeout=120) is None
+        assert tuple(_helper_ping_outcome(ping) for ping in pings) == expected_ping_outcomes
         assert worker_capacity_probe.started_workers(worker_log) == expected_workers
         assert (
             len(worker_capacity_probe.direct_workers(tmp_path / "workers.log.trace", os.getpid()))
