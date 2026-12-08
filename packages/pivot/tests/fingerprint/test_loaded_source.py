@@ -2285,8 +2285,8 @@ def test_names_held_by_sitecustomize_are_not_new_child_imports(
 
 
 # Aliases: a top-level name of the project that is a link to the very module a child imports
-# from a library. Python's own loaders, under each child's own flags and cache prefix, decide
-# whether the link gives that child the same code as the library.
+# from a library. Each child's normal loaders choose its source or cached code and measure
+# the dependencies imported through that link.
 
 
 def _helper_pyyaml_package() -> pathlib.Path:
@@ -2338,6 +2338,37 @@ def _helper_compile_other_code(
     )
 
 
+def _helper_compile_alias_import(
+    source: pathlib.Path, cfile: pathlib.Path, scratch: pathlib.Path
+) -> None:
+    """Give a test-owned alias accepted cached code that adds an html import to its source."""
+    original = source.read_text()
+    extra = '\nimport html\nhtml.escape("<cached>")\n'
+    source.write_text(original + "\n#" + " " * (len(extra) - 3) + "\n")
+    scratch.mkdir(exist_ok=True)
+    other = scratch / source.name
+    other.write_text(original + extra)
+    status = source.stat()
+    assert other.stat().st_size == status.st_size
+    os.utime(other, ns=(status.st_atime_ns, status.st_mtime_ns))
+    py_compile.compile(
+        str(other),
+        cfile=str(cfile),
+        invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        doraise=True,
+    )
+
+
+def _helper_copy_module(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """Copy stdlib copy.py into a test-owned path entry so its source may be changed safely."""
+    site = tmp_path / "site"
+    site.mkdir()
+    module = site / "copy.py"
+    shutil.copyfile(_helper_stdlib_copy(), module)
+    monkeypatch.syspath_prepend(site)
+    return module
+
+
 def _helper_pyyaml_copy(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
     """A copy of the installed PyYAML package, without its bytecode, in a path entry of this
     test's own ahead of the installed one, as a `--target` install is: the PyYAML each child
@@ -2366,8 +2397,8 @@ def test_a_link_to_the_library_module_a_child_imports_is_allowed(
 ) -> None:
     """Rows P5 and P6: the root's `yaml/` is a link to the installed PyYAML package, or its
     `copy.py` a link to the standard library's `copy.py`. A child imports that name, so the
-    check probes, but the link is the same import target as the library, and Python's loaders
-    give each child the same code through it: nothing is refused."""
+    check probes. The link is the same import target as the library, and its normal imports
+    hide no other dependency, so nothing is refused."""
     linked = target()
     root = _hidden_project(tmp_path, monkeypatch, {})
     _helper_link(root, name, linked)
@@ -2574,31 +2605,31 @@ def test_a_link_to_another_import_target_is_refused(
     _assert_hidden(root, (), [item])
 
 
-def test_a_link_beside_accepted_bytecode_of_other_code_is_refused(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Row P9: the root's `copy.py` links to the standard library's, and the root's own bytecode
-    file for it, which CPython's check accepts for that path, holds other code. A child that
-    imports `copy` through the link runs that code, so the link is refused."""
-    item = f"copy.py would replace module 'copy' ({_hidden_description('copy')})"
-    linked = _helper_stdlib_copy()
-    root = _hidden_project(tmp_path, monkeypatch, {})
-    link = _helper_link(root, "copy.py", linked)
-    _helper_compile_other_code(link, _helper_cache_path(link, monkeypatch), tmp_path / "scratch")
-    _assert_hidden(root, (), [item])
-
-
-def test_an_alias_with_api_compatible_but_different_bytecode_is_refused(
+def test_a_link_runs_selected_bytecode_that_imports_a_hidden_dependency(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """A working copy/deepcopy API does not make different accepted alias bytecode equivalent."""
-    original = _helper_stdlib_copy().read_text()
+    """Accepted alias bytecode imports html while the library source does not."""
+    item = f"html.py would replace module 'html' ({_hidden_description('html')})"
+    linked = _helper_copy_module(tmp_path, monkeypatch)
+    root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
+    link = _helper_link(root, "copy.py", linked)
+    _helper_compile_alias_import(link, _helper_cache_path(link, monkeypatch), tmp_path / "scratch")
+    spy = mocker.spy(loaded_source, "_probe_children")
+
+    _assert_hidden(root, (), [item])
+
+    assert spy.call_count == 1
+    assert _probe_reason(spy) is None, "the selected cache's import is measured, not a failed probe"
+
+
+def test_an_alias_with_api_compatible_but_different_bytecode_is_allowed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Different accepted alias bytecode is allowed when its imports hide no dependency."""
+    source = _helper_copy_module(tmp_path, monkeypatch)
+    original = source.read_text()
     marker = "ALIAS_BYTECODE_MARKER = True\n"
-    library = tmp_path / "site"
-    library.mkdir()
-    source = library / "copy.py"
     source.write_text(original + "\n#" + marker[1:])
-    monkeypatch.syspath_prepend(library)
     root = _hidden_project(tmp_path, monkeypatch, {})
     link = _helper_link(root, "copy.py", source)
     other = tmp_path / "other.py"
@@ -2619,75 +2650,72 @@ def test_an_alias_with_api_compatible_but_different_bytecode_is_refused(
     copied = alias.deepcopy(value)
     assert copied == value
     assert copied[0] is not value[0]
-    item = f"copy.py would replace module 'copy' ({source.resolve()})"
     spy = mocker.spy(loaded_source, "_probe_children")
 
-    _assert_hidden(root, (), [item])
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
 
-    assert spy.call_count == 1, "the alias code is checked"
-    assert _probe_reason(spy) is None, "the refusal must not come from an import failure"
+    assert spy.call_count == 1, "the alias's imports are checked"
+    assert _probe_reason(spy) is None, "no probe may fail"
 
 
 def test_a_link_beside_the_bytecode_its_child_wrote_is_allowed_at_the_next_check(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Row P10: P6's project, checked twice. The check itself writes no bytecode beside the
-    link. Between the checks, a child of the first run imports `copy` through the link and
-    writes the bytecode file beside it from the same source, as `py_compile` does here. The
-    second check gets the same code through the link and allows it."""
+    """Normal alias imports create their cache, and the next check can use that cache."""
     linked = _helper_stdlib_copy()
     root = _hidden_project(tmp_path, monkeypatch, {})
     link = _helper_link(root, "copy.py", linked)
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    assert not _helper_cache_path(link, monkeypatch).exists(), "the alias cache starts absent"
     assert (
         loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
     ), "the first run"
-    assert not _helper_cache_path(link, monkeypatch).exists(), "the check wrote no bytecode"
-    py_compile.compile(
-        str(link), invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP, doraise=True
-    )
     assert _helper_cache_path(link, monkeypatch).is_file()
     assert (
         loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
     ), "the second run reads the bytecode its child wrote"
 
 
-def test_other_code_at_a_links_own_cache_path_under_a_prefix_is_refused(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+def test_selected_alias_bytecode_under_a_prefix_imports_a_hidden_dependency(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Row P12: P5's project, with `PYTHONPYCACHEPREFIX` set for the children. Under a prefix,
-    each file's bytecode lies at a path of its own, so the link and the library read different
-    bytecode files. At the link's path for PyYAML's `__init__.py` lies bytecode that CPython
-    accepts for that file and that holds other code: a child that imports `yaml` through the
-    link runs it, so `yaml/` is refused."""
-    item = f"yaml/ would replace module 'yaml' ({_hidden_description('yaml')})"
+    """An alias's initializer cache under a prefix can add an import absent from its source."""
+    item = f"html.py would replace module 'html' ({_hidden_description('html')})"
     prefix = tmp_path / "pycache"
-    linked = _helper_pyyaml_package()
-    root = _hidden_project(tmp_path, monkeypatch, {})
+    linked = _helper_pyyaml_copy(tmp_path, monkeypatch)
+    root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
     init = _helper_link(root, "yaml", linked) / "__init__.py"
-    _helper_compile_other_code(
+    _helper_compile_alias_import(
         init, _helper_cache_path(init, monkeypatch, prefix), tmp_path / "scratch"
     )
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
+    spy = mocker.spy(loaded_source, "_probe_children")
+
     _assert_hidden(root, (), [item])
 
+    assert spy.call_count == 1
+    assert _probe_reason(spy) is None, "the initializer's cached import is measured"
 
-def test_other_code_at_the_cache_path_of_a_held_submodule_under_a_prefix_is_refused(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+
+def test_selected_alias_submodule_bytecode_under_a_prefix_imports_a_hidden_dependency(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Row P12, for a submodule: P5's project under `PYTHONPYCACHEPREFIX`, with bytecode that
-    CPython accepts for PyYAML's `loader.py` and that holds other code at the link's path for
-    that file. `yaml/__init__.py` imports `yaml.loader`, so a child that imports `yaml` through
-    the link runs that code, and `yaml/` is refused."""
-    item = f"yaml/ would replace module 'yaml' ({_hidden_description('yaml')})"
+    """An imported alias submodule's cache can add an import absent from its source."""
+    item = f"html.py would replace module 'html' ({_hidden_description('html')})"
     prefix = tmp_path / "pycache"
-    linked = _helper_pyyaml_package()
-    root = _hidden_project(tmp_path, monkeypatch, {})
+    linked = _helper_pyyaml_copy(tmp_path, monkeypatch)
+    root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
     submodule = _helper_link(root, "yaml", linked) / "loader.py"
-    _helper_compile_other_code(
+    _helper_compile_alias_import(
         submodule, _helper_cache_path(submodule, monkeypatch, prefix), tmp_path / "scratch"
     )
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
+    spy = mocker.spy(loaded_source, "_probe_children")
+
     _assert_hidden(root, (), [item])
+
+    assert spy.call_count == 1
+    assert _probe_reason(spy) is None, "the used submodule's cached import is measured"
 
 
 def test_a_link_under_a_prefix_is_allowed_at_the_next_check(
@@ -2696,7 +2724,7 @@ def test_a_link_under_a_prefix_is_allowed_at_the_next_check(
     """Row P13: P5's project under `PYTHONPYCACHEPREFIX`, checked twice. Between the checks,
     the first run's children import PyYAML through the link and write its bytecode under the
     prefix at the link's paths, from the same sources, as `py_compile` does here. The second
-    check gets the same code through the link and allows it."""
+    check imports the link normally and allows it."""
     prefix = tmp_path / "pycache"
     linked = _helper_pyyaml_package()
     root = _hidden_project(tmp_path, monkeypatch, {})
@@ -2722,8 +2750,8 @@ def test_other_code_at_the_cache_path_of_a_submodule_no_child_imports_is_allowed
 ) -> None:
     """Row P14: P5's project under `PYTHONPYCACHEPREFIX`, linked to a copy of PyYAML that also
     holds `pivot_unused.py`, a submodule that no child imports. At the link's path for that
-    submodule lies bytecode that CPython accepts for its file and that holds other code. Only
-    the modules a child holds are compared, so the link is allowed."""
+    submodule lies bytecode that CPython accepts for its file and that holds other code.
+    No child imports that submodule, so the link is allowed."""
     prefix = tmp_path / "pycache"
     root = _hidden_project(tmp_path, monkeypatch, {})
     package = _helper_pyyaml_copy(tmp_path, monkeypatch)
@@ -2764,9 +2792,8 @@ def test_a_link_checked_without_debug_ranges_and_then_with_them_is_allowed(
 ) -> None:
     """Row P16: P6's project, checked once with `PYTHONNODEBUGRANGES=1` and then without it.
     Between the checks, a child of the first run writes the bytecode file beside the link with
-    no debug ranges, as `python -m py_compile` does here under that variable. The code is
-    compared without its location table, which that variable makes smaller, so the second
-    check allows the link."""
+    no debug ranges, as `python -m py_compile` does here under that variable. Python can
+    reuse that cache under the next check's flags, so the second check allows the link."""
     linked = _helper_stdlib_copy()
     root = _hidden_project(tmp_path, monkeypatch, {})
     link = _helper_link(root, "copy.py", linked)
@@ -2793,8 +2820,8 @@ def test_a_link_to_pyyaml_with_its_extension_module_is_allowed(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Row P17: P5's project, where the installed PyYAML holds its extension `yaml._yaml`,
-    which `yaml/__init__.py` imports through `yaml.cyaml`. Neither loader gives a code object
-    for an extension, and its file is the same through the link, so the link is allowed."""
+    which `yaml/__init__.py` imports through `yaml.cyaml`. Normal extension loading through
+    the package alias is allowed."""
     extension = importlib.util.find_spec("yaml._yaml")
     assert extension is not None, "the installed PyYAML holds its extension"
     assert isinstance(extension.loader, importlib.machinery.ExtensionFileLoader), extension
@@ -2827,24 +2854,23 @@ def test_a_link_added_between_two_checks_is_judged_with_every_child(
     ]
 
 
-def test_bytecode_of_other_code_added_after_a_check_refuses_the_next_check(
+def test_alias_bytecode_added_after_a_check_imports_a_hidden_dependency_at_the_next_check(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Row P19: in one process, P6's project is allowed; then the root's bytecode file for the
-    link gets bytecode that CPython accepts and that holds other code. The next check probes
-    every child again and refuses `copy.py`."""
-    item = f"copy.py would replace module 'copy' ({_hidden_description('copy')})"
-    linked = _helper_stdlib_copy()
-    root = _hidden_project(tmp_path, monkeypatch, {})
+    """A later check measures the new dependency imported by a newly selected alias cache."""
+    item = f"html.py would replace module 'html' ({_hidden_description('html')})"
+    linked = _helper_copy_module(tmp_path, monkeypatch)
+    root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
     link = _helper_link(root, "copy.py", linked)
     spy = mocker.spy(loaded_source, "_probe_children")
     assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
-    _helper_compile_other_code(link, _helper_cache_path(link, monkeypatch), tmp_path / "scratch")
+    _helper_compile_alias_import(link, _helper_cache_path(link, monkeypatch), tmp_path / "scratch")
     _assert_hidden(root, (), [item])
     assert [set(call.args[0]) for call in spy.call_args_list] == [
         set(executor_core.POOL_CHILDREN),
         set(executor_core.POOL_CHILDREN),
     ]
+    assert _probe_reason(spy) is None, "the later check measures the selected cache's import"
 
 
 async def _hidden_engine(_ready: object) -> None:
