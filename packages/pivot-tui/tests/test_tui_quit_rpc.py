@@ -36,6 +36,7 @@ class _Client(rpc_client_impl.RpcPivotClient):
         self.same_turn = same_turn
         self.during_disconnect: Callable[[], None] | None = None
 
+    @override
     def end_calls(self) -> None:
         if self.same_turn:
             self.server.release_held()

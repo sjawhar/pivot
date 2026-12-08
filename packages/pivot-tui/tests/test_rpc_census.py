@@ -8,16 +8,18 @@ from pivot_tui import client
 
 # File, enclosing symbol, operation -> the approved plan's R3 row or exclusion.
 _ROWS: dict[tuple[str, str, str], str] = {
+    ("client.py", "PivotClient.end_calls", "definition"): "client end table: synchronous protocol",
     ("event_poller.py", "EventPoller.run", "create_task_group"): "1-7: stop watcher",
     ("event_poller.py", "EventPoller._watch_stop", "cancel"): "1,1a: sleep only",
     ("event_poller.py", "EventPoller._watch_stop", "end_calls"): "2-5,7: readiness",
     ("event_poller.py", "EventPoller._poll_loop", "rpc:events_since"): "1-7,9",
     ("rpc_client_impl.py", "RpcPivotClient._call", "fail_after"): "30 s timeout: non-goal",
+    ("rpc_client_impl.py", "RpcPivotClient.disconnect", "move_on_after"): "lock wait only: 0.2 s",
     ("rpc_client_impl.py", "RpcPivotClient.end_calls", "definition"): "client end table",
     ("run.py", "PivotApp._end_rpc", "definition"): "7,8,p2,p5,budget",
     ("run.py", "PivotApp._end_rpc", "end_calls"): "8: readiness before Textual cancel_all",
     ("run.py", "PivotApp._end_rpc", "disconnect"): "8: close after workers end",
-    ("run.py", "PivotApp.on_tui_shutdown", "exit"): "7,8: _end_rpc first",
+    ("run.py", "PivotApp._exit_on_shutdown", "exit"): "7,8,8b: _end_rpc first",
     ("run.py", "PivotApp._quit_run_mode", "exit"): "7,8,8a,8b",
     ("run.py", "PivotApp._quit_with_commit_prompt", "exit"): "7,8: watch quit",
     ("run.py", "PivotApp._cancel_run", "rpc:cancel"): "8a: bounded reply",
