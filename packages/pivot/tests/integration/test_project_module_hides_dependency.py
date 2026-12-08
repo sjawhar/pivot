@@ -248,6 +248,86 @@ def test_a_broken_optional_worker_import_runs_as_the_worker_does(
     assert _run_both(root, home, env={"PYTHONPATH": str(outside)}) == ["ran", "ran"]
 
 
+def _assert_both_commands(
+    root: pathlib.Path, home: pathlib.Path, outside: pathlib.Path, refused: Sequence[str]
+) -> None:
+    """Repro and a forced run with `outside` on PYTHONPATH. With no `refused` name, each exits 0
+    and writes the stage's Text output. Otherwise each exits 1 before any child starts, with the
+    one error that names, for each name, the root's `<name>.py` and the outside `<name>.py` that
+    a clean import finds, not the module this test process would import."""
+    env = {"PYTHONPATH": str(outside)}
+    if not refused:
+        assert _run_both(root, home, env=env) == ["ran", "ran"]
+        return
+    items = [
+        f"{name}.py would replace module '{name}' ({os.path.realpath(outside / f'{name}.py')})"
+        for name in sorted(refused)
+    ]
+    for args in (("repro",), ("run", _STAGE, "--force")):
+        _assert_process_refused(root, helpers.run_pivot(root, home, *args, extra_env=env), items)
+
+
+@pytest.mark.parametrize(
+    ("files", "refused"),
+    [
+        pytest.param({}, (), id="row-57-no-candidate"),
+        pytest.param({"calendar.py": ""}, (), id="row-57-unused-calendar"),
+        pytest.param({"numpy.py": ""}, ("numpy",), id="row-57-root-numpy"),
+    ],
+)
+def test_a_failed_clean_optional_import_keeps_the_project_winner(
+    tmp_path: pathlib.Path, files: Mapping[str, str], refused: Sequence[str]
+) -> None:
+    """Row 57: with an outside numpy.py and joblib.py that each raise ImportError, the root's
+    empty numpy.py stays numpy's winner when its clean load fails. With no candidate, or only an
+    unused calendar.py, both commands run."""
+    root, home = _project(tmp_path, files)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for name in ("numpy", "joblib"):
+        (outside / f"{name}.py").write_text(f'raise ImportError("{name} cannot be imported")\n')
+    _assert_both_commands(root, home, outside, refused)
+
+
+# Appended to a copy of this interpreter's argparse, which keeps argparse's real API for the
+# children's launchers: the copy uses calendar only when that import succeeds.
+_CAUGHT_CALENDAR_IMPORT = """
+try:
+    import calendar
+except ImportError:
+    pass
+else:
+    calendar.day_abbr
+"""
+
+
+@pytest.mark.parametrize(
+    ("files", "refused"),
+    [
+        pytest.param({}, (), id="row-58-no-candidate"),
+        pytest.param({"calendar.py": ""}, ("calendar",), id="row-58-root-calendar"),
+    ],
+)
+def test_a_startup_import_that_catches_a_failed_clean_load_keeps_the_project_winner(
+    tmp_path: pathlib.Path, files: Mapping[str, str], refused: Sequence[str]
+) -> None:
+    """Row 58: PYTHONPATH holds a copy of this interpreter's argparse that catches the error of
+    its calendar import, and a calendar.py, numpy.py and joblib.py that each raise ImportError.
+    A child's start imports that argparse, whose import selects the root's calendar.py; the
+    failed load of the outside calendar.py keeps that winner. Without the root's calendar.py,
+    the console-script coordinator and its children start beside these files and both commands
+    run."""
+    root, home = _project(tmp_path, files)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "argparse.py").write_text(
+        pathlib.Path(_description("argparse")).read_text() + _CAUGHT_CALENDAR_IMPORT
+    )
+    for name in ("calendar", "numpy", "joblib"):
+        (outside / f"{name}.py").write_text(f'raise ImportError("{name} cannot be imported")\n')
+    _assert_both_commands(root, home, outside, refused)
+
+
 @pytest.mark.parametrize(
     ("file", "shown"),
     [

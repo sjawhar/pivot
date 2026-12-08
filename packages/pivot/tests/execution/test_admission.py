@@ -446,6 +446,191 @@ def test_child_admission_preserves_worker_import_policy(
         _assert_hidden_details(message, items, reason)
 
 
+# An outside numpy that fails under the worker's optional-import fallback.
+_FAILING_NUMPY = 'raise ImportError("this numpy cannot be imported")\n'
+# An outside numpy that asks for calendar's spec, which loads no module, and then fails.
+_CALENDAR_QUERY_NUMPY = """\
+import importlib.util
+import sys
+
+assert importlib.util.find_spec("calendar") is not None
+assert "calendar" not in sys.modules
+raise ImportError("this numpy cannot be imported after its query")
+"""
+# The folders of tmp_path the worker path starts with, in this order.
+_ROOT_FIRST = ("project", "outside")
+
+
+@pytest.mark.parametrize(
+    ("files", "links", "outside_files", "worker_head", "refused"),
+    [
+        pytest.param(
+            {"numpy.py": ""},
+            (),
+            {"numpy.py": _FAILING_NUMPY},
+            _ROOT_FIRST,
+            [("numpy.py", "numpy")],
+            id="row-57-import-error",
+        ),
+        pytest.param(
+            {"numpy.py": ""},
+            (),
+            {"numpy.py": 'raise ModuleNotFoundError("No module named \'numpy\'", name="numpy")\n'},
+            _ROOT_FIRST,
+            [("numpy.py", "numpy")],
+            id="row-57-not-installed",
+        ),
+        pytest.param(
+            {"numpy.py": ""},
+            (),
+            {"numpy.py": "import pivot_test_absent_dependency\n"},
+            _ROOT_FIRST,
+            [("numpy.py", "numpy")],
+            id="row-57-missing-dependency",
+        ),
+        pytest.param(
+            {"probe_optional_dependency.py": ""},
+            (),
+            {
+                "numpy.py": "import probe_optional_dependency\n",
+                "probe_optional_dependency.py": 'raise ImportError("this dependency fails")\n',
+            },
+            _ROOT_FIRST,
+            [("probe_optional_dependency.py", "probe_optional_dependency")],
+            id="row-57-nested-candidate",
+        ),
+        pytest.param(
+            {"calendar.py": ""},
+            (),
+            {"numpy.py": _CALENDAR_QUERY_NUMPY},
+            _ROOT_FIRST,
+            [],
+            id="row-57-spec-query-control",
+        ),
+        pytest.param(
+            {},
+            ("numpy.py",),
+            {"numpy.py": _FAILING_NUMPY},
+            _ROOT_FIRST,
+            [],
+            id="row-57-alias-control",
+        ),
+        pytest.param(
+            {"numpy.py": ""},
+            (),
+            {"numpy.py": _FAILING_NUMPY},
+            ("outside", "project"),
+            [],
+            id="row-57-earlier-library-control",
+        ),
+    ],
+)
+def test_an_optional_candidate_survives_a_failed_clean_load(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    files: Mapping[str, str],
+    links: Sequence[str],
+    outside_files: Mapping[str, str],
+    worker_head: tuple[str, ...],
+    refused: Sequence[tuple[str, str]],
+) -> None:
+    """Row 57: a non-alias candidate whose clean substitute starts to load stays the winner when
+    that load fails under the optional fallback, also for a name the optional module imports. A
+    spec query, an alias (`links`, to the outside file) and an earlier library record no winner.
+    Each refusal names, as the clean module, the outside file of the refused entry's name."""
+    root = _hidden_project(tmp_path, monkeypatch, files)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "joblib.py").write_text('raise ImportError("this joblib cannot be imported")\n')
+    for name, text in outside_files.items():
+        (outside / name).write_text(text)
+    for name in links:
+        (root / name).symlink_to(outside / name)
+    monkeypatch.setenv("PYTHONPATH", str(outside))
+    for folder in reversed(worker_head):
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    items = [
+        f"{shown} would replace module '{name}' ({os.path.realpath(outside / shown)})"
+        for shown, name in refused
+    ]
+    spy = mocker.spy(admission, "_probe_children")
+
+    message: str | None = None
+    try:
+        assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    except exceptions.HiddenDependencyError as error:
+        message = str(error)
+
+    assert spy.call_count == 1, "the suspect must trigger the child probes"
+    assert _probe_reason(spy) is None, _probe_reason(spy)
+    assert (message is not None) is bool(items), message
+    if message is not None:
+        _assert_hidden_details(message, items)
+
+
+# Appended to a module that imports calendar while it loads: it uses calendar only when that
+# import succeeds, so a failed clean calendar leaves the module working.
+_CAUGHT_CALENDAR_IMPORT = """
+try:
+    import calendar
+except ImportError:
+    pass
+else:
+    calendar.day_abbr
+"""
+
+
+@pytest.mark.parametrize(
+    ("copied", "catcher", "loader_modules"),
+    [
+        pytest.param(("argparse",), "argparse.py", (), id="row-58-startup-catch"),
+        pytest.param(
+            (),
+            "probe_required_catches.py",
+            ("probe_required_catches",),
+            id="row-59-required-loader-catch",
+        ),
+    ],
+)
+def test_a_candidate_survives_a_failed_clean_load_another_module_catches(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    copied: Sequence[str],
+    catcher: str,
+    loader_modules: tuple[str, ...],
+) -> None:
+    """Rows 58 and 59: the root's calendar.py stays calendar's winner when its clean substitute,
+    the outside calendar.py, fails to load and the importing module catches the error: a copy of
+    this interpreter's argparse, which a worker imports at its start, or a required loader's
+    module, which imports and succeeds. The outside numpy and joblib fail without importing
+    calendar, so a winner kept only for optional imports refuses nothing."""
+    root = _hidden_project(tmp_path, monkeypatch, {"calendar.py": ""})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for name in copied:
+        shutil.copyfile(_hidden_description(name), outside / f"{name}.py")
+    with (outside / catcher).open("a") as module:
+        module.write(_CAUGHT_CALENDAR_IMPORT)
+    for name in ("calendar", "numpy", "joblib"):
+        (outside / f"{name}.py").write_text(f'raise ImportError("{name} cannot be imported")\n')
+    monkeypatch.setenv("PYTHONPATH", str(outside))
+    for folder in reversed(_ROOT_FIRST):
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    location = os.path.realpath(outside / "calendar.py")
+    spy = mocker.spy(admission, "_probe_children")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        admission.refuse_hidden_dependencies(root, loader_modules, executor_core.POOL_CHILDREN)
+
+    assert spy.call_count == 1, "the calendar suspect must trigger the child probes"
+    assert _probe_reason(spy) is None, _probe_reason(spy)
+    _assert_hidden_details(
+        str(caught.value), [f"calendar.py would replace module 'calendar' ({location})"]
+    )
+
+
 def test_a_namespace_that_gains_an_init_is_probed_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
