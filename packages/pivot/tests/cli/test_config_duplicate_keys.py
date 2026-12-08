@@ -150,7 +150,7 @@ _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
         pytest.param(
             "local",
             b"foo: [\n",
-            "while parsing a flow node\nexpected the node content, but found '<stream end>'\n"
+            "while parsing a flow node\\x0aexpected the node content, but found '<stream end>'\\x0a"
             + '  in "<file>", line 2, column 1',
             (),
             id="other-yaml-error-keeps-the-parser-s-words",
@@ -158,35 +158,35 @@ _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
         pytest.param(
             "local",
             b"foo: *plain\n",
-            "found undefined alias 'plain'\n" + '  in "<file>", line 1, column 6',
+            "found undefined alias 'plain'\\x0a" + '  in "<file>", line 1, column 6',
             (),
             id="undefined-alias-keeps-the-composer-s-words",
         ),
         pytest.param(
             "local",
             b"foo: *s3://u:wJalr/K7MDENG@bucket/x\n",
-            "found undefined alias 's3://***'\n" + '  in "<file>", line 1, column 6',
+            "found undefined alias 's3://***'\\x0a" + '  in "<file>", line 1, column 6',
             ("wJalr", "K7MDENG", "bucket/x"),
             id="undefined-alias-holding-a-url-by-the-key-rule",
         ),
         pytest.param(
             "global",
             b"foo: *s3://u:wJalr/K7MDENG@bucket/x\n",
-            "found undefined alias 's3://***'\n" + '  in "<file>", line 1, column 6',
+            "found undefined alias 's3://***'\\x0a" + '  in "<file>", line 1, column 6',
             ("wJalr", "K7MDENG", "bucket/x"),
             id="undefined-alias-holding-a-url-by-the-key-rule-in-the-global-file",
         ),
         pytest.param(
             "local",
             b"foo: *s3://someuser@bucket/x\n",
-            "found undefined alias 's3://***'\n" + '  in "<file>", line 1, column 6',
+            "found undefined alias 's3://***'\\x0a" + '  in "<file>", line 1, column 6',
             ("someuser", "bucket/x"),
             id="undefined-alias-holding-user-info-by-the-key-rule",
         ),
         pytest.param(
             "local",
             b"foo: *a'b\n",
-            'found undefined alias "a\'b"\n' + '  in "<file>", line 1, column 6',
+            'found undefined alias "a\'b"\\x0a' + '  in "<file>", line 1, column 6',
             (),
             id="undefined-alias-holding-a-quote-quoted-as-python-quotes-it",
         ),
@@ -873,12 +873,12 @@ _URL_ANCHOR_HIDDEN = ("wJalr", "K7MDENG", "bucket/x")
 
 
 def _helper_anchor_warning(shown: str, path: pathlib.Path, first: int, second: int) -> str:
-    """The words of the warning for the anchor whose quoted name is ``shown`` that the file at
-    ``path`` gives again at line ``second`` after line ``first``, after the line Python adds
-    before them."""
+    """The CLI warning payload for the anchor whose quoted name is ``shown`` that the file at
+    ``path`` gives again at line ``second`` after line ``first``, with payload newlines escaped
+    and Python's final newline real."""
     return (
-        f"found duplicate anchor {shown}\n"
-        + f'first occurrence   in "{path}", line {first}, column 4\n'
+        f"\\x0afound duplicate anchor {shown}\\x0a"
+        + f'first occurrence   in "{path}", line {first}, column 4\\x0a'
         + f'second occurrence   in "{path}", line {second}, column 4\n'
     )
 
