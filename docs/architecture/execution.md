@@ -309,7 +309,13 @@ imported changed. A watch-mode code reload starts the reloaded run's width of fr
 together, so that run starts its stages at once.
 
 Pivot refuses top-level project modules that hide its child processes' imports when the project
-folder or working directory comes first on their path.
+folder or working directory comes first on their path. When a top-level name of those folders
+is also a library module's, Pivot measures each kind of child's imports in a new interpreter.
+A long-lived process keeps the worker's and the resource trackers' measured imports for later
+checks with the same path, working directory, environment, interpreter flags and loader
+imports, when those imports come from library code alone. It measures the output-queue manager
+again at each check, because that child runs the program's main module again, and that code
+can read any file.
 
 ## Stage resources
 

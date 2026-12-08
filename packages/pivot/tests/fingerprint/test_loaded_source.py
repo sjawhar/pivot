@@ -1528,8 +1528,8 @@ def test_an_edited_main_is_probed_again(
     monkeypatch: pytest.MonkeyPatch,
     preparation: Callable[[pathlib.Path], dict[str, str]],
 ) -> None:
-    """Rows 12 and 34: the next manager replays the main source as it is then, so the kept
-    names follow that source's content, not only its name or path."""
+    """Rows 12 and 34: the next manager replays the main source as it is then, so the next
+    check's names follow that source's content, not only its name or path."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     mains = tmp_path / "mains"
     mains.mkdir()
@@ -1548,16 +1548,13 @@ def test_an_edited_helper_of_main_is_probed_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
     """Rows 12 and 34: the manager replays a main that imports a helper from outside the project
-    and every library, so kept names are reused while both are unchanged and probed again when
-    only the helper's content changes."""
+    and every library. Each check probes the manager again, while the worker and the trackers
+    keep their names, so the check after only the helper's content changes refuses `click/`."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     helper_dir = tmp_path / "driver"
     helper_dir.mkdir()
     helper = helper_dir / "driver_helper.py"
     helper.write_text("pass\n")
-    # Its bytecode as an earlier import leaves it: names measured by a probe that wrote the
-    # bytecode itself are not kept, since the probe cannot show which code it ran.
-    py_compile.compile(str(helper), invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
     main = tmp_path / "main.py"
     main.write_text("import driver_helper\n")
     monkeypatch.setattr(
@@ -1567,30 +1564,23 @@ def test_an_edited_helper_of_main_is_probed_again(
     monkeypatch.setenv("PYTHONPATH", str(helper_dir))
     monkeypatch.syspath_prepend(helper_dir)
     monkeypatch.syspath_prepend(root)
-    # Sources written just now may be kept too, so only a check of the helper's content can
-    # make the third call probe again.
-    monkeypatch.setattr(loaded_source, "_CHANGE_TIME_SLACK_NS", 0)
     spy = mocker.spy(loaded_source, "_probe_children")
     for _ in range(2):
         assert (
             loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
         )
-    assert spy.call_count == 1, "unchanged sources reuse the kept names"
+    assert spy.call_count == 2, "each check probes the manager"
+    assert set(spy.call_args.args[0]) == {"manager"}, "the worker and the trackers keep their names"
     helper.write_text("import click\n")
     _assert_hidden(root, (), [item])
-    assert spy.call_count == 2, "the helper's edit probes the manager again"
+    assert spy.call_count == 3, "the helper's edit is measured by the next manager probe"
     assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
 
 
-# The manager's run of the coordinator's main, and what kept names depend on.
-# Each test that keeps names sets `_CHANGE_TIME_SLACK_NS` to 0, so the files it wrote just now can
-# be kept, and a later call probes again only because of the change it makes.
+# The manager's run of the coordinator's main. Each check probes the manager again, while the
+# worker and the trackers keep their names.
 
 _HARMLESS_SUSPECTS = {"html/__init__.py": "", "colorsys.py": "", "click/__init__.py": ""}
-
-
-def _helper_keep_new_files(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(loaded_source, "_CHANGE_TIME_SLACK_NS", 0)
 
 
 def _probe_reason(spy: "MagicMock") -> str | None:
@@ -1602,8 +1592,9 @@ def test_a_namespace_that_gains_an_init_is_probed_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
     """Row P1: main imports `driver_helpers`, a namespace package outside the project and every
-    library; kept names are reused until that folder gains an `__init__.py`, whose own imports
-    the manager then runs, with the same package directories."""
+    library. Each check probes the manager again, while the worker and the trackers keep their
+    names; once that folder gains an `__init__.py`, whose own imports the manager then runs,
+    with the same package directories, the check refuses `click/`."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     external = tmp_path / "external"
     (external / "driver_helpers").mkdir(parents=True)
@@ -1616,19 +1607,19 @@ def test_a_namespace_that_gains_an_init_is_probed_again(
     monkeypatch.setenv("PYTHONPATH", str(external))
     monkeypatch.syspath_prepend(external)
     monkeypatch.syspath_prepend(root)
-    _helper_keep_new_files(monkeypatch)
     spy = mocker.spy(loaded_source, "_probe_children")
     for _ in range(2):
         assert (
             loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
         )
-    assert spy.call_count == 1, "unchanged sources reuse the kept names"
+    assert spy.call_count == 2, "each check probes the manager"
+    assert set(spy.call_args.args[0]) == {"manager"}, "the worker and the trackers keep their names"
     (external / "driver_helpers" / "__init__.py").write_text("import click\nclick.echo\n")
     # A process that lives on reads the folder again once its listing changes; the test does not
     # wait for the folder's timestamp to move.
     importlib.invalidate_caches()
     _assert_hidden(root, (), [item])
-    assert spy.call_count == 2, "the namespace's new __init__.py probes the manager again"
+    assert spy.call_count == 3, "the namespace's new __init__.py is measured by the manager"
     assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
 
 
@@ -1700,8 +1691,9 @@ def test_the_manager_probe_runs_main_with_the_coordinators_arguments(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
     """Row P4: main parses `sys.argv` at its top level. The manager's probe gets the
-    coordinator's arguments, and a second call in the same process with other arguments probes
-    the manager again, while the names of the first arguments stay kept."""
+    coordinator's arguments at each check: a later check in the same process with other
+    arguments measures their import, and one with the first arguments again allows `click/`
+    again, while the worker and the trackers keep their names."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     main = tmp_path / "driver.py"
     main.write_text(_ARGV_MAIN)
@@ -1709,7 +1701,6 @@ def test_the_manager_probe_runs_main_with_the_coordinators_arguments(
         loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
     )
     root = _hidden_project(tmp_path, monkeypatch, _HARMLESS_SUSPECTS)
-    _helper_keep_new_files(monkeypatch)
     spy = mocker.spy(loaded_source, "_probe_children")
     monkeypatch.setattr(sys, "argv", [str(main), "repro"])
     assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
@@ -1717,10 +1708,11 @@ def test_the_manager_probe_runs_main_with_the_coordinators_arguments(
     monkeypatch.setattr(sys, "argv", [str(main), "run"])
     _assert_hidden(root, (), [item])
     assert spy.call_count == 2, "other arguments probe the manager again"
-    assert set(spy.call_args.args[0]) == {"manager"}, "only the manager runs main"
+    assert set(spy.call_args.args[0]) == {"manager"}, "the worker and the trackers keep their names"
     monkeypatch.setattr(sys, "argv", [str(main), "repro"])
     assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
-    assert spy.call_count == 2, "the first arguments' names are still kept"
+    assert spy.call_count == 3, "the first arguments are measured again"
+    assert set(spy.call_args.args[0]) == {"manager"}, "only the manager runs main"
 
 
 def _helper_stale_helper_project(
@@ -1730,7 +1722,7 @@ def _helper_stale_helper_project(
     it. Main's helper `driver/driver_helper.py`, outside every library and the project, has the
     source `import click` and bytecode of a source of the same size with the mtime put back,
     which CPython's own check accepts and runs instead. Returns the root and that bytecode
-    file; new files can be kept."""
+    file."""
     helper_dir = tmp_path / "driver"
     helper_dir.mkdir()
     helper = helper_dir / "driver_helper.py"
@@ -1752,7 +1744,6 @@ def _helper_stale_helper_project(
     monkeypatch.setenv("PYTHONPATH", str(helper_dir))
     monkeypatch.syspath_prepend(helper_dir)
     monkeypatch.syspath_prepend(root)
-    _helper_keep_new_files(monkeypatch)
     return root, bytecode
 
 
@@ -1760,8 +1751,9 @@ def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
     """The manager's run of main uses the helper's bytecode, which CPython's own check
-    accepts though its source now imports click. Kept names are reused while that bytecode
-    stays; removing it, with the source unchanged, probes again and the source's import counts."""
+    accepts though its source now imports click. Each check probes the manager again: while that
+    bytecode stays, the run imports no click; once it is removed, with the source unchanged, the
+    source's import counts. The worker and the trackers keep their names."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
     root, bytecode = _helper_stale_helper_project(tmp_path, monkeypatch, "import driver_helper\n")
     spy = mocker.spy(loaded_source, "_probe_children")
@@ -1769,10 +1761,11 @@ def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
         assert (
             loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
         ), "the accepted bytecode imports no click"
-    assert spy.call_count == 1, "unchanged files reuse the kept names"
+    assert spy.call_count == 2, "each check probes the manager"
+    assert set(spy.call_args.args[0]) == {"manager"}, "the worker and the trackers keep their names"
     bytecode.unlink()
     _assert_hidden(root, (), [item])
-    assert spy.call_count == 2, "the removed bytecode probes the manager again"
+    assert spy.call_count == 3, "the removed bytecode is measured by the next manager probe"
     assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
 
 
@@ -1870,7 +1863,6 @@ def test_a_main_module_runs_the_bytecode_where_its_manager_looks(
     root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
     monkeypatch.syspath_prepend(mains)
     monkeypatch.syspath_prepend(root)
-    _helper_keep_new_files(monkeypatch)
     spy = mocker.spy(loaded_source, "_probe_children")
     assert (
         loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
@@ -1895,8 +1887,7 @@ def _helper_stale_main_module(
     """A project with a harmless root `click/`, run by a main module name from outside it.
     Main's source imports click; its bytecode, where `py_compile` puts it, is of `pass` padded
     to the same size with the mtime put back (`_helper_compile_stale`), which CPython's own
-    check accepts and runs instead. Returns the root, main's source and that bytecode file; new
-    files can be kept."""
+    check accepts and runs instead. Returns the root, main's source and that bytecode file."""
     mains = tmp_path / "mains"
     mains.mkdir()
     main = mains / f"pivot_touched_main_{uuid.uuid4().hex}.py"
@@ -1908,7 +1899,6 @@ def _helper_stale_main_module(
     root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
     monkeypatch.syspath_prepend(mains)
     monkeypatch.syspath_prepend(root)
-    _helper_keep_new_files(monkeypatch)
     return root, main, bytecode
 
 
@@ -1975,7 +1965,6 @@ def test_a_data_file_main_reads_changed_between_checks_is_probed_again(
         loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
     )
     root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
-    _helper_keep_new_files(monkeypatch)
     spy = mocker.spy(loaded_source, "_probe_children")
     assert (
         loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
@@ -1985,13 +1974,46 @@ def test_a_data_file_main_reads_changed_between_checks_is_probed_again(
     assert "manager" in spy.call_args.args[0], "the manager is probed again"
 
 
+def test_a_worker_import_of_user_code_is_measured_at_each_check(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A loader module of the pipeline, outside the project and every library, holds
+    `_SWITCHED_MAIN`, with its bytecode already written, as a module imported before has it.
+    The worker imports it, so the worker's names depend on user code, which can read any file,
+    and are not kept. The first check, while the data file holds 0, allows the root's `click/`;
+    once only that file holds 1, the next check probes the worker again and refuses `click/`.
+    The trackers, which import library code alone, keep their names."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    loader_dir = tmp_path / "loaders"
+    loader_dir.mkdir()
+    switch = loader_dir / "switch.txt"
+    switch.write_text("0")
+    module = f"pivot_switched_loader_{uuid.uuid4().hex}"
+    source = loader_dir / f"{module}.py"
+    source.write_text(_SWITCHED_MAIN)
+    py_compile.compile(str(source), invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+    monkeypatch.setattr(loaded_source, "_main_preparation", lambda: dict[str, str]())
+    root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
+    monkeypatch.syspath_prepend(loader_dir)
+    monkeypatch.syspath_prepend(root)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, (module,), executor_core.POOL_CHILDREN)
+        is None
+    ), "the worker read 0 and imported no click"
+    switch.write_text("1")
+    _assert_hidden(root, (module,), [item])
+    assert set(spy.call_args.args[0]) == {"manager", "worker"}, "the trackers keep their names"
+
+
 def test_kept_names_follow_a_later_change_of_the_inherited_environment(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Main imports `html` only in safe-path mode. Two checks with no
-    `PYTHONSAFEPATH` keep the names of one probe. Once this process sets `PYTHONSAFEPATH=1`,
-    its own `sys.flags` unchanged, the next manager inherits it and starts in safe-path mode:
-    the next check probes the manager again and refuses the root's html.py."""
+    """Main imports `html` only in safe-path mode. Two checks with no `PYTHONSAFEPATH` probe
+    the worker and the trackers once, and the manager at each check. Once this process sets
+    `PYTHONSAFEPATH=1`, its own `sys.flags` unchanged, the next manager inherits it and starts in
+    safe-path mode: the next check refuses the root's html.py, and measures the worker's and the
+    trackers' names again, which it keeps by the environment."""
     item = f"html.py would replace module 'html' ({_hidden_description('html')})"
     main = tmp_path / "main.py"
     main.write_text("import sys\nif sys.flags.safe_path:\n    import html\n")
@@ -2000,17 +2022,19 @@ def test_kept_names_follow_a_later_change_of_the_inherited_environment(
     )
     root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
     monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
-    _helper_keep_new_files(monkeypatch)
     spy = mocker.spy(loaded_source, "_probe_children")
     for _ in range(2):
         assert (
             loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
         ), "a manager that starts without safe-path mode imports no html"
-    assert spy.call_count == 1, "an unchanged environment reuses the kept names"
+    assert spy.call_count == 2, "each check probes the manager"
+    assert set(spy.call_args.args[0]) == {"manager"}, "an unchanged environment keeps the rest"
     monkeypatch.setenv("PYTHONSAFEPATH", "1")
     _assert_hidden(root, (), [item])
-    assert spy.call_count == 2, "the changed environment probes again"
-    assert "manager" in spy.call_args.args[0], "the manager is probed again"
+    assert spy.call_count == 3, "the changed environment probes again"
+    assert set(spy.call_args.args[0]) == {"manager", "worker", "trackers"}, (
+        "the changed environment probes every child"
+    )
 
 
 @final
@@ -2044,7 +2068,6 @@ def test_probes_start_in_the_environment_the_check_read(
     )
     root = _hidden_project(tmp_path, monkeypatch, {"html.py": ""})
     monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
-    _helper_keep_new_files(monkeypatch)
     spy = mocker.spy(loaded_source, "_probe_children")
     with monkeypatch.context() as patched:
         late = _LateSafePathRun(patched)
@@ -2721,15 +2744,18 @@ def test_an_unlistable_folder_gives_no_candidate(
 def test_child_names_are_cached_across_pool_starts(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Row 34: two checks of html and colorsys start each kind of child's probe only once."""
+    """Row 34: two checks of html and colorsys start one worker probe and one tracker probe,
+    and one manager probe for each check."""
     root = _hidden_project(tmp_path, monkeypatch, {"html/__init__.py": "", "colorsys.py": ""})
     spy = mocker.spy(loaded_source, "_probe_children")
     for _ in range(2):
         assert (
             loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
         )
-    assert spy.call_count == 1
-    assert set(spy.call_args.args[0]) == {"manager", "worker", "trackers"}
+    assert [set(call.args[0]) for call in spy.call_args_list] == [
+        {"manager", "worker", "trackers"},
+        {"manager"},
+    ]
 
 
 def test_pool_cleanup_does_not_refuse_a_project_again(
