@@ -561,9 +561,11 @@ class PushSummary(TransferSummary):
 
 class RowsToPush(NamedTuple):
     """What a push's row step would do (``push_dry_run``), each in target order: the stages whose
-    rows it would push (each with a lock and a local row at its lock's key), and the ``failed``
-    push of each stage whose records cannot be read, as ``run_cache.stage_row`` returned it and
-    ``push`` returns it too, naming what and why."""
+    rows it would push (each with a lock, a local row at its lock's key and objects it can send),
+    and the ``failed`` push of each stage whose records cannot be read, as ``run_cache.stage_row``
+    returned it, or whose objects it cannot send, with or without a row, as
+    ``run_cache.stage_object_uploads`` says why; ``push`` returns each of these failed too,
+    naming what and why in the same words."""
 
     stages: list[str]
     failed: dict[str, run_cache_mod.RowPush]
@@ -814,14 +816,15 @@ def push_dry_run(
     """What ``push`` would do, uploading nothing and leaving the remote index as it is:
     ``transferred`` counts the objects it would upload, ``failed`` and ``errors`` the objects
     it could not send, and, with ``run_cache``, ``rows`` the stages whose rows it would push and
-    each whose row push would fail.
+    each whose row push would fail (``_rows_to_push``).
 
     ``state_db`` is read only, None when the project has none. Its index answers for the
-    remote as it does for ``push``: unless it records another URL for this remote, which
-    ``push`` would clear first. A directory listing ``push`` would store in the cache from its
-    committed file before sending it is not stored, and counts as the cache's. Reading a lock
-    an older pivot wrote stores the listings it holds inline in the cache, creating the cache
-    directory when there is none, as every command that reads such a lock does.
+    remote as it does for ``push``'s object transfer: unless it records another URL for this
+    remote, which ``push`` would clear first. The row step asks the remote itself, as ``push``'s
+    does. A directory listing ``push`` would store in the cache from its committed file before
+    sending it is not stored, and counts as the cache's. Reading a lock an older pivot wrote
+    stores the listings it holds inline in the cache, creating the cache directory when there is
+    none, as every command that reads such a lock does.
     """
     unstored = set[str]()
     hashes = _push_hashes(cache_dir, state_dir, targets, all_stages, templates, unstored)
@@ -850,31 +853,88 @@ def push_dry_run(
         summary["rows"] = (
             RowsToPush([], {})
             if all_stages is None
-            else _rows_to_push(targets, all_stages, state_dir, cache_dir, unstored)
+            else asyncio.run(
+                _rows_to_push(
+                    targets,
+                    all_stages,
+                    state_dir,
+                    cache_dir,
+                    remote,
+                    jobs if jobs is not None else config.get_remote_jobs(),
+                    unstored,
+                )
+            )
         )
     return summary
 
 
-def _rows_to_push(
+async def _rows_to_push(
     targets: list[str] | None,
     all_stages: dict[str, RegistryStageInfo],
     state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    remote: protocol.RemoteStorage,
+    jobs: int,
     unstored: set[str],
 ) -> RowsToPush:
-    """What a push of the rows of ``targets`` (``row_stages``) would do, each stage read as
-    ``push`` reads it (``_stage_row``), writing nothing (``unstored``): it would push the row of
-    a stage with a lock and a local row at its lock's key, and fail the push of a stage whose
-    lock, directory listing or local row cannot be read."""
-    stages = list[str]()
-    failed = dict[str, run_cache_mod.RowPush]()
+    """What a push of the rows of ``targets`` (``row_stages``) would do, writing nothing. Each
+    stage is read as ``push`` reads it (``_stage_row``; ``unstored`` takes each listing the push
+    would store), and the objects of each stage with a lock, with or without a row to push, are
+    asked of the remote and the cache as ``push`` sends them (``run_cache.stage_object_uploads``),
+    the stages at once as ``run_cache.push_slots`` shares ``jobs`` between them. It would push the
+    row of a stage with a lock, a local row at its lock's key and objects it can send, and fail the
+    push of a stage whose lock, directory listing or local row cannot be read, or whose objects it
+    cannot send."""
+    read = dict[str, run_cache_mod.StageRow | run_cache_mod.RowPush]()
     for stage_name in row_stages(targets, all_stages):
         row = _stage_row(stage_name, all_stages, state_dir, cache_dir, unstored=unstored)
+        if row is not None:
+            read[stage_name] = row
+    locked = {
+        stage_name: row
+        for stage_name, row in read.items()
+        if isinstance(row, run_cache_mod.StageRow)
+    }
+    slots = run_cache_mod.push_slots(jobs)
+    limiter = asyncio.Semaphore(slots.stages)
+    files_dir = cache_dir / "files"
+    causes = await asyncio.gather(
+        *(
+            _objects_unsendable(limiter, remote, files_dir, row.objects, slots.jobs, unstored)
+            for row in locked.values()
+        )
+    )
+    unsendable = {
+        stage_name: why for stage_name, why in zip(locked, causes, strict=True) if why is not None
+    }
+    stages = list[str]()
+    failed = dict[str, run_cache_mod.RowPush]()
+    for stage_name, row in read.items():
         if isinstance(row, run_cache_mod.RowPush):
             failed[stage_name] = row
-        elif row is not None and row.entry is not None:
+        elif stage_name in unsendable:
+            failed[stage_name] = run_cache_mod.RowPush("failed", 0, unsendable[stage_name])
+        elif row.entry is not None:
             stages.append(stage_name)
     return RowsToPush(stages, failed)
+
+
+async def _objects_unsendable(
+    limiter: asyncio.Semaphore,
+    remote: protocol.RemoteStorage,
+    files_dir: pathlib.Path,
+    objects: list[str],
+    jobs: int,
+    unstored: set[str],
+) -> str | None:
+    """Why a push could not send ``objects`` (a stage's) to ``remote`` from the cache at
+    ``files_dir`` (``run_cache.stage_object_uploads``, ``jobs`` requests at once), once
+    ``limiter`` lets the stage go; None when it could."""
+    async with limiter:
+        uploads = await run_cache_mod.stage_object_uploads(
+            remote, files_dir, objects, jobs, unstored=unstored
+        )
+    return uploads if isinstance(uploads, str) else None
 
 
 def _locked_stage_names(stages_dir: pathlib.Path) -> set[str]:

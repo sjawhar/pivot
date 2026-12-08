@@ -1390,16 +1390,24 @@ def test_push_sends_only_the_row_of_the_stage_s_current_lock(
 def test_a_push_with_no_files_still_pushes_rows(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
-    """B46: clone A pushed its objects, then lost its local cache; `pivot push
+    """B46 (and P20e): clone A pushed its objects, then lost its local cache; `pivot push
     --remote-run-cache` has no file to push, says so, and still pushes each stage's row, whose
-    objects the remote holds."""
+    objects the remote holds. Its dry run before it, with those objects on the remote alone,
+    would push each stage's row, exits 0 and writes no row."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _ran_chain(bucket, tmp_path)
     _push(made.a, made, bucket.remote.env)
     shutil.rmtree(made.a / ".pivot" / "cache" / "files")
 
+    dry = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "--dry-run")
+    rows_after_dry = _bucket_keys(bucket, f"{_PREFIX}ac/")
     lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache")
 
+    assert "No files to push" in dry, dry
+    assert [line for line in dry if line.startswith("Would push ")] == [
+        "Would push run-cache rows to 'origin': " + ", ".join(_CHAIN)
+    ], dry
+    assert rows_after_dry == [], "the dry run writes no row"
     assert lines == ["No files to push", rows_line("origin", created=3)]
     assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, _CHAIN)
 

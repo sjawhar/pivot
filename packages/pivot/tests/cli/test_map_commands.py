@@ -1101,24 +1101,34 @@ def _cache_bytes(root: pathlib.Path) -> dict[str, bytes]:
 
 @pytest.mark.usefixtures("moto_services")
 @pytest.mark.parametrize(
-    "args",
+    ("args", "row_lines"),
     [
-        ("pull", "--dry-run", "p/cut"),
-        ("fetch", "--dry-run", "p/cut"),
-        ("push", "--dry-run", "p/cut"),
-        ("pull", "--dry-run", "p/plan"),
-        ("pull", "--dry-run"),
-        ("fetch", "--dry-run"),
-        ("push", "--dry-run", "p/plan"),
+        pytest.param(("pull", "--dry-run", "p/cut"), [], id="pull-mapped-stage"),
+        pytest.param(("fetch", "--dry-run", "p/cut"), [], id="fetch-mapped-stage"),
+        pytest.param(("push", "--dry-run", "p/cut"), [], id="push-mapped-stage"),
+        pytest.param(("pull", "--dry-run", "p/plan"), [], id="pull-producer"),
+        pytest.param(("pull", "--dry-run"), [], id="pull-all"),
+        pytest.param(("fetch", "--dry-run"), [], id="fetch-all"),
+        pytest.param(("push", "--dry-run", "p/plan"), [], id="push-producer"),
+        pytest.param(
+            ("push", "--remote-run-cache", "--dry-run", "p/plan"),
+            ["Would push no run-cache rows to 'origin'"],
+            id="push-producer-rows",
+        ),
     ],
 )
 def test_a_dry_run_reads_a_committed_listing_without_caching_it(
-    tmp_path: pathlib.Path, moto_services: dict[str, str], args: tuple[str, ...]
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    args: tuple[str, ...],
+    row_lines: list[str],
 ) -> None:
     """A clone holds p/plan's committed listing and nothing in its cache. A dry run of the
     mapped stage, of the directory output it is mapped over, or of every referenced object,
     reads that listing without storing it as a cache object: the cache is byte for byte as it
-    was."""
+    was. A push dry run with --remote-run-cache reads it so for p/plan's row too, and asks the
+    remote itself for p/plan's objects, which it holds: the clone has no local row, so it would
+    push no row, and it fails none."""
     root, home = _project(tmp_path, {"a": 1, "b": 2})
     env = _s3_remote(root, home, moto_services["s3"])
     _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
@@ -1126,9 +1136,45 @@ def test_a_dry_run_reads_a_committed_listing_without_caching_it(
     clone = _clone(root, home, tmp_path / "clone")
     before = _cache_bytes(clone)
 
-    _ok(helpers.run_pivot(clone, home, *args, extra_env=env))
+    proc = helpers.run_pivot(clone, home, *args, extra_env=env)
 
+    _ok(proc)
     assert _cache_bytes(clone) == before
+    assert [line for line in proc.stdout.splitlines() if "run-cache rows" in line] == row_lines
+
+
+@pytest.mark.usefixtures("moto_services")
+def test_a_row_enabled_push_dry_run_counts_a_committed_listing_the_push_would_cache(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """P20g: the mapped project ran and pushed nothing; then its cache lost p/plan's listing,
+    whose committed file stays beside the lock, and kept the objects of the directory's files.
+    `pivot push --remote-run-cache --dry-run p/plan` counts that listing as the cache's, as the
+    push that follows stores it there from the committed file before sending it: the dry run
+    would push p/plan's row, exits 0, stores nothing in the cache and writes nothing on the
+    remote; the push then sends the listing and creates the row."""
+    root, home = _project(tmp_path, {"a": 1, "b": 2})
+    env = _s3_remote(root, home, moto_services["s3"])
+    _ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    listing_hash = map_removal_project.drop_cached_listing(root)
+    before = _cache_bytes(root)
+
+    dry = helpers.run_pivot(
+        root, home, "push", "--remote-run-cache", "--dry-run", "p/plan", extra_env=env
+    )
+    cache_after_dry = _cache_bytes(root)
+    remote_after_dry = _remote_keys(root, home, env, "")
+    pushed = helpers.run_pivot(root, home, "push", "--remote-run-cache", "p/plan", extra_env=env)
+
+    _ok(dry)
+    assert [line for line in dry.stdout.splitlines() if "run-cache rows" in line] == [
+        "Would push run-cache rows to 'origin': p/plan"
+    ], dry.stdout
+    assert cache_after_dry == before, "the dry run stores nothing in the cache"
+    assert remote_after_dry == [], "the dry run writes nothing on the remote"
+    _ok(pushed)
+    assert _pushed_rows(pushed, root, home, env) == _Rows(_rows_line(created=1), ["p/plan"])
+    assert listing_hash in _remote_objects(root, home, env)
 
 
 @pytest.mark.usefixtures("moto_services")

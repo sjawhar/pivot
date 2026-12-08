@@ -7,7 +7,8 @@ JSON) and a `.status` file holding its HTTP status code. The bucket name is repl
 `test_gcs_stub.py` serves each answer from a local stand-in of the API (`_captured`,
 `_captured_missing`).
 
-The requests, in order, on one object name `<prefix>/row.json`:
+The requests, in order, each on the object `<prefix>/row.json` (`<row>`) except `get-missing`,
+which reads `<prefix>/none.json`, an object name that does not exist:
 
 | Answer | Request | Status |
 | --- | --- | --- |

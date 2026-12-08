@@ -28,7 +28,7 @@ from pivot.remote import config as remote_config
 from pivot.storage import cache, listing, lock, state
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Collection, Iterable, Mapping
 
     from pivot.remote import protocol
 
@@ -671,6 +671,34 @@ async def _upload(
     return safe_detail(f"object {first['hash']} could not be uploaded: {error}")
 
 
+async def stage_object_uploads(
+    remote: protocol.RemoteStorage,
+    cache_dir: pathlib.Path,
+    hashes: list[str],
+    jobs: int,
+    *,
+    unstored: Collection[str] = (),
+) -> list[tuple[pathlib.Path, str]] | str:
+    """The uploads that leave the remote holding each of ``hashes`` (a stage's objects): the
+    (cache file, hash) of each one the remote itself says it lacks (``_lacking``, ``jobs``
+    requests at once, never the ``remote:`` index) and the cache at ``cache_dir`` (the object
+    root) holds; or why they cannot all be sent: the remote could not say, or one is in neither.
+    A hash of ``unstored``, a directory listing a dry run leaves out of the cache that the push
+    stores there from its committed file first (``blobs.stage_objects``), counts as the cache's
+    and gives no upload. A row push sends these uploads (``push_row``), and its dry run
+    (``sync.push_dry_run``) names the same cause."""
+    lacking = await _lacking(remote, hashes, jobs, "the stage's objects")
+    if isinstance(lacking, str):
+        return lacking
+    uploads, absent = _in_cache(
+        cache_dir, [content_hash for content_hash in lacking if content_hash not in unstored]
+    )
+    if absent:
+        noun, verb = ("object", "is") if len(absent) == 1 else ("objects", "are")
+        return f"{noun} {_named(absent)} {verb} in neither the local cache nor the remote"
+    return uploads
+
+
 async def _send_stage_objects(
     remote: protocol.RemoteStorage,
     cache_dir: pathlib.Path,
@@ -679,14 +707,11 @@ async def _send_stage_objects(
     sent: set[str],
 ) -> str | None:
     """Send from the cache each of ``hashes`` (a stage's objects) the remote lacks: None once
-    the remote holds them all, else why not. Nothing is sent when one is in neither."""
-    lacking = await _lacking(remote, hashes, jobs, "the stage's objects")
-    if isinstance(lacking, str):
-        return lacking
-    uploads, absent = _in_cache(cache_dir, lacking)
-    if absent:
-        noun, verb = ("object", "is") if len(absent) == 1 else ("objects", "are")
-        return f"{noun} {_named(absent)} {verb} in neither the local cache nor the remote"
+    the remote holds them all, else why not (``stage_object_uploads``). Nothing is sent when one
+    is in neither."""
+    uploads = await stage_object_uploads(remote, cache_dir, hashes, jobs)
+    if isinstance(uploads, str):
+        return uploads
     return await _upload(remote, uploads, jobs, sent)
 
 
