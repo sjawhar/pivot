@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import pathlib
+
+import pytest
 
 from pivot import dag, loaders
 from pivot.engine import graph as engine_graph
@@ -796,3 +800,100 @@ def test_render_mermaid_artifact_edges_match_data_flow() -> None:
     # NOT reversed
     reverse_edge = f"    {node_map['output.csv']}-->{node_map['input.csv']}"
     assert reverse_edge not in result, f"Unexpected reverse edge {reverse_edge}"
+
+
+# =============================================================================
+# DOT node naming tests (exact output)
+# =============================================================================
+
+_DOT_SIDES = (pytest.param(False, id="artifacts"), pytest.param(True, id="stages"))
+
+
+def _helper_dot_view(
+    nodes: list[str], edges: list[tuple[str, str]], *, stages: bool
+) -> engine_graph.GraphView:
+    """A view with ``nodes`` and ``edges`` on the side ``stages`` selects; the other has a node."""
+    if stages:
+        return engine_graph.GraphView(
+            stages=nodes, artifacts=["unselected"], stage_edges=edges, artifact_edges=[]
+        )
+    return engine_graph.GraphView(
+        stages=["unselected"], artifacts=nodes, stage_edges=[], artifact_edges=edges
+    )
+
+
+@pytest.mark.parametrize("stages", _DOT_SIDES)
+def test_render_dot_selected_side_without_nodes_ignores_its_edges(stages: bool) -> None:
+    """A selected side with edges but no nodes renders as an empty digraph."""
+    view = _helper_dot_view([], [("a", "b")], stages=stages)
+
+    assert dag.render_dot(view, stages=stages) == "digraph {\n}"
+
+
+@pytest.mark.parametrize("stages", _DOT_SIDES)
+def test_render_dot_names_nodes_by_quoted_escaped_labels(stages: bool) -> None:
+    """Each edge shows once in first-seen order, then each node no edge names, sorted."""
+    hostile = 'q"\\|\t\n\x1b\u202e'
+    view = _helper_dot_view(
+        ["sink", "solo", hostile, "alpha"],
+        [("sink", "edge-only"), (hostile, "sink"), ("sink", "edge-only")],
+        stages=stages,
+    )
+    before = copy.deepcopy(view)
+
+    assert dag.render_dot(view, stages=stages) == "\n".join(
+        [
+            "digraph {",
+            '    "sink" -> "edge-only"',
+            r'    "q\"\\\|\\x09\\x0a\\x1b\\u202e" -> "sink"',
+            '    "alpha"',
+            '    "solo"',
+            "}",
+        ]
+    )
+    assert view == before, "Rendering should leave the view unchanged"
+
+
+@pytest.mark.parametrize("stages", _DOT_SIDES)
+def test_render_dot_names_every_node_by_id_when_escaped_labels_collide(stages: bool) -> None:
+    """Every label, edge-only ones included, is declared as node<n> in sorted order, then each
+    edge shows once in first-seen order, so labels that escape alike stay two nodes."""
+    line_feed = 'a"|\nb'
+    written_out = 'a"|\\x0ab'
+    view = _helper_dot_view(
+        ["sink", written_out, "alone", line_feed],
+        [("sink", "edge-only"), (line_feed, "sink"), (written_out, "sink"), (line_feed, "sink")],
+        stages=stages,
+    )
+    before = copy.deepcopy(view)
+
+    assert dag.render_dot(view, stages=stages) == "\n".join(
+        [
+            "digraph {",
+            r'    node1 [label="a\"\|\\x0ab"]',
+            r'    node2 [label="a\"\|\\x0ab"]',
+            '    node3 [label="alone"]',
+            '    node4 [label="edge-only"]',
+            '    node5 [label="sink"]',
+            "    node5 -> node4",
+            "    node1 -> node5",
+            "    node2 -> node5",
+            "}",
+        ]
+    )
+    assert view == before, "Rendering should leave the view unchanged"
+
+
+@pytest.mark.parametrize("stages", _DOT_SIDES)
+def test_render_dot_reads_list_shaped_edges_of_a_json_decoded_view(stages: bool) -> None:
+    """A view read back from JSON, each edge a list, renders as its tuple-edged original."""
+    view = _helper_dot_view(
+        ["sink", "solo", "alone"],
+        [("sink", "edge-only"), ("solo", "sink"), ("sink", "edge-only")],
+        stages=stages,
+    )
+    decoded: engine_graph.GraphView = json.loads(json.dumps(view))
+
+    assert dag.render_dot(decoded, stages=stages) == "\n".join(
+        ["digraph {", '    "sink" -> "edge-only"', '    "solo" -> "sink"', '    "alone"', "}"]
+    )

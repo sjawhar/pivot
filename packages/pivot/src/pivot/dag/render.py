@@ -364,33 +364,27 @@ def render_dot(view: GraphView, stages: bool = False) -> str:
         return "digraph {\n}"
 
     lines = ["digraph {"]
-    shown = {label: _escape_dot_label(label) for label in set(nodes).union(*edges)}
+    named = set[str]().union(*edges)
+    shown = {label: _escape_dot_label(label) for label in named.union(nodes)}
 
     if len(set(shown.values())) < len(shown):
         # Two labels show alike, so a quoted label would name one node for both: name each node
-        # by an ID of its own instead, and show its label as an attribute
+        # by an ID of its own instead, declared with its label as an attribute
         ids = {label: f"node{i}" for i, label in enumerate(sorted(shown), 1)}
-        lines.extend(f'    {ids[label]} [label="{shown[label]}"]' for label in sorted(shown))
-        lines.extend(f"    {ids[src]} -> {ids[dst]}" for src, dst in dict.fromkeys(edges))
-        lines.append("}")
-        return "\n".join(lines)
+        lines.extend(f'    {ids[label]} [label="{shown[label]}"]' for label in ids)
+        named.update(ids)
+    else:
+        ids = {label: f'"{escaped}"' for label, escaped in shown.items()}
 
-    # Emit edges (DOT auto-creates nodes from edges)
     seen_edges = set[tuple[str, str]]()
-    emitted_nodes = set[str]()
-
     for src, dst in edges:
         if (src, dst) in seen_edges:
             continue
         seen_edges.add((src, dst))
-        lines.append(f'    "{shown[src]}" -> "{shown[dst]}"')
-        emitted_nodes.add(src)
-        emitted_nodes.add(dst)
+        lines.append(f"    {ids[src]} -> {ids[dst]}")
 
-    # Emit isolated nodes (no edges)
-    for label in sorted(nodes):
-        if label not in emitted_nodes:
-            lines.append(f'    "{shown[label]}"')
-
+    # DOT creates each node an edge or a declaration names, so only a node neither names needs
+    # a line of its own
+    lines.extend(f"    {ids[label]}" for label in sorted(nodes) if label not in named)
     lines.append("}")
     return "\n".join(lines)
