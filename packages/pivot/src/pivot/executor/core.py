@@ -1900,9 +1900,9 @@ def _sent_submodules(
     for name in names:
         package, _, attribute = name.rpartition(".")
         parent = sys.modules.get(package)
-        if not isinstance(parent, _stdlib_types.ModuleType):
+        if not issubclass(type(parent), _stdlib_types.ModuleType):
             continue
-        module = fingerprint.bound_submodule(parent, attribute)
+        module = fingerprint.bound_submodule(cast("_stdlib_types.ModuleType", parent), attribute)
         if module is None:
             continue
         if not loaded_source.pickled_by_value(name, by_value):

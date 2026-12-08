@@ -66,7 +66,7 @@ import tokenize
 import types
 import warnings
 import weakref
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard, cast
 
 import cloudpickle
 import xxhash
@@ -88,6 +88,11 @@ class _RawDictGet(Protocol):
 _DICT_GET = cast("_RawDictGet", dict.get)
 _DICT_VALUES = cast("Callable[[Any], Iterable[object]]", dict.values)
 _TUPLE_ITER = cast("Callable[[Any], Iterator[object]]", tuple.__iter__)
+
+
+def _is_real_module(obj: object) -> TypeGuard[types.ModuleType]:
+    """Exclude proxies, such as `_cffi_backend.Lib`, that fake a module's `__class__`."""
+    return issubclass(type(obj), types.ModuleType)
 
 
 class _Loaded(NamedTuple):
@@ -403,8 +408,6 @@ _WALL_AT_BOOT_ON_IMPORT_NS = (
 _OVERLAP = "the same module object ran overlapping executions"
 _UNKNOWN_SOURCE = "pivot did not record the bytes that compiled this code"
 _FAILED_EXECUTION = "the module's loader execution failed"
-# How many objects one declaration walk visits (`_declarations`).
-_DECLARATION_VISITS = 100_000
 # The C type of `functools.lru_cache` wrappers, read from an instance: it has no public name.
 _LRU_CACHE_TYPE: type = type(functools.cache(len))
 
@@ -756,7 +759,7 @@ def record(
     resident = active[1].module() if active is not None else sys.modules.get(module)
     _claim(
         loaded,
-        resident if isinstance(resident, types.ModuleType) else None,
+        resident if _is_real_module(resident) else None,
         kind=_ClaimKind.RECORDER if recorder else _ClaimKind.COMPILATION,
         prepared=prepared,
     )
@@ -841,24 +844,30 @@ def record_modules(names: Iterable[str]) -> None:
     An exact Pivot source loader's unexecuted module is left unclaimed until its recorder runs.
     A module any other loader loaded is left to `record_unseen_modules`.
     """
+    state = _snapshot()
+    seen_objects = state.objects
+    ignored = list[tuple[str, types.ModuleType]]()
     for name in names:
         module = sys.modules.get(name)
-        if not isinstance(module, types.ModuleType) or not _needs_record(name, module):
+        if seen_objects.get(name) is module:
+            continue
+        if not _is_real_module(module) or not _needs_record(name, module, state):
             continue
         filename = _module_file(module) if fingerprint.is_user_code(module) else None
         if filename is None:
-            _claim_object(name, module)
+            ignored.append((name, module))
             continue
         path = os.path.realpath(filename)
-        state = _snapshot()
         existing = state.by_module.get(name)
         if existing is not None and existing.path == path:
             _claim_object(name, module, transfer=existing)
+            state = _snapshot()
+            seen_objects = state.objects
             continue
         discovery = sys.modules.get("pivot.discovery")
-        loader = getattr(vars(module).get("__spec__"), "loader", None)
-        if not isinstance(discovery, types.ModuleType) or (
-            type(loader) is not vars(discovery).get("_RecordingLoader")
+        loader = getattr(fingerprint.module_namespace(module).get("__spec__"), "loader", None)
+        if not _is_real_module(discovery) or (
+            type(loader) is not fingerprint.module_namespace(discovery).get("_RecordingLoader")
         ):
             continue
         _claim(
@@ -866,6 +875,10 @@ def record_modules(names: Iterable[str]) -> None:
             module,
             kind=_ClaimKind.PROVISIONAL,
         )
+        state = _snapshot()
+        seen_objects = state.objects
+    if ignored:
+        _claim_ignored_objects(ignored)
 
 
 def record_user_modules() -> None:
@@ -887,14 +900,18 @@ def record_unseen_modules() -> None:
     loaded it; `prune` forgets these records when the import session ends, so the next discovery
     judges the modules again.
     """
+    seen_objects = _snapshot().objects
+    ignored = list[tuple[str, types.ModuleType]]()
     started = _process_start_ns()
     for name in list(sys.modules):
         module = sys.modules.get(name)
-        if not isinstance(module, types.ModuleType) or not _needs_record(name, module):
+        if seen_objects.get(name) is module:
+            continue
+        if not _is_real_module(module) or not _needs_record(name, module, _snapshot()):
             continue
         filename = _module_file(module) if fingerprint.is_user_code(module) else None
         if filename is None:
-            _claim_object(name, module)
+            ignored.append((name, module))
             continue
         data, why = _verified_source(module, filename, started)
         _claim(
@@ -909,6 +926,8 @@ def record_unseen_modules() -> None:
             module,
             kind=_ClaimKind.FALLBACK,
         )
+    if ignored:
+        _claim_ignored_objects(ignored)
 
 
 def _unseen_reason(why: str) -> str:
@@ -937,7 +956,7 @@ def prune() -> None:
         for name, loaded in state.by_module.items():
             owner = state.objects.get(name)
             resident = sys.modules.get(name)
-            filename = _module_file(resident) if isinstance(resident, types.ModuleType) else None
+            filename = _module_file(resident) if _is_real_module(resident) else None
             if name in state.unseen or (
                 resident is not owner
                 if owner is not None
@@ -1004,7 +1023,7 @@ def prune() -> None:
 def note_held_modules(modules: Iterable[tuple[str, object]]) -> None:
     """Keep the modules `sys.modules` holds as an import session starts (`check_worker_imports`)."""
     global _held
-    _held = {name: module for name, module in modules if isinstance(module, types.ModuleType)}
+    _held = {name: module for name, module in modules if _is_real_module(module)}
 
 
 def digest(file: str) -> str | None:
@@ -1139,7 +1158,7 @@ def getsource(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool 
     if lines is None:
         raise OSError("could not decode recorded source")
     _pin(witness.loaded, lines)
-    if isinstance(target, types.ModuleType):
+    if _is_real_module(target):
         return "".join(lines)
     if isinstance(target, type):
         first = witness.line
@@ -1344,7 +1363,7 @@ def _suspect_origin(
     module = sys.modules.get(name)
     if (
         name == "__main__"
-        or module is None
+        or not _is_real_module(module)
         or held_modules.get(name) is not module
         or pickled_by_value(name, by_value)
     ):
@@ -1542,74 +1561,95 @@ def _manifest_modules(
     return used
 
 
-def _needs_record(name: str, module: types.ModuleType) -> bool:
-    if _snapshot().objects.get(name) is module:
+def _needs_record(name: str, module: types.ModuleType, state: _Payload) -> bool:
+    if not _is_real_module(module) or state.objects.get(name) is module:
         return False
     discovery = sys.modules.get("pivot.discovery")
-    namespace = vars(module)
+    namespace = fingerprint.module_namespace(module)
     loader = getattr(namespace.get("__spec__"), "loader", None)
     # _ProjectSourceLoader.get_code records compiled bytes before returning code for exec.
     # exec installs __builtins__ before the body runs (module_from_spec lacks it on Python
     # 3.13.5); see test_only_an_unexecuted_exact_pivot_source_loader_is_deferred.
     return not (
-        isinstance(discovery, types.ModuleType)
-        and type(loader) is vars(discovery).get("_ProjectSourceLoader")
+        _is_real_module(discovery)
+        and type(loader) is fingerprint.module_namespace(discovery).get("_ProjectSourceLoader")
         and "__builtins__" not in namespace
     )
 
 
-def _claim_object(name: str, module: types.ModuleType, *, transfer: _Loaded | None = None) -> None:
+def _claim_ignored_objects(ignored: list[tuple[str, types.ModuleType]]) -> None:
+    """Remember ignored residents without granting source authority or allocating owners."""
+    for change in _update():
+        state = change.state
+        objects = dict(state.objects)
+        replaced = dict[str, _Loaded]()
+        changed = False
+        for name, module in ignored:
+            if sys.modules.get(name) is not module or objects.get(name) is module:
+                continue
+            if not _needs_record(name, module, state):
+                continue
+            if fingerprint.is_user_code(module) and _module_file(module) is not None:
+                continue
+            objects[name] = module
+            changed = True
+            if name in state.by_module:
+                replaced[name] = state.by_module[name]
+        if not changed:
+            return
+        if not replaced:
+            change.candidate = dataclasses.replace(state, objects=_mapping(objects))
+            continue
+        modules = dict(state.by_module)
+        aliases = dict(state.by_file)
+        pins = dict(state.pins)
+        claims = dict(state.claims)
+        for name, loaded in replaced.items():
+            del modules[name]
+            claims.pop(name, None)
+            for key in (loaded.filename, loaded.path):
+                if aliases.get(key) is loaded:
+                    del aliases[key]
+                    pins.pop(key, None)
+        change.candidate = _authority(
+            state,
+            objects=_mapping(objects),
+            by_module=_mapping(modules),
+            by_file=_mapping(aliases),
+            pins=_mapping(pins),
+            claims=_mapping(claims),
+            unseen=state.unseen.difference(replaced),
+        )
+
+
+def _claim_object(name: str, module: types.ModuleType, *, transfer: _Loaded) -> None:
     for change in _update():
         state = change.state
         if sys.modules.get(name) is not module or state.objects.get(name) is module:
             return
-        if transfer is not None and state.by_module.get(name) is not transfer:
-            return
-        if not _needs_record(name, module):
+        if state.by_module.get(name) is not transfer or not _needs_record(name, module, state):
             return
         filename = _module_file(module) if fingerprint.is_user_code(module) else None
-        if transfer is None and filename is not None:
-            return
-        if transfer is not None and (
-            filename is None or os.path.realpath(filename) != transfer.path
-        ):
+        if filename is None or os.path.realpath(filename) != transfer.path:
             return
         objects = dict(state.objects)
         objects[name] = module
         owners = dict(state.owners)
         owner = _owner_for(state, module)
-        if transfer is not None and owner.executions == 0:
+        if owner.executions == 0:
             owner = owner._replace(executions=1)
         owners[id(module)] = owner
         history = dict(state.history)
         history[owner.identity] = owner
         owner_refs = dict(state.owner_refs)
         owner_refs[id(module)] = weakref.ref(module)
-        modules = dict(state.by_module)
-        aliases = dict(state.by_file)
-        pins = dict(state.pins)
-        claims = dict(state.claims)
-        unseen = state.unseen
-        if transfer is None and (previous_record := modules.pop(name, None)) is not None:
-            claims.pop(name, None)
-            unseen = unseen - {name}
-            for key in (previous_record.filename, previous_record.path):
-                if aliases.get(key) is previous_record:
-                    del aliases[key]
-                    pins.pop(key, None)
-        candidate = _authority(
+        change.candidate = _authority(
             state,
             objects=_mapping(objects),
             owners=_mapping(owners),
             owner_refs=_mapping(owner_refs),
-            by_module=_mapping(modules),
             history=_mapping(history),
-            by_file=_mapping(aliases),
-            pins=_mapping(pins),
-            claims=_mapping(claims),
-            unseen=unseen,
         )
-        change.candidate = candidate
 
 
 def _declarations(
@@ -1625,11 +1665,10 @@ def _declarations(
     namespace = fingerprint.module_namespace(module)
     pending: list[object] = list(_DICT_VALUES(namespace))
     seen = set[int]()
-    # Bounded: a huge module-level container costs one claim at most this many visits. Code past
-    # the bound stays undeclared and fails closed as unknown source.
-    while pending and len(seen) < _DECLARATION_VISITS:
+    # Visit the complete finite graph: unrelated data must not hide later declarations.
+    while pending:
         value = pending.pop()
-        if id(value) in seen:
+        if fingerprint.is_source_free_scalar(value) or id(value) in seen:
             continue
         seen.add(id(value))
         if type(value) is types.FunctionType:
@@ -1746,7 +1785,7 @@ def _claim(
             module is None or resident is not module or state.objects.get(name) is module
         ):
             return False
-        if policy.resident_only and module is not None and not _needs_record(name, module):
+        if policy.resident_only and module is not None and not _needs_record(name, module, state):
             return False
         invocation = _execution(state, name)
         if invocation is not None and module is not None and invocation[1].module_id != id(module):
@@ -1845,7 +1884,7 @@ def _claim(
                     runs[filename] = (*group, run)
         # Escaped code can outlive its module's name; never overwrite the replacement's claim.
         if policy.writes_bulk and (
-            module is None or resident is module or not isinstance(resident, types.ModuleType)
+            module is None or resident is module or not _is_real_module(resident)
         ):
             modules = dict(state.by_module)
             objects = dict(state.objects)
@@ -1980,7 +2019,9 @@ def _source_request(subject: object, *, follow_wrapped: bool) -> _SourceRequest:
     raise TypeError("object has no Python code")
 
 
-def _class_witness(cls: type, state: _Payload) -> SourceWitness | None:
+def _class_witness(
+    cls: type, state: _Payload, *, return_unknown: bool = True
+) -> SourceWitness | None:
     namespace = fingerprint.class_namespace(cls)
     if "__firstlineno__" not in namespace:
         return None
@@ -1993,26 +2034,25 @@ def _class_witness(cls: type, state: _Payload) -> SourceWitness | None:
     name = namespace.get("__module__")
     name = name if type(name) is str else "<unknown>"
     module = sys.modules.get(name)
-    filename = _module_file(module) if isinstance(module, types.ModuleType) else None
-    unknown = _unknown(filename or "", name)
-    if type(marker) is not int or not isinstance(module, types.ModuleType):
-        return unknown
-    owner = _resident_owner(state, module)
-    if owner is None:
-        return unknown
-    candidates = {
-        (run.owner, run.loaded.digest): run
-        for group in state.runs.values()
-        for run in group
-        if run.owner is owner.identity and marker in _class_lines(run, owner)
-    }
-    if len(candidates) != 1:
-        return unknown
-    run = next(iter(candidates.values()))
-    return _accepted(state, run.loaded, run.owner, initial=run.initial)._replace(
-        kind=_WitnessKind.INITIAL_CLASS if run.initial else _WitnessKind.SHARED_CLASS,
-        line=marker,
-    )
+    if type(marker) is int and _is_real_module(module):
+        owner = _resident_owner(state, module)
+        if owner is not None:
+            candidates = {
+                (run.owner, run.loaded.digest): run
+                for group in state.runs.values()
+                for run in group
+                if run.owner is owner.identity and marker in _class_lines(run, owner)
+            }
+            if len(candidates) == 1:
+                run = next(iter(candidates.values()))
+                return _accepted(state, run.loaded, run.owner, initial=run.initial)._replace(
+                    kind=_WitnessKind.INITIAL_CLASS if run.initial else _WitnessKind.SHARED_CLASS,
+                    line=marker,
+                )
+    if not return_unknown:
+        return None
+    filename = _module_file(module) if _is_real_module(module) else None
+    return _unknown(filename or "", name)
 
 
 def has_module_origin(filename: str) -> bool:
@@ -2021,16 +2061,37 @@ def has_module_origin(filename: str) -> bool:
 
 
 def _has_module_origin(filename: str, state: _Payload, modules: Mapping[str, object]) -> bool:
-    names = {filename, os.path.abspath(filename)}
-    if names.intersection(state.origins):
+    abs_filename = os.path.abspath(filename)
+    if filename in state.origins or abs_filename in state.origins:
         return True
-    for module in modules.values():
-        if not issubclass(type(module), types.ModuleType):
+    filenames = (filename, abs_filename)
+    module_type = types.ModuleType
+    dict_get = _DICT_GET
+    module_ns = cast("Callable[[object], dict[str, Any]]", fingerprint.module_namespace)
+    obj_get = cast("Callable[[object, str], dict[str, Any]]", object.__getattribute__)
+    for candidate in modules.values():
+        candidate_type = type(candidate)
+        if candidate_type is not module_type and not issubclass(candidate_type, module_type):
             continue
-        origin = _module_origin(cast("types.ModuleType", module))
-        if isinstance(origin, KnownPath) and names.intersection(
-            (origin.path, os.path.abspath(origin.path))
-        ):
+        namespace = module_ns(candidate)
+        origin = dict_get(namespace, "__file__")
+        if type(origin) is not str:
+            spec = dict_get(namespace, "__spec__")
+            if type(spec) is not importlib.machinery.ModuleSpec:
+                continue
+            origin = dict_get(obj_get(spec, "__dict__"), "origin")
+            if type(origin) is not str:
+                continue
+        if origin in filenames:
+            return True
+        if (
+            not origin.startswith("/")
+            or "/./" in origin
+            or "/../" in origin
+            or origin.endswith(("/.", "/.."))
+            or "//" in origin
+            or (len(origin) > 1 and origin.endswith("/"))
+        ) and os.path.abspath(origin) == abs_filename:
             return True
     return False
 
@@ -2084,7 +2145,7 @@ def _source_witness(
     if not issubclass(type(obj), (type, types.ModuleType)) and _python_code(obj) is None:
         seen = set[int]()
         while not issubclass(type(obj), (type, types.ModuleType)) and _python_code(obj) is None:
-            if id(obj) in seen or len(seen) >= _DECLARATION_VISITS:
+            if id(obj) in seen:
                 return None, None
             seen.add(id(obj))
             obj = _unbound(inspect.getattr_static(obj, "__wrapped__", None))
@@ -2093,10 +2154,8 @@ def _source_witness(
     state = _snapshot()
     if issubclass(type(obj), type):
         return _class_source_witness(cast("type", obj), state), None
-    if issubclass(type(obj), types.ModuleType):
-        module_name = _DICT_GET(
-            fingerprint.module_namespace(cast("types.ModuleType", obj)), "__name__"
-        )
+    if _is_real_module(obj):
+        module_name = _DICT_GET(fingerprint.module_namespace(obj), "__name__")
         loaded = state.by_module.get(module_name) if type(module_name) is str else None
         return (None if loaded is None else SourceWitness(loaded, None)), None
     request = request if request is not None else _source_request(obj, follow_wrapped=False)
@@ -2114,47 +2173,64 @@ def _source_witness(
             )
         ):
             return _accepted(state, run.loaded, run.owner, initial=run.initial), None
-    modules = cast("dict[str, object]", sys.modules.copy())
-    module = next(
-        (
-            value
-            for value in modules.values()
-            if issubclass(type(value), types.ModuleType)
-            and fingerprint.module_namespace(cast("types.ModuleType", value)) is request.namespace
-        ),
-        None,
-    )
     raw_name = None if request.namespace is None else _DICT_GET(request.namespace, "__name__")
     name = raw_name if type(raw_name) is str else "<unknown>"
+    candidate = sys.modules.get(raw_name) if type(raw_name) is str else None
+    modules: dict[str, object] | None = None
+    if _is_real_module(candidate) and fingerprint.module_namespace(candidate) is request.namespace:
+        module = candidate
+    else:
+        modules = cast("dict[str, object]", sys.modules.copy())
+        module = next(
+            (
+                value
+                for value in modules.values()
+                if _is_real_module(value)
+                and fingerprint.module_namespace(value) is request.namespace
+            ),
+            None,
+        )
     if module is not None:
-        module = cast("types.ModuleType", module)
         if _library_code(module, name, request.code):
             return None, None
-        if _verify_initial_source(module, state):
+        source_file = _module_file(module)
+        if (
+            source_file is not None
+            and (source_file == filename or os.path.realpath(source_file) == path)
+            and _verify_initial_source(module, state)
+        ):
             return _source_witness(obj, request=request)
         current = state.by_module.get(name)
         if current is not None and current.digest is None:
             return SourceWitness(current, None), None
     origin = None if request.namespace is None else _origin_from_namespace(request.namespace)
+    if modules is None:
+        modules = cast("dict[str, object]", sys.modules.copy())
     if _no_source_file(request, state, modules, origin=origin):
         return None, json.dumps([_WitnessKind.NO_FILE, _origin_token(origin)])
     return _unknown(filename, name), None
 
 
 def _class_source_witness(cls: type, state: _Payload) -> SourceWitness | None:
-    witness = _class_witness(cls, state)
+    namespace = fingerprint.class_namespace(cls)
+    if "__firstlineno__" not in namespace:
+        return None
+    witness = _class_witness(cls, state, return_unknown=False)
     if witness is not None and witness.loaded.digest is not None:
         return witness
-    name = fingerprint.class_namespace(cls).get("__module__")
+    name = namespace.get("__module__")
     module = sys.modules.get(name) if type(name) is str else None
     # A real user marker wins over metadata copied or changed to name a library.
-    if module is not None and not fingerprint.is_user_code(module):
+    if module is not None and (not _is_real_module(module) or not fingerprint.is_user_code(module)):
         return None
-    if witness is None:
-        return None
-    if module is not None and _verify_initial_source(module, state):
+    if _is_real_module(module) and _verify_initial_source(module, state):
         return _class_witness(cls, _snapshot())
-    return witness
+    if witness is not None:
+        return witness
+    fallback_name = name if type(name) is str else "<unknown>"
+    fallback_module = module if type(name) is str else sys.modules.get(fallback_name)
+    filename = _module_file(fallback_module) if _is_real_module(fallback_module) else None
+    return _unknown(filename or "", fallback_name)
 
 
 def _library_code(module: types.ModuleType, name: str, code: types.CodeType) -> bool:
@@ -2170,7 +2246,10 @@ def _library_code(module: types.ModuleType, name: str, code: types.CodeType) -> 
         type(loader) is importlib.machinery.SourceFileLoader
         and source_file is not None
         and _DICT_GET(metadata, "origin") == source_file
-        and os.path.realpath(source_file) == os.path.realpath(code.co_filename)
+        and (
+            source_file == code.co_filename
+            or os.path.realpath(source_file) == os.path.realpath(code.co_filename)
+        )
         or (
             loader is importlib.machinery.BuiltinImporter
             or loader is importlib.machinery.FrozenImporter

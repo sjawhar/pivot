@@ -28,6 +28,7 @@ from typing import cast, final, override
 
 import pytest
 import xxhash
+from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import discovery, fingerprint, loaded_source, skip
@@ -60,6 +61,53 @@ def _load(path: pathlib.Path, text: str, monkeypatch: pytest.MonkeyPatch) -> typ
 
 _import_with = source_races.import_with
 _text = source_races.text
+
+
+def test_fake_module_instances_in_sys_modules_do_not_break_source_recording(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `_cffi_backend.Lib`-style fake module must not hide readable, reusable user source."""
+    fake = type("_FakeModule", (), {"__class__": types.ModuleType})()
+    assert isinstance(cast("object", fake), types.ModuleType)
+    assert not issubclass(type(fake), types.ModuleType)
+    fake_name = f"fake_cffi_{uuid.uuid4().hex}"
+    plain_name = f"not_a_module_{uuid.uuid4().hex}"
+    monkeypatch.setitem(sys.modules, fake_name, cast("types.ModuleType", cast("object", fake)))
+    monkeypatch.setitem(sys.modules, plain_name, cast("types.ModuleType", object()))
+    name = f"real_source_{uuid.uuid4().hex}"
+    text = 'def value() -> str:\n    return "alpha"\n'
+    pipeline = helpers.discover_project(
+        tmp_path,
+        monkeypatch,
+        {f"{name}.py": text},
+        f"import {name}\n"
+        + "from pivot import Pipeline, stage\n\n\n"
+        + "@stage\n"
+        + "def use() -> str:\n"
+        + f"    return {name}.value()\n\n\n"
+        + 'with Pipeline("p") as pipeline:\n'
+        + "    use()\n",
+    )
+    module = sys.modules[name]
+    stage = pipeline.get_stage("p/use")["func"]
+    loaded_source.record_user_modules()
+    loaded_source.record_unseen_modules()
+    loaded_source.prune()
+
+    path = tmp_path / "project" / f"{name}.py"
+    assert loaded_source.digests()[name] == _text(path, text.encode())
+    assert loaded_source.getsource(module.value) == text
+    manifest = fingerprint.get_stage_fingerprint(stage)
+    assert "self:use" in manifest
+    assert skip.unreadable_source_modules(manifest) == set()
+    assert loaded_source.check_stage(manifest, (), {name}, "", None) == ([], [])
+    assert fake_name not in loaded_source.digests()
+    assert plain_name not in loaded_source.digests()
+
+    path.write_text(text.replace("alpha", "bravo"))
+    assert module.value() == "alpha"
+    assert loaded_source.getsource(module.value) == text
+    assert fingerprint.get_stage_fingerprint(stage) == manifest
 
 
 def test_getsource_reads_the_loaded_text_after_the_file_is_edited(

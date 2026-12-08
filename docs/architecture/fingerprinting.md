@@ -451,9 +451,10 @@ does not bypass its code-object source check.
 
 For a module imported before recording began, verified source captures functions through raw
 wrapper metadata, closure cells, containers and partials. Only functions whose globals are that
-module's namespace gain its source authority. The walk is bounded and does not call wrapper
-attribute hooks. Library classes, including frozen standard-library classes, need no user-source
-witness and add no unreadable-source mark.
+module's namespace gain its source authority. The identity-checked walk visits the complete
+finite graph, skipping exact source-free scalars, so unrelated data cannot hide later
+declarations. It does not call wrapper attribute hooks. Library classes, including frozen
+standard-library classes, need no user-source witness and add no unreadable-source mark.
 
 Registry reuse is invalidated by every source-authority revision, even if the old functions
 remain alive. A reload can rebind a helper that the stage reads through its module, or
@@ -466,9 +467,10 @@ fingerprint caches, including included stages and mapped templates. Definitions,
 handles and wiring remain. These serialization copies do not change the live objects;
 in-process deep copies retain their own evidence with the same copy-safe source identities.
 
-Source selection follows non-code wrapper metadata with a bounded identity walk, so metadata
-cycles cannot exhaust Python's recursion limit. The fingerprint walk retains its existing
-loop and by-name boundary decisions. Unreadable records retain the recorder's specific reason.
+Source selection follows non-code wrapper metadata iteratively, checking object identity for
+cycles rather than limiting chain length. Metadata cycles cannot exhaust Python's recursion
+limit. The fingerprint walk retains its existing loop and by-name boundary decisions.
+Unreadable records retain the recorder's specific reason.
 A failed import removed from
 `sys.modules` supplies no resident module for a separate source-trust warning; escaped partial
 code still fails its own source-provenance check.
@@ -481,11 +483,35 @@ generation, lock and run-cache reuse. An unreadable or edited loader source cann
 those checks just because the stage body uses file hashes. Undeclared helpers reached only
 by that body do not gain source-trust checks.
 
-The runtime source scan propagates local aliases into nested functions through their free
-variables, without copying bindings into shadowed arguments or locals. It caches each native
-attribute read within the scan, so a read that returns a fresh scalar cannot prevent convergence.
-The scan permits 100,000 distinct input/attribute reads per function and 100,000 runtime object
-identities overall. Exceeding either limit refuses the fingerprint rather than dropping evidence.
+The runtime source scan runs forward program-point control-flow dataflow over bytecode micro-ops
+(including normal jumps, loop backedges and exception-table handler edges), tracking local
+variable alias sets and a per-program-point abstract operand stack. Straight-line non-empty
+rebindings such as `value = value.T` apply a strong update at that program point instead of
+feeding fresh views back to earlier reads, while empty-top-of-stack stores apply a weak update so
+in-place augmentation such as `obj += 1` preserves the receiver alias. The abstract stack tracks
+aliases across branches, ternary expressions, short-circuit `or`/`and`, walrus (`:=`), chained
+assignments, PEP 709 inlined comprehensions, loops and exception handlers (truncating the handler
+entry stack to the exception table's recorded depth and `lasti`). Module values loaded onto the
+stack or bound in locals are emitted only when consumed whole (for example passed to a call,
+returned or stored in a container), not when resolved through attribute access or truthiness
+checks. Aliases flow into nested functions only through their lexical free variables (including
+cell parameters such as a bound method's receiver), never into shadowed arguments or fast locals.
+Each attribute read is cached by input identity and name while keeping both input and result
+alive; bound methods use their function and receiver identities, so fresh method wrappers do not
+add aliases and distinct receivers remain distinct.
+
+Exact `None`, `bool`, `int`, `float`, `complex`, `str`, `bytes` and `decimal.Decimal` values are
+source-free leaves: the scan neither follows their attributes nor inserts their results into
+local alias sets. An exact `Decimal` has no per-instance Python namespace or callback state.
+Subclasses are not leaves because their classes can carry user code. Runtime containers are
+still examined in full, with no object-count or attribute-read limit, so large ordinary data
+neither refuses a fingerprint nor hides a reached callable witness. Program-point updates handle
+straight-line native view rebindings such as `ndarray.T`, and scalar leaf rules handle fresh
+scalar attributes such as `complex.real`, `complex.imag`, `float.imag` and `Decimal.imag`. A
+loop backedge over an arbitrary native getter that manufactures a fresh non-scalar object on
+every iteration does not converge: the scan does not terminate and retains the allocated views
+until stopped. **Workaround:** move the rebinding out of the loop or avoid rebinding the scanned
+global or cell alias inside the loop.
 
 Forged class identity is a documented limit of class-body attribution: copying a class body's
 namespace (marker included) onto another class, compiling a foreign class body with the module

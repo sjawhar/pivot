@@ -39,7 +39,6 @@ from pivot import (
     ast_utils,
     compose,
     discovery,
-    exceptions,
     fingerprint,
     loaded_source,
     project,
@@ -3747,33 +3746,71 @@ def test_public_source_read_repairs_a_concurrently_growing_pin(
     assert repaired[2] == _OLD.decode().splitlines(keepends=True)
 
 
-def _helper_native_scalar_attribute_process(root: str) -> None:
+class _NativeAttributeCase(NamedTuple):
+    source: bytes
+    expected: Any
+
+
+_NATIVE_ATTRIBUTE_CASES = {
+    "complex": _NativeAttributeCase(
+        b"number = 1 + 2j\n\n\ndef stage():\n"
+        + b"    real = number\n"
+        + b"    real = real.real\n"
+        + b"    imag = number\n"
+        + b"    imag = imag.imag\n"
+        + b"    imag = imag.imag\n"
+        + b"    return [float(real), float(imag)]\n",
+        [1.0, 0.0],
+    ),
+    "decimal": _NativeAttributeCase(
+        b"import decimal\n\n"
+        + b"number = decimal.Decimal(1)\n\n\ndef stage():\n"
+        + b"    real = number\n"
+        + b"    real = real.real\n"
+        + b"    imag = number\n"
+        + b"    imag = imag.imag\n"
+        + b"    imag = imag.imag\n"
+        + b"    return [float(real), float(imag)]\n",
+        [1.0, 0.0],
+    ),
+    "numpy-view": _NativeAttributeCase(
+        b"import numpy\n\n"
+        + b"DATA = numpy.array([[1, 2], [3, 4]])\n\n\n"
+        + b"def stage():\n"
+        + b"    value = DATA\n"
+        + b"    value = value.T\n"
+        + b"    return int(value.sum())\n",
+        10,
+    ),
+}
+
+
+def _helper_native_attribute_process(root: str, case_name: str) -> None:
+    case = _NATIVE_ATTRIBUTE_CASES[case_name]
     directory = pathlib.Path(root)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(project, "_project_root_cache", directory)
-        stage = _helper_stage(
-            directory,
-            patch,
-            b"number = 1 + 2j\n\n\ndef stage():\n    real = number.real\n    return real\n",
-        )
-        assert stage() == 1.0
+        stage = _helper_stage(directory, patch, case.source)
+        output = stage()
+        assert output == case.expected
         info = test_api._stage_info(stage)
         info["no_fingerprint"] = True
         found = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
-        assert found
+        assert found["file:reload_stage.py"] == xxhash.xxh64(case.source).hexdigest()
         assert not _helper_native_unreadable(found), found
         _helper_assert_reuse(found, reusable=True)
-        print(json.dumps({"value": stage(), "complete": True}))
+        print(json.dumps({"value": output, "complete": True}))
 
 
-def test_file_hash_native_scalar_attribute_source_selection_terminates(
-    same_stat_project: pathlib.Path,
+@pytest.mark.parametrize("case_name", ["complex", "decimal", "numpy-view"])
+def test_file_hash_native_attribute_source_selection_terminates(
+    same_stat_project: pathlib.Path, case_name: str
 ) -> None:
     program = (
         "import sys\n"
         + f"sys.path.insert(0, {str(pathlib.Path(__file__).parents[2])!r})\n"
         + "from tests.fingerprint import test_reload_source as cases\n"
-        + f"cases._helper_native_scalar_attribute_process({str(same_stat_project)!r})\n"
+        + f"cases._helper_native_attribute_process({str(same_stat_project)!r}, {case_name!r})\n"
     )
     done = subprocess.run(
         [sys.executable, "-c", program],
@@ -3784,7 +3821,10 @@ def test_file_hash_native_scalar_attribute_source_selection_terminates(
         timeout=30,
     )
     assert done.returncode == 0, done.stdout + done.stderr
-    assert json.loads(done.stdout) == {"value": 1.0, "complete": True}
+    assert json.loads(done.stdout) == {
+        "value": _NATIVE_ATTRIBUTE_CASES[case_name].expected,
+        "complete": True,
+    }
 
 
 @pytest.mark.parametrize(
@@ -3846,7 +3886,7 @@ def test_file_hash_large_data_keeps_reached_callable_provenance(
     _helper_assert_reuse(changed, reusable=False)
 
 
-def test_file_hash_runtime_reference_expansion_refuses_instead_of_dropping_provenance(
+def test_file_hash_runtime_reference_expansion_keeps_linked_callback_provenance(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     helper = _Route(same_stat_project, "reload_helper", "project")
@@ -3876,13 +3916,9 @@ def test_file_hash_runtime_reference_expansion_refuses_instead_of_dropping_prove
     info = test_api._stage_info(stage)
     info["no_fingerprint"] = True
     info["code_deps"] = [str(helper.path)]
-    within_limit = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
-    assert _helper_native_unreadable(within_limit) == {helper.name}
-    _helper_assert_reuse(within_limit, reusable=False)
-    monkeypatch.setattr(fingerprint, "_RUNTIME_REFERENCE_LIMIT", 8)
-    with pytest.raises(exceptions.PivotError) as error:
-        api.stage_fingerprint(info["name"], info, use_manifest_cache=False)
-    assert isinstance(error.value.__cause__, exceptions.StageDefinitionError)
+    manifest = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert _helper_native_unreadable(manifest) == {helper.name}
+    _helper_assert_reuse(manifest, reusable=False)
 
 
 @pytest.mark.parametrize(
@@ -3919,6 +3955,269 @@ def test_file_hash_nested_locals_do_not_inherit_an_unread_alias(
     info["code_deps"] = [str(helper.path)]
     manifest = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
     assert not _helper_native_unreadable(manifest), manifest
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            "if flag:\n        alias = first\n    else:\n        alias = second\n"
+            + "    return alias.current()",
+            id="conditional-branch",
+        ),
+        pytest.param(
+            "alias = first if flag else second\n    return alias.current()",
+            id="ternary-expression",
+        ),
+        pytest.param(
+            "try:\n        alias = second\n        may_fail()\n        alias = first\n"
+            + "    except RuntimeError:\n        return alias.current()\n"
+            + "    return alias.current()",
+            id="exception-handler",
+        ),
+    ],
+)
+def test_file_hash_control_flow_aliases_keep_retained_callback_across_paths(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, body: str
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", "project")
+    helper.write(_LOCAL_ALIAS_SOURCE)
+    module = helper.load(monkeypatch)
+    kept = module.value
+    helper.write(_LOCAL_ALIAS_SOURCE.replace(b"'old'", b"'new'"))
+    helper.reload(module)
+    stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        b"flag = True\nfirst = None\nsecond = None\n\n\n"
+        + b"def may_fail():\n    if not flag:\n        raise RuntimeError('boom')\n\n\n"
+        + f"def stage():\n    {body}\n".encode(),
+    )
+    stage.__globals__["first"] = module.Box(module.value)
+    stage.__globals__["second"] = module.Box(kept)
+    assert stage() == "new"
+    stage.__globals__["flag"] = False
+    assert stage() == "old"
+    stage.__globals__["flag"] = True
+    info = test_api._stage_info(stage)
+    info["no_fingerprint"] = True
+    info["code_deps"] = [str(helper.path)]
+    found = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert _helper_native_unreadable(found) == {helper.name}, found
+    _helper_assert_reuse(found, reusable=False)
+    stage.__globals__["second"] = module.Box(module.value)
+    fresh = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert not _helper_native_unreadable(fresh), fresh
+    _helper_assert_reuse(fresh, reusable=True)
+
+
+def test_file_hash_method_receiver_cell_parameter_keeps_retained_callback(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = (
+        b"def value():\n    return 'old'\n\n"
+        + b"class Box:\n"
+        + b"    def __init__(self, callback):\n        self.callback = callback\n\n"
+        + b"    def current(self):\n        return (lambda: self.callback())()\n"
+    )
+    helper = _Route(same_stat_project, "reload_helper", "project")
+    helper.write(source)
+    module = helper.load(monkeypatch)
+    kept = module.value
+    helper.write(source.replace(b"'old'", b"'new'"))
+    helper.reload(module)
+    stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        b"subject = None\n\n\ndef stage():\n    return subject.current()\n",
+    )
+    stage.__globals__["subject"] = module.Box(kept)
+    assert stage() == "old"
+    info = test_api._stage_info(stage)
+    info["no_fingerprint"] = True
+    info["code_deps"] = [str(helper.path)]
+    found = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert _helper_native_unreadable(found) == {helper.name}, found
+    _helper_assert_reuse(found, reusable=False)
+    stage.__globals__["subject"] = module.Box(module.value)
+    assert stage() == "new"
+    fresh = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert not _helper_native_unreadable(fresh), fresh
+    _helper_assert_reuse(fresh, reusable=True)
+
+
+def test_file_hash_inlined_comprehension_shadowing_preserves_outer_alias(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", "project")
+    helper.write(_LOCAL_ALIAS_SOURCE)
+    module = helper.load(monkeypatch)
+    kept = module.value
+    helper.write(_LOCAL_ALIAS_SOURCE.replace(b"'old'", b"'new'"))
+    helper.reload(module)
+    stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        b"subject = None\n\n\ndef stage():\n"
+        + b"    alias = subject\n"
+        + b"    _ = [alias for alias in (1, 2)]\n"
+        + b"    return alias.current()\n",
+    )
+    stage.__globals__["subject"] = module.Box(kept)
+    assert stage() == "old"
+    info = test_api._stage_info(stage)
+    info["no_fingerprint"] = True
+    info["code_deps"] = [str(helper.path)]
+    found = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert _helper_native_unreadable(found) == {helper.name}, found
+    _helper_assert_reuse(found, reusable=False)
+    stage.__globals__["subject"] = module.Box(module.value)
+    assert stage() == "new"
+    fresh = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert not _helper_native_unreadable(fresh), fresh
+    _helper_assert_reuse(fresh, reusable=True)
+
+
+def test_file_hash_inplace_augmentation_preserves_instance_alias(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _LOCAL_ALIAS_SOURCE + b"\n    def __iadd__(self, delta):\n        return self\n"
+    helper = _Route(same_stat_project, "reload_helper", "project")
+    helper.write(source)
+    module = helper.load(monkeypatch)
+    kept = module.value
+    helper.write(source.replace(b"'old'", b"'new'"))
+    helper.reload(module)
+    stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        b"subject = None\n\n\ndef stage():\n"
+        + b"    obj = subject\n"
+        + b"    obj += 1\n"
+        + b"    return obj.current()\n",
+    )
+    stage.__globals__["subject"] = module.Box(kept)
+    assert stage() == "old"
+    info = test_api._stage_info(stage)
+    info["no_fingerprint"] = True
+    info["code_deps"] = [str(helper.path)]
+    found = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert _helper_native_unreadable(found) == {helper.name}, found
+    _helper_assert_reuse(found, reusable=False)
+    stage.__globals__["subject"] = module.Box(module.value)
+    assert stage() == "new"
+    fresh = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert not _helper_native_unreadable(fresh), fresh
+    _helper_assert_reuse(fresh, reusable=True)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_old", "expected_new"),
+    [
+        pytest.param(
+            "alias = first or second\n    return alias.current()",
+            "old",
+            "new",
+            id="short-circuit-or",
+        ),
+        pytest.param(
+            "if (alias := first):\n        return alias.current()\n    return ''",
+            "old",
+            "new",
+            id="walrus",
+        ),
+        pytest.param(
+            "a = b = first\n    return a.current(), b.current()",
+            ("old", "old"),
+            ("new", "new"),
+            id="chained-assignment",
+        ),
+    ],
+)
+def test_file_hash_stack_copy_aliases_keep_retained_callback(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    body: str,
+    expected_old: Any,
+    expected_new: Any,
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", "project")
+    helper.write(_LOCAL_ALIAS_SOURCE)
+    module = helper.load(monkeypatch)
+    kept = module.value
+    helper.write(_LOCAL_ALIAS_SOURCE.replace(b"'old'", b"'new'"))
+    helper.reload(module)
+    stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        b"first = None\nsecond = None\n\n\n" + f"def stage():\n    {body}\n".encode(),
+    )
+    stage.__globals__["first"] = module.Box(kept)
+    stage.__globals__["second"] = module.Box(module.value)
+    assert stage() == expected_old
+    info = test_api._stage_info(stage)
+    info["no_fingerprint"] = True
+    info["code_deps"] = [str(helper.path)]
+    found = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert _helper_native_unreadable(found) == {helper.name}, found
+    _helper_assert_reuse(found, reusable=False)
+    stage.__globals__["first"] = module.Box(module.value)
+    assert stage() == expected_new
+    fresh = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert not _helper_native_unreadable(fresh), fresh
+    _helper_assert_reuse(fresh, reusable=True)
+
+
+@pytest.mark.parametrize(
+    ("body", "expects_unreadable"),
+    [
+        pytest.param("m = reload_helper\n    return m.value()", False, id="module-alias"),
+        pytest.param(
+            "if reload_helper:\n        return reload_helper.value()\n    return ''",
+            False,
+            id="module-branch",
+        ),
+        pytest.param("return (reload_helper or other).value()", False, id="module-short-circuit"),
+        pytest.param("return pass_module(reload_helper)", True, id="passed-module"),
+        pytest.param("return [reload_helper][0].value()", True, id="container-module"),
+        pytest.param("return reload_helper", True, id="returned-module"),
+    ],
+)
+def test_file_hash_reloaded_module_usage_defers_emission_until_consumed(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    body: str,
+    expects_unreadable: bool,
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", "project")
+    helper.write(_OLD)
+    module = helper.load(monkeypatch)
+    unused_first_run = module.value
+    helper.write(_NEW)
+    helper.reload(module)
+    stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        b"import reload_helper\n\nother = None\n\n\n"
+        + b"def pass_module(mod):\n    return mod.value()\n\n\n"
+        + f"def stage():\n    {body}\n".encode(),
+    )
+    if body == "return reload_helper":
+        assert stage() is module
+    else:
+        assert stage() == "new"
+    info = test_api._stage_info(stage)
+    info["no_fingerprint"] = True
+    info["code_deps"] = [str(helper.path)]
+    found = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    if expects_unreadable:
+        assert _helper_native_unreadable(found) == {helper.name}, found
+        _helper_assert_reuse(found, reusable=False)
+    else:
+        assert found[f"file:{helper.path.name}"] == xxhash.xxh64(_NEW).hexdigest()
+        assert not _helper_native_unreadable(found), found
+        _helper_assert_reuse(found, reusable=True)
+    assert unused_first_run() == "old"
 
 
 def test_native_unreadable_stage_records_keep_the_recorders_loader_identity(

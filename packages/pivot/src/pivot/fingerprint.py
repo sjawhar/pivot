@@ -134,6 +134,8 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 _CACHE_SCHEMA_VERSION = 46
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
+# Source-witness leaves also include complex, Decimal and bytes, unlike JSON-form scalars.
+_SOURCE_FREE_SCALAR_TYPE_IDS = frozenset(map(id, (*_SCALAR_TYPES, complex, decimal.Decimal)))
 
 # Type alias for AST hash cache entry tuple.
 # Format: (rel_path, source_digest, qualname, py_version, schema_version, hash_hex)
@@ -2857,10 +2859,10 @@ def _reached_library_module(value: object) -> str | None:
     if module_name.partition(".")[0] in sys.stdlib_module_names:
         return None
     module = sys.modules.get(module_name)
-    if not isinstance(module, types.ModuleType):
+    if not issubclass(type(module), types.ModuleType):
         return module_name
     # Read through the module's namespace, so no code of a module subclass runs.
-    file = _module_namespace(module).get("__file__")
+    file = _module_namespace(cast("types.ModuleType", module)).get("__file__")
     if isinstance(file, str) and _in_pivot_packages(file):
         return None
     return module_name
@@ -3184,9 +3186,9 @@ def _process_class_body_dependencies(cls: type) -> None:
 
     module_name = _class_module(cls)
     module = sys.modules.get(module_name) if type(module_name) is str else None
-    if module is None:
+    if not issubclass(type(module), types.ModuleType):
         return
-    ns = vars(module)
+    ns = _module_namespace(cast("types.ModuleType", module))
 
     names = set[str]()
     dotted_refs = list[tuple[str, ...]]()
@@ -6536,9 +6538,9 @@ def _resolves_by_name(cls: type[Any]) -> bool:
     name, read through the module's and the classes' namespaces, so no code of either runs."""
     module_name = _class_module(cls)
     module = sys.modules.get(module_name) if type(module_name) is str else None
-    if module is None:
+    if not issubclass(type(module), types.ModuleType):
         return False
-    namespace: Mapping[str, Any] = _module_namespace(module)
+    namespace: Mapping[str, Any] = _module_namespace(cast("types.ModuleType", module))
     found: Any = None
     for part in _class_qualname(cls).split("."):
         found = namespace.get(part)
@@ -6900,125 +6902,448 @@ def _runtime_attribute(value: Any, name: str) -> Any:
     return member
 
 
+# CPython 3.13 dis.Bytecode exposes instruction.offset, opcode, opname, arg, argval,
+# jump_target (int | None), dis.stack_effect and bytecode.exception_entries (start, end, target,
+# depth, lasti); dis.hasjrel covers all jumps. Paired fast ops split into two micro-ops sharing the
+# instruction's offset so jump and exception targets resolve to the first micro-op.
 _FAST_PAIRS = {
     "LOAD_FAST_LOAD_FAST": ("LOAD_FAST", "LOAD_FAST"),
     "STORE_FAST_LOAD_FAST": ("STORE_FAST", "LOAD_FAST"),
     "STORE_FAST_STORE_FAST": ("STORE_FAST", "STORE_FAST"),
 }
-
-
-# Bound identity expansion, not fixed-point iterations: native descriptors can manufacture
-# fresh objects along an alias cycle. Exhaustion refuses the fingerprint, never drops evidence.
-_RUNTIME_REFERENCE_LIMIT = 100_000
-
-
-def _runtime_references(func: types.FunctionType, receiver: Any = _UNREAD) -> Iterator[object]:
-    namespace = func.__globals__
-    cells = {
-        name: {(id(value), 0): value}
-        for name, cell in zip(func.__code__.co_freevars, func.__closure__ or (), strict=True)
-        if (value := _cell_value(cell)) is not _EMPTY_CELL
+_UNCONDITIONAL_JUMPS = frozenset(
+    {
+        "JUMP_FORWARD",
+        "JUMP_BACKWARD",
+        "JUMP_BACKWARD_NO_INTERRUPT",
     }
+)
+_NO_FALLTHROUGH_OPS = _UNCONDITIONAL_JUMPS | {
+    "RETURN_VALUE",
+    "RETURN_CONST",
+    "RAISE_VARARGS",
+    "RERAISE",
+}
+_PRESERVE_STACK_OPS = _UNCONDITIONAL_JUMPS | {
+    "NOP",
+    "RESUME",
+    "EXTENDED_ARG",
+    "COPY_FREE_VARS",
+    "MAKE_CELL",
+    "SETUP_ANNOTATIONS",
+    "DELETE_GLOBAL",
+    "DELETE_NAME",
+    "RETURN_CONST",
+}
+_LOCAL_LOAD_OPS = frozenset(
+    {
+        "LOAD_DEREF",
+        "LOAD_FAST",
+        "LOAD_FAST_CHECK",
+        "LOAD_FAST_AND_CLEAR",
+        "LOAD_FROM_DICT_OR_DEREF",
+    }
+)
+_NO_EMIT_POP_OPS = frozenset(
+    {
+        "POP_TOP",
+        "END_FOR",
+        "POP_JUMP_IF_FALSE",
+        "POP_JUMP_IF_TRUE",
+        "POP_JUMP_IF_NONE",
+        "POP_JUMP_IF_NOT_NONE",
+    }
+)
+_PURE_POP_OPS = frozenset(
+    {
+        "RETURN_VALUE",
+        "STORE_ATTR",
+        "STORE_SUBSCR",
+        "STORE_SLICE",
+        "STORE_GLOBAL",
+        "STORE_NAME",
+        "DELETE_ATTR",
+        "DELETE_SUBSCR",
+        "LIST_APPEND",
+        "SET_ADD",
+        "MAP_ADD",
+        "LIST_EXTEND",
+        "SET_UPDATE",
+        "DICT_UPDATE",
+        "DICT_MERGE",
+        "RAISE_VARARGS",
+        "RERAISE",
+        "POP_EXCEPT",
+        "END_SEND",
+        "END_ASYNC_FOR",
+        "EXIT_INIT_CHECK",
+        "INTERPRETER_EXIT",
+    }
+)
+
+
+class _RuntimeOp(NamedTuple):
+    offset: int
+    opcode: int
+    opname: str
+    arg: int | None
+    argval: Any
+    jump_target: int | None
+
+
+class _ExceptionEdge(NamedTuple):
+    target: int
+    depth: int
+    lasti: bool
+
+
+type _AliasSet = dict[tuple[int, int], Any]
+type _AliasEnv = dict[str, _AliasSet]
+type _AbstractStack = list[_AliasSet]
+
+
+def is_source_free_scalar(value: object) -> bool:
+    """Whether this exact scalar value and its raw attributes cannot carry user source."""
+    return id(type(value)) in _SOURCE_FREE_SCALAR_TYPE_IDS
+
+
+def _ref_id(value: Any) -> tuple[int, int]:
+    """Stable identity for a runtime alias, keying bound methods by function and receiver."""
+    if type(value) is types.MethodType:
+        return id(value.__func__), id(value.__self__)
+    return id(value), 0
+
+
+def _emit(yielded: _AliasSet, value: Any) -> None:
+    """Record `value` once, keeping it alive so object ids cannot be reused during the scan."""
+    yielded.setdefault(_ref_id(value), value)
+
+
+def _without(env: _AliasEnv, name: str) -> _AliasEnv:
+    """Return `env` without `name`, sharing `env` when `name` is absent."""
+    if name not in env:
+        return env
+    updated = dict(env)
+    updated.pop(name, None)
+    return updated
+
+
+def _runtime_cfg(
+    code: types.CodeType,
+) -> tuple[list[_RuntimeOp], list[tuple[int, ...]], list[tuple[_ExceptionEdge, ...]]]:
+    """Expand `code` into micro-ops with normal and exception control-flow successor indices."""
+    bytecode = dis.Bytecode(code)
+    ops = list[_RuntimeOp]()
+    offset_to_index = dict[int, int]()
+    for instruction in bytecode:
+        offset_to_index.setdefault(instruction.offset, len(ops))
+        target: int | None = instruction.jump_target
+        pair = _FAST_PAIRS.get(instruction.opname)
+        if pair is None:
+            ops.append(
+                _RuntimeOp(
+                    instruction.offset,
+                    instruction.opcode,
+                    instruction.opname,
+                    instruction.arg,
+                    instruction.argval,
+                    target,
+                )
+            )
+        else:
+            first_op, second_op = pair
+            first_arg, second_arg = instruction.argval
+            ops.append(
+                _RuntimeOp(instruction.offset, dis.opmap[first_op], first_op, 0, first_arg, None)
+            )
+            ops.append(
+                _RuntimeOp(
+                    instruction.offset, dis.opmap[second_op], second_op, 0, second_arg, target
+                )
+            )
+    entries = cast(
+        "Sequence[Any]",
+        bytecode.exception_entries,  # pyright: ignore[reportAttributeAccessIssue] - CPython 3.13 dis.Bytecode exposes exception_entries at runtime; omitted from typeshed
+    )
+    normal_edges = list[tuple[int, ...]]()
+    exception_edges = list[tuple[_ExceptionEdge, ...]]()
+    count = len(ops)
+    for index, op in enumerate(ops):
+        successors = list[int]()
+        if op.opname not in _NO_FALLTHROUGH_OPS and index + 1 < count:
+            successors.append(index + 1)
+        if op.jump_target is not None and op.jump_target in offset_to_index:
+            jump_index = offset_to_index[op.jump_target]
+            if jump_index not in successors:
+                successors.append(jump_index)
+        normal_edges.append(tuple(successors))
+        handlers = list[_ExceptionEdge]()
+        for entry in entries:
+            if entry.start <= op.offset < entry.end and entry.target in offset_to_index:
+                edge = _ExceptionEdge(
+                    offset_to_index[entry.target], int(entry.depth), bool(entry.lasti)
+                )
+                if edge not in handlers:
+                    handlers.append(edge)
+        exception_edges.append(tuple(handlers))
+    return ops, normal_edges, exception_edges
+
+
+def _merge_aliases(target: _AliasSet, incoming: _AliasSet) -> bool:
+    """Add unseen alias identities from `incoming` into `target`; return whether `target` grew."""
+    grew = False
+    for identity, value in incoming.items():
+        if identity not in target:
+            target[identity] = value
+            grew = True
+    return grew
+
+
+def _merge_env(target_locals: _AliasEnv, edge_locals: _AliasEnv) -> bool:
+    """Monotone join of `edge_locals` into `target_locals`; return whether `target_locals` grew."""
+    grew = False
+    for name, values in edge_locals.items():
+        if not values:
+            continue
+        existing = target_locals.get(name)
+        if existing is None:
+            target_locals[name] = dict(values)
+            grew = True
+        elif _merge_aliases(existing, values):
+            grew = True
+    return grew
+
+
+def _merge_stacks(
+    target: _AbstractStack | None, incoming: _AbstractStack
+) -> tuple[_AbstractStack, bool]:
+    """Monotone join of `incoming` into `target`, aligned from the top of stack."""
+    if target is None:
+        return [dict(slot) for slot in incoming], True
+    grew = False
+    overlap = min(len(target), len(incoming))
+    for offset in range(1, overlap + 1):
+        if _merge_aliases(target[-offset], incoming[-offset]):
+            grew = True
+    return target, grew
+
+
+def _consume_stack(stack: _AbstractStack, count: int, yielded: _AliasSet) -> None:
+    """Pop `count` slots from `stack`, emitting any deferred `ModuleType` values consumed whole."""
+    for _ in range(count):
+        if not stack:
+            return
+        for value in stack.pop().values():
+            if issubclass(_type_of(value), types.ModuleType):
+                _emit(yielded, value)
+
+
+def _runtime_transfer(
+    op: _RuntimeOp,
+    cur_locals: _AliasEnv,
+    cur_stack: _AbstractStack,
+    namespace: dict[str, Any],
+    attributes: dict[tuple[int, int, str], tuple[Any, Any]],
+    yielded: _AliasSet,
+) -> tuple[_AliasEnv, _AbstractStack]:
+    """Apply one micro-op's abstract transfer to `(cur_locals, cur_stack)`."""
+    opname = op.opname
+    argument = op.argval
+    out_locals = cur_locals
+    out_stack = list(cur_stack)
+    if opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+        raw = _dict_get(namespace, argument, _UNREAD)
+        if raw is _UNREAD:
+            out_stack.append({})
+        else:
+            if not issubclass(_type_of(raw), types.ModuleType):
+                _emit(yielded, raw)
+            out_stack.append({} if is_source_free_scalar(raw) else {_ref_id(raw): raw})
+        if opname == "LOAD_GLOBAL" and op.arg is not None and (op.arg & 1):
+            out_stack.append({})
+    elif opname in _LOCAL_LOAD_OPS:
+        if opname == "LOAD_FROM_DICT_OR_DEREF":
+            _consume_stack(out_stack, 1, yielded)
+        values = cur_locals.get(argument)
+        if values:
+            for value in values.values():
+                if not issubclass(_type_of(value), types.ModuleType):
+                    _emit(yielded, value)
+            out_stack.append(dict(values))
+        else:
+            out_stack.append({})
+        if opname == "LOAD_FAST_AND_CLEAR":
+            out_locals = _without(cur_locals, argument)
+    elif opname == "LOAD_ATTR":
+        receiver_set = out_stack.pop() if out_stack else {}
+        attr_set = dict[tuple[int, int], Any]()
+        for identity, value in receiver_set.items():
+            if is_source_free_scalar(value):
+                continue
+            value_type = _type_of(value)
+            if issubclass(value_type, type):
+                _emit(yielded, value)
+            elif not issubclass(value_type, types.ModuleType) and is_user_code(value_type):
+                _emit(yielded, value_type)
+            key = (identity[0], identity[1], argument)
+            cached = attributes.get(key)
+            if cached is None:
+                # Keep both inputs and results alive so ids cannot be reused across revisits.
+                cached = value, _runtime_attribute(value, argument)
+                attributes[key] = cached
+            result = cached[1]
+            if result is _UNREAD:
+                continue
+            if not issubclass(_type_of(result), types.ModuleType):
+                _emit(yielded, result)
+            # Scalar attributes cannot add witnesses; their fresh identities must not enter
+            # monotone alias sets (for example, float.imag).
+            if not is_source_free_scalar(result):
+                attr_set[_ref_id(result)] = result
+        out_stack.append(attr_set)
+        if op.arg is not None and (op.arg & 1):
+            out_stack.append({})
+    elif opname in ("STORE_FAST", "STORE_DEREF"):
+        val_set = out_stack.pop() if out_stack else {}
+        if val_set:
+            out_locals = dict(cur_locals)
+            out_locals[argument] = dict(val_set)
+    elif opname in ("DELETE_FAST", "DELETE_DEREF"):
+        out_locals = _without(cur_locals, argument)
+    elif opname == "COPY":
+        depth = op.arg or 0
+        out_stack.append(dict(out_stack[-depth]) if 0 < depth <= len(out_stack) else {})
+    elif opname == "SWAP":
+        depth = op.arg or 0
+        if 1 < depth <= len(out_stack):
+            out_stack[-1], out_stack[-depth] = out_stack[-depth], out_stack[-1]
+    elif opname in _NO_EMIT_POP_OPS:
+        if out_stack:
+            out_stack.pop()
+    elif opname == "TO_BOOL":
+        if out_stack:
+            out_stack.pop()
+        out_stack.append({})
+    elif opname in _PRESERVE_STACK_OPS:
+        pass
+    elif opname == "FOR_ITER":
+        out_stack.append({})
+    else:
+        jump = False if op.jump_target is not None else None
+        se = dis.stack_effect(op.opcode, op.arg, jump=jump)
+        if opname in ("UNPACK_SEQUENCE", "UNPACK_EX", "BEFORE_WITH", "BEFORE_ASYNC_WITH"):
+            _consume_stack(out_stack, 1, yielded)
+            out_stack.extend({} for _ in range(se + 1))
+        elif opname == "LOAD_SUPER_ATTR":
+            _consume_stack(out_stack, 3, yielded)
+            out_stack.extend({} for _ in range(se + 3))
+        elif opname in _PURE_POP_OPS:
+            _consume_stack(out_stack, -se, yielded)
+        elif se > 0:
+            out_stack.extend({} for _ in range(se))
+        else:
+            _consume_stack(out_stack, 1 - se, yielded)
+            out_stack.append({})
+    return out_locals, out_stack
+
+
+def _analyze_runtime_code(
+    code: types.CodeType,
+    entry_cells: _AliasEnv,
+    namespace: dict[str, Any],
+    attributes: dict[tuple[int, int, str], tuple[Any, Any]],
+    yielded: _AliasSet,
+) -> _AliasEnv:
+    """Run forward CFG dataflow over `code`; return cell/freevar bindings for nested code."""
+    ops, normal_edges, exception_edges = _runtime_cfg(code)
+    count = len(ops)
+    if count == 0:
+        return {}
+    in_locals: list[_AliasEnv] = [{} for _ in range(count)]
+    in_stacks: list[_AbstractStack | None] = [None] * count
+    in_locals[0] = {name: dict(values) for name, values in entry_cells.items()}
+    in_stacks[0] = []
+    in_queue = [False] * count
+    worklist = collections.deque[int]([0])
+    in_queue[0] = True
+    # Forward CFG dataflow over program points: straight-line non-empty rebinding (`x = x.T`)
+    # uses a strong update without looping back, empty-TOS stores (`obj += 1`) keep prior aliases,
+    # and branches, loops and exception edges join every reachable alias and stack slot.
+    while worklist:
+        index = worklist.popleft()
+        in_queue[index] = False
+        cur_locals = in_locals[index]
+        cur_stack = cast("_AbstractStack", in_stacks[index])
+        out_locals, out_stack = _runtime_transfer(
+            ops[index], cur_locals, cur_stack, namespace, attributes, yielded
+        )
+        edges: list[tuple[int, _AliasEnv, _AbstractStack]] = [
+            (successor, out_locals, out_stack) for successor in normal_edges[index]
+        ]
+        for handler in exception_edges[index]:
+            exc_stack: _AbstractStack = [dict(slot) for slot in cur_stack[: handler.depth]]
+            if handler.lasti:
+                exc_stack.append({})
+            exc_stack.append({})
+            edges.append((handler.target, cur_locals, exc_stack))
+        for target, edge_locals, edge_stack in edges:
+            locals_grew = _merge_env(in_locals[target], edge_locals)
+            in_stacks[target], stack_grew = _merge_stacks(in_stacks[target], edge_stack)
+            if (locals_grew or stack_grew) and not in_queue[target]:
+                worklist.append(target)
+                in_queue[target] = True
+    # Collect cell and freevar aliases across all program points (covering MAKE_CELL parameters,
+    # STORE_DEREF updates and forwarded freevars) for nested code objects.
+    closure_bindings = dict[str, _AliasSet]()
+    for name in (*code.co_cellvars, *code.co_freevars):
+        for state in in_locals:
+            cell_values = state.get(name)
+            if cell_values:
+                _merge_aliases(closure_bindings.setdefault(name, {}), cell_values)
+    return closure_bindings
+
+
+def _runtime_references(func: types.FunctionType, receiver: Any = _UNREAD) -> list[object]:
+    namespace = func.__globals__
+    initial_cells = dict[str, _AliasSet]()
+    for name, cell in zip(func.__code__.co_freevars, func.__closure__ or (), strict=True):
+        value = _cell_value(cell)
+        if value is not _EMPTY_CELL and not is_source_free_scalar(value):
+            initial_cells[name] = {_ref_id(value): value}
     receiver_name = func.__code__.co_varnames[0] if func.__code__.co_argcount else None
-    if receiver is not _UNREAD and receiver_name is not None:
-        cells.setdefault(receiver_name, {(id(receiver), 0): receiver})
-    pending = [(func.__code__, cells)]
+    if (
+        receiver is not _UNREAD
+        and receiver_name is not None
+        and not is_source_free_scalar(receiver)
+    ):
+        initial_cells.setdefault(receiver_name, {_ref_id(receiver): receiver})
+    pending: list[tuple[types.CodeType, _AliasEnv]] = [(func.__code__, initial_cells)]
     attributes = dict[tuple[int, int, str], tuple[Any, Any]]()
+    # Keep emitted values alive so object ids cannot be reused across worklist revisits.
+    yielded = dict[tuple[int, int], Any]()
     while pending:
-        code, local_values = pending.pop()
-        instructions = list[tuple[str, Any]]()
-        for instruction in dis.get_instructions(code):
-            pair = _FAST_PAIRS.get(instruction.opname)
-            if pair is None:
-                instructions.append((instruction.opname, instruction.argval))
-            else:
-                instructions.extend(zip(pair, instruction.argval, strict=True))
-        # Join aliases across branches and loop backedges. Only bytecode-read attributes are
-        # followed; an unrelated field holding old code must not taint a new-only stage.
-        changed = True
-        while changed:
-            changed = False
-            for index, (opname, argument) in enumerate(instructions):
-                if opname in ("LOAD_GLOBAL", "LOAD_NAME"):
-                    values = (_dict_get(namespace, argument, _UNREAD),)
-                elif opname in (
-                    "LOAD_DEREF",
-                    "LOAD_CLASSDEREF",
-                    "LOAD_FAST",
-                    "LOAD_FAST_CHECK",
-                    "LOAD_FAST_AND_CLEAR",
-                ):
-                    values = tuple(local_values.get(argument, {}).values())
-                else:
-                    continue
-                for value in values:
-                    end = index + 1
-                    while end < len(instructions) and instructions[end][0] in (
-                        "LOAD_ATTR",
-                        "LOAD_METHOD",
-                    ):
-                        if value is _UNREAD:
-                            break
-                        if issubclass(_type_of(value), type):
-                            yield value
-                        elif not issubclass(_type_of(value), types.ModuleType) and is_user_code(
-                            _type_of(value)
-                        ):
-                            yield _type_of(value)
-                        identity = (
-                            (id(value.__func__), id(value.__self__))
-                            if type(value) is types.MethodType
-                            else (id(value), 0)
-                        )
-                        key = (identity[0], identity[1], instructions[end][1])
-                        cached = attributes.get(key)
-                        if cached is None:
-                            if len(attributes) >= _RUNTIME_REFERENCE_LIMIT:
-                                refuse(
-                                    "Runtime source references exceed Pivot's analysis limit; "
-                                    + "use a direct helper reference or shorten the attribute chain."
-                                )
-                                return
-                            # Keep inputs alive so ids cannot be reused. Native reads such as
-                            # complex.real run once per input, even across fixed-point sweeps.
-                            cached = value, _runtime_attribute(value, instructions[end][1])
-                            attributes[key] = cached
-                        value = cached[1]
-                        end += 1
-                    if value is _UNREAD:
-                        continue
-                    yield value
-                    if end < len(instructions) and instructions[end][0] in (
-                        "STORE_FAST",
-                        "STORE_DEREF",
-                    ):
-                        identity = (
-                            (id(value.__func__), id(value.__self__))
-                            if type(value) is types.MethodType
-                            else (id(value), 0)
-                        )
-                        aliases = local_values.setdefault(instructions[end][1], {})
-                        if identity not in aliases:
-                            aliases[identity] = value
-                            changed = True
+        code, entry_cells = pending.pop()
+        closure_bindings = _analyze_runtime_code(code, entry_cells, namespace, attributes, yielded)
         # Nested code sees only its lexical free variables, including aliases established by
-        # the enclosing STORE_DEREF, never shadowed arguments or fast locals.
+        # the enclosing cells, never shadowed arguments or fast locals.
         pending.extend(
             (
                 nested,
                 {
-                    name: dict(local_values[name])
+                    name: dict(closure_bindings[name])
                     for name in nested.co_freevars
-                    if name in local_values
+                    if name in closure_bindings
                 },
             )
             for nested in code.co_consts
             if type(nested) is types.CodeType
         )
+    defaults = list[object]()
     if func.__defaults__ is not None:
-        yield from _tuple_iter(func.__defaults__)
+        defaults.extend(_tuple_iter(func.__defaults__))
     if func.__kwdefaults__ is not None:
-        yield from _dict_values(func.__kwdefaults__)
+        defaults.extend(_dict_values(func.__kwdefaults__))
+    return [*yielded.values(), *defaults]
 
 
 def runtime_source_records(
@@ -7030,6 +7355,8 @@ def runtime_source_records(
     seen = dict[tuple[int, int], tuple[object, object]]()
     while pending:
         value = pending.pop()
+        if is_source_free_scalar(value):
+            continue
         receiver = _UNREAD
         if type(value) is types.MethodType:
             receiver = value.__self__
@@ -7037,12 +7364,6 @@ def runtime_source_records(
         identity = id(value), id(receiver)
         if identity in seen:
             continue
-        if len(seen) >= _RUNTIME_REFERENCE_LIMIT:
-            refuse(
-                "Runtime source references exceed Pivot's analysis limit; "
-                + "use direct helper references instead of a large runtime object graph."
-            )
-            break
         seen[identity] = value, receiver
         witness = None
         if type(value) is types.FunctionType:
@@ -8262,8 +8583,8 @@ def _pivot_dir_names() -> list[str]:
 
 
 def _get_module(obj: Any) -> types.ModuleType | None:
-    """Get module for an object, handling both modules and module members."""
-    if isinstance(obj, types.ModuleType):
+    """Get the real module for an object, handling both modules and module members."""
+    if issubclass(type(obj), types.ModuleType):
         return obj
 
     if not hasattr(obj, "__module__"):
@@ -8273,4 +8594,5 @@ def _get_module(obj: Any) -> types.ModuleType | None:
     if module_name == "builtins":
         return None
 
-    return sys.modules.get(module_name)
+    module = sys.modules.get(module_name)
+    return cast("types.ModuleType", module) if issubclass(type(module), types.ModuleType) else None
