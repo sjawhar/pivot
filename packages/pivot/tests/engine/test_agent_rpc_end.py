@@ -8,7 +8,7 @@ import pathlib
 import socket
 import threading
 import time
-from typing import TYPE_CHECKING, cast, final, override
+from typing import TYPE_CHECKING, final, override
 
 import anyio
 import anyio.abc
@@ -665,6 +665,21 @@ def test_every_wait_of_the_server_on_a_socket_is_shielded_and_registered() -> No
             continue
         if method.name == "_socket_wait":
             helpers_found.add(method.name)
+        protected = set[ast.Await]()
+        for block in ast.walk(method):
+            if not isinstance(block, ast.With):
+                continue
+            if not any(
+                isinstance(item.context_expr, ast.Call)
+                and ast.unparse(item.context_expr.func) == "self._socket_wait"
+                for item in block.items
+            ):
+                continue
+            # A context expression runs before its scope is entered; only the body is protected.
+            for statement in block.body:
+                protected.update(
+                    child for child in ast.walk(statement) if isinstance(child, ast.Await)
+                )
         for node in ast.walk(method):
             if not isinstance(node, ast.Await):
                 continue
@@ -678,7 +693,7 @@ def test_every_wait_of_the_server_on_a_socket_is_shielded_and_registered() -> No
                     and receiver == "listener"
                     or value.func.attr == "wait_for_connection"
                 )
-                if is_socket and method.name != "_socket_wait":
+                if is_socket and method.name != "_socket_wait" and node not in protected:
                     missing.append((method.name, node.lineno, value.func.attr))
     assert helpers_found == {"_socket_wait"} and missing == [], (
         f"socket waits bypass the registered shield helper: {missing}; helpers: {helpers_found}"
@@ -709,7 +724,7 @@ async def test_the_backstop_ends_a_wait_that_the_end_missed(set_project_root: pa
             await server.accepted()
             missed = server.source.connections[0]
             # The watchdog retains missed in source.connections even after this removal.
-            opened = cast("set[anyio.abc.SocketStream]", server.source._open)
+            opened = server.source._open
             opened.remove(missed)
             await server.end()
             await server.joined(2.5)
