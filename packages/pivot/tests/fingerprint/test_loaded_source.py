@@ -12,6 +12,7 @@ import marshal
 import os
 import pathlib
 import py_compile
+import shutil
 import subprocess
 import sys
 import time
@@ -19,16 +20,21 @@ import types
 import uuid
 import zipfile
 import zipimport
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from importlib import _bootstrap_external
-from typing import cast, final, override
+from typing import TYPE_CHECKING, cast, final, override
 
 import pytest
 import xxhash
+from tests import helpers
 
-from pivot import discovery, loaded_source
+from pivot import discovery, exceptions, loaded_source, loaders
+from pivot.cli import _run_common
 from pivot.executor import core as executor_core
 from pivot.executor import worker
+
+if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
 
 
 @pytest.fixture(autouse=True)
@@ -1329,3 +1335,440 @@ def test_a_process_without_the_coordinators_records_judges_no_module_after_a_sta
 
     assert checked == ([], [])
     assert name not in loaded_source.digests()
+
+
+def _hidden_description(name: str) -> str:
+    """Find expected library locations independently of Pivot's candidate and origin helpers."""
+    spec = importlib.util.find_spec(name)
+    assert spec is not None, name
+    if spec.has_location:
+        assert spec.origin is not None
+        return os.path.realpath(spec.origin)
+    assert spec.submodule_search_locations is not None, name
+    return "a namespace package in " + ", ".join(
+        sorted(os.path.realpath(entry) for entry in spec.submodule_search_locations)
+    )
+
+
+def _assert_hidden_details(message: str, items: Sequence[str], reason: str | None = None) -> None:
+    assert message.count(" would replace module ") == len(items), message
+    assert [message.count(item) for item in items] == [1] * len(items), message
+    assert message.count("Rename each of these files or folders.") == 1, message
+    assert "child process" in message.lower(), message
+    assert "working directory" in message.lower(), message
+    assert "project folder" in message.lower(), message
+    if reason is None:
+        assert "could not" not in message.lower(), message
+    else:
+        assert reason.strip(), reason
+        assert message.count(reason) == 1, message
+        assert "could not" in message.lower(), message
+        assert "confirm" in message.lower(), message
+
+
+def _hidden_project(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: Mapping[str, str],
+    cwd: str = ".",
+) -> pathlib.Path:
+    root = tmp_path / "project"
+    root.mkdir()
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    (root / cwd).mkdir(exist_ok=True)
+    monkeypatch.chdir(root / cwd)
+    monkeypatch.syspath_prepend(root)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    return root
+
+
+def _assert_hidden(root: pathlib.Path | None, modules: Sequence[str], items: Sequence[str]) -> None:
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        loaded_source.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN)
+    _assert_hidden_details(str(caught.value), items)
+
+
+_HIDDEN_EXTENSION = f"copy{importlib.machinery.EXTENSION_SUFFIXES[0]}"
+
+
+@pytest.mark.parametrize(
+    ("files", "entries", "direction", "cwd"),
+    [
+        pytest.param({"yaml/__init__.py": ""}, [("yaml/", "yaml")], "text", ".", id="row-1"),
+        pytest.param({"random.py": ""}, [("random.py", "random")], "text", ".", id="row-2"),
+        pytest.param({"copy.py": ""}, [("copy.py", "copy")], "text", ".", id="row-3"),
+        pytest.param(
+            {"calendar.py": ""}, [("calendar.py", "calendar")], "yaml-save", ".", id="row-4"
+        ),
+        pytest.param(
+            {"pandas/__init__.py": ""}, [("pandas/", "pandas")], "yaml-save", ".", id="row-7"
+        ),
+        pytest.param(
+            {"yaml/__init__.py": "", "random.py": ""},
+            [("random.py", "random"), ("yaml/", "yaml")],
+            "text",
+            ".",
+            id="row-8",
+        ),
+        pytest.param(
+            {"random.pyc": "bad bytecode"}, [("random.pyc", "random")], "text", ".", id="row-9-pyc"
+        ),
+        pytest.param(
+            {_HIDDEN_EXTENSION: "bad extension"},
+            [(_HIDDEN_EXTENSION, "copy")],
+            "text",
+            ".",
+            id="row-9-extension",
+        ),
+        pytest.param({"pivot/__init__.py": ""}, [("pivot/", "pivot")], "text", ".", id="row-10"),
+        pytest.param({"ruamel/__init__.py": ""}, [("ruamel/", "ruamel")], "text", ".", id="row-11"),
+        pytest.param(
+            {"sub/random.py": ""}, [("sub/random.py", "random")], "text", "sub", id="row-14"
+        ),
+        pytest.param({"random.py": ""}, [("random.py", "random")], "text", "sub", id="row-15"),
+    ],
+)
+def test_hidden_child_dependency_names_the_entry_and_library(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: Mapping[str, str],
+    entries: list[tuple[str, str]],
+    direction: str,
+    cwd: str,
+) -> None:
+    """Rows 1-4, 7-11, 14-15: root and cwd candidates name exactly the dependencies they hide."""
+    items = [
+        f"{shown} would replace module '{name}' ({_hidden_description(name)})"
+        for shown, name in entries
+    ]
+    modules: frozenset[str] = (
+        loaders.YAML.imports_on_save if direction == "yaml-save" else loaders.Text.imports_on_save
+    )
+    root = _hidden_project(tmp_path, monkeypatch, files, cwd)
+    _assert_hidden(root, tuple(cast("frozenset[str]", modules)), items)
+
+
+@pytest.mark.parametrize(
+    ("files", "direction", "cwd", "probes"),
+    [
+        pytest.param({"calendar.py": ""}, "text", ".", True, id="row-5"),
+        pytest.param({"calendar.py": ""}, "yaml-load", ".", True, id="row-6"),
+        pytest.param({"sub/csv.py": ""}, "text", "sub", True, id="row-16"),
+        pytest.param({"yaml/data.txt": "data"}, "text", ".", False, id="row-17"),
+        pytest.param({"time.py": ""}, "text", ".", False, id="row-18"),
+        pytest.param({"mylib/__init__.py": ""}, "text", ".", False, id="row-19"),
+        pytest.param({"src/yaml/__init__.py": ""}, "text", ".", False, id="row-20"),
+        pytest.param({"html/__init__.py": "", "colorsys.py": ""}, "text", ".", True, id="row-22"),
+    ],
+)
+def test_a_candidate_that_hides_no_child_import_is_allowed(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    files: Mapping[str, str],
+    direction: str,
+    cwd: str,
+    probes: bool,
+) -> None:
+    """Rows 5-6, 16-20, 22: no false refusal; no suspects means no probe at all."""
+    modules: frozenset[str] = (
+        loaders.YAML.imports_on_load | loaders.Text.imports_on_save
+        if direction == "yaml-load"
+        else loaders.Text.imports_on_save
+    )
+    root = _hidden_project(tmp_path, monkeypatch, files, cwd)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert (
+        loaded_source.refuse_hidden_dependencies(root, modules, executor_core.POOL_CHILDREN) is None
+    )
+    assert bool(spy.call_count) is probes
+
+
+def test_the_managers_main_imports_are_checked(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row 12: replaying the coordinator's main script adds its click import to manager names."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    main = tmp_path / "main.py"
+    main.write_text("import click\n")
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
+    _assert_hidden(root, (), [item])
+
+
+def test_a_venv_under_the_root_is_not_removed_from_the_library_path(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row 13: yaml/ hides the PyYAML in the project's .venv, not a different installation."""
+    spec = importlib.util.find_spec("yaml")
+    assert spec is not None and spec.origin is not None
+    root = _hidden_project(tmp_path, monkeypatch, {"yaml/__init__.py": ""})
+    site_packages = root / ".venv/lib/python3.13/site-packages"
+    target = site_packages / "yaml"
+    # A working copy, not a symlink: realpath must still name the project's venv.
+    shutil.copytree(pathlib.Path(spec.origin).parent, target)
+    monkeypatch.syspath_prepend(site_packages)
+    monkeypatch.syspath_prepend(root)
+    item = f"yaml/ would replace module 'yaml' ({os.path.realpath(target / '__init__.py')})"
+    _assert_hidden(root, (), [item])
+
+
+def test_names_held_by_sitecustomize_are_not_new_child_imports(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row 21: the probe excludes wi_startup already held when sitecustomize finished."""
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text("import wi_startup\n")
+    (startup / "wi_startup.py").write_text("VALUE = 1\n")
+    root = _hidden_project(tmp_path, monkeypatch, {"wi_startup.py": "VALUE = 2\n"})
+    monkeypatch.setenv("PYTHONPATH", str(startup))
+    monkeypatch.syspath_prepend(startup)
+    monkeypatch.syspath_prepend(root)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert spy.call_count == 1
+
+
+async def _hidden_engine(_ready: object) -> None:
+    raise AssertionError("the engine must not run")
+
+
+def test_tui_refuses_before_it_starts_resource_trackers(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row 28: a cwd random.py names the hidden dependency before resource trackers start."""
+    item = f"random.py would replace module 'random' ({_hidden_description('random')})"
+    root = _hidden_project(tmp_path, monkeypatch, {"random.py": ""})
+    monkeypatch.setattr(discovery, "import_session_root", lambda: root)
+    trackers = mocker.patch.object(
+        executor_core,
+        "start_resource_trackers",
+        autospec=True,
+        side_effect=AssertionError("trackers started before refusal"),
+    )
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        _run_common.run_tui_with_engine(object(), _hidden_engine, root / "agent.sock")
+    _assert_hidden_details(str(caught.value), [item])
+    trackers.assert_not_called()
+
+
+def test_tui_checks_only_tracker_imports_before_an_up_to_date_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row 29: yaml/ passes the TUI's tracker-only check and reaches tracker startup."""
+    root = _hidden_project(tmp_path, monkeypatch, {"yaml/__init__.py": ""})
+    monkeypatch.setattr(discovery, "import_session_root", lambda: root)
+    trackers = mocker.patch.object(
+        executor_core,
+        "start_resource_trackers",
+        autospec=True,
+        side_effect=RuntimeError("tracker startup reached"),
+    )
+    with pytest.raises(RuntimeError, match="^tracker startup reached$"):
+        _run_common.run_tui_with_engine(object(), _hidden_engine, root / "agent.sock")
+    trackers.assert_called_once_with()
+
+
+def test_without_an_import_session_the_cwd_is_checked_on_its_own_path(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row 30: cwd random is refused; cwd yaml is allowed when cwd is absent from worker_path."""
+    origin = _hidden_description("random")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setattr(
+        sys, "path", [entry for entry in sys.path if entry and os.path.realpath(entry) != str(cwd)]
+    )
+    candidate = cwd / "random.py"
+    candidate.write_text("")
+    _assert_hidden(None, (), [f"{candidate} would replace module 'random' ({origin})"])
+    candidate.unlink()
+    (cwd / "yaml").mkdir()
+    (cwd / "yaml/__init__.py").write_text("")
+    assert loaded_source.refuse_hidden_dependencies(None, (), executor_core.POOL_CHILDREN) is None
+
+
+@pytest.mark.parametrize(
+    ("program", "reason_text"),
+    [
+        pytest.param(
+            "import sys; sys.stdin.read(); print('probe deliberate failure', file=sys.stderr); sys.exit(1)",
+            "probe deliberate failure",
+            id="exit",
+        ),
+        pytest.param("import sys, time; sys.stdin.read(); time.sleep(60)", None, id="timeout"),
+        pytest.param(
+            "import os, sys; sys.stdin.read(); os.write(int(sys.argv[1]), b'malformed report')",
+            "report",
+            id="unreadable",
+        ),
+    ],
+)
+def test_a_failed_child_probe_refuses_every_suspect(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    program: str,
+    reason_text: str | None,
+) -> None:
+    """Row 31: exit, timeout and a malformed report refuse every suspect, not just child imports."""
+    items = [
+        f"{shown} would replace module '{name}' ({_hidden_description(name)})"
+        for shown, name in (("html/", "html"), ("yaml/", "yaml"))
+    ]
+    root = _hidden_project(tmp_path, monkeypatch, {"yaml/__init__.py": "", "html/__init__.py": ""})
+    monkeypatch.setattr(loaded_source, "_CHILD_PROBE_PROGRAM", program)
+    monkeypatch.setattr(loaded_source, "_CONFIRM_TIMEOUT_S", 1)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    started = time.monotonic()
+    for _ in range(2):
+        with pytest.raises(exceptions.HiddenDependencyError) as caught:
+            loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN)
+        result = cast("tuple[dict[str, object], str | None]", spy.spy_return)
+        assert result[0] == {}
+        reason = result[1]
+        assert reason is not None and reason.strip()
+        if reason_text is not None:
+            assert reason_text in reason, reason
+        else:
+            assert any(
+                word in reason.lower()
+                for word in ("timeout", "timed out", "deadline", "time limit")
+            ), reason
+        _assert_hidden_details(str(caught.value), items, reason)
+    assert spy.call_count == 2, "a failed probe must not be cached"
+    assert time.monotonic() - started < 15, "the one-second probe deadline was not enforced"
+
+
+_UNGUARDED_PIVOT = """\
+import os
+import pathlib
+import sys
+import unittest.mock
+from pivot import exceptions, loaded_source
+from pivot.executor import core
+
+root = pathlib.Path(ROOT)
+markers = pathlib.Path(MARKERS)
+original = loaded_source._probe_children
+
+def record(*args, **kwargs):
+    (markers / str(os.getpid())).write_text("probe")
+    if len(list(markers.iterdir())) > 1:
+        raise AssertionError("a second set of probes started while bootstrapping")
+    result = original(*args, **kwargs)
+    (root.parent / "probe-reason").write_text(result[1] or "")
+    return result
+
+with unittest.mock.patch.object(loaded_source, "_probe_children", side_effect=record):
+    try:
+        loaded_source.refuse_hidden_dependencies(root, (), core.POOL_CHILDREN)
+    except RuntimeError as error:
+        (root.parent / "bootstrapping").write_text(str(error))
+        raise
+    except exceptions.HiddenDependencyError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)
+"""
+
+
+def test_an_unguarded_program_starts_only_one_set_of_probes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 32: manager main replay fails at _inheriting before it starts a second probe set."""
+    root = tmp_path / "project"
+    (root / "yaml").mkdir(parents=True)
+    (root / "yaml/__init__.py").write_text("")
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    script = tmp_path / "unguarded.py"
+    script.write_text(f"ROOT = {str(root)!r}\nMARKERS = {str(markers)!r}\n" + _UNGUARDED_PIVOT)
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=root,
+        env=helpers.cli_env(tmp_path / "home"),
+        capture_output=True,
+        text=True,
+        timeout=150,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    item = f"yaml/ would replace module 'yaml' ({_hidden_description('yaml')})"
+    reason = (tmp_path / "probe-reason").read_text()
+    assert "exit 1" in reason, reason
+    _assert_hidden_details(proc.stderr, [item], reason)
+    assert len(list(markers.iterdir())) == 1, sorted(markers.iterdir())
+    bootstrapping = (tmp_path / "bootstrapping").read_text()
+    assert "bootstrapping" in bootstrapping
+    assert "if __name__ == '__main__':" in bootstrapping
+
+
+@pytest.mark.parametrize("kind", ["gone", "unreadable", "file"])
+def test_an_unlistable_folder_gives_no_candidate(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    kind: str,
+) -> None:
+    """Row 33: missing, permission-denied and non-directory roots give no candidate or probe."""
+    root = tmp_path / "unlistable"
+    match kind:
+        case "gone":
+            root.mkdir()
+            root.rmdir()
+        case "file":
+            root.write_text("")
+        case "unreadable":
+            root.mkdir()
+            (root / "random.py").write_text("")
+            root.chmod(0)
+            # Root can list mode-000 folders; force the same filesystem error on that account.
+            mocker.patch.object(
+                os, "scandir", autospec=True, side_effect=PermissionError(str(root))
+            )
+        case _:
+            raise AssertionError(kind)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.syspath_prepend(root)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    spy.assert_not_called()
+
+
+def test_child_names_are_cached_across_pool_starts(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row 34: two checks of html and colorsys start each kind of child's probe only once."""
+    root = _hidden_project(tmp_path, monkeypatch, {"html/__init__.py": "", "colorsys.py": ""})
+    spy = mocker.spy(loaded_source, "_probe_children")
+    for _ in range(2):
+        assert (
+            loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+        )
+    assert spy.call_count == 1
+    assert set(spy.call_args.args[0]) == {"manager", "worker", "trackers"}
+
+
+def test_pool_cleanup_does_not_refuse_a_project_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row 35: cleanup still replaces the executor after a refusal without checking again."""
+    item = f"yaml/ would replace module 'yaml' ({_hidden_description('yaml')})"
+    root = _hidden_project(tmp_path, monkeypatch, {"yaml/__init__.py": ""})
+    _assert_hidden(root, (), [item])
+    refuse = mocker.spy(loaded_source, "refuse_hidden_dependencies")
+    fresh = mocker.patch.object(executor_core, "create_fresh_executor", autospec=True)
+    executor_core._cleanup_worker_pool()
+    fresh.assert_called_once_with(1, idle_timeout_s=None)
+    refuse.assert_not_called()

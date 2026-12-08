@@ -6,26 +6,13 @@ removed in #452. Cross-pipeline edges now arise from handles and ``include()``.
 
 from __future__ import annotations
 
-import copy
-import dataclasses
-import importlib.machinery
 import logging
 import pathlib
-import random
-import site
-import types
-from typing import TYPE_CHECKING
 
 import pytest
-import ruamel
-import yaml
 
-import pivot
-from pivot import discovery, exceptions
+from pivot import discovery
 from pivot.config import io as config_io
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
 
 
 def _helper_write_pipeline(
@@ -459,151 +446,6 @@ def test_discover_all_pipelines_returns_none_when_all_fail(tmp_path: pathlib.Pat
     (alpha / "pipeline.py").write_text("pipeline = object()\n")
 
     assert discovery.discover_pipeline(project_root=tmp_path, all_pipelines=True) is None
-
-
-# =============================================================================
-# refuse_hidden_dependencies
-# =============================================================================
-
-
-@dataclasses.dataclass(frozen=True)
-class _Link:
-    """A symbolic link to ``target``, relative to the link's own folder."""
-
-    target: str
-
-
-def _helper_make_tree(root: pathlib.Path, tree: Mapping[str, str | _Link]) -> None:
-    """Make ``root`` holding each file (by its text) or symbolic link of ``tree``."""
-    root.mkdir()
-    for relative, content in tree.items():
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        match content:
-            case _Link(target=target):
-                path.symlink_to(target)
-            case str():
-                path.write_text(content)
-
-
-def _helper_refusal_message(root: pathlib.Path) -> str:
-    """The message ``refuse_hidden_dependencies`` refuses ``root`` with, or "" when it passes."""
-    try:
-        discovery.refuse_hidden_dependencies(root)
-    except exceptions.HiddenDependencyError as error:
-        return str(error)
-    return ""
-
-
-def _helper_site_file(name: str) -> str:
-    """The file of module ``name`` that a site-packages directory holds."""
-    spec = importlib.machinery.PathFinder.find_spec(name, site.getsitepackages())
-    assert spec is not None and spec.origin is not None, name
-    return spec.origin
-
-
-_EXTENSION = f"copy{importlib.machinery.EXTENSION_SUFFIXES[0]}"
-_RUAMEL_DIRECTORY = next(iter(ruamel.__path__))
-
-
-@pytest.mark.parametrize(
-    ("tree", "refused"),
-    [
-        pytest.param(
-            {"yaml/__init__.py": "VALUE = 1\n"},
-            [("yaml/", "yaml", yaml.__file__)],
-            id="yaml-package",
-        ),
-        pytest.param({"random.py": ""}, [("random.py", "random", random.__file__)], id="random"),
-        pytest.param({"copy.py": ""}, [("copy.py", "copy", copy.__file__)], id="copy"),
-        pytest.param(
-            {"pandas/__init__.py": ""},
-            [("pandas/", "pandas", _helper_site_file("pandas"))],
-            id="pandas-package",
-        ),
-        pytest.param(
-            {"yaml/__init__.py": "VALUE = 1\n", "random.py": ""},
-            [("random.py", "random", random.__file__), ("yaml/", "yaml", yaml.__file__)],
-            id="yaml-and-random-in-one-error",
-        ),
-        pytest.param(
-            {_EXTENSION: "any bytes\n"},
-            [(_EXTENSION, "copy", copy.__file__)],
-            id="copy-extension-module",
-        ),
-        pytest.param(
-            {"pivot/__init__.py": ""}, [("pivot/", "pivot", pivot.__file__)], id="pivot-package"
-        ),
-        pytest.param({"yaml/data.txt": "data\n"}, [], id="yaml-folder-without-init"),
-        pytest.param({"time.py": ""}, [], id="built-in-time"),
-        pytest.param({"mylib/__init__.py": ""}, [], id="own-package"),
-        pytest.param({"src/yaml/__init__.py": ""}, [], id="yaml-below-the-top-level"),
-        pytest.param(
-            {"ruamel/__init__.py": ""},
-            [("ruamel/", "ruamel", _RUAMEL_DIRECTORY)],
-            id="ruamel-namespace-package",
-        ),
-        pytest.param(
-            {"random.pyc": "not bytecode\n"},
-            [("random.pyc", "random", random.__file__)],
-            id="random-bytecode",
-        ),
-        pytest.param(
-            {"yaml/__init__.pyc": "not bytecode\n"},
-            [("yaml/", "yaml", yaml.__file__)],
-            id="yaml-package-bytecode",
-        ),
-        pytest.param(
-            {"lib/source.py": "", "random.py": _Link("lib/source.py")},
-            [("random.py", "random", random.__file__)],
-            id="random-symlink",
-        ),
-        pytest.param({"random.py": _Link("missing.py")}, [], id="random-broken-symlink"),
-        pytest.param(
-            {"numpy.py": ""},
-            [("numpy.py", "numpy", _helper_site_file("numpy"))],
-            id="numpy-first-use",
-        ),
-    ],
-)
-def test_refuse_hidden_dependencies(
-    tmp_path: pathlib.Path, tree: Mapping[str, str | _Link], refused: list[tuple[str, str, str]]
-) -> None:
-    """A project's top-level module file or regular package named like a module Pivot's workers
-    import is refused, every one in one error that names the entry, the module and the module's
-    file; anything else passes."""
-    root = tmp_path / "project"
-    _helper_make_tree(root, tree)
-    replaced = "; ".join(
-        f"{entry} would replace module '{module}' ({path})" for entry, module, path in refused
-    )
-
-    message = _helper_refusal_message(root)
-
-    assert message.count(" would replace module ") == len(refused), message
-    assert replaced in message, message
-    assert (f"The project at {root} " in message) == bool(refused), message
-    assert message.endswith("Rename each of these files or folders.") == bool(refused), message
-
-
-def test_a_module_held_from_a_project_venv_is_a_library_module(tmp_path: pathlib.Path) -> None:
-    """A module the process holds from the project's own `.venv` is a library's, though it lies
-    under the root: the root's `yaml/` would replace it in a worker."""
-    root = tmp_path / "project"
-    site_packages = root / ".venv" / "lib" / "python3.13" / "site-packages"
-    held_file = site_packages / "yaml" / "__init__.py"
-    _helper_make_tree(root, {"yaml/__init__.py": "", str(held_file.relative_to(root)): ""})
-    held = types.ModuleType("yaml")
-    held.__file__ = str(held_file)
-    held.__spec__ = importlib.machinery.ModuleSpec(
-        "yaml", importlib.machinery.SourceFileLoader("yaml", str(held_file)), origin=str(held_file)
-    )
-
-    hidden = discovery._hidden_dependencies(
-        root, {"yaml": held}, [site_packages.resolve()], [str(site_packages)]
-    )
-
-    assert hidden == [discovery._HiddenDependency("yaml/", "yaml", str(held_file))]
 
 
 # Existing pipeline discovery no longer reads YAML or walks parent/sibling

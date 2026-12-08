@@ -1,383 +1,499 @@
-"""`pivot repro` and `pivot run` refuse a project whose import root holds a top-level module file
-or regular package named like a module Pivot's workers import, before they start a worker
-(`discovery.refuse_hidden_dependencies`): a worker starts with the project root first on its
-import path, so it would import the project's file or folder in place of that module.
-
-Each test runs the installed `pivot` (beside `sys.executable`) in a new git project, and each
-`pivot repro` or `pivot run` that passes starts workers. A module's file the error names comes
-from this process, whose environment is the installed `pivot`'s.
-"""
-
 from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import os
 import pathlib
+import signal
 import subprocess
-from typing import TYPE_CHECKING
+import sys
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from tests import helpers
+from tests.integration import test_state_dir_exit_flush as watch_helpers
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-_STAGE = "p/use"
+_STAGE = "test/use"
+_EXTENSION = f"copy{importlib.machinery.EXTENSION_SUFFIXES[0]}"
 
-_PIPELINE = """\
+_YAML_OUTPUT = """\
+from typing import Annotated
+from pivot import Pipeline, loaders, stage
+
+@stage
+def use() -> Annotated[dict[str, str], loaders.YAML()]:
+    return {"result": "ran"}
+
+with Pipeline("test") as pipeline:
+    use()
+"""
+_YAML_INPUT = """\
 from pivot import Pipeline, stage
 
+@stage
+def use(value: dict[str, str]) -> str:
+    return value["result"]
+
+with Pipeline("test") as pipeline:
+    use(pipeline.input("input.yaml"))
+"""
+_MYLIB = """\
+import mylib
+from pivot import Pipeline, stage
 
 @stage
 def use() -> str:
+    return mylib.VALUE
+
+with Pipeline("test") as pipeline:
+    use()
+"""
+_STARTUP = """\
+import wi_startup
+from pivot import Pipeline, stage
+
+@stage
+def use() -> str:
+    return wi_startup.origin()
+
+with Pipeline("test") as pipeline:
+    use()
+"""
+
+
+def _helper_use() -> str:
     return "ran"
 
 
-with Pipeline("p") as pipeline:
-    use()
-"""
-
-# Discovery imports pipeline.py with the project root first on the import path, so this one does
-# not import pandas: the stage gets its table from Pivot's CSV loader and returns it to Pivot's
-# DataFrame loader, which import pandas in the worker at their first use.
-_TABLE_PIPELINE = """\
-from typing import Annotated
-
-from pivot import Pipeline, loaders, stage
-
-
-@stage
-def table(rows: object) -> Annotated[object, loaders.DataFrameJSONL()]:
-    return rows
-
-
-with Pipeline("p") as pipeline:
-    table(pipeline.input("rows.csv"))
-"""
-
-_MYLIB_PIPELINE = """\
-import mylib
-
-from pivot import Pipeline, stage
-
-
-@stage
-def use() -> str:
-    return mylib.NAME
-
-
-with Pipeline("p") as pipeline:
-    use()
-"""
-
-_PLAIN = "def plain() -> str:\n    return __file__\n"
-
-_SITECUSTOMIZE = (
-    "import wi_startup  # noqa: F401 - in every interpreter of this environment\n"
-    + 'print("sitecustomize: wi_startup imported")  # startup output on stdout\n'
-)
-
-_STARTUP_PIPELINE = """\
-import wi_startup
-
-from pivot import Pipeline, stage
-
-
-@stage
-def use() -> str:
-    return wi_startup.plain()
-
-
-with Pipeline("p") as pipeline:
-    use()
-"""
-
-# The stage writes, from its worker, the top-level name of each module the worker holds from a
-# library directory (the standard library's or a site-packages directory), built-in, frozen and
-# main modules left out: the modules a root file of that name would replace.
-_HELD_PIPELINE = """\
-import importlib.machinery
-import pathlib
-import site
-import sys
-import sysconfig
-
-from pivot import Pipeline, stage
-
-
-@stage
-def held() -> str:
-    paths = sysconfig.get_paths()
-    libraries = [
-        pathlib.Path(name).resolve()
-        for name in (
-            paths["stdlib"],
-            paths["platstdlib"],
-            *site.getsitepackages(),
-            site.getusersitepackages(),
-        )
-    ]
-    skipped = (importlib.machinery.BuiltinImporter, importlib.machinery.FrozenImporter)
-    names = []
-    for name, module in list(sys.modules.items()):
-        if "." in name or name in ("__main__", "__mp_main__"):
-            continue
-        if getattr(getattr(module, "__spec__", None), "loader", None) in skipped:
-            continue
-        file = getattr(module, "__file__", None)
-        if isinstance(file, str):
-            places = [pathlib.Path(file).parent]
-        else:
-            places = [pathlib.Path(entry) for entry in getattr(module, "__path__", None) or ()]
-        resolved = [place.resolve() for place in places]
-        if any(place.is_relative_to(library) for place in resolved for library in libraries):
-            names.append(name)
-    return "\\n".join(sorted(names))
-
-
-with Pipeline("p") as pipeline:
-    held()
-"""
-
-
-def _origin(name: str) -> str:
-    """The file of module ``name`` in this process's environment."""
+def _description(name: str) -> str:
     spec = importlib.util.find_spec(name)
-    assert spec is not None and spec.origin is not None, name
-    return spec.origin
+    assert spec is not None, name
+    if spec.has_location:
+        assert spec.origin is not None
+        return os.path.realpath(spec.origin)
+    assert spec.submodule_search_locations is not None, name
+    return "a namespace package in " + ", ".join(
+        sorted(os.path.realpath(entry) for entry in spec.submodule_search_locations)
+    )
 
 
-_EXTENSION = f"copy{importlib.machinery.EXTENSION_SUFFIXES[0]}"
+def _items(entries: Sequence[tuple[str, str]]) -> list[str]:
+    return [
+        f"{shown} would replace module '{name}' ({_description(name)})"
+        for shown, name in sorted(entries)
+    ]
 
 
-def _pivot(
-    root: pathlib.Path, *args: str, env: Mapping[str, str] | None = None
-) -> subprocess.CompletedProcess[str]:
-    return helpers.run_pivot(root, root.parent / "home", *args, extra_env=env)
-
-
-def _project(tmp_path: pathlib.Path, files: Mapping[str, str]) -> pathlib.Path:
-    """A git project at ``tmp_path / "project"`` where `pivot init` ran, holding ``files``."""
-    root = tmp_path / "project"
-    root.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    init = _pivot(root, "init")
-    assert init.returncode == 0, init.stdout + init.stderr
+def _project(
+    tmp_path: pathlib.Path, files: Mapping[str, str], pipeline: str | None = None
+) -> tuple[pathlib.Path, pathlib.Path]:
+    root, home = helpers.git_project(tmp_path)
+    if pipeline is None:
+        helpers.create_pipeline_py([_helper_use], path=root, names={"_helper_use": "use"})
+    else:
+        (root / "pipeline.py").write_text(pipeline)
     for relative, text in files.items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-    return root
-
-
-def _flat(text: str) -> str:
-    return " ".join(text.split())
+    return root, home
 
 
 def _assert_refused(
     root: pathlib.Path,
-    stage: str,
-    refused: Sequence[tuple[str, str, str]],
-    output: pathlib.Path,
+    home: pathlib.Path,
+    entries: Sequence[tuple[str, str]],
+    *,
+    cwd: pathlib.Path | None = None,
+    extension: str = "txt",
 ) -> None:
-    """`pivot repro` and `pivot run <stage>` each exit 1 with one error that names every
-    (entry, module, module's file) of ``refused``, and run no stage."""
-    replaced = "; ".join(
-        f"{entry} would replace module '{module}' ({path})" for entry, module, path in refused
-    )
-    for args in (("repro",), ("run", stage)):
-        proc = _pivot(root, *args)
-        errors = _flat(proc.stderr)
+    items = _items(entries)
+    for args in (("repro",), ("run", _STAGE)):
+        proc = helpers.run_pivot(cwd or root, home, *args)
+        stderr = " ".join(proc.stderr.split())
+        errors = [line for line in proc.stderr.splitlines() if line.startswith("Error: ")]
         assert proc.returncode == 1, proc.stdout + proc.stderr
-        assert errors.count(replaced) == 1, errors
-        assert errors.count(" would replace module ") == len(refused), errors
-        assert f"The project at {root.resolve()} " in errors, errors
-        assert "Rename each of these files or folders." in errors, errors
-        assert stage not in proc.stdout, proc.stdout
-        assert not output.exists(), f"{args}: a stage ran"
+        assert len(errors) == 1, proc.stderr
+        error = " ".join(errors[0].split())
+        assert stderr.count(" would replace module ") == len(items), stderr
+        assert [stderr.count(item) for item in items] == [1] * len(items), stderr
+        assert [error.count(item) for item in items] == [1] * len(items), error
+        assert error.count("Rename each of these files or folders.") == 1, error
+        assert "child process" in error.lower(), error
+        assert "working directory" in error.lower(), error
+        assert "project folder" in error.lower(), error
+        assert "could not" not in error.lower(), error
+        assert not (root / "data" / "test" / f"use.{extension}").exists(), proc.stdout
 
 
-def _outputs_of_both_commands(
+def _run_both(
     root: pathlib.Path,
-    stage: str,
-    output: pathlib.Path,
-    env: Mapping[str, str] | None = None,
+    home: pathlib.Path,
+    *,
+    cwd: pathlib.Path | None = None,
+    env: Mapping[str, str | None] | None = None,
 ) -> list[str]:
-    """Run `pivot repro`, then `pivot run <stage> --force`, each with ``output`` removed first;
-    each exits 0. Return the text each one wrote to ``output``."""
+    output = root / "data" / "test" / "use.txt"
     texts = list[str]()
-    for args in (("repro",), ("run", stage, "--force")):
+    for args in (("repro",), ("run", _STAGE, "--force")):
         output.unlink(missing_ok=True)
-        proc = _pivot(root, *args, env=env)
+        proc = helpers.run_pivot(cwd or root, home, *args, extra_env=env)
         assert proc.returncode == 0, proc.stdout + proc.stderr
         texts.append(output.read_text())
     return texts
 
 
 @pytest.mark.parametrize(
-    ("files", "refused"),
+    ("files", "entries"),
     [
+        pytest.param({"yaml/__init__.py": ""}, [("yaml/", "yaml")], id="row-1"),
+        pytest.param({"random.py": ""}, [("random.py", "random")], id="row-2"),
+        pytest.param({"copy.py": ""}, [("copy.py", "copy")], id="row-3"),
         pytest.param(
-            {"yaml/__init__.py": "VALUE = 1\n"},
-            [("yaml/", "yaml", _origin("yaml"))],
-            id="yaml-package",
+            {"yaml/__init__.py": "", "random.py": ""},
+            [("random.py", "random"), ("yaml/", "yaml")],
+            id="row-8",
         ),
-        pytest.param(
-            {"random.py": "VALUE = 1\n"},
-            [("random.py", "random", _origin("random"))],
-            id="random",
-        ),
-        pytest.param({"copy.py": "VALUE = 1\n"}, [("copy.py", "copy", _origin("copy"))], id="copy"),
-        pytest.param(
-            {"yaml/__init__.py": "VALUE = 1\n", "random.py": "VALUE = 1\n"},
-            [("random.py", "random", _origin("random")), ("yaml/", "yaml", _origin("yaml"))],
-            id="yaml-and-random-in-one-error",
-        ),
-        pytest.param(
-            {_EXTENSION: "any bytes\n"},
-            [(_EXTENSION, "copy", _origin("copy"))],
-            id="copy-extension-module",
-        ),
-        pytest.param(
-            {"pivot/__init__.py": "VALUE = 1\n"},
-            [("pivot/", "pivot", _origin("pivot"))],
-            id="pivot-package",
-        ),
+        pytest.param({"random.pyc": "any bytes"}, [("random.pyc", "random")], id="row-9-pyc"),
+        pytest.param({_EXTENSION: "any bytes"}, [(_EXTENSION, "copy")], id="row-9-extension"),
+        pytest.param({"pivot/__init__.py": ""}, [("pivot/", "pivot")], id="row-10"),
+        pytest.param({"ruamel/__init__.py": ""}, [("ruamel/", "ruamel")], id="row-11"),
+        pytest.param({"click/__init__.py": ""}, [("click/", "click")], id="row-12"),
     ],
 )
-def test_a_root_module_named_like_one_the_workers_import_is_refused(
-    tmp_path: pathlib.Path, files: Mapping[str, str], refused: list[tuple[str, str, str]]
+def test_a_child_dependency_is_refused(
+    tmp_path: pathlib.Path, files: Mapping[str, str], entries: list[tuple[str, str]]
 ) -> None:
-    """A root module file or regular package named like a module the workers import (PyYAML,
-    the standard library's, the running pivot) is refused, every one in one error."""
-    root = _project(tmp_path, {**files, "pipeline.py": _PIPELINE})
-
-    _assert_refused(root, _STAGE, refused, root / "data" / "p" / "use.txt")
-
-
-def test_a_root_pandas_package_is_refused_for_a_stage_that_writes_a_table(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A root `pandas/` is refused for a stage with a DataFrame output, though nothing imported
-    pandas when Pivot starts its workers: they import it at first use."""
-    root = _project(
-        tmp_path,
-        {
-            "pandas/__init__.py": "VALUE = 1\n",
-            "data/raw/rows.csv": "a\n1\n",
-            "pipeline.py": _TABLE_PIPELINE,
-        },
-    )
-
-    _assert_refused(
-        root,
-        "p/table",
-        [("pandas/", "pandas", _origin("pandas"))],
-        root / "data" / "p" / "table.jsonl",
-    )
+    """Rows 1-3, 8-12: each child dependency is named once before any stage runs."""
+    root, home = _project(tmp_path, files)
+    _assert_refused(root, home, entries)
 
 
 @pytest.mark.parametrize(
-    "files",
+    ("files", "entries"),
     [
-        pytest.param({"yaml/settings.txt": "a: 1\n"}, id="yaml-folder-of-data-files"),
-        pytest.param({"time.py": "VALUE = 1\n"}, id="built-in-time"),
-        pytest.param({"src/yaml/__init__.py": "VALUE = 1\n"}, id="yaml-below-the-top-level"),
+        pytest.param({"calendar.py": ""}, [("calendar.py", "calendar")], id="row-4"),
+        pytest.param({"pandas/__init__.py": ""}, [("pandas/", "pandas")], id="row-7"),
     ],
 )
-def test_a_root_entry_that_replaces_no_module_runs(
-    tmp_path: pathlib.Path, files: Mapping[str, str]
+def test_yaml_output_adds_its_save_imports(
+    tmp_path: pathlib.Path, files: Mapping[str, str], entries: list[tuple[str, str]]
 ) -> None:
-    """A folder without `__init__.py` (a namespace portion Python passes over), a root file
-    named like a built-in module and a package below the top level replace no module: the stage
-    runs."""
-    root = _project(tmp_path, {**files, "pipeline.py": _PIPELINE})
-
-    texts = _outputs_of_both_commands(root, _STAGE, root / "data" / "p" / "use.txt")
-
-    assert texts == ["ran", "ran"], texts
+    """Rows 4 and 7: a YAML output adds pandas and its calendar import to the refusal."""
+    root, home = _project(tmp_path, files, _YAML_OUTPUT)
+    _assert_refused(root, home, entries, extension="yaml")
 
 
-def test_the_projects_own_package_runs(tmp_path: pathlib.Path) -> None:
-    """A root package named like no module the workers import is the project's own: the stage
-    imports it and runs."""
-    root = _project(
-        tmp_path, {"mylib/__init__.py": 'NAME = "from mylib"\n', "pipeline.py": _MYLIB_PIPELINE}
-    )
-
-    texts = _outputs_of_both_commands(root, _STAGE, root / "data" / "p" / "use.txt")
-
-    assert texts == ["from mylib", "from mylib"], texts
-
-
-def test_a_root_file_named_like_a_startup_module_outside_the_libraries_runs(
-    tmp_path: pathlib.Path,
+@pytest.mark.parametrize(
+    ("files", "pipeline"),
+    [
+        pytest.param({"calendar.py": ""}, None, id="row-5"),
+        pytest.param(
+            {"calendar.py": "", "data/raw/input.yaml": "result: ran\n"},
+            _YAML_INPUT,
+            id="row-6",
+        ),
+        pytest.param({"yaml/data.txt": "data"}, None, id="row-17"),
+        pytest.param({"time.py": ""}, None, id="row-18"),
+        pytest.param({"mylib/__init__.py": 'VALUE = "ran"\n'}, _MYLIB, id="row-19"),
+        pytest.param({"src/yaml/__init__.py": ""}, None, id="row-20"),
+        pytest.param({"html/__init__.py": "", "colorsys.py": ""}, None, id="row-22"),
+    ],
+)
+def test_a_project_that_hides_no_child_import_runs(
+    tmp_path: pathlib.Path, files: Mapping[str, str], pipeline: str | None
 ) -> None:
-    """With a `sitecustomize` outside the root, on `PYTHONPATH`, that imports its own
-    `wi_startup` in every interpreter, the root's `wi_startup.py` replaces no library module:
-    the stage runs and uses the outside module."""
+    """Rows 5, 6, 17-20 and 22: unused directions and non-child names do not prevent a run."""
+    root, home = _project(tmp_path, files, pipeline)
+    assert _run_both(root, home) == ["ran", "ran"]
+
+
+@pytest.mark.parametrize(
+    ("file", "shown"),
+    [
+        pytest.param("sub/random.py", "sub/random.py", id="row-14"),
+        pytest.param("random.py", "random.py", id="row-15"),
+    ],
+)
+def test_random_on_either_child_path_is_refused(
+    tmp_path: pathlib.Path, file: str, shown: str
+) -> None:
+    """Rows 14 and 15: cwd start imports and root worker imports are checked separately."""
+    root, home = _project(tmp_path, {file: ""})
+    sub = root / "sub"
+    sub.mkdir(exist_ok=True)
+    _assert_refused(root, home, [(shown, "random")], cwd=sub)
+
+
+def test_a_cwd_module_absent_from_the_worker_path_runs(tmp_path: pathlib.Path) -> None:
+    """Row 16: sub/csv.py cannot hide csv imported only after the worker path is installed."""
+    root, home = _project(tmp_path, {"sub/csv.py": ""})
+    assert _run_both(root, home, cwd=root / "sub") == ["ran", "ran"]
+
+
+def test_an_import_held_at_interpreter_start_runs(tmp_path: pathlib.Path) -> None:
+    """Row 21: sitecustomize's wi_startup stays held instead of the project's namesake."""
     startup = tmp_path / "startup"
     startup.mkdir()
-    (startup / "sitecustomize.py").write_text(_SITECUSTOMIZE)
-    (startup / "wi_startup.py").write_text(_PLAIN)
-    root = _project(tmp_path, {"wi_startup.py": _PLAIN, "pipeline.py": _STARTUP_PIPELINE})
+    (startup / "sitecustomize.py").write_text("import wi_startup\n")
+    module = "def origin() -> str:\n    return __file__\n"
+    (startup / "wi_startup.py").write_text(module)
+    root, home = _project(tmp_path, {"wi_startup.py": module}, _STARTUP)
     env = {"PYTHONPATH": os.pathsep.join([str(startup), os.environ.get("PYTHONPATH", "")])}
-
-    texts = _outputs_of_both_commands(root, _STAGE, root / "data" / "p" / "use.txt", env=env)
-
-    used = [pathlib.Path(text).resolve() for text in texts]
-    assert used == [(startup / "wi_startup.py").resolve()] * 2, texts
+    assert _run_both(root, home, env=env) == [os.path.realpath(startup / "wi_startup.py")] * 2
 
 
-def test_a_root_file_named_like_any_library_module_a_worker_holds_is_refused(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The stage lists, in its worker, every library module the worker holds. With a root
-    `<name>.py` for each, `pivot repro --force` and `pivot run --force` each exit 1 with one
-    error that names every one of them."""
-    root = _project(tmp_path, {"pipeline.py": _HELD_PIPELINE})
-    ran = _pivot(root, "repro")
-    assert ran.returncode == 0, ran.stdout + ran.stderr
-    names = (root / "data" / "p" / "held.txt").read_text().split()
-    assert {"yaml", "random", "copy", "numpy", "ruamel"} <= set(names), names
-    for name in names:
-        (root / f"{name}.py").write_text("")
+_ALL_LOADERS = """\
+import importlib.machinery
+import json
+import os
+import pathlib
+import sys
+import tempfile
+from typing import Annotated, TypedDict
+import matplotlib.figure
+from pivot import Pipeline, loaders, stage
 
-    for args in (("repro", "--force"), ("run", "p/held", "--force")):
-        proc = _pivot(root, *args)
+@stage
+def csv(value: object) -> Annotated[object, loaders.CSV()]:
+    return value
 
-        errors = _flat(proc.stderr)
-        assert proc.returncode == 1, proc.stdout + proc.stderr
-        assert errors.count(" would replace module ") == len(names), errors
-        missing = [
-            name for name in names if f"{name}.py would replace module '{name}' (" not in errors
-        ]
-        assert missing == [], errors
+@stage
+def json_value(value: object) -> Annotated[object, loaders.JSON()]:
+    return value
+
+@stage
+def yaml_value(value: object) -> Annotated[object, loaders.YAML()]:
+    return value
+
+@stage
+def text(value: str) -> str:
+    return value
+
+@stage
+def jsonl(value: object) -> Annotated[object, loaders.JSONL()]:
+    return value
+
+@stage
+def frame(value: object) -> Annotated[object, loaders.DataFrameJSONL()]:
+    return value
+
+@stage
+def pickle_value(value: object) -> Annotated[object, loaders.Pickle()]:
+    return value
+
+@stage
+def path(value: pathlib.Path) -> pathlib.Path:
+    with tempfile.NamedTemporaryFile(delete=False) as result:
+        result.write(value.read_bytes())
+    return pathlib.Path(result.name)
+
+class FigureResult(TypedDict):
+    image: Annotated[matplotlib.figure.Figure, loaders.MatplotlibFigure()]
+    ready: str
+
+@stage
+def figure() -> FigureResult:
+    return {"image": matplotlib.figure.Figure(), "ready": "ready"}
+
+@stage
+def held(a: object, b: object, c: object, d: object, e: object,
+         f: object, g: object, h: object, i: object) -> str:
+    modules = {}
+    for name, module in list(sys.modules.items()):
+        if "." in name or name in ("__main__", "__mp_main__"):
+            continue
+        spec = getattr(module, "__spec__", None)
+        if getattr(spec, "origin", None) in ("built-in", "frozen"):
+            continue
+        file = getattr(module, "__file__", None)
+        places = [file] if isinstance(file, str) else list(getattr(module, "__path__", ()) or ())
+        if places:
+            modules[name] = [os.path.realpath(place) for place in places]
+    return json.dumps({"modules": modules, "path": sys.path})
+
+with Pipeline("test") as pipeline:
+    a = csv(pipeline.input("rows.csv"))
+    b = json_value(pipeline.input("value.json"))
+    c = yaml_value(pipeline.input("value.yaml"))
+    d = text(pipeline.input("value.txt"))
+    e = jsonl(pipeline.input("records.jsonl", format=loaders.JSONL()))
+    f = frame(pipeline.input("rows.jsonl"))
+    g = pickle_value(pipeline.input("value.pkl"))
+    h = path(pipeline.input("value.dat", format=loaders.PathOnly()))
+    i = figure()
+    held(a, b, c, d, e, f, g, h, i.ready)
+"""
+
+_PROBE_WORKER = """\
+import json
+import os
+import pathlib
+import sys
+from pivot import discovery, loaded_source, registry
+from pivot.executor import core
+root = pathlib.Path(sys.argv[1])
+pipeline = discovery.discover_pipeline(project_root=root)
+assert pipeline is not None
+path = json.loads(sys.argv[2])
+path = [entry for entry in path if os.path.realpath(entry) != os.path.realpath(root)]
+children, reason = loaded_source._probe_children(
+    {"worker": core.CHILD_MODULES["worker"]}, path, registry.loader_modules(pipeline)
+)
+assert reason is None, reason
+names = children["worker"]
+print(json.dumps(sorted(names.start | names.other)))
+"""
 
 
-def test_renaming_the_folder_the_error_names_lets_the_project_run(tmp_path: pathlib.Path) -> None:
-    """After the root's `yaml/` is renamed `yaml_tools/`, as the error advises, the stage runs."""
-    root = _project(tmp_path, {"yaml/__init__.py": "VALUE = 1\n", "pipeline.py": _PIPELINE})
-    output = root / "data" / "p" / "use.txt"
-    _assert_refused(root, _STAGE, [("yaml/", "yaml", _origin("yaml"))], output)
-
-    (root / "yaml").rename(root / "yaml_tools")
-
-    assert _outputs_of_both_commands(root, _STAGE, output) == ["ran", "ran"]
-
-
-def test_pivot_list_starts_no_worker_and_lists_a_refused_project(tmp_path: pathlib.Path) -> None:
-    """`pivot list` starts no worker, so a root `yaml/` does not stop it; `pivot repro` and
-    `pivot run` are still refused."""
-    root = _project(tmp_path, {"yaml/__init__.py": "VALUE = 1\n", "pipeline.py": _PIPELINE})
-
-    listed = _pivot(root, "list")
-
-    assert listed.returncode == 0, listed.stdout + listed.stderr
-    assert _STAGE in listed.stdout, listed.stdout
-    assert "would replace module" not in listed.stdout + listed.stderr
-    _assert_refused(
-        root, _STAGE, [("yaml/", "yaml", _origin("yaml"))], root / "data" / "p" / "use.txt"
+def test_the_worker_probe_covers_every_builtin_loader(tmp_path: pathlib.Path) -> None:
+    """Row 23: one worker runs every built-in loader; its non-startup library names are probed."""
+    root, home = _project(
+        tmp_path,
+        {
+            "data/raw/rows.csv": "n\n1\n",
+            "data/raw/value.json": '{"n": 1}',
+            "data/raw/value.yaml": "n: 1\n",
+            "data/raw/value.txt": "ran",
+            "data/raw/records.jsonl": '{"n": 1}\n',
+            "data/raw/rows.jsonl": '{"n": 1}\n',
+            "data/raw/value.dat": "ran",
+        },
+        _ALL_LOADERS,
     )
+    # A protocol-zero pickle of a plain integer needs no imports when read.
+    (root / "data" / "raw" / "value.pkl").write_bytes(b"I1\n.")
+    (root / ".pivot/config.yaml").write_text("core:\n  max_workers: 1\n")
+    for args in (("repro",), ("run", "test/held", "--force")):
+        proc = helpers.run_pivot(root, home, *args)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        report = cast("dict[str, object]", json.loads((root / "data/test/held.txt").read_text()))
+        modules = cast("dict[str, list[str]]", report["modules"])
+        assert {"numpy", "yaml"} <= modules.keys(), modules
+        baseline = helpers.run_cli(
+            root,
+            home,
+            sys.executable,
+            "-P",
+            "-c",
+            "import sys; names = list(sys.modules); import json; print(json.dumps(names))",
+        )
+        assert baseline.returncode == 0, baseline.stderr
+        held = set(cast("list[str]", json.loads(baseline.stdout)))
+        measured = helpers.run_cli(
+            root,
+            home,
+            sys.executable,
+            "-P",
+            "-c",
+            _PROBE_WORKER,
+            str(root),
+            json.dumps(report["path"]),
+        )
+        assert measured.returncode == 0, measured.stdout + measured.stderr
+        names = set(cast("list[str]", json.loads(measured.stdout)))
+        library_names = {
+            name
+            for name, paths in modules.items()
+            if name not in held
+            and not all(pathlib.Path(path).is_relative_to(root) for path in paths)
+        }
+        assert library_names - names == set(), sorted(library_names - names)
+
+
+def test_renaming_the_refused_package_lets_both_commands_run(tmp_path: pathlib.Path) -> None:
+    """Row 24: renaming yaml/ as the error advises makes repro and run succeed."""
+    root, home = _project(tmp_path, {"yaml/__init__.py": ""})
+    (root / "yaml").rename(root / "yaml_tools")
+    assert _run_both(root, home) == ["ran", "ran"]
+
+
+def test_list_starts_no_child_for_a_refused_project(tmp_path: pathlib.Path) -> None:
+    """Row 25: list accepts yaml/ without starting children or running the stage."""
+    root, home = _project(tmp_path, {"yaml/__init__.py": ""})
+    proc = helpers.run_pivot(root, home, "list")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _STAGE in proc.stdout, proc.stdout
+    assert proc.stderr.count(" would replace module ") == 0, proc.stderr
+    assert not (root / "data/test/use.txt").exists(), proc.stdout
+
+
+def test_an_up_to_date_run_starts_no_pool(tmp_path: pathlib.Path) -> None:
+    """Row 26: adding yaml/ after a successful run does not refuse up-to-date stages."""
+    root, home = _project(tmp_path, {})
+    assert _run_both(root, home) == ["ran", "ran"]
+    output = root / "data/test/use.txt"
+    before = output.stat().st_mtime_ns
+    (root / "yaml").mkdir()
+    (root / "yaml/__init__.py").write_text("")
+    for args in (("repro",), ("run", _STAGE)):
+        proc = helpers.run_pivot(root, home, *args)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert output.read_text() == "ran"
+        assert output.stat().st_mtime_ns == before
+        assert proc.stderr.count(" would replace module ") == 0, proc.stderr
+
+
+def _output_is(output: pathlib.Path, expected: str) -> bool:
+    try:
+        return output.read_text() == expected
+    except FileNotFoundError:
+        return False
+
+
+def test_watch_survives_a_refusal_and_runs_after_the_rename(tmp_path: pathlib.Path) -> None:
+    """Row 27: reload warns once without traceback, fails that run, then runs after a fix."""
+    root, home = _project(tmp_path, {})
+    pipeline = root / "pipeline.py"
+    original = pipeline.read_text()
+    output = root / "data/test/use.txt"
+    log = tmp_path / "watch.log"
+    with log.open("wb") as stream:
+        proc = subprocess.Popen(
+            [helpers.PIVOT, "repro", "--watch", "--debounce", "100"],
+            cwd=root,
+            env=helpers.cli_env(home),
+            stdin=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        watch_helpers._wait_for(proc, log, lambda: _output_is(output, "ran"), "startup run")
+        offset = log.stat().st_size
+        (root / "random.py").write_text("")
+        pipeline.write_text(original.replace('"ran"', '"second"'))
+        item = _items([("random.py", "random")])[0]
+        watch_helpers._wait_for(
+            proc,
+            log,
+            lambda: " ".join(log.read_text()[offset:].split()).count(item) >= 2,
+            "reload warning and run refusal",
+        )
+        refused = " ".join(log.read_text()[offset:].split())
+        # One warning from restart and one error from the following run's start.
+        assert refused.count(item) == 2, refused
+        assert refused.count("Rename each of these files or folders.") == 2, refused
+        assert "child process" in refused.lower(), refused
+        assert "working directory" in refused.lower(), refused
+        assert "project folder" in refused.lower(), refused
+        assert "could not" not in refused.lower(), refused
+        assert refused.count(" would replace module ") == 2, refused
+        assert "Traceback (most recent call last)" not in refused, refused
+        assert not _output_is(output, "second"), refused
+        assert proc.poll() is None, refused
+        (root / "random.py").rename(root / "random_tools.py")
+        pipeline.write_text(original.replace('"ran"', '"third"'))
+        watch_helpers._wait_for(proc, log, lambda: _output_is(output, "third"), "fixed run")
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 0, log.read_text()
+    assert output.read_text() == "third"
