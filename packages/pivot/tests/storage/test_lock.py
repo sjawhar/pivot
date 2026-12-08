@@ -770,13 +770,16 @@ def _directory_lock_data(
         pytest.param("soft\u00adhyphen.csv", id="soft-hyphen"),
         pytest.param("\ufeffbom.csv", id="byte-order-mark"),
         pytest.param("line\u2028sep.csv", id="line-separator"),
+        pytest.param("bidi\u202eoverride.csv", id="right-to-left-override"),
+        pytest.param("iso\u2066late.csv", id="left-to-right-isolate"),
     ],
 )
-def test_lock_records_and_reads_a_member_name_with_any_non_control_character(
+def test_lock_records_and_reads_a_member_name_with_any_character_outside_category_cc(
     relpath: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A space separator or format character is part of an ordinary file name (a macOS
-    screenshot holds U+202F): the lock records it without a warning and reads it back."""
+    """A space separator, a format character, a line separator or a character that reorders
+    text is part of an ordinary file name (a macOS screenshot holds U+202F): the lock records any
+    character outside Unicode category Cc without a warning and reads it back."""
     stage_lock = lock.StageLock("p/stage", tmp_path)
     data, hashed_dirs = _directory_lock_data(relpath)
 

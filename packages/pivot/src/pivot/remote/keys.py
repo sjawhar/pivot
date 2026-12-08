@@ -24,12 +24,12 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-_HEX_PATTERN = re.compile(r"^[a-f0-9]{16}$")
+_HEX_PATTERN = re.compile(r"[a-f0-9]{16}")
 
 
 def validate_hash(cache_hash: str) -> None:
     """Validate hash is exactly 16 lowercase hex characters (xxhash64 format)."""
-    if not _HEX_PATTERN.match(cache_hash):
+    if not _HEX_PATTERN.fullmatch(cache_hash):
         raise exceptions.RemoteError(
             f"Invalid cache hash '{cache_hash}': expected 16 lowercase hex characters"
         )
@@ -53,7 +53,7 @@ def key_to_hash(prefix: str, key: str) -> str | None:
     if len(parts) != 2 or not parts[0] or not parts[1]:
         return None
     hash_ = parts[0] + parts[1]
-    if not _HEX_PATTERN.match(hash_):
+    if not _HEX_PATTERN.fullmatch(hash_):
         return None
     return hash_
 

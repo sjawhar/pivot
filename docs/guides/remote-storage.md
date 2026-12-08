@@ -34,6 +34,9 @@ pivot config list
 
 The remote URL is `s3://bucket/prefix` or `gs://bucket/prefix`.
 Pivot rejects other schemes when setting a URL or validating the merged configuration.
+Pivot refuses a URL holding any control character as a URL it cannot parse.
+This includes C0, DEL, C1 and the 11 Unicode layout characters listed under
+[Global Options](../cli/index.md#global-options).
 The bucket part is the text between `://` and the first `/`, as written.
 Pivot refuses a bucket part with `@`, or with `:` unless it names an S3 access point ARN.
 The ARN exception applies only to `s3://`, to a bucket part of the form
@@ -61,6 +64,7 @@ masked as `remotes.***` (below), when only the file does.
 For a valid remote name, use `pivot config set remotes.<name> <url>` to replace the value, or
 `pivot config unset remotes.<name>` to remove it, even when the stored URL is refused.
 
+Pivot checks each remote name against its whole text, so a name with a final newline is refused.
 A refused remote name that holds `@`, `:`, `/` or any control character shows as `***`: in a
 merged-config refusal, in both the dotted key (`remotes.***`) and the rule, and in a
 `config set remotes.<name>` refusal, as `'***'`. Other invalid names, such as `my.remote!`,

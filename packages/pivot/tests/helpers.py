@@ -4,8 +4,9 @@ trees and a cache register on a read-only mount, git projects that the installed
 the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
 repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
 that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
-swapped once its lookup found it, a copy that must not go through userspace, and venvs that
-CI-only tests install with uv."""
+swapped once its lookup found it, a copy that must not go through userspace, values that fail the
+test when they are turned into text, a YAML alias chain that doubles at each level, the characters
+that reorder or break a line, and venvs that CI-only tests install with uv."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -28,7 +29,7 @@ import sys
 import textwrap
 import threading
 import typing
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 
 import anyio
 import pytest
@@ -41,7 +42,7 @@ from tests import shell_isolation
 
 if TYPE_CHECKING:
     import types as stdlib_types
-    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
     from multiprocessing.synchronize import Event
 
     import click.testing
@@ -506,6 +507,113 @@ def no_userspace_copy(*args: object, **kwargs: object) -> None:
     """Stands for ``shutil.copyfileobj`` where a copy must go through the kernel
     (``storage.regular_file.copy_regular_file``): a call fails the test."""
     raise AssertionError("the bytes were copied through userspace")
+
+
+# The 11 characters Pivot treats as control characters besides Unicode category Cc: the
+# bidirectional embedding, override and isolate controls reorder the text after them, and the line
+# and paragraph separators break its line.
+LAYOUT_CONTROLS = [
+    pytest.param("\u202a", id="lre"),
+    pytest.param("\u202b", id="rle"),
+    pytest.param("\u202c", id="pdf"),
+    pytest.param("\u202d", id="lro"),
+    pytest.param("\u202e", id="rlo"),
+    pytest.param("\u2066", id="lri"),
+    pytest.param("\u2067", id="rli"),
+    pytest.param("\u2068", id="fsi"),
+    pytest.param("\u2069", id="pdi"),
+    pytest.param("\u2028", id="line-separator"),
+    pytest.param("\u2029", id="paragraph-separator"),
+]
+
+
+def _converted(calls: list[str], conversion: str) -> NoReturn:
+    """Record in ``calls`` that a trap was turned into text by ``conversion``, and fail."""
+    calls.append(conversion)
+    raise AssertionError(f"{conversion}() of a value the code must not turn into text")
+
+
+class TrapMapping(dict[object, object]):
+    """A mapping whose ``str()``, ``repr()`` and ``format()`` each append their name to
+    ``calls``, a list the test owns, and then raise ``AssertionError``. The test asserts ``calls``
+    is empty: ``logging`` catches what a lazy ``%s`` argument raises in its handler and prints it,
+    so the raise alone would not fail the test."""
+
+    calls: list[str]
+
+    def __init__(self, calls: list[str], items: Mapping[object, object]) -> None:
+        super().__init__(items)
+        self.calls = calls
+
+    @override
+    def __str__(self) -> str:
+        return _converted(self.calls, "str")
+
+    @override
+    def __repr__(self) -> str:
+        return _converted(self.calls, "repr")
+
+    @override
+    def __format__(self, format_spec: str) -> str:
+        return _converted(self.calls, "format")
+
+
+class TrapList(list[object]):
+    """A list that records and fails its conversion to text, as ``TrapMapping`` does."""
+
+    calls: list[str]
+
+    def __init__(self, calls: list[str], items: Iterable[object]) -> None:
+        super().__init__(items)
+        self.calls = calls
+
+    @override
+    def __str__(self) -> str:
+        return _converted(self.calls, "str")
+
+    @override
+    def __repr__(self) -> str:
+        return _converted(self.calls, "repr")
+
+    @override
+    def __format__(self, format_spec: str) -> str:
+        return _converted(self.calls, "format")
+
+
+class TrapKey(tuple[object, ...]):
+    """A hashable sequence, as YAML reads a sequence used as a mapping key, that records and
+    fails its conversion to text, as ``TrapMapping`` does."""
+
+    calls: list[str]
+
+    def __new__(cls, calls: list[str], items: Iterable[object]) -> Self:
+        return super().__new__(cls, items)
+
+    def __init__(self, calls: list[str], items: Iterable[object]) -> None:
+        super().__init__()
+        self.calls = calls
+
+    @override
+    def __str__(self) -> str:
+        return _converted(self.calls, "str")
+
+    @override
+    def __repr__(self) -> str:
+        return _converted(self.calls, "repr")
+
+    @override
+    def __format__(self, format_spec: str) -> str:
+        return _converted(self.calls, "format")
+
+
+def doubling_alias_chain(levels: int, leaf: str) -> str:
+    """YAML text of a top-level ``chain`` sequence of ``levels`` anchored lists: ``&l0`` holds the
+    scalar ``leaf`` twice, and each later ``&l<n>`` holds ``*l<n-1>`` twice. An alias of the last,
+    ``*l<levels-1>``, is a list of ``2**levels`` leaves in a text that grows by one line a level;
+    ``str()`` of it writes every leaf."""
+    lines = [f"chain:\n  - &l0 ['{leaf}', '{leaf}']\n"]
+    lines.extend(f"  - &l{level} [*l{level - 1}, *l{level - 1}]\n" for level in range(1, levels))
+    return "".join(lines)
 
 
 def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
