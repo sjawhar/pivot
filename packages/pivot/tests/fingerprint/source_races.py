@@ -1,15 +1,20 @@
 from __future__ import annotations
 
-import _thread
 import contextlib
+import gc
 import importlib
+import importlib.abc
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
 import sys
 import threading
+import time
 import types
-from typing import TYPE_CHECKING, cast
+import uuid
+from typing import TYPE_CHECKING, Any, cast, final, override
 
 import xxhash
 
@@ -17,9 +22,10 @@ from pivot import discovery, loaded_source
 from pivot.executor import core
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
 SOURCE = b"def value():\n    return 1\n"
+SOURCE_TEXT = SOURCE.decode()
 EDITED = b"def value():\n    return 200\n"
 ORDERS = ("O1", "O2", "O3", "O4", "O5")
 
@@ -28,6 +34,35 @@ def wait(event: threading.Event) -> None:
     assert event.wait(30), "source ownership schedule did not reach its event"
 
 
+def _profiled[T](
+    observe: Callable[[types.FrameType, str, object], None],
+    call: Callable[[], T],
+) -> T:
+    """Run `call` with `observe` as this thread's profiler; it replaces no call or result."""
+    previous = sys.getprofile()
+    sys.setprofile(observe)
+    try:
+        return call()
+    finally:
+        sys.setprofile(previous)
+
+
+@contextlib.contextmanager
+def _collector_restored() -> Iterator[None]:
+    """Collect only where a schedule arms its cycle, then give the collector its state back."""
+    enabled = gc.isenabled()
+    thresholds = gc.get_threshold()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.disable()
+        gc.set_threshold(*thresholds)
+        if enabled:
+            gc.enable()
+
+
+@final
 class Call[T]:
     def __init__(self, call: Callable[[], T]) -> None:
         self.call = call
@@ -53,21 +88,21 @@ class Call[T]:
         return self.result[0]
 
 
+@final
 class ScanOrder:
     """Pause real scanner boundaries, including a completed pending-loader deferral."""
 
     def __init__(self, order: str, name: str) -> None:
         self.order = order
+        self.paused = False
         self.name = name
         self.boundary = threading.Event()
         self.resume = threading.Event()
-        # The repair replaces _store with _claim; neither is a test hook.
-        self.commit = "_claim" if hasattr(loaded_source, "_claim") else "_store"
 
     def _observe(self, frame: types.FrameType, event: str, arg: object) -> None:
         if event != "return" or frame.f_globals.get("__name__") != loaded_source.__name__:
             return
-        expected = "_verified_source" if self.order == "O1" else self.commit
+        expected = "_verified_source" if self.order == "O1" else "_claim"
         if self.order not in ("O1", "O2") or frame.f_code.co_name != expected:
             return
         candidate = frame.f_locals.get("module")
@@ -75,6 +110,7 @@ class ScanOrder:
         name = getattr(candidate, "__name__", None) or getattr(record, "module", None)
         if name != self.name or self.boundary.is_set():
             return
+        self.paused = True
         self.boundary.set()
         wait(self.resume)
 
@@ -105,6 +141,7 @@ def ordered_scan(order: str, name: str, publish: Callable[[], None]) -> None:
         publish()
     finally:
         schedule.resume.set()
+    assert schedule.paused, f"source race order {order} did not reach its boundary for {name}"
     scan.join()
 
 
@@ -116,7 +153,7 @@ def assert_owned(
     module: types.ModuleType,
     data: bytes | None,
     reason: str | None = None,
-    source: str = SOURCE.decode(),
+    source: str = SOURCE_TEXT,
     value: int = 1,
 ) -> None:
     name = module.__name__
@@ -130,7 +167,7 @@ def assert_owned(
             None if data is None else xxhash.xxh64(data).hexdigest()
         )
         assert loaded_source.digest(str(path.resolve())) == loaded_source.digest(str(path))
-        assert name not in loaded_source._unseen
+        assert name not in loaded_source._snapshot().unseen
         loaded_source.set_coordinator(records)
         assert (
             loaded_source.check_stage(
@@ -145,22 +182,6 @@ def assert_owned(
         assert loaded_source.token() == loaded_source._token_of(loaded_source.digests())
 
 
-def stage_snapshot() -> tuple[str, dict[str, str] | None]:
-    """Read through the stage interface available at either side of the atomic cutover."""
-    if (snapshot := getattr(loaded_source, "stage_records", None)) is not None:
-        return cast("tuple[str, dict[str, str] | None]", snapshot())
-    stage_token = loaded_source.token()
-    records = loaded_source.digests_for_stage()
-    return stage_token, cast("dict[str, str] | None", records)
-
-
-def source_lock() -> _thread.LockType | None:
-    return next(
-        (value for value in vars(loaded_source).values() if isinstance(value, _thread.LockType)),
-        None,
-    )
-
-
 @contextlib.contextmanager
 def patched(target: object, name: str, value: object) -> Iterator[None]:
     original = getattr(target, name)
@@ -171,6 +192,11 @@ def patched(target: object, name: str, value: object) -> Iterator[None]:
         setattr(target, name, original)
 
 
+class _AdmittedSourceLoader(discovery._ProjectSourceLoader):
+    """Run Pivot's loader without its exact-type pending-scan exemption."""
+
+
+@final
 class ImportGate:
     def __init__(self, name: str, order: str) -> None:
         self.name = name
@@ -184,17 +210,38 @@ class ImportGate:
         self.original_record = loaded_source.record
         self.original_scan = loaded_source.record_unseen_modules
 
-    def record(self, filename: str, module: str, data: bytes) -> None:
+    def record(
+        self,
+        filename: str,
+        module: str,
+        data: bytes,
+        *,
+        prepared: loaded_source.PreparedCode | None = None,
+        recorder: bool = True,
+    ) -> None:
         if module == self.name:
             self.entered.set()
             wait(self.release)
-        self.original_record(filename, module, data)
+        self.original_record(filename, module, data, prepared=prepared, recorder=recorder)
         if module == self.name:
             self.recorded.set()
 
     def launch(self) -> None:
-        self.importing = Call(lambda: importlib.import_module(self.name)).start()
+        self.importing = Call(self._import).start()
         wait(self.entered)
+
+    def _import(self) -> types.ModuleType:
+        if self.order not in ("O1", "O2", "O3"):
+            return importlib.import_module(self.name)
+        # Exact pending loaders never reach scanner admission. This subclass executes Pivot's
+        # real compiler/recorder, but both scanners can judge it before that recorder publishes.
+        spec = importlib.util.find_spec(self.name)
+        assert spec is not None and spec.origin is not None
+        finder = ServingFinder(
+            self.name, _AdmittedSourceLoader(self.name, spec.origin), spec.origin
+        )
+        with patched(sys, "meta_path", [finder, *sys.meta_path]):
+            return importlib.import_module(self.name)
 
     def scan(self) -> None:
         if not self.entered.is_set() or self.release.is_set():
@@ -213,8 +260,13 @@ class ImportGate:
                 schedule.boundary.set()
                 schedule.resume.set()
             controller.join()
+            assert schedule.paused, f"source race order {self.order} did not pause for {self.name}"
         else:
             schedule.scan(self.original_scan)
+            if self.order == "O3":
+                fallback = loaded_source.digests()
+                assert self.name in fallback and not fallback[self.name].split("\0")[1]
+                assert self.name in loaded_source._snapshot().unseen
             self.before = loaded_source.digests_for_workers()
             self.pending_check = loaded_source.check_stage(
                 {}, (), {self.name}, loaded_source._token_of(self.before), None
@@ -254,7 +306,9 @@ def initializer(root: str, order: str) -> None:
     if order == "O5":
         assert gate.name not in gate.before
         assert gate.pending_check == ([], [])
-    pathlib.Path(module.__file__).write_bytes(EDITED)
+    filename = module.__file__
+    assert filename is not None
+    pathlib.Path(filename).write_bytes(EDITED)
     assert_owned(module, SOURCE)
     records = loaded_source.digests()
     print(
@@ -263,7 +317,7 @@ def initializer(root: str, order: str) -> None:
                 "pid": os.getpid(),
                 "parent": os.getppid(),
                 "record": records[gate.name],
-                "unseen": gate.name in loaded_source._unseen,
+                "unseen": gate.name in loaded_source._snapshot().unseen,
                 "check": loaded_source.check_stage(
                     {}, (), {gate.name}, loaded_source._token_of(records), None
                 ),
@@ -313,7 +367,7 @@ def _cli_scan() -> None:
     records = loaded_source.digests()
     check = loaded_source.check_stage({}, (), {gate.name}, "", records)
     assert records[gate.name] == text(_cli_root / "plugin.py", SOURCE)
-    assert gate.name not in loaded_source._unseen
+    assert gate.name not in loaded_source._snapshot().unseen
     assert check == ([], [])
     path = _cli_root / "plugin.py"
     path.write_bytes(EDITED)
@@ -327,7 +381,7 @@ def _cli_scan() -> None:
     assert loaded_source.token() == loaded_source._token_of(loaded_source.digests())
     report = {
         "record": records[gate.name],
-        "unseen": gate.name in loaded_source._unseen,
+        "unseen": gate.name in loaded_source._snapshot().unseen,
         "check": check,
         "before": gate.before,
         "pending_check": gate.pending_check,
@@ -385,3 +439,77 @@ def different_source_value() -> int:
         module = gate.importing.join()
         assert loaded_source.getsource(module.value) == EDITED.decode()
     return cast("int", module.value())
+
+
+def import_with(name: str, loader: importlib.abc.Loader, path: str) -> types.ModuleType:
+    spec = importlib.util.spec_from_loader(name, loader, origin=path)
+    assert spec is not None and spec.loader is not None
+    spec.has_location = True
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def import_before_recorder(path: pathlib.Path, monkeypatch: Any) -> types.ModuleType:
+    """Import `path` through CPython's exact SourceFileLoader before any Pivot recorder."""
+    name = f"unseen_{uuid.uuid4().hex}"
+    spec = discovery._original_spec_from_file_location(name, path)
+    assert spec is not None and type(spec.loader) is importlib.machinery.SourceFileLoader
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def started_now(monkeypatch: Any) -> None:
+    """Place process start ahead of files written before this call."""
+    started = time.time_ns() + loaded_source._CHANGE_TIME_SLACK_NS
+    monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: started)
+
+
+class ProxyLoader(importlib.abc.Loader):
+    """Delegate create_module, exec_module and attribute lookup to an inner loader."""
+
+    _loader: importlib.abc.Loader
+
+    def __init__(self, loader: importlib.abc.Loader) -> None:
+        self._loader = loader
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._loader, name)
+
+    @override
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> types.ModuleType | None:
+        return self._loader.create_module(spec)
+
+    @override
+    def exec_module(self, module: types.ModuleType) -> None:
+        self._loader.exec_module(module)
+
+
+class ServingFinder(importlib.abc.MetaPathFinder):
+    """Serve one named module from a given loader ahead of sys.meta_path."""
+
+    _name: str
+    _loader: object
+    _location: str | None
+
+    def __init__(self, name: str, loader: object, location: str | None = None) -> None:
+        self._name = name
+        self._loader = loader
+        self._location = location
+
+    @override
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: types.ModuleType | None = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        if fullname != self._name:
+            return None
+        loader = cast("importlib.abc.Loader", self._loader)
+        if self._location is not None:
+            return importlib.util.spec_from_file_location(fullname, self._location, loader=loader)
+        return importlib.util.spec_from_loader(fullname, loader)

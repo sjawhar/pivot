@@ -7,6 +7,7 @@ import sys
 import types
 
 import pytest
+from tests import helpers
 
 from pivot import exceptions, fingerprint
 
@@ -17,7 +18,8 @@ from pivot import exceptions, fingerprint
 def module_dir(tmp_path: pathlib.Path):
     """Create temp directory for test modules and add to sys.path."""
     sys.path.insert(0, str(tmp_path))
-    yield tmp_path
+    with helpers.project_imports(tmp_path):
+        yield tmp_path
     sys.path.remove(str(tmp_path))
     # Clean up ALL modules from our tests (multiple prefixes used)
     prefixes = (

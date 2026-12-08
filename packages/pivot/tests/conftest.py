@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib
 import importlib.util
 import json
@@ -18,12 +19,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import urllib.error
 import urllib.request
 import uuid
 from collections.abc import AsyncGenerator, Callable, Generator
 from typing import TYPE_CHECKING
 
+import _pytest.assertion.rewrite as pytest_rewrite
 import click.testing
 import pytest
 from moto import server as moto_server
@@ -43,7 +46,7 @@ sys.modules[_SHELL_ISOLATION].isolate_from_shell(os.environ)
 isolate_session_home = sys.modules[_SHELL_ISOLATION].isolate_session_home
 isolate_home = sys.modules[_SHELL_ISOLATION].isolate_home
 
-from pivot import discovery, installed_distributions, project  # noqa: E402
+from pivot import discovery, installed_distributions, loaded_source, project  # noqa: E402
 from pivot.compose import Pipeline  # noqa: E402
 from pivot.config import io as config_io  # noqa: E402
 from pivot.executor import core as executor_core  # noqa: E402
@@ -53,6 +56,7 @@ _tests_dir = pathlib.Path(__file__).parent
 if str(_tests_dir) not in sys.path:
     sys.path.insert(0, str(_tests_dir))
 _tests_root = _tests_dir.parent
+_assertion_source_pid = os.getpid()
 if str(_tests_root) not in sys.path:
     sys.path.insert(0, str(_tests_root))
 pythonpath = os.environ.get("PYTHONPATH")
@@ -276,6 +280,42 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
         logging.getLogger(name).handlers.clear()
     yield
     project._project_root_cache = None
+
+
+@functools.cache
+def _assertion_source(filename: str) -> bytes | None:
+    # Rewriting changes code, not source ownership. Bootstrap only files unchanged since this
+    # process started. pytest's rewriter compiles the source itself and writes its own cache into
+    # `__pycache__` after start, so CPython's bytecode check does not apply to these modules.
+    return loaded_source._verified_file(
+        filename, loaded_source._process_start_ns(), bytecode=False
+    )[0]
+
+
+@pytest.fixture(autouse=True)
+def _record_assertion_rewritten_test_source(request: pytest.FixtureRequest) -> None:
+    """Declare this package's rewritten test and conftest modules, not test projects."""
+    if os.getpid() != _assertion_source_pid:
+        return
+    modules = [getattr(request, "module", None), *request.config.pluginmanager.get_plugins()]
+    root = _tests_dir.resolve()
+    for module in modules:
+        if not isinstance(module, types.ModuleType):
+            continue
+        namespace = vars(module)
+        # Source-state regressions install their own empty authority. Bootstrap would make
+        # their unknown-code and callback controls depend on fixture ordering.
+        if namespace.get("_PIVOT_SOURCE_ISOLATION"):
+            continue
+        if not isinstance(namespace.get("__loader__"), pytest_rewrite.AssertionRewritingHook):
+            continue
+        filename = namespace.get("__file__")
+        if (
+            isinstance(filename, str)
+            and pathlib.Path(filename).resolve().is_relative_to(root)
+            and (data := _assertion_source(filename)) is not None
+        ):
+            loaded_source._record_initial_source(module, filename, data)
 
 
 @pytest.fixture(autouse=True)

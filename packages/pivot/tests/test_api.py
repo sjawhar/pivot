@@ -148,7 +148,9 @@ def _keys_module(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> types.M
     (root / ".pivot").mkdir()
     path = root / f"{_MODULE}.py"
     path.write_text(_KEYS_SOURCE)
-    spec = importlib.util.spec_from_file_location(_MODULE, path)
+    spec = importlib.util.spec_from_file_location(
+        _MODULE, path, loader=discovery._ProjectSourceLoader(_MODULE, str(path))
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, _MODULE, module)
@@ -1094,7 +1096,10 @@ def test_manifest_value_reads_loader_methods_under_kind_named_dependencies_and_o
 
     monkeypatch.chdir(root)
     monkeypatch.setattr(project, "_project_root_cache", root)
-    spec = importlib.util.spec_from_file_location("pipeline", root / "pipeline.py")
+    path = root / "pipeline.py"
+    spec = importlib.util.spec_from_file_location(
+        "pipeline", path, loader=discovery._ProjectSourceLoader("pipeline", str(path))
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "pipeline", module)

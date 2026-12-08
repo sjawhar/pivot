@@ -5,12 +5,22 @@ from __future__ import annotations
 import importlib.util
 import math
 import pathlib
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
 from tests import helpers
 
-from pivot import compose, decorators, executor, fingerprint, loaders, registry, state_dir
+from pivot import (
+    compose,
+    decorators,
+    discovery,
+    executor,
+    fingerprint,
+    loaders,
+    registry,
+    state_dir,
+)
 from pivot.storage import cache, state
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, identity_key
@@ -201,9 +211,12 @@ def test_no_fingerprint_reruns_on_source_file_change(
     stage_file = tmp_path / "stages.py"
     stage_file.write_text("def stage_func():\n    return 'v1'\n")
 
-    spec = importlib.util.spec_from_file_location("stages", stage_file)
+    spec = importlib.util.spec_from_file_location(
+        "stages", stage_file, loader=discovery._ProjectSourceLoader("stages", str(stage_file))
+    )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "stages", mod)
     spec.loader.exec_module(mod)
     decorators.no_fingerprint()(mod.stage_func)
 
@@ -220,9 +233,12 @@ def test_no_fingerprint_reruns_on_source_file_change(
 
     # Different length from v1: a same-size rewrite within one second reuses the stale .pyc.
     stage_file.write_text("def stage_func():\n    return 'v2-changed'\n")
-    spec2 = importlib.util.spec_from_file_location("stages", stage_file)
+    spec2 = importlib.util.spec_from_file_location(
+        "stages", stage_file, loader=discovery._ProjectSourceLoader("stages", str(stage_file))
+    )
     assert spec2 is not None and spec2.loader is not None
     mod2 = importlib.util.module_from_spec(spec2)
+    monkeypatch.setitem(sys.modules, "stages", mod2)
     spec2.loader.exec_module(mod2)
     decorators.no_fingerprint()(mod2.stage_func)
 

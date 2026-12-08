@@ -28,14 +28,9 @@ _PIVOT = pathlib.Path(sys.executable).parent / "pivot"
 @pytest.fixture
 def isolated_record(monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty record, as a new process has (as `test_loaded_source._isolated_record`)."""
-    monkeypatch.setattr(loaded_source, "_by_file", {})
-    monkeypatch.setattr(loaded_source, "_by_module", {})
-    monkeypatch.setattr(loaded_source, "_recorded_objects", {})
-    monkeypatch.setattr(loaded_source, "_line_entries", {})
-    monkeypatch.setattr(loaded_source, "_token", None)
-    monkeypatch.setattr(loaded_source, "_coordinator", None)
-    monkeypatch.setattr(loaded_source, "_sent_token", None)
-    monkeypatch.setattr(loaded_source, "_unseen", set[str]())
+    monkeypatch.setattr(
+        loaded_source, "_state", loaded_source._Publication(loaded_source._Payload())
+    )
     monkeypatch.setattr(loaded_source, "_warned", set[str]())
 
 

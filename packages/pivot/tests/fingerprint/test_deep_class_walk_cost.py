@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 
 import pytest
 
-from pivot import fingerprint, loaded_source
+from pivot import discovery, fingerprint, loaded_source
 
 
 def test_a_standalone_stage_walk_reuses_each_base_identity(
@@ -94,9 +94,9 @@ def test_two_stages_of_one_pass_that_reach_one_helper_read_its_source_once(
     reads = list[object]()
     original = loaded_source.getsource
 
-    def counting(obj: Callable[..., Any] | types.CodeType) -> str:
+    def counting(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool = True) -> str:
         reads.append(obj)
-        return original(obj)
+        return original(obj, follow_wrapped=follow_wrapped)
 
     monkeypatch.setattr(loaded_source, "getsource", counting)
     with fingerprint.fingerprint_pass():
@@ -148,6 +148,7 @@ def test_a_symlink_retargeted_within_a_pass_gives_the_new_file_s_path(
     link = set_project_root / "retargeted_module.py"
     link.symlink_to(set_project_root / "first.py")
     monkeypatch.syspath_prepend(str(set_project_root))
+    discovery.install_user_code_loader(str(set_project_root))
     try:
         module = importlib.import_module("retargeted_module")
         with fingerprint.fingerprint_pass():

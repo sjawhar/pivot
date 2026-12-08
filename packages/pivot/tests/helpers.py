@@ -16,6 +16,8 @@ import contextlib
 import errno
 import functools
 import gc
+import importlib.abc
+import importlib.machinery
 import importlib.util
 import inspect
 import json
@@ -1114,6 +1116,37 @@ def discover_project(
     return loaded
 
 
+class _ProjectSourceFinder(importlib.abc.MetaPathFinder):
+    root: pathlib.Path
+
+    def __init__(self, root: pathlib.Path) -> None:
+        self.root = root.resolve()
+
+    @override
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None = None,
+        target: stdlib_types.ModuleType | None = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        for entry in (str(self.root),) if path is None else path:
+            directory = pathlib.Path(entry).resolve()
+            if directory.is_relative_to(self.root):
+                spec = discovery._project_finder_for(str(directory)).find_spec(fullname, target)
+                if spec is not None:
+                    return spec
+        return None
+
+
+@contextlib.contextmanager
+def project_imports(root: pathlib.Path) -> Iterator[None]:
+    """Load only this temporary project's modules through Pivot, before pytest's rewrite hook."""
+    discovery.install_user_code_loader(str(root))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "meta_path", [_ProjectSourceFinder(root), *sys.meta_path])
+        yield
+
+
 def project_module(root: pathlib.Path, text: str, name: str = "stages") -> stdlib_types.ModuleType:
     """Write ``text`` as ``root/<name>.py``, import it, and return the module.
 
@@ -1124,10 +1157,14 @@ def project_module(root: pathlib.Path, text: str, name: str = "stages") -> stdli
     """
     path = root / f"{name}.py"
     path.write_text(text)
-    spec = importlib.util.spec_from_file_location(name, path)
+    spec = importlib.util.spec_from_file_location(
+        name, path, loader=discovery._ProjectSourceLoader(name, str(path))
+    )
     assert spec is not None and spec.loader is not None, f"no spec for {path}"
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
     return module
 
 

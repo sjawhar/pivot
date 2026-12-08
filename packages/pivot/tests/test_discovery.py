@@ -712,9 +712,14 @@ def test_a_later_discovery_forgets_the_earlier_projects_loaded_source(
     assert loaded_source.digest(str(helper)) is None
     assert str(helper) not in linecache.cache
     helper.write_text('def value():\n    return "v2, edited"\n')
-    spec = importlib.util.spec_from_file_location("pinned_a_again", helper)
+    spec = importlib.util.spec_from_file_location(
+        "pinned_a_again",
+        helper,
+        loader=discovery._ProjectSourceLoader("pinned_a_again", str(helper)),
+    )
     assert spec is not None and spec.loader is not None
     edited = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "pinned_a_again", edited)
     spec.loader.exec_module(edited)
     assert "v2, edited" in loaded_source.getsource(edited.value)
 
