@@ -2077,6 +2077,21 @@ def test_classes_with_admitted_line_identity_include_the_explicit_forgery_except
     foreign.__firstlineno__ = int(str(original_line))
     assert loaded_source.getsource(foreign) == expected
     assert cast("Any", foreign).mark == "foreign"
+    helper.name = module.__name__
+    vars(module)["Foreign"] = foreign
+    stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        f"from {module.__name__} import Foreign\n\n\n".encode()
+        + b"def stage():\n    return Foreign.mark\n",
+    )
+    assert stage() == "foreign"
+    found = _helper_fingerprint(stage)
+    class_key = f"class:{module.__name__}.Worker"
+    assert found.manifest[class_key] == api.manifest_value(class_key, original)
+    assert not _helper_native_unreadable(found.manifest), found.manifest
+    _helper_assert_selected(helper, found, source, source)
+    _helper_assert_reuse(found.manifest, reusable=True)
 
 
 @pytest.mark.parametrize(
@@ -2408,6 +2423,23 @@ def test_a_marker_replaced_by_another_admitted_line_has_the_documented_identity_
     assert loaded_source.getsource(module.Marked.method) == (
         '    def method(self):\n        return "own method"\n'
     )
+    admitted_stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        b"from reload_helper import Marked\n\n\n"
+        + b"def stage():\n    return Marked.mark, Marked().method()\n",
+    )
+    assert admitted_stage() == ("own body", "own method")
+    admitted = _helper_fingerprint(admitted_stage)
+    class_key = f"class:{helper.name}.Marked"
+    method_key = f"func:{helper.name}.Marked.method"
+    assert admitted.manifest[class_key] == api.manifest_value(
+        f"class:{helper.name}.Shared", module.Shared
+    )
+    assert admitted.manifest[method_key] == api.manifest_value(method_key, module.Marked.method)
+    assert not _helper_native_unreadable(admitted.manifest), admitted.manifest
+    _helper_assert_selected(helper, admitted, source, source)
+    _helper_assert_reuse(admitted.manifest, reusable=True)
     module.Marked.__firstlineno__ = 2
     witness = loaded_source.source_witness(module.Marked)
     assert witness is not None and witness.loaded.digest is None
@@ -2849,6 +2881,70 @@ def test_verified_initial_module_captures_contextmanager_and_dict_held_functions
     assert stage() == "cmdict-fn"
     found = _helper_fingerprint(stage)
     assert not _helper_native_unreadable(found.manifest), found.manifest
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(b"DATA = list(range(100_001))\n\n", b"", id="data-before-code"),
+        pytest.param(b"", b"\nDATA = list(range(100_001))\n", id="data-after-code"),
+    ],
+)
+def test_verified_initial_declarations_ignore_large_unrelated_scalar_data(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before: bytes,
+    after: bytes,
+) -> None:
+    helper = _Route(same_stat_project, "verified_large_data", "project")
+    function_source = b"def value():\n    return 'initial'\n"
+    class_source = b"class Worker:\n    mark = 'class'\n"
+    source = before + function_source + b"\n" + class_source + after
+    helper.write(source)
+    module = source_races.import_before_recorder(helper.path, monkeypatch)
+    helper.name = module.__name__
+    original = module.value
+    original_code = original.__code__
+    source_races.started_now(monkeypatch)
+    loaded_source.record_unseen_modules()
+
+    assert len(module.DATA) == 100_001
+    assert module.value is original
+    assert module.value.__code__ is original_code
+    assert original.__globals__ is vars(module)
+    assert loaded_source.getsource(original) == function_source.decode()
+    assert loaded_source.getsource(module.Worker) == class_source.decode()
+    stage_source = (
+        f"from {module.__name__} import Worker, value\n\n\n".encode()
+        + b"def stage():\n    return value() + ':' + Worker.mark\n"
+    )
+    stage = _helper_stage(same_stat_project, monkeypatch, stage_source)
+    assert stage() == "initial:class"
+    found = _helper_fingerprint(stage)
+    function_key = f"func:{module.__name__}.value"
+    class_key = f"class:{module.__name__}.Worker"
+    assert found.manifest[function_key] == api.manifest_value(function_key, original)
+    assert found.manifest[class_key] == api.manifest_value(class_key, module.Worker)
+    assert not _helper_native_unreadable(found.manifest), found.manifest
+    _helper_assert_selected(helper, found, source, source)
+    _helper_assert_reuse(found.manifest, reusable=True)
+
+    # Verification admits the functions it saw, not later code compiled under the same path.
+    exec(
+        compile(function_source.replace(b"'initial'", b"'late'"), str(helper.path), "exec"),
+        vars(module),
+    )
+    loaded_source.record_unseen_modules()
+    assert module.value is not original
+    assert module.value.__code__ is not original_code
+    assert loaded_source.getsource(original) == function_source.decode()
+    with pytest.raises(OSError):
+        loaded_source.getsource(module.value)
+    late_stage = _helper_stage(same_stat_project, monkeypatch, stage_source)
+    assert late_stage() == "late:class"
+    late = _helper_fingerprint(late_stage)
+    _helper_assert_native_unreadable(helper, late, source)
+    _helper_assert_reuse(late.manifest, reusable=False)
 
 
 def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery() -> None:
@@ -3689,6 +3785,65 @@ def test_file_hash_native_scalar_attribute_source_selection_terminates(
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert json.loads(done.stdout) == {"value": 1.0, "complete": True}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param("list(range(100_001))", id="list"),
+        pytest.param("dict.fromkeys(range(100_001))", id="dict"),
+    ],
+)
+def test_file_hash_stage_reuses_large_scalar_containers(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, data: str
+) -> None:
+    source = f"DATA = {data}\n\n\n".encode() + b"def stage():\n    return len(DATA), sum(DATA)\n"
+    stage = _helper_stage(same_stat_project, monkeypatch, source)
+    assert stage() == (100_001, 5_000_050_000)
+    info = test_api._stage_info(stage)
+    info["no_fingerprint"] = True
+    found = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert found["file:reload_stage.py"] == xxhash.xxh64(source).hexdigest()
+    assert not _helper_native_unreadable(found), found
+    _helper_assert_reuse(found, reusable=True)
+
+
+def test_file_hash_large_data_keeps_reached_callable_provenance(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", "project")
+    source = _OLD + b"\nGRAPH = [value, list(range(100_001))]\n"
+    helper.write(source)
+    module = helper.load(monkeypatch)
+    stage_source = (
+        b"from reload_helper import GRAPH, value\n\n\n"
+        + b"def stage():\n"
+        + b"    return GRAPH[0]() + value() + ':' + str(len(GRAPH[1]))\n"
+    )
+    stage = _helper_stage(same_stat_project, monkeypatch, stage_source)
+    assert stage() == "oldold:100001"
+    info = test_api._stage_info(stage)
+    info["no_fingerprint"] = True
+    info["code_deps"] = [helper.path.name]
+    found = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert found[f"file:{helper.path.name}"] == xxhash.xxh64(source).hexdigest()
+    assert not _helper_native_unreadable(found), found
+    _helper_assert_reuse(found, reusable=True)
+
+    # LIFO traversal reaches the retained callback only after the large data container.
+    helper.write(_NEW)
+    helper.reload(module)
+    changed_stage = _helper_stage(same_stat_project, monkeypatch, stage_source)
+    assert changed_stage() == "oldnew:100001"
+    changed_info = test_api._stage_info(changed_stage)
+    changed_info["no_fingerprint"] = True
+    changed_info["code_deps"] = [helper.path.name]
+    changed = api.stage_fingerprint(
+        changed_info["name"], changed_info, use_manifest_cache=False
+    ).manifest
+    assert _helper_native_unreadable(changed) == {helper.name}, changed
+    assert changed[f"file:{helper.path.name}"] == ""
+    _helper_assert_reuse(changed, reusable=False)
 
 
 def test_file_hash_runtime_reference_expansion_refuses_instead_of_dropping_provenance(
