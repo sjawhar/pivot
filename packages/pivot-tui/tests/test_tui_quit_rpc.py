@@ -449,12 +449,20 @@ def _helper_key(app: run_tui.PivotApp, key: str) -> None:
 @pytest.mark.parametrize("key", [pytest.param(k, id=k) for k in ("c", "R", "g")])
 async def test_a_key_during_the_quit_sends_no_request(tmp_path: pathlib.Path, key: str) -> None:
     async with _helper_app(tmp_path / "key.sock", watch=True) as s:
+        conn = s.client._conn
+        assert conn is not None, "the p2 row must observe the app's real stream"
         async with s.app.run_test() as pilot:
             await s.app.workers.wait_for_complete()
             s.client.during_disconnect = functools.partial(_helper_key, s.app, key)
             started = await _helper_quit("watch-q", s.app, pilot)
             await _helper_exit(s.app, started)
             s.client.during_disconnect = None
+        late_sends = [
+            ending
+            for ending in s.waits.endings
+            if ending["stream"] is conn and ending["op"] == "send" and ending["started"] >= started
+        ]
+        assert late_sends == [], f"a key began a send after the committed quit: {late_sends!r}"
         assert all(
             s.server.request_times(method) == [] for method in ("commit", "run", "set_on_error")
         ), "a key sent an RPC request after the quit began"

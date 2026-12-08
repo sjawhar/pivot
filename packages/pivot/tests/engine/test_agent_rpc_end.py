@@ -45,6 +45,7 @@ class _ObservedSource(agent_rpc.AgentRpcSource):
         self.connections = list[anyio.abc.SocketStream]()
         self.listener: anyio.abc.SocketListener | None = None
         self.ended = 0.0
+        self.handler_tasks = set[asyncio.Task[None]]()
 
     @override
     async def _listen(self) -> anyio.abc.SocketListener:
@@ -57,7 +58,13 @@ class _ObservedSource(agent_rpc.AgentRpcSource):
     ) -> None:
         # Retain references even after row 18a removes its stream from the production open set.
         self.connections.append(conn)
-        await super()._handle_connection(conn, send)
+        task = asyncio.current_task()
+        assert task is not None, "an observed connection must run in an owned task"
+        self.handler_tasks.add(task)
+        try:
+            await super()._handle_connection(conn, send)
+        finally:
+            self.handler_tasks.remove(task)
 
     @override
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
@@ -160,6 +167,9 @@ class _Server:
 
     def rescue(self) -> None:
         self.failures.append("watchdog rescued shielded server sockets after 8 s")
+        self.rescue_owned_handlers()
+
+    def rescue_owned_handlers(self) -> None:
         for release in self.releases:
             release.set()
         # connections also holds row 18a's removed stream, independently of source._open.
@@ -186,6 +196,10 @@ class _Server:
                         contextlib.suppress(OSError),
                     ):
                         client.connect(address)
+        # Native cancellation also reaches a mutant's shielded memory-reply wait.
+        # Only this source's retained handlers are cancelled, after its sockets are ready.
+        for task in tuple(self.source.handler_tasks):
+            task.cancel()
 
 
 @contextlib.asynccontextmanager
@@ -219,12 +233,16 @@ async def _helper_server(
                 eng.add_source(server.failure_source)
             watchdog = asyncio.get_running_loop().call_later(8, server.rescue)
             server.task = asyncio.create_task(server.run())
+            failed_row = False
             try:
                 while not ready.is_set():
                     if server.task.done():
                         server.task.result()
                     await anyio.sleep(0.001)
                 yield server
+            except BaseException:
+                failed_row = True
+                raise
             finally:
                 for release in server.releases:
                     release.set()
@@ -235,7 +253,14 @@ async def _helper_server(
                 server.stop_engine.set()
                 if not server.task.done() and mode not in ("source", "quit"):
                     server.task.cancel()
-                await asyncio.gather(server.task, return_exceptions=True)
+                if failed_row:
+                    # Preserve the row's failure instead of waiting for the 8 s watchdog.
+                    server.rescue_owned_handlers()
+                    with anyio.fail_after(1, shield=True):
+                        await asyncio.gather(server.task, return_exceptions=True)
+                else:
+                    await asyncio.gather(server.task, return_exceptions=True)
+                assert not source.handler_tasks, "server teardown left an owned handler task alive"
                 for conn in server.clients:
                     await conn.stream.aclose()
                 for raw in server.raw_clients:
