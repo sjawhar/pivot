@@ -41,7 +41,7 @@ from pivot import (
     registry,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.executor import tracked_restore, worker
+from pivot.executor import admission, tracked_restore, worker
 from pivot.storage import cache, naming, ownership, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
@@ -1499,15 +1499,15 @@ def idle_worker_count(pool: loky.ProcessPoolExecutor) -> int:
 # (`-O`, `-I`, ...); loky's worker launcher runs `sys.executable -m` with none. Those launchers
 # let their child inherit the C environment (`util.spawnv_passfds`), while loky gives a worker a
 # mapping it makes from `os.environ`.
-CHILD_MODULES: Final[Mapping[str, loaded_source.ChildModules]] = {
-    "manager": loaded_source.ChildModules(
+CHILD_MODULES: Final[Mapping[str, admission.ChildModules]] = {
+    "manager": admission.ChildModules(
         start=("multiprocessing.spawn",),
         other=("multiprocessing.managers", "pivot.executor.core"),
-        environment=loaded_source.ChildEnvironment.NATIVE,
+        environment=admission.ChildEnvironment.NATIVE,
         runs_main=True,
         launcher_flags=True,
     ),
-    "worker": loaded_source.ChildModules(
+    "worker": admission.ChildModules(
         start=("argparse", "loky.backend.popen_loky_posix"),
         other=(
             "loky.process_executor",
@@ -1515,14 +1515,14 @@ CHILD_MODULES: Final[Mapping[str, loaded_source.ChildModules]] = {
             "pivot.executor.core",
             "pivot.executor.worker",
         ),
-        environment=loaded_source.ChildEnvironment.PYTHON,
+        environment=admission.ChildEnvironment.PYTHON,
         optional=("numpy", "joblib"),
         loaders=True,
     ),
-    "trackers": loaded_source.ChildModules(
+    "trackers": admission.ChildModules(
         start=("loky.backend.resource_tracker", "multiprocessing.resource_tracker"),
         other=(),
-        environment=loaded_source.ChildEnvironment.NATIVE,
+        environment=admission.ChildEnvironment.NATIVE,
         launcher_flags=True,
     ),
 }

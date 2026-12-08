@@ -1,6 +1,6 @@
 """A worker pool's child probes run off the Engine's event loop.
 
-Each test holds `loaded_source._probe_children` until it releases it, then lets the real probes
+Each test holds `admission._probe_children` until it releases it, then lets the real probes
 run. A head that runs the probes on the event loop cannot run the test's release while the
 probe is held: the hold then ends by its own limit, and the test fails instead of hanging.
 """
@@ -15,9 +15,9 @@ import anyio
 import anyio.to_thread
 import pytest
 
-from pivot import loaded_source
 from pivot.engine import engine as engine_mod
 from pivot.engine.types import CancelRequested, EngineState, InputEvent, RunRequested
+from pivot.executor import admission
 from pivot.types import StageStatus
 from tests.integration import test_warm_workers as warm
 
@@ -60,23 +60,23 @@ _HOLD_S = 30.0
 
 @final
 class _HeldProbe:
-    """`loaded_source._probe_children`, held until the test releases it, then run as it is."""
+    """`admission._probe_children`, held until the test releases it, then run as it is."""
 
     def __init__(self) -> None:
         self.entered = threading.Event()
         self.release = threading.Event()
         self.returned = threading.Event()
         self.released_in_time: bool | None = None
-        self._probe = loaded_source._probe_children
+        self._probe = admission._probe_children
 
     def __call__(
         self,
-        children: Mapping[str, loaded_source.ChildModules],
+        children: Mapping[str, admission.ChildModules],
         path: list[str],
         loader_modules: Collection[str],
         environments: Mapping[str, Mapping[str, str]],
-        context: loaded_source._ProbeContext,
-    ) -> tuple[dict[str, loaded_source.ChildImports], str | None]:
+        context: admission._ProbeContext,
+    ) -> tuple[dict[str, admission.ChildImports], str | None]:
         self.entered.set()
         self.released_in_time = self.release.wait(_HOLD_S)
         try:
@@ -109,7 +109,7 @@ def _helper_held_project(
     pipeline = warm._helper_project(root, monkeypatch, _PIPELINE)
     (root / _HARMLESS_SUSPECT).write_text("VALUE = 1\n")
     held = _HeldProbe()
-    monkeypatch.setattr(loaded_source, "_probe_children", held)
+    monkeypatch.setattr(admission, "_probe_children", held)
     return root, pipeline, held
 
 

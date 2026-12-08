@@ -6,7 +6,8 @@ repro --all --keep-going`, the CLI's logging set up in this process and put back
 that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
 swapped once its lookup found it, a copy that must not go through userspace, values that fail the
 test when they are turned into text, a YAML alias chain that doubles at each level, the characters
-that reorder or break a line, and venvs that CI-only tests install with uv."""
+that reorder or break a line, a module imported before Pivot's import recorder is installed, and
+venvs that CI-only tests install with uv."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -16,6 +17,7 @@ import contextlib
 import errno
 import functools
 import gc
+import importlib.machinery
 import importlib.util
 import inspect
 import json
@@ -30,6 +32,7 @@ import sys
 import textwrap
 import threading
 import typing
+import uuid
 from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 
 import anyio
@@ -1127,6 +1130,20 @@ def project_module(root: pathlib.Path, text: str, name: str = "stages") -> stdli
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None, f"no spec for {path}"
     module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def import_before_recorder(
+    path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> stdlib_types.ModuleType:
+    """Import `path` as a plain `sys.path` import does, with CPython's source file loader and no
+    recorder installed: what `sitecustomize` or a `.pth` import line does before Pivot starts."""
+    name = f"unseen_{uuid.uuid4().hex}"
+    spec = discovery._original_spec_from_file_location(name, path)
+    assert spec is not None and type(spec.loader) is importlib.machinery.SourceFileLoader
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     return module
 

@@ -353,20 +353,20 @@ import os
 import pathlib
 import sys
 from pivot import discovery, loaded_source, registry
-from pivot.executor import core
+from pivot.executor import admission, core
 root = pathlib.Path(sys.argv[1])
 pipeline = discovery.discover_pipeline(project_root=root)
 assert pipeline is not None
 path = json.loads(sys.argv[2])
 path = [entry for entry in path if os.path.realpath(entry) != os.path.realpath(root)]
-context = loaded_source._ProbeContext(
+context = admission._ProbeContext(
     main={},
     worker_path=loaded_source.worker_path(),
     argv=tuple(sys.argv),
-    flags=tuple(loaded_source._launcher_flags()),
+    flags=tuple(admission._launcher_flags()),
     candidates=(),
 )
-children, reason = loaded_source._probe_children(
+children, reason = admission._probe_children(
     {"worker": core.CHILD_MODULES["worker"]},
     path,
     registry.loader_modules(pipeline),

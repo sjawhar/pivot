@@ -15,8 +15,8 @@ import anyio.to_thread
 import xxhash
 
 from pivot import discovery, loaded_source
+from pivot.executor import admission, worker
 from pivot.executor import core as executor_core
-from pivot.executor import worker
 
 _T = typing.TypeVar("_T")
 
@@ -113,7 +113,7 @@ class WorkerPool:
             return
         executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
         await anyio.to_thread.run_sync(
-            loaded_source.refuse_hidden_dependencies,
+            admission.refuse_hidden_dependencies,
             discovery.import_session_root(),
             loader_modules,
             executor_core.POOL_CHILDREN,
@@ -158,7 +158,7 @@ class WorkerPool:
         they import, as in ``start()``.
         """
         executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
-        loaded_source.refuse_hidden_dependencies(
+        admission.refuse_hidden_dependencies(
             discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN
         )
         self._max_workers = max(self._max_workers, max_workers)

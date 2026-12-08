@@ -30,10 +30,11 @@ from typing import (
 import anyio
 import click
 
-from pivot import config, discovery, display, hooks, loaded_source
+from pivot import config, discovery, display, hooks
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import engine, sinks
+from pivot.executor import admission
 from pivot.executor import core as executor_core
 from pivot.types import (
     InstancesRemovedEvent,
@@ -711,7 +712,7 @@ def run_tui_with_engine(
     from pivot_tui.event_poller import EventPoller
     from pivot_tui.rpc_client_impl import RpcPivotClient
 
-    loaded_source.refuse_hidden_dependencies(
+    admission.refuse_hidden_dependencies(
         discovery.import_session_root(), (), executor_core.TRACKER_CHILDREN
     )
     executor_core.start_resource_trackers()
