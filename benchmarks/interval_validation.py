@@ -138,6 +138,7 @@ type _PowerKey = tuple[int, _Metric, float]
 
 
 class _Provenance(TypedDict):
+    run_label: str
     script_sha256: str
     compare_sha256: str
     development_source: str
@@ -650,6 +651,7 @@ def _cli(number: int, first: dict[_Metric, _Pair]) -> _CliResult:
 def main() -> int:
     script_path = pathlib.Path(__file__)
     provenance = _Provenance(
+        run_label="M2 confirmatory experiment, seeds 630001-630048",
         script_sha256=hashlib.sha256(script_path.read_bytes()).hexdigest(),
         compare_sha256=hashlib.sha256(pathlib.Path(compare.__file__).read_bytes()).hexdigest(),
         development_source=_DEVELOPMENT_SOURCE,
@@ -678,7 +680,7 @@ def main() -> int:
     for number, cell in enumerate(_cells(), start=1):
         first = dict[_Metric, _Pair]()
         for m, metric in enumerate(_Metric, start=1):
-            seed = 620000 + 2 * (number - 1) + m
+            seed = 630000 + 2 * (number - 1) + m
             rng = random.Random(seed)
             coverage = None
             power = list[_Power]()
