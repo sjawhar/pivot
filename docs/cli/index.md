@@ -1510,6 +1510,11 @@ containing a newline (`\n`) is omitted in bash, zsh and fish, and fish also omit
 containing a tab (`\t`) or comma (`,`). Every other candidate — including carriage return (`\r`),
 ESC and Unicode layout controls — is returned verbatim.
 
+Generated completion scripts (`pivot completion <shell>` and the `*_source` instructions) are
+shell code, not display lines. Their source and command identities stay unchanged. Warnings
+and log messages on completion stderr still use plain-CLI escaping. Each completion request
+restores the previous diagnostic formatting and handler registrations, including on failure.
+
 ---
 
 ### `pivot fingerprint`

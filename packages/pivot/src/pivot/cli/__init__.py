@@ -223,6 +223,39 @@ def _plain_warnings() -> Generator[None]:
             warnings.formatwarning = previous
 
 
+@contextlib.contextmanager
+def _plain_logs() -> Generator[None]:
+    """Use safe log formatting during completion, restoring registrations on every exit.
+
+    The scoped ``Handler.format`` covers existing handlers and handlers configured during the
+    request, including ``logging.warning``'s implicit ``basicConfig``. It leaves thresholds,
+    filters and raw records unchanged. A handler class with its own ``format`` retains it.
+    """
+    root = logging.getLogger()
+    loggers = [root] + [
+        item for item in list(root.manager.loggerDict.values()) if isinstance(item, logging.Logger)
+    ]
+    previous_handlers = {logger: logger.handlers.copy() for logger in loggers}
+    formatter = _SafeFormatter("%(message)s")
+
+    def format_record(self: logging.Handler, record: logging.LogRecord) -> str:  # pyright: ignore[reportUnusedParameter] - the signature of logging.Handler.format
+        return formatter.format(record)
+
+    previous = logging.Handler.format
+    logging.Handler.format = format_record
+    try:
+        yield
+    finally:
+        if logging.Handler.format is format_record:
+            logging.Handler.format = previous
+        for logger in [root] + [
+            item
+            for item in list(root.manager.loggerDict.values())
+            if isinstance(item, logging.Logger)
+        ]:
+            logger.handlers[:] = previous_handlers.get(logger, [])
+
+
 class _DisplayContext(click.Context):
     """Keep invocation identity raw; escape the root name in Click's display-only command path."""
 
@@ -268,6 +301,9 @@ class PivotGroup(click.Group):
         script cannot read as one candidate is left out (``completion.allow_completion_value``),
         custom and built-in completions alike, and every other is written as its exact UTF-8
         bytes, since Click 8.3's text writer strips ANSI sequences from text sent to a pipe.
+        Warnings and logs use the plain CLI's formatters for the whole request, a log handler
+        the request configures included, then restore their prior formatting without enabling a
+        diagnostic its levels or filters suppress.
         """
         if complete_var is None:
             complete_name = prog_name.replace("-", "_").replace(".", "_")
@@ -276,29 +312,30 @@ class PivotGroup(click.Group):
         if not request:
             return
 
-        from click import shell_completion
+        with _plain_warnings(), _plain_logs():
+            from click import shell_completion
 
-        from pivot.cli import completion
+            from pivot.cli import completion
 
-        shell, _, instruction = request.partition("_")
-        comp_cls = shell_completion.get_completion_class(shell)
-        if comp_cls is None:
-            sys.exit(1)
-        comp = comp_cls(self, ctx_args, prog_name, complete_var)
-        if instruction == "source":
-            click.echo(comp.source().encode(), nl=False)
+            shell, _, instruction = request.partition("_")
+            comp_cls = shell_completion.get_completion_class(shell)
+            if comp_cls is None:
+                sys.exit(1)
+            comp = comp_cls(self, ctx_args, prog_name, complete_var)
+            if instruction == "source":
+                click.echo(comp.source().encode(), nl=False)
+                sys.exit(0)
+            if instruction != "complete":
+                sys.exit(1)
+            with completion.completing_for(shell):
+                args, incomplete = comp.get_completion_args()
+                out = [
+                    comp.format_completion(item)
+                    for item in comp.get_completions(args, incomplete)
+                    if completion.allow_completion_value(str(item.value), shell)
+                ]
+            click.echo("\n".join(out).encode())
             sys.exit(0)
-        if instruction != "complete":
-            sys.exit(1)
-        with completion.completing_for(shell):
-            args, incomplete = comp.get_completion_args()
-            out = [
-                comp.format_completion(item)
-                for item in comp.get_completions(args, incomplete)
-                if completion.allow_completion_value(str(item.value), shell)
-            ]
-        click.echo("\n".join(out).encode())
-        sys.exit(0)
 
     @override
     def list_commands(self, ctx: click.Context) -> list[str]:
