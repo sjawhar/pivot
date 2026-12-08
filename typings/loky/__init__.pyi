@@ -1,5 +1,6 @@
 """Type stubs for loky - a robust multiprocessing library."""
 
+import concurrent.futures
 from collections.abc import Callable, Mapping
 from concurrent.futures import Executor
 from contextlib import AbstractContextManager
@@ -14,12 +15,22 @@ class _ExecutorFlags:
     # The exception that broke the executor, or None.
     broken: BaseException | None
 
+# loky defines this in loky.process_executor, as it does _ExecutorFlags.
+class _WorkItem:
+    """One submitted call while the executor holds it in ``_pending_work_items``."""
+
+    future: concurrent.futures.Future[Any]
+    # loky 3.5.6, 3.6.0 and 3.7.0 keep the submitted callable itself here, unwrapped.
+    fn: Callable[..., object]
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+
 class ProcessPoolExecutor(Executor):
     """Process pool executor that can be used with concurrent.futures."""
 
     _flags: _ExecutorFlags
     _max_workers: int
-    _pending_work_items: dict[int, object]
+    _pending_work_items: dict[int, _WorkItem]
     _processes: dict[int, BaseProcess]
     # None once the executor has been shut down.
     _processes_management_lock: AbstractContextManager[object] | None

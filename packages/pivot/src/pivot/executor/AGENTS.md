@@ -118,8 +118,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   arguments differ; `core._init_worker`'s arguments carry the digests of the loaded user code,
   so a worker never runs an edited module's old code.
 - `core.py` reads loky internals (`_executor` on 3.5.6 and 3.6, `_executor_storage` on 3.7,
-  `_max_workers`, `_flags`, `queue_size`). Check them against a new loky release before
-  widening `loky>=3.5.6,<3.8` in `packages/pivot/pyproject.toml`.
+  `_max_workers`, `_flags`, `queue_size`, and `_pending_work_items` with each record's `fn`,
+  by which `core.submit` leaves `core.keepalive_ping` records out of the pending stage count).
+  Check them against a new loky release before widening `loky>=3.5.6,<3.8` in
+  `packages/pivot/pyproject.toml`.
 
 ## Nested parallelism
 

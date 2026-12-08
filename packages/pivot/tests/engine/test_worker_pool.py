@@ -13,7 +13,7 @@ import threading
 import time
 import types
 import uuid
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 
 import loky.reusable_executor
 import psutil
@@ -116,8 +116,8 @@ def _helper_held_job(entered: str, release: str, value: int) -> tuple[int, int]:
     return os.getpid(), value
 
 
-def _keepalive_ping(entered: str, release: str, value: int) -> tuple[int, int]:
-    """Ordinary work with the intrinsic maintenance callable's name, but not its identity."""
+def keepalive_ping(entered: str, release: str, value: int) -> tuple[int, int]:
+    """Ordinary work with ``core.keepalive_ping``'s name, but not its identity."""
     return _helper_held_job(entered, release, value)
 
 
@@ -129,15 +129,10 @@ def _helper_observe_pool(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     return worker_log
 
 
-class _PendingWork(Protocol):
-    future: concurrent.futures.Future[object]
-
-
 def _helper_pending_ping(pool: WorkerPool, ping: concurrent.futures.Future[None]) -> bool:
     assert pool._executor is not None
     return any(
-        cast("_PendingWork", item).future is ping
-        for item in worker._snapshot(pool._executor._pending_work_items.values)
+        item.future is ping for item in worker._snapshot(pool._executor._pending_work_items.values)
     )
 
 
@@ -323,7 +318,7 @@ def _helper_service_ping_queued(pool: WorkerPool) -> bool:
         ),
         pytest.param(
             "ordinary-same-name",
-            _keepalive_ping,
+            keepalive_ping,
             3,
             "job0.entered",
             3,
