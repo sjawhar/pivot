@@ -46,6 +46,7 @@ __all__ = [
 _logger = logging.getLogger(__name__)
 
 _RPC_TIMEOUT = 30.0
+_DISCONNECT_LOCK_WAIT_S = 0.2
 _MAX_BUFFER = 1_048_576  # 1MB, matching server's max message size
 
 
@@ -94,13 +95,28 @@ class RpcPivotClient:
         self._call_lock = anyio.Lock()
         self._conn = await unix_socket.connect_unix(socket_path)
 
-    async def disconnect(self) -> None:
-        """Close the connection."""
+    def end_calls(self) -> None:
+        """End socket waits by queued replies or EOF without cancelling or closing them."""
         if self._conn is not None:
-            await self._conn.aclose()
-            self._conn = None
-        self._buffer = b""
-        self._call_lock = None
+            unix_socket.end_waits(self._conn)
+
+    async def disconnect(self) -> None:
+        """End calls, wait briefly for the call lock, then close even during cancellation."""
+        with anyio.CancelScope(shield=True):
+            try:
+                self.end_calls()
+                if self._call_lock is not None:
+                    with anyio.move_on_after(_DISCONNECT_LOCK_WAIT_S):
+                        async with self._call_lock:
+                            pass
+            finally:
+                try:
+                    if self._conn is not None:
+                        await self._conn.aclose()
+                finally:
+                    self._conn = None
+                    self._buffer = b""
+                    self._call_lock = None
 
     async def run(self, stages: list[str] | None = None, *, force: bool = False) -> bool:
         result = await self._call("run", {"stages": stages, "force": force})

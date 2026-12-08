@@ -1,0 +1,13 @@
+{
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message><Condition>If-Match</Condition><RequestId>QKHF58PST9V1THSF</RequestId><HostId>P7j2uh30lGVxWmB0Yemj1ZPzu7J11qdKdwSw9s3VwjY4PSvJlWUJFo7CtoUfSNF9QCxxhfCsh1A=</HostId></Error>",
+  "headers": {
+    "connection": "close",
+    "content-type": "application/xml",
+    "date": "Mon, 07 Dec 2026 18:25:14 GMT",
+    "server": "AmazonS3",
+    "transfer-encoding": "chunked",
+    "x-amz-id-2": "P7j2uh30lGVxWmB0Yemj1ZPzu7J11qdKdwSw9s3VwjY4PSvJlWUJFo7CtoUfSNF9QCxxhfCsh1A=",
+    "x-amz-request-id": "QKHF58PST9V1THSF"
+  },
+  "status": 412
+}

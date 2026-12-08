@@ -39,6 +39,7 @@ from pivot.storage import state as state_mod
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping
 
+    from pivot.explain import ResolvedListingLookup
     from pivot.storage import store as store_mod
 
 
@@ -393,6 +394,7 @@ def expand_current(
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
     fetched: Mapping[str, listing.DirListing] | None = None,
+    resolved: ResolvedListingLookup | None = None,
     checks: InstanceChecks | None = None,
     pulled: Collection[str] = (),
     workspace: store_mod.WorkspaceStore | None = None,
@@ -408,23 +410,27 @@ def expand_current(
     them in, and the result holds them in the pipeline's order. Each template expands all or
     nothing (``registry.StageRegistry.expand``); a refusal leaves it unexpanded with the reason,
     and names it in ``refused`` unless its producer is in ``pulled`` and no listing could be
-    read. ``fetched`` holds listings read from the remote, by directory hash, already checked
-    against their records: a listing neither committed nor cached is taken from it (a dry run's
-    read, which writes nothing to the cache). A listing neither holds is named in ``listings``
-    for every template mapped over that source, the ones that reuse its read included.
+    read. ``resolved`` looks up the run-cache walk's listing for the source of a producer whose
+    lock the walk synthesized from a row (``explain.WalkListing``): the listing it read, else
+    the cache's object, as a restore of the row reads it; never the committed file, which is the
+    producer's older lock's and can hash to another record. ``fetched`` holds listings read from
+    the remote for a pull dry run, by directory hash, consulted only when neither the committed
+    file nor the cache holds the listing (a corrupt committed listing still refuses). If none of
+    these holds the listing, it is named in ``listings`` for every template mapped over that
+    source, the ones that reuse its read included.
     ``checks``, when given, are a run's: each template adds the instances ``plan_instances``
     plans over them, or fails with its reason, recorded as any other refusal (the dry run of
     ``pivot repro --all --keep-going`` passes the run's own). ``pulled`` names the producers of
     ``locks`` current only because a pull would bring them up to date: a run, which never
     pulls, runs each again and expands its templates from what it writes, taken to list the
     files the listing read here lists. ``workspace``, when given (that dry run of a
-    ``--no-commit`` run), reads a listing that neither the committed file nor the cache holds,
-    or that cannot be used, as that run reads its keys: from the directory in the workspace
-    (``workspace_keys``), for a producer the run skips. The run hashes the directory that skip
-    leaves at the lock's record, so a listing either holds lists the same files. It never reads
-    the directory of a producer in ``pulled``, which the run replaces when it runs that producer
-    again: a listing of such a producer that cannot be read leaves its templates unexpanded and
-    not refused.
+    ``--no-commit`` run), reads a listing that neither ``fetched``, the committed file nor the
+    cache holds, or that cannot be used, as that run reads its keys: from the directory in the
+    workspace (``workspace_keys``), for a producer the run skips. The run hashes the directory
+    that skip leaves at the lock's record, so a listing any of them holds lists the same files. It
+    never reads the directory of a producer in ``pulled``, which the run replaces when it runs
+    that producer again: a listing of such a producer that cannot be read leaves its templates
+    unexpanded and not refused.
     """
     pipeline.reset_expansions()
     result = empty_expansion()
@@ -453,6 +459,7 @@ def expand_current(
                 default_state_dir=default_state_dir,
                 cache_dir=cache_dir,
                 fetched=fetched,
+                resolved=resolved,
                 # The run runs a pulled producer again and reads the directory it rewrites
                 workspace=None if producer in pulled else workspace,
             )
@@ -541,13 +548,26 @@ def _source_keys(
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path | None,
     fetched: Mapping[str, listing.DirListing] | None,
+    resolved: ResolvedListingLookup | None,
     workspace: store_mod.WorkspaceStore | None,
 ) -> _SourceKeys:
     """The (key, file key) of each file of directory output ``source`` of ``producer``, whose
-    lock is ``lock_data``, as ``expand_current`` reads them (``read_keys``, then ``workspace``
-    or ``fetched``), or why its templates cannot expand, with the record of a listing that
-    neither the committed file, the cache nor ``fetched`` holds."""
+    lock is ``lock_data``, as ``expand_current`` reads them: for a producer the run-cache walk
+    resolved from a row (``resolved``, ``explain.WalkListing``), from the listing the walk read,
+    else the cache's object, as a restore of the row reads it, never an older lock's committed
+    file; for any other, ``read_keys``. Then ``workspace`` or (for a missing listing only)
+    ``fetched``. Or why its templates cannot expand, with the record of a listing that none
+    holds."""
+    record = recorded_directory(source, lock_data)
+    walked = None if record is None or resolved is None else resolved(source, record["hash"])
     try:
+        if record is not None and walked is not None:
+            members = (
+                walked.members
+                if walked.members is not None
+                else listing.read(None, record, cache_dir)
+            )
+            return _SourceKeys(keys_of(members), None)
         return _SourceKeys(
             read_keys(
                 source,
@@ -572,7 +592,6 @@ def _source_keys(
             return _SourceKeys(keys, None)
         if isinstance(e, exceptions.CorruptListingError):
             return _SourceKeys(e, None)
-        record = recorded_directory(source, lock_data)
         members = None if record is None or fetched is None else fetched.get(record["hash"])
         if members is None:
             return _SourceKeys(e, record)

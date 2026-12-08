@@ -1,13 +1,11 @@
 import enum
 import re
-from typing import TYPE_CHECKING, Annotated, Any, Self, cast
+from typing import Annotated, Any, Self, cast
 
 import pydantic
+import pydantic_core
 
 from pivot import config_files, display, exceptions
-
-if TYPE_CHECKING:
-    import pydantic_core
 
 _REMOTES_PREFIX = "remotes."
 
@@ -38,6 +36,31 @@ class CheckoutMode(enum.StrEnum):
     COPY = "copy"
 
 
+# The modes as pydantic's own enum error lists them, so a refused shared container reads as any
+# other refused mode: 'hardlink', 'symlink' or 'copy'
+_CHECKOUT_MODE_CHOICES = (
+    ", ".join(repr(mode.value) for mode in list(CheckoutMode)[:-1])
+    + f" or {list(CheckoutMode)[-1].value!r}"
+)
+
+
+def _checkout_mode_item(
+    value: object, handler: pydantic.ValidatorFunctionWrapHandler
+) -> CheckoutMode:
+    """Preserve enum errors without rendering shared or excessively nested invalid input."""
+    # Shared containers cannot be valid modes.
+    if isinstance(value, (dict, list, tuple)) and display.holds_a_container_twice(
+        cast("object", value)
+    ):
+        raise pydantic_core.PydanticCustomError(
+            "enum", "Input should be {expected}", {"expected": _CHECKOUT_MODE_CHOICES}
+        )
+    try:
+        return cast("CheckoutMode", handler(value))
+    except RecursionError:
+        raise ValueError("checkout mode value is too deeply nested") from None
+
+
 class ConfigScope(enum.StrEnum):
     """Where to read/write config values."""
 
@@ -59,8 +82,8 @@ class CacheConfig(pydantic.BaseModel):
     """Cache configuration options."""
 
     dir: str = ".pivot/cache"
-    checkout_mode: list[CheckoutMode] = pydantic.Field(
-        default=[CheckoutMode.HARDLINK, CheckoutMode.SYMLINK, CheckoutMode.COPY]
+    checkout_mode: list[Annotated[CheckoutMode, pydantic.WrapValidator(_checkout_mode_item)]] = (
+        pydantic.Field(default=[CheckoutMode.HARDLINK, CheckoutMode.SYMLINK, CheckoutMode.COPY])
     )
 
     @pydantic.field_validator("dir")
@@ -103,6 +126,8 @@ class RemoteTransferConfig(pydantic.BaseModel):
     jobs: Annotated[int, pydantic.Field(gt=0)] = 20
     retries: Annotated[int, pydantic.Field(ge=0)] = 10
     connect_timeout: Annotated[int, pydantic.Field(gt=0)] = 30
+    run_cache: bool = False
+    push_on_repro: bool = False
 
 
 class WatchConfig(pydantic.BaseModel):
@@ -133,6 +158,27 @@ def _validate_remote_url(url: str) -> str:
     except exceptions.InvalidRemoteURLError as e:
         raise ValueError(str(e)) from None
     return url
+
+
+def _normalize_resource_name(name: str) -> str:
+    """The model's name for resource ``name``: white space stripped from each end, case-folded."""
+    return name.strip().casefold()
+
+
+# A key of one of the model's mapping fields (`resources`, `remotes`: each a `dict[str, …]`) as
+# the model validates it: pydantic's `str` conversion, which also decodes bytes (a `!!binary` key)
+_ENTRY_KEY = pydantic.TypeAdapter(str)
+
+
+def entry_name(field: str, key: object) -> str | None:
+    """The name the model gives the key ``key`` of an entry of its mapping field ``field``: the
+    key's text as pydantic's ``str`` conversion gives it (``_ENTRY_KEY``), a resource's then
+    through ``_normalize_resource_name``; None for a key that conversion refuses."""
+    try:
+        name = _ENTRY_KEY.validate_python(key)
+    except pydantic.ValidationError:
+        return None
+    return _normalize_resource_name(name) if field == "resources" else name
 
 
 class PivotConfig(pydantic.BaseModel):
@@ -170,11 +216,12 @@ class PivotConfig(pydantic.BaseModel):
         """Normalize case-insensitive resource names and reject ambiguous entries."""
         normalized = dict[str, int]()
         for name, capacity in v.items():
-            normalized_name = name.strip().casefold()
+            normalized_name = _normalize_resource_name(name)
             if not normalized_name:
                 raise ValueError("resource names must not be empty")
             if normalized_name in normalized:
-                raise ValueError(f"resource {name!r} is declared more than once")
+                shown_name = display.redact_config_key(name)
+                raise ValueError(f"resource {shown_name!r} is declared more than once")
             normalized[normalized_name] = capacity
         return normalized
 
@@ -195,6 +242,10 @@ CONFIG_KEY_DESCRIPTIONS: dict[str, str] = {
     "remote.jobs": "Concurrent transfer jobs",
     "remote.retries": "Retry attempts",
     "remote.connect_timeout": "Connection timeout (seconds)",
+    "remote.run_cache": "Read run-cache rows (pivot repro, status, pull) and send them (pivot push) "
+    + "through the command's remote: the -r remote of push and pull, else the default remote.",
+    "remote.push_on_repro": "pivot repro pushes each stage's objects and run-cache row to the "
+    + "default remote as it finishes",
     "watch.debounce": "Debounce delay (ms)",
     "display.precision": "Decimal precision for metrics",
     "diff.max_rows": "Max rows for diff operations",
@@ -280,11 +331,17 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
             raise exceptions.ConfigValidationError(f"'{key}': {e}") from None
 
     if not is_valid_key(key):
-        raise exceptions.ConfigValidationError(f"Unknown config key: '{key}'")
+        raise exceptions.ConfigValidationError(
+            f"Unknown config key: '{display.redact_config_key(key)}'"
+        )
 
     if key == "core.state_dir" and isinstance(value, str) and not value:
         raise exceptions.ConfigValidationError("'core.state_dir' must be a path")
-    if key == "core.unsafe_fingerprinting" and not (
+    if key in (
+        "core.unsafe_fingerprinting",
+        "remote.run_cache",
+        "remote.push_on_repro",
+    ) and not (
         isinstance(value, bool) or isinstance(value, str) and value.lower() in ("true", "false")
     ):
         raise exceptions.ConfigValidationError(f"'{key}' must be true or false")

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from anyio.streams.memory import MemoryObjectSendStream
 
     from pivot.engine.types import InputEvent
+    from pivot.remote.run_cache import RemoteRef
 
 __all__ = ["FilesystemSource", "OneShotSource"]
 
@@ -84,6 +85,8 @@ class OneShotSource:
         cache_dir: Path | None = None,
         allow_uncached_incremental: bool = False,
         checkout_missing: bool = False,
+        remote_run_cache: RemoteRef | None = None,
+        push: RemoteRef | None = None,
     ) -> None:
         """Initialize with run parameters.
 
@@ -101,6 +104,8 @@ class OneShotSource:
             cache_dir: Directory for lock files.
             allow_uncached_incremental: Allow incremental outputs without cache.
             checkout_missing: Checkout missing dependency files from cache.
+            remote_run_cache: The remote whose run-cache rows the run reads (None: none).
+            push: The remote the run pushes each stage it finishes to (None: none).
         """
         self._event = RunRequested(
             type="run_requested",
@@ -116,6 +121,8 @@ class OneShotSource:
             cache_dir=cache_dir,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            remote_run_cache=remote_run_cache,
+            push=push,
             run_id=None,
             reply=None,
         )
@@ -137,6 +144,8 @@ class OneShotSource:
             cache_dir=request["cache_dir"],
             allow_uncached_incremental=request["allow_uncached_incremental"],
             checkout_missing=request["checkout_missing"],
+            remote_run_cache=request["remote_run_cache"],
+            push=request["push"],
         )
 
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:

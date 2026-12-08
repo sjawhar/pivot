@@ -1,4 +1,5 @@
 from pivot.config.io import DEFAULT_CHECKOUT_MODE_ORDER as DEFAULT_CHECKOUT_MODE_ORDER
+from pivot.config.io import ConfigFiles as ConfigFiles
 from pivot.config.io import edit_config as edit_config
 from pivot.config.io import get_cache_dir as get_cache_dir
 from pivot.config.io import get_checkout_mode_order as get_checkout_mode_order
@@ -9,9 +10,12 @@ from pivot.config.io import get_display_precision as get_display_precision
 from pivot.config.io import get_local_config_path as get_local_config_path
 from pivot.config.io import get_max_workers as get_max_workers
 from pivot.config.io import get_merged_config as get_merged_config
+from pivot.config.io import get_path_value as get_path_value
 from pivot.config.io import get_remote_connect_timeout as get_remote_connect_timeout
 from pivot.config.io import get_remote_jobs as get_remote_jobs
+from pivot.config.io import get_remote_push_on_repro as get_remote_push_on_repro
 from pivot.config.io import get_remote_retries as get_remote_retries
+from pivot.config.io import get_remote_run_cache as get_remote_run_cache
 from pivot.config.io import get_resource_capacities as get_resource_capacities
 from pivot.config.io import get_run_history_retention as get_run_history_retention
 from pivot.config.io import get_state_dir as get_state_dir
@@ -20,6 +24,8 @@ from pivot.config.io import load_config_file as load_config_file
 from pivot.config.io import locate_cache_dir as locate_cache_dir
 from pivot.config.io import locate_state_dir as locate_state_dir
 from pivot.config.io import make_dirs as make_dirs
+from pivot.config.io import merged_config as merged_config
+from pivot.config.io import read_config_files as read_config_files
 from pivot.config.io import refuse_workspace_paths_in_cache as refuse_workspace_paths_in_cache
 from pivot.config.io import register_cache_use as register_cache_use
 from pivot.config.io import set_config_value as set_config_value

@@ -15,6 +15,7 @@ from pivot.engine import sources
 from pivot.engine.types import InputEvent, NodeType, StageExecutionState
 from pivot.engine.watch import WatchCoordinator
 from pivot.storage import store as store_mod
+from tests import helpers
 
 
 def _helper_build_graph(
@@ -185,7 +186,7 @@ def test_output_event_under_symlinked_parent_uses_output_identity(
 
 @pytest.mark.anyio
 async def test_watchfiles_physical_output_event_uses_symlinked_output_identity(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     """Whatever spelling watchfiles reports for the output, it routes as the output."""
     real_dir = tmp_path / "real"
@@ -210,7 +211,8 @@ async def test_watchfiles_physical_output_event_uses_symlinked_output_identity(
     async with anyio.create_task_group() as tg:
         tg.start_soon(source.run, send)
         await anyio.wait_all_tasks_blocked()
-        output_path.write_text("output")
+        # Staged outside the watched tmp_path; the rename lands in real/ through linked/
+        helpers.publish_file(output_path, "output", staging=tmp_path_factory.mktemp("staging"))
         with anyio.fail_after(10):
             event = await receive.receive()
         assert event["type"] == "data_artifact_changed"

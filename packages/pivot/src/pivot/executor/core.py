@@ -53,6 +53,7 @@ if TYPE_CHECKING:
 
     from pivot.engine import types as engine_types
     from pivot.registry import RegistryStageInfo
+    from pivot.remote import run_cache
 
 logger = logging.getLogger(__name__)
 
@@ -1454,6 +1455,17 @@ def _get_executor(
     )
 
 
+# A ping round normally clears as soon as each idle worker has taken one ping; the timeout only
+# bounds a round whose estimate of idle workers was off by a worker that exited meanwhile.
+_KEEPALIVE_PING_TIMEOUT_S = 0.25
+
+
+def keepalive_ping(barrier: threading.Barrier) -> None:
+    """Restart one idle worker's idle clock; the barrier spreads a round over distinct workers."""
+    with contextlib.suppress(threading.BrokenBarrierError):
+        _ = barrier.wait(_KEEPALIVE_PING_TIMEOUT_S)
+
+
 def submit[T](
     pool: loky.ProcessPoolExecutor,
     max_workers: int,
@@ -1461,19 +1473,21 @@ def submit[T](
     /,
     *args: object,
     prestart_target: int = 0,
-    keepalive_pings: int = 0,
     **kwargs: object,
 ) -> concurrent.futures.Future[T]:
-    """Submit work and set how many workers loky keeps: the larger of the unfinished work count
-    and ``prestart_target``, at most ``max_workers``.
+    """Submit work and set how many workers loky keeps: the larger of the pending stage work
+    count and ``prestart_target``, at most ``max_workers``.
 
     A worker starts when every live worker already has work, or to reach ``prestart_target``.
     ``prestart_target`` is the run's resource width at its first submission. Later, it counts
     the direct consumers that the scheduler predicts will become resource-admissible when this
-    stage completes. ``keepalive_pings`` counts submitted keep-alive pings that have not
-    finished. They last milliseconds, so they are not work.
+    stage completes. Pending stage work is every record loky still holds whose callable is not
+    ``keepalive_ping``, compared by identity. A ping's record counts zero while loky holds it,
+    whether or not the pool still holds the ping's future: a consumer release or a bulk stop
+    drops that future, and loky can still hold the record in a later run.
     """
-    pending = len(pool._pending_work_items) - keepalive_pings
+    records = worker._snapshot(pool._pending_work_items.values)  # pyright: ignore[reportPrivateUsage] - worker owns the retrying dictionary snapshot
+    pending = sum(1 for record in records if record.fn is not keepalive_ping)
     target_workers = max(pending + 1, prestart_target)
     pool._max_workers = min(max_workers, target_workers)
     return pool.submit(fn, *args, **kwargs)
@@ -1817,12 +1831,14 @@ def prepare_worker_info(
     default_state_dir: pathlib.Path,
     store_spec: store_mod.StoreSpec,
     pickle_trials: PickleTrials,
+    remote_run_cache: run_cache.RemoteRef | None = None,
 ) -> worker.WorkerStageInfo:
     """Prepare stage info for pickling to worker process.
 
     Uses stage's state_dir if set, otherwise falls back to default_state_dir. The worker receives
     this process's state resolution, so it reads every state file where the coordinator does.
     `pickle_trials` is the engine run's record of the modules it tried to pickle (`PickleTrials`).
+    `remote_run_cache` is the remote whose run-cache rows the run reads (None: it reads none).
     """
     state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
     state_dir_mod.make_state_dir(state_dir)
@@ -1855,6 +1871,7 @@ def prepare_worker_info(
         unsafe_fingerprint=stage_info["unsafe_fingerprint"],
         no_fingerprint=stage_info["no_fingerprint"],
         loaded_sources_token=sources_token,
+        remote_run_cache=remote_run_cache,
     )
     # The workers started with other digests: the coordinator loaded user code since then.
     if sources is not None:

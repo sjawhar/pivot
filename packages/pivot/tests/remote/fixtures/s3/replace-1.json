@@ -1,0 +1,15 @@
+{
+  "body": "",
+  "headers": {
+    "content-length": "0",
+    "date": "Mon, 07 Dec 2026 18:25:15 GMT",
+    "etag": "\"7c211d1ce3da1d5bf98111b2e2b9eae5\"",
+    "server": "AmazonS3",
+    "x-amz-checksum-crc32": "PnQpCA==",
+    "x-amz-checksum-type": "FULL_OBJECT",
+    "x-amz-id-2": "0f1m+2PN84bVxom7yplT2d4suu8RKUPzCL/E1y1cXG+sHYSu8Pniu8EecXOQ+AbEqiLuy4xr5i8=",
+    "x-amz-request-id": "QKHETWEWCS7PZXHC",
+    "x-amz-server-side-encryption": "AES256"
+  },
+  "status": 200
+}

@@ -337,7 +337,7 @@ logs one warning naming the modules; its lock carries an `uncovered-import:<modu
 fingerprint matches, so the next `repro` reruns it and `status --explain` and
 `repro --dry-run --explain` report "Previous run imported modules its fingerprint does not cover";
 and no run-cache entry is filed. A marked lock is never satisfied from the run cache
-(`skip.check_stage` returns `run_cache_allowed=False` for it), and the flagged run deletes any
+(`worker.take_run_cache_row` takes no row for it), and the flagged run deletes any
 run-cache entry at its own input hash, so an entry an earlier run filed (0.5.2, or `pivot commit`)
 cannot restore an output the check never saw. `pivot commit` carries that key into the lock it
 writes when the static fingerprint is otherwise unchanged, files no run-cache entry for it, and

@@ -175,7 +175,9 @@ def test_a_watch_session_reloads_into_the_state_dir_a_config_edit_names(
     try:
         assert session.next_stage_result() == ("ran", "No previous run")
         first = s1_lock.read_text()
-        (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: s2\n")
+        helpers.publish_file(
+            root / ".pivot" / "config.yaml", "core:\n  state_dir: s2\n", staging=tmp_path
+        )
         second = session.next_stage_result()
         returncode = session.stop()
     finally:
@@ -200,7 +202,9 @@ def test_a_watch_session_files_each_pipelines_caches_where_it_loaded(
     session = _Session(root, home)
     try:
         assert session.next_stage_result() == ("ran", "No previous run")
-        (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: s2\n")
+        helpers.publish_file(
+            root / ".pivot" / "config.yaml", "core:\n  state_dir: s2\n", staging=tmp_path
+        )
         reran = session.next_stage_result()
         returncode = session.stop()
     finally:
@@ -234,7 +238,7 @@ def test_a_watch_session_refuses_to_run_after_a_link_its_state_dir_names_moves(
         relinked = root / "state.relinked"
         relinked.symlink_to("s2")
         relinked.replace(root / "state")
-        (root / "data" / "raw" / "input.txt").write_text("second\n")
+        helpers.publish_file(root / "data" / "raw" / "input.txt", "second\n", staging=tmp_path)
         second = session.refusal_or_stage_result("its core.state_dir now names")
         time.sleep(1)  # a lock written right after the refusal would show now
         returncode = session.stop()

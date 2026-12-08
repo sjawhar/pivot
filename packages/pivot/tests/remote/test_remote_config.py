@@ -683,24 +683,84 @@ def test_add_remote_keeps_the_indent_of_the_first_comment(
     )
 
 
+# A project's own default overrides the default its top-level merge key gives
+_MERGED_DEFAULT_CONFIG = (
+    "base: &b {default_remote: backup}\n<<: *b\n"
+    + "remotes: {origin: s3://good/x, backup: s3://good/y}\ndefault_remote: origin\n"
+)
+_ORIGIN_PROJECT_CONFIG = "remotes:\n  origin: s3://b/p\n"
+
+
+@pytest.mark.parametrize(
+    ("global_text", "project_text", "name"),
+    [
+        pytest.param("remotes:\n  g: s3://g/p\n", _ORIGIN_PROJECT_CONFIG, "g", id="plain-name"),
+        pytest.param(
+            "remotes:\n  'my.remote': s3://g/p\n",
+            _ORIGIN_PROJECT_CONFIG,
+            "my.remote",
+            id="name-with-a-period",
+        ),
+        pytest.param(
+            _MERGED_DEFAULT_CONFIG, "", "origin", id="merging-global-file-and-empty-project-file"
+        ),
+        pytest.param(
+            "remotes:\n  origin: s3://g/p\n",
+            "default_remote: origin\n",
+            "origin",
+            id="project-default-naming-the-global-remote",
+        ),
+    ],
+)
 def test_remove_remote_held_by_the_global_file_names_it_and_changes_no_file(
-    config_project: Path,
+    config_project: Path, global_text: str, project_text: str, name: str
 ) -> None:
     """A remote only the global file holds is not in the project file: the error names the
-    global file and the command that removes the remote there, and neither file changes."""
+    global file and the command that removes the remote there, and neither file changes. The
+    removal edits the project file alone: a global file that merges, beside an empty project
+    file, and a project default that names the global remote change nothing either. The global
+    file is asked for the remote by its whole name, never split at a period."""
     global_path = config_files.get_global_config_path()
     global_path.parent.mkdir(parents=True)
-    global_path.write_text("remotes:\n  g: s3://g/p\n")
+    global_path.write_text(global_text)
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text(project_text)
+
+    with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
+        remote_config.remove_remote(name)
+
+    assert str(exc_info.value) == (
+        f"Remote '{name}' is set in the global config {global_path}, not in the project config; "
+        + f"remove it with 'pivot config unset --global remotes.{name}'"
+    )
+    assert global_path.read_bytes() == global_text.encode()
+    assert project_path.read_bytes() == project_text.encode()
+
+
+@pytest.mark.parametrize(
+    ("global_bytes", "error"),
+    [
+        pytest.param(b"- g\n", "Invalid config in {}: its top level is not a mapping", id="list"),
+        pytest.param(b"remotes:\n  g: s3://\xff/p\n", "{} is not valid UTF-8", id="not-utf-8"),
+    ],
+)
+def test_remove_remote_refuses_a_global_file_it_cannot_read(
+    config_project: Path, global_bytes: bytes, error: str
+) -> None:
+    """Asked whether the global file holds a remote the project file lacks, a global file that
+    is not a mapping or not UTF-8 is refused in one line naming it, as every config read refuses
+    it, and neither file changes."""
+    global_path = config_files.get_global_config_path()
+    global_path.parent.mkdir(parents=True)
+    global_path.write_bytes(global_bytes)
     project_path = config_project / ".pivot" / "config.yaml"
     project_path.write_text("remotes:\n  origin: s3://b/p\n")
 
-    with pytest.raises(exceptions.RemoteNotFoundError) as exc_info:
+    with pytest.raises(exceptions.ConfigError) as exc_info:
         remote_config.remove_remote("g")
 
-    message = str(exc_info.value)
-    assert str(global_path) in message, message
-    assert "pivot config unset --global remotes.g" in message, message
-    assert global_path.read_bytes() == b"remotes:\n  g: s3://g/p\n"
+    assert str(exc_info.value) == error.format(global_path)
+    assert global_path.read_bytes() == global_bytes
     assert project_path.read_bytes() == b"remotes:\n  origin: s3://b/p\n"
 
 
@@ -722,6 +782,113 @@ def test_remove_remote_names_the_global_file_while_another_project_value_is_inva
     assert str(global_path) in message, message
     assert "pivot config unset --global remotes.g" in message, message
     assert project_path.read_bytes() == b"core:\n  max_workers: abc\n"
+
+
+def test_remove_remote_named_by_the_own_default_reveals_the_merged_default(
+    config_project: Path,
+) -> None:
+    """Removing the remote the project file's own `default_remote` names removes that override,
+    as `config unset default_remote` does, so the default its merge key gives is in effect."""
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text(_MERGED_DEFAULT_CONFIG)
+
+    remote_config.remove_remote("origin")
+
+    assert project_path.read_text() == (
+        "base: &b {default_remote: backup}\n<<: *b\nremotes: {backup: s3://good/y}\n"
+    )
+    assert remote_config.get_default_remote() == "backup"
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param(
+            "base: &b {origin: s3://good/x, backup: s3://good/y}\nremotes: {<<: *b}\n"
+            + "default_remote: origin\n",
+            id="inherited-remote-beside-another-and-own-default",
+        ),
+        pytest.param(
+            "base: &b {default_remote: origin}\n<<: *b\n"
+            + "remotes: {origin: s3://good/x, backup: s3://good/y}\n",
+            id="own-remote-and-inherited-default",
+        ),
+        pytest.param(
+            "shared: &r {origin: s3://good/x, backup: s3://good/y}\n"
+            + "base: &b {default_remote: origin}\n<<: *b\nremotes: {<<: *r}\n",
+            id="inherited-remote-beside-another-and-inherited-default",
+        ),
+    ],
+)
+def test_remove_remote_refuses_a_removal_the_merge_would_undo(
+    config_project: Path, before: str
+) -> None:
+    """The remote and the default that names it are removed in one edit, so neither removal
+    gives back the other's key. When the file's merge key would still give back either one, as
+    a key only inherited beside another entry of its mapping, the edit is refused with the
+    read-back check's error and the file stays byte for byte as it was."""
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text(before)
+
+    with pytest.raises(exceptions.ConfigError) as exc_info:
+        remote_config.remove_remote("origin")
+
+    assert str(exc_info.value) == (
+        f"Cannot write {project_path} without changing what it means; the file is unchanged"
+    )
+    assert project_path.read_bytes() == before.encode()
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param(
+            "base: &b {default_remote: origin}\n<<: *b\n"
+            + "remotes: {origin: s3://good/x, backup: s3://good/y}\ndefault_remote: origin\n",
+            id="own-default-over-an-inherited-one-naming-the-remote",
+        ),
+        pytest.param(
+            "b: &b {origin: s3://good/inherited}\nremotes: {<<: *b, origin: s3://good/own}\n",
+            id="own-remote-over-an-inherited-one-of-the-same-name",
+        ),
+    ],
+)
+def test_remove_remote_refuses_when_a_merge_key_gives_the_remote_back(
+    config_project: Path, before: str
+) -> None:
+    """Removing an own remote or default reveals what a merge key gives, as `config unset`
+    does. When that is the removed remote again, or a default that names it, the remote is not
+    gone: the removal is refused, and the file stays byte for byte as it was."""
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text(before)
+
+    with pytest.raises(exceptions.ConfigError) as exc_info:
+        remote_config.remove_remote("origin")
+
+    assert str(exc_info.value) == (
+        f"Cannot remove remote 'origin' from {project_path}: a merge key (<<) gives it back; "
+        + "the file is unchanged"
+    )
+    assert project_path.read_bytes() == before.encode()
+
+
+def test_remove_remote_removes_the_remotes_mapping_its_only_inherited_remote_leaves_empty(
+    config_project: Path,
+) -> None:
+    """Removing the only remote a `remotes` mapping inherits, with the project's own default
+    that names it, removes the emptied mapping, its merge key with it, and the default; the merge
+    source keeps its entry, and the other keys stay."""
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text(
+        "base: &b {origin: s3://good/x}\ncore: {max_workers: 4}\nremotes: {<<: *b}\n"
+        + "default_remote: origin\n"
+    )
+
+    remote_config.remove_remote("origin")
+
+    assert project_path.read_text() == "base: {origin: s3://good/x}\ncore: {max_workers: 4}\n"
+    assert remote_config.list_remotes() == {}
+    assert remote_config.get_default_remote() is None
 
 
 # -----------------------------------------------------------------------------

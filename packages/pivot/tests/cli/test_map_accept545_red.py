@@ -263,7 +263,11 @@ def test_watch_reruns_the_instances_of_a_mapped_stage_whose_code_changed(
         assert _wait_for(_file_says(build_a, {"built": 1002}), 60), "the first watch run"
         time.sleep(2)
         pipeline = root / "pipeline.py"
-        pipeline.write_text(pipeline.read_text().replace('cut["cut"] + 1000', 'cut["cut"] + 2000'))
+        helpers.publish_file(
+            pipeline,
+            pipeline.read_text().replace('cut["cut"] + 1000', 'cut["cut"] + 2000'),
+            staging=tmp_path,
+        )
 
         reran = _wait_for(_file_says(build_a, {"built": 2002}), 45)
     finally:

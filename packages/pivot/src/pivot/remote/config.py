@@ -121,24 +121,43 @@ def add_remote(name: str, url: str) -> None:
 
 def remove_remote(name: str) -> None:
     """Remove a remote from the project config, and the project's default remote when it
-    names that remote, in one locked edit of the project file. A name the project file does
-    not hold is refused, and the file is left as it is; when the global file holds it, the error
-    names that file and the command that removes the remote there. Each message shows the name
-    as ``display.redact_remote_name`` gives it."""
+    names that remote, in one locked edit of the project file: one unset removes both, so
+    neither removal gives back the other's key, and an edit the file's merge keys would undo is
+    refused with the read-back check's ``ConfigError``, the file left as it is. Removing an own
+    entry reveals what a merge key (``<<``) gives, as ``config unset`` does; when that is the
+    remote again, or a default that names it, the remote is not gone, so the removal is refused
+    with a ``ConfigError`` and the file is left as it is. A name the project file does not hold
+    is refused, and the file is left as it is; when the global file holds it, the error names
+    that file and the command that removes the remote there. A global file a config read
+    refuses is refused with that read's ``ConfigError``, which names the file. Each message
+    shows the name as ``display.redact_remote_name`` gives it."""
     shown = display.redact_remote_name(name)
     with config_io.edit_config() as data:
-        if not config_io.unset_nested(data, ["remotes", name]):
-            global_path = config_files.get_global_config_path()
-            if config_files.read_config_file_value(global_path, f"remotes.{name}")[0]:
+        cleared = data.get("default_remote") == name
+        # Through the unset, as `config unset default_remote` removes it, so a default the file
+        # merges takes the removed override's place
+        default = [["default_remote"]] if cleared else []
+        if not config_io.unset_nested(data, ["remotes", name], *default):
+            _, source = config_io.get_path_value(("remotes", name))
+            if source is config_models.ConfigSource.GLOBAL:
+                global_path = config_files.get_global_config_path()
                 raise exceptions.RemoteNotFoundError(
                     f"Remote '{shown}' is set in the global config {global_path}, not in the "
                     + "project config; remove it with 'pivot config unset --global "
                     + f"remotes.{shown}'"
                 )
             raise exceptions.RemoteNotFoundError(f"Remote '{shown}' not found")
-        cleared = data.get("default_remote") == name
-        if cleared:
-            del data["default_remote"]
+        # `get_nested` reads with `in`, so it sees the entries a reader gets: ruamel's `get` also
+        # answers from a merge source, finding a key the unset excluded, which the read-back check
+        # refuses on its own
+        if (
+            config_files.get_nested(data, ("remotes", name)) is not config_files.NOT_FOUND
+            or config_files.get_nested(data, ("default_remote",)) == name
+        ):
+            raise exceptions.ConfigError(
+                f"Cannot remove remote '{shown}' from {config_io.get_local_config_path()}: a merge "
+                + "key (<<) gives it back; the file is unchanged"
+            )
 
     if cleared:
         logger.info(f"Cleared default remote (was '{shown}')")

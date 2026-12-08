@@ -1,0 +1,18 @@
+{
+  "body": "{\"output_hashes\":[],\"run_id\":\"x\"}",
+  "headers": {
+    "accept-ranges": "bytes",
+    "content-length": "33",
+    "content-type": "binary/octet-stream",
+    "date": "Mon, 07 Dec 2026 18:25:14 GMT",
+    "etag": "\"f4b224ff0f57db3910f053f0d61cca19\"",
+    "last-modified": "Mon, 07 Dec 2026 18:25:15 GMT",
+    "server": "AmazonS3",
+    "x-amz-checksum-crc32": "P7ZDPw==",
+    "x-amz-checksum-type": "FULL_OBJECT",
+    "x-amz-id-2": "m47fuqTyHELPVixgEf9U/16ttJUE1CJ0RbDPgptwD1e5tb5B7ki4/5B9cUtxIZrwP/o8MR4Fh6Q=",
+    "x-amz-request-id": "QKH97XBW64QZCEMF",
+    "x-amz-server-side-encryption": "AES256"
+  },
+  "status": 200
+}

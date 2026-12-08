@@ -48,6 +48,7 @@ from pivot import registry as pivot_registry
 from pivot import types as pivot_types
 from pivot.executor import worker
 from pivot.storage import state
+from pivot.storage import store as store_mod
 from pivot.types import LockData, OutputMessage, StageResult, StageStatus
 
 if TYPE_CHECKING:
@@ -1752,12 +1753,56 @@ def _helper_source_free(
     return module, unsafe
 
 
+def _helper_run_cache_reached(manifest: dict[str, str], lock: LockData | None) -> bool:
+    root = pathlib.Path(".")
+    store = store_mod.WorkspaceStore(
+        project_root=root,
+        pipeline_name="reuse",
+        input_bindings={},
+        cache_dir=root / ".pivot" / "cache" / "files",
+    )
+    remote_calls = list[str]()
+
+    def read_remote(run_key: str, _objects_root: pathlib.Path) -> None:
+        remote_calls.append(run_key)
+        return None
+
+    taken = worker.take_run_cache_row(
+        worker.RunCacheStage(
+            name="reuse/stage",
+            deps={},
+            outs=[],
+            incremental=False,
+            unsafe_fingerprint=False,
+            force=False,
+            code_manifest=dict(manifest),
+            params={},
+            dep_hashes={},
+            hashed_dirs={},
+            lock_data=lock,
+            instance_of=None,
+        ),
+        store,
+        None,
+        state_dir=root / ".pivot",
+        project_root=root,
+        read_remote=read_remote,
+        restore=False,
+        unit=contextlib.nullcontext,
+        commit=lambda restored: restored,
+    )
+    assert taken is None
+    return bool(remote_calls)
+
+
 def _helper_assert_reuse(manifest: dict[str, str], *, reusable: bool) -> None:
     lock = LockData(code_manifest=manifest, params={}, dep_hashes={}, output_hashes={})
     for explain in (False, True):
         decision = skip.check_stage(lock, dict(manifest), {}, {}, [], explain=explain)
         assert decision["changed"] is not reusable
-        assert decision["run_cache_allowed"] is reusable
+    assert _helper_run_cache_reached(manifest, None) is reusable
+    if not reusable:
+        assert _helper_run_cache_reached(manifest, lock) is False
 
 
 @pytest.mark.parametrize("case", ["A1", "A2", "A3", "A4", "A5", "A6"])
@@ -2950,7 +2995,7 @@ def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery()
     marked = {"self:stage": "aaa", f"{skip.UNREADABLE_SOURCE_KEY_PREFIX}helper": ""}
     no_lock = skip.check_stage(None, marked, {}, {}, [], explain=True)
     assert no_lock["changed"] is True
-    assert no_lock["run_cache_allowed"] is False
+    assert _helper_run_cache_reached(marked, None) is False
 
     lock_data = LockData(
         code_manifest=dict(marked),
@@ -2968,7 +3013,7 @@ def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery()
         unavailable_reads=pivot_types.UnavailableReads(reason="read object missing", pullable=True),
     )
     assert explained["changed"] is True
-    assert explained["run_cache_allowed"] is False
+    assert _helper_run_cache_reached(marked, lock_data) is False
     assert "param_changes" in explained
     assert explained["param_changes"]
 
@@ -2982,7 +3027,6 @@ def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery()
         unavailable_reads=pivot_types.UnavailableReads(reason="read object missing", pullable=True),
     )
     assert same_state["changed"] is True
-    assert same_state["run_cache_allowed"] is False
     assert "recovery" not in same_state, "a pull alone cannot make untrusted source current"
     assert "code_changes" in same_state
     assert same_state["code_changes"] == []

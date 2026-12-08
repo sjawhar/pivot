@@ -374,7 +374,9 @@ def test_a_tui_quit_while_the_engine_fingerprints_writes_its_caches_to_its_own_s
         _wait_for(proc, log, (root / "data" / "test" / "process.txt").exists, "startup run")
         # The reload re-fingerprints every stage: the engine thread is still doing that when
         # the quit below returns from the command.
-        (root / "pipeline.py").write_text(_reload_pipeline(_RELOAD_STAGES))
+        helpers.publish_file(
+            root / "pipeline.py", _reload_pipeline(_RELOAD_STAGES), staging=tmp_path
+        )
         _wait_for(proc, log, started.exists, "reload")
         (root / "s2").mkdir()
         relinked = root / "state.relinked"

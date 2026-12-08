@@ -283,13 +283,13 @@ def _effective(stage_name: str, overrides: parameters.ParamsOverrides) -> dict[s
 
 
 def _run_cache_key(stage_name: str, overrides: parameters.ParamsOverrides) -> str:
-    return run_history.compute_input_hash(
+    return run_history.compute_run_key(
         _MANIFEST, _effective(stage_name, overrides), _DEPS, _OUT_SPECS
     )
 
 
 def _canonical(params: dict[str, object]) -> str:
-    """Params as the run-cache key serializes them (run_history.compute_input_hash)."""
+    """Params as the run-cache key serializes them (run_history.compute_run_key)."""
     return json.dumps(params, sort_keys=True, separators=(",", ":"))
 
 

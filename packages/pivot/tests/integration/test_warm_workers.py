@@ -34,6 +34,7 @@ from pivot.executor import core as executor_core
 from pivot.storage import store as store_mod
 from pivot.types import OnError, StageStatus
 from tests import helpers
+from tests.integration import worker_capacity_probe
 
 if TYPE_CHECKING:
     import concurrent.futures
@@ -113,6 +114,8 @@ class _RunRequests:
                 cache_dir=None,
                 allow_uncached_incremental=False,
                 checkout_missing=False,
+                remote_run_cache=None,
+                push=None,
                 run_id=None,
                 reply=None,
             )
@@ -728,7 +731,9 @@ async def test_watch_reload_restarts_workers_after_user_code_changes(
             first_version, first_pid = output.read_text().split(":")
             assert first_version == "v1"
 
-            pipeline_path.write_text(_helper_pid_pipeline("version-two"))
+            helpers.publish_file(
+                pipeline_path, _helper_pid_pipeline("version-two"), staging=tmp_path
+            )
             reload = await recorder.wait_for(
                 lambda event: event["type"] == "pipeline_reloaded" and event["error"] is None,
                 start=first_idle,
@@ -947,63 +952,6 @@ with Pipeline("chain") as pipeline:
         pid = step(pid)
 """
 
-# Levels {lone, source} and {left, right}: the widest level is 2, but lone, left and right can
-# all run at once.
-_WIDTH_PIPELINE = """\
-from pivot.compose import Pipeline, stage
-
-
-@stage
-def lone() -> str:
-    return "lone"
-
-
-@stage
-def source() -> str:
-    return "source"
-
-
-@stage
-def left(value: str) -> str:
-    return value + " left"
-
-
-@stage
-def right(value: str) -> str:
-    return value + " right"
-
-
-with Pipeline("width") as pipeline:
-    lone()
-    shared = source()
-    left(shared)
-    right(shared)
-"""
-
-
-_RESOURCE_LIMITED_PIPELINE = """\
-import time
-
-from pivot.compose import Pipeline, stage
-
-
-@stage
-def source() -> str:
-    return "source"
-
-
-@stage(resources={"local_grade": 1})
-def grade(value: str) -> str:
-    time.sleep(0.5)
-    return value
-
-
-with Pipeline("resources") as pipeline:
-    shared = source()
-    for index in range(4):
-        with pipeline.variant(str(index)):
-            grade(shared)
-"""
 
 # The parent sleeps longer than the one-shot idle timeout; the fan of four becomes ready only
 # when it finishes.
@@ -1089,77 +1037,6 @@ with Pipeline("fan") as pipeline:
 """
 
 
-# Imported by every Python process the command starts: each loky worker records when it started.
-# With PIVOT_TEST_CHECKS_AFTER_TUI set, the pivot process's engine checks the tracked files only
-# once the TUI has mounted, the order a busy machine sometimes gives.
-_WORKER_LOG_HOOK = """\
-import os
-import sys
-import time
-
-
-def _log(event):
-    with open(os.environ["PIVOT_TEST_WORKER_LOG"], "a") as log:
-        log.write(f"{event} {time.time()}\\n")
-
-
-if sys.orig_argv[1:3] == ["-m", "loky.backend.popen_loky_posix"]:
-    _log("worker")
-elif (
-    len(sys.orig_argv) > 1
-    and os.path.basename(sys.orig_argv[1]) == "pivot"
-    and os.environ.get("PIVOT_TEST_CHECKS_AFTER_TUI")
-):
-    import threading
-
-    import anyio
-    import pivot_tui.run
-    from pivot.engine import engine
-
-    _mounted = threading.Event()
-    _on_mount = pivot_tui.run.PivotApp.on_mount
-    _orchestrate_execution = engine.Engine._orchestrate_execution
-
-    async def _marked_on_mount(self):
-        _mounted.set()
-        await _on_mount(self)
-
-    async def _orchestrate_execution_after_tui(self, *args, **kwargs):
-        # The run checks the tracked files first, so it checks them after the TUI started.
-        with anyio.fail_after(60):
-            while not _mounted.is_set():
-                await anyio.sleep(0.01)
-        _log("held")
-        return await _orchestrate_execution(self, *args, **kwargs)
-
-    pivot_tui.run.PivotApp.on_mount = _marked_on_mount
-    engine.Engine._orchestrate_execution = _orchestrate_execution_after_tui
-"""
-
-
-def _helper_logging_vars(tmp_path: pathlib.Path) -> tuple[dict[str, str], pathlib.Path]:
-    """The variables to add to ``helpers.cli_env`` that give the command a cache of its own and a
-    colour terminal and run the worker-log hook in every process it starts, and the path of the
-    log the hook writes (``tmp_path``/workers.log)."""
-    hook = tmp_path / "hook"
-    hook.mkdir()
-    (hook / "sitecustomize.py").write_text(_WORKER_LOG_HOOK)
-    worker_log = tmp_path / "workers.log"
-    extra = {
-        "PIVOT_CACHE_DIR": str(tmp_path / "cache"),
-        "TERM": "xterm-256color",
-        "PYTHONPATH": os.pathsep.join(filter(None, [str(hook), os.environ.get("PYTHONPATH")])),
-        "PIVOT_TEST_WORKER_LOG": str(worker_log),
-    }
-    return extra, worker_log
-
-
-def _helper_started_workers(worker_log: pathlib.Path) -> int:
-    """Count workers that the command started."""
-    events = [line.split() for line in worker_log.read_text().splitlines()]
-    return sum(event == "worker" for event, _at in events)
-
-
 def _helper_succeeded(proc: subprocess.CompletedProcess[str]) -> str:
     """The output of ``proc``, a ``pivot`` command that must succeed with no failing
     ``sitecustomize``."""
@@ -1219,22 +1096,135 @@ def test_repro_runs_a_chain_of_stages_on_one_worker(
     assert len(pids) == 1, f"the chain ran on {len(pids)} workers: {sorted(pids)}"
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            case,
+            id=case["id"],
+            marks=(
+                pytest.mark.skipif(
+                    not sys.platform.startswith("linux"), reason="reads the /proc process table"
+                )
+                if case["pytest_mode"] is worker_capacity_probe.CapacityMode.CAUSE
+                else ()
+            ),
+        )
+        for case in worker_capacity_probe.CAPACITY_CASES
+    ],
+)
 def test_resource_capacity_bounds_workers_started(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, case: worker_capacity_probe.CapacityCase
 ) -> None:
-    root = tmp_path.resolve() / "project"
-    _helper_project(root, monkeypatch, _RESOURCE_LIMITED_PIPELINE)
-    _helper_configure_workers(root, 8)
-    config_path = root / ".pivot" / "config.yaml"
-    config_path.write_text(config_path.read_text() + "resources:\n  local_grade: 2\n")
-    home = tmp_path / "home"
-    extra, worker_log = _helper_logging_vars(tmp_path)
-
-    _helper_succeeded(
-        helpers.run_pivot(root, home, "repro", extra_env=extra, stdin=subprocess.DEVNULL)
+    worker_capacity_probe.run_case(
+        pathlib.Path(helpers.PIVOT),
+        tmp_path,
+        case["pytest_source"],
+        case["config"],
+        case["outputs"],
+        case["expected_workers"],
+        mode=case["pytest_mode"],
+        env=helpers.cli_env(tmp_path / "home"),
     )
 
-    assert _helper_started_workers(worker_log) == 2
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the /proc process table")
+def test_admitted_work_grows_beyond_initial_resource_width(tmp_path: pathlib.Path) -> None:
+    worker_capacity_probe.run_case(
+        pathlib.Path(helpers.PIVOT),
+        tmp_path,
+        worker_capacity_probe.GROWTH_PIPELINE,
+        "core:\n  max_workers: 3\n",
+        worker_capacity_probe.GROWTH_OUTPUTS,
+        3,
+        mode=worker_capacity_probe.CapacityMode.GROWTH,
+        env=helpers.cli_env(tmp_path / "home"),
+    )
+
+
+def test_worker_start_observer_counts_only_direct_stage_workers(tmp_path: pathlib.Path) -> None:
+    observation = worker_capacity_probe.run_command(
+        pathlib.Path(helpers.PIVOT),
+        tmp_path,
+        worker_capacity_probe.NESTED_PIPELINE,
+        "core:\n  max_workers: 1\n",
+        env=helpers.cli_env(tmp_path / "home"),
+    )
+    root = observation["project_root"]
+    records = observation["direct_launches"]
+    assert observation["command_returncode"] == 0
+    assert len(records) == 1, f"expected one direct stage worker: {records}"
+    assert observation["raw_launch_count"] == 2, observation
+    nested_pid = int((root / "nested.pid").read_text())
+    outer_pid = int((root / "outer.pid").read_text())
+    observed = {"data/nested/outer.txt": (root / "data/nested/outer.txt").read_text()}
+    (tmp_path / "outputs.json").write_text(json.dumps(observed, indent=2))
+    assert observed == {"data/nested/outer.txt": f"nested {nested_pid}"}, observed
+    assert {row["pid"] for row in records} == {outer_pid}, records
+    assert records[0]["ppid"] == observation["coordinator_pid"], records
+    nested_records = [
+        row
+        for row in worker_capacity_probe.process_starts(tmp_path / "workers.log.trace")
+        if row["pid"] == nested_pid
+    ]
+    assert len(nested_records) == 1 and nested_records[0]["ppid"] == outer_pid
+    assert worker_capacity_probe.is_loky_launcher(nested_records[0]["argv"]), nested_records
+    assert nested_pid != outer_pid
+
+
+_FAILING_STAGE_PIPELINE = """\
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def broken() -> str:
+    raise RuntimeError("the stage failed")
+
+
+with Pipeline("failing") as pipeline:
+    broken()
+"""
+
+
+def test_capacity_probe_keeps_the_exit_status_of_a_failed_command(tmp_path: pathlib.Path) -> None:
+    """A probed `pivot repro` whose stage fails records the exit status the command returned."""
+    with pytest.raises(worker_capacity_probe.CommandError):
+        worker_capacity_probe.run_case(
+            pathlib.Path(helpers.PIVOT),
+            tmp_path,
+            _FAILING_STAGE_PIPELINE,
+            "core:\n  max_workers: 1\n",
+            {},
+            1,
+            env=helpers.cli_env(tmp_path / "home"),
+        )
+
+    output = (tmp_path / "stdout.txt").read_text() + (tmp_path / "stderr.txt").read_text()
+    assert "the stage failed" in output, output
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["kind"] == "error", result
+    assert result["command_returncode"] == 1, result
+
+
+def test_capacity_probe_does_not_invent_an_exit_status_before_command_start(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A probe that cannot start its command records no observed exit status."""
+    out = tmp_path / "probe"
+    case = worker_capacity_probe.CAPACITY_CASES[0]
+    with pytest.raises(worker_capacity_probe.CommandError):
+        worker_capacity_probe.run_case(
+            tmp_path / "missing-pivot",
+            out,
+            worker_capacity_probe.RESOURCE_PIPELINE,
+            case["config"],
+            case["outputs"],
+            case["expected_workers"],
+        )
+
+    result = json.loads((out / "result.json").read_text())
+    assert result["kind"] == "error", result
+    assert result["command_returncode"] is None, result
 
 
 # `prep` feeds `middle`, which feeds two tasks: the run is two stages wide only once `middle`
@@ -1309,13 +1299,13 @@ def test_fan_after_parent_longer_than_idle_timeout_starts_each_worker_once(
     _helper_project(root, monkeypatch, _LONG_PARENT_FAN_PIPELINE.format(parent_s=parent_s))
     _helper_configure_workers(root, 8)
     home = tmp_path / "home"
-    extra, worker_log = _helper_logging_vars(tmp_path)
+    extra, worker_log = worker_capacity_probe.logging_vars(tmp_path)
 
     _helper_succeeded(
         helpers.run_pivot(root, home, "repro", extra_env=extra, stdin=subprocess.DEVNULL)
     )
 
-    started = _helper_started_workers(worker_log)
+    started = worker_capacity_probe.started_workers(worker_log)
     assert started <= 4, (
         f"a four-stage fan after a {parent_s:g} s parent started {started} workers: workers "
         "started while the parent ran exited idle and were started again for the fan"
@@ -1343,7 +1333,7 @@ def test_workers_reserved_for_a_failed_parent_exit_within_the_idle_timeout(
     )
     _helper_configure_workers(root, 8)
     home = tmp_path / "home"
-    extra, _ = _helper_logging_vars(tmp_path)
+    extra, _ = worker_capacity_probe.logging_vars(tmp_path)
 
     proc = helpers.run_pivot(
         root, home, "repro", "--keep-going", extra_env=extra, stdin=subprocess.DEVNULL
@@ -1376,21 +1366,21 @@ def test_command_starts_no_more_workers_than_stages_that_can_run(
 ) -> None:
     """A command starts no workers beyond the stages its scheduler admits."""
     root = tmp_path.resolve() / "project"
-    _helper_project(root, monkeypatch, _WIDTH_PIPELINE)
+    _helper_project(root, monkeypatch, worker_capacity_probe.WIDTH_PIPELINE)
     _helper_configure_workers(root, max_workers)
     home = tmp_path / "home"
-    extra, worker_log = _helper_logging_vars(tmp_path)
+    extra, worker_log = worker_capacity_probe.logging_vars(tmp_path)
 
     _helper_succeeded(
         helpers.run_pivot(root, home, *command, extra_env=extra, stdin=subprocess.DEVNULL)
     )
 
-    started = _helper_started_workers(worker_log)
+    started = worker_capacity_probe.started_workers(worker_log)
     assert started <= worker_limit, f"{' '.join(command)} started {started} workers"
 
 
 # `lone` reads a tracked input, so the run can restore it from the cache.
-_TRACKED_WIDTH_PIPELINE = _WIDTH_PIPELINE.replace(
+_TRACKED_WIDTH_PIPELINE = worker_capacity_probe.WIDTH_PIPELINE.replace(
     'def lone() -> str:\n    return "lone"', "def lone(raw: str) -> str:\n    return raw"
 ).replace("    lone()\n", '    lone(pipeline.input("x.txt", t=str))\n')
 
@@ -1413,7 +1403,7 @@ def test_tui_restores_tracked_input_when_missing(
     _helper_project(root, monkeypatch, _TRACKED_WIDTH_PIPELINE)
     _helper_configure_workers(root, 8)
     home = tmp_path / "home"
-    extra, _ = _helper_logging_vars(tmp_path)
+    extra, _ = worker_capacity_probe.logging_vars(tmp_path)
     tracked = root / "data" / "raw" / "x.txt"
     tracked.parent.mkdir(parents=True)
     tracked.write_text("tracked")
@@ -1457,7 +1447,7 @@ def test_tui_warns_once_about_a_changed_tracked_file_whenever_the_engine_checks_
     root = tmp_path.resolve() / "project"
     _helper_project(root, monkeypatch, _TRACKED_WIDTH_PIPELINE)
     home = tmp_path / "home"
-    extra, worker_log = _helper_logging_vars(tmp_path)
+    extra, worker_log = worker_capacity_probe.logging_vars(tmp_path)
     tracked = root / "data" / "raw" / "x.txt"
     tracked.parent.mkdir(parents=True)
     tracked.write_text("tracked")
@@ -1477,7 +1467,7 @@ def test_tui_warns_once_about_a_changed_tracked_file_whenever_the_engine_checks_
     _helper_assert_warning_outside_tui(output)
 
 
-# Appended to _WORKER_LOG_HOOK. With PIVOT_TEST_CHECK_LOG set, the pivot process records each
+# Appended to the shared worker hook. With PIVOT_TEST_CHECK_LOG set, the pivot process records each
 # tracked-file check there. With PIVOT_TEST_CHECKS_BEFORE_TUI set as well, the main thread starts
 # the TUI only once the engine's first check has returned: the order a busy machine gives when
 # the engine thread wins the race to the check.
@@ -1535,7 +1525,7 @@ def test_watch_tui_warns_once_about_a_changed_tracked_file_across_its_runs(
     root = tmp_path.resolve() / "project"
     _helper_project(root, monkeypatch, _TRACKED_WIDTH_PIPELINE)
     home = tmp_path / "home"
-    extra, _ = _helper_logging_vars(tmp_path)
+    extra, _ = worker_capacity_probe.logging_vars(tmp_path)
     hook = tmp_path / "hook" / "sitecustomize.py"
     hook.write_text(hook.read_text() + _CHECK_LOG_HOOK)
     checks = tmp_path / "checks.log"
@@ -1568,7 +1558,7 @@ def test_watch_tui_warns_once_about_a_changed_tracked_file_across_its_runs(
             lambda: lone.exists() and lone.read_text().strip() == "edited",
             "startup run",
         )
-        tracked.write_text("edited again")
+        helpers.publish_file(tracked, "edited again", staging=tmp_path)
         _helper_wait_for_running_pivot(
             proc,
             log,
@@ -1630,11 +1620,17 @@ def test_watch_tui_prints_the_pipeline_error_it_shows_at_exit_after_a_second_bre
 
     try:
         _helper_wait_for_running_pivot(proc, log, lone.exists, "startup run")
-        pipeline_file.write_text(_TRACKED_WIDTH_PIPELINE + "def first_break(:\n")
+        helpers.publish_file(
+            pipeline_file, _TRACKED_WIDTH_PIPELINE + "def first_break(:\n", staging=tmp_path
+        )
         _helper_wait_for_running_pivot(
             proc, log, lambda: len(reload_errors()) >= 1, "TUI showing the first break"
         )
-        pipeline_file.write_text(_TRACKED_WIDTH_PIPELINE + "\n\n\n\ndef second_break(:\n")
+        helpers.publish_file(
+            pipeline_file,
+            _TRACKED_WIDTH_PIPELINE + "\n\n\n\ndef second_break(:\n",
+            staging=tmp_path,
+        )
         _helper_wait_for_running_pivot(
             proc,
             log,
@@ -1657,7 +1653,7 @@ def test_watch_tui_prints_the_pipeline_error_it_shows_at_exit_after_a_second_bre
     assert printed == [f"Pipeline invalid: {shown}", "Pipeline invalid - waiting for fix"], output
 
 
-# Appended to _WORKER_LOG_HOOK. With PIVOT_TEST_LAG_RELOADS set to "failed" (or "good"), the TUI
+# Appended to the shared worker hook. With PIVOT_TEST_LAG_RELOADS set to "failed" (or "good"), the TUI
 # receives each reload result that rejected (or accepted) the edited pipeline, and so records it
 # in --tui-log, but shows it only after the test has ended: the TUI's view of the pipeline lags
 # the engine's, as it does for a poll interval or longer on a loaded machine.
@@ -1698,7 +1694,7 @@ def test_watch_tui_prints_a_pipeline_error_by_the_engines_state_not_the_tuis(
     root = tmp_path.resolve() / "project"
     _helper_project(root, monkeypatch, _TRACKED_WIDTH_PIPELINE)
     home = tmp_path / "home"
-    extra, _ = _helper_logging_vars(tmp_path)
+    extra, _ = worker_capacity_probe.logging_vars(tmp_path)
     hook = tmp_path / "hook" / "sitecustomize.py"
     hook.write_text(hook.read_text() + _RELOAD_LAG_HOOK)
     extra["PIVOT_TEST_LAG_RELOADS"] = lagged
@@ -1733,12 +1729,14 @@ def test_watch_tui_prints_a_pipeline_error_by_the_engines_state_not_the_tuis(
 
     try:
         _helper_wait_for_running_pivot(proc, log, lone.exists, "startup run")
-        pipeline_file.write_text(_TRACKED_WIDTH_PIPELINE + "def first_break(:\n")
+        helpers.publish_file(
+            pipeline_file, _TRACKED_WIDTH_PIPELINE + "def first_break(:\n", staging=tmp_path
+        )
         _helper_wait_for_running_pivot(
             proc, log, lambda: any(reload_results()), "the engine rejecting the break"
         )
         if repair:
-            pipeline_file.write_text(_TRACKED_WIDTH_PIPELINE)
+            helpers.publish_file(pipeline_file, _TRACKED_WIDTH_PIPELINE, staging=tmp_path)
             _helper_wait_for_running_pivot(
                 proc, log, lambda: reload_results()[-1] is None, "the engine accepting the repair"
             )
@@ -1791,7 +1789,7 @@ async def test_watch_reload_checks_dependencies_once(
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_engine_state(EngineState.IDLE))
             checks.clear()
-            (root / "pipeline.py").write_text(_CHAIN_OF_THREE_PIPELINE)
+            helpers.publish_file(root / "pipeline.py", _CHAIN_OF_THREE_PIPELINE, staging=tmp_path)
             reload = await recorder.wait_for(
                 lambda event: event["type"] == "pipeline_reloaded" and event["error"] is None,
                 start=first_idle,
@@ -1828,14 +1826,17 @@ def test_repro_tui_runs_stages_available_with_keep_going(
 ) -> None:
     """Across all pipelines with keep-going, the run leaves out stages with a missing input."""
     root = tmp_path.resolve() / "project"
-    for name, source in [("width", _WIDTH_PIPELINE), ("broken", _BROKEN_PIPELINE)]:
+    for name, source in [
+        ("width", worker_capacity_probe.WIDTH_PIPELINE),
+        ("broken", _BROKEN_PIPELINE),
+    ]:
         (root / name).mkdir(parents=True)
         (root / name / "pipeline.py").write_text(source)
     (root / ".pivot").mkdir()
     (root / ".git").mkdir()
     _helper_configure_workers(root, 8)
     home = tmp_path / "home"
-    extra, worker_log = _helper_logging_vars(tmp_path)
+    extra, worker_log = worker_capacity_probe.logging_vars(tmp_path)
     command = ["repro", "--all", "--keep-going", "--tui"]
 
     _helper_succeeded(
@@ -1843,7 +1844,7 @@ def test_repro_tui_runs_stages_available_with_keep_going(
     )
 
     assert (root / "data" / "width" / "left.txt").read_text() == "source left"
-    assert _helper_started_workers(worker_log) <= 3
+    assert worker_capacity_probe.started_workers(worker_log) <= 3
 
 
 _CHAIN_OF_THREE_PIPELINE = """\
@@ -1904,7 +1905,7 @@ async def test_watch_reload_restarts_its_runs_width_of_warm_workers(
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_engine_state(EngineState.IDLE))
-            (root / "pipeline.py").write_text(_CHAIN_OF_THREE_PIPELINE)
+            helpers.publish_file(root / "pipeline.py", _CHAIN_OF_THREE_PIPELINE, staging=tmp_path)
             reload = await recorder.wait_for(
                 lambda event: event["type"] == "pipeline_reloaded" and event["error"] is None,
                 start=first_idle,
@@ -1924,7 +1925,10 @@ async def test_watch_reload_keeps_going_past_a_pipeline_with_a_missing_input(
     """Across all pipelines with keep-going, a reload re-runs the stages the first run could
     run and leaves out the ones a missing input breaks."""
     root = tmp_path.resolve() / "project"
-    for name, source in [("width", _WIDTH_PIPELINE), ("broken", _BROKEN_PIPELINE)]:
+    for name, source in [
+        ("width", worker_capacity_probe.WIDTH_PIPELINE),
+        ("broken", _BROKEN_PIPELINE),
+    ]:
         (root / name).mkdir(parents=True)
         (root / name / "pipeline.py").write_text(source)
     (root / ".pivot").mkdir()
@@ -1948,8 +1952,10 @@ async def test_watch_reload_keeps_going_past_a_pipeline_with_a_missing_input(
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_engine_state(EngineState.IDLE))
             assert left.read_text() == "source left"
-            (root / "width" / "pipeline.py").write_text(
-                _WIDTH_PIPELINE.replace('" left"', '" LEFT"')
+            helpers.publish_file(
+                root / "width" / "pipeline.py",
+                worker_capacity_probe.WIDTH_PIPELINE.replace('" left"', '" LEFT"'),
+                staging=tmp_path,
             )
             reload = await recorder.wait_for(
                 lambda event: event["type"] == "pipeline_reloaded" and event["error"] is None,
