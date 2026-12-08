@@ -387,3 +387,35 @@ def test_completion_diagnostics_escape_outside_controls(
     assert b"\nforged" not in result.stderr, result
     assert not any(control in result.stderr for control in (b"\x1b", b"\r", b"\t")), result
     assert "\u202e".encode() not in result.stderr, result
+
+
+@pytest.mark.parametrize("shell", cases.SHELLS)
+def test_completion_diagnostics_from_a_pipeline_thread_escape_outside_controls(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    shell: str,
+) -> None:
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe.project("completion-thread-diagnostics")
+    (root / "pipeline.py").write_text(
+        "import logging\nimport threading\nimport pivot\n"
+        + "thread = threading.Thread(\n"
+        + f"    target=lambda: logging.getLogger('external').warning({cases.FRAGMENT!r})\n"
+        + ")\nthread.start()\nthread.join()\n"
+        + "@pivot.stage\ndef produce() -> str:\n    return 'value'\n"
+        + "with pivot.Pipeline('p') as pipeline:\n    produce()\n"
+    )
+
+    result = terminal_probe.completion_capture(
+        probe,
+        root,
+        shell,
+        ("checkout",),
+        "p/",
+        {"PYTHONPATH": path} if path else None,
+    )
+
+    assert result.status == 0, result
+    assert result.stdout == terminal_probe.protocol_bytes(shell, ("p/produce",)), result
+    assert result.stderr == (cases.VISIBLE_FRAGMENT + "\n").encode(), result
