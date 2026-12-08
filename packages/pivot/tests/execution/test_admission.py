@@ -580,6 +580,21 @@ else:
     calendar.day_abbr
 """
 
+# The caught retry changes lookup order, not the candidate the child's first import would load.
+_CAUGHT_REPEAT_TARGET_IMPORT = """\
+import os
+import sys
+
+try:
+    import repeat_target
+except ImportError:
+    sys.path.insert(0, os.getcwd())
+    try:
+        import repeat_target
+    except ImportError:
+        pass
+"""
+
 
 @pytest.mark.parametrize(
     ("copied", "catcher", "loader_modules"),
@@ -629,6 +644,56 @@ def test_a_candidate_survives_a_failed_clean_load_another_module_catches(
     _assert_hidden_details(
         str(caught.value), [f"calendar.py would replace module 'calendar' ({location})"]
     )
+
+
+@pytest.mark.parametrize(
+    ("catcher", "loader_modules"),
+    [
+        pytest.param("numpy.py", (), id="row-60-optional-retry"),
+        pytest.param(
+            "probe_required_retries.py",
+            ("probe_required_retries",),
+            id="row-60-required-loader-retry",
+        ),
+    ],
+)
+def test_a_later_caught_load_keeps_the_first_candidate_winner(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    catcher: str,
+    loader_modules: tuple[str, ...],
+) -> None:
+    """Row 60: a later caught load in an optional module or required loader keeps the root's first
+    candidate winner even after the working directory moves ahead on sys.path. Only the root's
+    repeat_target.py is refused, not the working directory's candidate."""
+    root = _hidden_project(
+        tmp_path, monkeypatch, {"repeat_target.py": "", "sub/repeat_target.py": ""}, cwd="sub"
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "repeat_target.py").write_text(
+        'raise ImportError("this repeat_target cannot be imported")\n'
+    )
+    (outside / "joblib.py").write_text('raise ImportError("this joblib cannot be imported")\n')
+    (outside / "numpy.py").write_text('raise ImportError("numpy cannot be imported")\n')
+    (outside / catcher).write_text(_CAUGHT_REPEAT_TARGET_IMPORT)
+    monkeypatch.setenv("PYTHONPATH", str(outside))
+    for folder in reversed(_ROOT_FIRST):
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    location = os.path.realpath(outside / "repeat_target.py")
+    spy = mocker.spy(admission, "_probe_children")
+
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        admission.refuse_hidden_dependencies(root, loader_modules, executor_core.POOL_CHILDREN)
+
+    assert spy.call_count == 1, "the repeat_target suspect must trigger the child probes"
+    assert _probe_reason(spy) is None, _probe_reason(spy)
+    message = str(caught.value)
+    _assert_hidden_details(
+        message, [f"repeat_target.py would replace module 'repeat_target' ({location})"]
+    )
+    assert "sub/repeat_target.py" not in message, message
 
 
 def test_a_namespace_that_gains_an_init_is_probed_again(
