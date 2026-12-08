@@ -1,11 +1,13 @@
 """Two clones of one project share run-cache rows through the remote: the subprocess rows of
 Tables A (A21, A23, A25, A28), B (pushing a stage's row: B3, B9's command half, B13-B15, B19-B23,
-B27-B29's end-to-end halves, B36, B46-B48, and P19/P20, a dry run that names each row push that would
-fail), C (``pivot status --remote-run-cache`` agrees with the run it predicts, and C24, warns of
-no listing file that a producer's restore from a local row replaces), D (``pivot pull
---remote-run-cache``, with L10, the requests at once of its walk and downloads, L12, its count of
-a row whose objects failed to download, and U4, a URL credential in its line for a stage it
-fetches no row for) and G (a restored row's run id and prune).
+B27-B29's end-to-end halves, B36, B46-B48, and P19-P21, a dry run that names each row push that
+would fail and checks the row already on the remote), C (``pivot status --remote-run-cache``
+agrees with the run it predicts, and C24, warns of no listing file that a producer's restore from
+a local row replaces), D (``pivot pull --remote-run-cache``, with L10, the requests at once of its
+walk and downloads, L12, its count of a row whose objects failed to download, and U4, a URL
+credential in its line for a stage it fetches no row for), G (a restored row's run id and prune)
+and U5 (a URL credential with a control character in its password, in a row miss and in a
+completion push's failure).
 
 Each test drives the installed ``pivot`` (``helpers.run_pivot``) as a user does. The project is
 committed with its remote (``.pivot/config.yaml``) and no lock, cache or state; clone A, at one
@@ -13,9 +15,10 @@ path, runs it and pushes its objects and run-cache rows (``pivot push --remote-r
 clone B, at another path and depth, starts from the commit alone. The remote is a bucket on the
 in-process moto server (``moto_services``), or on fake-gcs-server (``gcs_bucket``, which needs
 Docker: skipped without it, run in CI). Each stage function appends its name to a log outside
-both clones, so a test sees which stages ran. L10 and U4 drive the same command through a probe
-(``python -c``) that runs ``pivot``'s CLI: L10's logs each HTTP request its S3 client sends, and
-U4's makes its S3 backend's row read fail.
+both clones, so a test sees which stages ran. L10, U4, U5 and P21 drive the same command through
+a probe (``python -c``) that runs ``pivot``'s CLI: L10's logs each HTTP request its S3 client
+sends, U4's makes its S3 backend's row read fail, and U5's and P21's do both, failing the backend
+methods they name.
 
 This module imports no module that v0.11.3 lacks (``pivot.remote.run_cache`` is new): there it
 collects, and each test fails on the option, the row layout or the restore it names. Keys are
@@ -27,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import functools
 import json
 import os
 import re
@@ -3038,3 +3042,797 @@ def test_pull_row_miss_explanations_hide_url_credentials(
     assert _ran(made.log) == list(_CHAIN), "no stage ran in clone B"
     assert _filed_rows(made.b) == {}
     assert _cache_objects(made.b) == set()
+
+
+# =============================================================================
+# Table U: a URL credential with a control character in its password (U5)
+# =============================================================================
+
+# ``_CREDENTIAL_URL`` with a tab, and with a carriage return, in its password. A cause whose
+# whitespace is folded into spaces before its user-info is hidden shows both halves of the
+# password: the authority of a URL ends at the first space (``display.redact_url_credentials``)
+_TAB_URL = f"https://user:{_SECRET[:8]}\t{_SECRET[8:]}@host.example/repo.git"
+_CR_URL = f"https://user:{_SECRET[:8]}\r{_SECRET[8:]}@host.example/repo.git"
+# What no output may hold of these URLs and ``_CREDENTIAL_URL``: the user, and each half of the
+# password
+_HIDDEN = ("user:", _SECRET[:8], _SECRET[8:])
+
+# `python -c _FAILING_BACKEND_PROBE <log> <methods> <error> <cause> <pivot argument>...` runs
+# `pivot` with each HTTP request its S3 client sends logged to <log>, as ``_REQUEST_LOG_PROBE``
+# logs it, and each method of its S3 backend (``S3Remote``) that <methods> names, comma-separated
+# (none when empty), failing with ``<error>(<cause>)``, as ``_ROW_READ_FAILURE_PROBE`` fails a row
+# read. <error> names an exception class of ``pivot.exceptions``, else a built-in one; <cause> is
+# a JSON string, so it can hold a lone surrogate, which an argument cannot
+_FAILING_BACKEND_PROBE = r"""
+import builtins
+import contextlib
+import functools
+import itertools
+import json
+import sys
+import unittest.mock
+
+from aiobotocore import httpsession
+
+from pivot import cli, exceptions
+from pivot.remote import storage
+
+log = open(sys.argv.pop(1), "a", buffering=1)
+methods = [name for name in sys.argv.pop(1).split(",") if name]
+kind = sys.argv.pop(1)
+error = getattr(exceptions, kind, None) or getattr(builtins, kind)
+cause = json.loads(sys.argv.pop(1))
+numbers = itertools.count()
+send = httpsession.AIOHTTPSession.send
+
+
+@functools.wraps(send)
+async def logged(self, request):
+    number = next(numbers)
+    log.write(json.dumps([number, True, request.method, request.url]) + "\n")
+    try:
+        return await send(self, request)
+    finally:
+        log.write(json.dumps([number, False, request.method, request.url]) + "\n")
+
+
+with contextlib.ExitStack() as patches:
+    patches.enter_context(unittest.mock.patch.object(httpsession.AIOHTTPSession, "send", logged))
+    for method in methods:
+        patches.enter_context(
+            unittest.mock.patch.object(
+                storage.S3Remote, method, autospec=True, side_effect=error(cause)
+            )
+        )
+    cli.cli()
+"""
+
+# The environment of a command whose output must be UTF-8 that a strict terminal takes
+_STRICT_UTF8 = {"PYTHONIOENCODING": "utf-8:strict"}
+
+
+def _row_naming_output(
+    made: _Clones, bucket: _Bucket, text: str, log: pathlib.Path
+) -> tuple[str, ...]:
+    """Make the remote's row of p/first name its output at the path ``text``, so no restore reads
+    it (``other_outputs``, whose cause names the row's paths). JSON escapes each control
+    character and lone surrogate of ``text``, so the row's bytes are ASCII. Returns the command
+    that runs `pivot`: the installed one."""
+    entry = json.loads(_local_row(made.a, "p/first"))
+    (output,) = entry["output_hashes"]
+    body = json.dumps({**entry, "output_hashes": [{**output, "path": text}]}).encode()
+    bucket.client.put_object(Bucket=bucket.name, Key=_row_on_remote(made, "p/first"), Body=body)
+    return (helpers.PIVOT,)
+
+
+def _row_read_failing(
+    made: _Clones, bucket: _Bucket, text: str, log: pathlib.Path
+) -> tuple[str, ...]:
+    """Leave the remote's rows as they are. Returns the command that runs `pivot` with each row
+    read of its S3 backend failing with ``RemoteConnectionError(text)``, an error the backend
+    names as its own (``_FAILING_BACKEND_PROBE``, logging to ``log``)."""
+    return (
+        sys.executable,
+        "-c",
+        _FAILING_BACKEND_PROBE,
+        str(log),
+        "get_run_cache_body",
+        "RemoteConnectionError",
+        json.dumps(text),
+    )
+
+
+# The commands that name a row miss: a run (its worker reads the row), and the walk of
+# `pivot status` and of `pivot pull` (in the command's own process)
+_MISS_RUN = ("repro", "--remote-run-cache", "--jsonl")
+_MISS_STATUS = ("status", "--remote-run-cache", "--json")
+_MISS_PULL = ("pull", "--remote-run-cache", "p/first")
+
+
+@pytest.mark.parametrize(
+    ("source", "text", "shown", "command"),
+    [
+        pytest.param(_row_naming_output, _TAB_URL, (_REDACTED_URL,), _MISS_RUN, id="row-tab-repro"),
+        pytest.param(
+            _row_naming_output,
+            _CR_URL,
+            (_REDACTED_URL,),
+            _MISS_STATUS,
+            id="row-carriage-return-status",
+        ),
+        pytest.param(_row_naming_output, _TAB_URL, (_REDACTED_URL,), _MISS_PULL, id="row-tab-pull"),
+        pytest.param(
+            _row_naming_output,
+            f"q/\ud800 {_CR_URL}",
+            ("q/\\ud800", _REDACTED_URL),
+            _MISS_RUN,
+            id="row-lone-surrogate-repro",
+        ),
+        pytest.param(
+            _row_naming_output,
+            _CREDENTIAL_URL,
+            (_REDACTED_URL,),
+            _MISS_PULL,
+            id="row-plain-credential-pull",
+        ),
+        pytest.param(
+            _row_naming_output, "p/other", ("p/other",), _MISS_STATUS, id="row-no-url-status"
+        ),
+        pytest.param(
+            _row_read_failing,
+            f"the connection was reset while reading {_TAB_URL}",
+            ("the connection was reset", _REDACTED_URL),
+            _MISS_STATUS,
+            id="read-tab-status",
+        ),
+        pytest.param(
+            _row_read_failing,
+            f"the connection was reset while reading {_CR_URL}",
+            ("the connection was reset", _REDACTED_URL),
+            _MISS_PULL,
+            id="read-carriage-return-pull",
+        ),
+        pytest.param(
+            _row_read_failing,
+            f"bad path q/\ud800 while reading {_TAB_URL}",
+            ("q/\\ud800", _REDACTED_URL),
+            _MISS_PULL,
+            id="read-lone-surrogate-pull",
+        ),
+        pytest.param(
+            _row_read_failing,
+            f"the connection was reset while reading {_CREDENTIAL_URL}",
+            ("the connection was reset", _REDACTED_URL),
+            _MISS_STATUS,
+            id="read-plain-credential-status",
+        ),
+        pytest.param(
+            _row_read_failing, "", ("RemoteConnectionError",), _MISS_PULL, id="read-empty-pull"
+        ),
+    ],
+)
+def test_row_miss_masks_control_characters_in_url_credentials(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    source: Callable[[_Clones, _Bucket, str, pathlib.Path], tuple[str, ...]],
+    text: str,
+    shown: tuple[str, ...],
+    command: tuple[str, ...],
+) -> None:
+    """U5a: clone A ran the chain and pushed its objects and rows. In clone B, p/first's row
+    restores nothing: it names an output at a path that holds ``text``, or each row read fails
+    with a connection error the backend names, whose message is ``text``. A run, `pivot status`
+    or `pivot pull` in clone B names the miss on one warning line whose cause keeps ``shown``:
+    a URL whose password holds a tab or a carriage return shows with its whole user-info hidden,
+    a lone surrogate as its escape, and text with no URL, or none, as it is. No output holds the
+    URL's user or any part of its password, every byte of it is UTF-8 that a strict terminal
+    takes, and the command exits 0."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+    _run_and_push(made, bucket.remote)
+    key = _run_key(made.a, "p/first")
+    program = source(made, bucket, text, tmp_path / "requests.jsonl")
+
+    missed = helpers.run_cli(
+        made.b, made.home, *program, *command, extra_env={**bucket.remote.env, **_STRICT_UTF8}
+    )
+
+    output = missed.stdout + missed.stderr
+    for hidden in _HIDDEN:
+        assert hidden not in output, output
+    helpers.ok(missed)
+    head = f"Stage 'p/first': remote run cache miss at {bucket.remote.url}/ac/p/first/{key}.json: "
+    (warning,) = _lines_starting(missed.stderr, head)
+    for piece in shown:
+        assert piece in warning, warning
+    assert "Traceback" not in output, output
+    # run_cli decodes the child's bytes with errors="replace": any that are not UTF-8 show as
+    # U+FFFD
+    assert "\ufffd" not in output, output
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param("RemoteConnectionError", id="remote-error"),
+        pytest.param("ValueError", id="unexpected"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("cause", "shown", "flags"),
+    [
+        pytest.param(f"cannot reach {_TAB_URL}", (_REDACTED_URL,), (), id="tab"),
+        pytest.param(
+            f"cannot reach {_CR_URL}", (_REDACTED_URL,), ("--jsonl",), id="carriage-return"
+        ),
+        pytest.param(
+            f"bad path q/\ud800 at {_TAB_URL}",
+            ("q/\\ud800", _REDACTED_URL),
+            ("--json",),
+            id="lone-surrogate",
+        ),
+        pytest.param(
+            f"cannot reach {_CREDENTIAL_URL}", (_REDACTED_URL,), ("--jsonl",), id="plain-credential"
+        ),
+        pytest.param("the connection was reset", ("the connection was reset",), (), id="no-url"),
+    ],
+)
+def test_completion_push_masks_control_characters_in_url_credentials(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    error: str,
+    cause: str,
+    shown: tuple[str, ...],
+    flags: tuple[str, ...],
+) -> None:
+    """U5b: `pivot repro --push` on the chain, with ``flags``, while its S3 backend's check of
+    which objects the remote holds (``bulk_exists``) fails with ``<error>(cause)``: an error the
+    backend names as its own, which the push reports, or one it does not, which the engine
+    reports as unexpected. Every stage runs. Each stage's push fails, named on stderr as it
+    happens and again after the summary, with a cause that keeps ``shown``: a URL whose password
+    holds a tab or a carriage return shows with its whole user-info hidden, a lone surrogate as
+    its escape. No output holds the URL's user or any part of its password, every byte of it is
+    UTF-8 that a strict terminal takes, no row reaches the remote, and the command exits 1."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote)
+
+    pushed = helpers.run_cli(
+        made.a,
+        made.home,
+        sys.executable,
+        "-c",
+        _FAILING_BACKEND_PROBE,
+        str(tmp_path / "requests.jsonl"),
+        "bulk_exists",
+        error,
+        json.dumps(cause),
+        "repro",
+        "--push",
+        *flags,
+        extra_env={**bucket.remote.env, **_STRICT_UTF8},
+    )
+
+    output = pushed.stdout + pushed.stderr
+    for hidden in _HIDDEN:
+        assert hidden not in output, output
+    assert pushed.returncode == 1, output
+    assert _ran(made.log) == list(_CHAIN), "a failed push stops no stage"
+    for stage in _CHAIN:
+        failed = [
+            line
+            for line in pushed.stderr.splitlines()
+            if f"Run-cache push failed for {stage}: " in line
+        ]
+        assert len(failed) == 2, pushed.stderr
+        for line in failed:
+            for piece in shown:
+                assert piece in line, line
+    assert "Traceback" not in output, output
+    # run_cli decodes the child's bytes with errors="replace": any that are not UTF-8 show as
+    # U+FFFD
+    assert "\ufffd" not in output, output
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == []
+
+
+# =============================================================================
+# Table P: a push's dry run checks the row already on the remote (P21)
+# =============================================================================
+
+# A project of two stages over in.txt that write other bytes on each run (as
+# ``_stamped_pipeline``), so two runs at one run key leave two rows that name other objects:
+# p/first writes a file, and p/tree a directory of a.txt, stamped, and b.txt, the same bytes in
+# every run
+_STAMPED_PAIR_PIPELINE = """\
+import uuid
+from typing import Annotated, TypedDict
+
+from pivot import Pipeline, directory, stage
+
+
+class Tree(TypedDict):
+    tree: Annotated[dict[str, str], directory]
+
+
+@stage
+def first(text: str) -> str:
+    return text.upper() + uuid.uuid4().hex
+
+
+@stage
+def tree(text: str) -> Tree:
+    return Tree(tree={"a.txt": text + uuid.uuid4().hex, "b.txt": text + "b"})
+
+
+with Pipeline("p") as pipeline:
+    text = pipeline.input("in.txt", t=str)
+    first(text)
+    tree(text)
+"""
+
+# What the remote says of a request it refuses (403), as ``_FAILING_BACKEND_PROBE`` raises it
+_DENIAL = "Access denied (403): s3:GetObject"
+# The backend's reads of a row: with its version, as a push reads it, and its bytes alone, as a
+# read that writes nothing back reads it
+_ROW_READS = ("get_run_cache_entry", "get_run_cache_body")
+# The option that pushes rows
+_ROWS_ON = ("--remote-run-cache",)
+# The requests a push's dry run may send, by ``_request_kind``: whether objects exist, a row, and
+# a directory's listing; without the option, whether objects exist alone
+_PREVIEW_READS = frozenset({"exists", "row", "listing"})
+_OBJECT_READS = frozenset({"exists"})
+# The line of a push's dry run that would push no row
+_NO_ROW_PLAN = ["Would push no run-cache rows to 'origin'"]
+
+
+def _plan(stage: str) -> list[str]:
+    """The line of a push's dry run that would push the row of ``stage`` alone."""
+    return [f"Would push run-cache rows to 'origin': {stage}"]
+
+
+def _row_plan(stdout: str) -> list[str]:
+    """The line of a push's dry run that names the stages whose rows it would push, or none."""
+    return [
+        line
+        for line in stdout.splitlines()
+        if line.startswith("Would push ") and "run-cache rows" in line
+    ]
+
+
+class _Existing(NamedTuple):
+    """A clone that pushes one stage's row, and what the push leaves and names."""
+
+    clone: pathlib.Path  # the clone that pushes
+    stage: str  # the stage whose row it pushes
+    row: bytes  # the bytes its push leaves at the row's key
+    named: tuple[str, ...]  # what the push's error line for the stage holds, when it prints one
+    restored: tuple[str, ...]  # each object the remote lost that the push sends again
+
+
+class _Expected(NamedTuple):
+    """What a push of an ``_Existing`` stage's row, and its dry run before it, print and exit
+    with."""
+
+    plan: list[str]  # the dry run's line for the rows it would push
+    rows: list[str]  # the push's row line
+    errors: int  # the error lines each command prints for the stage
+    code: int  # each command's exit code
+    reads: frozenset[str] = _PREVIEW_READS  # the kinds of request the dry run may send
+
+
+def _row_named(bucket: _Bucket, made: _Clones, stage: str) -> str:
+    """The row of ``stage`` at clone A's run key as a message names it (``run_cache.row_url``)."""
+    return f"{bucket.remote.url}/ac/{stage}/{_run_key(made.a, stage)}.json"
+
+
+def _listed_files(clone: pathlib.Path, stage: str) -> set[str]:
+    """The object of each file that the listing of ``stage``'s one directory output, as its lock
+    in ``clone`` records it, names, read from the cache of ``clone``."""
+    (record,) = _lock_data(clone, stage)["output_hashes"].values()
+    assert types.is_dir_hash(record), record
+    listed = listing.read(None, record, clone / ".pivot" / "cache" / "files")
+    return {member["hash"] for member in listed["files"]}
+
+
+def _lose(bucket: _Bucket, hashes: Iterable[str]) -> None:
+    """Delete each object of ``hashes`` from the remote, as by hand."""
+    for content_hash in hashes:
+        bucket.client.delete_object(Bucket=bucket.name, Key=keys.hash_to_key(_PREFIX, content_hash))
+
+
+def _give(made: _Clones, hashes: Iterable[str]) -> None:
+    """Copy each object of ``hashes`` from the cache of clone A into the cache of clone B."""
+    for content_hash in hashes:
+        target = cache.get_cache_path(made.b / ".pivot" / "cache" / "files", content_hash)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            cache.get_cache_path(made.a / ".pivot" / "cache" / "files", content_hash), target
+        )
+
+
+def _remote_state(bucket: _Bucket) -> dict[str, bytes]:
+    """The bytes of every object of the remote, rows and cache objects, by name."""
+    return {key: _bucket_read(bucket, key) for key in _bucket_keys(bucket, _PREFIX)}
+
+
+def _local_state(
+    clone: pathlib.Path, remote_keys: Iterable[str]
+) -> tuple[dict[str, bytes], dict[str, dict[str, object]], set[str]]:
+    """What a push's dry run in ``clone`` leaves as it is: the bytes of each object its cache
+    holds, its local run-cache rows, and which objects of its cache and of ``remote_keys`` (the
+    names of the remote's objects) its remote index lists for 'origin'."""
+    files = clone / ".pivot" / "cache" / "files"
+    held = _cached(clone)
+    on_remote = {
+        key.removeprefix(f"{_PREFIX}files/").replace("/", "")
+        for key in remote_keys
+        if key.startswith(f"{_PREFIX}files/")
+    }
+    with state.StateDB(clone / ".pivot", readonly=True) as db:
+        indexed = db.remote_hashes_intersection("origin", held | on_remote)
+    objects = {held_hash: cache.get_cache_path(files, held_hash).read_bytes() for held_hash in held}
+    return objects, _rows(clone), indexed
+
+
+def _listings(made: _Clones) -> frozenset[str]:
+    """The listing of p/tree's directory that the lock of each clone that ran it records, for
+    ``_request_kind``."""
+    return frozenset(
+        content_hash
+        for clone in (made.a, made.b)
+        if _stage_lock_path(clone, "p/tree").exists()
+        for content_hash in _output_hashes(clone, "p/tree")
+    )
+
+
+def _no_row(made: _Clones, bucket: _Bucket) -> _Existing:
+    """Clone A ran the project and pushed nothing; it pushes p/first, whose key holds no row, and
+    its push creates the row."""
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
+    return _Existing(made.a, "p/first", _local_row(made.a, "p/first"), (), ())
+
+
+def _own_row(made: _Clones, bucket: _Bucket) -> _Existing:
+    """Clone A ran the project and pushed its objects and rows; it pushes p/first again, whose
+    row on the remote holds its own bytes, and its push keeps that row."""
+    _run_and_push(made, bucket.remote)
+    row = _bucket_read(bucket, _row_on_remote(made, "p/first"))
+    return _Existing(made.a, "p/first", row, (), ())
+
+
+def _denied_row(made: _Clones, bucket: _Bucket) -> _Existing:
+    """As ``_own_row``, and the backend refuses each read of a row (``_ROW_READS``, which the
+    probe fails): the push names the row, that it could not be read, and the refusal."""
+    existing = _own_row(made, bucket)
+    return existing._replace(
+        named=(_row_named(bucket, made, "p/first"), "could not be read", _DENIAL)
+    )
+
+
+def _empty_body(entry: dict[str, Any]) -> tuple[bytes, str]:
+    """No bytes at all."""
+    return b"", _json_error(b"")
+
+
+def _not_json_body(entry: dict[str, Any]) -> tuple[bytes, str]:
+    """Bytes that are not JSON."""
+    return b"not json", _json_error(b"not json")
+
+
+def _newer_body(entry: dict[str, Any]) -> tuple[bytes, str]:
+    """A newer pivot's row: a field this pivot does not know."""
+    return json.dumps({**entry, "signature": "0123456789abcdef"}).encode(), "signature"
+
+
+def _oversized_body(entry: dict[str, Any]) -> tuple[bytes, str]:
+    """One byte over the most a row may hold (``keys.MAX_ROW_BYTES``)."""
+    return b" " * (keys.MAX_ROW_BYTES + 1), f"holds {keys.MAX_ROW_BYTES + 1} bytes"
+
+
+def _other_outputs_body(entry: dict[str, Any]) -> tuple[bytes, str]:
+    (output,) = entry["output_hashes"]
+    body = json.dumps({**entry, "output_hashes": [{**output, "path": "p/other"}]}).encode()
+    return body, "p/other"
+
+
+def _unreadable_row(
+    spoil: Callable[[dict[str, Any]], tuple[bytes, str]], made: _Clones, bucket: _Bucket
+) -> _Existing:
+    """As ``_own_row``; then p/first's row on the remote holds the bytes ``spoil`` makes of clone
+    A's row, which no restore reads. The push leaves them, naming the row, the cause ``spoil``
+    names and the command that deletes the row."""
+    _run_and_push(made, bucket.remote)
+    body, cause = spoil(json.loads(_local_row(made.a, "p/first")))
+    bucket.client.put_object(Bucket=bucket.name, Key=_row_on_remote(made, "p/first"), Body=body)
+    url = _row_named(bucket, made, "p/first")
+    return _Existing(made.a, "p/first", body, (url, cause, f"'aws s3 rm {url}'"), ())
+
+
+def _other_writer(made: _Clones, bucket: _Bucket) -> None:
+    """Clone A ran the project and pushed its objects and rows; clone B then ran it, at the same
+    run keys, its outputs other bytes."""
+    _run_and_push(made, bucket.remote)
+    helpers.ok(helpers.run_pivot(made.b, made.home, "repro", extra_env=bucket.remote.env))
+    for stage in ("p/first", "p/tree"):
+        assert _run_key(made.b, stage) == _run_key(made.a, stage), stage
+        assert _output_hashes(made.b, stage) != _output_hashes(made.a, stage), stage
+
+
+def _complete_other(made: _Clones, bucket: _Bucket) -> _Existing:
+    """``_other_writer``: clone B pushes p/first, whose row on the remote is clone A's, every
+    object of it there; its push keeps that row."""
+    _other_writer(made, bucket)
+    row = _bucket_read(bucket, _row_on_remote(made, "p/first"))
+    return _Existing(made.b, "p/first", row, (), ())
+
+
+def _repair_object(made: _Clones, bucket: _Bucket) -> _Existing:
+    """``_other_writer``; the remote then lost clone A's p/first object, which clone B's cache
+    holds (copied there). Clone B's push of p/first sends it again and keeps clone A's row."""
+    _other_writer(made, bucket)
+    lost = sorted(_output_hashes(made.a, "p/first"))
+    _give(made, lost)
+    _lose(bucket, lost)
+    row = _bucket_read(bucket, _row_on_remote(made, "p/first"))
+    return _Existing(made.b, "p/first", row, (), tuple(lost))
+
+
+def _repair_member(made: _Clones, bucket: _Bucket) -> _Existing:
+    """``_other_writer``; the remote then lost clone A's a.txt of p/tree, which clone B's cache
+    holds (copied there), and kept its listing, which clone B's cache lacks. Clone B's push of
+    p/tree reads that listing from the remote, sends a.txt again and keeps clone A's row."""
+    _other_writer(made, bucket)
+    lost = sorted(_listed_files(made.a, "p/tree") - _listed_files(made.b, "p/tree"))
+    assert len(lost) == 1, "the runs share b.txt alone"
+    _give(made, lost)
+    _lose(bucket, lost)
+    row = _bucket_read(bucket, _row_on_remote(made, "p/tree"))
+    return _Existing(made.b, "p/tree", row, (), tuple(lost))
+
+
+def _replace_object(made: _Clones, bucket: _Bucket) -> _Existing:
+    """``_other_writer``; the remote then lost clone A's p/first object, which clone B's cache
+    lacks too. Clone B's push of p/first replaces clone A's row with its own."""
+    _other_writer(made, bucket)
+    _lose(bucket, _output_hashes(made.a, "p/first"))
+    return _Existing(made.b, "p/first", _local_row(made.b, "p/first"), (), ())
+
+
+def _replace_listing(made: _Clones, bucket: _Bucket) -> _Existing:
+    """``_other_writer``; the remote then lost the listing of clone A's p/tree, which clone B's
+    cache lacks too. Clone B's push of p/tree replaces clone A's row with its own."""
+    _other_writer(made, bucket)
+    _lose(bucket, _output_hashes(made.a, "p/tree"))
+    return _Existing(made.b, "p/tree", _local_row(made.b, "p/tree"), (), ())
+
+
+def _remote_listing(made: _Clones, bucket: _Bucket) -> _Existing:
+    """``_other_writer``: clone B pushes p/tree, whose row on the remote is clone A's. Clone B's
+    cache lacks the listing that row names, which the remote holds with each file it lists;
+    the push reads it and keeps clone A's row."""
+    _other_writer(made, bucket)
+    assert not _output_hashes(made.a, "p/tree") & _cached(made.b), "clone B lacks A's listing"
+    return _Existing(made.b, "p/tree", _bucket_read(bucket, _row_on_remote(made, "p/tree")), (), ())
+
+
+def _denied_listing(made: _Clones, bucket: _Bucket) -> _Existing:
+    """As ``_remote_listing``, and the backend refuses the listing's download (``download_batch``,
+    which the probe fails): the push names the refusal."""
+    return _remote_listing(made, bucket)._replace(named=(_DENIAL,))
+
+
+def _corrupt_listing(made: _Clones, bucket: _Bucket) -> _Existing:
+    """As ``_remote_listing``; the bytes at that listing's key on the remote then hash to another
+    key. The push names the listing and the mismatch."""
+    existing = _remote_listing(made, bucket)
+    (listed,) = _output_hashes(made.a, "p/tree")
+    bucket.client.put_object(
+        Bucket=bucket.name, Key=keys.hash_to_key(_PREFIX, listed), Body=b"tampered"
+    )
+    return existing._replace(named=(listed, "Hash mismatch"))
+
+
+@pytest.mark.parametrize(
+    ("arrange", "options", "failing", "expected"),
+    [
+        pytest.param(
+            _denied_row,
+            _ROWS_ON,
+            _ROW_READS,
+            _Expected(_NO_ROW_PLAN, [rows_line("origin", failed=1)], 1, 1),
+            id="denied",
+        ),
+        pytest.param(
+            _no_row,
+            _ROWS_ON,
+            (),
+            _Expected(_plan("p/first"), [rows_line("origin", created=1)], 0, 0),
+            id="absent",
+        ),
+        pytest.param(
+            _own_row,
+            _ROWS_ON,
+            (),
+            _Expected(_plan("p/first"), [rows_line("origin", already=1)], 0, 0),
+            id="same",
+        ),
+        pytest.param(
+            _complete_other,
+            _ROWS_ON,
+            (),
+            _Expected(_plan("p/first"), [rows_line("origin", already=1)], 0, 0),
+            id="complete-other",
+        ),
+        pytest.param(
+            functools.partial(_unreadable_row, _empty_body),
+            _ROWS_ON,
+            (),
+            _Expected(_NO_ROW_PLAN, [rows_line("origin", unreadable=1)], 1, 0),
+            id="empty",
+        ),
+        pytest.param(
+            functools.partial(_unreadable_row, _not_json_body),
+            _ROWS_ON,
+            (),
+            _Expected(_NO_ROW_PLAN, [rows_line("origin", unreadable=1)], 1, 0),
+            id="malformed",
+        ),
+        pytest.param(
+            functools.partial(_unreadable_row, _newer_body),
+            _ROWS_ON,
+            (),
+            _Expected(_NO_ROW_PLAN, [rows_line("origin", unreadable=1)], 1, 0),
+            id="newer",
+        ),
+        pytest.param(
+            functools.partial(_unreadable_row, _oversized_body),
+            _ROWS_ON,
+            (),
+            _Expected(_NO_ROW_PLAN, [rows_line("origin", unreadable=1)], 1, 0),
+            id="oversized",
+        ),
+        pytest.param(
+            functools.partial(_unreadable_row, _other_outputs_body),
+            _ROWS_ON,
+            (),
+            _Expected(_NO_ROW_PLAN, [rows_line("origin", unreadable=1)], 1, 0),
+            id="other-outputs",
+        ),
+        pytest.param(
+            _repair_object,
+            _ROWS_ON,
+            (),
+            _Expected(_plan("p/first"), [rows_line("origin", repaired=1)], 0, 0),
+            id="repair-object",
+        ),
+        pytest.param(
+            _repair_member,
+            _ROWS_ON,
+            (),
+            _Expected(_plan("p/tree"), [rows_line("origin", repaired=1)], 0, 0),
+            id="repair-member",
+        ),
+        pytest.param(
+            _replace_object,
+            _ROWS_ON,
+            (),
+            _Expected(_plan("p/first"), [rows_line("origin", replaced=1)], 0, 0),
+            id="replace-object",
+        ),
+        pytest.param(
+            _replace_listing,
+            _ROWS_ON,
+            (),
+            _Expected(_plan("p/tree"), [rows_line("origin", replaced=1)], 0, 0),
+            id="replace-listing",
+        ),
+        pytest.param(
+            _remote_listing,
+            _ROWS_ON,
+            (),
+            _Expected(_plan("p/tree"), [rows_line("origin", already=1)], 0, 0),
+            id="remote-listing",
+        ),
+        pytest.param(
+            _denied_listing,
+            _ROWS_ON,
+            ("download_batch",),
+            _Expected(_NO_ROW_PLAN, [rows_line("origin", failed=1)], 1, 1),
+            id="denied-listing",
+        ),
+        pytest.param(
+            _corrupt_listing,
+            _ROWS_ON,
+            (),
+            _Expected(_NO_ROW_PLAN, [rows_line("origin", failed=1)], 1, 1),
+            id="corrupt-listing",
+        ),
+        pytest.param(
+            _own_row, (), _ROW_READS, _Expected([], [], 0, 0, _OBJECT_READS), id="option-off"
+        ),
+    ],
+)
+def test_push_dry_run_checks_existing_row_without_writing(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    arrange: Callable[[_Clones, _Bucket], _Existing],
+    options: tuple[str, ...],
+    failing: tuple[str, ...],
+    expected: _Expected,
+) -> None:
+    """P21: a clone of the stamped project pushes one stage, and can send every object of it. At
+    the stage's row key the remote holds (``arrange``): no row; the clone's own row; another
+    writer's row whose objects are all there; a row no restore reads; another writer's row that
+    names an object or a file that the remote lost and this cache holds, or that is lost for
+    good, or that names a listing this cache lacks, which the remote holds, refuses to send or
+    holds tampered; or the clone's own row, with each read of a row refused. The probe makes each
+    backend method of ``failing`` refuse its request (403). The clone runs `pivot push` of that
+    stage with ``options`` and ``--dry-run``, then without ``--dry-run``.
+
+    The dry run reads the row as the push does and decides as the push decides: it names on
+    stderr the same error for the stage as the push (a refused read or listing, a tampered
+    listing, or an unreadable row with the command that deletes it), exits as the push does, and
+    names the stage as one whose row it would push only where the push neither fails it nor
+    leaves its row unreadable. It writes nothing: the remote's objects keep their bytes, the
+    clone's cache, local rows and remote index are as they were, and every request it sends is a
+    read of whether objects exist, of a row or of a listing (without the option, of whether
+    objects exist alone). The push then prints its row line, leaves the row's bytes it should
+    (the existing row's, or its own where it creates or replaces the row), and sends again each
+    lost object it repairs."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _STAMPED_PAIR_PIPELINE)
+    existing = arrange(made, bucket)
+    clone, stage = existing.clone, existing.stage
+    row = keys.run_cache_key(_PREFIX, stage, _run_key(clone, stage))
+    remote_before = _remote_state(bucket)
+    local_before = _local_state(clone, remote_before)
+    probe = (sys.executable, "-c", _FAILING_BACKEND_PROBE)
+    failure = (",".join(failing), "RemoteAccessDeniedError", json.dumps(_DENIAL))
+    log = tmp_path / "dry-run-requests.jsonl"
+
+    dry = helpers.run_cli(
+        clone,
+        made.home,
+        *probe,
+        str(log),
+        *failure,
+        "push",
+        *options,
+        "--dry-run",
+        stage,
+        extra_env=bucket.remote.env,
+    )
+    remote_after_dry = _remote_state(bucket)
+    local_after_dry = _local_state(clone, remote_before)
+    pushed = helpers.run_cli(
+        clone,
+        made.home,
+        *probe,
+        str(tmp_path / "push-requests.jsonl"),
+        *failure,
+        "push",
+        *options,
+        stage,
+        extra_env=bucket.remote.env,
+    )
+
+    head = f"  Error: {stage}: "
+    pushed_errors = _lines_starting(pushed.stderr, head)
+    assert _lines_starting(dry.stderr, head) == pushed_errors, (dry.stderr, pushed.stderr)
+    assert len(pushed_errors) == expected.errors, pushed.stderr
+    for line in pushed_errors:
+        for piece in existing.named:
+            assert piece in line, line
+    assert (dry.returncode, pushed.returncode) == (expected.code, expected.code), (
+        dry.stdout + dry.stderr,
+        pushed.stdout + pushed.stderr,
+    )
+    assert _row_plan(dry.stdout) == expected.plan, dry.stdout
+    assert remote_after_dry == remote_before, "the dry run writes nothing on the remote"
+    assert local_after_dry == local_before, "the dry run writes no object, row or index entry"
+    sent = _sent(log)
+    listings = _listings(made)
+    assert {entry.method for entry in sent} <= {"GET", "HEAD"}, sent
+    assert {_request_kind(entry, listings) for entry in sent} <= expected.reads, sent
+    assert _lines_starting(pushed.stdout, "Run-cache rows to ") == expected.rows, pushed.stdout
+    assert _bucket_read(bucket, row) == existing.row, "the push leaves the row's bytes it should"
+    assert set(_object_keys(existing.restored)) <= set(_bucket_keys(bucket, f"{_PREFIX}files/"))
