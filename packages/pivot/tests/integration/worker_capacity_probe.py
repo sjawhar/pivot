@@ -587,6 +587,17 @@ class CommandObservation(TypedDict):
     command_returncode: int
 
 
+class CommandError(Exception):
+    """A failed probe of the CLI. ``returncode`` is the exit status the probe observed, or None
+    when it observed none."""
+
+    returncode: int | None
+
+    def __init__(self, message: str, returncode: int | None) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+
+
 def run_command(
     pivot: pathlib.Path,
     out: pathlib.Path,
@@ -599,6 +610,7 @@ def run_command(
     """Run a fresh installed CLI and retain its inputs, logs and launch observations."""
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    command_returncode: int | None = None
     try:
         assert pivot.is_absolute() and pivot.is_file(), f"not an installed executable: {pivot}"
         root = prepare_project(out, source, config)
@@ -643,8 +655,8 @@ def run_command(
                 text=True,
             ) as proc,
         ):
-            (out / "coordinator.pid").write_text(str(proc.pid))
             try:
+                (out / "coordinator.pid").write_text(str(proc.pid))
                 if mode == "cause":
                     _control_cause(proc, out)
                 elif mode == "growth":
@@ -657,10 +669,10 @@ def run_command(
                 except subprocess.TimeoutExpired:
                     proc.terminate()
                     try:
-                        proc.wait(timeout=GUARD_S)
+                        command_returncode = proc.wait(timeout=GUARD_S)
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                        proc.wait(timeout=GUARD_S)
+                        command_returncode = proc.wait(timeout=GUARD_S)
                     raise
         output = (out / "stdout.txt").read_text() + (out / "stderr.txt").read_text()
         assert command_returncode == 0, output
@@ -676,7 +688,7 @@ def run_command(
         )
     except (AssertionError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         (out / "assertion.txt").write_text(f"{type(error).__name__}: {error}\n")
-        raise
+        raise CommandError(str(error), command_returncode) from error
 
 
 def run_case(
@@ -722,6 +734,9 @@ def run_case(
         )
         result["kind"] = "pass"
         return result
+    except CommandError as error:
+        result["command_returncode"] = error.returncode
+        raise
     except (AssertionError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         (out / "assertion.txt").write_text(f"{type(error).__name__}: {error}\n")
         raise
@@ -756,6 +771,7 @@ def main() -> int:
                         case["expected_workers"],
                     )
                 except (
+                    CommandError,
                     AssertionError,
                     OSError,
                     ValueError,
@@ -786,7 +802,14 @@ def main() -> int:
                     3,
                     mode="growth",
                 )
-        except (AssertionError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        except (
+            CommandError,
+            AssertionError,
+            OSError,
+            ValueError,
+            KeyError,
+            subprocess.SubprocessError,
+        ) as error:
             failures.append(f"{out}: {error}")
     for failure in failures:
         print(failure, file=sys.stderr)

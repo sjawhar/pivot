@@ -189,15 +189,6 @@ def _helper_prepare_next_run_running(
     return [ping]
 
 
-def _helper_prepare_ordinary_same_name(
-    pool: worker_pool.WorkerPool, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> list[concurrent.futures.Future[None]]:
-    source = _helper_start_held_source(pool, tmp_path, monkeypatch)
-    _helper_release_source(source, tmp_path)
-    assert not pool._pings
-    return list[concurrent.futures.Future[None]]()
-
-
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the /proc process table")
 @pytest.mark.parametrize(
     (
@@ -279,7 +270,7 @@ def _helper_prepare_ordinary_same_name(
         ),
         pytest.param(
             "ordinary-same-name",
-            _helper_prepare_ordinary_same_name,
+            _helper_prepare_no_maintenance,
             keepalive_ping,
             3,
             "job0.entered",

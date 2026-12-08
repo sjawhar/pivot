@@ -1168,6 +1168,40 @@ def test_worker_start_observer_counts_only_direct_stage_workers(tmp_path: pathli
     assert nested_pid != outer_pid
 
 
+_FAILING_STAGE_PIPELINE = """\
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def broken() -> str:
+    raise RuntimeError("the stage failed")
+
+
+with Pipeline("failing") as pipeline:
+    broken()
+"""
+
+
+def test_capacity_probe_keeps_the_exit_status_of_a_failed_command(tmp_path: pathlib.Path) -> None:
+    """A probed `pivot repro` whose stage fails records the exit status the command returned."""
+    with pytest.raises(worker_capacity_probe.CommandError):
+        worker_capacity_probe.run_case(
+            pathlib.Path(helpers.PIVOT),
+            tmp_path,
+            _FAILING_STAGE_PIPELINE,
+            "core:\n  max_workers: 1\n",
+            {},
+            1,
+            env=helpers.cli_env(tmp_path / "home"),
+        )
+
+    output = (tmp_path / "stdout.txt").read_text() + (tmp_path / "stderr.txt").read_text()
+    assert "the stage failed" in output, output
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["kind"] == "error", result
+    assert result["command_returncode"] == 1, result
+
+
 # `prep` feeds `middle`, which feeds two tasks: the run is two stages wide only once `middle`
 # finishes.
 _LATE_FAN_PIPELINE = """\
