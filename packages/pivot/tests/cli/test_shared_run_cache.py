@@ -1,6 +1,6 @@
 """Two clones of one project share run-cache rows through the remote: the subprocess rows of
 Tables A (A21, A23, A25, A28), B (pushing a stage's row: B3, B9's command half, B13-B15, B19-B23,
-B27-B29's end-to-end halves, B36, B46-B48, and P19, a dry run that names each row push that would
+B27-B29's end-to-end halves, B36, B46-B48, and P19/P20, a dry run that names each row push that would
 fail), C (``pivot status --remote-run-cache`` agrees with the run it predicts, and C24, warns of
 no listing file that a producer's restore from a local row replaces), D (``pivot pull
 --remote-run-cache``, with L10, the requests at once of its walk and downloads, L12, its count of
@@ -311,6 +311,18 @@ def _run_key(clone: pathlib.Path, stage: str) -> str:
     """The 64-hex run key of the run of ``stage`` that its lock in ``clone`` records."""
     locked = _lock_data(clone, stage)
     return run_history.stage_run_key(
+        locked["code_manifest"],
+        locked["params"],
+        _refs(locked["dep_hashes"]),
+        locked["dep_hashes"],
+        _refs(locked["output_hashes"]),
+    )
+
+
+def _local_run_key(clone: pathlib.Path, stage: str) -> str:
+    """The 16-hex local run-cache key the lock of ``stage`` in ``clone`` records."""
+    locked = _lock_data(clone, stage)
+    return run_history.stage_input_hash(
         locked["code_manifest"],
         locked["params"],
         _refs(locked["dep_hashes"]),
@@ -1502,7 +1514,7 @@ def test_a_push_whose_lock_or_row_cannot_be_read_fails_that_stage(
     bucket = _s3_bucket(moto_services["s3"])
     made = _ran_chain(bucket, tmp_path)
     _push(made.a, made, bucket.remote.env)
-    key = _run_key(made.a, "p/second")
+    key = _local_run_key(made.a, "p/second")
     (lost,) = _output_hashes(made.a, "p/second")
     if broken == "lock":
         lock_path = lock.StageLock("p/second", lock.get_stages_dir(made.a / ".pivot")).path
@@ -1652,12 +1664,72 @@ def test_push_dry_run_names_each_stage_whose_row_push_would_fail(
     )
 
     assert pushed.returncode == 1, pushed.stdout + pushed.stderr
-    assert pushed.stdout.splitlines()[-1] == rows_line("origin", created=2, failed=1)
+    assert _lines_starting(pushed.stdout, "Run-cache rows to ") == [
+        rows_line("origin", created=2, failed=1)
+    ], pushed.stdout
     assert _lines_starting(pushed.stderr, "  Error: ") == [error], pushed.stderr
     assert after_dry == [], "the dry run writes nothing on the remote"
-    assert dry.stdout.splitlines()[-1] == would_push, dry.stdout
+    assert _lines_starting(dry.stdout, "Would push run-cache rows to ") == [would_push], dry.stdout
     assert dry.returncode == 1, dry.stdout + dry.stderr
     assert _lines_starting(dry.stderr, "  Error: ") == [error], dry.stderr
+
+
+@pytest.mark.parametrize(
+    ("targets", "remove_rows", "pushed_stages"),
+    [
+        pytest.param((), (), ("p/first",), id="P20a-untargeted-row-present"),
+        pytest.param((), ("p/split",), ("p/first",), id="P20b-untargeted-row-absent"),
+        pytest.param(("p/split:lower",), (), (), id="P20c-output-row-present"),
+        pytest.param(("p/split:lower",), ("p/split",), (), id="P20d-output-row-absent"),
+    ],
+)
+def test_push_dry_run_refuses_a_stage_object_missing_locally_and_remotely(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    targets: tuple[str, ...],
+    remove_rows: tuple[str, ...],
+    pushed_stages: tuple[str, ...],
+) -> None:
+    """P20a-d: an untargeted push or a push of p/split:lower fails on its missing upper object,
+    with or without a local row; its dry run fails with the same cause and writes nothing."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _ran_chain(bucket, tmp_path, _SPLIT_PIPELINE)
+    lost = _lock_data(made.a, "p/split")["output_hashes"][
+        types.ArtifactIdentity("p/split", "upper")
+    ]["hash"]
+    cache.get_cache_path(made.a / ".pivot" / "cache" / "files", lost).unlink()
+    with state.StateDB(made.a / ".pivot") as db:
+        assert db.lookup_run_cache("p/split", _local_run_key(made.a, "p/split")) is not None
+        for stage in remove_rows:
+            key = _local_run_key(made.a, stage)
+            db.delete_raw_many([f"runcache:{stage}:{key}".encode()])
+            assert db.lookup_run_cache(stage, key) is None
+    error = f"  Error: p/split: object {lost} is in neither the local cache nor the remote"
+
+    dry = helpers.run_pivot(
+        made.a,
+        made.home,
+        "push",
+        "--remote-run-cache",
+        "--dry-run",
+        *targets,
+        extra_env=bucket.remote.env,
+    )
+    after_dry = _bucket_keys(bucket, _PREFIX)
+    pushed = helpers.run_pivot(
+        made.a, made.home, "push", "--remote-run-cache", *targets, extra_env=bucket.remote.env
+    )
+
+    assert dry.returncode == 1, dry.stdout + dry.stderr
+    assert pushed.returncode == 1, pushed.stdout + pushed.stderr
+    assert after_dry == [], "the dry run writes nothing on the remote"
+    assert _lines_starting(dry.stderr, "  Error: ") == [error], dry.stderr
+    assert _lines_starting(pushed.stderr, "  Error: ") == [error], pushed.stderr
+    assert _lines_starting(pushed.stdout, "Run-cache rows to ") == [
+        rows_line("origin", created=len(pushed_stages), failed=1)
+    ], pushed.stdout
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, pushed_stages)
+    assert keys.hash_to_key(_PREFIX, lost) not in _bucket_keys(bucket, f"{_PREFIX}files/")
 
 
 def test_a_lost_object_is_resent_and_the_next_clone_restores(
@@ -2399,11 +2471,19 @@ def test_pull_counts_a_row_whose_object_fails_to_download_as_failed(
     pulled = _pull(made.b, made, bucket, "--remote-run-cache", *_CHAIN)
 
     assert pulled.returncode == 1, pulled.stdout + pulled.stderr
-    lines = pulled.stdout.splitlines()
-    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(1, 1, 1)], pulled.stdout
-    assert lines[2].startswith("  p/first: remote run cache: "), pulled.stdout
-    assert corrupt in lines[2], pulled.stdout
-    assert lines[3:] == [_fetched_note("p/second"), "  p/third: No previous run"], pulled.stdout
+    assert _FETCHED_NOTHING in pulled.stdout.splitlines(), pulled.stdout
+    assert _lines_starting(pulled.stdout, "Run-cache rows from ") == [_row_counts(1, 1, 1)], (
+        pulled.stdout
+    )
+    (failed_line,) = _lines_starting(pulled.stdout, "  p/first: ")
+    assert failed_line.startswith("  p/first: remote run cache: "), pulled.stdout
+    assert corrupt in failed_line, pulled.stdout
+    assert _lines_starting(pulled.stdout, "  p/second: ") == [_fetched_note("p/second")], (
+        pulled.stdout
+    )
+    assert _lines_starting(pulled.stdout, "  p/third: ") == ["  p/third: No previous run"], (
+        pulled.stdout
+    )
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, ["p/second"])
 
 
