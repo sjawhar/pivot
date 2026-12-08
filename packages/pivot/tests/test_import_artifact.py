@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import pathlib
 from typing import TYPE_CHECKING
 
@@ -9,12 +11,16 @@ import pytest
 import xxhash
 import yaml
 
-from pivot import exceptions, import_artifact
+from pivot import exceptions, import_artifact, project
+from pivot.remote import config as remote_config
 from pivot.remote import keys
 from pivot.remote import storage as remote_mod
 from pivot.storage import track
+from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pytest_mock import MockerFixture
     from types_aiobotocore_s3 import S3Client
 
@@ -201,6 +207,493 @@ def test_read_remote_config_success(mocker: MockerFixture) -> None:
 
     assert remote_url_result == remote_url
     assert config_data["remotes"] == {"origin": remote_url}
+
+
+@pytest.mark.parametrize(
+    ("raw", "remotes", "expected_core"),
+    [
+        pytest.param(
+            b"remotes:\n  origin: s3://b/p\n", {"origin": "s3://b/p"}, {}, id="one-remote"
+        ),
+        pytest.param(
+            b"remotes:\n  no: s3://b/p\n  other: s3://o/p\ndefault_remote: no\n",
+            {"no": "s3://b/p", "other": "s3://o/p"},
+            {},
+            id="yaml-1-1-default",
+        ),
+        pytest.param(
+            b"core:\n  state_dir: on\nremotes:\n  origin: s3://b/p\n",
+            {"origin": "s3://b/p"},
+            {"state_dir": "on"},
+            id="yaml-1-1-state-dir",
+        ),
+    ],
+)
+def test_read_remote_config_reads_the_source_config_as_yaml_1_2(
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    raw: bytes,
+    remotes: dict[str, str],
+    expected_core: dict[str, str],
+) -> None:
+    """The source's remotes, default and state directory read as `config set` writes them
+    (YAML 1.2): `no` and `on` are names, not booleans, and nothing is ignored with a warning."""
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
+        url, source_config = asyncio.run(
+            import_artifact.read_remote_config("https://github.com/org/repo", "main", None)
+        )
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == []
+    assert url == "s3://b/p"
+    assert source_config["remotes"] == remotes
+    assert source_config.get("core", {}) == expected_core
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        pytest.param(
+            b"remotes:\n  origin: s3://b/p\n  origin: s3://c/p\n",
+            r"^Invalid YAML in remote config: ",
+            id="duplicate-key",
+        ),
+        pytest.param(
+            b"core:\n  max_workers: 2\n", r"^Remote config has no remotes$", id="no-remotes"
+        ),
+        pytest.param(b"- just\n- a list\n", r"^Remote config is not a mapping$", id="list"),
+        pytest.param(
+            b"- ab\n", r"^Remote config is not a mapping$", id="list-of-two-character-strings"
+        ),
+        pytest.param(None, r"^Remote repo is missing \.pivot/config\.yaml$", id="missing-file"),
+        pytest.param(b"", r"^Remote config is not a mapping$", id="empty-file"),
+        pytest.param(b"~\n", r"^Remote config is not a mapping$", id="null-document"),
+        pytest.param(b"5\n", r"^Remote config is not a mapping$", id="scalar-document"),
+        pytest.param(b"remotes: {}\n", r"^Remote config has no remotes$", id="empty-remotes"),
+        pytest.param(b"remotes: [a]\n", r"^Remote config has no remotes$", id="remotes-list"),
+        pytest.param(
+            b"remotes:\n  a: s3://a/x\n  b: s3://b/x\n",
+            r"^Remote config has multiple remotes but no default_remote$",
+            id="multiple-remotes-no-default",
+        ),
+    ],
+)
+def test_read_remote_config_refuses_a_source_config_it_cannot_use(
+    mocker: MockerFixture, raw: bytes | None, message: str
+) -> None:
+    """A source with no config file, or a config with a duplicate key, a top level that is not a
+    mapping, no remotes, or several remotes and no default, is refused; a list of two-character
+    strings does not read as a mapping of their characters."""
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
+
+    with pytest.raises(exceptions.RemoteError, match=message):
+        asyncio.run(import_artifact.read_remote_config("https://github.com/org/repo", "main", None))
+
+
+def test_read_remote_config_refuses_a_url_default_remote_as_masked(mocker: MockerFixture) -> None:
+    """A source `default_remote` that names no remote, a URL, shows as *** in the refusal."""
+    raw = (
+        b"remotes:\n  origin: s3://b/p\n  backup: s3://c/p\n"
+        + b'default_remote: "s3://u:SEC RET@bucket/x"\n'
+    )
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
+
+    with pytest.raises(exceptions.RemoteError) as exc_info:
+        asyncio.run(import_artifact.read_remote_config("https://github.com/org/repo", "main", None))
+
+    assert str(exc_info.value) == "Default remote '***' not found in config"
+
+
+def test_read_remote_config_names_a_default_remote_that_is_not_text_by_its_kind(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A source `default_remote` list is ignored with a warning that names its kind, not its
+    items, and the sole remote is used."""
+    raw = b'remotes:\n  origin: s3://b/p\ndefault_remote: ["s3://u:SEC RET@bucket/x"]\n'
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
+
+    with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
+        url, _ = asyncio.run(
+            import_artifact.read_remote_config("https://github.com/org/repo", "main", None)
+        )
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == [
+        "Remote config default_remote in https://github.com/org/repo must be a remote name, "
+        + "got a list; ignoring it"
+    ]
+    assert url == "s3://b/p"
+
+
+_REPO = "https://github.com/org/repo"
+_FORMAT = "Expected format: s3://bucket/prefix or gs://bucket/prefix"
+# A URL whose password holds a "/": no refusal may show any of it
+_CREDENTIAL_URL = "s3://u:wJalr/K7MDENG@bucket/x"
+
+
+def _helper_read_outcome(mocker: MockerFixture, raw: bytes) -> tuple[str, str]:
+    """What `read_remote_config` does with the source config ``raw``, which the test double of
+    `github.read_file` gives: ``("url", <the URL it reads>)``, or the name and the text of the
+    `RemoteError` it raises."""
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, return_value=raw)
+    try:
+        url, _ = asyncio.run(import_artifact.read_remote_config(_REPO, "main", None))
+    except exceptions.RemoteError as e:
+        return (type(e).__name__, str(e))
+    return ("url", url)
+
+
+def _helper_project_outcome(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, raw: bytes
+) -> tuple[str, str]:
+    """What `remote.config.get_remote_url()` gives in a project at ``root`` whose config is
+    ``raw``: ``("url", <the URL>)``, or the name and the text of the `RemoteError` it raises."""
+    (root / ".pivot").mkdir()
+    (root / ".pivot" / "config.yaml").write_bytes(raw)
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    try:
+        return ("url", remote_config.get_remote_url())
+    except exceptions.RemoteError as e:
+        return (type(e).__name__, str(e))
+
+
+def _helper_trap_mapping(calls: list[str]) -> helpers.TrapMapping:
+    """A mapping holding a URL with a password, that fails the test as text."""
+    return helpers.TrapMapping(calls, {_CREDENTIAL_URL: 1})
+
+
+def _helper_trap_list(calls: list[str]) -> helpers.TrapList:
+    """A list holding a URL with a password, that fails the test as text."""
+    return helpers.TrapList(calls, [_CREDENTIAL_URL])
+
+
+def _helper_trap_key_only_remote(calls: list[str]) -> dict[str, object]:
+    """A parsed source config with no `default_remote` and one remote, whose key is a sequence
+    that fails the test as text."""
+    return {"remotes": {helpers.TrapKey(calls, ["k" * 256]): "s3://good/x"}}
+
+
+def _helper_trap_key_beside_the_default(calls: list[str]) -> dict[str, object]:
+    """A parsed source config whose default remote is `origin`, beside a remote whose key is a
+    sequence that fails the test as text."""
+    return {
+        "remotes": {"origin": "s3://good/x", helpers.TrapKey(calls, ["k" * 256]): "s3://o/x"},
+        "default_remote": "origin",
+    }
+
+
+def _helper_read_url() -> str:
+    """The URL `read_remote_config` reads from the source config the test double gives."""
+    url, _ = asyncio.run(import_artifact.read_remote_config(_REPO, "main", None))
+    return url
+
+
+def _helper_nothing_to_release() -> None:
+    """A read of a parsed source config waits on nothing another thread holds: one still running
+    at the timeout of ``helpers.call_without_waiting`` is turning a value into text."""
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [
+        pytest.param(f'{{"{_CREDENTIAL_URL}": 1}}', "a mapping", id="mapping"),
+        pytest.param("null", "null", id="null"),
+        pytest.param("5", "an integer", id="integer"),
+        pytest.param("1.5", "a float", id="float"),
+        pytest.param("true", "a boolean", id="boolean"),
+        pytest.param("[a]", "a list", id="list"),
+        pytest.param("!!set {a}", "a set", id="set"),
+        pytest.param("!!binary czM6Ly9nb29kL3g=", "a value of type bytes", id="bytes"),
+        pytest.param("!!str s3://good/x", "a tagged value", id="tagged"),
+    ],
+)
+def test_read_remote_config_refuses_a_default_remote_that_is_not_text_by_its_kind(
+    mocker: MockerFixture, value: str, kind: str
+) -> None:
+    """A source default remote whose value is not text is refused as a URL Pivot cannot parse,
+    shown by its kind and no text of the value."""
+    raw = f"remotes:\n  origin: {value}\ndefault_remote: origin\n".encode()
+
+    outcome = _helper_read_outcome(mocker, raw)
+
+    assert outcome == ("InvalidRemoteURLError", f"Invalid remote URL: {kind}. {_FORMAT}")
+    assert [part for part in ("wJalr", "K7MDENG") if part in outcome[1]] == [], outcome
+
+
+@pytest.mark.parametrize(
+    ("trap", "kind"),
+    [
+        pytest.param(_helper_trap_mapping, "a mapping", id="mapping"),
+        pytest.param(_helper_trap_list, "a list", id="list"),
+    ],
+)
+def test_the_default_remote_read_turns_no_value_into_text(
+    trap: Callable[[list[str]], object], kind: str
+) -> None:
+    """A default remote's value that is not text is refused by its kind with no `str()`,
+    `repr()` or `format()` of it."""
+    calls = list[str]()
+    config_data: dict[str, object] = {
+        "remotes": {"origin": trap(calls)},
+        "default_remote": "origin",
+    }
+
+    with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
+        import_artifact._default_remote_url(_REPO, config_data)
+
+    assert str(raised.value) == f"Invalid remote URL: {kind}. {_FORMAT}"
+    assert calls == []
+
+
+# A source config's top-level `chain`, whose `*l21` is a list of 2**22 copies of _CREDENTIAL_URL
+_CHAIN_OF_22_LEVELS = helpers.doubling_alias_chain(22, _CREDENTIAL_URL)
+
+
+def test_read_remote_config_reads_no_remote_but_the_default(mocker: MockerFixture) -> None:
+    """A default remote that is a 22-level doubling alias chain is refused by its kind, and the
+    same chain under a remote that is not the default is not read. Each read runs in a thread
+    joined with a timeout, so a read that turns the chain into text fails the test rather than
+    holding it."""
+    read_file = mocker.patch(
+        "pivot.import_artifact.github.read_file",
+        autospec=True,
+        return_value=f"{_CHAIN_OF_22_LEVELS}remotes:\n  origin: *l21\n".encode(),
+    )
+
+    with pytest.raises(exceptions.InvalidRemoteURLError) as raised:
+        helpers.call_without_waiting(_helper_read_url, _helper_nothing_to_release, timeout=60)
+    assert str(raised.value) == f"Invalid remote URL: a list. {_FORMAT}"
+
+    read_file.return_value = (
+        f"{_CHAIN_OF_22_LEVELS}remotes:\n  origin: s3://good/x\n  other: *l21\n"
+        + "default_remote: origin\n"
+    ).encode()
+    url = helpers.call_without_waiting(_helper_read_url, _helper_nothing_to_release, timeout=60)
+    assert url == "s3://good/x"
+
+
+@pytest.mark.parametrize(
+    "trap",
+    [
+        pytest.param(_helper_trap_list, id="list"),
+        pytest.param(_helper_trap_mapping, id="mapping"),
+    ],
+)
+def test_the_default_remote_read_reads_no_other_remote(
+    trap: Callable[[list[str]], object],
+) -> None:
+    """A remote that is not the default is not turned into text."""
+    calls = list[str]()
+    config_data: dict[str, object] = {
+        "remotes": {"origin": "s3://good/x", "other": trap(calls)},
+        "default_remote": "origin",
+    }
+
+    url = import_artifact._default_remote_url(_REPO, config_data)
+
+    assert url == "s3://good/x"
+    assert calls == []
+
+
+# A scalar of 256 characters, and a flow sequence of 256 aliases of it, which YAML reads as a
+# remote's key: a `str()` of that key writes 66,560 characters
+_KEY_SCALAR = "name: &k " + "k" * 256 + "\n"
+_SEQUENCE_KEY = "[" + ", ".join(["*k"] * 256) + "]"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            f"{_KEY_SCALAR}remotes:\n  ? {_SEQUENCE_KEY}\n  : s3://good/x\n".encode(),
+            id="only-remote",
+        ),
+        pytest.param(
+            (
+                f"{_KEY_SCALAR}remotes:\n  origin: s3://good/x\n  ? {_SEQUENCE_KEY}\n"
+                + "  : s3://o/x\ndefault_remote: origin\n"
+            ).encode(),
+            id="beside-the-default",
+        ),
+    ],
+)
+def test_read_remote_config_finds_the_default_remote_whatever_its_key(
+    mocker: MockerFixture, raw: bytes
+) -> None:
+    """With no `default_remote`, the only remote is used whatever its key; with one, the remote
+    it names is used whatever the other keys are."""
+    assert _helper_read_outcome(mocker, raw) == ("url", "s3://good/x")
+
+
+@pytest.mark.parametrize(
+    "config_data",
+    [
+        pytest.param(_helper_trap_key_only_remote, id="only-remote"),
+        pytest.param(_helper_trap_key_beside_the_default, id="beside-the-default"),
+    ],
+)
+def test_the_default_remote_read_turns_no_key_into_text(
+    config_data: Callable[[list[str]], dict[str, object]],
+) -> None:
+    """No remote's key is turned into text: the only remote is taken whatever its key, and the
+    default remote is found by the text of `default_remote`."""
+    calls = list[str]()
+
+    url = import_artifact._default_remote_url(_REPO, config_data(calls))
+
+    assert url == "s3://good/x"
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "outcome"),
+    [
+        pytest.param(
+            b"remotes:\n  1: s3://good/x\n", ("url", "s3://good/x"), id="integer-key-only-remote"
+        ),
+        pytest.param(
+            b"remotes:\n  1: s3://good/x\n  o: s3://o/x\ndefault_remote: '1'\n",
+            ("RemoteError", "Default remote '1' not found in config"),
+            id="text-default-integer-key",
+        ),
+    ],
+)
+def test_read_remote_config_reads_keys_as_the_file_holds_them(
+    mocker: MockerFixture, raw: bytes, outcome: tuple[str, str]
+) -> None:
+    """The only remote is used whatever its key, and a text `default_remote` names no remote whose
+    key YAML reads as an integer, as the project's own model takes no such key."""
+    assert _helper_read_outcome(mocker, raw) == outcome
+
+
+@pytest.mark.parametrize(
+    ("url", "refusal"),
+    [
+        pytest.param(
+            "s3://bucket\n", f"Invalid remote URL: s3://***. {_FORMAT}", id="bucket-final-newline"
+        ),
+        pytest.param(
+            "s3://bu\u202eck/x",
+            f"Invalid remote URL: s3://***. {_FORMAT}",
+            id="bucket-layout-control",
+        ),
+        pytest.param("", f"Invalid remote URL: ***. {_FORMAT}", id="empty"),
+        pytest.param("not-a-url", f"Invalid remote URL: ***. {_FORMAT}", id="no-scheme"),
+        pytest.param(
+            "s3://u:p@b/x",
+            "Invalid remote URL: 's3://***'. A remote URL takes no user-info: its bucket part "
+            + "holds an '@', or a ':' and is not an S3 access point ARN. "
+            + _FORMAT,
+            id="user-info",
+        ),
+        pytest.param(
+            "gs://Bad_B/x",
+            "Invalid remote URL: 'gs://***'. The bucket name may contain only lowercase letters, "
+            + "digits, '.', '-' and '_', starting and ending with a letter or digit. "
+            + _FORMAT,
+            id="gs-naming-rule",
+        ),
+    ],
+)
+def test_read_remote_config_refuses_a_default_remote_url_the_url_rules_refuse(
+    mocker: MockerFixture, url: str, refusal: str
+) -> None:
+    """A source default remote that is text is checked by the URL rules of a project's own
+    remote, and refused as they refuse it."""
+    # A JSON string is a YAML double-quoted scalar, so every character is written as an escape
+    raw = f"remotes:\n  origin: {json.dumps(url)}\ndefault_remote: origin\n".encode()
+
+    assert _helper_read_outcome(mocker, raw) == ("InvalidRemoteURLError", refusal)
+
+
+@pytest.mark.parametrize(
+    ("raw", "source_outcome", "project_outcome"),
+    [
+        pytest.param(
+            b"remotes:\n  origin: s3://good/x\ndefault_remote: ''\n",
+            ("url", "s3://good/x"),
+            ("url", "s3://good/x"),
+            id="one-remote",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: s3://good/x\n  other: s3://o/x\ndefault_remote: ''\n",
+            ("RemoteError", "Remote config has multiple remotes but no default_remote"),
+            (
+                "RemoteNotFoundError",
+                "No default remote set and multiple remotes configured. Pass --remote <name> to "
+                + "push, pull, fetch or get, or run 'pivot config set default_remote <name>' to "
+                + "set a default.",
+            ),
+            id="two-remotes",
+        ),
+    ],
+)
+def test_read_remote_config_reads_an_empty_default_remote_as_none(
+    mocker: MockerFixture,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw: bytes,
+    source_outcome: tuple[str, str],
+    project_outcome: tuple[str, str],
+) -> None:
+    """An empty source `default_remote` names no default, as the project's own read of the same
+    file (`remote.config.get_remote_url`) takes it: one remote is used, and two are refused for
+    want of a default."""
+    assert _helper_read_outcome(mocker, raw) == source_outcome
+    assert _helper_project_outcome(tmp_path, monkeypatch, raw) == project_outcome
+
+
+@pytest.mark.parametrize(
+    ("raw", "outcome"),
+    [
+        pytest.param(
+            b"remotes:\n  origin: s3://good/x\ndefault_remote: null\n",
+            ("url", "s3://good/x"),
+            id="null-one-remote",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: s3://good/x\n  other: s3://o/x\ndefault_remote: null\n",
+            ("RemoteError", "Remote config has multiple remotes but no default_remote"),
+            id="null-two-remotes",
+        ),
+        pytest.param(
+            b"remotes:\n  origin: s3://good/x\n", ("url", "s3://good/x"), id="absent-one-remote"
+        ),
+        pytest.param(
+            b"remotes:\n  origin: s3://good/x\n  other: s3://o/x\n",
+            ("RemoteError", "Remote config has multiple remotes but no default_remote"),
+            id="absent-two-remotes",
+        ),
+    ],
+)
+def test_read_remote_config_reads_a_null_default_remote_as_none(
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    raw: bytes,
+    outcome: tuple[str, str],
+) -> None:
+    """A null source `default_remote` names no default, as one the file leaves out does, and
+    gets no warning: one remote is used, and two are refused for want of a default."""
+    with caplog.at_level(logging.WARNING, logger="pivot.import_artifact"):
+        found = _helper_read_outcome(mocker, raw)
+
+    assert found == outcome
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_read_remote_config_passes_on_a_fetch_error(mocker: MockerFixture) -> None:
+    """An error of the fetch of the source config reaches the caller as it is."""
+    error = exceptions.RemoteError(
+        "GitHub API rate limited. Set GH_TOKEN environment variable for higher limits."
+    )
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, side_effect=error)
+
+    with pytest.raises(exceptions.RemoteError) as raised:
+        asyncio.run(import_artifact.read_remote_config(_REPO, "main", None))
+
+    assert raised.value is error
 
 
 async def test_import_artifact_creates_pvt(

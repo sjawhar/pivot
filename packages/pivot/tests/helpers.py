@@ -2,9 +2,11 @@
 pipeline.py text, tracked files with no data or removed once tracked, a cache's whole-directory
 trees and a cache register on a read-only mount, git projects that the installed `pivot` runs in,
 the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
-repro --all --keep-going`, sockets, a call that must not wait on a FIFO or a lock, an entry of
-each kind where a path belongs, a cache object swapped once its lookup found it, a copy that must
-not go through userspace, and venvs that CI-only tests install with uv."""
+repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
+that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
+swapped once its lookup found it, a copy that must not go through userspace, values that fail the
+test when they are turned into text, a YAML alias chain that doubles at each level, the characters
+that reorder or break a line, and venvs that CI-only tests install with uv."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -13,9 +15,11 @@ from __future__ import annotations
 import contextlib
 import errno
 import functools
+import gc
 import importlib.util
 import inspect
 import json
+import logging
 import os
 import pathlib
 import re
@@ -26,7 +30,7 @@ import sys
 import textwrap
 import threading
 import typing
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 
 import anyio
 import pytest
@@ -35,10 +39,11 @@ from pivot import cli, compose, discovery, exceptions, project, stage_def
 from pivot import names as stage_names
 from pivot.storage import cache, naming, state, store, track
 from pivot.storage import mounts as mounts_module
+from tests import shell_isolation
 
 if TYPE_CHECKING:
     import types as stdlib_types
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
     from multiprocessing.synchronize import Event
 
     import click.testing
@@ -229,6 +234,33 @@ def ok(proc: subprocess.CompletedProcess[str]) -> str:
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out
     return out
+
+
+@contextlib.contextmanager
+def umask(value: int) -> Generator[None]:
+    """The process umask set to ``value`` inside the block, and the previous umask back after it."""
+    previous = os.umask(value)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+@contextlib.contextmanager
+def collector_paused() -> Iterator[None]:
+    """The cyclic garbage collector off inside the block, and back on after it if it was on.
+
+    It keeps a collection over the objects that earlier tests left out of a timed window. The
+    window counts the route's own computation, but no automatic collection, including one the
+    route's own allocations would trigger.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def git_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
@@ -478,54 +510,209 @@ def no_userspace_copy(*args: object, **kwargs: object) -> None:
     raise AssertionError("the bytes were copied through userspace")
 
 
+# The 11 characters Pivot treats as control characters besides Unicode category Cc: the
+# bidirectional embedding, override and isolate controls reorder the text after them, and the line
+# and paragraph separators break its line.
+LAYOUT_CONTROLS = [
+    pytest.param("\u202a", id="lre"),
+    pytest.param("\u202b", id="rle"),
+    pytest.param("\u202c", id="pdf"),
+    pytest.param("\u202d", id="lro"),
+    pytest.param("\u202e", id="rlo"),
+    pytest.param("\u2066", id="lri"),
+    pytest.param("\u2067", id="rli"),
+    pytest.param("\u2068", id="fsi"),
+    pytest.param("\u2069", id="pdi"),
+    pytest.param("\u2028", id="line-separator"),
+    pytest.param("\u2029", id="paragraph-separator"),
+]
+
+
+def _converted(calls: list[str], conversion: str) -> NoReturn:
+    """Record in ``calls`` that a trap was turned into text by ``conversion``, and fail."""
+    calls.append(conversion)
+    raise AssertionError(f"{conversion}() of a value the code must not turn into text")
+
+
+class TrapMapping(dict[object, object]):
+    """A mapping whose ``str()``, ``repr()`` and ``format()`` each append their name to
+    ``calls``, a list the test owns, and then raise ``AssertionError``. The test asserts ``calls``
+    is empty: ``logging`` catches what a lazy ``%s`` argument raises in its handler and prints it,
+    so the raise alone would not fail the test."""
+
+    calls: list[str]
+
+    def __init__(self, calls: list[str], items: Mapping[object, object]) -> None:
+        super().__init__(items)
+        self.calls = calls
+
+    @override
+    def __str__(self) -> str:
+        return _converted(self.calls, "str")
+
+    @override
+    def __repr__(self) -> str:
+        return _converted(self.calls, "repr")
+
+    @override
+    def __format__(self, format_spec: str) -> str:
+        return _converted(self.calls, "format")
+
+
+class TrapList(list[object]):
+    """A list that records and fails its conversion to text, as ``TrapMapping`` does."""
+
+    calls: list[str]
+
+    def __init__(self, calls: list[str], items: Iterable[object]) -> None:
+        super().__init__(items)
+        self.calls = calls
+
+    @override
+    def __str__(self) -> str:
+        return _converted(self.calls, "str")
+
+    @override
+    def __repr__(self) -> str:
+        return _converted(self.calls, "repr")
+
+    @override
+    def __format__(self, format_spec: str) -> str:
+        return _converted(self.calls, "format")
+
+
+class TrapKey(tuple[object, ...]):
+    """A hashable sequence, as YAML reads a sequence used as a mapping key, that records and
+    fails its conversion to text, as ``TrapMapping`` does."""
+
+    calls: list[str]
+
+    def __new__(cls, calls: list[str], items: Iterable[object]) -> Self:
+        return super().__new__(cls, items)
+
+    def __init__(self, calls: list[str], items: Iterable[object]) -> None:
+        super().__init__()
+        self.calls = calls
+
+    @override
+    def __str__(self) -> str:
+        return _converted(self.calls, "str")
+
+    @override
+    def __repr__(self) -> str:
+        return _converted(self.calls, "repr")
+
+    @override
+    def __format__(self, format_spec: str) -> str:
+        return _converted(self.calls, "format")
+
+
+def doubling_alias_chain(levels: int, leaf: str) -> str:
+    """YAML text of a top-level ``chain`` sequence of ``levels`` anchored lists: ``&l0`` holds the
+    scalar ``leaf`` twice, and each later ``&l<n>`` holds ``*l<n-1>`` twice. An alias of the last,
+    ``*l<levels-1>``, is a list of ``2**levels`` leaves in a text that grows by one line a level;
+    ``str()`` of it writes every leaf."""
+    lines = [f"chain:\n  - &l0 ['{leaf}', '{leaf}']\n"]
+    lines.extend(f"  - &l{level} [*l{level - 1}, *l{level - 1}]\n" for level in range(1, levels))
+    return "".join(lines)
+
+
 def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
     """The `stage_complete` event of each stage a `--jsonl` run reports, by stage."""
     events = jsonl_events(stdout)
     return {event["stage"]: event for event in events if event["type"] == "stage_complete"}
 
 
-def cli_env(home: pathlib.Path, **extra: str) -> dict[str, str]:
+def cli_env(home: pathlib.Path, **extra: str | None) -> dict[str, str]:
     """The environment an installed-CLI test starts a command in.
 
     This process's environment without any ``PIVOT*`` variable (a developer's
-    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command) and
-    without ``VIRTUAL_ENV``, with ``HOME`` set to ``home`` so the developer's global config
-    does not apply, then ``extra``.
+    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command, nor do the
+    suite inputs the test process keeps), without the names in
+    ``shell_isolation.SHELL_VARIABLES_REMOVED``, and with ``HOME`` set to ``home`` so the
+    developer's global config does not apply. Then ``extra``: a string value sets its variable, and
+    ``None`` removes it (a variable already absent stays absent).
     """
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("PIVOT") and key != "VIRTUAL_ENV"
+        if not key.startswith("PIVOT") and key not in shell_isolation.SHELL_VARIABLES_REMOVED
     }
     env["HOME"] = str(home)
-    env.update(extra)
+    for key, value in extra.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
     return env
 
 
 def run_cli(
-    cwd: pathlib.Path, home: pathlib.Path, *argv: str, extra_env: Mapping[str, str] | None = None
+    cwd: pathlib.Path,
+    home: pathlib.Path,
+    *argv: str,
+    extra_env: Mapping[str, str | None] | None = None,
+    stdin: int | None = None,
+    timeout: float = 300,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``argv`` (``pivot`` or a setup command such as ``git``) in ``cli_env(home)``.
 
-    Output is captured as text, with undecodable bytes replaced; the exit code is not checked.
+    ``extra_env`` goes to ``cli_env``: a string value sets its variable, ``None`` removes it.
+    ``stdin`` is the command's standard input (``None`` inherits this process's, or pass
+    ``subprocess.DEVNULL``); a command still running after ``timeout`` seconds is killed and
+    ``subprocess.TimeoutExpired`` raised. Output is captured as text, with undecodable bytes
+    replaced; the exit code is not checked.
     """
     return subprocess.run(
         argv,
         cwd=cwd,
         env=cli_env(home, **(extra_env or {})),
+        stdin=stdin,
         capture_output=True,
         text=True,
         errors="replace",
-        timeout=300,
+        timeout=timeout,
         check=False,
     )
 
 
 def run_pivot(
-    cwd: pathlib.Path, home: pathlib.Path, *args: str, extra_env: Mapping[str, str] | None = None
+    cwd: pathlib.Path,
+    home: pathlib.Path,
+    *args: str,
+    extra_env: Mapping[str, str | None] | None = None,
+    stdin: int | None = None,
+    timeout: float = 300,
 ) -> subprocess.CompletedProcess[str]:
     """Run the installed ``pivot`` with ``args`` in ``cwd``, as ``run_cli`` runs a command."""
-    return run_cli(cwd, home, PIVOT, *args, extra_env=extra_env)
+    return run_cli(cwd, home, PIVOT, *args, extra_env=extra_env, stdin=stdin, timeout=timeout)
+
+
+@contextlib.contextmanager
+def restored_cli_logging() -> Iterator[None]:
+    """Lend the root logger to the CLI's logging setup (``cli._setup_logging``) for the block,
+    then give back the root's handlers and level and the ``watchfiles`` logger's level.
+
+    The root's handlers (pytest's capture among them) leave it first, so the setup's
+    ``logging.basicConfig(force=True)`` does not close them; the handlers the block installed
+    leave it at the end.
+    """
+    root = logging.getLogger()
+    watchfiles_logger = logging.getLogger("watchfiles")
+    saved_handlers = root.handlers[:]
+    saved_level = root.level
+    saved_watchfiles_level = watchfiles_logger.level
+    for handler in saved_handlers:
+        root.removeHandler(handler)
+    try:
+        yield
+    finally:
+        for handler in root.handlers[:]:
+            root.removeHandler(handler)
+        for handler in saved_handlers:
+            root.addHandler(handler)
+        root.setLevel(saved_level)
+        watchfiles_logger.setLevel(saved_watchfiles_level)
 
 
 async def wait_for_socket(socket_path: pathlib.Path, timeout: float = 5.0) -> None:

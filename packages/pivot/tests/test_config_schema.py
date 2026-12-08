@@ -2,6 +2,7 @@ import pydantic
 import pytest
 
 from pivot import config, exceptions
+from pivot.config import models
 
 # --- PivotConfig defaults tests ---
 
@@ -256,7 +257,7 @@ def test_validate_remotes_rejects_unknown_scheme_naming_both_schemes() -> None:
     with pytest.raises(exceptions.ConfigValidationError) as exc_info:
         config.validate_config_value("remotes.origin", "gcs://my-bucket/prefix")
     assert str(exc_info.value) == (
-        "'remotes.origin': Invalid remote URL: gcs://my-bucket/prefix. "
+        "'remotes.origin': Invalid remote URL: gcs://***. "
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
     )
 
@@ -266,14 +267,14 @@ def test_config_load_rejects_unknown_scheme_naming_both_schemes() -> None:
     with pytest.raises(pydantic.ValidationError) as exc_info:
         config.PivotConfig(remotes={"origin": "s3://ok/p", "gcs": "gcs://my-bucket/prefix"})
     assert (
-        "Remote 'gcs': Invalid remote URL: gcs://my-bucket/prefix. "
+        "Remote 'gcs': Invalid remote URL: gcs://***. "
         + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
     ) in str(exc_info.value)
 
 
 _BAD_GS_BUCKET = (
-    "Invalid remote URL: 'gs://Bad_Bucket/x'. Bucket name 'Bad_Bucket' may contain only "
-    + "lowercase letters, digits, '.', '-' and '_', starting and ending with a letter or digit. "
+    "Invalid remote URL: 'gs://***'. The bucket name may contain only lowercase letters, digits, "
+    + "'.', '-' and '_', starting and ending with a letter or digit. "
     + "Expected format: s3://bucket/prefix or gs://bucket/prefix"
 )
 
@@ -372,3 +373,163 @@ def test_is_valid_key_returns_true_for_remotes_pattern() -> None:
 def test_is_valid_key_returns_false_for_unknown_keys() -> None:
     assert config.is_valid_key("unknown.key") is False
     assert config.is_valid_key("foo.bar.baz") is False
+
+
+# --- validate_config_value takes each key's check from the model ---
+
+# A value of each class a config file or a library caller can give
+_VALUE_CLASSES = [
+    "a\0b",
+    "",
+    "x\n",
+    "  ",
+    5,
+    0,
+    -1,
+    "5",
+    "0",
+    "abc",
+    True,
+    1.5,
+    ["a"],
+    {"a": 1},
+    None,
+    b"x",
+    "true",
+    "yes",
+]
+
+
+def _helper_outcome(key: str, value: object) -> tuple[str, object]:
+    """What `validate_config_value` does with ``value`` for ``key``: ``("returns", <the value it
+    returns>)``, or ``("refuses", <its message>)``."""
+    try:
+        return ("returns", config.validate_config_value(key, value))
+    except exceptions.ConfigValidationError as e:
+        return ("refuses", str(e))
+
+
+def _helper_model_refuses(key: str, value: object) -> bool:
+    """Whether the config model refuses ``value`` as the value of the dotted ``key``."""
+    nested: object = value
+    for part in reversed(key.split(".")):
+        nested = {part: nested}
+    try:
+        config.PivotConfig.model_validate(nested)
+    except pydantic.ValidationError:
+        return True
+    return False
+
+
+def test_validate_config_value_refuses_a_cache_dir_holding_a_nul_byte() -> None:
+    """A library caller cannot store a `cache.dir` that every command then refuses."""
+    with pytest.raises(exceptions.ConfigValidationError) as raised:
+        config.validate_config_value("cache.dir", "a\0b")
+    assert str(raised.value) == "'cache.dir': a path holds no NUL byte"
+
+
+def test_validate_config_value_refuses_every_value_the_model_refuses() -> None:
+    """For each key `config set` takes, a value of each class that the config model refuses for
+    that key is refused, so no key has a laxer copy of its rule. It may refuse more."""
+    keys = [*models.CONFIG_KEY_DESCRIPTIONS, "remotes.origin"]
+    model_refuses = [
+        (key, value)
+        for key in keys
+        for value in _VALUE_CLASSES
+        if _helper_model_refuses(key, value)
+    ]
+    accepted = [
+        (key, value) for key, value in model_refuses if _helper_outcome(key, value)[0] == "returns"
+    ]
+    assert model_refuses != [], "The inventory holds no value the model refuses"
+    assert accepted == [], accepted
+
+
+def test_validate_config_value_returns_plain_values() -> None:
+    """`cache.checkout_mode` gives plain text, which the config file's writer can write, not the
+    model's `CheckoutMode` members."""
+    modes = config.validate_config_value("cache.checkout_mode", "hardlink,copy")
+
+    assert isinstance(modes, list), modes
+    assert modes == ["hardlink", "copy"]
+    assert [type(mode) for mode in modes] == [str, str]
+
+
+def test_validate_config_value_refuses_an_empty_state_dir() -> None:
+    """An empty `core.state_dir` is refused, though the model reads it as its default."""
+    with pytest.raises(exceptions.ConfigValidationError) as raised:
+        config.validate_config_value("core.state_dir", "")
+    assert str(raised.value) == "'core.state_dir' must be a path"
+
+
+# Keys whose least value is 1, and keys whose least value is 0
+_POSITIVE_KEYS = [
+    "core.run_history_retention",
+    "remote.jobs",
+    "remote.connect_timeout",
+    "diff.max_rows",
+]
+_NON_NEGATIVE_KEYS = ["remote.retries", "watch.debounce", "display.precision"]
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "outcome"),
+    [
+        *(
+            pytest.param(key, 0, ("refuses", f"'{key}' must be a positive integer"), id=f"{key}-0")
+            for key in _POSITIVE_KEYS
+        ),
+        *(
+            pytest.param(key, value, ("returns", value), id=f"{key}-{value}")
+            for key in _POSITIVE_KEYS
+            for value in (1, 2)
+        ),
+        *(
+            pytest.param(
+                key, -1, ("refuses", f"'{key}' must be a non-negative integer"), id=f"{key}--1"
+            )
+            for key in _NON_NEGATIVE_KEYS
+        ),
+        *(
+            pytest.param(key, value, ("returns", value), id=f"{key}-{value}")
+            for key in _NON_NEGATIVE_KEYS
+            for value in (0, 1)
+        ),
+        pytest.param("core.max_workers", -1, ("returns", -1), id="core.max_workers--1"),
+        pytest.param(
+            "core.max_workers",
+            0,
+            ("refuses", "'core.max_workers': max_workers cannot be 0"),
+            id="core.max_workers-0",
+        ),
+        pytest.param("core.max_workers", 1, ("returns", 1), id="core.max_workers-1"),
+    ],
+)
+def test_validate_config_value_accepts_and_refuses_each_bounded_key_at_its_limit(
+    key: str, value: int, outcome: tuple[str, object]
+) -> None:
+    """Each bounded key takes its least value and the one after it, and refuses the one before
+    it, with its own message."""
+    assert _helper_outcome(key, value) == outcome
+
+
+@pytest.mark.parametrize(
+    ("value", "outcome"),
+    [
+        pytest.param({"gpu": 2}, ("returns", {"gpu": 2}), id="valid"),
+        pytest.param(
+            {"gpu": 0}, ("refuses", "'resources': Input should be greater than 0"), id="capacity-0"
+        ),
+        pytest.param(
+            {"GPU": 1, "gpu": 2},
+            ("refuses", "'resources': resource 'gpu' is declared more than once"),
+            id="name-given-twice",
+        ),
+    ],
+)
+def test_validate_config_value_checks_resources_as_the_model_does(
+    value: dict[str, int], outcome: tuple[str, object]
+) -> None:
+    """`resources` takes a mapping of positive capacities, and refuses a capacity of 0 and a name
+    given twice in any case."""
+    assert _helper_outcome("resources", value) == outcome

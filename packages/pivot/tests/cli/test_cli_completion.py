@@ -10,6 +10,7 @@ import pytest
 
 from pivot import compose, discovery
 from pivot.cli import completion
+from pivot.config import models
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -305,26 +306,6 @@ def test_complete_config_keys_filters_by_prefix(
     assert "core.max_workers" not in values
 
 
-def test_complete_config_keys_includes_local_remotes(
-    tmp_path: Path,
-    mock_ctx: mock.MagicMock,
-    mock_param: mock.MagicMock,
-    mocker: MockerFixture,
-) -> None:
-    """Includes existing remote names from local config."""
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text("remotes:\n  origin: s3://bucket\n")
-    mocker.patch.object(
-        completion,
-        "_get_config_paths",
-        return_value=[tmp_path / "nonexistent.yaml", config_path],
-    )
-
-    result = completion.complete_config_keys(mock_ctx, mock_param, "remotes")
-    values = [item.value for item in result]
-    assert "remotes.origin" in values
-
-
 def test_complete_config_keys_includes_global_remotes(
     tmp_path: Path,
     mock_ctx: mock.MagicMock,
@@ -374,10 +355,11 @@ def test_complete_config_keys_filters_invalid_remote_names(
     mock_param: mock.MagicMock,
     mocker: MockerFixture,
 ) -> None:
-    """Filters out remote names with invalid characters."""
+    """Filters out remote names with invalid characters, a final newline included."""
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "remotes:\n  valid-name: s3://a\n  'has.dot': s3://b\n  'has space': s3://c\n"
+        + '  "origin\\n": s3://d\n'
     )
     mocker.patch.object(
         completion,
@@ -390,6 +372,7 @@ def test_complete_config_keys_filters_invalid_remote_names(
     assert "remotes.valid-name" in values
     assert "remotes.has.dot" not in values
     assert "remotes.has space" not in values
+    assert "remotes.origin\n" not in values
 
 
 def test_complete_config_keys_returns_empty_on_exception(
@@ -401,27 +384,6 @@ def test_complete_config_keys_returns_empty_on_exception(
     mocker.patch.object(completion, "_get_config_keys", side_effect=Exception("boom"))
     result = completion.complete_config_keys(mock_ctx, mock_param, "")
     assert result == []
-
-
-def test_complete_config_keys_handles_malformed_yaml(
-    tmp_path: Path,
-    mock_ctx: mock.MagicMock,
-    mock_param: mock.MagicMock,
-    mocker: MockerFixture,
-) -> None:
-    """Handles malformed YAML gracefully, returns static keys."""
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text("invalid: yaml: [[[")
-    mocker.patch.object(
-        completion,
-        "_get_config_paths",
-        return_value=[config_path],
-    )
-
-    result = completion.complete_config_keys(mock_ctx, mock_param, "cache")
-    values = [item.value for item in result]
-    # Should still return static keys
-    assert "cache.dir" in values
 
 
 def test_complete_config_keys_handles_remotes_not_dict(
@@ -443,6 +405,56 @@ def test_complete_config_keys_handles_remotes_not_dict(
     # Should not crash, returns static keys
     values = [item.value for item in result]
     assert "cache.dir" in values
+
+
+@pytest.mark.parametrize(
+    ("files", "remote_keys"),
+    [
+        pytest.param(
+            {"project.yaml": "remotes:\n  origin: s3://b/p\n"},
+            {"remotes.origin"},
+            id="project-remote",
+        ),
+        pytest.param(
+            {"project.yaml": "remotes:\n  on: s3://b/p\n"},
+            {"remotes.on"},
+            id="yaml-1-1-name",
+        ),
+        pytest.param(
+            {"global.yaml": "remotes:\n  g: s3://g/p\n", "project.yaml": "remotes: [\n"},
+            {"remotes.g"},
+            id="invalid-project-yaml",
+        ),
+        pytest.param({}, set[str](), id="no-files"),
+        pytest.param(
+            {"global.yaml": "remotes:\n  g: s3://g/p\n", "project.yaml": "- ab\n"},
+            {"remotes.g"},
+            id="project-top-level-a-list",
+        ),
+    ],
+)
+def test_complete_config_keys_offers_the_remote_names_each_file_holds(
+    tmp_path: Path,
+    mock_ctx: mock.MagicMock,
+    mock_param: mock.MagicMock,
+    mocker: MockerFixture,
+    files: dict[str, str],
+    remote_keys: set[str],
+) -> None:
+    """Remote names complete as `config set` writes them (YAML 1.2, so `on` is a name), and a
+    file that cannot be used drops only its own remotes."""
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    mocker.patch.object(
+        completion,
+        "_get_config_paths",
+        autospec=True,
+        return_value=[tmp_path / "global.yaml", tmp_path / "project.yaml"],
+    )
+
+    result = completion.complete_config_keys(mock_ctx, mock_param, "")
+
+    assert {item.value for item in result} == set(models.CONFIG_KEY_DESCRIPTIONS) | remote_keys
 
 
 # =============================================================================
@@ -830,7 +842,7 @@ def test_get_config_keys_skips_empty_yaml_file(
 ) -> None:
     """Skips config files with empty/non-dict YAML content (e.g. just a comment)."""
     config_path = tmp_path / "config.yaml"
-    # yaml.safe_load("# just a comment") returns None, not a dict
+    # A file of only a comment parses as an empty document: it holds no remotes
     config_path.write_text("# just a comment\n")
     mocker.patch.object(
         completion,

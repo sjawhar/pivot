@@ -4,11 +4,20 @@ import enum
 import logging
 import os
 import pathlib
+import re
 from typing import TypedDict
 
-from pivot import display, exceptions
+from pivot import exceptions
 
 logger = logging.getLogger(__name__)
+
+# Unicode category Cc: the C0 controls, DEL and the C1 controls. ``has_control_character`` reads
+# it for its one caller, the lock's member-name warning (``storage/lock.py``,
+# ``StageLock.write``), which names each such file name with ``repr()``. It is narrower than
+# ``display.CONTROL_CHARACTER`` on purpose: that rule records a file name holding a character
+# that reorders or breaks a line (U+202E, U+2028) without a warning
+# (``docs/concepts/outputs.md``, "Any character a file name holds is recorded").
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class PathType(enum.StrEnum):
@@ -86,7 +95,7 @@ def recorded_path_error(value: str) -> str | None:
 
 def has_control_character(value: str) -> bool:
     """Whether ``value`` holds a control character (Unicode category Cc: C0, DEL or C1)."""
-    return display.CONTROL_CHARACTER.search(value) is not None
+    return _CONTROL_CHARACTER.search(value) is not None
 
 
 def validate_path(

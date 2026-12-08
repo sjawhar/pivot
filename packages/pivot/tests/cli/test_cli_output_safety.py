@@ -54,6 +54,7 @@ from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
 from pivot.storage import state, track
 from pivot.types import StageExplanation, StageStatus
+from tests import helpers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
@@ -137,6 +138,15 @@ def _write_remote_config(root: pathlib.Path, url: str) -> None:
     )
 
 
+# A cache directory whose name holds ESC: the config model accepts it, and every command reads it
+_ESC_CACHE_DIR = "ca\x1b[31mche"
+
+
+def _write_cache_dir_config(root: pathlib.Path, cache_dir: str) -> None:
+    (root / ".pivot").mkdir(exist_ok=True)
+    (root / ".pivot" / "config.yaml").write_text(yaml.safe_dump({"cache": {"dir": cache_dir}}))
+
+
 # =============================================================================
 # URL credentials
 # =============================================================================
@@ -180,70 +190,72 @@ def test_status_check_imports_warning_hides_the_credential(
     assert _REDACTED_URL in result.stderr, result.stderr
 
 
-def test_remote_list_hides_the_credential_of_a_remote_url(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(["remote", "list"], id="remote-list"),
+        pytest.param(["config", "list"], id="config-list-text"),
+        pytest.param(["config", "list", "--json"], id="config-list-json"),
+    ],
+)
+def test_a_credentialed_remote_url_is_refused_without_its_credential(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, argv: list[str]
 ) -> None:
-    """`pivot remote list` shows the host of a credentialed remote, never its secret."""
+    """A remote URL takes no user-info, so a command that reads the merged config refuses a
+    credentialed one, naming it with its credential hidden, in either format."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _write_remote_config(cwd, f"s3://key:{_SECRET}@bucket/prefix")
+        _write_remote_config(cwd, f"s3://key:{_SECRET}@hidden-bucket/hidden-prefix")
 
-        result = runner.invoke(cli.cli, ["remote", "list"])
+        result = runner.invoke(cli.cli, argv)
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert _SECRET not in result.output, result.output
-    assert "s3://***@bucket/prefix" in result.stdout, result.stdout
+    assert "s3://***" in result.output, result.output
+    assert "hidden-bucket" not in result.output, result.output
 
 
 @pytest.mark.parametrize(
     "argv",
     [
-        pytest.param(["config", "list"], id="list-text"),
-        pytest.param(["config", "list", "--json"], id="list-json"),
         pytest.param(["config", "get", "remotes.origin"], id="get-text"),
         pytest.param(["config", "get", "remotes.origin", "--json"], id="get-json"),
     ],
 )
-def test_config_commands_hide_the_credential_of_a_remote_url(
+def test_config_get_hides_the_credential_of_a_remote_url(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, argv: list[str]
 ) -> None:
-    """Every `pivot config` view of a remote URL hides its credential."""
+    """Raw inspection exits 0 while showing a refused remote URL by its scheme alone."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _write_remote_config(cwd, f"s3://key:{_SECRET}@bucket/prefix")
+        _write_remote_config(cwd, f"s3://key:{_SECRET}@hidden-bucket/hidden-prefix")
 
         result = runner.invoke(cli.cli, argv)
 
     assert result.exit_code == 0, result.output
     assert _SECRET not in result.output, result.output
-    assert "s3://***@bucket/prefix" in result.stdout, result.stdout
+    assert "s3://***" in result.stdout, result.stdout
+    assert "hidden-bucket" not in result.stdout, result.stdout
 
 
-def test_config_set_hides_the_credential_it_echoes(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
-) -> None:
-    """`pivot config set` stores the URL as typed and echoes it redacted."""
-    with isolated_pivot_dir(runner, tmp_path) as cwd:
-        url = f"s3://key:{_SECRET}@bucket/prefix"
-
-        result = runner.invoke(cli.cli, ["config", "set", "remotes.origin", url])
-        stored = yaml.safe_load((cwd / ".pivot" / "config.yaml").read_text())
-
-    assert result.exit_code == 0, result.output
-    assert _SECRET not in result.output, result.output
-    assert "s3://***@bucket/prefix" in result.stdout, result.stdout
-    assert stored["remotes"]["origin"] == url, "the configured URL must keep its credential"
-
-
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param(f"ftp://key:{_SECRET}@bucket/prefix", id="bad-scheme"),
+        pytest.param(f"s3://key:{_SECRET}@bucket/prefix", id="user-info"),
+    ],
+)
 def test_config_set_refuses_an_invalid_url_without_echoing_its_credential(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, url: str
 ) -> None:
-    """The error of a refused remote URL hides the credential it carries."""
-    with isolated_pivot_dir(runner, tmp_path):
-        result = runner.invoke(
-            cli.cli, ["config", "set", "remotes.origin", f"ftp://key:{_SECRET}@bucket/prefix"]
-        )
+    """The error of a refused remote URL hides the credential it carries, and nothing is
+    stored."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        config_file = cwd / ".pivot" / "config.yaml"
+        result = runner.invoke(cli.cli, ["config", "set", "remotes.origin", url])
+        stored = config_file.read_text() if config_file.exists() else ""
 
     assert result.exit_code != 0
     assert _SECRET not in result.output, result.output
+    assert _SECRET not in stored, stored
 
 
 def test_get_remote_status_hides_the_credential_of_the_remote_url(
@@ -265,24 +277,22 @@ def test_get_remote_status_hides_the_credential_of_the_remote_url(
     assert result["url"] == "s3://***@bucket/prefix"
 
 
-def test_doctor_hides_the_credential_of_a_remote_url(
+def test_doctor_refuses_a_credentialed_remote_url_without_its_credential(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """`pivot doctor --remote` shows a redacted URL in text and in its JSONL stream."""
+    """`pivot doctor --remote` refuses a credentialed remote URL, in text and in its JSONL
+    stream, with the credential hidden."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _write_remote_config(cwd, f"s3://key:{_SECRET}@bucket/prefix")
+        _write_remote_config(cwd, f"s3://key:{_SECRET}@hidden-bucket/hidden-prefix")
 
         text = runner.invoke(cli.cli, ["doctor", "--remote"])
         jsonl = runner.invoke(cli.cli, ["doctor", "--remote", "--json"])
 
-    assert _SECRET not in text.output, text.output
-    assert _SECRET not in jsonl.output, jsonl.output
-    values = [
-        json.loads(line)["value"]
-        for line in jsonl.stdout.splitlines()
-        if json.loads(line).get("name") == "remote:origin"
-    ]
-    assert values == ["s3://***@bucket/prefix"], jsonl.stdout
+    for result in (text, jsonl):
+        assert result.exit_code == 1, result.output
+        assert _SECRET not in result.output, result.output
+        assert "s3://***" in result.output, result.output
+        assert "hidden-bucket" not in result.output, result.output
 
 
 # =============================================================================
@@ -351,7 +361,8 @@ def test_status_text_escapes_a_control_character_in_a_tracked_file_path(
 def test_remote_list_escapes_a_control_character_in_a_remote_name(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
-    """A remote name read from `.pivot/config.yaml` is escaped before it is printed."""
+    """A remote name with a control character is not a valid name, so `remote list` fails as
+    `config list` does; the error shows the refused name as `***`, never raw or escaped."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / ".pivot" / "config.yaml").write_text(
             yaml.safe_dump({"remotes": {"ori\x1b[31mgin": "s3://bucket/prefix"}})
@@ -359,36 +370,49 @@ def test_remote_list_escapes_a_control_character_in_a_remote_name(
 
         result = runner.invoke(cli.cli, ["remote", "list"])
 
-    assert result.exit_code == 0, result.output
-    assert _CONTROL.search(result.stdout) is None, repr(result.stdout)
-    assert "ori\\x1b[31mgin" in result.stdout, result.stdout
+    assert result.exit_code == 1, result.output
+    assert _CONTROL.search(result.output) is None, repr(result.output)
+    assert "remotes.***" in result.output, result.output
+    assert "Invalid remote name '***'" in result.output, result.output
+    assert "31mgin" not in result.output, result.output
 
 
-def test_config_list_escapes_a_control_character_in_a_remote_url(
+def test_config_list_escapes_a_control_character_in_a_config_value(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """A config value is escaped before `pivot config list` prints it."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        _write_remote_config(cwd, "s3://bucket/pre\x1b[31mfix")
+        _write_cache_dir_config(cwd, _ESC_CACHE_DIR)
 
         result = runner.invoke(cli.cli, ["config", "list"])
 
     assert result.exit_code == 0, result.output
     assert _CONTROL.search(result.stdout) is None, repr(result.stdout)
-    assert "pre\\x1b[31mfix" in result.stdout, result.stdout
+    assert "cache.dir = ca\\x1b[31mche (local)" in result.stdout.splitlines(), result.stdout
 
 
 def test_a_log_line_cannot_carry_a_control_character_to_the_terminal(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The CLI's log handler escapes every record, whichever module logged it."""
+    """The CLI's log handler escapes every record, whichever module logged it: the warning that
+    names a cache directory with no ignore file holds the ESC of that directory's name, and the
+    terminal gets it escaped."""
+    # The CLI's logging setup takes every handler off the root logger, caplog's among them
+    monkeypatch.setattr(logging.getLogger("pivot"), "handlers", [caplog.handler])
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        (cwd / "pipeline.py").write_text("raise SystemExit\n")
-        _write_remote_config(cwd, "s3://bucket/pre\x1b[31mfix")
+        _write_cache_dir_config(cwd, _ESC_CACHE_DIR)
+        (cwd / _ESC_CACHE_DIR).mkdir()
+        (cwd / "data.txt").write_text("data\n")
 
-        result = runner.invoke(cli.cli, ["--verbose", "config", "list"])
+        result = runner.invoke(cli.cli, ["--verbose", "track", "data.txt"])
 
+    held = [record.getMessage() for record in caplog.records if "\x1b" in record.getMessage()]
+    assert held != [], "No record held the control character, so the handler escaped nothing"
     assert _CONTROL.search(result.stderr) is None, repr(result.stderr)
+    assert "ca\\x1b[31mche has no .gitignore" in result.stderr, result.stderr
 
 
 def test_an_error_message_cannot_carry_a_control_character_to_the_terminal(
@@ -734,7 +758,7 @@ _LONG_ROWS = [
     ),
 ]
 
-_SHORT_ROWS = [
+_ROWS = [
     pytest.param(
         _Row(
             "cannot reach s3://key:secret@bucket/p",
@@ -802,8 +826,8 @@ _SHORT_ROWS = [
         id="url-at-line-end-then-at",
     ),
     pytest.param(_Row("", "", ()), id="empty"),
+    *_LONG_ROWS,
 ]
-_ROWS = [*_SHORT_ROWS, *_LONG_ROWS]
 
 
 def _multi_line(text: str) -> str:
@@ -1212,32 +1236,48 @@ def _helper_absent_rpc_wire() -> list[dict[str, object]]:
     ]
 
 
-def _helper_events_reply(wire: list[dict[str, object]]) -> dict[str, object]:
-    """The reply to ``events_since`` from version 0 of a buffer that holds ``wire``'s events."""
-    events = [{"version": version, "event": event} for version, event in enumerate(wire, start=1)]
-    return {"jsonrpc": "2.0", "result": {"version": len(wire), "events": events}, "id": 1}
+def _helper_events_reply(wire: list[dict[str, object]]) -> list[dict[str, object]]:
+    """The events, each with its version, that a client polling from version 0 gets of a buffer
+    that holds ``wire``'s events."""
+    return [{"version": version, "event": event} for version, event in enumerate(wire, start=1)]
 
 
 def _drive_rpc_events(text: str | None, env: _Env) -> _Shown:
     """Buffer an event of each kind that holds ``text`` (with no text, events that leave out each
-    optional reason, error and explanation) and read them back as a client polls. A stage's own
-    output line is sent as the stage printed it, as on the console, so no secret is looked for in
-    it."""
+    optional reason, error and explanation) and read them back as a client polls: from version 0,
+    then from the version of the last event each reply held, until a reply holds none (a reply
+    holds at most 1 MiB, so long texts come in more than one). Each reply must move the version
+    forward, so a reply that repeats events fails instead of polling forever. A stage's own
+    output line is sent as the stage printed it, as on the console, so no secret is looked for
+    in it."""
     events = _helper_absent_rpc_events() if text is None else _helper_rpc_events(text)
     buffer = agent_rpc.EventBuffer()
     for event in events:
         buffer.handle_sync(event)
     handler = agent_rpc.AgentRpcHandler(engine=MagicMock(), event_buffer=buffer)
-    request: dict[str, object] = {
-        "jsonrpc": "2.0",
-        "method": "events_since",
-        "params": {"version": 0},
-        "id": 1,
-    }
-    reply = _drive_rpc(handler, request, env)
-    polled = cast("list[dict[str, dict[str, object]]]", _dig(reply.printed[0], "result", "events"))
-    reasons = [item for item in polled if item["event"]["type"] != "log_line"]
-    return reply._replace(inputs=[events], output=repr(reasons))
+    polled = list[dict[str, object]]()
+    version = 0
+    while True:
+        request: dict[str, object] = {
+            "jsonrpc": "2.0",
+            "method": "events_since",
+            "params": {"version": version},
+            "id": 1,
+        }
+        reply = _drive_rpc(handler, request, env)
+        batch = cast("list[dict[str, object]]", _dig(reply.printed[0], "result", "events"))
+        if not batch:
+            break
+        last = batch[-1]["version"]
+        assert isinstance(last, int) and last > version, (
+            f"the reply from version {version} ends at version {last!r}, not after it"
+        )
+        polled.extend(batch)
+        version = last
+    reasons = [
+        item for item in polled if cast("dict[str, object]", item["event"])["type"] != "log_line"
+    ]
+    return _Shown(printed=[polled], inputs=[events], stream="", output=repr(reasons))
 
 
 def _want_rpc_events(shown: str | None, text: str | None) -> _Wanted:
@@ -1827,10 +1867,7 @@ def test_reason_without_url_credentials_is_unchanged(
     assert _shows(shown, unchanged) or _shows(shown, hidden), (shown, unchanged, hidden)
 
 
-# Every row but the two long ones: Rich's highlighting of the console's detail lines takes time
-# that grows with the square of the line's length (minutes for 200,000 characters); the helper is
-# not the cause
-@pytest.mark.parametrize("row", _SHORT_ROWS)
+@pytest.mark.parametrize("row", _ROWS)
 async def test_console_reason_still_hides_url_credentials(row: _Row) -> None:
     """The console report of a failed stage prints its reason with each URL user-info hidden."""
     output = io.StringIO()
@@ -1864,9 +1901,9 @@ async def test_console_reason_still_hides_url_credentials(row: _Row) -> None:
 # =============================================================================
 
 
-# The pattern Pivot 0.12.8 redacted with, copied here on purpose as the reference: the helper
-# must hide exactly what it hid
-_OLD_URL_USER_INFO = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)[^/?# ]*@")
+# The reference: the helper's pattern without its lookbehind and leading-digits group, which
+# exist only for speed and must change no match, so the helper hides exactly what this hides
+_REFERENCE_URL_USER_INFO = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)[^/ ]*@")
 
 # The reference takes time in the square of a run of scheme characters, so a long text is
 # compared on its last characters: they keep its URL and a run long enough to matter
@@ -1883,12 +1920,13 @@ _AFFIX = st.lists(
 @hypothesis.settings(max_examples=100, deadline=None, derandomize=True, database=None)
 @hypothesis.given(prefix=_AFFIX, suffix=_AFFIX)
 @hypothesis.example(prefix="", suffix="")
-def test_redaction_matches_the_0_12_8_pattern(row: _Row, prefix: str, suffix: str) -> None:
+def test_redaction_matches_the_reference_pattern(row: _Row, prefix: str, suffix: str) -> None:
     """Whatever text comes before and after a row's text, the helper hides exactly what the
-    0.12.8 pattern hid, and keeps every other character."""
+    reference pattern hides, and keeps every other character."""
     text = prefix + row.text[-_COMPARED_LENGTH:] + suffix
 
-    assert display.redact_url_credentials(text) == _OLD_URL_USER_INFO.sub(r"\1***@", text)
+    redacted = display.redact_url_credentials(text)
+    assert redacted == _REFERENCE_URL_USER_INFO.sub(r"\1***@", text), text
 
 
 # Beside the long rows, runs that mix letters with digits, "+", "." and "-": a lookbehind that
@@ -1908,9 +1946,10 @@ def test_redaction_matches_the_0_12_8_pattern(row: _Row, prefix: str, suffix: st
 def test_redaction_time_is_linear(row: _Row) -> None:
     """A run of 200,000 scheme characters is redacted in under a second: the time grows with the
     run's length, not with its square."""
-    start = time.perf_counter()
-    redacted = display.redact_url_credentials(row.text)
-    elapsed = time.perf_counter() - start
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        redacted = display.redact_url_credentials(row.text)
+        elapsed = time.perf_counter() - start
 
     assert elapsed < 1.0, f"took {elapsed:.1f} s"
     assert redacted == row.expected

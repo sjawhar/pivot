@@ -69,6 +69,9 @@ Changes that trigger re-runs:
 Changes that do **not** trigger re-runs:
 
 - Files written by stages (output filtering)
+- A file that no stage reads and that watch mode does not treat as code or configuration,
+  such as a log of the watch session's own output (`pivot repro --watch > watch.log 2>&1` in
+  the project root): it starts nothing, and without `--verbose` it prints nothing
 - Files inside a directory declared with `pipeline.input()` that `.pivotignore` names, since
   the directory's hash leaves them out (see
   [Directory inputs and `.pivotignore`](../concepts/dependencies.md#directory-inputs-and-pivotignore))
@@ -110,6 +113,7 @@ The default is 300ms, configurable via `pivot config set watch.debounce <ms>`.
 | `pivot repro --watch` | Plain text — stage status printed to terminal |
 | `pivot repro --watch --tui` | Interactive TUI with panels and keyboard navigation |
 | `pivot repro --watch --jsonl` | JSONL stream — one JSON object per event (for tooling) |
+| `pivot repro --watch --serve --jsonl` | The same JSONL stream as `--watch --jsonl`, with the [RPC socket](#serve-mode) |
 | `pivot repro --watch --show-output` | Plain text with stage stdout/stderr streamed live |
 
 ## Serve Mode
@@ -127,6 +131,20 @@ whole process group) shuts the `pivot` command's server down, removes the socket
 Run in-process through `pivot.cli.main()`, serve leaves the caller's signal handlers alone, so
 the caller decides what SIGTERM does.
 
+A client can stay silent for any length of time; the server closes a connection only in the cases of the [connection rule](../architecture/agent-server.md#protocol).
+
+One server serves the socket of a project. While a server answers on the socket, a second `pivot repro --watch --serve` in the same project exits 1 before it starts a worker, and its message names the socket. A `pivot repro --tui`, `pivot run --tui` or `pivot repro --watch --tui` in that project does the same. The first server keeps its socket and its clients. When no server listens on the socket, for example after a SIGKILL, the new server removes the old socket file and starts.
+
+What a client can rely on:
+
+- `run` with `"return_run_id": true` replies with the id of its run, and every event of that run carries that id in its `run_id` field. [Waiting on a run](../architecture/agent-server.md#waiting-on-a-run) tells how to find the end of the run, also after an edit that leaves `pipeline.py` broken.
+- `status` names the running and pending stages of the run in progress.
+- `set_on_error` sets the error mode of each run that starts after its reply, the runs that file changes start included. The run in progress keeps its mode.
+- `events_since` sends at most 1 MiB in each reply. To get the next events, poll again from the reply's `version`. An event too large for one reply comes with its long text values shortened, or as an `engine_diagnostic` event in its place.
+- A line that holds only white space gets no reply. Any other line that is not JSON, or not a valid JSON-RPC 2.0 request object, gets an error reply with `"id": null`. A notification (a request without an `id` member) gets no reply.
+
+[Agent Server](../architecture/agent-server.md) describes each method.
+
 ## Error Handling
 
 By default, watch mode stops on the first failure (`--fail-fast`). Use `--keep-going` to continue running independent stages after a failure — only downstream dependents of the failed stage are skipped:
@@ -142,6 +160,7 @@ If a stage reads an input file that does not exist yet, for example because you 
 - **Keep stages small.** Smaller stages mean faster feedback loops — only the changed part re-runs.
 - **Split data loading from processing.** Expensive data reads cached separately from the logic you're iterating on.
 - **Use `--no-commit` during exploration.** Skip writing lock files while you're experimenting, then `pivot commit` when you're satisfied.
+- **Keep a watch log out of input directories.** A file inside a directory declared with `pipeline.input()` is an input of that directory's consumer, so the lines the session writes to a log there rerun the consumer.
 
 ## Related
 

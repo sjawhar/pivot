@@ -28,11 +28,26 @@ import click.testing
 import pytest
 from moto import server as moto_server
 
-from pivot import discovery, installed_distributions, project
-from pivot.compose import Pipeline
-from pivot.config import io as config_io
-from pivot.executor import core as executor_core
-from pivot.registry import PipelineLike, StageRegistry
+# shell_isolation.py runs before the first `from pivot` below: pivot.metrics reads PIVOT_METRICS
+# when it is imported. pivot-tui's conftest loads it under the same name, so in a run of both
+# suites in one process both conftests bind the fixtures of one module.
+_SHELL_ISOLATION = "pivot_tests_shell_isolation"
+if _SHELL_ISOLATION not in sys.modules:
+    _spec = importlib.util.spec_from_file_location(
+        _SHELL_ISOLATION, pathlib.Path(__file__).with_name("shell_isolation.py")
+    )
+    assert _spec is not None and _spec.loader is not None
+    sys.modules[_SHELL_ISOLATION] = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(sys.modules[_SHELL_ISOLATION])
+sys.modules[_SHELL_ISOLATION].isolate_from_shell(os.environ)
+isolate_session_home = sys.modules[_SHELL_ISOLATION].isolate_session_home
+isolate_home = sys.modules[_SHELL_ISOLATION].isolate_home
+
+from pivot import discovery, installed_distributions, project  # noqa: E402
+from pivot.compose import Pipeline  # noqa: E402
+from pivot.config import io as config_io  # noqa: E402
+from pivot.executor import core as executor_core  # noqa: E402
+from pivot.registry import PipelineLike, StageRegistry  # noqa: E402
 
 _tests_dir = pathlib.Path(__file__).parent
 if str(_tests_dir) not in sys.path:
@@ -221,17 +236,6 @@ def mock_discovery(
 def test_registry() -> StageRegistry:
     """Provide a fresh StageRegistry for tests that need direct registry access."""
     return StageRegistry()
-
-
-@pytest.fixture
-def clean_registry() -> None:
-    """No-op fixture for backwards compatibility.
-
-    Previously cleared the global REGISTRY between tests.
-    Now that REGISTRY is removed, this is kept for tests that still use
-    @pytest.mark.usefixtures("clean_registry") - they can be gradually updated.
-    """
-    pass
 
 
 _PIVOT_LOGGERS = ("pivot", "pivot.project", "pivot.executor", "pivot.registry", "")

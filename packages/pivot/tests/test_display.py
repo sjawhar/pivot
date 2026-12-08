@@ -1,16 +1,23 @@
-"""Unit tests for pivot.display: URL redaction, control escaping, strict JSON."""
+"""Unit tests for pivot.display: URL redaction, control escaping, Rich text, strict JSON."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import pathlib
-import re
+import subprocess
+import sys
+import time
 from typing import TYPE_CHECKING
 
+import hypothesis
 import pytest
+import rich.text
+from hypothesis import strategies as st
 
 from pivot import display
+from tests import helpers, rich_text_rows
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -59,6 +66,19 @@ if TYPE_CHECKING:
             "ssh://***@github.com/org/repo.git",
             id="ssh-url-user-info",
         ),
+        # The passwords hold "not-a-secret", which the push's public leak check takes as a
+        # placeholder; the "?" or "#" after it is inside the password all the same
+        pytest.param(
+            "s3://user:not-a-secret?x@bucket/x",
+            "s3://***@bucket/x",
+            id="question-mark-in-password",
+        ),
+        pytest.param(
+            "s3://user:not-a-secret#x@bucket/x", "s3://***@bucket/x", id="hash-in-password"
+        ),
+        pytest.param(
+            "https://host?x=a@b", "https://***@b", id="at-in-query-before-any-slash-hidden"
+        ),
     ],
 )
 def test_redact_url_credentials_replaces_user_info(text: str, expected: str) -> None:
@@ -98,6 +118,48 @@ def test_redact_url_credentials_keeps_a_credential_whole_across_a_carriage_retur
 
 
 # =============================================================================
+# redact_remote_url
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        pytest.param("s3://bucket/prefix", "s3://***", id="plain-bucket"),
+        pytest.param(
+            "s3://arn:aws:s3:us-west-2:123456789012:accesspoint:myap/x",
+            "s3://***",
+            id="accesspoint-arn",
+        ),
+        pytest.param("s3://u:SEC RET@bucket/x", "s3://***", id="user-info"),
+        pytest.param("s3:///u:SEC RET@bucket/x", "s3://***", id="empty-bucket"),
+        pytest.param("ftp://u:SEC RET@host/x", "ftp://***", id="other-scheme"),
+    ],
+)
+def test_redact_remote_url_shows_only_a_scheme(url: str, shown: str) -> None:
+    """Whatever follows the scheme, no text of it shows: the helper does not decide acceptance."""
+    assert display.redact_remote_url(url) == shown, "A refused URL must show its scheme alone"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param(" s3://u:SEC RET@bucket/x", id="leading-space"),
+        pytest.param("\ts3://u:SEC RET@bucket/x", id="leading-tab"),
+        pytest.param("u:SEC RET@bucket/x", id="no-scheme-separator"),
+        pytest.param("s3:/u:SEC RET@bucket/x", id="one-slash-after-scheme"),
+        pytest.param("u:not-a-secret@bucket/s3://x", id="at-before-separator"),
+        pytest.param("not-a-remote", id="no-scheme"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_redact_remote_url_shows_nothing_without_a_scheme(url: str) -> None:
+    """Text whose part before its first ``://`` is not a scheme, or that has no ``://``, shows
+    as ``***``."""
+    assert display.redact_remote_url(url) == "***", "Text with no scheme must show nothing"
+
+
+# =============================================================================
 # escape_control
 # =============================================================================
 
@@ -125,10 +187,82 @@ def test_escape_control_keep_newlines_keeps_only_newlines() -> None:
     assert display.escape_control("a\nb\tc\x1bd", keep_newlines=True) == "a\nb\\x09c\\x1bd"
 
 
+# The code points Pivot treats as control characters: Unicode category Cc (the C0 controls, DEL
+# and the C1 controls), and the 11 that reorder or break a line (`helpers.LAYOUT_CONTROLS`)
+_CONTROL_CODE_POINTS = frozenset(
+    {
+        *range(0x20),
+        *range(0x7F, 0xA0),
+        *range(0x202A, 0x202F),
+        *range(0x2066, 0x206A),
+        0x2028,
+        0x2029,
+    }
+)
+
+
 def test_escape_control_output_holds_no_control_character() -> None:
-    every_control = "".join(chr(code) for code in [*range(0x20), 0x7F, *range(0x80, 0xA0)])
+    every_control = "".join(chr(code) for code in sorted(_CONTROL_CODE_POINTS))
     escaped = display.escape_control(every_control)
-    assert re.search(r"[\x00-\x1f\x7f-\x9f]", escaped) is None, escaped
+    assert [char for char in escaped if ord(char) in _CONTROL_CODE_POINTS] == [], escaped
+
+
+def test_the_control_set_is_c0_del_c1_and_the_eleven_layout_characters() -> None:
+    """Over every code point, the set the control pattern takes is exactly the 65 of category Cc
+    and the 11 that reorder or break a line: no mark, joiner or soft hyphen."""
+    taken = {
+        code
+        for code in range(sys.maxunicode + 1)
+        if display.CONTROL_CHARACTER.fullmatch(chr(code)) is not None
+    }
+    assert len(_CONTROL_CODE_POINTS) == 76
+    assert taken == _CONTROL_CODE_POINTS, [
+        f"U+{code:04X}" for code in sorted(taken ^ _CONTROL_CODE_POINTS)
+    ]
+
+
+@pytest.mark.parametrize("keep_newlines", [False, True], ids=["one-line", "keep-newlines"])
+@pytest.mark.parametrize("character", helpers.LAYOUT_CONTROLS)
+def test_escape_control_writes_each_layout_control_as_a_unicode_escape(
+    character: str, keep_newlines: bool
+) -> None:
+    r"""A character that reorders or breaks a line is written as a backslash, `u` and four
+    lower-case hex digits (`\u202e`), also where newlines are kept."""
+    escaped = display.escape_control(f"a{character}b", keep_newlines=keep_newlines)
+    assert escaped == f"a\\u{ord(character):04x}b", escaped
+
+
+@pytest.mark.parametrize("character", helpers.LAYOUT_CONTROLS)
+def test_each_reader_of_the_control_set_treats_a_layout_control_as_a_control(
+    character: str,
+) -> None:
+    """A log line, a renderable and a remote name never carry a character that reorders or breaks
+    a line: the first two escape it, and a name holding it shows as ***."""
+    text = f"a{character}b"
+    assert character not in display.safe_message(text), display.safe_message(text)
+    assert character not in display.escape_markup(text), display.escape_markup(text)
+    assert display.redact_remote_name(text) == "***"
+
+
+@pytest.mark.parametrize("keep_newlines", [False, True], ids=["one-line", "keep-newlines"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("a\u200eb", id="left-to-right-mark"),
+        pytest.param("a\u200fb", id="right-to-left-mark"),
+        pytest.param("a\u061cb", id="arabic-letter-mark"),
+        pytest.param("a\u200db", id="zero-width-joiner"),
+        pytest.param("a\u00adb", id="soft-hyphen"),
+        pytest.param("שלום", id="hebrew-text"),
+    ],
+)
+def test_escape_control_keeps_marks_joiners_soft_hyphens_and_rtl_text(
+    text: str, keep_newlines: bool
+) -> None:
+    """The format characters ordinary text holds, and right-to-left text, stay as written, and a
+    remote name holding them shows as written."""
+    assert display.escape_control(text, keep_newlines=keep_newlines) == text
+    assert display.redact_remote_name(text) == text
 
 
 def test_safe_message_escapes_then_redacts() -> None:
@@ -139,6 +273,161 @@ def test_safe_message_escapes_then_redacts() -> None:
 
 def test_escape_markup_escapes_controls_and_markup() -> None:
     assert display.escape_markup("a\x1b[1m[bold]") == "a\\x1b[1m\\[bold]"
+
+
+# =============================================================================
+# rich_text
+# =============================================================================
+
+_SETTINGS = hypothesis.settings(max_examples=500, deadline=None, derandomize=True, database=None)
+_SECONDS = 1.0
+
+
+@dataclasses.dataclass(frozen=True)
+class _Place:
+    """A place a text stands in a line Pivot builds with ``Text.assemble``, and what the console
+    prints there.
+
+    ``before`` and ``after`` are Pivot's own parts around the text, ``style`` is the style
+    ``rich_text`` gives the text and ``line_style`` the style of the whole line. The console
+    prints the runs of ``printed_before``, then the text in the SGR parameters
+    ``printed_style``, then the runs of ``printed_after``.
+    """
+
+    before: tuple[tuple[str, str], ...]
+    style: str
+    after: tuple[tuple[str, str], ...]
+    line_style: str
+    printed_before: tuple[tuple[str, str], ...]
+    printed_style: str
+    printed_after: tuple[tuple[str, str], ...]
+
+
+_PLACES = {
+    # Nothing after the text, as an engine diagnostic's message stands
+    "end": _Place(
+        before=(("⚠ Engine diagnostic:", "yellow bold"), (" ", "")),
+        style="",
+        after=(),
+        line_style="",
+        printed_before=(("⚠ Engine diagnostic:", "1;33"), (" ", "")),
+        printed_style="",
+        printed_after=(),
+    ),
+    # The text's style closes right after it, as a streamed output line's does
+    "close": _Place(
+        before=(("[demo/s1] ", "dim"),),
+        style="dim",
+        after=((" ok", ""),),
+        line_style="",
+        printed_before=(("[demo/s1] ", "2"),),
+        printed_style="2",
+        printed_after=((" ok", ""),),
+    ),
+    # A styled text starts right after it, as a search match does
+    "open": _Place(
+        before=(("before ", ""),),
+        style="",
+        after=(("def", "bold yellow"),),
+        line_style="",
+        printed_before=(("before ", ""),),
+        printed_style="",
+        printed_after=(("def", "1;33"),),
+    ),
+    # The text is inside the line's style, with Pivot's words on both sides
+    "inside": _Place(
+        before=(("before ", ""),),
+        style="bold",
+        after=((" after", ""),),
+        line_style="yellow",
+        printed_before=(("before ", "33"),),
+        printed_style="1;33",
+        printed_after=((" after", "33"),),
+    ),
+}
+
+
+def _helper_line(text: rich.text.Text, place: _Place) -> rich.text.Text:
+    """``text`` at ``place`` in a line of Pivot's."""
+    return rich.text.Text.assemble(*place.before, text, *place.after, style=place.line_style)
+
+
+def _helper_expected(shown: str, place: _Place) -> list[tuple[str, str]]:
+    """The runs the console must print for a text that shows as ``shown`` at ``place``."""
+    return rich_text_rows.merged(
+        [*place.printed_before, (shown, place.printed_style), *place.printed_after]
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "shown", "place"),
+    [
+        pytest.param(row.text, row.shown, _PLACES[place], id=f"{row.row}-{place}")
+        for row in rich_text_rows.ROWS
+        for place in row.places
+    ],
+)
+def test_rich_text_prints_each_row_as_given(text: str, shown: str, place: _Place) -> None:
+    """Each character of the text prints, none added or dropped and none read as a tag or an
+    emoji code, in the text's style, and Pivot's own parts after it print in theirs."""
+    printed = rich_text_rows.printed(_helper_line(display.rich_text(text, place.style), place))
+
+    assert rich_text_rows.runs(printed) == _helper_expected(shown, place), (
+        "the text and the styles after it, as the console printed them"
+    )
+
+
+@_SETTINGS
+@hypothesis.given(text=st.text(st.characters(exclude_characters="\\[:")))
+def test_rich_text_prints_as_the_escaped_markup_on_every_other_text(text: str) -> None:
+    """A text with no backslash, no ``[`` and no ``:`` holds no escape, no tag and no emoji code,
+    and prints as its escaped markup line prints: the same characters in the same styles."""
+    markup = rich_text_rows.printed(f"[dim red]{display.escape_markup(text)}[/dim red]")
+
+    assert rich_text_rows.runs(
+        rich_text_rows.printed(display.rich_text(text, "dim red"))
+    ) == rich_text_rows.runs(markup), f"{text!r} prints otherwise than its escaped markup line"
+
+
+def test_rich_text_prints_200000_backslashes_in_under_a_second() -> None:
+    """The run before a closing style: a run Rich's own markup parse reads in time in its
+    square."""
+    place = _PLACES["close"]
+
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        printed = rich_text_rows.printed(
+            _helper_line(display.rich_text(rich_text_rows.BACKSLASHES, place.style), place)
+        )
+        seconds = time.perf_counter() - start
+
+    assert seconds < _SECONDS, f"printing took {seconds:.2f} s"
+    assert rich_text_rows.runs(printed) == _helper_expected(rich_text_rows.BACKSLASHES, place), (
+        "the backslashes print whole, and the style after them applies"
+    )
+
+
+def test_rich_text_puts_the_linear_patterns_in_rich() -> None:
+    """A fresh interpreter that calls only ``display.rich_text`` searches with the linear forms of
+    Rich's tag and line-end patterns (``pivot.rich_patterns``).
+
+    The probe reads Rich's two patterns right after the call, before it imports ``rich_patterns``
+    itself, so its own import cannot put them in place.
+    """
+    probe = (
+        "import rich.markup, rich.text; from pivot import display; "
+        "display.rich_text('x', 'dim'); "
+        "tags, whitespace = rich.markup.RE_TAGS, rich.text._re_whitespace; "
+        "from pivot import rich_patterns; "
+        "print(tags is rich_patterns.LINEAR_TAGS, "
+        "whitespace is rich_patterns.LINEAR_TRAILING_WHITESPACE)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], stdout=subprocess.PIPE, text=True, check=True, timeout=60
+    )
+    assert result.stdout.split() == ["True", "True"], (
+        f"the tag pattern, then the line-end pattern, is the linear form: {result.stdout!r}"
+    )
 
 
 # =============================================================================

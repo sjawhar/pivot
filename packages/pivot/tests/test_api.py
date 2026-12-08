@@ -318,6 +318,10 @@ def test_manifest_value_reads_a_decorated_functions_default_through_its_wrapper(
         "dep:data:func:pipeline.helper",
         "out:demo/make:schema:const:pipeline.SCALE",
         "out:keyed/make:left:func:pipeline.decorate",
+        # A loader method's key with a newline after it is no loader method's key
+        "dep:data:loader:pivot.loaders.JSON:load\n",
+        "dep:data:loader:pivot.loaders.JSON:save\n",
+        "dep:data:loader:pivot.loaders.JSON:empty\n",
     ],
 )
 def test_manifest_value_refuses_a_key_no_object_gives(key: str) -> None:

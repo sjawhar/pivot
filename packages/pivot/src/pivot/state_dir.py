@@ -83,9 +83,10 @@ class LockOrdering(typing.TypedDict):
     """What one record keeps to tell which of a stage's two locks is current.
 
     A lock in both of a project's state directories is ordered by the run records of both
-    databases (``lock.resolve_stage_lock_path``). The record keeps what that reads, so a command
-    opens each database at most once, lists its runs once, and, while nothing writes, orders
-    every stage without a database transaction.
+    databases (``lock.resolve_stage_lock_path``), except that during a run a stage whose lock
+    that run wrote takes that lock. The record keeps what that reads, so a command opens each
+    database at most once, lists its runs once, and, while nothing writes, orders every stage
+    without a database transaction.
     """
 
     # Each state directory's database, opened read-only at most once per record by the process
@@ -97,9 +98,15 @@ class LockOrdering(typing.TypedDict):
     # ``--watch`` session.
     views: dict[tuple[str, ...], OrderingView]
     # Per lock in the configured directory: what its answer was read from (both lock files'
-    # identities and both databases' last committed writes) and whether the other directory's
-    # lock is the current one. A changed file or any write reads the answer again.
+    # identities, both databases' last committed writes and the stage's ``written`` entry) and
+    # whether the other directory's lock is the current one. A changed file, any write or a
+    # changed entry reads the answer again.
     decisions: dict[str, tuple[object, bool]]
+    # Per stage name, the state directory whose lock the run under way wrote for it, as the
+    # engine named it (``lock.record_lock_written``): the lock there is current for the rest of
+    # the run, the order comparing real paths. Set after a result's writes are applied, cleared
+    # when a run starts and when it ends, so empty outside a run.
+    written: dict[str, str]
     # Configured state directories with a stage whose ``.pivot`` lock is not the current one; the
     # notice naming every such lock is printed once, when the record ends.
     stale: set[pathlib.Path]
@@ -719,6 +726,7 @@ def begin_invocation(
                 databases=dict[str, list[tuple[int, int, "StateDB"]]](),
                 views=dict[tuple[str, ...], OrderingView](),
                 decisions=dict[str, tuple[object, bool]](),
+                written=dict[str, str](),
                 stale=set[pathlib.Path](),
             ),
             recorded_locks=dict[
@@ -977,10 +985,12 @@ def _has_runtime_state(state_dir: pathlib.Path) -> bool:
 
 
 def current_state_dir() -> pathlib.Path | None:
-    """The project's state directory, or None when the configured value cannot be used."""
+    """The project's state directory, or None when the configured value cannot be used or the
+    project file is not UTF-8 (the read of ``config.io`` that follows then refuses that file in
+    one line naming it)."""
     try:
         return get_state_dir()
-    except exceptions.ConfigError:
+    except (exceptions.ConfigError, UnicodeDecodeError):
         return None
 
 
@@ -1009,12 +1019,21 @@ def transition_local_state_dir(old_state_dir: pathlib.Path | None) -> list[str]:
 
 
 def global_state_dir_refusal() -> str:
-    """The refusal of a global ``core.state_dir`` write, worded as the ignored-value warning."""
+    """The refusal of a global ``core.state_dir`` write, worded as the ignored-value warning.
+
+    A project file that is not UTF-8 raises ``config_files.not_utf8_error`` naming it: whether
+    the project sets its own value cannot be read.
+    """
     try:
         root: pathlib.Path | None = project.get_project_root()
     except exceptions.ProjectNotInitializedError:
         root = None
-    shadowed = root is not None and state_dir_is_configured(root)
+    shadowed = False
+    if root is not None:
+        try:
+            shadowed = state_dir_is_configured(root)
+        except UnicodeDecodeError as e:
+            raise config_files.not_utf8_error(root / ".pivot" / "config.yaml") from e
     return ignored_global_state_dir_message(
         config_files.get_global_config_path(), root, shadowed=shadowed
     )

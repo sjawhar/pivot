@@ -437,6 +437,28 @@ _052_EXIT_CODES: dict[str, dict[str, int]] = {
     },
 }
 
+# The exit codes this build gives on purpose where 0.5.2's differ, by (case, command).
+_RULED_EXIT_CODES: dict[tuple[str, str], int] = {
+    # Rulings: `show` exits 0 where the base project's run is in `.pivot` and the directory 0.5.2
+    # reads holds none, where 0.5.2 finds no runs and exits 1: it reads a run that exists and
+    # creates no state. Under '', 0.5.2 reads the project root. Under an unwritable `s1` holding
+    # only an empty database, Pivot reads the runs of both state directories; every other command
+    # there keeps 0.5.2's code, `checkout`'s 1 included.
+    ("empty", "show"): 0,
+    ("unwritable-empty-database", "show"): 0,
+    # Ruling: `status` reads the hash cache read-only and best-effort, so a configured path whose
+    # parent is read-only, or that runs through a regular file, does not fail it; 0.5.2 exits 1.
+    ("regular-file", "status"): 0,
+    ("read-only-parent", "status"): 0,
+    # Ruling: `remote list` reads the merged configuration, as `config list` and `push` do, so a
+    # config file that does not parse, or whose `core.state_dir` is not a string, fails it in one
+    # `Error:` line. 0.5.2 read the remotes alone and exited 0.
+    ("invalid-yaml", "remote"): 1,
+    ("integer", "remote"): 1,
+    ("boolean", "remote"): 1,
+    ("hex", "remote"): 1,
+}
+
 
 def _build_base(directory: pathlib.Path, pivot: str) -> pathlib.Path:
     """A committed project that ``pivot`` has reproduced, beside its own HOME."""
@@ -512,19 +534,7 @@ def test_command_exits_as_on_052(
     result = helpers.run_pivot(root, home, *_COMMANDS[command])
     output = result.stdout + result.stderr
     assert "Traceback" not in output, output
-    # Rulings (coordinator): `show` exits 0 where the base project's run is in `.pivot` and the
-    # directory 0.5.2 reads holds none, where 0.5.2 finds no runs and exits 1: it reads a run that
-    # exists and creates no state. Under '', 0.5.2 reads the project root (11:16Z). Under an
-    # unwritable `s1` holding only an empty database, Pivot reads the runs of both state
-    # directories (10-28); every other command there keeps 0.5.2's code, `checkout`'s 1 included.
-    show_reads_pivot_runs = command == "show" and case in {"empty", "unwritable-empty-database"}
-    # Ruling (coordinator, 10-28): #516 makes `status` read the hash cache read-only and
-    # best-effort, so a configured path whose parent is read-only, or that runs through a regular
-    # file, no longer fails it. Main 27488ddc exits 0 there too; 0.5.2 exits 1.
-    status_reads_no_state = command == "status" and case in {"regular-file", "read-only-parent"}
-    expected = (
-        0 if show_reads_pivot_runs or status_reads_no_state else _052_EXIT_CODES[case][command]
-    )
+    expected = _RULED_EXIT_CODES.get((case, command), _052_EXIT_CODES[case][command])
     assert result.returncode == expected, output
     if result.returncode != 0:
         errors = [line for line in result.stderr.splitlines() if line.startswith("Error")]

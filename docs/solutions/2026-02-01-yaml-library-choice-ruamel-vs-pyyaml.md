@@ -83,7 +83,7 @@ except AttributeError:
 
 ### One reader for config files
 
-Every read of a file that `config set` writes (`.pivot/config.yaml`, `~/.config/pivot/config.yaml`) goes through the ruamel loader in `config_files.py` (`read_config_file_value`, and `config/io.py`'s `load_config_file` and `parse_config_yaml` on top of it), never PyYAML. That includes a read-only lookup of one key, such as `core.state_dir` in `state_dir.state_dir_for`.
+Every read of a file that `config set` writes (`.pivot/config.yaml`, `~/.config/pivot/config.yaml`) goes through the ruamel loader in `config_files.py` (`read_config_file_value`, `load_yaml`, and `config/io.py`'s `load_config_file` and `parse_config_yaml` on top of them), never PyYAML. That includes a read-only lookup of one key, such as `core.state_dir` in `state_dir.state_dir_for`, the remote lookup behind `pivot remote list`, `push` and `pull` (`remote/config.py`, which reads the merged configuration that `pivot config list` shows), remote-name completion (`cli/completion.py`), and `pivot import`'s read of a source repository's `.pivot/config.yaml` (`import_artifact.read_remote_config`).
 
 ruamel writes and reads YAML 1.2; PyYAML reads YAML 1.1. Plain scalars that YAML 1.2 keeps as strings come back from PyYAML as other types, so a value written by `config set` changes meaning when PyYAML reads it:
 
@@ -100,18 +100,11 @@ ruamel writes and reads YAML 1.2; PyYAML reads YAML 1.1. Plain scalars that YAML
 
 The two libraries also fail differently: `config_files.py` reports `Invalid YAML in <file>` and `Permission denied reading <file>`, so one reader also means one error message.
 
-Exceptions, each kept to match release 0.5.2:
-
-- `pivot import` reads a source repository's `remotes` and `default_remote` with PyYAML (`import_artifact.read_remote_config`), as 0.5.2 does, and reads the same file's `core.state_dir` with `config_io.parse_config_yaml`. A comment at that call states that the two parses are deliberate. When the ruamel parse fails where PyYAML succeeded (a duplicate key, for one), the import warns and reads the source's locks from `.pivot`, as 0.5.2 did.
-- `remote/config.py:55` (`_load_raw_config`, behind `pivot remote` and remote lookup) and `cli/completion.py:46` (`_get_config_keys`, remote-name completion) still read config files with PyYAML, as on 0.5.2. A remote named `on` therefore reads back as `True` there.
-
 ### Where Each Library Is Used in Pivot
 
 | Library | Module | Purpose |
 |---------|--------|---------|
-| ruamel.yaml | `config_files.py`, `config/io.py` | Every config-file read and write, including `state_dir.state_dir_for` and import's source `core.state_dir` |
-| PyYAML | `import_artifact.py` | Source repository `remotes` and `default_remote` (0.5.2 parse, kept deliberately) |
-| PyYAML | `remote/config.py`, `cli/completion.py` | Remote names and URLs from config files (0.5.2 readers, not yet on `config_files.py`) |
+| ruamel.yaml | `config_files.py`, `config/io.py` | Every config-file read and write, including `state_dir.state_dir_for`, the remote lookup, remote-name completion and import's source config |
 | PyYAML | `storage/lock.py` | Lock file parsing |
 | PyYAML | `storage/track.py` | `.pvt` files |
 | PyYAML | `loaders.py` | YAML data loader |

@@ -65,7 +65,10 @@ def _configure_watch_sources(
     """Configure sources for watch mode: one startup run, then filesystem changes.
 
     The startup run takes the session's run options, which ``eng`` holds, as every later run
-    does. It uses normal skip detection, so only stale stages execute unless ``force`` is set.
+    does. Its request leaves the error mode to the session, and the engine gives it the
+    session's mode when it takes the request, so a ``set_on_error`` accepted during the startup
+    snapshot reaches it. It uses normal skip detection, so only stale stages execute unless
+    ``force`` is set.
     """
     eng.add_source(engine_sources.FilesystemSource(watch_paths=watch_paths, debounce_ms=debounce))
     eng.add_source(
@@ -449,9 +452,6 @@ def _run_pipeline(
     if as_json:
         jsonl_callback = cli_helpers.emit_jsonl
 
-    # Create cancel event for TUI mode
-    cancel_event = threading.Event() if tui else None
-
     if watch:
         return _run_watch_mode(
             stages_list=stages_list,
@@ -492,7 +492,6 @@ def _run_pipeline(
         run_id=run_id,
         console=console,
         jsonl_callback=jsonl_callback,
-        cancel_event=cancel_event,
         refused=refused,
     )
 
@@ -528,7 +527,9 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
             stages_list,
             force=force,
             quiet=quiet,
+            as_json=as_json,
             show_output=show_output,
+            jsonl_callback=jsonl_callback,
             debounce=debounce,
             on_error=on_error,
             no_commit=no_commit,
@@ -557,10 +558,12 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
             ) from err
 
         from pivot import project
-        from pivot.engine.agent_rpc import AgentRpcHandler, AgentRpcSource, BroadcastEventSink
+        from pivot.engine import agent_rpc
 
         state_dir = state_dir_mod.ensure_state_dir(project.get_project_root())
         socket_path = state_dir / "agent.sock"
+        # Refuses, before any worker or the TUI starts, while a server answers on the socket
+        anyio.run(agent_rpc.claim_socket, socket_path)
 
         app = tui_run.PivotApp(
             stage_names=display_order,
@@ -598,14 +601,15 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
                 )
 
                 eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-                rpc_handler = AgentRpcHandler(
+                rpc_handler = agent_rpc.AgentRpcHandler(
                     engine=eng,
                     event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
                 )
                 eng.add_source(
-                    AgentRpcSource(socket_path=socket_path, handler=rpc_handler, ready=socket_ready)
+                    agent_rpc.AgentRpcSource(
+                        socket_path=socket_path, handler=rpc_handler, ready=socket_ready
+                    )
                 )
-                eng.add_sink(BroadcastEventSink())
 
                 _configure_watch_sources(
                     eng,
@@ -668,7 +672,9 @@ def _run_serve_mode(
     *,
     force: bool,
     quiet: bool,
+    as_json: bool,
     show_output: bool,
+    jsonl_callback: Callable[[dict[str, object]], None] | None,
     debounce: int,
     on_error: OnError,
     no_commit: bool,
@@ -680,15 +686,15 @@ def _run_serve_mode(
     This is the headless daemon mode that accepts agent connections
     via Unix socket while watching for file changes.
     """
-    import rich.console
-
     from pivot import project
+    from pivot.engine import agent_rpc
     from pivot.engine import graph as engine_graph
-    from pivot.engine.agent_rpc import AgentRpcHandler, AgentRpcSource, BroadcastEventSink
 
     # Get project paths
     state_dir = state_dir_mod.ensure_state_dir(project.get_project_root())
     socket_path = state_dir / "agent.sock"
+    # Refuses, before any worker starts, while a server answers on the socket
+    anyio.run(agent_rpc.claim_socket, socket_path)
 
     # Get pipeline for Engine
     pipeline = cli_decorators.get_pipeline_from_context()
@@ -721,22 +727,19 @@ def _run_serve_mode(
             eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
 
             # Add agent RPC source with handler for status/stages queries
-            rpc_handler = AgentRpcHandler(engine=eng, event_buffer=eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-            eng.add_source(AgentRpcSource(socket_path=socket_path, handler=rpc_handler))
+            rpc_handler = agent_rpc.AgentRpcHandler(engine=eng, event_buffer=eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
+            eng.add_source(agent_rpc.AgentRpcSource(socket_path=socket_path, handler=rpc_handler))
 
             # Add sinks
-            if not quiet:
-                serve_console = rich.console.Console()
-                if serve_console.is_terminal:
-                    eng.add_sink(
-                        sinks.LiveConsoleSink(console=serve_console, show_output=show_output)
-                    )
-                else:
-                    eng.add_sink(
-                        sinks.StaticConsoleSink(console=serve_console, show_output=show_output)
-                    )
+            _run_common.configure_output_sink(
+                eng,
+                quiet=quiet,
+                as_json=as_json,
+                use_console=True,
+                jsonl_callback=jsonl_callback,
+                show_output=show_output,
+            )
             eng.add_sink(sinks.ResultCollectorSink())
-            eng.add_sink(BroadcastEventSink())  # Broadcast events to connected agents
 
             # Run until interrupted (watch mode never exits on its own)
             await eng.run(exit_on_completion=False)
@@ -830,7 +833,6 @@ def _run_oneshot_mode(
     run_id: str | None,
     console: tui_console.Console | None,
     jsonl_callback: Callable[[dict[str, object]], None] | None,
-    cancel_event: threading.Event | None,
     refused: Mapping[str, str],
 ) -> dict[str, ExecutionSummary]:
     """Run non-watch (one-shot) mode with unified event-driven execution.
@@ -858,15 +860,16 @@ def _run_oneshot_mode(
                 "The TUI requires the 'pivot-tui' package. Install it with: pip install 'pivot[tui]' or: uv pip install pivot-tui"
             ) from err
 
-        from pivot.engine.agent_rpc import AgentRpcHandler, AgentRpcSource, BroadcastEventSink
+        from pivot.engine import agent_rpc
 
         state_dir = config.get_state_dir()
         socket_path = state_dir / "agent.sock"
+        # Refuses, before any worker or the TUI starts, while a server answers on the socket
+        anyio.run(agent_rpc.claim_socket, socket_path)
 
         app = tui_run.PivotApp(
             stage_names=display_order,
             tui_log=tui_log,
-            cancel_event=cancel_event,
             socket_path=socket_path,
         )
 
@@ -894,14 +897,15 @@ def _run_oneshot_mode(
                 )
 
                 eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-                rpc_handler = AgentRpcHandler(
+                rpc_handler = agent_rpc.AgentRpcHandler(
                     engine=eng,
                     event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
                 )
                 eng.add_source(
-                    AgentRpcSource(socket_path=socket_path, handler=rpc_handler, ready=socket_ready)
+                    agent_rpc.AgentRpcSource(
+                        socket_path=socket_path, handler=rpc_handler, ready=socket_ready
+                    )
                 )
-                eng.add_sink(BroadcastEventSink())
 
                 _configure_oneshot_source(
                     eng,
@@ -925,10 +929,9 @@ def _run_oneshot_mode(
             result_future=result_future,
         )
 
-        # Return results (re-raises if engine raised an exception)
-        results = (result_future.result() if result_future.done() else {}) | (
-            _run_common.refused_results(refused)
-        )
+        # Done once run_tui_with_engine returns: the run's results, or the engine's error. A
+        # stopped run (the person's quit, Ctrl+C) raised instead.
+        results = result_future.result() | _run_common.refused_results(refused)
         if left_out:
             raise exceptions.TargetsLeftOutError(left_out)
         return results
