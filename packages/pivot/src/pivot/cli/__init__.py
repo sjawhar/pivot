@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import builtins
 import collections.abc
 import contextlib
 import contextvars
@@ -45,7 +44,7 @@ _LAZY_COMMANDS: dict[str, tuple[str, str, str]] = {
     "run": ("pivot.cli.run", "run", "Execute pipeline stages."),
     "repro": ("pivot.cli.repro", "repro", "Reproduce pipeline with full DAG resolution."),
     "dag": ("pivot.cli.dag", "dag_cmd", "Visualize pipeline DAG."),
-    "list": ("pivot.cli.list", "list_cmd", "List registered stages."),
+    "list": ("pivot.cli.list_cmd", "list_cmd", "List registered stages."),
     "import": (
         "pivot.cli.import_cmd",
         "import_cmd",
@@ -235,9 +234,7 @@ def _loggers() -> list[logging.Logger]:
     """The root logger and every logger created so far."""
     root = logging.getLogger()
     return [root] + [
-        item
-        for item in builtins.list(root.manager.loggerDict.values())
-        if isinstance(item, logging.Logger)
+        item for item in list(root.manager.loggerDict.values()) if isinstance(item, logging.Logger)
     ]
 
 
@@ -594,7 +591,7 @@ def _shown_notes(notes: object) -> object:
     if notes is None:
         return None
     if isinstance(notes, collections.abc.Sequence) and not isinstance(notes, (str, bytes)):
-        items = builtins.list[object](notes)
+        items = list[object](notes)
     else:
         items = [_repr_or_self(notes)]
     return [_shown_note(note) for note in items]

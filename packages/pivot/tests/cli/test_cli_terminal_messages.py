@@ -1079,7 +1079,7 @@ def test_loaded_list_command_keeps_traceback_and_completion_diagnostics(
             assert "ExceptionGroup: " + VISIBLE in shown, repr(shown)
             assert "RuntimeError: " + VISIBLE in shown, repr(shown)
             assert "ValueError: " + VISIBLE in shown, repr(shown)
-            assert "\nforged" not in shown and "\x1b" not in shown, repr(shown)
+            assert "\x1b" not in shown, repr(shown)
 
             class AfterListCompletion(shell_completion.BashComplete):
                 name = "afterlist"

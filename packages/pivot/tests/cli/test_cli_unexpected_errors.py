@@ -169,9 +169,10 @@ def test_checkout_with_missing_cache_objects_exits_1_after_its_report(
 def test_a_dead_worker_is_one_error_line_and_only_verbose_shows_its_traceback(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A stage whose worker process exits: `pivot repro` logs `Stage <name> failed: <reason>` and
-    no traceback, `pivot --verbose repro` adds the traceback, and `pivot repro --json` reports
-    loky's message as the stage's reason, exactly as before."""
+    """A dead worker produces one stage-error line with its kind and full escaped reason.
+
+    The JSON reason stays raw. Only verbose output adds a traceback.
+    """
     root = tmp_path / "proj"
     root.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -182,18 +183,24 @@ def test_a_dead_worker_is_one_error_line_and_only_verbose_shows_its_traceback(
     verbose = _pivot(root, "--verbose", "repro")
     as_json = _pivot(root, "repro", "--json")
 
+    assert as_json.returncode == 1, as_json.stdout + as_json.stderr
+    events = [json.loads(line) for line in as_json.stdout.splitlines() if line.startswith("{")]
+    completed = [
+        (event["stage"], event["status"], event["reason"])
+        for event in events
+        if event["type"] == "stage_complete"
+    ]
+    assert completed == [("p/die", "failed", _WORKER_DIED)], as_json.stdout + as_json.stderr
+    shown_reason = completed[0][2].replace("\n", "\\x0a")
+
+    prefix = "Stage p/die failed: Unexpected TerminatedWorkerError: "
     for proc in (default, verbose):
         out = proc.stdout + proc.stderr
         assert proc.returncode == 1, out
         stage_errors = [line for line in out.splitlines() if line.startswith("Stage p/die failed:")]
         assert len(stage_errors) == 1, out
         assert "\\x0a" in stage_errors[0], stage_errors
+        assert stage_errors[0].startswith(prefix), stage_errors
+        assert stage_errors[0].removeprefix(prefix) == shown_reason, stage_errors
     assert _TRACEBACK not in default.stdout + default.stderr
     assert _TRACEBACK in verbose.stdout + verbose.stderr
-    assert as_json.returncode == 1, as_json.stdout + as_json.stderr
-    events = [json.loads(line) for line in as_json.stdout.splitlines() if line.startswith("{")]
-    assert [
-        (event["stage"], event["status"], event["reason"])
-        for event in events
-        if event["type"] == "stage_complete"
-    ] == [("p/die", "failed", _WORKER_DIED)], as_json.stdout + as_json.stderr
