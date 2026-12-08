@@ -949,7 +949,8 @@ async def test_disconnect_closes_at_0_2_s_when_the_lock_is_held(tmp_path: Path) 
         raw = conn.extra(anyio.abc.SocketAttribute.raw_socket)
         async with lock:
             started = time.monotonic()
-            await client.disconnect()
+            # AnyIO locks are not reentrant; the holder must be a different task.
+            await asyncio.create_task(client.disconnect())
             elapsed = time.monotonic() - started
         assert 0.19 <= elapsed < 0.5, f"disconnect's 0.2 s lock budget took {elapsed:.3f} s"
         assert raw.fileno() == -1, "the lock budget ended without closing the socket"

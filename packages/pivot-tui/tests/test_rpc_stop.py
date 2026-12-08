@@ -223,14 +223,15 @@ async def test_a_reply_and_the_pollers_own_end_of_stream_in_one_loop_turn(
             s.server.inject_event(_EVENT)
             # This guard intentionally calls the planned API at run time, not at collection.
             original = s.client.end_calls
-            monkeypatch.setattr(
-                s.client, "end_calls", functools.partial(_helper_release_and_end, s, original)
-            )
-            s.start()
-            await _helper_waiting(s)
-            s.stop()
-            await s.join()
-            assert s.posts == [], "the same-turn reply was posted after the stop"
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    s.client, "end_calls", functools.partial(_helper_release_and_end, s, original)
+                )
+                s.start()
+                await _helper_waiting(s)
+                s.stop()
+                await s.join()
+                assert s.posts == [], "the same-turn reply was posted after the stop"
 
 
 @pytest.mark.anyio
