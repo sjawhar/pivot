@@ -263,6 +263,14 @@ def mapped_target_names(targets: list[str], result: Expansion) -> list[str]:
     return named
 
 
+def not_expanded_target_message(name: str, result: Expansion) -> str:
+    """The refusal of a target naming mapped stage ``name``, which ``result`` did not expand,
+    saying what it waits for."""
+    return display.compose(
+        "'{name}' is not yet expanded: {reason}", name=name, reason=result["not_expanded"][name]
+    )
+
+
 def require_expanded_targets(targets: tuple[str, ...], result: Expansion) -> tuple[str, ...]:
     """``mapped_target_names`` for a command that transfers or restores outputs, which a mapped
     stage not yet expanded has none of.
@@ -274,17 +282,7 @@ def require_expanded_targets(targets: tuple[str, ...], result: Expansion) -> tup
     waiting = dict.fromkeys(name for name in named if name in result["not_expanded"])
     if waiting:
         raise click.ClickException(
-            display.join(
-                "; ",
-                (
-                    display.compose(
-                        "'{name}' is not yet expanded: {reason}",
-                        name=name,
-                        reason=result["not_expanded"][name],
-                    )
-                    for name in waiting
-                ),
-            )
+            display.join("; ", (not_expanded_target_message(name, result) for name in waiting))
         )
     return tuple(named)
 

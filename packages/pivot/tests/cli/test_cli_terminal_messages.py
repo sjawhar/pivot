@@ -10,7 +10,7 @@ import pickle
 import queue
 import sys
 import textwrap
-from typing import TYPE_CHECKING, Any, cast, final, override
+from typing import TYPE_CHECKING, Any, cast, final
 
 import anyio
 import click
@@ -44,8 +44,8 @@ from pivot.types import (
     TransferSummary,
 )
 from tests import helpers
+from tests.cli import probe_helpers, terminal_probe
 from tests.cli import terminal_cases as cases
-from tests.cli import terminal_probe
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -906,14 +906,6 @@ def test_plain_refusal_line_breaks_are_outside_text() -> None:
     )
 
 
-class _ProbeGroup(cli.PivotGroup):
-    """A test-local group that also finds the commands a test adds with ``add_command``."""
-
-    @override
-    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
-        return self.commands.get(cmd_name) or super().get_command(ctx, cmd_name)
-
-
 @final
 class _ExitSeven(click.ClickException):
     exit_code = 7
@@ -926,7 +918,7 @@ def _helper_exit_seven() -> None:
 def test_terminal_error_with_its_own_exit_code_is_escaped(
     runner: click.testing.CliRunner,
 ) -> None:
-    group = _ProbeGroup(name="pivot")
+    group = probe_helpers.ProbeGroup(name="pivot")
     group.add_command(click.Command("refuse", callback=_helper_exit_seven))
     result = runner.invoke(group, ["refuse"])
     assert result.exit_code == 7, result.output
@@ -969,7 +961,7 @@ def test_terminal_missing_parameter_keeps_clicks_choice_list(
 ) -> None:
     """Click's list of choices for a missing parameter keeps its own line breaks and tabs; each
     choice, the parameter's hint and the error's own message are outside text."""
-    group = _ProbeGroup(name="pivot")
+    group = probe_helpers.ProbeGroup(name="pivot")
     group.add_command(command)
     result = runner.invoke(group, [command.name or ""])
     assert result.exit_code == 2, result.output

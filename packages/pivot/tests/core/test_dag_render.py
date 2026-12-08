@@ -857,7 +857,8 @@ def test_render_dot_names_nodes_by_quoted_escaped_labels(stages: bool) -> None:
 @pytest.mark.parametrize("stages", _DOT_SIDES)
 def test_render_dot_names_every_node_by_id_when_escaped_labels_collide(stages: bool) -> None:
     """Every label, edge-only ones included, is declared as node<n> in sorted order, then each
-    edge shows once in first-seen order, so labels that escape alike stay two nodes."""
+    edge shows once in first-seen order, so labels that escape alike stay two nodes, in a view
+    read back from JSON (each edge a list) too."""
     line_feed = 'a"|\nb'
     written_out = 'a"|\\x0ab'
     view = _helper_dot_view(
@@ -865,9 +866,10 @@ def test_render_dot_names_every_node_by_id_when_escaped_labels_collide(stages: b
         [("sink", "edge-only"), (line_feed, "sink"), (written_out, "sink"), (line_feed, "sink")],
         stages=stages,
     )
+    decoded: engine_graph.GraphView = json.loads(json.dumps(view))
     before = copy.deepcopy(view)
-
-    assert dag.render_dot(view, stages=stages) == "\n".join(
+    decoded_before = copy.deepcopy(decoded)
+    expected = "\n".join(
         [
             "digraph {",
             r'    node1 [label="a\"\|\\x0ab"]',
@@ -881,7 +883,11 @@ def test_render_dot_names_every_node_by_id_when_escaped_labels_collide(stages: b
             "}",
         ]
     )
+
+    assert dag.render_dot(view, stages=stages) == expected
     assert view == before, "Rendering should leave the view unchanged"
+    assert dag.render_dot(decoded, stages=stages) == expected, "A decoded view renders alike"
+    assert decoded == decoded_before, "Rendering should leave the decoded view unchanged"
 
 
 @pytest.mark.parametrize("stages", _DOT_SIDES)

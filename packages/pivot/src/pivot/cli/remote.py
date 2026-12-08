@@ -126,13 +126,7 @@ def _refuse_mapped_targets(mapped: dict[str, tuple[str, str | None]], result: Ex
     refusals = dict[str, None]()
     for target, (template, instance) in mapped.items():
         if template in result["not_expanded"]:
-            refusals[
-                display.compose(
-                    "'{template}' is not yet expanded: {reason}",
-                    template=template,
-                    reason=result["not_expanded"][template],
-                )
-            ] = None
+            refusals[cli_helpers.not_expanded_target_message(template, result)] = None
         elif instance is not None and instance not in result["expanded"][template]:
             refusals[f"'{target}': mapped stage '{template}' has no instance '{instance}'"] = None
     if refusals:

@@ -2,14 +2,15 @@ import collections.abc
 import functools
 import pathlib
 import pickle
-from typing import NoReturn, override
+from typing import NoReturn
 
 import click
 import click.testing
 import pytest
 
-from pivot import cli, exceptions
+from pivot import exceptions
 from pivot.cli import errors as cli_errors
+from tests.cli import probe_helpers
 
 # =============================================================================
 # handle_pivot_error Tests
@@ -327,14 +328,6 @@ type _Route = collections.abc.Callable[
 ]
 
 
-class _ProbeGroup(cli.PivotGroup):
-    """A test-local group that also finds the commands a test adds with ``add_command``."""
-
-    @override
-    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
-        return click.Group.get_command(self, ctx, cmd_name)
-
-
 def _helper_refuse_option(
     refuse: collections.abc.Callable[[], NoReturn],
     _ctx: click.Context,
@@ -437,7 +430,7 @@ def test_embedded_click_error_keeps_its_own_chain(
     linked = OSError("linked")
     error = error_type("refused")
     error.add_note("kept note")
-    group, args = route(_ProbeGroup, functools.partial(raise_error, error, linked))
+    group, args = route(probe_helpers.ProbeGroup, functools.partial(raise_error, error, linked))
 
     with pytest.raises(error_type) as raised:
         group.main(args=args, prog_name="pivot", standalone_mode=False)
@@ -472,7 +465,7 @@ def test_embedded_click_error_keeps_its_chain_in_active_except(
     error = error_type("refused")
     error.add_note("kept note")
     plain_group, plain_args = route(click.Group, functools.partial(raise_error, reference, linked))
-    group, args = route(_ProbeGroup, functools.partial(raise_error, error, linked))
+    group, args = route(probe_helpers.ProbeGroup, functools.partial(raise_error, error, linked))
 
     try:
         raise embedder
@@ -520,7 +513,8 @@ def test_standalone_click_error_is_shown_escaped(
     its outside text escaped, and exits with its own code."""
     error = error_type("refused \x1b[31m")
     group, args = route(
-        _ProbeGroup, functools.partial(_helper_raise_from_linked, error, OSError("linked"))
+        probe_helpers.ProbeGroup,
+        functools.partial(_helper_raise_from_linked, error, OSError("linked")),
     )
 
     result = runner.invoke(group, args)
@@ -532,7 +526,7 @@ def test_standalone_click_error_is_shown_escaped(
 def test_embedded_group_returns_its_commands_value() -> None:
     """Without standalone mode, ``PivotGroup.main`` returns what the command returned."""
     answer = object()
-    group = _ProbeGroup(name="pivot")
+    group = probe_helpers.ProbeGroup(name="pivot")
     group.add_command(click.Command("answer", callback=functools.partial(_helper_return, answer)))
 
     assert group.main(args=["answer"], prog_name="pivot", standalone_mode=False) is answer
