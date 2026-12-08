@@ -1391,7 +1391,7 @@ where only a merge key gives it, as its merge source still holds it. The library
 `default_remote` that names it, reveals the same remote again or a default that names it: it
 raises
 `Cannot remove remote '<name>' from <file>: a merge key (<<) gives it back; the file is unchanged`
-and writes nothing. Removing a remote it only inherits beside another entry refuses as above.
+and writes nothing.
 
 ```bash
 pivot config set KEY VALUE [OPTIONS]
