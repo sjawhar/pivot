@@ -123,11 +123,14 @@ def remove_remote(name: str) -> None:
     """Remove a remote from the project config, and the project's default remote when it
     names that remote, in one locked edit of the project file: one unset removes both, so
     neither removal gives back the other's key, and an edit the file's merge keys would undo is
-    refused with the read-back check's ``ConfigError``, the file left as it is. A name the
-    project file does not hold is refused, and the file is left as it is; when the global file
-    holds it, the error names that file and the command that removes the remote there. A global
-    file a config read refuses is refused with that read's ``ConfigError``, which names the
-    file. Each message shows the name as ``display.redact_remote_name`` gives it."""
+    refused with the read-back check's ``ConfigError``, the file left as it is. Removing an own
+    entry reveals what a merge key (``<<``) gives, as ``config unset`` does; when that is the
+    remote again, or a default that names it, the remote is not gone, so the removal is refused
+    with a ``ConfigError`` and the file is left as it is. A name the project file does not hold
+    is refused, and the file is left as it is; when the global file holds it, the error names
+    that file and the command that removes the remote there. A global file a config read
+    refuses is refused with that read's ``ConfigError``, which names the file. Each message
+    shows the name as ``display.redact_remote_name`` gives it."""
     shown = display.redact_remote_name(name)
     with config_io.edit_config() as data:
         cleared = data.get("default_remote") == name
@@ -144,6 +147,15 @@ def remove_remote(name: str) -> None:
                     + f"remotes.{shown}'"
                 )
             raise exceptions.RemoteNotFoundError(f"Remote '{shown}' not found")
+        # The formed entries, read with `in`: ruamel's `get` also answers from a merge source, and
+        # so finds a key the unset excluded, which the read-back check refuses on its own
+        remotes = data["remotes"] if "remotes" in data else None
+        given_back = isinstance(remotes, dict) and name in remotes
+        if given_back or ("default_remote" in data and data["default_remote"] == name):
+            raise exceptions.ConfigError(
+                f"Cannot remove remote '{shown}' from {config_io.get_local_config_path()}: a merge "
+                + "key (<<) gives it back; the file is unchanged"
+            )
 
     if cleared:
         logger.info(f"Cleared default remote (was '{shown}')")

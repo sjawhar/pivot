@@ -1386,7 +1386,11 @@ key still refuses while its mapping holds any other entry, its own or inherited:
 merge would bring that key back when the file is read again. When the removal leaves the mapping
 empty, `config unset` removes the whole mapping and its merge key instead. A mapping that a
 removal leaves empty is removed from the mapping that holds it as its own entry, but stays, empty,
-where only a merge key gives it, as its merge source still holds it.
+where only a merge key gives it, as its merge source still holds it. The library function
+`pivot.remote.config.remove_remote` refuses when a merge key would give back the removed remote,
+or a `default_remote` that names it: it raises
+`Cannot remove remote '<name>' from <file>: a merge key (<<) gives it back; the file is unchanged`
+and writes nothing.
 
 ```bash
 pivot config set KEY VALUE [OPTIONS]

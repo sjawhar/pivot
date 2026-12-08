@@ -252,11 +252,14 @@ def remote_name_placeholder(position: int | None) -> str:
     return "***" if position is None else f"***:{position}"
 
 
-def redact_remote_name(name: str, *, position: int | None = None) -> str:
-    """Hide an unsafe remote name, using its file position only for raw inspection."""
-    if "@" in name or ":" in name or "/" in name or CONTROL_CHARACTER.search(name):
+def redact_remote_name(name: object, *, position: int | None = None) -> str:
+    """Hide an unsafe remote name, using its file position only for raw inspection. A name YAML
+    read as something other than text is shown as its text through
+    ``config_scalar_for_display``, so an anchored boolean in it shows as the unanchored one."""
+    text = str(config_scalar_for_display(name))
+    if "@" in text or ":" in text or "/" in text or CONTROL_CHARACTER.search(text):
         return remote_name_placeholder(position)
-    return name
+    return text
 
 
 def remote_value_kind(value: object) -> str:

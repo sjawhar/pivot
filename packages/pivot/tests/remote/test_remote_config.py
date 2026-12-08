@@ -839,6 +839,39 @@ def test_remove_remote_refuses_a_removal_the_merge_would_undo(
     assert project_path.read_bytes() == before.encode()
 
 
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param(
+            "base: &b {default_remote: origin}\n<<: *b\n"
+            + "remotes: {origin: s3://good/x, backup: s3://good/y}\ndefault_remote: origin\n",
+            id="own-default-over-an-inherited-one-naming-the-remote",
+        ),
+        pytest.param(
+            "b: &b {origin: s3://good/inherited}\nremotes: {<<: *b, origin: s3://good/own}\n",
+            id="own-remote-over-an-inherited-one-of-the-same-name",
+        ),
+    ],
+)
+def test_remove_remote_refuses_when_a_merge_key_gives_the_remote_back(
+    config_project: Path, before: str
+) -> None:
+    """Removing an own remote or default reveals what a merge key gives, as `config unset`
+    does. When that is the removed remote again, or a default that names it, the remote is not
+    gone: the removal is refused, and the file stays byte for byte as it was."""
+    project_path = config_project / ".pivot" / "config.yaml"
+    project_path.write_text(before)
+
+    with pytest.raises(exceptions.ConfigError) as exc_info:
+        remote_config.remove_remote("origin")
+
+    assert str(exc_info.value) == (
+        f"Cannot remove remote 'origin' from {project_path}: a merge key (<<) gives it back; "
+        + "the file is unchanged"
+    )
+    assert project_path.read_bytes() == before.encode()
+
+
 def test_remove_remote_removes_the_remotes_mapping_its_only_inherited_remote_leaves_empty(
     config_project: Path,
 ) -> None:

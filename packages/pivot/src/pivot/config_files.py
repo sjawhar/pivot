@@ -286,7 +286,7 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         elif isinstance(duplicate, ruamel.yaml.nodes.MappingNode):
             shown = "(a mapping)"
         elif node in self._remotes:
-            shown = f'"{display.redact_remote_name(str(display.config_scalar_for_display(key)))}"'
+            shown = f'"{display.redact_remote_name(key)}"'
         else:
             shown = f'"{_shown_key(str(display.config_scalar_for_display(key)))}"'
         line = duplicate.start_mark.line + 1
