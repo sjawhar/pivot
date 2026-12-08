@@ -295,7 +295,7 @@ def test_completion_custom_callback_preserves_item_metadata(
     env = {
         "PYTHONPATH": path,
         "_PIVOT_COMPLETE": shell + "_complete",
-        "COMP_WORDS": "pivot probe ''",
+        "COMP_WORDS": "pivot probe " if shell == "fish" else "pivot probe ''",
         "COMP_CWORD": "" if shell == "fish" else "2",
     }
     result = probe.run(root, str(script), executable=probe.python, extra_env=env)

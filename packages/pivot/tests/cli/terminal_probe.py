@@ -408,10 +408,12 @@ def completion_capture(
     extra_env: Mapping[str, str] | None = None,
 ) -> Capture:
     args = ("pivot", *words, incomplete)
+    # Fish passes the current token as typed (`commandline -t`), quoted as COMP_WORDS is.
+    fish_cword = shlex.quote(incomplete) if incomplete else ""
     env = {
         "_PIVOT_COMPLETE": f"{shell}_complete",
         "COMP_WORDS": shlex.join(args),
-        "COMP_CWORD": incomplete if shell == "fish" else str(len(args) - 1),
+        "COMP_CWORD": fish_cword if shell == "fish" else str(len(args) - 1),
     }
     if extra_env is not None:
         env.update(extra_env)

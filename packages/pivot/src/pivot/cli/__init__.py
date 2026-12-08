@@ -7,6 +7,7 @@ import copy
 import importlib
 import linecache
 import logging
+import os
 import sys
 import traceback
 import warnings
@@ -205,7 +206,9 @@ class PivotGroup(click.Group):
 
     It is the plain CLI's terminal boundary: a Click error raised while parsing the command line
     or running a command is shown through ``display.safe_message`` (``_ShownError``), and a
-    Python warning a command emits through ``_format_warning``.
+    Python warning a command emits through ``_format_warning``. A shell's completion request is
+    answered with each candidate's exact bytes, leaving out a candidate the shell's script cannot
+    read as one (``_main_shell_completion``).
     """
 
     @override
@@ -215,6 +218,51 @@ class PivotGroup(click.Group):
             return super().main(*args, **kwargs)
         except (_ShownError, _ShownUsageError) as shown:
             raise shown.error from None
+
+    @override
+    def _main_shell_completion(
+        self,
+        ctx_args: collections.abc.MutableMapping[str, Any],
+        prog_name: str,
+        complete_var: str | None = None,
+    ) -> None:
+        """Answer a shell's completion request as Click does, then exit; with no request, return.
+
+        A candidate is argument data the shell inserts, not a line of display: one the shell's
+        script cannot read as one candidate is left out (``completion.allow_completion_value``),
+        custom and built-in completions alike, and every other is written as its exact UTF-8
+        bytes, since Click 8.3's text writer strips ANSI sequences from text sent to a pipe.
+        """
+        if complete_var is None:
+            complete_name = prog_name.replace("-", "_").replace(".", "_")
+            complete_var = f"_{complete_name}_COMPLETE".upper()
+        request = os.environ.get(complete_var)
+        if not request:
+            return
+
+        from click import shell_completion
+
+        from pivot.cli import completion
+
+        shell, _, instruction = request.partition("_")
+        comp_cls = shell_completion.get_completion_class(shell)
+        if comp_cls is None:
+            sys.exit(1)
+        comp = comp_cls(self, ctx_args, prog_name, complete_var)
+        if instruction == "source":
+            click.echo(comp.source().encode(), nl=False)
+            sys.exit(0)
+        if instruction != "complete":
+            sys.exit(1)
+        with completion.completing_for(shell):
+            args, incomplete = comp.get_completion_args()
+            out = [
+                comp.format_completion(item)
+                for item in comp.get_completions(args, incomplete)
+                if completion.allow_completion_value(str(item.value), shell)
+            ]
+        click.echo("\n".join(out).encode())
+        sys.exit(0)
 
     @override
     def list_commands(self, ctx: click.Context) -> list[str]:

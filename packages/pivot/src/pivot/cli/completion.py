@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 import pathlib
 import tempfile
@@ -11,9 +13,48 @@ from click.shell_completion import CompletionItem
 from pivot import state_dir as state_dir_mod
 from pivot.config import models as config_models
 
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+    from pivot.registry import PipelineLike
+
 logger = logging.getLogger(__name__)
 
 CACHE_VERSION = "v1"
+
+# The shell whose completion request is being answered (``completing_for``); None outside one,
+# as when a test calls a completion callback itself.
+_shell = contextvars.ContextVar[str | None]("completion_shell", default=None)
+
+
+@contextlib.contextmanager
+def completing_for(shell: str) -> Generator[None]:
+    """Answer a completion request from ``shell`` for the block."""
+    token = _shell.set(shell)
+    try:
+        yield
+    finally:
+        _shell.reset(token)
+
+
+def allow_completion_value(value: str, shell: str | None) -> bool:
+    """Whether ``value`` can go to ``shell``'s completion script as one candidate.
+
+    Every shell's script reads one record per line, so a value holding LF would end its record
+    early and forge the next one. Click's fish script also cuts a record at each comma, and fish
+    reads a TAB as the start of a description. ``shell`` None (no request being answered) takes
+    the rule every shell shares. Every other character, CR and terminal controls included, is
+    argument data the shell inserts, so it is kept as it is and never escaped.
+    """
+    if "\n" in value:
+        return False
+    return shell != "fish" or ("\t" not in value and "," not in value)
+
+
+def _completable(values: list[str]) -> list[str]:
+    """``values`` that the shell being answered can take as candidates, in order."""
+    shell = _shell.get()
+    return [value for value in values if allow_completion_value(value, shell)]
 
 
 def complete_config_keys(
@@ -24,8 +65,11 @@ def complete_config_keys(
     """Provide config key completions with descriptions."""
     try:
         keys = _get_config_keys()
+        shell = _shell.get()
         return [
-            CompletionItem(k, help=desc) for k, desc in keys.items() if k.startswith(incomplete)
+            CompletionItem(k, help=desc)
+            for k, desc in keys.items()
+            if k.startswith(incomplete) and allow_completion_value(k, shell)
         ]
     except Exception:
         logger.debug("Config key completion failed", exc_info=True)
@@ -97,14 +141,10 @@ def complete_stages(
             stages = _get_stages_full()
         completions = [s for s in stages if s.startswith(incomplete)]
         _add_bare_completions(stages, completions, incomplete)
-        return completions
+        return _completable(completions)
     except Exception:
         logger.debug("Completion failed", exc_info=True)
         return []
-
-
-if TYPE_CHECKING:
-    from pivot.registry import PipelineLike
 
 
 def complete_targets(
@@ -124,12 +164,12 @@ def complete_targets(
 
         # Only load full pipeline (expensive) when user is completing a stage:key target
         if ":" not in incomplete:
-            return completions
+            return _completable(completions)
 
         if not discovered:
             pipeline = _discover_pipeline()
         if pipeline is None:
-            return completions
+            return _completable(completions)
 
         prefixes = {s.split("/", 1)[0] for s in stages if "/" in s}
         single_prefix = next(iter(prefixes)) if len(prefixes) == 1 else None
@@ -148,7 +188,7 @@ def complete_targets(
                     bare_target = f"{stage[len(single_prefix) + 1 :]}:{key}"
                     if bare_target.startswith(incomplete) and bare_target not in completions:
                         completions.append(bare_target)
-        return completions
+        return _completable(completions)
     except Exception:
         logger.debug("Completion failed", exc_info=True)
         return []
@@ -171,12 +211,14 @@ def _detect_config_file(root: pathlib.Path) -> tuple[str, float] | None:
 def _get_stages_from_cache(root: pathlib.Path) -> list[str] | None:
     """Read stage names from cache if fresh.
 
-    Returns stage names if cache exists and is valid, None otherwise.
+    Returns the stage names the shell being answered can take (``allow_completion_value``) if
+    the cache exists and is valid, None otherwise.
     Cache is valid when version matches and config file mtime unchanged.
     """
     cache_path = state_dir_mod.state_dir_or_default(root) / "cache" / "stages.cache"
     try:
-        lines = cache_path.read_text().splitlines()
+        # Split on LF alone: universal newlines would read a CR inside a name as a line end.
+        lines = cache_path.read_text(encoding="utf-8", newline="").split("\n")
     except OSError:
         return None
 
@@ -198,7 +240,7 @@ def _get_stages_from_cache(root: pathlib.Path) -> list[str] | None:
     if str(current_mtime) != mtime_str:
         return None
 
-    return [line for line in lines[2:] if line]
+    return _completable([line for line in lines[2:] if line])
 
 
 def _write_stages_cache(
@@ -226,7 +268,7 @@ def _write_stages_cache(
     fd, tmp_path_str = tempfile.mkstemp(dir=cache_dir, suffix=".tmp")
     tmp_path = pathlib.Path(tmp_path_str)
     try:
-        with open(fd, "w") as f:
+        with open(fd, "w", encoding="utf-8", newline="") as f:
             f.write(content)
         tmp_path.rename(cache_path)
     except OSError:
@@ -320,7 +362,6 @@ def completion_cmd(shell: Literal["bash", "zsh", "fish"]) -> None:
     Fish (~/.config/fish/config.fish):
         pivot completion fish | source
     """
-    import contextlib
     import os
     import sys
 
