@@ -2,7 +2,11 @@
 
 A control character is one matched by ``CONTROL_CHARACTER``.
 Pass URLs printed in text output through ``redact_url_credentials``, and refused remote URLs
-through ``redact_remote_url``. For values read from files (``.pvt``, lock, config or remote
+through ``redact_remote_url``. Pass each key of a key path read from a config file, each mapping
+key, set member and pair key inside a config value (``config_value_repr``), a config key the
+config model refuses as a key (``config_key_repr``), and a dotted key a person typed that Pivot
+refuses as unknown through ``redact_config_key``, and a remote name in a key through
+``redact_remote_name``. For values read from files (``.pvt``, lock, config or remote
 listings), use ``escape_control`` for plain text, ``rich_text`` for styled Rich text, or
 ``pivot_tui.markup.content`` for Textual templates. Pass whole CLI log lines and error messages
 through ``safe_message``. Encode CLI JSON documents, JSONL lines and RPC messages with ``to_json``.
@@ -18,6 +22,7 @@ import re
 from typing import TYPE_CHECKING, cast
 
 import ruamel.yaml.comments
+import ruamel.yaml.scalarbool
 
 if TYPE_CHECKING:
     import rich.text
@@ -76,21 +81,191 @@ def redact_remote_url(url: str) -> str:
     return "***"
 
 
+def redact_config_key(key: str) -> str:
+    """Show a config key that holds ``://`` as its text up to its first ``://``, then ``***``.
+
+    Nothing after the first ``://`` shows, whatever it holds: a URL's user-info can hold a
+    password with a space or a ``/``, which no URL grammar can tell from the URL's end, so
+    ``redact_url_credentials`` leaves such a password whole. ``foo.s3://u:SEC RET@b/x`` shows as
+    ``foo.s3://***``. A key without ``://`` comes back unchanged.
+    """
+    head, separator, _ = key.partition("://")
+    if separator:
+        return f"{head}://***"
+    return key
+
+
+# Parsed complex keys hold hashable scalars or other immutable keys, not ordinary mutable
+# mappings, lists or sets; copying keys must not walk those config value containers.
+_COMPLEX_KEYS = (ruamel.yaml.comments.CommentedKeySeq, ruamel.yaml.comments.CommentedKeyMap)
+
+
+def _boolean_for_display(value: object) -> object:
+    """An anchored YAML boolean (a ``ScalarBoolean``, which is an int) as a bool; any other value
+    as it is."""
+    return bool(value) if isinstance(value, ruamel.yaml.scalarbool.ScalarBoolean) else value
+
+
+def config_scalar_for_display(value: object) -> object:
+    """Show an anchored YAML boolean as a bool, and a key written as a sequence or a mapping (a
+    ``CommentedKeySeq`` or ``CommentedKeyMap``) as a new key of its class whose anchored booleans
+    are bools, in it and in each such key it holds at any depth (a key written as a mapping can
+    have such keys), so each shows as the unanchored one does, without changing the stored
+    scalars, keys or anchors (``_key_for_display``). Any other value, an ordinary mapping, list
+    or set of the config included, comes back as it is, unread."""
+    if isinstance(value, _COMPLEX_KEYS):
+        return _key_for_display(value, {})
+    return _boolean_for_display(value)
+
+
+def _key_for_display(value: object, shown: dict[int, object]) -> object:
+    """``value``, a key written as a sequence or a mapping or an item one holds, as
+    ``config_scalar_for_display`` shows it. ``shown`` holds the copy of each such key made so
+    far, by the ``id`` of the original, so a key that aliases share in several places is copied
+    once."""
+    if not isinstance(value, _COMPLEX_KEYS):
+        return _boolean_for_display(value)
+    copy = shown.get(id(value))
+    if copy is not None:
+        return copy
+    if isinstance(value, ruamel.yaml.comments.CommentedKeySeq):
+        copy = ruamel.yaml.comments.CommentedKeySeq(
+            [_key_for_display(item, shown) for item in value]
+        )
+    else:
+        copy = ruamel.yaml.comments.CommentedKeyMap(
+            [
+                (_key_for_display(key, shown), _key_for_display(item, shown))
+                for key, item in value.items()
+            ]
+        )
+    shown[id(value)] = copy
+    return copy
+
+
+def config_value_repr(value: object) -> str:
+    """A config value's ``repr()`` with each mapping key, set member and pair key, at any depth,
+    as ``config_key_repr`` shows it. Anchored booleans show as booleans; every other value inside
+    shows as its ``repr()``.
+
+    A set shows as ``{<member>, …}`` in its own order (the file's), an empty set as ``set()``.
+    A pair of a ``!!pairs`` value, which ruamel reads as a (key, value) tuple, shows as
+    ``(<key>, <value>)``; any other tuple as its items, as a list's, inside ``(…)``. The text is
+    written here, not taken from a mapping or set of changed keys, so two keys or members that
+    show one text both stay.
+    """
+    # Each `join` reads a list, not a generator: a generator's frame beside this function's would
+    # make two frames for each level of nesting, and lists that aliases nest 600 levels deep
+    # would pass Python's recursion limit.
+    if isinstance(value, dict):
+        mapping = cast("dict[object, object]", value)
+        entries = ", ".join(
+            [f"{config_key_repr(key)}: {config_value_repr(item)}" for key, item in mapping.items()]
+        )
+        return f"{{{entries}}}"
+    if isinstance(value, list):
+        items = cast("list[object]", value)
+        return f"[{', '.join([config_value_repr(item) for item in items])}]"
+    if isinstance(value, tuple):
+        members = cast("tuple[object, ...]", value)
+        if len(members) == 2:
+            key, item = members
+            return f"({config_key_repr(key)}, {config_value_repr(item)})"
+        shown = [config_value_repr(member) for member in members]
+        # A tuple of one item keeps the comma its `repr()` writes
+        return f"({shown[0]},)" if len(shown) == 1 else f"({', '.join(shown)})"
+    if isinstance(value, collections.abc.Set):
+        if not value:
+            return "set()"
+        return f"{{{', '.join([config_key_repr(member) for member in value])}}}"
+    return repr(config_scalar_for_display(value))
+
+
+def config_key_repr(key: object) -> str:
+    """A mapping key or set member as ``config_value_repr`` shows it, through
+    ``redact_config_key``: a text key as the ``repr()`` of its shown text, a tagged key (a
+    ``TaggedScalar``) as its text first, any other key as the ``repr()`` of its shown form
+    (``config_scalar_for_display``: an anchored boolean, alone or in a key written as a sequence
+    or a mapping, as the unanchored one) through the rule."""
+    if isinstance(key, ruamel.yaml.comments.TaggedScalar):
+        key = str(key)
+    if isinstance(key, str):
+        return repr(redact_config_key(key))
+    return redact_config_key(repr(config_scalar_for_display(key)))
+
+
+def holds_a_container_twice(value: object) -> bool:
+    """Whether ``value`` holds one list or mapping more than once, ``value`` itself included, as
+    aliases of a config file share one: through every list, tuple (a ``!!pairs`` pair), set,
+    and mapping's keys and values. Repeating a tuple, set or scalar alone does not count.
+
+    The walk (``_held_items``) stops at the first repeated list or mapping, so a value whose text
+    would write one list 2^40 times answers at once, and a value nested deeper than Python's
+    stack cannot overflow it.
+    """
+    return any(repeated for _, repeated in _held_items(value))
+
+
+def holds_a_tagged_value(value: object) -> bool:
+    """Whether ``value`` is a tagged scalar (a ``TaggedScalar``, one under an explicit ``!!str``
+    included) or holds one at any depth: through every list, tuple (a ``!!pairs`` pair), set,
+    and mapping's keys and values.
+
+    The walk (``_held_items``) reads each list, mapping and set once, however many aliases share
+    it, so a value whose text would write one list 2^40 times answers in time that grows with the
+    file, and a value nested deeper than Python's stack cannot overflow it.
+    """
+    return any(
+        isinstance(item, ruamel.yaml.comments.TaggedScalar) for item, _ in _held_items(value)
+    )
+
+
+def _held_items(value: object) -> collections.abc.Generator[tuple[object, bool]]:
+    """``value`` and each item it holds, through every list, tuple (a ``!!pairs`` pair), set, and
+    mapping's keys and values, each with whether it is a list or mapping met before.
+
+    One walk with a stack of its own reads the members of each list, mapping and set once, the
+    first time it meets it, and a tuple's each time, so a caller that stops at an item reads no
+    further, and a value nested deeper than Python's stack cannot overflow the walk.
+    """
+    seen = set[int]()
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (collections.abc.Mapping, list, collections.abc.Set)):
+            identity = id(cast("object", item))
+            if identity in seen:
+                yield item, isinstance(item, (collections.abc.Mapping, list))
+                continue
+            seen.add(identity)
+        yield item, False
+        if isinstance(item, collections.abc.Mapping):
+            mapping = cast("collections.abc.Mapping[object, object]", item)
+            pending += mapping.keys()
+            pending += mapping.values()
+        elif isinstance(item, (list, tuple, collections.abc.Set)):
+            pending += cast("collections.abc.Iterable[object]", item)
+
+
 def remote_name_placeholder(position: int | None) -> str:
     """The text a hidden remote name shows: ``***``, or ``***:<n>`` with its file position."""
     return "***" if position is None else f"***:{position}"
 
 
-def redact_remote_name(name: str, *, position: int | None = None) -> str:
-    """Hide an unsafe remote name, using its file position only for raw inspection."""
-    if "@" in name or ":" in name or "/" in name or CONTROL_CHARACTER.search(name):
+def redact_remote_name(name: object, *, position: int | None = None) -> str:
+    """Hide an unsafe remote name, using its file position only for raw inspection. A name YAML
+    read as something other than text is shown as its text through
+    ``config_scalar_for_display``, so an anchored boolean in it shows as the unanchored one."""
+    text = str(config_scalar_for_display(name))
+    if "@" in text or ":" in text or "/" in text or CONTROL_CHARACTER.search(text):
         return remote_name_placeholder(position)
-    return name
+    return text
 
 
 def remote_value_kind(value: object) -> str:
-    """Describe a refused remote value without showing or parsing its contents."""
-    match value:
+    """Describe a refused remote value without showing or parsing its contents: an anchored
+    boolean by its meaning (``_boolean_for_display``), any other value by its own class."""
+    match _boolean_for_display(value):
         case None:
             return "null"
         case bool():

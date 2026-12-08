@@ -269,15 +269,9 @@ _RAW_REMOTE_NAMES = [
 def _helper_raw_config_project(
     tmp_path: pathlib.Path, raw_config: bytes, scope: str
 ) -> tuple[pathlib.Path, pathlib.Path, dict[pathlib.Path, bytes]]:
-    root, home = helpers.git_project(tmp_path)
-    paths = {
-        "local": root / ".pivot" / "config.yaml",
-        "global": home / ".config" / "pivot" / "config.yaml",
-    }
-    for path in paths.values():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"{}\n")
-    paths[scope].write_bytes(raw_config)
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {"local": b"{}\n", "global": b"{}\n", scope: raw_config}
+    )
     before = {path: path.read_bytes() for path in paths.values()}
     return root, home, before
 

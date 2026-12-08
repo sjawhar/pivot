@@ -9,14 +9,14 @@ import pathlib
 import subprocess
 import sys
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import hypothesis
 import pytest
 import rich.text
 from hypothesis import strategies as st
 
-from pivot import display
+from pivot import config_files, display
 from tests import helpers, rich_text_rows
 
 if TYPE_CHECKING:
@@ -157,6 +157,345 @@ def test_redact_remote_url_shows_nothing_without_a_scheme(url: str) -> None:
     """Text whose part before its first ``://`` is not a scheme, or that has no ``://``, shows
     as ``***``."""
     assert display.redact_remote_url(url) == "***", "Text with no scheme must show nothing"
+
+
+# =============================================================================
+# redact_config_key
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("key", "shown"),
+    [
+        pytest.param("https://someuser@h", "https://***", id="user-only"),
+        pytest.param("s3://u:SEC RET@b/x", "s3://***", id="password-holding-a-space"),
+        pytest.param("s3://AKID:wJalr/K7MDENG@bucket/x", "s3://***", id="password-holding-a-slash"),
+        pytest.param("foo.s3://u:SEC RET@b/x", "foo.s3://***", id="dotted-key"),
+        pytest.param("https://h/x", "https://***", id="no-user-info"),
+        pytest.param("a.b://c.d://e", "a.b://***", id="first-separator"),
+        pytest.param("://x", "://***", id="nothing-before-the-separator"),
+    ],
+)
+def test_redact_config_key_shows_the_text_up_to_the_first_scheme_separator(
+    key: str, shown: str
+) -> None:
+    """A key that holds ``://`` shows its text up to the first ``://``, then ``***``: nothing
+    after it shows, whatever it holds."""
+    assert display.redact_config_key(key) == shown
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("resources.gpu", id="dotted-key"),
+        pytest.param("git@github.com:org/repo", id="scp-like"),
+        pytest.param("s3:/b/x", id="one-slash-after-scheme"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_redact_config_key_leaves_a_key_without_a_scheme_separator(key: str) -> None:
+    """A key that holds no ``://`` keeps its text."""
+    assert display.redact_config_key(key) == key
+
+
+# =============================================================================
+# config_value_repr
+# =============================================================================
+
+
+def _helper_load(text: str) -> object:
+    """``text`` as Pivot reads a config file (``config_files.parse_yaml``): YAML 1.2, round trip,
+    a key tagged ``!!str`` as its text, a key under any other tag as a ``TaggedScalar``."""
+    return config_files.parse_yaml(text, "test", as_dict=False)
+
+
+def _helper_only_key(text: str) -> object:
+    """The one key of the mapping ``text`` as ``_helper_load`` reads it."""
+    (key,) = cast("dict[object, object]", _helper_load(text))
+    return key
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        pytest.param(
+            "{'s3://u:SEC RET@b/x': 1, 's3://u:sec ret@b/y': 2}",
+            "{'s3://***': 1, 's3://***': 2}",
+            id="keys-that-show-one-text-both-stay",
+        ),
+        pytest.param(
+            "{a: [{'https://someuser@h': {'s3://u:SEC RET@b/x': x}}]}",
+            "{'a': [{'https://***': {'s3://***': 'x'}}]}",
+            id="key-at-any-depth",
+        ),
+        pytest.param(
+            "!!set {b: null, a: null, 's3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': null}",
+            "{'b', 'a', 's3://***', 's3://***'}",
+            id="set-members-in-file-order",
+        ),
+        pytest.param("!!set {}", "set()", id="empty-set"),
+        pytest.param(
+            "!!set {5: null, true: null, null: null, 2026-01-01: null}",
+            "{5, True, None, datetime.date(2026, 1, 1)}",
+            id="set-members-not-text",
+        ),
+        pytest.param(
+            "{!custom 's3://u:SEC RET@b/x': [!!set {!custom a: null}]}",
+            "{'s3://***': [{'a'}]}",
+            id="tagged-key-and-tagged-member-as-text",
+        ),
+        pytest.param(
+            "{2026-01-01: 1, ? [a, b] : 2}",
+            "{datetime.date(2026, 1, 1): 1, ('a', 'b'): 2}",
+            id="keys-not-text",
+        ),
+        pytest.param(
+            "!!pairs [{'s3://u:SEC RET@b/x': 1}, {a: {'s3://u:sec ret@b/y': 2}}]",
+            "[('s3://***', 1), ('a', {'s3://***': 2})]",
+            id="pair-keys",
+        ),
+        pytest.param(
+            "{a: 'https://someuser@h/p'}",
+            "{'a': 'https://someuser@h/p'}",
+            id="value-left-to-the-value-rule",
+        ),
+    ],
+)
+def test_config_value_repr_shows_each_key_and_set_member_by_the_key_rule(
+    text: str, shown: str
+) -> None:
+    """A value's ``repr()``, each mapping key, set member and pair key at any depth through
+    ``redact_config_key`` (a tagged one as its text first), every entry kept in file order; a
+    set as ``{<member>, …}``, an empty set as ``set()``, a pair as ``(<key>, <value>)``."""
+    assert display.config_value_repr(_helper_load(text)) == shown
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(_helper_load("{x: 2}"), id="mapping"),
+        pytest.param(_helper_load("[1, b]"), id="list"),
+        pytest.param(
+            _helper_load("{a: [{x: 2}, [1, b]], c: {d: null, e: 2026-01-01}}"), id="nested"
+        ),
+        pytest.param(_helper_load("[{2026-01-01: 1.5}, q, {}, []]"), id="date-key-and-empties"),
+        pytest.param({"a": [1, "b"], "c": {"d": None}}, id="plain-dict"),
+        pytest.param([{"x": 2}, [1, "b"]], id="plain-list"),
+    ],
+)
+def test_config_value_repr_of_a_value_without_a_scheme_separator_is_its_str(
+    value: object,
+) -> None:
+    """A mapping or list that holds no ``://`` and no set shows as ``str()`` shows it."""
+    assert display.config_value_repr(value) == str(value)
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        pytest.param("&a false", "False", id="false-scalar"),
+        pytest.param("&a true", "True", id="true-scalar"),
+        pytest.param("[&a false, *a, true, 0, 1]", "[False, False, True, 0, 1]", id="list"),
+        pytest.param("{&a true: &b false}", "{True: False}", id="mapping"),
+        pytest.param("!!set {&a true: null, false: null}", "{True, False}", id="set"),
+        pytest.param(
+            "!!pairs [{&a true: &b false}, {k: *a}]",
+            "[(True, False), ('k', True)]",
+            id="pairs",
+        ),
+        pytest.param("!!omap [{&a true: 1}]", "{True: 1}", id="ordered-map"),
+        pytest.param("[{&a false: *a}]", "[{False: False}]", id="mapping-inside-list"),
+    ],
+)
+def test_config_value_repr_displays_anchored_booleans_as_booleans(text: str, shown: str) -> None:
+    assert display.config_value_repr(_helper_load(text)) == shown
+
+
+@pytest.mark.parametrize(
+    ("text", "shown", "stored"),
+    [
+        pytest.param("&a false", "False", "0", id="anchored-false"),
+        pytest.param("&a true", "True", "1", id="anchored-true"),
+        pytest.param("false", "False", "False", id="plain-false"),
+        pytest.param("true", "True", "True", id="plain-true"),
+        pytest.param("0", "0", "0", id="integer-zero"),
+        pytest.param("1", "1", "1", id="integer-one"),
+    ],
+)
+def test_config_key_repr_shows_boolean_meaning_without_changing_the_scalar(
+    text: str, shown: str, stored: str
+) -> None:
+    value = _helper_load(text)
+
+    assert display.config_key_repr(value) == shown
+    assert str(value) == stored
+
+
+_SEQUENCE_KEY_KIND = "a value of type CommentedKeySeq"
+_MAPPING_KEY_KIND = "a value of type CommentedKeyMap"
+
+
+@pytest.mark.parametrize(
+    ("text", "shown", "stored", "kind"),
+    [
+        pytest.param(
+            "{? [&a true, x] : 1}", "(True, 'x')", "(1, 'x')", _SEQUENCE_KEY_KIND, id="seq-true"
+        ),
+        pytest.param(
+            "{? [&a false, 0] : 1}",
+            "(False, 0)",
+            "(0, 0)",
+            _SEQUENCE_KEY_KIND,
+            id="seq-false-beside-an-integer",
+        ),
+        pytest.param(
+            "{? [true, x] : 1}", "(True, 'x')", "(True, 'x')", _SEQUENCE_KEY_KIND, id="seq-plain"
+        ),
+        pytest.param("{? [1, 0] : 1}", "(1, 0)", "(1, 0)", _SEQUENCE_KEY_KIND, id="seq-integers"),
+        pytest.param(
+            "{? {k: &a true} : 1}",
+            "ordereddict({'k': True})",
+            "ordereddict({'k': 1})",
+            _MAPPING_KEY_KIND,
+            id="map-true-value",
+        ),
+        pytest.param(
+            "{? {&a false: 0} : 1}",
+            "ordereddict({False: 0})",
+            "ordereddict({0: 0})",
+            _MAPPING_KEY_KIND,
+            id="map-false-key-beside-an-integer",
+        ),
+        pytest.param(
+            "{? {true: x} : 1}",
+            "ordereddict({True: 'x'})",
+            "ordereddict({True: 'x'})",
+            _MAPPING_KEY_KIND,
+            id="map-plain",
+        ),
+        pytest.param(
+            "{? {1: 0} : 1}",
+            "ordereddict({1: 0})",
+            "ordereddict({1: 0})",
+            _MAPPING_KEY_KIND,
+            id="map-integers",
+        ),
+        pytest.param(
+            "{? {? [&a true] : 1} : 2}",
+            "ordereddict({(True,): 1})",
+            "ordereddict({(1,): 1})",
+            _MAPPING_KEY_KIND,
+            id="seq-in-map",
+        ),
+        pytest.param(
+            "{? {? [&a false, 0] : 1} : 2}",
+            "ordereddict({(False, 0): 1})",
+            "ordereddict({(0, 0): 1})",
+            _MAPPING_KEY_KIND,
+            id="seq-in-map-false-beside-an-integer",
+        ),
+        pytest.param(
+            "{? {? {k: &a true} : 1} : 2}",
+            "ordereddict({ordereddict({'k': True}): 1})",
+            "ordereddict({ordereddict({'k': 1}): 1})",
+            _MAPPING_KEY_KIND,
+            id="map-in-map",
+        ),
+        pytest.param(
+            "{? {? {? [&a true] : 1} : 2} : 3}",
+            "ordereddict({ordereddict({(True,): 1}): 2})",
+            "ordereddict({ordereddict({(1,): 1}): 2})",
+            _MAPPING_KEY_KIND,
+            id="seq-in-map-in-map",
+        ),
+    ],
+)
+def test_config_key_repr_shows_boolean_members_of_a_complex_key_without_changing_the_key(
+    text: str, shown: str, stored: str, kind: str
+) -> None:
+    """A key written as a sequence or a mapping shows each anchored boolean in it, at any depth
+    of the keys it holds, as the unanchored key shows it, while the stored key keeps its scalars,
+    and its kind is described as before."""
+    key = _helper_only_key(text)
+
+    assert display.config_key_repr(key) == shown
+    assert str(key) == stored
+    assert display.remote_value_kind(key) == kind
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        pytest.param("&a false", "a boolean", id="anchored-false"),
+        pytest.param("&a true", "a boolean", id="anchored-true"),
+        pytest.param("false", "a boolean", id="plain-false"),
+        pytest.param("true", "a boolean", id="plain-true"),
+        pytest.param("0", "an integer", id="integer-zero"),
+        pytest.param("1", "an integer", id="integer-one"),
+    ],
+)
+def test_remote_value_kind_describes_anchored_booleans_as_booleans(text: str, kind: str) -> None:
+    assert display.remote_value_kind(_helper_load(text)) == kind
+
+
+# =============================================================================
+# holds_a_tagged_value
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("!custom 's3://u:SEC RET@b/x'", id="tagged-scalar"),
+        pytest.param("!!str x", id="str-tagged-scalar"),
+        pytest.param("!<s3://u:wJalr/K7MDENG@bucket/x> 1", id="scalar-under-a-url-tag"),
+        pytest.param("[a, [b, {c: !custom x}]]", id="value-at-any-depth"),
+        pytest.param("{a: {!custom k: 1}}", id="key-of-a-nested-mapping"),
+        pytest.param("[!!set {!custom m: null}]", id="set-member"),
+        pytest.param("!!pairs [{a: !custom x}]", id="pair-value"),
+        pytest.param("!!pairs [{!custom k: 1}]", id="pair-key"),
+        pytest.param("{? [a, !custom x] : 1}", id="item-of-a-key-written-as-a-list"),
+    ],
+)
+def test_holds_a_tagged_value_finds_a_tagged_scalar_wherever_it_stands(text: str) -> None:
+    """A tagged scalar, one tagged ``!!str`` or under a tag that is a URL included, and a value
+    that holds one as a key or a value of a mapping, a list item, a set member, a pair's key or
+    value, or an item of a key written as a list, at any depth."""
+    assert display.holds_a_tagged_value(_helper_load(text)), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("{!!str a: [1, b, {c: 2026-01-01}]}", id="str-tagged-key-read-as-text"),
+        pytest.param("!!pairs [{a: [x]}]", id="pairs"),
+        pytest.param("!!set {a: null}", id="set"),
+        pytest.param("[&x shared, *x]", id="repeated-scalar"),
+        pytest.param("x", id="text"),
+    ],
+)
+def test_holds_a_tagged_value_is_false_for_a_value_without_one(text: str) -> None:
+    """A value with no tagged scalar in it, a key tagged ``!!str`` (which reads as text)
+    included."""
+    assert not display.holds_a_tagged_value(_helper_load(text)), text
+
+
+def _helper_lists_doubled(levels: int, leaf: str) -> str:
+    """``levels`` lists, each holding the one before it twice through aliases, the first holding
+    ``leaf``: written whole, the last holds ``leaf`` 2^(levels - 1) times."""
+    return f"a0: &a0 [{leaf}]\n" + "".join(
+        f"a{level}: &a{level} [*a{level - 1}, *a{level - 1}]\n" for level in range(1, levels)
+    )
+
+
+@pytest.mark.parametrize(
+    ("leaf", "holds"),
+    [pytest.param("!custom x", True, id="tagged-leaf"), pytest.param("x", False, id="plain-leaf")],
+)
+def test_holds_a_tagged_value_reads_each_list_aliases_share_once(leaf: str, holds: bool) -> None:
+    """Lists whose aliases double at each of 40 levels are read once each, so the walk answers at
+    once though their text would write the first list 2^39 times."""
+    assert display.holds_a_tagged_value(_helper_load(_helper_lists_doubled(40, leaf))) is holds
 
 
 # =============================================================================
