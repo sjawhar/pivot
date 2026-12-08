@@ -445,6 +445,7 @@ def test_serve_mode_stopped_by_signals_exits_cleanly_and_leaves_nothing_behind(
 
         stderr = stderr_path.read_text(errors="replace")
         assert exit_code == 0, f"serve mode exited {exit_code} on {stops}:\n{stderr}"
+        assert "Exception in callback" not in stderr, stderr
         assert "unhandled exception during asyncio.run() shutdown" not in stderr, (
             f"a task failed while serve mode shut down on {stops}:\n{stderr}"
         )
@@ -460,6 +461,51 @@ def test_serve_mode_stopped_by_signals_exits_cleanly_and_leaves_nothing_behind(
         assert not left, f"serve mode left {left} in TMPDIR"
     finally:
         shutil.rmtree(private_tmp)
+
+
+# CI only: starts and signals the real serve process.
+def test_serve_stopped_by_sigterm_ends_a_connected_client_by_end_of_stream(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    serve_test_support.create_noop_project(project)
+    stderr_path = tmp_path / "serve.stderr"
+    env = {**os.environ, "PIVOT_CACHE_DIR": str(tmp_path / "cache")}
+    with stderr_path.open("wb") as stderr_file:
+        proc = subprocess.Popen(
+            [_PIVOT_BIN, "repro", "--watch", "--serve"],
+            cwd=project,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+        )
+    monkeypatch.chdir(project)
+    try:
+        socket_path = pathlib.Path(".pivot", "agent.sock")
+        response = _helper_wait_for_status(proc, socket_path, time.monotonic() + 30)
+        assert response is not None, f"serve did not answer (exit {proc.poll()})"
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(2)
+            client.connect(str(socket_path))
+            client.sendall(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
+            assert client.recv(4096).endswith(b"\n"), "the accepted client received no status reply"
+            started = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            assert client.recv(4096) == b"", (
+                "SIGTERM must give the connected client EOF, not a reset"
+            )
+            assert time.monotonic() - started < 2, (
+                "SIGTERM left the client's receive pending past 2 s"
+            )
+        assert proc.wait(timeout=20) == 0, "serve did not exit as a normal signal stop"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    stderr = stderr_path.read_text(errors="replace")
+    assert "Exception in callback" not in stderr, stderr
+    assert not (project / ".pivot" / "agent.sock").exists(), "serve left its socket"
 
 
 # Libraries that install a C SIGTERM handler: from an LD_PRELOAD constructor before Python

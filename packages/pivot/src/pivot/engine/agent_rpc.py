@@ -4,13 +4,17 @@ import contextlib
 import itertools
 import json
 import logging
+import os
 import pathlib
+import socket
 import stat
 import threading
 from collections import deque
 from typing import TYPE_CHECKING, Literal, NoReturn, TypedDict, cast
 
 import anyio
+import anyio.abc
+import anyio.lowlevel
 from pydantic import BaseModel, ValidationError, field_validator
 
 from pivot import display, exceptions, project, types, unix_socket
@@ -25,7 +29,8 @@ from pivot.engine.types import (
 from pivot.types import DataDiffResult, OnError, StageExplanation
 
 if TYPE_CHECKING:
-    from anyio.abc import SocketListener, SocketStream
+    from collections.abc import Iterator
+
     from anyio.streams.memory import MemoryObjectSendStream
 
     from pivot.engine.engine import Engine
@@ -302,10 +307,6 @@ def _validate_stages_param(raw: object) -> list[str] | None | str:
 # The socket path: a new server takes it only where no server answers
 # =============================================================================
 
-# How long a new server waits for its connect to the socket path, in seconds: a listener with
-# room in its backlog takes a connect at once
-_CLAIM_TIMEOUT = 1
-
 
 def _shown_path(path: pathlib.Path) -> str:
     """``path`` as a refusal names it: relative to the project root when inside it, else
@@ -329,22 +330,28 @@ def _listening_refusal(path: pathlib.Path) -> exceptions.PivotError:
     )
 
 
-async def claim_socket(path: pathlib.Path) -> None:
+def claim_socket(path: pathlib.Path) -> None:
     """Return when a new server may bind its socket at ``path``; raise a ``PivotError`` naming
     ``path`` to refuse.
 
-    It connects to ``path`` first, for at most ``_CLAIM_TIMEOUT`` seconds, then decides from the
-    outcome and ``lstat``, and never removes a path a server answers on. A connect that opens, or
-    that does not finish in time, is a server's: refused. With nothing at ``path``, the caller
-    may bind. A directory, a socket that refuses the connect for lack of access, a failed removal
-    and any other ``OSError`` are refused. A socket that refuses the connection (stale), a
-    regular file, a FIFO or a link is removed. Two servers that start in the same instant can
-    both find no server; the later bind takes the path.
+    It probes ``path`` with an owned nonblocking socket, then decides from the outcome and
+    ``lstat``, and never removes a path a server answers on. A connect that opens, or would
+    block because the listener's backlog is full, is a server's: refused immediately. With
+    nothing at ``path``, the caller may bind. A directory, a socket that refuses the connect for
+    lack of access, a failed removal and any other ``OSError`` are refused. A socket that refuses
+    the connection (stale), a regular file, a FIFO or a link is removed. Two servers that start
+    in the same instant can both find no server; the later bind takes the path.
     """
     try:
-        with anyio.fail_after(_CLAIM_TIMEOUT):
-            stream = await unix_socket.connect_unix(path)
-    except TimeoutError:
+        with (
+            unix_socket._address(path) as address,  # pyright: ignore[reportPrivateUsage] - reuse the listener's long-path address
+            socket.socket(socket.AF_UNIX) as probe,
+        ):
+            probe.setblocking(False)
+            probe.connect(address)
+    except BlockingIOError:
+        # test_full_backlog_stops_the_new_server_without_a_socket_wait checks that a real
+        # listen(0) with one queued client returns EAGAIN here, without a pending connect.
         raise _listening_refusal(path) from None
     except (FileNotFoundError, ConnectionRefusedError, PermissionError) as error:
         refused = error
@@ -352,7 +359,6 @@ async def claim_socket(path: pathlib.Path) -> None:
         shown = _shown_path(path)
         raise exceptions.PivotError(f"Cannot connect to {shown}: {_reason(error)}.") from error
     else:
-        await stream.aclose()
         raise _listening_refusal(path)
 
     try:
@@ -607,6 +613,10 @@ class AgentRpcSource:
     _socket_path: pathlib.Path
     _handler: AgentRpcHandler | None
     _ready: threading.Event | None
+    _ending: bool
+    _open: set[anyio.abc.SocketStream]
+    _socket_scopes: set[anyio.CancelScope]
+    _wake: anyio.Event
 
     def __init__(
         self,
@@ -621,6 +631,10 @@ class AgentRpcSource:
         self._socket_path = socket_path
         self._handler = handler
         self._ready = ready
+        self._ending = False
+        self._open = set[anyio.abc.SocketStream]()
+        self._socket_scopes = set[anyio.CancelScope]()
+        self._wake = anyio.Event()
 
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
         """Listen for agent connections and process requests.
@@ -632,45 +646,111 @@ class AgentRpcSource:
         still ends it. The first failure of a run of them logs a warning that names the
         ``OSError``, and the others, until an ``accept`` succeeds, log at debug level, so a lack
         of file descriptors does not log ten lines a second.
+
+        A cancel starts the end task, which shuts down the open connections and wakes the
+        listener. Each socket wait is shielded and registered with a 2-second backstop, so it
+        normally ends by readiness, not cancellation. Request handling remains cancellable;
+        the ``commit``, ``diff_output`` and ``explain`` worker threads are still awaited.
         """
-        await claim_socket(self._socket_path)
+        claim_socket(self._socket_path)
+        # The probe cannot yield; honour a pending stop before entering the shielded bind.
+        await anyio.lowlevel.checkpoint()
 
-        listener = await self._listen()
-        async with listener:
-            bound = self._socket_path.lstat()
-            try:
-                self._socket_path.chmod(0o600)  # Owner-only access
-                if self._ready is not None:
-                    self._ready.set()
-                async with anyio.create_task_group() as tg:
-                    failing = False
-                    while True:
-                        try:
-                            conn = await listener.accept()
-                        except anyio.BrokenResourceError as err:
-                            # The listener comes from anyio.create_unix_listener (``_listen``):
-                            # both backends raise an accept's OSError as this error, from it
-                            _logger.log(
-                                logging.DEBUG if failing else logging.WARNING,
-                                "Could not accept an agent connection: %s",
-                                err.__cause__,
-                            )
-                            failing = True
-                            await anyio.sleep(_ACCEPT_RETRY_S)
-                            continue
+        # A separate file reserves descriptor capacity for serial backlog accepts. Another
+        # allocation can take the freed slot, so cleanup also handles residual accept errors.
+        with open(os.devnull, "rb") as reserve:
+            listener = await self._listen()
+            self._ending = False
+            self._wake = anyio.Event()
+            async with listener:
+                bound = self._socket_path.lstat()
+                cleaned = False
+                try:
+                    self._socket_path.chmod(0o600)  # Owner-only access
+                    if self._ready is not None:
+                        self._ready.set()
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(self._end_on_cancel)
                         failing = False
-                        tg.start_soon(self._handle_connection, conn, send)
-            finally:
-                # A newer serve can take this pathname while this source still accepts clients.
-                # Unlink only the socket this source bound; lstat avoids following a replacement
-                # link. The check runs while the listener is open: the bound socket keeps its
-                # inode, so a replacement cannot be given the same inode number.
-                with contextlib.suppress(FileNotFoundError):
-                    current = self._socket_path.lstat()
-                    if (current.st_dev, current.st_ino) == (bound.st_dev, bound.st_ino):
-                        self._socket_path.unlink()
+                        try:
+                            while True:
+                                conn: anyio.abc.SocketStream | None = None
+                                try:
+                                    with self._socket_wait() as waiting:
+                                        if waiting and await unix_socket.wait_for_connection(
+                                            listener, self._wake
+                                        ):
+                                            conn = await listener.accept()
+                                except anyio.BrokenResourceError as err:
+                                    # Both anyio backends wrap an accept's OSError in this error.
+                                    _logger.log(
+                                        logging.DEBUG if failing else logging.WARNING,
+                                        "Could not accept an agent connection: %s",
+                                        err.__cause__,
+                                    )
+                                    failing = True
+                                    await anyio.sleep(_ACCEPT_RETRY_S)
+                                    continue
+                                if conn is None:
+                                    break
+                                failing = False
+                                self._open.add(conn)
+                                if self._ending:
+                                    await self._close_connection(conn)
+                                else:
+                                    tg.start_soon(self._handle_connection, conn, send)
+                        finally:
+                            unix_socket.cleanup_listener(
+                                listener, self._socket_path, bound, reserve
+                            )
+                            cleaned = True
+                finally:
+                    if not cleaned:
+                        unix_socket.cleanup_listener(listener, self._socket_path, bound, reserve)
 
-    async def _listen(self) -> SocketListener:  # pyright: ignore[reportReturnType] - CancelScope.__exit__ is typed -> bool but never swallows an exception it did not raise
+    async def _end_on_cancel(self) -> None:
+        try:
+            await anyio.sleep_forever()
+        finally:
+            deadline = anyio.current_time() + 2.0
+            self._ending = True
+            for scope in self._socket_scopes:
+                scope.deadline = deadline
+            for conn in self._open:
+                unix_socket.end_waits(conn)
+            self._wake.set()
+
+    @contextlib.contextmanager
+    def _socket_wait(self) -> Iterator[bool]:
+        """Enter a registered shield only while the source is still accepting socket waits."""
+        if self._ending:
+            yield False
+            return
+        # No checkpoint separates the ending check from entry and registration.
+        with anyio.CancelScope(shield=True) as scope:
+            self._socket_scopes.add(scope)
+            try:
+                yield True
+            finally:
+                self._socket_scopes.remove(scope)
+
+    @staticmethod
+    def _drain_socket(raw: socket.socket) -> None:
+        # Closing with unread requests would turn the client's EOF into a reset. The socket
+        # has been shut down, so its non-blocking recv reaches EOF after any queued bytes.
+        with contextlib.suppress(OSError):
+            while raw.recv(65536):
+                pass
+
+    async def _close_connection(self, conn: anyio.abc.SocketStream) -> None:
+        try:
+            unix_socket.end_waits(conn)
+            self._drain_socket(conn.extra(anyio.abc.SocketAttribute.raw_socket))
+            await conn.aclose()
+        finally:
+            self._open.discard(conn)
+
+    async def _listen(self) -> anyio.abc.SocketListener:  # pyright: ignore[reportReturnType] - CancelScope.__exit__ is typed -> bool but never swallows an exception it did not raise
         """Bind the listener; a cancellation waits until the bind has finished.
 
         anyio binds in a worker thread that it abandons on cancellation, so a cancel landing
@@ -682,33 +762,36 @@ class AgentRpcSource:
 
     async def _handle_connection(
         self,
-        conn: SocketStream,
+        conn: anyio.abc.SocketStream,
         send: MemoryObjectSendStream[InputEvent],
     ) -> None:
         """Handle a single agent connection until its client closes it, a message breaks the
         framing, or the server stops. A silent client keeps it: no deadline applies. A request
         whose handling fails gets an error reply, and the connection stays open
         (``_handle_request``)."""
-        async with conn:
-            try:
-                await self._process_requests(conn, send)
-            except Exception:
-                # A fault outside the handling of a request, where no reply can be built, ends
-                # this connection alone; the other connections and the server go on
-                _logger.exception("Error handling agent connection")
+        try:
+            await self._process_requests(conn, send)
+        except Exception:
+            # A fault outside the handling of a request, where no reply can be built, ends
+            # this connection alone; the other connections and the server go on
+            _logger.exception("Error handling agent connection")
+        finally:
+            await self._close_connection(conn)
 
-    async def _send_response(self, conn: SocketStream, response: bytes) -> bool:
+    async def _send_response(self, conn: anyio.abc.SocketStream, response: bytes) -> bool:
         """Send one response, treating a client-side close as a normal disconnect."""
         try:
-            await conn.send(response)
+            with self._socket_wait() as waiting:
+                if waiting:
+                    await conn.send(response)
+                    return True
         except anyio.BrokenResourceError:
             _logger.debug("Agent client disconnected")
-            return False
-        return True
+        return False
 
     async def _process_requests(
         self,
-        conn: SocketStream,
+        conn: anyio.abc.SocketStream,
         send: MemoryObjectSendStream[InputEvent],
     ) -> None:
         """Process JSON-RPC requests from a connection."""
@@ -729,7 +812,11 @@ class AgentRpcSource:
             max_to_receive = _MAX_MESSAGE_SIZE - len(buffer)
 
             try:
-                chunk = await conn.receive(max_to_receive)
+                chunk = b""
+                with self._socket_wait() as waiting:
+                    if not waiting:
+                        return
+                    chunk = await conn.receive(max_to_receive)
             except (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError):
                 # End of file, or a reset when the client closed with a reply unread: either way
                 # the client is gone

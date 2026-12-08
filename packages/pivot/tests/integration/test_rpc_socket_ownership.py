@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
+import functools
 import json
 import os
 import pathlib
@@ -18,18 +20,20 @@ import time
 from typing import TYPE_CHECKING, cast
 
 import anyio
+import anyio.lowlevel
 import pytest
 
 import pivot_tui.run
-from pivot import cli, compose, exceptions, project
+from pivot import cli, compose, exceptions, project, unix_socket
 from pivot.engine import agent_rpc, engine
 from pivot.engine import types as engine_types
+from pivot_tui.testing import socket_waits
 from tests import helpers
 from tests.conftest import send_rpc
 from tests.integration import serve_test_support
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Awaitable, Callable, Iterator
     from unittest import mock
 
     import click.testing
@@ -73,14 +77,147 @@ async def _helper_refusal(socket_path: pathlib.Path) -> str:
     ready = threading.Event()
     source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready)
     refusals = list[exceptions.PivotError]()
-    async with send, engine_queue, anyio.create_task_group() as tg:
-        tg.start_soon(_helper_run_until_refused, source, send, refusals)
-        with anyio.fail_after(serve_test_support.TIMEOUT):
-            while not refusals and not ready.is_set():
-                await anyio.sleep(0.01)
-        tg.cancel_scope.cancel()
+    failures = list[str]()
+    watchdog = asyncio.get_running_loop().call_later(8, _helper_rescue_startup, source, failures)
+    try:
+        async with send, engine_queue, anyio.create_task_group() as tg:
+            tg.start_soon(_helper_run_until_refused, source, send, refusals)
+            with anyio.fail_after(serve_test_support.TIMEOUT):
+                while not refusals and not ready.is_set():
+                    await anyio.sleep(0.01)
+            tg.cancel_scope.cancel()
+    finally:
+        watchdog.cancel()
+    assert not failures, failures
     assert not ready.is_set(), f"the new server took {socket_path} and listens on it"
     return str(refusals[0])
+
+
+def _helper_record_connect_writer(
+    original: Callable[..., None],
+    waits: socket_waits.SocketWaits,
+    fd: int | socket.socket,
+    callback: Callable[..., object],
+    *args: object,
+) -> None:
+    # anyio's startup connect registers Future.set_result outside its raw socket mixin.
+    future = getattr(callback, "__self__", None)
+    if isinstance(future, asyncio.Future):
+        waits.record_wait(cast("asyncio.Future[object]", future), fd, "connect")
+    original(fd, callback, *args)
+
+
+@contextlib.contextmanager
+def _helper_record_startup_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[socket_waits.SocketWaits]:
+    loop = asyncio.get_running_loop()
+    with monkeypatch.context() as patch, socket_waits.record_socket_waits() as waits:
+        patch.setattr(
+            loop,
+            "add_writer",
+            functools.partial(_helper_record_connect_writer, loop.add_writer, waits),
+        )
+        yield waits
+
+
+def _helper_stop_on_connect(
+    raw: socket.socket,
+    address: str,
+    *,
+    original: Callable[[socket.socket, str], None],
+    scope: anyio.CancelScope,
+    attempts: list[socket.socket],
+) -> None:
+    attempts.append(raw)
+    scope.cancel()
+    original(raw, address)
+
+
+async def _helper_legacy_startup(
+    socket_path: pathlib.Path, _send: MemoryObjectSendStream[engine_types.InputEvent]
+) -> None:
+    # Fault injection: put the removed pending-connect path back before startup's end task.
+    async with await unix_socket.connect_unix(socket_path):
+        pytest.fail("the planted connect unexpectedly passed the full backlog")
+
+
+def _helper_rescue_startup(
+    source: agent_rpc.AgentRpcSource,
+    failures: list[str],
+    listener: socket.socket | None = None,
+) -> None:
+    failures.append("the watchdog had to make startup's owned sockets ready")
+    source._wake.set()
+    for conn in source._open:
+        unix_socket.end_waits(conn)
+    if listener is not None:
+        listener.setblocking(False)
+        with contextlib.suppress(BlockingIOError):
+            queued, _ = listener.accept()
+            with queued:
+                queued.shutdown(socket.SHUT_RDWR)
+
+
+async def _helper_stop_during_startup(
+    socket_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    startup: Callable[
+        [pathlib.Path, MemoryObjectSendStream[engine_types.InputEvent]], Awaitable[None]
+    ]
+    | None = None,
+) -> socket_waits.SocketWaits:
+    with anyio.fail_after(10):
+        ready = threading.Event()
+        source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready)
+        send, receive = anyio.create_memory_object_stream[engine_types.InputEvent](1)
+        refusals = list[exceptions.PivotError]()
+        attempts = list[socket.socket]()
+        failures = list[str]()
+        loop = asyncio.get_running_loop()
+        with (
+            _helper_listener(socket_path, backlog=0) as listener,
+            socket.socket(socket.AF_UNIX) as filler,
+        ):
+            with contextlib.chdir(socket_path.parent):
+                filler.connect(socket_path.name)
+            inode = socket_path.lstat().st_ino
+            watchdog = loop.call_later(8, _helper_rescue_startup, source, failures, listener)
+            try:
+                async with send, receive:
+                    with (
+                        monkeypatch.context() as patch,
+                        _helper_record_startup_waits(monkeypatch) as waits,
+                    ):
+                        if startup is not None:
+                            patch.setattr(source, "run", functools.partial(startup, socket_path))
+                        with anyio.CancelScope() as scope:
+                            patch.setattr(
+                                socket.socket,
+                                "connect",
+                                functools.partialmethod(
+                                    _helper_stop_on_connect,
+                                    original=socket.socket.connect,
+                                    scope=scope,
+                                    attempts=attempts,
+                                ),
+                            )
+                            await _helper_run_until_refused(source, send, refusals)
+                        await anyio.lowlevel.checkpoint()
+                        await anyio.lowlevel.checkpoint()
+            finally:
+                for probe in attempts:
+                    probe.close()
+                watchdog.cancel()
+            assert socket_path.lstat().st_ino == inode, "startup replaced the occupied socket"
+        assert len(attempts) == 1, "the stop must be requested by the actual ownership connect"
+        if startup is None:
+            assert [str(refusal) for refusal in refusals] == [
+                _helper_listening_refusal(str(socket_path.relative_to(project.get_project_root())))
+            ], "the stopped probe must still refuse the occupied path"
+        assert not ready.is_set(), "a source stopped during its ownership probe published readiness"
+        assert not failures, failures
+        return waits
 
 
 @pytest.mark.anyio
@@ -138,26 +275,73 @@ async def test_socket_that_refuses_access_stops_the_new_server(
     assert kept == inode, "the new server replaced the socket it could not reach"
 
 
+@pytest.mark.parametrize(
+    "directory",
+    [
+        pytest.param(".pivot", id="project-path"),
+        pytest.param("/".join(["nested-directory"] * 8), id="long-path"),
+    ],
+)
 @pytest.mark.anyio
-async def test_socket_that_does_not_accept_in_time_stops_the_new_server(
-    set_project_root: pathlib.Path,
+async def test_full_backlog_stops_the_new_server_without_a_socket_wait(
+    set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, directory: str
 ) -> None:
-    """A listener whose backlog is full keeps a connect waiting. The new server waits 1 s, takes
-    the listener for a server that answers, refuses to start, and leaves its socket."""
-    socket_path = set_project_root / serve_test_support.SOCKET
+    """A full listener is refused without a pending connect, and keeps its socket."""
+    socket_path = set_project_root / directory / "agent.sock"
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with _helper_listener(socket_path, backlog=0), socket.socket(socket.AF_UNIX) as filler:
+    with (
+        anyio.fail_after(10),
+        _helper_record_startup_waits(monkeypatch) as waits,
+        _helper_listener(socket_path, backlog=0),
+        socket.socket(socket.AF_UNIX) as filler,
+    ):
         with contextlib.chdir(socket_path.parent):
             filler.connect(socket_path.name)  # the one connection a backlog of 0 holds
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.setblocking(False)
+                with pytest.raises(BlockingIOError) as blocked:
+                    probe.connect(socket_path.name)
+                assert blocked.value.errno == errno.EAGAIN, (
+                    "a full UNIX backlog must refuse a nonblocking connect with EAGAIN"
+                )
         inode = socket_path.lstat().st_ino
-        started = anyio.current_time()
         message = await _helper_refusal(socket_path)
-        waited = anyio.current_time() - started
         kept = socket_path.lstat().st_ino
 
-    assert message == _helper_listening_refusal(".pivot/agent.sock")
-    assert waited >= 1.0, f"the new server refused after {waited:.2f} s, before its connect's 1 s"
+    waits.assert_clean()
+    assert message == _helper_listening_refusal(str(socket_path.relative_to(set_project_root)))
     assert kept == inode, "the new server replaced the socket of the listener"
+
+
+@pytest.mark.anyio
+async def test_stop_during_startup_cancels_no_connect_wait(
+    set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits = await _helper_stop_during_startup(
+        set_project_root / serve_test_support.SOCKET, monkeypatch
+    )
+
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_startup_detector_finds_a_planted_pending_connect(
+    set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits = await _helper_stop_during_startup(
+        set_project_root / serve_test_support.SOCKET, monkeypatch, _helper_legacy_startup
+    )
+
+    assert len(waits.cancelled_waits) == 1, "the planted pending connect escaped the detector"
+    assert waits.cancelled_waits[0]["op"] == "connect", "the control must cancel the connect"
+    # The planted cancellation can meet readiness and report one InvalidStateError.
+    reports = waits.reports
+    assert not reports or (
+        len(reports) == 1 and isinstance(reports[0]["exception"], asyncio.InvalidStateError)
+    ), reports
+    with pytest.raises(AssertionError, match="cancelled socket waits:"):
+        waits.assert_clean()
 
 
 @pytest.mark.anyio

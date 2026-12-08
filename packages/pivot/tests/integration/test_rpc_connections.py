@@ -471,13 +471,14 @@ async def test_accept_failures_log_one_warning_until_an_accept_succeeds(
         await serve_test_support.Connection.open(socket_path) as connection,
     ):
         replies = await connection.replies_before_probe()
-        # The accept after the one that took this connection fails too
-        with anyio.fail_after(serve_test_support.TIMEOUT):
-            while sum(len(listener.failures) for listener in listeners) < 3:
-                await anyio.sleep(0.01)
+        # The server attempts an accept only for a queued connection, so the second client
+        # drives the next accept failure.
+        async with await serve_test_support.Connection.open(socket_path) as second:
+            second_replies = await second.replies_before_probe()
         records = _helper_accept_records(caplog)
 
     assert replies == [], f"the client got {replies} before its probe's reply"
+    assert second_replies == [], f"the second client got {second_replies} before its probe's reply"
     message = f"Could not accept an agent connection: {listeners[0].failures[0]}"
     assert records == [
         (logging.WARNING, message),

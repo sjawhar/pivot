@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import atexit
 import collections
 import contextlib
@@ -19,6 +20,7 @@ from typing import (
 )
 
 import anyio
+import anyio.lowlevel
 import textual  # for textual.work decorator
 import textual.app
 import textual.binding
@@ -29,6 +31,7 @@ import textual.message
 import textual.timer
 import textual.widget
 import textual.widgets
+import textual.worker
 
 from pivot import display
 from pivot.types import (
@@ -207,6 +210,9 @@ _MIN_TERMINAL_HEIGHT = 24
 _COMMIT_LOCK_POLL_INTERVAL = 5.0  # seconds between lock attempts
 _COMMIT_LOCK_TIMEOUT = 60.0  # total seconds before giving up
 
+_QUIT_END_S = 1.5
+_QUIT_CANCEL_REPLY_S = 1.0
+
 
 async def _rpc_failure(call: Awaitable[bool]) -> str | None:
     """Await ``call``, a request whose reply says whether the engine accepted it. Return None
@@ -223,6 +229,18 @@ async def _rpc_failure(call: Awaitable[bool]) -> str | None:
     except RpcError as exc:
         return exc.message
     return None if accepted else "the engine did not accept it"
+
+
+async def _wait_rpc_worker(worker: textual.worker.Worker[object]) -> None:
+    """Wait without propagating a timeout's cancellation into the worker's own task."""
+    with contextlib.suppress(textual.worker.WorkerError):
+        _ = await worker.wait()
+
+
+def _read_cancel_reply(task: asyncio.Task[str | None]) -> None:
+    """Observe a cancel request that outlived the quit budget."""
+    if not task.cancelled():
+        _ = task.result()
 
 
 class PivotApp(textual.app.App[None]):
@@ -289,6 +307,8 @@ class PivotApp(textual.app.App[None]):
         self._current_run_id: str | None = None
         self._serve: bool = serve
         self._quitting: bool = False
+        self._quit_committed: bool = False
+        self._kept_shutdown: TuiShutdown | None = None
         self._quit_lock: threading.Lock = threading.Lock()
         self._client = client
         self._socket_path = socket_path
@@ -469,7 +489,7 @@ class PivotApp(textual.app.App[None]):
         except Exception:
             _logger.exception("Error handling TUI update for %s: %s", msg["type"], msg)
 
-    def on_tui_shutdown(self, event: TuiShutdown) -> None:  # pragma: no cover
+    async def on_tui_shutdown(self, event: TuiShutdown) -> None:  # pragma: no cover
         """Handle the engine finishing (both run and watch modes).
 
         In run mode: execution is complete; exit with a bell notification.
@@ -481,12 +501,22 @@ class PivotApp(textual.app.App[None]):
             return
         with self._quit_lock:
             if self._quitting:
+                if not self._quit_committed:
+                    self._kept_shutdown = event
                 return
             self._quitting = True
+            self._quit_committed = True
+        await self._exit_on_shutdown(event, time.monotonic() + _QUIT_END_S)
+
+    async def _exit_on_shutdown(
+        self, event: TuiShutdown, deadline: float
+    ) -> None:  # pragma: no cover
+        """Finish an engine shutdown, including one kept until a quit prompt was declined."""
         if event.error is None:
             self.bell()
         if self._event_poller is not None:
             self._event_poller.stop()
+        await self._end_rpc(deadline)
         self._shutdown_event.set()
         self._close_log_file()
         if event.error is None:
@@ -1562,16 +1592,26 @@ class PivotApp(textual.app.App[None]):
 
         A confirmed prompt sends ``cancel`` once, so the engine starts no new stage, and leaves
         the exit message that the command prints once it has stopped the running stages. A
-        declined prompt sends nothing and keeps the TUI open.
+        declined prompt sends nothing and keeps the TUI open unless the engine already ended.
         """
-        if self._has_running_stages:
+        should_cancel = self._has_running_stages
+        if should_cancel:
             should_quit = await self.push_screen_wait(ConfirmKillWorkersScreen())
             if not should_quit:
-                self._quitting = False  # Allow retry after cancel
+                kept, self._kept_shutdown = self._kept_shutdown, None
+                if kept is None:
+                    self._quitting = False  # Allow retry after cancel
+                    return
+                self._quit_committed = True
+                await self._exit_on_shutdown(kept, time.monotonic() + _QUIT_END_S)
                 return
+        self._quit_committed = True
+        self._kept_shutdown = None
+        deadline = time.monotonic() + _QUIT_END_S
+        if should_cancel:
             running = sum(1 for s in self._stages.values() if s.status == StageStatus.IN_PROGRESS)
             message = f"Run cancelled: {running} running stage(s) stopped."
-            failure = await self._cancel_run()
+            failure = await self._cancel_run(deadline)
             if failure is not None:
                 message = f"{message} The cancel request failed: {failure}."
             self._exit_message = message
@@ -1579,28 +1619,57 @@ class PivotApp(textual.app.App[None]):
         # Exit cleanly - Textual restores terminal, loky cleanup skipped
         if self._event_poller is not None:
             self._event_poller.stop()
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.disconnect()
+        await self._end_rpc(deadline)
         self._shutdown_event.set()
         self._close_log_file()
         self.exit()
 
-    async def _cancel_run(self) -> str | None:
-        """Send ``cancel`` once; return why it failed (``_rpc_failure``), or None when the engine
-        accepted it."""
-        if self._client is None:
+    async def _end_rpc(self, deadline: float) -> None:
+        """End socket waits before Textual cancels workers, sharing the quit's deadline."""
+        client, self._client = self._client, None
+        if client is None:
+            return
+        client.end_calls()
+        # A key from the preceding loop turn may have created a worker not yet started.
+        await anyio.lowlevel.checkpoint()
+        waiters = {
+            asyncio.create_task(_wait_rpc_worker(worker))
+            for worker in self.workers
+            if worker.group == "rpc" and not worker.is_finished
+        }
+        if waiters:
+            _ = await asyncio.wait(waiters, timeout=max(0, deadline - time.monotonic()))
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+
+    async def _cancel_run(self, deadline: float) -> str | None:
+        """Send ``cancel`` once, allowing at most one second for the engine's reply."""
+        client = self._client
+        if client is None:
             return "no client connection"
-        return await _rpc_failure(self._client.cancel())
+        task = asyncio.create_task(_rpc_failure(client.cancel()))
+        done, _ = await asyncio.wait(
+            {task}, timeout=max(0, min(_QUIT_CANCEL_REPLY_S, deadline - time.monotonic()))
+        )
+        if done:
+            return task.result()
+        client.end_calls()
+        done, _ = await asyncio.wait({task}, timeout=max(0, deadline - time.monotonic()))
+        if done:
+            _ = task.result()
+        else:
+            task.add_done_callback(_read_cancel_reply)
+        return "no reply"
 
     @textual.work
     async def _quit_with_commit_prompt(self) -> None:  # pragma: no cover
         """Worker to handle quit with commit prompt (watch mode)."""
+        self._quit_committed = True
+        self._kept_shutdown = None
+        deadline = time.monotonic() + _QUIT_END_S
         # Stop event poller before exiting (daemon thread will die with process as fallback)
         if self._event_poller is not None:
             self._event_poller.stop()
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.disconnect()
+        await self._end_rpc(deadline)
         # Engine is managed externally (by CLI) - just exit TUI
         self.exit()
