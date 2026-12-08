@@ -322,9 +322,10 @@ library share a top-level name, Pivot measures each kind of child's imports in a
 before starting the real children. For each measured name, a probe reports the selected spec's
 origin and whether it is a project candidate, a canonical alias or a library module, before any
 clean substitution. A non-alias candidate counts once the probe starts loading its clean
-substitute. That winner stays even if the load fails and an optional-import handler, a startup
-library or a required loader catches the exception. A spec-only query, such as
-`importlib.util.find_spec`, starts no load and records no winner.
+substitute. The first candidate record for a name stays the winner for that phase, even if the
+load fails and an optional-import handler, a startup library or a required loader catches the
+exception. A later caught retry that selects another candidate does not replace that record.
+A spec-only query, such as `importlib.util.find_spec`, starts no load and records no winner.
 
 Selection metadata is associated with the returned spec object. The probe records a candidate at
 CPython's `_load_unlocked` entry, before module creation or execution, without replacing the

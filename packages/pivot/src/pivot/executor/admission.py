@@ -489,7 +489,7 @@ original_load_unlocked = bootstrap._load_unlocked
 def load_selected(spec):
     selection = selections.get(id(spec))
     if selection is not None and selection[0] is spec and selection[1][1] == "candidate":
-        started_candidates[spec.name] = (spec, selection[1])
+        started_candidates.setdefault(spec.name, (spec, selection[1]))
     return original_load_unlocked(spec)
 
 bootstrap._load_unlocked = load_selected
