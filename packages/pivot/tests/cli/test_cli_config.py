@@ -533,6 +533,13 @@ _ALIAS_KEY = b"foo: {&k a: 1}\nbar: {*k : 2}\n"
             "foo = ('a', 1) ({scope})\n",
             id="set-beside-pairs-written-as-lists",
         ),
+        pytest.param(
+            b"d: &d {dir: x, checkout_mode: [copy]}\ncache:\n  <<: *d\n",
+            ("unset", "cache.dir"),
+            "cache.checkout_mode = copy ({scope})\ncache.dir = x ({scope})\n"
+            + "d.checkout_mode = copy ({scope})\nd.dir = x ({scope})\n",
+            id="unset-an-inherited-key-beside-another",
+        ),
     ],
 )
 def test_config_edit_refuses_text_that_reads_back_as_another_file(
@@ -543,10 +550,10 @@ def test_config_edit_refuses_text_that_reads_back_as_another_file(
     edit: tuple[str, ...],
     listed: str,
 ) -> None:
-    """`config set` and `config unset` that would write text that the config reader refuses (an
-    undefined alias) or reads as other data (pairs as lists) exit 1 with one error naming the
-    file, and leave it byte for byte as it was, so its scoped listing reads it as before; for the
-    project file and the global file alike."""
+    """An edit whose text the reader refuses or reads as other data exits 1 with one error
+    naming the file and leaves it byte for byte as it was. This includes undefined aliases,
+    pairs written as lists, and an inherited key an unset cannot remove without changing the
+    merge; the scoped listing reads the project or global file as before."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: before})
     path = paths[scope]
 
@@ -639,6 +646,85 @@ def test_config_edit_refuses_text_that_reads_back_as_another_file(
             "bar.a = 2 ({scope})\nfoo.a = 1 ({scope})\n",
             id="unset-that-removes-nothing-beside-an-alias-key",
         ),
+        pytest.param(
+            b"d: &d {dir: x, checkout_mode: [copy]}\ncache:\n  <<: *d\n  dir: z\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"d: &d {dir: x, checkout_mode: [copy]}\ncache:\n  <<: *d\n",
+            "cache.checkout_mode = copy ({scope})\ncache.dir = x ({scope})\n"
+            + "d.checkout_mode = copy ({scope})\nd.dir = x ({scope})\n",
+            id="unset-an-own-key-over-a-merge-key",
+        ),
+        pytest.param(
+            b"base: &b {default_remote: origin}\n<<: *b\ndefault_remote: other\n",
+            ("unset", "default_remote"),
+            "Removed default_remote from {scope} config\n",
+            b"base: &b {default_remote: origin}\n<<: *b\n",
+            "base.default_remote = origin ({scope})\ndefault_remote = origin ({scope})\n",
+            id="unset-an-own-key-over-a-top-level-merge-key",
+        ),
+        pytest.param(
+            b"a: &a {dir: x}\nb: &b {dir: y, checkout_mode: [copy]}\n"
+            + b"cache:\n  <<: [*a, *b]\n  dir: z\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"a: &a {dir: x}\nb: &b {dir: y, checkout_mode: [copy]}\ncache:\n  <<: [*a, *b]\n",
+            "a.dir = x ({scope})\nb.checkout_mode = copy ({scope})\nb.dir = y ({scope})\n"
+            + "cache.checkout_mode = copy ({scope})\ncache.dir = x ({scope})\n",
+            id="unset-an-own-key-over-two-merge-sources",
+        ),
+        pytest.param(
+            b"cache: &c {dir: x, checkout_mode: [copy]}\nother: {<<: *c}\n",
+            ("set", "cache.dir", "y"),
+            "Set cache.dir = y in {scope} config\n",
+            b"cache: &c {dir: y, checkout_mode: [copy]}\nother: {<<: *c}\n",
+            "cache.checkout_mode = copy ({scope})\ncache.dir = y ({scope})\n"
+            + "other.checkout_mode = copy ({scope})\nother.dir = y ({scope})\n",
+            id="set-a-key-of-a-mapping-another-merges",
+        ),
+        pytest.param(
+            b"cache: &c {checkout_mode: [copy]}\nother: {<<: *c}\n",
+            ("set", "cache.dir", "y"),
+            "Set cache.dir = y in {scope} config\n",
+            b"cache: &c {checkout_mode: [copy], dir: y}\nother: {<<: *c}\n",
+            "cache.checkout_mode = copy ({scope})\ncache.dir = y ({scope})\n"
+            + "other.checkout_mode = copy ({scope})\nother.dir = y ({scope})\n",
+            id="set-a-new-key-of-a-mapping-another-merges",
+        ),
+        pytest.param(
+            b"cache: &c {dir: x, checkout_mode: [copy]}\nother: {<<: *c}\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"cache: &c {checkout_mode: [copy]}\nother: {<<: *c}\n",
+            "cache.checkout_mode = copy ({scope})\nother.checkout_mode = copy ({scope})\n",
+            id="unset-a-key-of-a-mapping-another-merges",
+        ),
+        pytest.param(
+            b"d: &d {dir: x}\ncache:\n  <<: *d\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"d: {dir: x}\n",
+            "d.dir = x ({scope})\n",
+            id="unset-the-only-key-a-mapping-inherits",
+        ),
+        pytest.param(
+            b"d: &d {checkout_mode: [copy], dir: x}\ncache:\n  dir: z\n  <<: *d\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"d: &d {checkout_mode: [copy], dir: x}\ncache:\n  <<: *d\n",
+            "cache.checkout_mode = copy ({scope})\ncache.dir = x ({scope})\n"
+            + "d.checkout_mode = copy ({scope})\nd.dir = x ({scope})\n",
+            id="unset-an-own-key-written-before-its-merge-key",
+        ),
+        pytest.param(
+            b"b: &b {dir: x}\nd: &d {<<: *b, checkout_mode: [copy]}\ncache: {<<: *d, dir: z}\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"b: &b {dir: x}\nd: &d {<<: *b, checkout_mode: [copy]}\ncache: {<<: *d}\n",
+            "b.dir = x ({scope})\ncache.checkout_mode = copy ({scope})\n"
+            + "cache.dir = x ({scope})\nd.checkout_mode = copy ({scope})\nd.dir = x ({scope})\n",
+            id="unset-an-own-key-over-a-merge-of-a-merge",
+        ),
     ],
 )
 def test_config_edit_writes_text_that_reads_back_as_the_edited_file(
@@ -651,10 +737,10 @@ def test_config_edit_writes_text_that_reads_back_as_the_edited_file(
     after: bytes,
     listed: str,
 ) -> None:
-    """An edit whose text reads back as the edited file writes it, keeping its comments, tags,
-    anchors and aliases, a list it sets, an empty list beside it, and the keys a merge key gives a
-    mapping beside a key the edit adds after them; an unset that removes nothing writes nothing,
-    though the file could not be written back as it means."""
+    """An edit writes text that reads back as the edited file, keeping comments, tags, aliases
+    and lists. Removing an own key reveals an inherited value in the reader's order, and
+    mappings that merge an edited source get its edited entries. An unset that removes nothing
+    writes nothing, though the file could not be written back as it means."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: before})
     path = paths[scope]
 
