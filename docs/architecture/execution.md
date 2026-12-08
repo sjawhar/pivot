@@ -310,12 +310,12 @@ together, so that run starts its stages at once.
 
 Pivot refuses top-level project modules that hide its child processes' imports when the project
 folder or working directory comes first on their path. When a top-level name of those folders
-is also a library module's, Pivot measures each kind of child's imports in a new interpreter.
-A long-lived process keeps the worker's and the resource trackers' measured imports for later
-checks with the same path, working directory, environment, interpreter flags and loader
-imports, when those imports come from library code alone. It measures the output-queue manager
-again at each check, because that child runs the program's main module again, and that code
-can read any file.
+is also a library module's, Pivot measures each kind of child's imports in a new interpreter,
+at each check: those imports depend on code that can read any file, the program's main module,
+which the output-queue manager runs again, and the loader modules a worker imports, so no
+measurement is kept for a later check. A project file or folder that is a link to the very
+module a child imports from a library is not refused when Python's own loaders give each child
+that imports it the same code through the link as through the library.
 
 ## Stage resources
 

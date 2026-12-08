@@ -125,12 +125,14 @@ class ChildModules(NamedTuple):
 
 
 class ChildNames(NamedTuple):
-    """The new top-level module names measured in one kind of child, and whether they depend on
-    library code alone (`_library_only`), so that they may be kept for later checks."""
+    """The new top-level module names measured in one kind of child, and, for each alias the
+    check gave its probe (`_ProbeContext.aliases`, in that order), whether Python's own loaders
+    gave that child the same code through the alias as through the library: None when the child
+    imports no module of that name."""
 
     start: frozenset[str]
     other: frozenset[str]
-    library_only: bool
+    aliases: tuple[bool | None, ...]
 
 
 class _ChildCandidate(NamedTuple):
@@ -140,60 +142,18 @@ class _ChildCandidate(NamedTuple):
     package: bool
 
 
-class _ProbedModule(NamedTuple):
-    """One module a probe interpreter held when it finished: its file (empty for none), its
-    loader (the class name of one of CPython's own, `other` for any other, empty for none) and
-    its package's directories."""
-
-    name: str
-    file: str
-    loader: str
-    locations: tuple[str, ...]
-
-
-class _ProbeReport(NamedTuple):
-    """One probe interpreter's names and the modules it held."""
-
-    start: frozenset[str]
-    other: frozenset[str]
-    modules: tuple[_ProbedModule, ...]
-
-
 class _ProbeContext(NamedTuple):
     """What makes each probe run as its child runs, shared by a check's probes: the main module
     `multiprocessing.spawn` selects (`main`), the path the manager selects it on (`main_path`,
     the coordinator's, which `spawn.prepare` gives the manager), the coordinator's `sys.argv`,
-    and the interpreter flags of `multiprocessing`'s launchers."""
+    and the interpreter flags of `multiprocessing`'s launchers; and the aliases whose code each
+    probe compares, each a module name and the folder that holds it (`_same_import_target`)."""
 
     main: Mapping[str, str]
     main_path: list[str]
     argv: tuple[str, ...]
     flags: tuple[str, ...]
-
-
-# The key and the probes see this process as the check finds it: a file edited, or the
-# environment changed, after the check and before Pivot starts the child is not seen. Nothing
-# holds them still until the child starts.
-class _ChildKey(NamedTuple):
-    """The inputs that determine the measured imports of a kind of child that runs no main
-    module."""
-
-    name: str
-    child: ChildModules
-    path: tuple[str, ...]
-    cwd: str
-    environment: tuple[tuple[str, str], ...]
-    flags: tuple[str, ...]
-    loader_modules: frozenset[str]
-
-
-# The names of each kind of child that runs no main module, when they depend on library code
-# alone (`ChildNames.library_only`). Unlike stage import predictions, child imports stay valid
-# across discovery sessions. The manager's names are never kept (`refuse_hidden_dependencies`).
-_child_names = dict[_ChildKey, ChildNames]()
-
-# CPython's path-based loaders, whose module runs the bytes of its file.
-_PATH_LOADERS = frozenset({"SourceFileLoader", "SourcelessFileLoader", "ExtensionFileLoader"})
+    aliases: tuple[tuple[str, str], ...]
 
 
 # Every recorded module with source, by the name its code carries and by its resolved path.
@@ -875,6 +835,9 @@ def refuse_hidden_dependencies(
     # Remove these entries, not descendants: an installed .venv under the root stays.
     path = [entry for entry in worker if pathlib.Path(entry).resolve() not in folders]
     suspects = list[tuple[_ChildCandidate, import_origin.Origin]]()
+    # Each suspect whose own spec is the same import target as the library's, by its module name
+    # and folder: each probe compares the code its child gets through it (`ChildNames.aliases`).
+    alias_targets = dict[tuple[str, str], None]()
     for candidate in candidates:
         try:
             spec = import_origin.find_spec(candidate.module, path)
@@ -885,11 +848,13 @@ def refuse_hidden_dependencies(
             origin = import_origin.of_spec(spec)
             if origin[0] not in ("built-in", "frozen"):
                 suspects.append((candidate, origin))
+                if _same_import_target(candidate, spec):
+                    alias_targets[(candidate.module, str(candidate.folder))] = None
     if not suspects:
         return
 
     # Each kind of child's environment, as its launcher gives it, read once and kept in memory
-    # only: its probe starts in it, its start folders read it and its kept names are keyed by it.
+    # only: its probe starts in it and its start folders read it.
     environments, read_failure = _child_environments(children)
     if read_failure is not None:
         raise _hidden_dependency_error(
@@ -899,45 +864,21 @@ def refuse_hidden_dependencies(
             + f"({read_failure}), so it refuses each one. ",
         )
     child_environments = {name: environments[child.environment] for name, child in children.items()}
-    environment_keys = {
-        source: tuple(sorted(environment.items())) for source, environment in environments.items()
-    }
     context = _ProbeContext(
         main=_main_preparation() if any(child.runs_main for child in children.values()) else {},
         main_path=worker,
         argv=tuple(sys.argv),
         flags=tuple(_launcher_flags()),
+        aliases=tuple(alias_targets),
     )
-    modules = frozenset(loader_modules)
-    # The manager runs the coordinator's main module again, whose code can read any file, so its
-    # names are never kept: each check probes it again. The other children's names are kept by
-    # key while they come from library code alone.
-    keys: dict[str, _ChildKey] = {
-        name: _ChildKey(
-            name=name,
-            child=child,
-            path=tuple(path),
-            cwd=os.getcwd(),
-            environment=environment_keys[child.environment],
-            flags=context.flags if child.launcher_flags else (),
-            loader_modules=modules if child.loaders else frozenset(),
-        )
-        for name, child in children.items()
-        if not child.runs_main
-    }
-    known = dict[str, ChildNames]()
-    for name, key in keys.items():
-        kept = _child_names.get(key)
-        if kept is not None:
-            known[name] = kept
-    missing = {name: child for name, child in children.items() if name not in known}
-    reason = None
-    if missing:
-        probed, reason = _probe_children(missing, path, modules, child_environments, context)
-        known.update(probed)
-        for name, names in probed.items():
-            if name in keys and names.library_only:
-                _child_names[keys[name]] = names
+    # Every child is probed at each check, and no child's names are kept for the next: they
+    # depend on code that can read any file, the coordinator's main module that the manager runs
+    # again and the loader modules a worker imports. The probes see this process as the check
+    # finds it: a file edited, or the environment changed, after the check and before Pivot
+    # starts the child is not seen. Nothing holds them still until the child starts.
+    known, reason = _probe_children(
+        children, path, frozenset(loader_modules), child_environments, context
+    )
     if reason is not None:
         refused = suspects
     else:
@@ -945,15 +886,18 @@ def refuse_hidden_dependencies(
         start_folders = {
             name: _start_folders(children[name], cwd, child_environments[name]) for name in known
         }
-        refused = [
-            (candidate, origin)
-            for candidate, origin in suspects
-            if any(
-                (candidate.module in names.start and candidate.folder in start_folders[name])
-                or (candidate.module in names.other and candidate.folder in worker_folders)
-                for name, names in known.items()
-            )
-        ]
+        alias_index = {target: index for index, target in enumerate(context.aliases)}
+        refused = list[tuple[_ChildCandidate, import_origin.Origin]]()
+        for candidate, origin in suspects:
+            index = alias_index.get((candidate.module, str(candidate.folder)))
+            for name, names in known.items():
+                imported = (
+                    candidate.module in names.start and candidate.folder in start_folders[name]
+                ) or (candidate.module in names.other and candidate.folder in worker_folders)
+                # An alias hides nothing from a child that gets the library's own code through it.
+                if imported and (index is None or names.aliases[index] is not True):
+                    refused.append((candidate, origin))
+                    break
     if not refused:
         return
     failure = (
@@ -1118,44 +1062,34 @@ def _start_folders(
     return folders
 
 
-def _library_module(module: _ProbedModule) -> bool | None:
-    """Whether a probe's module is a library's (`fingerprint.is_library_file`; for a namespace
-    package, every directory a library path), or None when no path-based loader loaded it from
-    a file or its file cannot be resolved."""
+def _same_import_target(
+    candidate: _ChildCandidate, library: importlib.machinery.ModuleSpec
+) -> bool:
+    """Whether `candidate`'s module, as an import finds it in its folder, is an alias of
+    `library`, the spec found for its name on the check's path: the same kind of loader, the
+    same origin file after `os.path.realpath`, and for a package the same submodule search
+    locations after `os.path.realpath`. Whether a child gets the library's code through it,
+    each probe then decides with Python's own loaders."""
     try:
-        if module.loader == "NamespaceLoader":
-            return all(
-                fingerprint.is_library_path(pathlib.Path(directory).resolve())
-                for directory in module.locations
-            )
-        if module.file and module.loader in _PATH_LOADERS:
-            return fingerprint.is_library_file(module.file)
-    except OSError:
+        own = importlib.machinery.PathFinder.find_spec(candidate.module, [str(candidate.folder)])
+    except Exception:
+        # A finder that raises cannot show that the folder's module is the library's.
+        return False
+    if own is None or type(own.loader) is not type(library.loader):
+        return False
+    if import_origin.file_of_spec(own) is None or import_origin.file_of_spec(library) is None:
+        return False
+    return import_origin.of_spec(own) == import_origin.of_spec(library) and (
+        _search_locations(own) == _search_locations(library)
+    )
+
+
+def _search_locations(spec: importlib.machinery.ModuleSpec) -> tuple[str, ...] | None:
+    """A package's submodule search locations after `os.path.realpath`; None for a module."""
+    locations = spec.submodule_search_locations
+    if locations is None:
         return None
-    return None
-
-
-def _library_only(report: _ProbeReport) -> bool:
-    """Whether the names `report` measured depend on library code alone, whose files Pivot does
-    not check again. A module the probe held that is no library's is user code, which can choose
-    its imports by what any file holds, so names that depend on one are measured again at each
-    check. So are names that depend on a module that no path-based loader loaded from a file,
-    unless its top-level package is a library's."""
-    by_name = {module.name: module for module in report.modules}
-    for module in report.modules:
-        if not (module.file or module.loader or module.locations):
-            # A module object made in place, with no spec, file or package path (Cython's
-            # `cython_runtime`), was loaded from no source.
-            continue
-        library = _library_module(module)
-        if library is None:
-            # A module made without a file (`six.moves`) is its top-level package's.
-            top = by_name.get(module.name.partition(".")[0])
-            if top is None or top is module or not _library_module(top):
-                return False
-        elif not library:
-            return False
-    return True
+    return tuple(os.path.realpath(location) for location in locations)
 
 
 # The bootstrap imports only sys, already held at interpreter start. Importing report helpers
@@ -1188,9 +1122,9 @@ def names():
 
 fields = iter(sys.stdin.buffer.read().decode(sys.getfilesystemencoding(), "surrogateescape").split("\\0"))
 sections = []
-for _ in range(6):
+for _ in range(8):
     sections.append([next(fields) for _ in range(int(next(fields)))])
-path, main_path, argv, start_modules, other_modules, optional_modules = sections
+path, main_path, argv, start_modules, other_modules, optional_modules, alias_names, alias_folders = sections
 main = dict(zip(fields, fields))
 # Before the first import that searches sys.path: the probe starts with its child's flags only,
 # so until now the working directory may be on it. (A codec the decode above loads is found in
@@ -1255,28 +1189,72 @@ for name in optional_modules:
         if error.name is None or not (name == error.name or name.startswith(error.name + ".")):
             raise
 reported = {"start": sorted(after_start - held), "other": sorted(names() - after_start - held)}
-# Gathered after both name sets, importing nothing, so it changes neither. `__main__` and
-# `__mp_main__`, this program or main, are left out.
-modules = []
-for name, module in list(sys.modules.items()):
-    spec = getattr(module, "__spec__", None)
-    if name in ("__main__", "__mp_main__") or getattr(spec, "origin", None) in ("built-in", "frozen"):
+# After the names are measured, so these imports change neither: the code each alias gives this
+# child. Python's own loaders choose each module's cached file or its source under this child's
+# own flags, cache prefix and hash checking, as the child's import does, and write no bytecode.
+sys.dont_write_bytecode = True
+import os
+import types
+measured = set(reported["start"]) | set(reported["other"])
+
+def stripped(code):
+    # Without the location table, which `-X no_debug_ranges` makes smaller; every other field
+    # compares, in this code object and in each code object among its constants.
+    constants = tuple(
+        stripped(constant) if isinstance(constant, types.CodeType) else constant
+        for constant in code.co_consts
+    )
+    return code.replace(co_linetable=b"", co_consts=constants)
+
+def alias_spec(name, folder):
+    # `name` as an import finds it in `folder`, a submodule in its package's directories there.
+    parent = name.rpartition(".")[0]
+    if not parent:
+        return path_finder.find_spec(name, [folder])
+    above = alias_spec(parent, folder)
+    if above is None or above.submodule_search_locations is None:
+        return None
+    return path_finder.find_spec(name, list(above.submodule_search_locations))
+
+def same_code(alias, library, name):
+    # A spec with no loader (a namespace package's, as `PathFinder.find_spec` gives it) has no
+    # code to compare: the alias stays refused.
+    if alias is None or library is None or alias.loader is None or library.loader is None:
+        return False
+    alias_code = alias.loader.get_code(name)
+    library_code = library.loader.get_code(name)
+    if alias_code is None and library_code is None:
+        # An extension module gives no code object: the same loader and file are enough.
+        return (
+            type(alias.loader) is type(library.loader)
+            and alias.has_location
+            and library.has_location
+            and os.path.realpath(alias.origin) == os.path.realpath(library.origin)
+        )
+    if alias_code is None or library_code is None:
+        return False
+    return stripped(alias_code) == stripped(library_code)
+
+def gives_library_code(name, folder):
+    # The module, and for a package each module under its name that this child holds.
+    held_names = [name, *sorted(other for other in sys.modules if other.startswith(name + "."))]
+    for held_name in held_names:
+        library = getattr(sys.modules[held_name], "__spec__", None)
+        if not same_code(alias_spec(held_name, folder), library, held_name):
+            return False
+    return True
+
+verdicts = []
+for name, folder in zip(alias_names, alias_folders):
+    if name not in measured:
+        verdicts.append(None)
         continue
-    loader = getattr(spec, "loader", None)
-    if loader is None:
-        kind = ""
-    elif type(loader).__module__ == "_frozen_importlib_external":
-        kind = type(loader).__name__
-    else:
-        kind = "other"
-    file = getattr(module, "__file__", None)
-    modules.append((
-        name,
-        file if isinstance(file, str) else "",
-        kind,
-        [str(entry) for entry in getattr(spec, "submodule_search_locations", None) or ()],
-    ))
-reported["modules"] = modules
+    try:
+        verdicts.append(gives_library_code(name, folder))
+    except Exception:
+        # A read that fails keeps the alias refused.
+        verdicts.append(False)
+reported["aliases"] = verdicts
 with open(report_fd, "w", encoding="utf-8") as report:
     report.write(repr(reported))
 """
@@ -1310,11 +1288,11 @@ def _probe_children(
             for name, child in children.items()
         }
         for name, future in futures.items():
-            report, reason = future.result()
+            names, reason = future.result()
             if reason is not None:
                 return {}, f"{name}: {reason}"
-            assert report is not None
-            results[name] = ChildNames(report.start, report.other, _library_only(report))
+            assert names is not None
+            results[name] = names
     return results, None
 
 
@@ -1324,7 +1302,7 @@ def _probe_child(
     loader_modules: Collection[str],
     context: _ProbeContext,
     environment: Mapping[str, str],
-) -> tuple[_ProbeReport | None, str | None]:
+) -> tuple[ChildNames | None, str | None]:
     sections = (
         path,
         context.main_path if child.runs_main else (),
@@ -1332,6 +1310,8 @@ def _probe_child(
         child.start,
         child.other,
         (*child.optional, *(sorted(loader_modules) if child.loaders else ())),
+        tuple(module for module, _ in context.aliases),
+        tuple(folder for _, folder in context.aliases),
     )
     fields = list[str]()
     for section in sections:
@@ -1371,10 +1351,10 @@ def _probe_child(
     except (ValueError, SyntaxError, UnicodeDecodeError) as exc:
         return None, f"unreadable report: {exc}"
     if not isinstance(reported, dict):
-        return None, "unreadable report: expected module names and held modules"
+        return None, "unreadable report: expected module names and alias verdicts"
     values = cast("dict[object, object]", reported)
-    if values.keys() != {"start", "other", "modules"}:
-        return None, "unreadable report: expected module names and held modules"
+    if values.keys() != {"start", "other", "aliases"}:
+        return None, "unreadable report: expected module names and alias verdicts"
     for key in ("start", "other"):
         value = values[key]
         if not isinstance(value, list) or not all(
@@ -1382,43 +1362,21 @@ def _probe_child(
             for name in cast("list[object]", value)
         ):
             return None, "unreadable report: expected lists of top-level module names"
-    held = values["modules"]
-    if not isinstance(held, list):
-        return None, "unreadable report: expected a list of held modules"
-    modules = list[_ProbedModule]()
-    for entry in cast("list[object]", held):
-        module = _probed_module(entry)
-        if module is None:
-            return None, "unreadable report: expected a list of held modules"
-        modules.append(module)
-    return _ProbeReport(
+    verdicts = values["aliases"]
+    if (
+        not isinstance(verdicts, list)
+        or len(cast("list[object]", verdicts)) != len(context.aliases)
+        or not all(
+            verdict is None or isinstance(verdict, bool)
+            for verdict in cast("list[object]", verdicts)
+        )
+    ):
+        return None, "unreadable report: expected a verdict for each alias"
+    return ChildNames(
         frozenset(cast("list[str]", values["start"])),
         frozenset(cast("list[str]", values["other"])),
-        tuple(modules),
+        tuple(cast("list[bool | None]", verdicts)),
     ), None
-
-
-def _probed_module(entry: object) -> _ProbedModule | None:
-    """One held module of a probe's report, or None when `entry` is not one."""
-    if not isinstance(entry, tuple):
-        return None
-    fields = cast("tuple[object, ...]", entry)
-    if len(fields) != 4:
-        return None
-    name, file, loader, locations = fields
-    if not all(isinstance(text, str) for text in (name, file, loader)):
-        return None
-    if not isinstance(locations, list):
-        return None
-    directories = cast("list[object]", locations)
-    if not all(isinstance(directory, str) for directory in directories):
-        return None
-    return _ProbedModule(
-        cast("str", name),
-        cast("str", file),
-        cast("str", loader),
-        tuple(cast("list[str]", directories)),
-    )
 
 
 def _warn_unreadable(name: str, reason: str | None) -> None:

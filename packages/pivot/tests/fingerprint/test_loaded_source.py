@@ -2482,6 +2482,25 @@ def test_other_code_at_a_links_own_cache_path_under_a_prefix_is_refused(
     _assert_hidden(root, (), [item])
 
 
+def test_other_code_at_the_cache_path_of_a_held_submodule_under_a_prefix_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row P12, for a submodule: P5's project under `PYTHONPYCACHEPREFIX`, with bytecode that
+    CPython accepts for PyYAML's `loader.py` and that holds other code at the link's path for
+    that file. `yaml/__init__.py` imports `yaml.loader`, so a child that imports `yaml` through
+    the link runs that code, and `yaml/` is refused."""
+    item = f"yaml/ would replace module 'yaml' ({_hidden_description('yaml')})"
+    prefix = tmp_path / "pycache"
+    linked = _helper_pyyaml_package()
+    root = _hidden_project(tmp_path, monkeypatch, {})
+    submodule = _helper_link(root, "yaml", linked) / "loader.py"
+    _helper_compile_other_code(
+        submodule, _helper_cache_path(submodule, monkeypatch, prefix), tmp_path / "scratch"
+    )
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
+    _assert_hidden(root, (), [item])
+
+
 def test_a_link_under_a_prefix_is_allowed_at_the_next_check(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
