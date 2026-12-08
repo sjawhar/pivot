@@ -65,14 +65,20 @@ All commands support:
   source repository of `pivot import`), shows as `***` in the error when it holds `@`, `:`, `/`
   or a control character, and as written otherwise:
   `pivot push --remote 's3://u:pw@bucket/x'` prints `Error: Remote '***' not found`.
-- **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
-  file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
-  character as visible text (`\x1b`), tab and newline included, so one value stays on one line
-  and a crafted repository cannot drive the terminal. Control characters here are C0 (U+0000
-  to U+001F), DEL (U+007F), C1 (U+0080 to U+009F), and the 11 Unicode layout characters U+202A
-  to U+202E, U+2066 to U+2069, U+2028 and U+2029. A code point below 0x100 prints as `\xNN`;
-  the others print as `\uNNNN` with lower-case hexadecimal digits (`\u202e` for U+202E).
-  `--json` output is unchanged: JSON escapes these characters itself.
+- **Control characters are escaped in plain text output.** Every text Pivot did not write itself
+  — a file name or path, a command-line argument, a value read from a file (a `.pvt` file, a lock
+  file, `.pivot/config.yaml`, `params.yaml`, a remote listing), or a library's error, log or
+  warning message — prints each control character as visible text (`\x1b`), tab (`\x09`),
+  carriage return (`\x0d`) and newline (`\x0a`) included, so one value stays on one line and a
+  crafted name or message cannot restyle the terminal or inject extra lines. Pivot's own words,
+  numbers, ANSI colours and authored multi-line layout (lists, `Tip:` lines, traceback frames)
+  stay as written. Control characters here are C0 (U+0000 to U+001F), DEL (U+007F), C1 (U+0080 to
+  U+009F), and the 11 Unicode layout characters U+202A to U+202E, U+2066 to U+2069, U+2028 and
+  U+2029. A code point below 0x100 prints as `\xNN`; the others print as `\uNNNN` with lower-case
+  hexadecimal digits (`\u202e` for U+202E). Stored paths (in locks, `.pvt` files and restored
+  files), `--json` / `--jsonl` output, agent RPC payloads, and TUI / Rich console output keep the
+  original raw value (JSON escapes control characters itself, and Rich / TUI output escapes
+  controls and markup through its own renderer).
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
   [CI Integration](../guides/ci-integration.md#pivot-status-json).
@@ -1494,6 +1500,13 @@ eval "$(pivot completion zsh)"
 # Fish (~/.config/fish/config.fish)
 pivot completion fish | source
 ```
+
+Shell-completion candidates are argument data for shell insertion, not terminal display lines, so
+accepted values are emitted as exact UTF-8 bytes without escaping or ANSI stripping. Candidates
+that a shell's completion protocol cannot represent as one item are omitted instead: any candidate
+containing a newline (`\n`) is omitted in bash, zsh and fish, and fish also omits candidates
+containing a tab (`\t`) or comma (`,`). Every other candidate — including carriage return (`\r`),
+ESC and Unicode layout controls — is returned verbatim.
 
 ---
 
