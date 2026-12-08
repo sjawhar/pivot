@@ -125,7 +125,9 @@ def test_watch_of_a_pipeline_file_target_runs_a_stage_added_to_that_file(
     process, messages = _start_watch(project, target)
     try:
         _events_until(process, messages, _is_idle)
-        (project / file).write_text(template.format(added=_ADDED, call=_ADDED_CALL))
+        helpers.publish_file(
+            project / file, template.format(added=_ADDED, call=_ADDED_CALL), staging=tmp_path
+        )
         rerun = _events_until(
             process,
             messages,
