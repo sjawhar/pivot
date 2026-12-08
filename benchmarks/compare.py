@@ -20,25 +20,48 @@ groups, each median can sit at the edge of a group, where a difference of two re
 Comparison mode needs result files measured with run.py --reps 48 or more. The minimum of 48
 is an engineering floor (the count CI runs), not a measured sufficient count.
 
-The model-dependent nominal 95% interval uses the ordered ratios r[t] = head[t] / base[t].
-With n ratios and theta = median(r), the sign score a[t] is 1 below theta, 0.5 at theta
-(including ties at odd n), and 0 above theta. Centre it as d[t] = a[t] - fsum(a) / n.
-The first eight orthonormal DCT-II terms are
-L[j] = sqrt(2/n) * fsum(d[t] * cos(pi*j*(t+0.5)/n) for t in range(n)), j = 1..8.
-Set omega = fsum(L[j]**2 for j in 1..8) / 8, h = 2.6 * sqrt(n*omega), and the integer
-k = floor((n+1)/2 - h). The endpoints are sorted(r)[k-1] and sorted(r)[n-k]: observed
-ratios, without interpolation. Since fsum(d[t]**2) <= n/4 and the terms are orthonormal,
-omega <= n/32, h <= 0.46*n, and k >= 2 for n >= 48. Endpoints stay inside the sample.
-No random generator is used; the same ordered input gives the same interval.
+The model-dependent nominal 95% interval is IS6 null-sign-score inversion. For ordered
+ratios r[t] = head[t]/base[t], let n be their count and theta = statistics.median(r).
+For j = 1..6, form C[j,t] = cos(pi*j*(t+0.5)/n), then explicitly centre each cosine row:
+w[j,t] = C[j,t] - fsum(C[j,:])/n. Group equal ratios in increasing ratio order, keeping
+rep indices increasing inside each group. At group i with value v[i], let
+W[j,i] = fsum(w[j,t] for t in group i). Start projection prefixes B[j] = 0 and count A = 0.
 
-The planned validation in benchmarks/interval_validation.py tests stationary Gaussian and
-Student-t AR(1) sequences, lag-one correlation -0.45 to 0.7, ARMA(1,1), a two-state Markov
-regime, and an alternating order effect of 0.01, at 48, 49 and 96 reps. Coverage is conditional
-on these generators, not a universal 95% claim. Trends, one-off level shifts, regimes lasting
-a large part of the job and quantized ties are limitations, not validated models. The interval
-depends on rep order. No stationarity test is added, and no claim is made that a job meets the
-model assumptions. Replaying a recorded alarm with this interval is a sensitivity result, not
-proof that the alarm was false.
+At each observed knot v[i], use H[j] = fsum((B[j], 0.5*W[j,i])) and
+a = A + 0.5*len(group i). Thus scores are 1 below the knot, 0.5 at it, and 0 above it.
+Set D = (2/6)*fsum(H[j]*H[j] for j = 1..6) and T = abs(a-n/2)/sqrt(D).
+For D == 0, T is zero when its numerator is zero, otherwise positive infinity.
+Then update B[j] = fsum((B[j], W[j,i])) and A += len(group i). For the open gap to
+the next knot, use the same statistic with B in place of H and A in place of a.
+The projected variance omega(theta) is D/n at theta's knot, or at its containing gap
+when theta is unobserved. Refuse when that variance is exactly zero, without a tolerance.
+
+Inspect every knot and gap, including after rejections: the accepted set can be disconnected.
+Accept T <= 3.50, including each accepted knot as a singleton and the closure
+[v[i], v[i+1]] of each accepted gap. Also include the central observed interval
+[sorted(r)[(n-1)//2], sorted(r)[n//2]]. Return the closed hull of all these sets.
+Both endpoints are observed ratios; there is no interpolation or extrapolation. Their
+one-based ranks lie in 1..n and can be asymmetric. There is no single symmetric rank k.
+The prefix fsum order above fixes the floating-point arithmetic. No random generator is used.
+The same ordered input gives the same interval, and changing rep order can change it.
+
+The variance estimator adapts Yixiao Sun, Journal of Econometrics 173 (2013), 135-146,
+sections 2-4, especially the null-score construction in section 4, equation (3):
+https://econweb.ucsd.edu/~yisun/hotelling_2012.pdf. The sign-score inversion and finite-sample
+hull are adaptations, not a finite-sample theorem from that paper. The critical value 3.50
+is development-calibrated, not a Student-t quantile.
+
+The locked validation in benchmarks/interval_validation.py tests stationary Gaussian and
+Student-t AR(1) sequences, lag-one correlation -0.45 to 0.7, ARMA(1,1), a noisy two-state
+Markov regime, an alternating order effect of 0.01, and a held-out three-state Markov regime,
+at the protocol's counts of 48, 49 and 96 reps. Any coverage claim is conditional on the
+generators and counts that pass that validation, not universal 95% coverage. The sign-score
+process needs a suitable weighted central limit approximation under short dependence; the
+paper does not prove that approximation for these 48-rep binary sign processes. Trends,
+one-off level shifts, regimes lasting a large part of the job, stronger order effects and
+quantized ties are limitations. No stationarity test is added, and no claim is made that a
+job meets the model assumptions. Recorded replays are sensitivity results, not proof that
+an alarm was false.
 
 With --threshold-file, an estimated interval gives one of three outcomes for each metric:
 REGRESSION when theta > 1 + L/100 and low > 1, UNRESOLVED when theta > 1 + L/100 and
@@ -55,7 +78,7 @@ derived from it is not finite; a command failed; a scenario is on one side only 
 limit; rep counts differ; a side's reps are not 0 to n-1 once each; or core counts differ,
 including empty inputs with no core count. Comparison mode also refuses, in this order:
 fewer than 48 paired reps; a per-rep ratio not representable as a positive finite float;
-or zero sign variance (all ratios equal their median, or omega == 0). The reason names the
+or zero sign variance (all ratios equal their median, or omega(theta) == 0). The reason names the
 first failing scenario in sorted order and metric (wall_s before cpu_s). All file, effect and
 limit checks precede interval checks. Every metric is judged before any verdict prints, so
 refusals leave stdout empty and print one stderr line. CLI usage errors retain argparse's
@@ -78,6 +101,7 @@ from __future__ import annotations
 
 import argparse
 import enum
+import functools
 import json
 import math
 import pathlib
@@ -91,8 +115,8 @@ type _LimitKey = Literal["wall_pct", "cpu_pct"]
 _METRICS: tuple[tuple[_Metric, _LimitKey], ...] = (("wall_s", "wall_pct"), ("cpu_s", "cpu_pct"))
 _FLOOR_PCT = 2
 _MIN_REPS = 48
-_INTERVAL_TERMS = 8
-_INTERVAL_CRITICAL = 2.6
+_INTERVAL_TERMS = 6
+_INTERVAL_CRITICAL = 3.5
 
 # scenario -> limit key ("wall_pct" or "cpu_pct") -> percent change of median per-rep ratio from 1
 type _Changes = dict[str, dict[str, float]]
@@ -278,6 +302,26 @@ def median_ratio(base: list[float], head: list[float]) -> float:
     return statistics.median(_ratios(base, head))
 
 
+@functools.cache
+def _interval_weights(n: int) -> tuple[tuple[float, ...], ...]:
+    """Cache explicitly centred cosine weights by rep count, indexed by rep then term."""
+    rows = list[list[float]]()
+    for j in range(1, _INTERVAL_TERMS + 1):
+        row = [math.cos(math.pi * j * (rep + 0.5) / n) for rep in range(n)]
+        centre = math.fsum(row) / n
+        rows.append([value - centre for value in row])
+    return tuple(tuple(row[rep] for row in rows) for rep in range(n))
+
+
+def _interval_statistic(projection: list[float], count: float, n: int) -> tuple[float, float]:
+    """Return the null-sign-score statistic and its projected variance times n."""
+    variance = (2 / _INTERVAL_TERMS) * math.fsum(value * value for value in projection)
+    numerator = abs(count - n / 2)
+    if variance == 0:
+        return (0.0 if numerator == 0 else math.inf), variance
+    return numerator / math.sqrt(variance), variance
+
+
 def ratio_interval(base: list[float], head: list[float]) -> tuple[float, float]:
     """Estimate the median ratio's model-dependent interval, or explain nonestimability."""
     n = len(base)
@@ -299,25 +343,44 @@ def ratio_interval(base: list[float], head: list[float]) -> tuple[float, float]:
     )
     if all(ratio == theta for ratio in ratios):
         raise IntervalNotEstimatedError(zero_variance)
-    scores = [1.0 if ratio < theta else 0.5 if ratio == theta else 0.0 for ratio in ratios]
-    centre = math.fsum(scores) / n
-    deviations = [score - centre for score in scores]
-    scale = math.sqrt(2 / n)
-    terms = (
-        scale
-        * math.fsum(
-            deviation * math.cos(math.pi * j * (rep + 0.5) / n)
-            for rep, deviation in enumerate(deviations)
+    ordered_indices = sorted(range(n), key=ratios.__getitem__)
+    ordered = [ratios[rep] for rep in ordered_indices]
+    groups = list[list[int]]()
+    for rep in ordered_indices:
+        if groups and ratios[groups[-1][0]] == ratios[rep]:
+            groups[-1].append(rep)
+        else:
+            groups.append([rep])
+    weights = _interval_weights(n)
+    prefix = [0.0] * _INTERVAL_TERMS
+    count = 0.0
+    median_variance = 0.0
+    low, high = ordered[(n - 1) // 2], ordered[n // 2]
+    for i, group in enumerate(groups):
+        value = ratios[group[0]]
+        total = (
+            weights[group[0]]
+            if len(group) == 1
+            else tuple(math.fsum(weights[rep][j] for rep in group) for j in range(_INTERVAL_TERMS))
         )
-        for j in range(1, _INTERVAL_TERMS + 1)
-    )
-    omega = math.fsum(term**2 for term in terms) / _INTERVAL_TERMS
-    if omega == 0:
+        knot = [math.fsum((b, 0.5 * w)) for b, w in zip(prefix, total, strict=True)]
+        statistic, variance = _interval_statistic(knot, count + 0.5 * len(group), n)
+        if theta == value:
+            median_variance = variance
+        if statistic <= _INTERVAL_CRITICAL:
+            low, high = min(low, value), max(high, value)
+        prefix = [math.fsum((b, w)) for b, w in zip(prefix, total, strict=True)]
+        count += len(group)
+        if i + 1 < len(groups):
+            next_value = ratios[groups[i + 1][0]]
+            statistic, variance = _interval_statistic(prefix, count, n)
+            if value < theta < next_value:
+                median_variance = variance
+            if statistic <= _INTERVAL_CRITICAL:
+                low, high = min(low, value), max(high, next_value)
+    if median_variance / n == 0:
         raise IntervalNotEstimatedError(zero_variance)
-    h = _INTERVAL_CRITICAL * math.sqrt(n * omega)
-    k = math.floor((n + 1) / 2 - h)
-    ordered = sorted(ratios)
-    return ordered[k - 1], ordered[n - k]
+    return low, high
 
 
 def judge(base: list[float], head: list[float], limit_pct: float) -> Verdict:

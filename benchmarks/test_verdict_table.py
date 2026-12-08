@@ -367,7 +367,7 @@ _COLD_CPU_REGRESSED = _Verdicts(
             id="row-5",
         ),
         # The fixture's own median per-rep ratio is +0.075%, so a head scaled by 1 + L/100 has a
-        # ratio above L: at L = 2 it is +2.08%, with the interval's low end at +1.46%: REGRESSION.
+        # ratio above L: at L = 2 it is +2.08%, with the interval's low end at +1.34%: REGRESSION.
         pytest.param(
             _SCALED_JOB,
             functools.partial(_helper_scale_cold_cpu, 1 + _LIMIT_PCT / 100),

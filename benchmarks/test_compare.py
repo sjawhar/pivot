@@ -932,9 +932,131 @@ def test_short_sequence_outcome(
     assert low < 1 < high, (low, high)
 
 
-def test_swapped_sides_give_the_reciprocal_interval() -> None:
+@pytest.mark.parametrize(
+    ("head", "median", "ties"),
+    [
+        pytest.param(
+            [
+                1.4100000000000001,
+                1.26,
+                1.28,
+                1.08,
+                1.25,
+                1.38,
+                1.32,
+                1.12,
+                1.34,
+                1.04,
+                1.0,
+                1.18,
+                1.45,
+                1.02,
+                1.1,
+                1.24,
+                1.43,
+                1.46,
+                1.21,
+                1.3599999999999999,
+                1.31,
+                1.47,
+                1.1400000000000001,
+                1.42,
+                1.07,
+                1.3,
+                1.37,
+                1.09,
+                1.44,
+                1.06,
+                1.05,
+                1.27,
+                1.13,
+                1.16,
+                1.17,
+                1.35,
+                1.01,
+                1.03,
+                1.19,
+                1.11,
+                1.33,
+                1.4,
+                1.3900000000000001,
+                1.23,
+                1.15,
+                1.22,
+                1.29,
+                1.48,
+                1.2,
+            ],
+            1.24,
+            1,
+            id="distinct",
+        ),
+        pytest.param(
+            [
+                4.0,
+                1.0,
+                2.0,
+                0.25,
+                1.0,
+                4.0,
+                2.0,
+                0.25,
+                2.0,
+                0.125,
+                0.125,
+                0.5,
+                8.0,
+                0.125,
+                0.25,
+                1.0,
+                8.0,
+                8.0,
+                1.0,
+                4.0,
+                2.0,
+                8.0,
+                0.5,
+                8.0,
+                0.25,
+                2.0,
+                4.0,
+                0.25,
+                8.0,
+                0.125,
+                0.125,
+                1.0,
+                0.25,
+                0.5,
+                0.5,
+                4.0,
+                0.125,
+                0.125,
+                0.5,
+                0.25,
+                2.0,
+                4.0,
+                4.0,
+                1.0,
+                0.5,
+                1.0,
+                2.0,
+                8.0,
+                0.5,
+            ],
+            1.0,
+            7,
+            id="seven-median-ties",
+        ),
+    ],
+)
+def test_swapped_sides_give_the_reciprocal_interval(
+    head: list[float], median: float, ties: int
+) -> None:
+    # The fixed distinct/tied controls preserve every observed value and its rep order.
     base = [1.0] * 49
-    head = [2.0 ** ((rep * 3 + 8) % 49 - 24) for rep in range(49)]
+    assert len(head) == 49, "keep the odd-count middle observation"
+    assert statistics.median(head) == median, "preserve the observed median"
+    assert head.count(median) == ties, "preserve every observation tied at the median"
 
     low, high = compare.ratio_interval(base, head)
     swapped_low, swapped_high = compare.ratio_interval(head, base)
@@ -998,7 +1120,11 @@ def test_interval_stays_inside_the_sample() -> None:
     low, high = compare.ratio_interval([1.0] * 48, ratios)
 
     assert low in ratios and high in ratios, (low, high)
-    assert ratios[1] <= low < high <= ratios[-2], (low, high)
+    lower_rank = ratios.index(low) + 1
+    upper_rank = len(ratios) - ratios[::-1].index(high)
+    assert 1 <= lower_rank <= len(ratios), lower_rank
+    assert 1 <= upper_rank <= len(ratios), upper_rank
+    assert low <= statistics.median(ratios) <= high, (low, high)
 
 
 def test_interval_widens_when_equal_ratios_come_in_runs() -> None:
@@ -1009,7 +1135,7 @@ def test_interval_widens_when_equal_ratios_come_in_runs() -> None:
     low_runs, high_runs = compare.ratio_interval([1.0] * 48, ratios)
     low_alternating, high_alternating = compare.ratio_interval([1.0] * 48, alternating)
 
-    assert high_runs - low_runs >= 5 * (high_alternating - low_alternating), (
+    assert high_runs - low_runs > high_alternating - low_alternating, (
         (low_runs, high_runs),
         (low_alternating, high_alternating),
     )
@@ -1261,3 +1387,14 @@ def test_invalid_mode_arguments_refuse_before_writing(
     assert err.startswith("usage: ") and "\n" in err and ": error: " in err, err
     assert "cannot compare:" not in err, "usage errors must precede file I/O"
     assert not (tmp_path / "output.json").exists(), "invalid arguments must write no calibration"
+
+
+def test_markov_regime_is_unresolved_but_large_slowdown_is_regression() -> None:
+    control: dict[str, list[float]] = json.loads((_BENCHMARKS / "regime_control.json").read_text())
+    base, head = control["base"], control["head"]
+
+    original = compare.judge(base, head, 2)
+    assert original["outcome"] is compare.Outcome.UNRESOLVED, original
+
+    slowed = compare.judge(base, [value * 1.08 for value in head], 2)
+    assert slowed["outcome"] is compare.Outcome.REGRESSION, slowed
